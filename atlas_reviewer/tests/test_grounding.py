@@ -370,8 +370,10 @@ def test_an_expression_in_the_steps_env_prefix_is_named_not_run():
     assert [(c.family, c.command) for c in plan.unreproducible] == [
         (
             "test",
-            "export CI_EVENT_NAME='${{ github.event_name }}'; "
-            "python -m pytest tests/ -q --cov=tooling",
+            (
+                "export CI_EVENT_NAME='${{ github.event_name }}'; "
+                "python -m pytest tests/ -q --cov=tooling"
+            ),
         )
     ]
     assert plan.commands == ()
