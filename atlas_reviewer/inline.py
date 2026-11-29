@@ -328,6 +328,24 @@ def place(
     return NotPlaceable(NOT_IN_HUNKS)
 
 
+def place_at(location: Location, files: Sequence[DiffFile]) -> Placement:
+    """The inline position for a finding whose draft line quotes no
+    code: a carried finding's (#702) -- the carry-forward's
+    re-statement, whose location its own quote check already verified
+    against this head. The verified location is the anchor, bounded by
+    the hunks as every placement is; no search runs, because there is no
+    quote here to re-locate. A location outside every hunk still falls
+    back, named."""
+    if not isinstance(location, LineRange):
+        return NotPlaceable(NO_LINE)
+    file = next((f for f in files if f.answers_to(location.path)), None)
+    if file is None:
+        return NotPlaceable(NOT_IN_DIFF)
+    if _cited_window(file, location) is None:
+        return NotPlaceable(NOT_IN_HUNKS)
+    return InlinePosition(file.path, Side.RIGHT, location.start, location.end)
+
+
 def _flat(quote: tuple[str, ...]) -> str:
     return " ".join(_squash(line) for line in quote)
 

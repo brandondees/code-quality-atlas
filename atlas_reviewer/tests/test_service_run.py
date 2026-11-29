@@ -1933,3 +1933,81 @@ def test_a_tenant_source_store_failure_registers_nothing(tmp_path):
     result = runner(PrEvent(REPO, 7, SHA), threading.Event())
     assert result.ok is False
     assert holder() == ()
+
+
+# ------------------------------------------------- the finding-line parse
+
+
+def test_a_finding_line_round_trips_through_the_real_renderer():
+    """The parse reads the line the coordinator renders, not a test
+    double of it: a finding with a fix and a multi-line evidence, whose
+    text carries a backtick and a quote -- the escaping `quote_untrusted`
+    writes and the parse undoes."""
+    from atlas_reviewer.coordinator import _finding_line
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.service_run import parsed_finding
+
+    minted = MintedFinding(
+        "L1-F1",
+        "tracing-correctness-and-invariants",
+        Finding(
+            LineRange("calc.py", 2, 3),
+            Severity.MAJOR,
+            Valence.DEFECT,
+            Route.ENG,
+            Attribution.INTRODUCED,
+            "rounds `before` summing",
+            'sum "first"',
+            evidence="cleaned = [round(x, 2) for x in xs]\n    return sum(cleaned)",
+        ),
+        verified=True,
+        source="head",
+    )
+    parsed = parsed_finding(_finding_line(minted, lambda text: text, None))
+    assert parsed is not None
+    assert parsed.id == "L1-F1"
+    assert parsed.severity is Severity.MAJOR
+    assert parsed.location_text == "calc.py:2-3"
+    assert parsed.finding == "rounds `before` summing"
+    assert parsed.fix == 'sum "first"'
+    # The draft quotes evidence whitespace-collapsed into one line; the
+    # flattened text is what the parse hands back.
+    assert parsed.evidence == (
+        "cleaned = [round(x, 2) for x in xs] return sum(cleaned)"
+    )
+
+
+def test_a_carried_finding_line_parses_without_fix_or_evidence():
+    from atlas_reviewer.coordinator import _finding_line
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.service_run import parsed_finding
+
+    minted = MintedFinding(
+        "P1",
+        "tracing-correctness-and-invariants",
+        Finding(
+            LineRange("calc.py", 3, 3),
+            Severity.MINOR,
+            Valence.DEFECT,
+            Route.ENG,
+            Attribution.INTRODUCED,
+            "carried, re-anchored",
+            "a fix the record never stored",
+        ),
+        verified=True,
+        source="head",
+        carried=True,
+    )
+    parsed = parsed_finding(_finding_line(minted, lambda text: text, None))
+    assert parsed is not None
+    assert parsed.id == "P1"
+    assert parsed.severity is Severity.MINOR
+    assert parsed.location_text == "calc.py:3"
+    assert parsed.fix == "" and parsed.evidence == ""
+
+
+def test_a_line_that_is_not_a_finding_line_parses_to_none():
+    from atlas_reviewer.service_run import parsed_finding
+
+    assert parsed_finding("just a draft line") is None
+    assert parsed_finding("- **L1-F1** [minor] no spans here (lens): text") is None
