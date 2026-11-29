@@ -225,7 +225,7 @@ flyp machine restart <id> --app "$APP"
 flyp logs --app "$APP"
 ```
 
-The health check is `GET /health` and expects a 200. A ready log line
+The health check is `GET /health` and expects a 200. A `listening` log line
 names the port, the concurrency, and the allowlist. It does not name
 secret values.
 

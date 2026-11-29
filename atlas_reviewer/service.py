@@ -1757,14 +1757,23 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.headers.get("Content-Length")
         if raw is None or not raw.isascii() or not raw.isdigit():
             self._send(411, b"length required\n")
+            self.server.log(
+                f"atlas-reviewer: http 411 POST {self._route()} length required"
+            )
             return
         # Longer than the decimal length of the body cap. Reject before int().
         if len(raw) > len(str(self.server.config.max_body_bytes)):
             self._send(413, b"body too large\n")
+            self.server.log(
+                f"atlas-reviewer: http 413 POST {self._route()} body too large"
+            )
             return
         length = int(raw)
         if length > self.server.config.max_body_bytes:
             self._send(413, b"body too large\n")
+            self.server.log(
+                f"atlas-reviewer: http 413 POST {self._route()} body too large"
+            )
             return
 
         # arm() narrows the socket timeout to the body budget. The
@@ -1797,6 +1806,14 @@ class _Handler(BaseHTTPRequestHandler):
         never belongs there. The handler's result line is the record."""
         return
 
+    def _route(self) -> str:
+        """The request path, query-stripped and length-capped for a log
+        line. Only ``do_POST``/``_read_post`` and ``_respond`` call this,
+        both well after ``BaseHTTPRequestHandler`` has parsed the request
+        and set ``self.path`` -- never from ``__new__``-constructed test
+        doubles that skip that parse."""
+        return self.path.split("?", 1)[0][:200]
+
     def _respond(self, body: bytes) -> None:
         result = handle_delivery(
             self.command,
@@ -1813,7 +1830,7 @@ class _Handler(BaseHTTPRequestHandler):
             installations=getattr(self.server, "installations", None),
         )
         self._send(result.status, result.body)
-        route = self.path.split("?", 1)[0][:200]
+        route = self._route()
         detail = f" {result.detail}" if result.detail else ""
         self.server.log(
             f"atlas-reviewer: http {result.status} {self.command} {route}{detail}"

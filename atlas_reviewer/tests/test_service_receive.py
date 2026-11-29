@@ -335,6 +335,7 @@ def test_an_older_redelivery_does_not_cancel_the_newer_head(tmp_path):
 def test_a_failed_review_is_recorded_and_not_published(tmp_path):
     board = Board(tmp_path / "queue.json")
     published: list[str] = []
+    telemetry = Telemetry(SystemClock())
 
     def runner(event, cancel):
         raise RuntimeError("runner blew up")
@@ -344,14 +345,13 @@ def test_a_failed_review_is_recorded_and_not_published(tmp_path):
         runner,
         lambda event, report: published.append(event.head_sha),
         tmp_path,
+        telemetry=telemetry,
     )
     board.enqueue(PrEvent(REPO, 7, SHA_A))
     assert worker.run_one() is True
     assert published == []
     assert board.states() == ((SHA_A, JobState.FAILED),)
-    failed = [
-        event for event in worker._telemetry.events if event.step == "review failed"
-    ]
+    failed = [event for event in telemetry.events if event.step == "review failed"]
     assert failed and failed[0].status == "error"
     assert "RuntimeError" in failed[0].error
 
@@ -372,7 +372,8 @@ def test_a_running_job_is_queued_again_after_a_restart(tmp_path):
 def test_health_and_the_socket_refuse_a_bad_signature(tmp_path):
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
-    server = ReviewServer(config, board, lambda line: None)
+    log_lines: list[str] = []
+    server = ReviewServer(config, board, log_lines.append)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     host, port = server.server_address
@@ -428,6 +429,21 @@ def test_health_and_the_socket_refuse_a_bad_signature(tmp_path):
         thread.join(timeout=2)
         server.server_close()
     assert board.states() == ((SHA_A, JobState.QUEUED),)
+    # The handler logs after it sends the response, in the same request
+    # thread, with no signal back to this thread -- recv() returning only
+    # proves the response landed, not that the log call after it has run
+    # yet. Poll with a bound instead of asserting immediately.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not (
+        any("411" in line for line in log_lines)
+        and any("413" in line for line in log_lines)
+    ):
+        time.sleep(0.01)
+    # The 411 (missing/invalid Content-Length) and 413 (body too large)
+    # early returns must write to the result log like every other path
+    # in the handler (401, 202, 429, 503, 408) does.
+    assert any("411" in line for line in log_lines)
+    assert any("413" in line for line in log_lines)
 
 
 def test_a_post_is_not_retried_immediately_or_without_a_budget(tmp_path):
