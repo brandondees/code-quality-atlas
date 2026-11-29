@@ -429,6 +429,16 @@ def test_health_and_the_socket_refuse_a_bad_signature(tmp_path):
         thread.join(timeout=2)
         server.server_close()
     assert board.states() == ((SHA_A, JobState.QUEUED),)
+    # The handler logs after it sends the response, in the same request
+    # thread, with no signal back to this thread -- recv() returning only
+    # proves the response landed, not that the log call after it has run
+    # yet. Poll with a bound instead of asserting immediately.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not (
+        any("411" in line for line in log_lines)
+        and any("413" in line for line in log_lines)
+    ):
+        time.sleep(0.01)
     # The 411 (missing/invalid Content-Length) and 413 (body too large)
     # early returns must write to the result log like every other path
     # in the handler (401, 202, 429, 503, 408) does.

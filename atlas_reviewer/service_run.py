@@ -389,8 +389,10 @@ def review_cost(report: ReviewReport) -> tuple[int, str, str] | None:
 @dataclass(frozen=True)
 class ReviewReport:
     """What a posted review lists, taken from the draft the CLI wrote.
-    Posting is not guaranteed: a caller with no publisher only records
-    the draft and sends nothing to GitHub."""
+    Posting is not guaranteed: a caller with no publisher sends nothing
+    to GitHub. It keeps whatever draft the job already has on disk --
+    a child run's own draft, or none at all for a synthetic refusal
+    report that a funding selector built without running a child."""
 
     lenses_run: tuple[str, ...]
     lenses_not_run: tuple[str, ...]
