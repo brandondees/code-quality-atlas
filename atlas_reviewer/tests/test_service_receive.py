@@ -4459,8 +4459,8 @@ def test_the_wrapped_publisher_resolves_the_config_and_hands_the_source():
 
     seen: list[tuple[object, ...]] = []
 
-    def publisher(event, report, source):
-        seen.append((event, report, source))
+    def publisher(event, report, source, stale_report=None):
+        seen.append((event, report, source, stale_report))
 
     def fetcher(repo: str) -> bytes | None:
         return b"review_severity_floor: minor\n"
@@ -4474,6 +4474,9 @@ def test_the_wrapped_publisher_resolves_the_config_and_hands_the_source():
     source = seen[0][2]
     config = source()
     assert config == PostConfigRead(Severity("minor"), "full", ())
+    # No telemetry configured: the stale-thread report's log sink is
+    # None, and the wrapper still hands the poster the slot (issue #889).
+    assert seen[0][3] is None
 
     # No publisher, or no fetcher: pass-through, the same object.
     assert service_module._post_config_publisher(None, fetcher, None) is None
@@ -4529,6 +4532,17 @@ def test_serve_installs_the_post_config_wrapper_and_the_post_honors_it(
 
         def request(self, method, url, headers, body, timeout_s, max_bytes=None):
             self.calls.append((method, url, body))
+            # The inline-comment reads this poster grew (issue #889) are
+            # refused here, the way a token without those grants would
+            # be: the poster degrades to the body-only post and the
+            # counts below stay the review's alone.
+            if method == "POST" and url.endswith("/graphql"):
+                return HttpResponse(403, {}, b"")
+            if method == "GET" and (
+                url.endswith("/comments?per_page=100")
+                or headers.get("Accept") == "application/vnd.github.diff"
+            ):
+                return HttpResponse(404, {}, b"")
             if method == "GET":
                 return HttpResponse(200, {}, json.dumps(self.reviews).encode())
             payload = json.loads(body)
@@ -4602,7 +4616,7 @@ def test_the_wrapped_publisher_hands_the_poster_a_post_config_read():
 
     seen: list[object] = []
 
-    def publisher(event, report, source):
+    def publisher(event, report, source, stale_report=None):
         seen.append(source())
 
     def fetcher(repo: str) -> bytes | None:
