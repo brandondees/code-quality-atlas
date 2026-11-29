@@ -7024,9 +7024,11 @@ anchor test that shells git for a checkout of the reviewed revision
 died. That was `test_git_archive_of_this_repository_is_accepted`, the
 session-log currency check's `git ls-files`, both license-exhaustive
 checks, the hooks' plugin-sha probes — and, mis-read at stage-0 as a
-missing `zip` binary, the package-account and vendor-skills tests
-(their scripts shell `git rev-parse --short HEAD` for the notice's
-sha; `zip` itself is on the exec's PATH all along). The stage script
+missing `zip` binary, the package-account and vendor-skills tests (the
+zips tests need both `zip` and a resolvable `git rev-parse HEAD`; the
+validation box had neither, the script exiting at the missing program
+before it reached git — #883 fixes the git half, the zip half depends
+on the runner image and is outside the parity run). The stage script
 now points the bare repository's HEAD at the head commit
 (`update-ref HEAD`) and reads the head tree into its index
 (`read-tree`), so every copy is a checkout of the reviewed revision as
@@ -7042,14 +7044,21 @@ pytest line — so the pass ran the literal export as a live command and
 reported a real exit 1. The check now reads the whole prefixed command
 (env plus run), pinned against this repository's own ci.yml shape.
 
-**What the round did not change, reported for the owner.** The
-rule-count tests in `tests/` need the pinned `ruff` on the command's
-PATH; offline the staged interpreter's PATH carries none, and the
-command is named unreproducible anyway (its env is filled in by
-Actions), so the anchor-time-versus-today `requirements.txt` question
-D98 left open stays open: today's recorded file differs from the
-anchor-time pin by one ruff patch, and the trust rule the setup spec
-records ("never the PR head") is what keeps a PR-controlled
-requirements install off the pre-egress setup phase. And the harness
-probes the runner image's tools but never installs any: a live Sprite
-image's `zip` presence is a platform-side question, not a harness one.
+**The two open questions, decided (Brandon's delegation on #883,
+2026-11-28).** The setup files stay on today's default branch: that is
+production's own source (`cli._setup_commands` reads the setup spec and
+every declared file from the default branch at review time), D95's
+stacked-PR reasoning stands (a merge base carries earlier stacked PRs'
+content, so only the default branch keeps a PR from naming installs
+into its own runner while egress is open), and a merge-base source
+would be a weaker channel than the product ships while an anchor-time
+source would be a third behavior production never has. The cost is
+bounded and known: today's pin is one `ruff` patch past the anchors'
+own, the three rule-count tests live in the `tests/` step — which
+grounding names unreproducible and does not run — and no parity-key
+finding grades them; the FIXTURE.md files and D98's entry record it as
+expected, not a fixture bug. And nothing is added for `zip`: the
+runner image is the platform's (no create-from-image parameter), its
+`zip` presence is unverified without a live Sprite, and the one lever
+if ever wanted is the repo's own setup spec in the default-branch
+`REVIEW.md`.
