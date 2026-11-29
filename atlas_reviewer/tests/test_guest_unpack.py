@@ -233,6 +233,60 @@ def test_staging_keeps_its_60_second_tar_timeout_on_every_pass():
         assert script.count(f"timeout -k 2 60 {command} ") == 2
 
 
+def test_the_staged_repository_anchors_head_and_index_for_the_copies(tmp_path):
+    """The bare repository the staging builds answers a work tree's git:
+    the copies are work trees of it (`stage_copy_steps`' gitdir file), and
+    PR code inside a copy shells git expecting a checkout of the reviewed
+    revision -- the anchor's own suite resolves `HEAD`, lists tracked
+    files and `git archive`s the revision (the grounding pre-pass's
+    `test_git_archive_of_this_repository_is_accepted`,
+    `test_session_log_is_current` and the license-exhaustive checks all
+    died on `unknown revision 'HEAD'` here). The head commit becomes the
+    repository's HEAD and its tree its index, and the real script proves
+    it end to end (revert-check: the two steps dropped, every probe here
+    fails with `unknown revision`)."""
+    root = tmp_path / "root"
+    root.mkdir()
+    base_tar = source_tarball({"base.txt": b"old\n"})
+    head_tar = source_tarball({"head.txt": b"new\n", "sub/deep.txt": b"deep\n"})
+    (root / "base.tar.gz").write_bytes(base_tar)
+    (root / "head.tar.gz").write_bytes(head_tar)
+    script = stage_script(str(root), "/usr/bin/git", (Rev.BASE, Rev.HEAD))
+    done = subprocess.run(
+        ["/bin/sh", "-c", script], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    commits = parse_staged(0, done.stdout, (Rev.BASE, Rev.HEAD))
+
+    def git(*argv: str, work_tree: bool = False) -> subprocess.CompletedProcess:
+        argv = ("/usr/bin/git", f"--git-dir={root}/repo.git", *argv)
+        return subprocess.run(argv, capture_output=True, text=True, check=False)
+
+    head = git("rev-parse", "HEAD")
+    assert head.returncode == 0, head.stderr
+    assert head.stdout.strip() == commits[Rev.HEAD]
+
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / ".git").write_text(f"gitdir: {root}/repo.git\n")
+    listed = subprocess.run(
+        ["/usr/bin/git", "ls-files"], cwd=copy, capture_output=True, text=True,
+        check=False,
+    )  # fmt: skip
+    assert listed.returncode == 0, listed.stderr
+    assert sorted(listed.stdout.splitlines()) == ["head.txt", "sub/deep.txt"]
+
+    archived = subprocess.run(
+        ["/usr/bin/git", "archive", "--format=tar.gz", "--prefix=src/", "HEAD"],
+        cwd=copy, capture_output=True, check=False,
+    )  # fmt: skip
+    assert archived.returncode == 0, archived.stderr.decode()
+    with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:gz") as archive:
+        names = {m.name for m in archive if m.isreg()}
+    assert names == {"src/head.txt", "src/sub/deep.txt"}
+    assert git("rev-parse", "--short", "HEAD").returncode == 0
+
+
 def test_a_refusal_tag_on_an_exec_that_succeeded_is_not_a_refusal():
     text = (
         f"{REFUSED_TAG}:bytes\n"

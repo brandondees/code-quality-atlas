@@ -7006,3 +7006,50 @@ sweep enabled completes: APPROVE, coverage complete, the three sweep
 execs run the anchor's suites for real (40 s, 212 s, 176 s), and all
 five grounding execs exit 0 — including the ~95 s full pytest run the
 round-1 review had seen exit 1.
+
+## 2026-11-28 (later) — the grounding pre-pass on the green anchors: the staged repository anchors HEAD and its index, and an env-prefix expression is named not run
+
+The stage-0 re-run on main (after #878, #879 and #881) still had the
+grounding pre-pass failing on both green anchors, and the round's own
+first-cut diagnoses did not survive contact with the copies: the two
+real defects were one staging gap and one classifier gap.
+
+**The staging gap (most of the failures, both anchors).** The copies
+are work trees of the staged repository since #879 (the gitdir file
+`stage_copy_steps` writes), but the staged repository itself was a bare
+repo with an unborn HEAD and an empty index: a copy resolved no
+revision at all — `git rev-parse HEAD` answers `unknown revision`, so
+`git archive` exits 128, `git ls-files` lists nothing, and every
+anchor test that shells git for a checkout of the reviewed revision
+died. That was `test_git_archive_of_this_repository_is_accepted`, the
+session-log currency check's `git ls-files`, both license-exhaustive
+checks, the hooks' plugin-sha probes — and, mis-read at stage-0 as a
+missing `zip` binary, the package-account and vendor-skills tests
+(their scripts shell `git rev-parse --short HEAD` for the notice's
+sha; `zip` itself is on the exec's PATH all along). The stage script
+now points the bare repository's HEAD at the head commit
+(`update-ref HEAD`) and reads the head tree into its index
+(`read-tree`), so every copy is a checkout of the reviewed revision as
+far as the git plumbing the anchor tests use is concerned; the
+behavioral pin runs the real script against two tiny tarballs and
+asserts `rev-parse HEAD`, `ls-files` and `git archive` in a copy.
+
+**The classifier gap (the tests/ command).** The #881 expression check
+read only the run line's segments; the anchors' `tests/` step carries
+its expressions in the step's `env:` — `export
+CI_EVENT_NAME='${{ github.event_name }}' ...;` prefixed ahead of the
+pytest line — so the pass ran the literal export as a live command and
+reported a real exit 1. The check now reads the whole prefixed command
+(env plus run), pinned against this repository's own ci.yml shape.
+
+**What the round did not change, reported for the owner.** The
+rule-count tests in `tests/` need the pinned `ruff` on the command's
+PATH; offline the staged interpreter's PATH carries none, and the
+command is named unreproducible anyway (its env is filled in by
+Actions), so the anchor-time-versus-today `requirements.txt` question
+D98 left open stays open: today's recorded file differs from the
+anchor-time pin by one ruff patch, and the trust rule the setup spec
+records ("never the PR head") is what keeps a PR-controlled
+requirements install off the pre-egress setup phase. And the harness
+probes the runner image's tools but never installs any: a live Sprite
+image's `zip` presence is a platform-side question, not a harness one.

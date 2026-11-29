@@ -345,6 +345,40 @@ def test_the_provisioning_verbs_are_the_ones_egress_fails():
     ]
 
 
+def test_an_expression_in_the_steps_env_prefix_is_named_not_run():
+    """The anchors' `tests/` step exports its filter variables from
+    workflow expressions -- this repository's own ci.yml shape:
+    `env: CI_EVENT_NAME: ${{ github.event_name }}` over
+    `run: python -m pytest tests/ ...`. The expression is filled in by
+    the Actions runner, and it lives in the step's env prefix, not the
+    run line: the first cut of the expression check read only the run
+    line, so the pass ran the literal `export CI_EVENT_NAME='...'` as a
+    live command and reported the tests/ command as a real exit 1 on
+    both green anchors. The check reads the whole prefixed command (env
+    plus run) and names it instead."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n"
+            b"  gate:\n"
+            b"    steps:\n"
+            b"      - env:\n"
+            b"          CI_EVENT_NAME: ${{ github.event_name }}\n"
+            b"        run: python -m pytest tests/ -q --cov=tooling\n"
+        )
+    }
+    plan = grounding_plan(contents)
+    assert [(c.family, c.command) for c in plan.unreproducible] == [
+        (
+            "test",
+            (
+                "export CI_EVENT_NAME='${{ github.event_name }}'; "
+                "python -m pytest tests/ -q --cov=tooling"
+            ),
+        )
+    ]
+    assert plan.commands == ()
+
+
 def test_an_all_unreproducible_block_does_not_contradict_itself():
     """A repo whose every declared check sits in a provisioning chain
     still declared them: the block must not open with 'the workflows

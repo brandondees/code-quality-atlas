@@ -355,10 +355,14 @@ def _workflow_commands(
                 # sandbox has no such fill-in, so the command's shell
                 # would receive the literal brace text. The pass cannot
                 # reproduce it, so it names the command instead of
-                # running the literal as if it were the check.
-                unreproducible = provisions or any(
-                    "${{" in segment for segment in segments
-                )
+                # running the literal as if it were the check. The step's
+                # own prefix (a `working-directory`, an `env` map) is part
+                # of the command text and carries the same literal -- the
+                # anchors' `tests/` step exports
+                # `CI_EVENT_NAME='${{ github.event_name }}'`, which a
+                # run-line-only check ran as a live command and reported
+                # as a real exit 1.
+                unreproducible = provisions or "${{" in prefix + line
                 commands.append(
                     GroundingCommand(
                         family,

@@ -721,6 +721,22 @@ def _commit_steps(root: str, g: str, rev: Rev, unpack: UnpackLimits) -> tuple[st
     tree = f"{quote(root)}/trees/{name}"
     index = f"GIT_INDEX_FILE={quote(root)}/index-{name}"
     parent = ' -p "$c_base"' if rev is Rev.HEAD else ""
+    # The head commit becomes the bare repository's HEAD and its tree the
+    # repository's index: the copies are work trees of this repository
+    # (the gitdir file `stage_copy_steps` writes), and PR code inside a
+    # copy shells git expecting a checkout of the reviewed revision --
+    # the anchor's own tests resolve `HEAD`, list tracked files and
+    # `git archive` it. Without this the copy resolves no revision at
+    # all (`unknown revision 'HEAD'`), which is what the grounding
+    # pre-pass's suite failures on the green anchors traced to.
+    head_anchor = (
+        (
+            f'{g} update-ref HEAD "$c_{name}"',
+            f'{g} read-tree "$t"',
+        )
+        if rev is Rev.HEAD
+        else ()
+    )
     return (
         unpack_script(
             f"{name}.tar.gz",
@@ -733,6 +749,7 @@ def _commit_steps(root: str, g: str, rev: Rev, unpack: UnpackLimits) -> tuple[st
         f"t=$({index} {g} write-tree)",
         f'c_{name}=$({g} commit-tree "$t"{parent} -m {name})',
         f'echo "{STAGED_TAG}:{name}:$c_{name}"',
+        *head_anchor,
     )
 
 
