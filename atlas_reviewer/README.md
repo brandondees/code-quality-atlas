@@ -2035,6 +2035,15 @@ UNKNOWN and never executed. A `python3` tool must write the interpreter as
 `{python}` in both commands (`ToolSpec` refuses it otherwise); a non-Python
 tool runs its bare binary name under the minimal `PATH=/usr/bin:/bin`.
 
+The grounding pre-pass runs only what the image carries: a repo test that
+needs another program — the zips tests' `zip`, for example — fails in the
+runner unless the repo's setup spec provides it, and that failure is
+expected, not a harness fault. This repository's own `tests/` step is not
+run by the grounding pass at all: its `env:` carries workflow expressions
+(`CI_EVENT_NAME='${{ github.event_name }}'`), so the pass names the command
+unreproducible instead of running the literal text, and the step's
+rule-count and zips tests are outside what a grounding run can speak to.
+
 ## Diff coverage
 
 The diff is split into files and reviewed in up to `--max-model-calls` parts

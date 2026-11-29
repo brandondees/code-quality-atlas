@@ -56,6 +56,14 @@ offline.
   stages the eval's own interpreter for the setup and the pytest probe
   (`eval-run --staged-python`, D98).
 
+  Known environmental differences: setup installs the recorded
+  default-branch `requirements.txt` — today's pins — which differ from
+  the anchor-time pins by one `ruff` patch, so the rule-count tests in
+  `tests/` can disagree with CI at the anchor. They sit outside the
+  parity key, and the step that holds them is named unreproducible and
+  not run by the grounding pass (its `env:` carries workflow
+  expressions). That is expected, not a fixture bug.
+
 ## The body
 
 `pull.json`'s body is GitHub's **current** body for #640. GitHub does
