@@ -93,12 +93,14 @@ class GitHub:
         reject_once_with_comments: bool = False,
         review_comments: list[dict[str, object]] | None = None,
         graphql: dict[str, object] | None = None,
+        comments_status: int = 200,
     ) -> None:
         self.post_status = post_status
         self.diff = diff
         self.reject_once_with_comments = reject_once_with_comments
         self.review_comments = review_comments
         self.graphql = graphql
+        self.comments_status = comments_status
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.reviews: list[dict[str, object]] = []
         self.auth_seen: list[tuple[str, str]] = []
@@ -112,6 +114,8 @@ class GitHub:
                     return HttpResponse(404, {}, b"")
                 return HttpResponse(200, {}, self.diff.encode("utf-8"))
             if url.endswith("/comments?per_page=100"):
+                if self.comments_status != 200:
+                    return HttpResponse(self.comments_status, {}, b"")
                 return HttpResponse(
                     200, {}, json.dumps(self.review_comments or []).encode()
                 )
@@ -2723,3 +2727,12 @@ def test_the_worker_publishes_the_stale_report_to_the_log(tmp_path):
     wrapped = _post_config_publisher(poster.post, lambda repo: None, telemetry)
     wrapped(EVENT, _inline_report(PLACED))
     assert any(record.step == "stale review threads" for record in telemetry.events)
+
+
+def test_a_failing_comments_read_still_posts_the_findings(tmp_path):
+    """A dedupe read that fails costs the dedupe, never the post: the
+    inline comments still go out, un-suppressed."""
+    github = GitHub(diff=SERVICE_DIFF, comments_status=500)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    assert _posted_body(github)["comments"]

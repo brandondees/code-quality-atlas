@@ -877,8 +877,12 @@ class ReviewPoster:
                 # comments; the stale-thread report reads its review
                 # threads. Both are reads this post can go on without --
                 # each failure leaves the post the shape it would have
-                # had, never blocks it (issue #889, D99).
-                prior = self._prior_comments(event)
+                # had, never blocks it (issue #889, D99): the dedupe
+                # degrades to maybe-missed repeats, the report to silence.
+                try:
+                    prior = self._prior_comments(event)
+                except Exception:  # noqa: BLE001 -- a comments read must never fail the post
+                    prior = ()
                 covered = tuple(
                     placement
                     for placement in placements
@@ -952,10 +956,10 @@ class ReviewPoster:
 
     def _prior_comments(self, event: PrEvent) -> tuple[ExistingComment, ...]:
         """The pull request's existing review comments, one page walk like
-        the review list's. A read that fails raises, and the caller's
-        placement attempt is abandoned -- the body-only post stands; a
-        list cut off at the page cap yields what was read, so a repeat is
-        hygiene that degrades to maybe-missed, never to a lost finding."""
+        the review list's. A read that fails raises, and the caller
+        degrades to no dedupe -- a maybe-missed repeat is not worth
+        failing a post over; a list cut off at the page cap yields what
+        was read. The body carries every finding either way."""
         url: str | None = self._comments_url(event)
         items: list[Json] = []
         pages = 0
