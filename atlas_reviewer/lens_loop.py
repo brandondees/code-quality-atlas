@@ -152,6 +152,7 @@ from atlas_reviewer.call_facts import (
     note_call_retry,
     note_nudge,
     note_timeout_retry,
+    report_call,
     reset_events,
 )
 from atlas_reviewer.diffs import scope_text, split_files
@@ -1920,6 +1921,8 @@ def _place_call(
     retried_request: TurnRequest | None,
     lens_deadline: float,
     review_deadline: float,
+    job: LensJob,
+    attempt: int,
 ) -> ModelTurn | AttemptOutcome | str | _TimeoutRetry:
     """One model call: price it, reserve that, send it, settle it. Split
     from `run_attempt` so each stays under the complexity gate. An
@@ -1928,19 +1931,36 @@ def _place_call(
     settle just booked -- the parsed cost of a served call, the kept
     reservation of a written request, or the $0 of a definite refusal;
     `_TimeoutRetry` sends the outer loop back around with the request
-    queued as D58's timeout retry."""
+    queued as D58's timeout retry. Each settled call is reported to the
+    eval run's usage sink, when one is installed, with the amount this
+    settle committed."""
     reserved = _reserve_call(model, request, spend, clock, wait_until)
     if not isinstance(reserved, _Reserved):
         return p.cut(*reserved)
     worst = reserved.worst
     send = reserved.request
     _flush_pending_repair(p)
+    call_started = clock.monotonic()
+
+    def usage(booked: Decimal, held: Decimal | None = None) -> None:
+        """Report the settled call to the eval run's usage sink, with the
+        served response's own facts. Nothing is reported when no sink is
+        installed; the facts are left for the span alone then."""
+        report_call(
+            job.lens,
+            attempt,
+            clock.monotonic() - call_started,
+            booked,
+            held,
+        )
+
     try:
         reply = model.turn(send)
     except LimitRefused as exc:
         # The turn completed at the output cap: billed, kept at its
         # reservation.
         spend.settle(worst, None)
+        usage(worst)
         return p.cut(*_stopped(exc.hit))
     except KeyRefusedError as exc:
         # A refused key is a review error, not a spend (D92): the settle
@@ -1952,12 +1972,14 @@ def _place_call(
         # NOT RUN on the halted spend, and the review renders and posts
         # as the error it is, never as an incomplete review.
         spend.fail_and_halt(worst, None, exc.review_error)
+        usage(Decimal(0))
         return p.cut(Cause.MODEL_ERROR, str(exc))
     except ByokRefusedError as exc:
         # The refusal still leaves the loop. The turns and tool calls
         # already completed travel with it, so the ledger records them.
         # No other lens in this review makes another model call.
         spend.settle(worst, None)
+        usage(worst)
         spend.halt()
         exc.turns = p.turns
         exc.tools = tuple(p.tools)
@@ -1971,6 +1993,7 @@ def _place_call(
         # reservation is a hold, not a bill (D93). The one retry is
         # unchanged.
         spend.hold(worst)
+        usage(Decimal(0), held=worst)
         if not _retry_earned(
             request, retried_request, model, clock, lens_deadline,
             review_deadline,
@@ -1983,6 +2006,7 @@ def _place_call(
         # round): the reservation is kept, and it is a hold, not a bill
         # (D93).
         spend.hold(worst)
+        usage(Decimal(0), held=worst)
         return p.cut(Cause.TRANSPORT_ERROR, str(exc))
     except BoundaryError as exc:
         # The settle reads what the exception carries (D92's fix round,
@@ -1996,16 +2020,20 @@ def _place_call(
         reported = exc.reported_cost
         if reported is not None and valid_cost(reported):
             spend.settle(worst, reported)
+            usage(reported)
         elif reported is not None:
             spend.settle(worst, None)
+            usage(worst)
         else:
             spend.settle_failure(worst, None)
+            usage(Decimal(0))
         if _refusal_cause(exc) == Cause.MODEL_REFUSED:
             # A ZDR or a worst-case pricing refusal is a decision, not a
             # failure: it is not retried (D49).
             return p.cut(Cause.MODEL_REFUSED, str(exc))
         return f"{exc}{reserved.note}"
     spend.settle(worst, reply.cost_usd)
+    usage(reply.cost_usd if valid_cost(reply.cost_usd) else worst)
     return reply
 
 
@@ -2362,7 +2390,7 @@ def run_attempt(
             placed = _place_call(
                 request, model, spend, p, clock,
                 min(lens_deadline, review_deadline), retried_request,
-                lens_deadline, review_deadline,
+                lens_deadline, review_deadline, job, attempt,
             )  # fmt: skip
             if isinstance(placed, _TimeoutRetry):
                 retried_request = request

@@ -33,7 +33,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -55,6 +55,11 @@ from atlas_reviewer.budget import (
     ReviewBudget,
 )
 from atlas_reviewer.cache_stats import CacheSession
+from atlas_reviewer.call_facts import (
+    ServedCall,
+    clear_usage_sink,
+    note_usage_sink,
+)
 from atlas_reviewer.ci_block import ci_block
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.committed_secrets import scan_diff
@@ -289,6 +294,12 @@ SECRET_ENV = (
 
 EXIT_OK, EXIT_USAGE, EXIT_BOUNDARY, EXIT_INCOMPLETE = 0, 2, 3, 4
 EXIT_CHANGES_REQUESTED = 5
+# The eval run's own: a served response's provider sat outside the
+# route's pin (`eval-run --usage-log`'s guard). Not a review result --
+# the run's own exit still carries that -- and distinct from the review
+# codes and the boundary error, so the kit reads it as a failed run
+# whose evidence cannot be trusted for the provider's row.
+EXIT_OFF_ROUTE = 6
 
 
 class UsageError(Exception):
@@ -478,6 +489,13 @@ class _Run:
     # scripted and dry models, which record none, and for every other
     # command.
     cache_sessions: tuple[CacheSession, ...] = ()
+    # `eval-run --usage-log`'s per-call sink, built by the command that
+    # wants it and handed to the review here; None for every other
+    # command, and for an eval run that asked for no log.
+    usage_log: Callable[[ServedCall], None] | None = None
+    # The off-route calls that sink's guard caught, one message each,
+    # named after the run has written what it has.
+    off_route: list[str] = field(default_factory=list)
 
 
 def _review_lock(
@@ -2233,6 +2251,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="log every tool result as the model saw it, rendered and capped, to this JSONL file",
     )
     evr.add_argument(
+        "--usage-log",
+        help=(
+            "log every settled lens model call to this JSONL file, one "
+            "object per call naming the lens, the attempt, the seconds, "
+            "the settled cost, the token and cache counts, and the served "
+            "provider -- and with it, refuse a response the route's pin "
+            "does not allow: the run exits 6 and names the call"
+        ),
+    )
+    evr.add_argument(
         "--staged-python",
         help=(
             "the interpreter the staged runner probes for its setup phase "
@@ -2748,6 +2776,73 @@ def _tool_log_sink(args: argparse.Namespace) -> Callable[[str], None] | None:
     return lambda line: _append_tool_log(path, line)
 
 
+def _usage_log_sink(
+    args: argparse.Namespace,
+    run: _Run,
+    providers: Sequence[OpenRouterProvider],
+) -> Callable[[ServedCall], None] | None:
+    """`eval-run --usage-log`'s per-call sink, or None when the run asked
+    for none. One JSON object per settled model call -- the lenses' and
+    the controller calls' -- appended opened-and-closed per line like the
+    tool log's. The served provider text is untrusted, so it reaches the
+    guard through the provider's own slug mapping and the run's scrubber
+    before anything is written: a response the route's pin does not
+    allow is marked on its line, named on the run's stderr after the run
+    file is written, and fails the run."""
+    if not getattr(args, "usage_log", None):
+        return None
+    path = Path(args.usage_log)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+
+    def sink(call: ServedCall) -> None:
+        entry: dict[str, object] = {
+            "lens": call.lens,
+            "attempt": call.attempt,
+            "seconds": round(call.seconds, 3),
+            "cost_usd": float(call.cost_usd),
+            "held_usd": None if call.held_usd is None else float(call.held_usd),
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "reasoning_tokens": None,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
+            "model": None,
+            "provider": None,
+            "provider_endpoint": None,
+        }
+        facts = call.facts
+        if facts is not None:
+            entry["prompt_tokens"] = facts.prompt_tokens
+            entry["completion_tokens"] = facts.completion_tokens
+            entry["reasoning_tokens"] = facts.reasoning_tokens
+            entry["cache_read_tokens"] = facts.cache_read_tokens
+            entry["cache_write_tokens"] = facts.cache_write_tokens
+            entry["model"] = facts.model
+            entry["provider"] = facts.provider
+            entry["provider_endpoint"] = facts.provider_endpoint
+        served = str(entry["provider"] or "")
+        provider = providers[-1] if providers else None
+        allowed = provider.route_slugs() if provider is not None else ()
+        if provider is not None and served and not provider.served_slugs(served):
+            # The served text names no endpoint the route selected: the
+            # selected rows are the pin's own slugs and their children,
+            # so a response from anywhere else -- or one this run's
+            # endpoint list cannot account for -- is off the route.
+            entry["off_route"] = True
+        _append_tool_log(path, json.dumps(entry))
+        if entry.get("off_route") is not True:
+            return
+        scrubbed = run.credentials.scrub(served)
+        run.off_route.append(
+            f"a model call off the route's pin: lens {call.lens} was "
+            f"served by {scrubbed!r}; the route allows "
+            f"{', '.join(allowed)}"
+        )
+
+    return sink
+
+
 def _plan_lenses(
     args: argparse.Namespace,
     depth: Depth,
@@ -2996,10 +3091,38 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
     # The run file's cost and wall come from this review's own settled
     # usage: the spend the review committed and the wall the command
     # took, measured here around the review itself.
+    providers: list[OpenRouterProvider] = []
+    inner_factory = args.openrouter_factory
+    if inner_factory is not None:
+        # The review builds its own provider; the run's off-route guard
+        # reads the route through the same object, so the factory is
+        # wrapped where the run can see it and the provider itself is
+        # never re-created.
+        def tracked(key: str, limits: CallLimits) -> OpenRouterProvider:
+            made = inner_factory(key, limits)
+            if isinstance(made, OpenRouterProvider):
+                providers.append(made)
+            return made
+
+        args.openrouter_factory = tracked
+    run.usage_log = _usage_log_sink(args, run, providers)
+    if run.usage_log is not None:
+        note_usage_sink(run.usage_log)
     started = time.perf_counter()
-    code = _cmd_agentic_review(args, run)
+    try:
+        code = _cmd_agentic_review(args, run)
+    finally:
+        clear_usage_sink()
     wall_seconds = time.perf_counter() - started
+    # The guard writes what it has first: the run file and the usage log
+    # land whatever the review produced, then the off-route calls are
+    # named and the run exits its own code -- the kit reads any non-zero
+    # exit as a failed run.
     _write_eval_run_file(args, run, wall_seconds)
+    for message in run.off_route:
+        run.err.write(f"atlas_reviewer: {message}\n")
+    if run.off_route:
+        return EXIT_OFF_ROUTE
     return code
 
 

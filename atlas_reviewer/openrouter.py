@@ -469,6 +469,32 @@ def _row_tag(row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def served_provider_slugs(
+    rows: Sequence[Mapping[str, Any]], served: object
+) -> tuple[str, ...]:
+    """The endpoint rows' slugs the served response's provider text names.
+
+    The text is untrusted and arrives here for its one parse: a string
+    matches the rows whose `tag` or `provider_name` equals it exactly,
+    in first-seen row order, and anything else -- a missing field, a
+    non-string, an empty text -- matches nothing. A display name several
+    rows share names all of them: the response text does not say which
+    regional endpoint served the call, so the reader of the tuple decides
+    what an ambiguous match is worth."""
+    if not isinstance(served, str) or served == "":
+        return ()
+    found: list[str] = []
+    for row in rows:
+        tag = _row_tag(row)
+        name = row.get("provider_name")
+        named = served == tag or (
+            isinstance(name, str) and name != "" and served == name
+        )
+        if named and tag is not None and tag not in found:
+            found.append(tag)
+    return tuple(found)
+
+
 def _row_parameters(row: Mapping[str, Any]) -> frozenset[str]:
     params = row.get("supported_parameters")
     if not isinstance(params, list) or not all(isinstance(p, str) for p in params):
@@ -946,6 +972,27 @@ class OpenRouterProvider:
             selected.require_zdr,
             sends_cache_control(self.model_id, selected.supported),
         )
+
+    def route_slugs(self) -> tuple[str, ...]:
+        """The provider slugs this route's pin allows."""
+        return self._route.providers
+
+    def served_slugs(self, served: object) -> tuple[str, ...]:
+        """The route's slugs a served response's provider text can name.
+
+        The text is untrusted and this is its one parse: a slug matches
+        the selected endpoint rows carried under that exact tag, and a
+        display name matches through the rows' `provider_name`, which is
+        the display the endpoint list ships beside each tag. Several
+        regional endpoints can share one display name, and the response
+        text does not say which region served the call, so the match is
+        the set the rows name; the guard reads it fail-closed. No rows
+        are loaded yet, or the text names no selected row, and the tuple
+        is empty."""
+        loaded = self._loaded
+        if loaded is None or loaded[0] != self._route:
+            return ()
+        return served_provider_slugs(loaded[2].rows, served)
 
     def load_terms(self) -> tuple[ModelTerms, SelectedEndpoints]:
         """Endpoint prices and the selected rows for this route. No completion.

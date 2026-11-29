@@ -3740,6 +3740,349 @@ def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     assert payload["lenses_clean"] == 2
 
 
+def test_eval_run_usage_log_writes_one_line_per_model_call(tmp_path, monkeypatch):
+    """`eval-run --usage-log` records each settled lens model call: one
+    JSON line per call naming the lens that made it, and the lens's
+    lines' settled costs summing to the run file's `cost_usd`. The fake
+    responses name a display name that maps into the route's pin, so the
+    guard passes them and names nothing. Offline: the transport, GitHub
+    and Sprites are fakes; no model key is real and no network call is
+    made."""
+    from contextlib import ExitStack
+
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import MODEL_ID, OpenRouterFake, reply
+
+    def tool_turn(prompt, cached, written):
+        return reply(
+            {
+                "model": MODEL_ID,
+                "provider": "Google",
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "diff_file",
+                                        "arguments": json.dumps(
+                                            {"path": "calc.py", "offset": 0}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt,
+                    "completion_tokens": 5,
+                    "cost": 0.01,
+                    "is_byok": False,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached,
+                        "cache_write_tokens": written,
+                    },
+                },
+            }
+        )
+
+    fake = OpenRouterFake(tool_turn(2_000, 0, 2_000), tool_turn(4_001, 2_000, 0))
+    state = tmp_path / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    usage_log = tmp_path / "usage" / "calls.jsonl"
+    run_file = tmp_path / "runs" / "sample-1.json"
+    with ExitStack() as claims:
+        tasks = claims.enter_context(LocalTasks(state / "tasks.sock"))
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "--state-dir",
+                str(state),
+                "eval-run",
+                "--fixture",
+                str(FIXTURE),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--max-calls",
+                "8",
+                "--max-turns",
+                "2",
+                "--reservation-usd",
+                "5.00",
+                "--provider",
+                "openrouter",
+                "--allow-live-inference",
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(run_file),
+                "--usage-log",
+                str(usage_log),
+            ],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+            out=out,
+            err=err,
+            sprites_factory=lambda _env: LocalSprites(),
+            openrouter_factory=lambda key, limits: OpenRouterProvider(
+                fake, key, limits=limits
+            ),
+        )  # fmt: skip
+    assert code == cli.EXIT_INCOMPLETE, err.getvalue()
+    assert "off the route's pin" not in err.getvalue()
+    lines = [json.loads(line) for line in usage_log.read_text("utf-8").splitlines()]
+    # One line per model call: the two turns the turn cap allowed, each
+    # named by the lens that made it.
+    assert len(lines) == 2
+    assert [line["lens"] for line in lines] == [
+        "tracing-correctness-and-invariants",
+        "tracing-correctness-and-invariants",
+    ]
+    assert [line["attempt"] for line in lines] == [1, 1]
+    assert all(line["seconds"] >= 0 for line in lines)
+    assert [line["cost_usd"] for line in lines] == [0.01, 0.01]
+    assert [line["prompt_tokens"] for line in lines] == [2_000, 4_001]
+    assert [line["cache_read_tokens"] for line in lines] == [0, 2_000]
+    assert [line["cache_write_tokens"] for line in lines] == [2_000, 0]
+    assert [line["provider"] for line in lines] == ["Google", "Google"]
+    assert all(line["held_usd"] is None for line in lines)
+    assert all("off_route" not in line for line in lines)
+    # The log's settled costs are the run's own accounting: the run file
+    # committed the two responses' reported cost, and nothing else.
+    runs = load_runs(run_file.parent)
+    (record,) = runs
+    assert record.cost_usd == sum(line["cost_usd"] for line in lines)
+
+
+def test_eval_run_names_a_response_off_the_route_and_exits_its_code(
+    tmp_path, monkeypatch
+):
+    """A served response whose provider sits outside the route's pin is
+    named -- the lens, the served text and the route's allowed slugs,
+    on stderr and on the call's own log line -- and the run exits the
+    documented code after writing what it has: the run file the loader
+    accepts, and the usage log's lines."""
+    from contextlib import ExitStack
+
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import MODEL_ID, OpenRouterFake, reply, zdr_payload
+
+    def tool_turn(provider):
+        return reply(
+            {
+                "model": MODEL_ID,
+                "provider": provider,
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "diff_file",
+                                        "arguments": json.dumps(
+                                            {"path": "calc.py", "offset": 0}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 2_000,
+                    "completion_tokens": 5,
+                    "cost": 0.01,
+                    "is_byok": False,
+                },
+            }
+        )
+
+    # The route pins one endpoint; the endpoint list also carries a row
+    # for a provider outside it, whose display name the responses use.
+    fake = OpenRouterFake(
+        tool_turn("DeepInfra"),
+        tool_turn("DeepInfra"),
+        zdr=reply(zdr_payload(providers=("google-vertex/global", "deepinfra/fp8"))),
+    )
+    state = tmp_path / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    usage_log = tmp_path / "usage" / "calls.jsonl"
+    run_file = tmp_path / "runs" / "sample-1.json"
+    with ExitStack() as claims:
+        tasks = claims.enter_context(LocalTasks(state / "tasks.sock"))
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "--state-dir",
+                str(state),
+                "eval-run",
+                "--fixture",
+                str(FIXTURE),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--max-calls",
+                "8",
+                "--max-turns",
+                "2",
+                "--reservation-usd",
+                "5.00",
+                "--provider",
+                "openrouter",
+                "--providers",
+                "google-vertex/global",
+                "--allow-live-inference",
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(run_file),
+                "--usage-log",
+                str(usage_log),
+            ],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+            out=out,
+            err=err,
+            sprites_factory=lambda _env: LocalSprites(),
+            openrouter_factory=lambda key, limits: OpenRouterProvider(
+                fake, key, limits=limits
+            ),
+        )  # fmt: skip
+    assert code == cli.EXIT_OFF_ROUTE, err.getvalue()
+    assert "lens tracing-correctness-and-invariants was served by 'DeepInfra'" in (
+        err.getvalue()
+    )
+    assert "the route allows google-vertex/global" in err.getvalue()
+    lines = [json.loads(line) for line in usage_log.read_text("utf-8").splitlines()]
+    assert len(lines) == 2
+    assert all(line["off_route"] is True for line in lines)
+    assert all(line["provider"] == "DeepInfra" for line in lines)
+    # The run still wrote what it produced before the guard's exit.
+    runs = load_runs(run_file.parent)
+    (record,) = runs
+    assert record.lenses_planned == 1
+
+
+def test_eval_run_usage_log_covers_the_scripted_calls_too(tmp_path):
+    """A dry run's scripted calls log too: one line per call naming the
+    lens, the settled cost the scripted model's own known per-turn price
+    — and nothing in the token or provider fields, which the scripted
+    model never reports. The lines' costs sum to the run file's
+    `cost_usd`, the same accounting the live run reconciles."""
+    usage_log = tmp_path / "usage" / "calls.jsonl"
+    run_file = tmp_path / "runs" / "sample-1.json"
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path / "state"),
+        "eval-run",
+        "--fixture",
+        str(FIXTURE),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(run_file),
+        "--usage-log",
+        str(usage_log),
+    )
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    lines = [json.loads(line) for line in usage_log.read_text("utf-8").splitlines()]
+    assert lines, "the scripted lens made calls the log missed"
+    # The lens's calls, and the controller's merge call the findings'
+    # review runs after the lenses settle: every settled call the run
+    # booked has a line.
+    assert {line["lens"] for line in lines} == {
+        "tracing-correctness-and-invariants",
+        "merge",
+    }
+    assert all(line["cost_usd"] == 0.01 for line in lines)
+    assert all(line["attempt"] == 0 for line in lines if line["lens"] == "merge")
+    assert all(line["prompt_tokens"] is None for line in lines)
+    assert all(line["provider"] is None for line in lines)
+    assert all("off_route" not in line for line in lines)
+    runs = load_runs(run_file.parent)
+    (record,) = runs
+    assert record.cost_usd == sum(line["cost_usd"] for line in lines)
+
+
+def test_the_usage_sink_does_not_outlive_its_run(tmp_path):
+    """`eval-run --usage-log`'s sink is cleared when the run returns: a
+    later command in the same process -- here a second eval run that
+    asked for no log -- must write nothing into the earlier run's file,
+    or the two runs' calls are indistinguishable in one log."""
+    first_log = tmp_path / "first" / "calls.jsonl"
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path / "state-first"),
+        "eval-run",
+        "--fixture",
+        str(FIXTURE),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+        "--out",
+        str(tmp_path / "first-draft.md"),
+        "--usage-log",
+        str(first_log),
+    )
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    first_run_lines = first_log.read_text(encoding="utf-8")
+    assert first_run_lines, "the first run's calls missed its own log"
+    # A later run in the same process, asked for no log of its own.
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path / "state-second"),
+        "eval-run",
+        "--fixture",
+        str(FIXTURE),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+        "--out",
+        str(tmp_path / "second-draft.md"),
+    )
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    assert first_log.read_text(encoding="utf-8") == first_run_lines
+
 def test_eval_lenses_owners_reads_the_parity_key():
     event = PrEvent("brandondees/code-quality-atlas", 640, "a" * 40)
     # The owner set is derived from the key, not hardcoded here: the same

@@ -1061,6 +1061,43 @@ result, as the model saw it
 call (the pooled lenses' lines interleave in one file), so a diagnosis
 reads what happened instead of inferring it from statuses.
 
+`--usage-log PATH` logs every settled model call the review's own
+accounting booked, one JSON object
+per line: the lens that made it and the attempt it belongs to — or the
+controller call's own label (`merge`, `carry`, `decision`) with attempt
+0 for a call outside the lens loop — the
+seconds the call took, and the cost the settle committed (`cost_usd` —
+the reported cost when the response priced, the reservation when it was
+served but priced nothing, $0 when the provider refused or nothing was
+served; a written-but-unanswered request's kept reservation rides
+`held_usd` instead, booked as a hold, not a committed cost). The served
+response's own facts ride the same line — its token and cache counts and
+its model, provider and endpoint text — and are null on a call the
+adapter refused before its usage read. The lines' `cost_usd` values sum
+to the run file's `cost_usd`, so the per-lens cost table the validation
+report needs (cost, calls and seconds per lens) builds from the file
+alone; a picker-routed run's selection call is the one call outside
+that sum, seeded into the review's committed figure before the lenses
+run, and the parity runs drive fixed lens sets, where there is no
+picker call.
+
+The usage log is also where the off-route guard reports. A served
+response's provider text is untrusted; it reaches the check through the
+selected endpoint rows' own two spellings — the slug each row carries
+and the display name beside it — and must name an endpoint the route
+selected, which is the route's pin as far as the response can show it.
+A response that names no selected endpoint is marked `off_route` on its
+own line and named on stderr (the lens, the served text, the allowed
+slugs), and the run exits 6 after writing what it has; the kit reads any
+non-zero exit as a failed run. A display name several selected rows
+share passes when the rows it names are the route's: the response text
+does not say which regional endpoint served the call, so a
+same-provider different-region response is not detectable from it. A
+response that names no provider at all cannot be checked and is passed
+unmarked. The guard runs on the OpenRouter route only, and only when
+the run asked for the usage log; the live service's behavior and the
+product's own provider pinning are unchanged.
+
 Offline by default: a fixture run without `--allow-live-inference` uses
 the scripted or dry model and the in-memory runner, spending nothing.
 With it, the run calls the real provider against real Sprites over the

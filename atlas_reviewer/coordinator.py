@@ -109,6 +109,7 @@ from atlas_reviewer.bridge import Bridge, BridgeSecret, run_bridge
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
+from atlas_reviewer.call_facts import report_call
 from atlas_reviewer.committed_secrets import DiffSecrets, scan_diff
 from atlas_reviewer.dedupe import dedupe
 from atlas_reviewer.delta import (
@@ -2487,10 +2488,12 @@ def _decision_call(
         # The reservation is released (D92): the call was never sent, so
         # nothing was held in flight and nothing was billed.
         spend.settle_failure(worst, None)
+        report_call("decision", 0, 0.0, Decimal(0))
         raise DecisionCallRefused(
             "the review's deadline passed while the decision call "
             "reserved; the call was not sent"
         )
+    started = clock.monotonic()
     try:
         reply = traced_model.turn(request)
     except KeyRefusedError as exc:
@@ -2499,9 +2502,11 @@ def _decision_call(
         # re-runs lenses on a halted spend -- every one NOT RUN -- so the
         # review renders and posts as the error the cause names.
         spend.fail_and_halt(worst, None, exc.review_error)
+        report_call("decision", 0, clock.monotonic() - started, Decimal(0))
         raise
     except ByokRefusedError:
         spend.settle(worst, None)
+        report_call("decision", 0, clock.monotonic() - started, worst)
         spend.halt()
         raise
     except TransportError:
@@ -2509,6 +2514,7 @@ def _decision_call(
         # restored by D92's fix round): the reservation is kept, and it
         # is a hold, not a bill (D93).
         spend.hold(worst)
+        report_call("decision", 0, clock.monotonic() - started, Decimal(0), worst)
         raise
     except BoundaryError as exc:
         # The settle reads what the exception carries (D92's fix round):
@@ -2518,12 +2524,21 @@ def _decision_call(
         reported = exc.reported_cost
         if reported is not None and valid_cost(reported):
             spend.settle(worst, reported)
+            report_call("decision", 0, clock.monotonic() - started, reported)
         elif reported is not None:
             spend.settle(worst, None)
+            report_call("decision", 0, clock.monotonic() - started, worst)
         else:
             spend.settle_failure(worst, None)
+            report_call("decision", 0, clock.monotonic() - started, Decimal(0))
         raise
     spend.settle(worst, reply.cost_usd)
+    report_call(
+        "decision",
+        0,
+        clock.monotonic() - started,
+        reply.cost_usd if valid_cost(reply.cost_usd) else worst,
+    )
     if not isinstance(reply, FinalReply):
         raise ContractError("the decision reply was a tool call, and the turn has none")
     return parse_decision_reply(
@@ -2702,6 +2717,7 @@ def _reserved_turn(
     *,
     fit: bool,
     what: str,
+    usage_lens: str,
 ) -> FinalReply:
     """One bounded controller-level call -- the carry-forward's, the
     merge call's -- sent and settled exactly as a lens turn is: the wall
@@ -2711,7 +2727,9 @@ def _reserved_turn(
     check. Raises `BoundedCallRefused` when the review's own limits
     refused the call before it was sent; every other failure re-raises
     after its settle, so the caller's fallback can name what happened
-    while the spend stays honest."""
+    while the spend stays honest. Each settled call is reported to the
+    eval run's usage sink under `usage_lens`, when one is installed, so
+    the run's log carries the controller's calls beside the lenses'."""
     if clock.monotonic() >= deadline:
         raise BoundedCallRefused(
             f"the review's deadline passed before {what} could run"
@@ -2728,9 +2746,11 @@ def _reserved_turn(
         # released (D92): the call was never sent, so nothing was held
         # in flight and nothing was billed.
         spend.settle_failure(worst, None)
+        report_call(usage_lens, 0, 0.0, Decimal(0))
         raise BoundedCallRefused(
             f"the review's deadline passed while {what} reserved; the call was not sent"
         )
+    started = clock.monotonic()
     try:
         reply = model.turn(request)
     except KeyRefusedError as exc:
@@ -2739,9 +2759,11 @@ def _reserved_turn(
         # its own default, and the finalized review carries the cause as
         # its review error.
         spend.fail_and_halt(worst, None, exc.review_error)
+        report_call(usage_lens, 0, clock.monotonic() - started, Decimal(0))
         raise
     except ByokRefusedError:
         spend.settle(worst, None)
+        report_call(usage_lens, 0, clock.monotonic() - started, worst)
         spend.halt()
         raise
     except TransportError:
@@ -2749,6 +2771,7 @@ def _reserved_turn(
         # restored by D92's fix round): the reservation is kept, and it
         # is a hold, not a bill (D93).
         spend.hold(worst)
+        report_call(usage_lens, 0, clock.monotonic() - started, Decimal(0), worst)
         raise
     except BoundaryError as exc:
         # The settle reads what the exception carries (D92's fix round):
@@ -2758,12 +2781,21 @@ def _reserved_turn(
         reported = exc.reported_cost
         if reported is not None and valid_cost(reported):
             spend.settle(worst, reported)
+            report_call(usage_lens, 0, clock.monotonic() - started, reported)
         elif reported is not None:
             spend.settle(worst, None)
+            report_call(usage_lens, 0, clock.monotonic() - started, worst)
         else:
             spend.settle_failure(worst, None)
+            report_call(usage_lens, 0, clock.monotonic() - started, Decimal(0))
         raise
     spend.settle(worst, reply.cost_usd)
+    report_call(
+        usage_lens,
+        0,
+        clock.monotonic() - started,
+        reply.cost_usd if valid_cost(reply.cost_usd) else worst,
+    )
     if not isinstance(reply, FinalReply):
         raise ContractError(
             f"the {what}'s reply was a tool call, and the turn has none"
@@ -2836,6 +2868,7 @@ def _carry_call(
             deadline,
             fit=False,
             what="the carry-forward",
+            usage_lens="carry",
         )
     except BoundedCallRefused as exc:
         raise CarryCallRefused(str(exc)) from None
@@ -3020,6 +3053,7 @@ def _with_merge(
             deadline,
             fit=False,
             what="the merge call",
+            usage_lens="merge",
         )
     except BoundedCallRefused as exc:
         return _merge_not_applied(review, spend, str(exc))

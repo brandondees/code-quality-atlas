@@ -55,10 +55,12 @@ from opentelemetry.trace import Status, StatusCode, Tracer
 from atlas_reviewer.bridge import Bridge, BridgeResult
 from atlas_reviewer.bridge import Status as ToolStatus
 from atlas_reviewer.call_facts import (
+    note_call,
     take_call,
     take_call_retries,
     take_nudge,
     take_timeout_retries,
+    usage_sink,
 )
 from atlas_reviewer.lens_loop import (
     FinalReply,
@@ -463,11 +465,19 @@ class _TracedModel:
                 call_retries = take_call_retries()
                 self._reservation = None
                 self._bound_note = ""
+                facts = take_call()
                 _model_attributes(
-                    note, self._model, request, reply, take_call(),
+                    note, self._model, request, reply, facts,
                     self._owner._clock() - start, caught, self._owner._bodies,
                     reservation, bound_note, nudge, retries, call_retries,
                 )  # fmt: skip
+                if usage_sink() is not None and facts is not None:
+                    # The span has read the facts; the eval run's usage
+                    # sink takes them from its settle sites (call_facts'
+                    # report_call). No sink is the production default, so
+                    # the facts still die with the span and a later call
+                    # cannot inherit them.
+                    note_call(facts)
         return reply
 
 
