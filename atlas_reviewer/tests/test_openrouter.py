@@ -2307,6 +2307,48 @@ def test_a_null_prompt_ceiling_does_not_erase_a_tighter_row():
     assert terms.prompt_limit_tags == "deepinfra/bf16"
 
 
+def test_the_prompt_ceiling_label_names_the_tightest_row_even_when_listed_first():
+    """One null ceiling, then 800, then the tighter 500. The label is still 500's.
+
+    Sibling of test_a_null_prompt_ceiling_does_not_erase_a_tighter_row above,
+    with the two ceiling-bearing rows swapped. That test's row order (null,
+    500, 800) leaves the smallest ceiling as also the first ceiling-bearing
+    row, so a label built from "the first row with any ceiling" instead of
+    "the row(s) at the ceiling value" would pass it by coincidence. This
+    order separates the two.
+    """
+
+    def row(tag, cap):
+        return with_terms(
+            {
+                "model_id": MODEL_ID,
+                "tag": tag,
+                "safety_retention": False,
+                "supported_parameters": ["max_tokens"],
+                "max_prompt_tokens": cap,
+            }
+        )
+
+    payload = {
+        "data": [
+            row("deepinfra/bf16/flex", None),
+            row("deepinfra", 800),
+            row("deepinfra/bf16", 500),
+        ]
+    }
+    fake = OpenRouterFake(reply(completion()), zdr=reply(payload))
+    adapter = OpenRouterProvider(
+        fake,
+        KEY,
+        providers=("deepinfra/bf16/flex", "deepinfra", "deepinfra/bf16"),
+    )
+    adapter.preflight()
+    adapter.complete(SMALL)
+    terms, _selected = adapter.load_terms()
+    assert terms.max_prompt_tokens == 500
+    assert terms.prompt_limit_tags == "deepinfra/bf16"
+
+
 @pytest.mark.parametrize("bad", [0, "x"])
 def test_a_bad_max_prompt_tokens_is_still_refused(bad):
     rows = zdr_payload(providers=("amazon-bedrock",))
