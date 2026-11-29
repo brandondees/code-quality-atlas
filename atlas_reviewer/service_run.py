@@ -388,7 +388,9 @@ def review_cost(report: ReviewReport) -> tuple[int, str, str] | None:
 
 @dataclass(frozen=True)
 class ReviewReport:
-    """What the posted comment lists, taken from the draft the CLI wrote."""
+    """What a posted review lists, taken from the draft the CLI wrote.
+    Posting is not guaranteed: a caller with no publisher only records
+    the draft and sends nothing to GitHub."""
 
     lenses_run: tuple[str, ...]
     lenses_not_run: tuple[str, ...]
