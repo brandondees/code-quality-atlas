@@ -1757,14 +1757,17 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.headers.get("Content-Length")
         if raw is None or not raw.isascii() or not raw.isdigit():
             self._send(411, b"length required\n")
+            self.server.log("atlas-reviewer: http 411 POST /webhook length required")
             return
         # Longer than the decimal length of the body cap. Reject before int().
         if len(raw) > len(str(self.server.config.max_body_bytes)):
             self._send(413, b"body too large\n")
+            self.server.log("atlas-reviewer: http 413 POST /webhook body too large")
             return
         length = int(raw)
         if length > self.server.config.max_body_bytes:
             self._send(413, b"body too large\n")
+            self.server.log("atlas-reviewer: http 413 POST /webhook body too large")
             return
 
         # arm() narrows the socket timeout to the body budget. The

@@ -372,7 +372,8 @@ def test_a_running_job_is_queued_again_after_a_restart(tmp_path):
 def test_health_and_the_socket_refuse_a_bad_signature(tmp_path):
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
-    server = ReviewServer(config, board, lambda line: None)
+    log_lines: list[str] = []
+    server = ReviewServer(config, board, log_lines.append)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     host, port = server.server_address
@@ -428,6 +429,11 @@ def test_health_and_the_socket_refuse_a_bad_signature(tmp_path):
         thread.join(timeout=2)
         server.server_close()
     assert board.states() == ((SHA_A, JobState.QUEUED),)
+    # The 411 (missing/invalid Content-Length) and 413 (body too large)
+    # early returns must write to the result log like every other path
+    # in the handler (401, 202, 429, 503, 408) does.
+    assert any("411" in line for line in log_lines)
+    assert any("413" in line for line in log_lines)
 
 
 def test_a_post_is_not_retried_immediately_or_without_a_budget(tmp_path):
