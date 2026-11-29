@@ -346,6 +346,12 @@ class AgenticReview:
     selection_note: str = ""
     not_picked: tuple[tuple[str, str], ...] = ()
     """Picked names that did not run, with why."""
+    planned_lenses: tuple[str, ...] = ()
+    """The lens plan's loaded names, in plan order: the set this review
+    was planned to run, whatever each lens then settled at. The eval
+    driver's run file reads its `lenses_planned` from here; the picker's
+    own refusals, which stop the review before any plan, leave it
+    empty."""
     context_omissions: tuple[Omission, ...] = ()
     other_pull_requests: int = 0
     trace_id: str = ""

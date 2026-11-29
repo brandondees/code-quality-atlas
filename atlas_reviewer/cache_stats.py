@@ -70,6 +70,13 @@ class CacheSession:
         return sum(1 for _ in _missed_pairs(self.turns))
 
     @property
+    def cache_read_tokens(self) -> int:
+        """The sum of the reported cache-read counts. Unreported reads
+        add nothing, so this is a floor, the same rule
+        `cache_write_tokens` reads by."""
+        return sum(turn.cached_tokens or 0 for turn in self.turns)
+
+    @property
     def cache_write_tokens(self) -> int:
         """The sum of the reported cache-write counts. Unreported writes
         add nothing, so this is a floor."""

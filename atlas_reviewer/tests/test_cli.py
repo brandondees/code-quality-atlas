@@ -3541,6 +3541,14 @@ def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     # lands in the run file with the fields the grader matches.
     assert record.lenses_run == ("tracing-correctness-and-invariants",)
     assert record.lenses_not_run == () and record.lenses_failed == ()
+    # The comparison fields the gate's report reads: this run planned one
+    # lens and it ran clean; the scripted model reports no cache counts,
+    # so the cache fields stay null rather than claim a zero.
+    assert record.lenses_planned == 1
+    assert record.lenses_clean == 1
+    assert record.cache_read_tokens is None
+    assert record.cache_write_tokens is None
+    assert record.previous_turn_misses is None
     (mapped,) = record.findings
     assert mapped.severity == "blocker"
     assert mapped.path == "calc.py"
@@ -3584,6 +3592,123 @@ def test_eval_run_logs_the_tool_results_it_served(tmp_path):
     for line in tool_log.read_text(encoding="utf-8").splitlines():
         entry = json.loads(line)
         assert set(entry) == {"lens", "tool", "status", "text"}
+
+
+def test_eval_run_live_fills_the_run_files_cache_fields(tmp_path, monkeypatch):
+    """The run file's cache comparison fields are the run's own cache
+    sessions' totals, and its cost is the settled spend: the fake
+    transport's known usage, read through the real `OpenRouterLensModel`,
+    lands in the run file the loader accepts (the validation run's
+    still-broken item 1). Offline: the transport, GitHub and Sprites are
+    fakes; no model key is real and no network call is made."""
+    from contextlib import ExitStack
+
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import MODEL_ID, OpenRouterFake, reply
+
+    def usage(prompt, cached, written):
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": 5,
+            "cost": 0.01,
+            "is_byok": False,
+            "prompt_tokens_details": {
+                "cached_tokens": cached,
+                "cache_write_tokens": written,
+            },
+        }
+
+    def tool_turn(prompt, cached, written):
+        return reply(
+            {
+                "model": MODEL_ID,
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "diff_file",
+                                        "arguments": json.dumps(
+                                            {"path": "calc.py", "offset": 0}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": usage(prompt, cached, written),
+            }
+        )
+
+    # Two turns for the one lens: the second turn reports the first
+    # turn's whole prompt as cached, so the session is a cache hit
+    # throughout, and its read is the first turn's prompt size.
+    fake = OpenRouterFake(tool_turn(2_000, 0, 2_000), tool_turn(4_001, 2_000, 0))
+    state = tmp_path / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    run_file = tmp_path / "runs" / "sample-1.json"
+    with ExitStack() as claims:
+        tasks = claims.enter_context(LocalTasks(state / "tasks.sock"))
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "--state-dir",
+                str(state),
+                "eval-run",
+                "--fixture",
+                str(FIXTURE),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--max-calls",
+                "8",
+                "--max-turns",
+                "2",
+                "--reservation-usd",
+                "5.00",
+                "--provider",
+                "openrouter",
+                "--allow-live-inference",
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(run_file),
+            ],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+            out=out,
+            err=err,
+            sprites_factory=lambda _env: LocalSprites(),
+            openrouter_factory=lambda key, limits: OpenRouterProvider(
+                fake, key, limits=limits
+            ),
+        )  # fmt: skip
+    # The turn cap cuts the attempt, so the review is incomplete and its
+    # one planned lens did not run clean.
+    assert code == cli.EXIT_INCOMPLETE, err.getvalue()
+    runs = load_runs(run_file.parent)
+    (record,) = runs
+    assert record.lenses_planned == 1
+    assert record.lenses_clean == 0
+    # The fake's known usage: both turns' reads sum to the second turn's
+    # reported cache read, the writes to the first turn's reported write,
+    # and the settled cost to the two responses' reported cost.
+    assert record.cache_read_tokens == 2_000
+    assert record.cache_write_tokens == 2_000
+    assert record.previous_turn_misses == 0
+    assert record.cost_usd == 0.02
 
 
 def test_eval_lenses_owners_reads_the_parity_key():

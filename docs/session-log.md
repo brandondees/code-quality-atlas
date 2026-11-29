@@ -7062,3 +7062,23 @@ runner image is the platform's (no create-from-image parameter), its
 `zip` presence is unverified without a live Sprite, and the one lever
 if ever wanted is the repo's own setup spec in the default-branch
 `REVIEW.md`.
+
+## 2026-11-29 — `eval-run`'s run file carries the parity report's comparison fields
+
+The validation run's stage-0 report ("Still broken", item 1) read the
+run file's five comparison fields as null where the parity loader's
+schema already defines them, so the per-run table the Sonnet-versus-Haiku
+gate reads had to be filled by hand. The driver now fills them from the
+completed review and the live adapters' cache sessions: `lenses_planned`
+is the lens plan's loaded names' count (`AgenticReview` carries the plan
+it ran), `lenses_clean` counts the planned lenses at least one of whose
+entries ran clean — D76's supersession rule, the same predicate
+`_uncovered_lens` reads from the clean side — and the cache fields are
+the sessions' own totals, with `previous_turn_misses` straight from
+`CacheSession.misses` and a new `cache_read_tokens` session property
+sitting beside the existing write figure (every turn's reported read,
+not only the opening turns'; a floor where a count went unreported). A
+run whose models reported no cache sessions — the scripted and dry
+models record none — leaves the cache fields null: nothing reported is
+not a reported zero. `false_positive_majors` stays null on purpose;
+that judgment is the kit's against the key.
