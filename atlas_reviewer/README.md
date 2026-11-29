@@ -314,6 +314,23 @@ review. The event stays COMMENT; the idempotency key and the marker are
 unchanged; and a held finding -- below the severity floor -- is not in
 this post in any form.
 
+**No repeats, and no thread the service resolves.** Before the inline
+comments are built, the poster reads the pull request's existing review
+comments: an inline comment the service's own bot has already posted
+over the same path, side and lines is skipped, and its finding stays in
+the summary body marked as already raised -- a person's comment and
+another bot's never suppress anything. The same post also reads the
+pull request's review threads and **reports** the bot's own ones GitHub
+marks outdated, that no human has replied to, and that no finding of
+this review still covers -- the lines go to the service log and the
+run's draft -- and resolves nothing: resolving a conversation is, per
+GitHub's own documentation, for whoever opened the pull request or has
+write access to the repository, and over the API it is the GraphQL
+`resolveReviewThread` mutation, which an App installation token holding
+only `pull_requests: write` is refused; whether this App should ever
+resolve threads is an open question for the owner (D99), and no resolve
+code ships.
+
 ### A push that lands mid-review (#702, D79)
 
 When a newer head arrives while a review of the previous head is still
@@ -2976,6 +2993,7 @@ D41 records the 2026-11-12 probe that did.
 | `lens_contract.py` | a lens's final reply under the finding contract, parsed strictly into typed findings (`parse_reply`); a finding whose severity is unknown is dropped and named with its raw severity, cut to 80 characters (the draft quotes and scrubs it, and the review cannot approve); any other problem refuses the whole reply, and a refusal never echoes model text | no |
 | `quotes.py` | check each finding's quoted evidence against the head file at the cited lines (the span is the quote's line count, with the ±`quote_tolerance`-line window D64 adds), or the diff's removed lines (`check_quote`) | no |
 | `inline.py` | the inline review-comment position a verified finding anchors to (issue #889): the diff's hunks parsed once into typed per-side ranges, and the quote re-located in them (the checker's own matching and decision order) into a path, side and line span -- or a named refusal that leaves the finding in the summary body | no |
+| `threads.py` | the pull request's existing review comments and review threads, parsed at the boundary into typed values, for the inline comments' own hygiene (issue #889): the bot's own overlapping prior comment that suppresses a repeat, and the stale-thread report's lines -- report-only, resolving nothing | no |
 | `reassess.py` | the reused settled lens's D73 re-assessment: the evidence-snapshot digest (`snapshot_digest`), the one bounded no-tools call's prompts and reply shape (`reassess_system`, `reassess_turn`, `parse_reassess_reply`, `judge`), and the effective result composed from the settled outcome plus the recorded re-assessments (`effective_outcome`) | no |
 | `synthesis.py` | the per-review merge/verify call (the plan's step 7, issues #822 and #823): one bounded, tool-less call over the deduped findings, the review's context and the prior rounds; the reply's clusters and downgrade/drop dispositions validated (`parse_merge_reply`) and reconciled against the findings the controller holds (`reconcile`) — a cluster's strongest finding represents it with every lens attribution, and a downgrade or drop stays an annotation the verdict is never lowered by; a reply that does not reconcile, and a call the review's limits refuse, fail the review closed (REVIEW INCOMPLETE) with the cause named | no |
 | `attestation.py` | lens-body delivery and acknowledgement checks, attempt outcomes and lens states, the append-only attempt ledger (`AttemptLedger`), the retry-once policy (`next_step`) and the verified-findings merge a settle carries (#691, reused by D64's in-session quote repair) | writes the ledger file |

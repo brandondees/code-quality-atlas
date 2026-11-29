@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: MIT
+"""The review comments already on a pull request, read for the inline
+comments' own hygiene (issue #889, D99): what the service's own bot has
+already said on the lines, and what GitHub marks outdated. Pure.
+
+Two reads feed it, each parsed at the boundary here: the REST list of
+the pull request's review comments (the shapes the REST reference
+documents for "List review comments on a pull request") and the GraphQL
+`reviewThreads` page (the schema's `PullRequestReviewThread`: `id`,
+`isOutdated`, `isResolved`, `path`, `line`, `startLine`, and the
+thread's `comments` with each author's `login` and `__typename`). The
+dedupe is the first read's job: a new inline comment is skipped when a
+prior comment by the service's own bot login already covers an
+overlapping line range on the same path and side. The finding is not
+lost -- it stays in the summary body, marked as already raised -- and
+nothing but the bot's own comments ever suppresses: a person's comment
+and another bot's never do, so a conversation cannot be silenced by
+anything we did not write.
+
+The stale-thread report is the second read's job, and it is
+report-only: the bot's own threads GitHub marks outdated, that no human
+has replied to, and that no finding of this review still covers, are
+reported -- the run's draft and the service log carry the lines -- and
+nothing is resolved. Resolving a conversation is, per GitHub's own
+documentation, for whoever opened the pull request or has write access
+to the repository (docs.github.com, "Commenting on a pull request",
+Resolving conversations); over the API it is the GraphQL
+`resolveReviewThread` mutation, and an App installation token holding
+`pull_requests: write` with only `contents: read` is refused -- the
+posting token asks for `pull_requests: write` and nothing else, so
+whether this App should ever resolve threads is an open question for the
+owner, and this module resolves nothing."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from atlas_reviewer.inline import InlinePosition
+from atlas_reviewer.ports import BoundaryError, Json
+
+THREADS_QUERY = """\
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isOutdated
+          isResolved
+          path
+          line
+          startLine
+          comments(first: 100) {
+            nodes {
+              author { login __typename }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+"""The one read the stale-thread report rests on: the pull request's
+review threads, their outdated and resolved flags, where each sits, and
+who authored each comment. It is a read; the mutation that would resolve
+a thread ships nowhere."""
+
+
+@dataclass(frozen=True)
+class ExistingComment:
+    """One review comment as the REST list serves it, typed: the id, the
+    author's login and whether GitHub types it a Bot, the file and diff
+    side it anchors to, the inclusive line range, and the comment it
+    replies to when it is a reply."""
+
+    id: int
+    login: str
+    bot: bool
+    path: str
+    side: str
+    start: int
+    end: int
+    reply_to: int | None
+
+
+def parse_comments(items: Iterable[Json]) -> tuple[ExistingComment, ...]:
+    """The REST review-comment list, typed. An entry the service cannot
+    read -- not an object, no id, no path, no `line` (a file-level
+    comment has none), an unknown side, or no readable author -- is left
+    out: a comment with no line range to overlap, or with no author this
+    service can attribute, never suppresses a new comment."""
+    parsed: list[ExistingComment] = []
+    for item in items:
+        comment = _comment(item)
+        if comment is not None:
+            parsed.append(comment)
+    return tuple(parsed)
+
+
+def _comment(item: Any) -> ExistingComment | None:
+    if not isinstance(item, dict):
+        return None
+    identifier = item.get("id")
+    path, side = item.get("path"), item.get("side")
+    line, start_line = item.get("line"), item.get("start_line")
+    user = item.get("user")
+    if (
+        isinstance(identifier, bool)
+        or not isinstance(identifier, int)
+        or not isinstance(path, str)
+        or not path
+        or side not in ("LEFT", "RIGHT")
+        or isinstance(line, bool)
+        or not isinstance(line, int)
+        or not isinstance(user, dict)
+    ):
+        return None
+    login, user_type = user.get("login"), user.get("type")
+    if not isinstance(login, str) or not login:
+        return None
+    start = (
+        line
+        if not isinstance(start_line, int) or isinstance(start_line, bool)
+        else start_line
+    )
+    reply_to = item.get("in_reply_to_id")
+    return ExistingComment(
+        identifier,
+        login,
+        user_type == "Bot",
+        path,
+        side,
+        start,
+        line,
+        reply_to
+        if isinstance(reply_to, int) and not isinstance(reply_to, bool)
+        else None,
+    )
+
+
+def covering(
+    position: InlinePosition,
+    prior: Sequence[ExistingComment],
+    bot_login: str,
+) -> ExistingComment | None:
+    """The service's own bot comment that already covers the position --
+    same path, same side, an overlapping inclusive range -- or None. The
+    bot's replies count: a thread the bot continued still covers its
+    lines. Any other author's comment never does."""
+    return next(
+        (
+            comment
+            for comment in prior
+            if comment.login == bot_login
+            and comment.bot
+            and comment.path == position.path
+            and comment.side == position.side.value
+            and comment.start <= position.end
+            and position.start <= comment.end
+        ),
+        None,
+    )
+
+
+@dataclass(frozen=True)
+class ThreadComment:
+    """One comment's authorship inside a thread: the login when GitHub
+    names one, and whether the schema types that author a Bot. A None
+    login is an author the thread does not name (a deleted user's
+    comment), and no report may treat it as anything."""
+
+    login: str | None
+    bot: bool
+
+
+@dataclass(frozen=True)
+class ReviewThread:
+    """One review thread as the GraphQL page serves it: the node id a
+    resolver would need, where it sits (path, inclusive line range --
+    `startLine` is null on a one-line thread), whether GitHub marks it
+    resolved or outdated, and its comments in thread order, the root
+    first and the replies after."""
+
+    id: str
+    path: str
+    start: int | None
+    end: int | None
+    resolved: bool
+    outdated: bool
+    comments: tuple[ThreadComment, ...]
+
+
+def parse_threads(page: Json) -> tuple[ReviewThread, ...]:
+    """One GraphQL page's `reviewThreads.nodes`, typed. A node the
+    service cannot read -- no id, no path, no comments array, a flag
+    that is not a boolean -- is left out: the report only ever names the
+    bot's own threads, and a thread this service cannot attribute is
+    never one of those."""
+    nodes = page.get("nodes") if isinstance(page, dict) else None
+    if not isinstance(nodes, list):
+        return ()
+    parsed: list[ReviewThread] = []
+    for node in nodes:
+        thread = _thread(node)
+        if thread is not None:
+            parsed.append(thread)
+    return tuple(parsed)
+
+
+def _thread(node: Any) -> ReviewThread | None:
+    if not isinstance(node, dict):
+        return None
+    identifier, path = node.get("id"), node.get("path")
+    outdated, resolved = node.get("isOutdated"), node.get("isResolved")
+    if (
+        not isinstance(identifier, str)
+        or not identifier
+        or not isinstance(path, str)
+        or not path
+        or not isinstance(outdated, bool)
+        or not isinstance(resolved, bool)
+    ):
+        return None
+    end = _line_number(node.get("line"))
+    start = _line_number(node.get("startLine"))
+    if start is not None and (end is None or start > end):
+        start = None
+    comments = node.get("comments")
+    entries = comments.get("nodes") if isinstance(comments, dict) else None
+    if not isinstance(entries, list):
+        return None
+    return ReviewThread(
+        identifier,
+        path,
+        start,
+        end,
+        resolved,
+        outdated,
+        tuple(_author(entry) for entry in entries),
+    )
+
+
+def _line_number(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _author(entry: Any) -> ThreadComment:
+    author = entry.get("author") if isinstance(entry, dict) else None
+    if not isinstance(author, dict):
+        return ThreadComment(None, False)
+    login = author.get("login")
+    return ThreadComment(
+        login if isinstance(login, str) and login else None,
+        author.get("__typename") == "Bot",
+    )
+
+
+def stale_threads(
+    threads: Sequence[ReviewThread],
+    bot_login: str,
+    placed: Sequence[InlinePosition],
+) -> tuple[str, ...]:
+    """The stale-thread report's lines: the bot's own threads GitHub
+    marks outdated, that no human has replied to, and that no finding of
+    this review still covers. One line per thread, named so a person can
+    find and resolve it themselves; the report resolves nothing (D99's
+    report-only first step).
+
+    A reply the thread does not attribute to a Bot counts as a human
+    reply -- "no human reply" is the report's own condition, and an
+    author the thread does not name is not known to be no human."""
+    lines: list[str] = []
+    for thread in threads:
+        if not thread.outdated or thread.resolved:
+            continue
+        root = thread.comments[0] if thread.comments else None
+        if root is None or not root.bot or root.login != bot_login:
+            continue
+        if any(reply.login is None or not reply.bot for reply in thread.comments[1:]):
+            continue
+        if any(_overlaps(thread, position) for position in placed):
+            continue
+        lines.append(_line(thread))
+    return tuple(lines)
+
+
+def _overlaps(thread: ReviewThread, position: InlinePosition) -> bool:
+    """Whether a current finding still covers the thread's lines: the
+    same path and an intersecting range, either side -- a finding on the
+    diff's other side of the same lines still speaks to the thread's
+    subject, and the report would rather stay quiet than call a covered
+    thread stale."""
+    if thread.path != position.path or thread.end is None:
+        return False
+    start = thread.start if thread.start is not None else thread.end
+    return start <= position.end and position.start <= thread.end
+
+
+def _line(thread: ReviewThread) -> str:
+    start = thread.start if thread.start is not None else thread.end
+    span = (
+        ""
+        if thread.end is None or start is None
+        else str(thread.end)
+        if start == thread.end
+        else f"{start}-{thread.end}"
+    )
+    where = f"`{thread.path}:{span}`" if span else f"`{thread.path}`"
+    return (
+        f"{where} -- the service's own review thread, GitHub marks it "
+        "outdated, no human has replied, and no finding of this review "
+        f"still covers it (thread {thread.id})"
+    )
+
+
+def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
+    """One GraphQL response, parsed: the page's threads and the cursor to
+    the next page, None when the response says there is none. A response
+    carrying `errors`, or one whose shape the service cannot read, is a
+    `BoundaryError` -- a read that says nothing is treated as a read that
+    did not happen, never as an empty thread list."""
+    if not isinstance(data, dict):
+        raise BoundaryError("GitHub GraphQL returned non-JSON")
+    if data.get("errors"):
+        raise BoundaryError("GitHub GraphQL returned errors")
+    payload = data.get("data")
+    pull = (
+        payload.get("repository", {}).get("pullRequest")
+        if isinstance(payload, dict)
+        else None
+    )
+    if not isinstance(pull, dict):
+        raise BoundaryError("GitHub GraphQL response has no pull request")
+    page = pull.get("reviewThreads")
+    if not isinstance(page, dict):
+        raise BoundaryError("GitHub GraphQL response has no reviewThreads page")
+    info = page.get("pageInfo")
+    cursor = None
+    if isinstance(info, dict) and info.get("hasNextPage") is True:
+        end = info.get("endCursor")
+        if not isinstance(end, str):
+            raise BoundaryError("GitHub GraphQL page names no end cursor")
+        cursor = end
+    return parse_threads(page), cursor

@@ -201,18 +201,21 @@ Runner = Callable[[PrEvent, threading.Event], ReviewRun]
 class PostPublisher(Protocol):
     """A publisher ``serve`` may hand the optional post-config source to:
     the poster's own ``post``, whose third parameter is optional and read
-    after the poster's own dedupe checks. The protocol names the contract
-    the wrapper relies on, so passing a strict two-argument publisher
-    together with a ``post_config_fetcher`` is a type error at the
-    ``serve`` call site, not a ``TypeError`` on every post (r1 review of
-    #770, Nit 2). A publisher used without a fetcher is never called with
-    the third argument, so the plain ``Publisher`` shape keeps working."""
+    after the poster's own dedupe checks, and whose fourth carries the
+    stale-thread report's log sink (issue #889). The protocol names the
+    contract the wrapper relies on, so passing a strict two-argument
+    publisher together with a ``post_config_fetcher`` is a type error at
+    the ``serve`` call site, not a ``TypeError`` on every post (r1 review
+    of #770, Nit 2). A publisher used without a fetcher is never called
+    with the third argument, so the plain ``Publisher`` shape keeps
+    working."""
 
     def __call__(
         self,
         event: PrEvent,
         report: ReviewReport,
         post_config: PostConfigSource | None = ...,
+        stale_report: Callable[[Sequence[str]], None] | None = ...,
     ) -> bool | None: ...
 
 
@@ -2564,6 +2567,27 @@ def _post_config_source(
     return read
 
 
+def _stale_sink(
+    telemetry: Telemetry | None, event: PrEvent
+) -> Callable[[Sequence[str]], None] | None:
+    """The stale-thread report's log destination: one telemetry event per
+    post that found any, the report's lines as one field. A deployment
+    without telemetry reports nowhere -- the draft append is the
+    poster's own and does not need this."""
+
+    if telemetry is None:
+        return None
+
+    def report(lines: Sequence[str]) -> None:
+        telemetry.record(
+            "service",
+            "stale review threads",
+            {**_fields(event), "threads": " | ".join(lines)},
+        )
+
+    return report
+
+
 def _post_config_publisher(
     publisher: PostPublisher | None,
     fetcher: PostConfigFetcher | None,
@@ -2571,18 +2595,24 @@ def _post_config_publisher(
 ) -> Publisher | None:
     """The publisher wrapped to resolve the repo's post configuration for
     each post (config slice S3, D84) and hand it to the poster as a lazy
-    source. A publisher or a fetcher that is None passes through
-    unchanged: a deployment that posts nothing needs no config, and one
-    without the App credentials posts the default -- the boot log names
-    the lost read. The publisher this wraps must accept the optional
-    post-config source (`PostPublisher`) -- the type system pins that at
-    the ``serve`` call site, because the wrapper calls it with three
+    source, and to carry the stale-thread report's log sink (issue #889).
+    A publisher or a fetcher that is None passes through unchanged: a
+    deployment that posts nothing needs no config, and one without the
+    App credentials posts the default -- the boot log names the lost
+    read. The publisher this wraps must accept the optional post-config
+    source and sink (`PostPublisher`) -- the type system pins that at the
+    ``serve`` call site, because the wrapper calls it with four
     arguments."""
     if publisher is None or fetcher is None:
         return publisher
 
     def posted(event: PrEvent, report: ReviewReport) -> bool | None:
-        return publisher(event, report, _post_config_source(fetcher, event, telemetry))
+        return publisher(
+            event,
+            report,
+            _post_config_source(fetcher, event, telemetry),
+            _stale_sink(telemetry, event),
+        )
 
     return posted
 
