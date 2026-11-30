@@ -229,6 +229,12 @@ jobs:
               - "fly.toml"
               - ".dockerignore"
               - ".gitignore"
+              # The export-ignore rules the repo-tarball size guard
+              # (tests/test_repo_tarball_archive_under_cap.py) enforces come
+              # from this file's own committed content -- a `.gitattributes`-
+              # only PR must still run the `tests` step so the guard re-checks
+              # the archive it just changed.
+              - ".gitattributes"
               - "*.py"
               - "pyproject.toml"
               - ".python-version"
