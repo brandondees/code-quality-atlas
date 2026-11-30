@@ -7122,3 +7122,42 @@ the boundary error, so the kit reads the run as failed. Two boundaries
 are stated rather than smoothed over: a display name several selected
 rows share cannot tell which regional endpoint served the call, and a
 response that names no provider at all cannot be checked.
+
+## 2026-11-30 — the eval fixtures' binaries leave GitHub's source archives (D100)
+
+The live reviewer service refused every review of this repo before any
+model call: `source tree refused: BASE is 35156619 bytes, over the
+9437184-byte upload cap`. D97's parity fixtures (2026-11-27) had landed
+six multi-megabyte binaries — the two `history.bundle`s and four source
+tarballs under `atlas_reviewer/fixtures/pr640/` and `pr661/` — and the
+tarball GitHub serves at `/tarball/{sha}` (what `bridge_staging.py`
+stages the reviewed trees from, against `MAX_TARBALL_BYTES` in
+`runner.py`) carries everything in the tree, so the whole repo's reviews
+died on the staging check with no diff-level signal anywhere.
+
+The fix is `.gitattributes` `export-ignore` on exactly those six files,
+scoped to the binaries rather than the directories: the fixtures' small
+text files (FIXTURE.md, the remarks, the job logs) stay in the archive a
+reviewer of this repo reads. `git archive HEAD` at main `fd2dc223`
+measured 35,170,242 bytes before the rule and 5,404,187 after — under
+the cap with headroom. Every reader of the fixtures was checked against
+the rule's reach before relying on it: `export-ignore` touches archives
+only, so CI's `actions/checkout` checkouts, the reviewer suite's
+committed-fixture reads (`test_snapshot.py`), `history_source.fixture_history`,
+`github_fixture.py`'s tarball serving, `eval-run`, the `snapshot-build`
+builder and the private-name guard's `git ls-files` scan all still see
+every file; the Docker image never carried them (`COPY
+atlas_reviewer/*.py` plus `fixtures/eval-references` only,
+`.dockerignore` excluding the rest); and the one reader that reads an
+archive — the live staging's tarball fetch — is the one the rule fixes.
+A new fixture's rebuild commands in its FIXTURE.md are unchanged: they
+run from a checkout.
+
+The regression guard is `tests/test_repo_tarball_archive_under_cap.py`:
+`git archive HEAD` must stay under `MAX_TARBALL_BYTES` (a future large
+fixture without its own export-ignore line fails the build with the cap
+and the rule file named), the six binaries must be absent from the
+archive, and `FIXTURE.md` must still be present — the narrowing asserted,
+not assumed. `.gitattributes` joined ci.yml's `python` paths-filter and
+the session-log gate's mechanical exclusions so an attributes-only PR
+still reruns the guard.

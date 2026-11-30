@@ -82,9 +82,7 @@ def test_the_fixture_binaries_are_export_ignored_and_the_text_stays():
     not to whole fixture directories a reviewer might want to read."""
     with tarfile.open(fileobj=io.BytesIO(_head_tarball())) as tar:
         members = tar.getnames()
-    present = [
-        name for name in _EXCLUDED_FIXTURE_BINARIES if name in members
-    ]
+    present = [name for name in _EXCLUDED_FIXTURE_BINARIES if name in members]
     assert not present, (
         f"{present} are in `git archive HEAD` -- .gitattributes' "
         "export-ignore lines for them are gone or no longer match, and the "
