@@ -104,9 +104,9 @@ wall refuses to start), and at pool 1, plans of 13 or more lenses
 exceed even 14,400 seconds — raise `ATLAS_POOL_SIZE` or lower
 `ATLAS_LENS_WALL_S` for those, and a configured `ATLAS_REVIEW_WALL_S`
 above that ceiling refuses to start, since no in-bounds deadline can
-cover it. A
-review the parent kills at the deadline posts nothing: the job fails,
-the failure is a telemetry event, and the child's own stop has already
+cover it. A review the parent kills at the deadline posts no review: the job fails,
+the failure is a telemetry event, the status layer (issue #910) names the
+deadline class on the pull request, and the child's own stop has already
 destroyed its Sprite. Flipping either
 setting on the running app is a separate, approved deploy step and is
 not part of the change that introduces them; this runbook only names
@@ -127,6 +127,18 @@ The App needs Pull requests set to read and write. The service's posting
 token asks for `pull_requests: write` and no other write. The operator CLI
 still asks for read only. After the permission change, accept it on the
 installation that covers `brandondees/code-quality-atlas`.
+
+The status layer (issue #910) runs on the same App credentials. Its
+preferred mechanism is a check run at the reviewed head, which needs
+`checks: write` — a permission the paragraph above does not grant, so the
+first status update mints a token asking for it and, when that mint is
+refused or the check-run endpoints answer 401, 403 or 404, the publisher
+degrades to its comment path for the rest of the process and names the
+degradation once on the telemetry. Granting `checks: write` on the App
+(and accepting it on the installation, the way the pull-requests change
+was accepted) keeps the check-run path up from the next service restart;
+no setting changes with it. The comment path needs nothing new: it is the
+same COMMENT-event review surface the posting token already serves.
 The service never resolves review threads (the stale-thread report is
 report-only, D99); resolving would take the GraphQL `resolveReviewThread`
 mutation, which an installation token holding only
@@ -304,8 +316,9 @@ blanket supersede. The decision and the review costs are telemetry
 events in `/data/service.jsonl` (`head change`, `review cost`,
 `follow-up queued`). A review
 that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
-posts nothing and writes a telemetry event under the Machine's state
-directory.
+posts no review, names the refusal or failure on the pull request through
+the status layer (the section below), and writes a telemetry event under
+the Machine's state directory.
 
 The comment says it is advisory and not a substitute for the full Claude
 Code protocol review, then lists the draft's verified findings, lenses
@@ -317,6 +330,47 @@ run. A delta review's post adds the per-lens decisions (D83): which
 lenses the follow-up re-ran and which it reused, each with the
 coordinator's reason. A reused lens the round re-assessed under D73
 (round-1 review of #760) shows that on its line, with the note.
+
+## The status on the pull request (issue #910)
+
+The service publishes each review's status on its own pull request, so a
+refused or failed review is distinguishable there from a webhook that
+never arrived:
+
+- **Acknowledged.** When a claimed job is about to run its review child —
+  before any staging — the status says the review was admitted for the
+  head, named by its first twelve hex characters. With the check-run path
+  up, that is a check run named `atlas-reviewer` going `in_progress` at
+  the head. Without it, the status is one review (COMMENT event) per
+  head, whose body ends in the marker
+  `<!-- atlas-service-status: repo#pr#sha -->`; a retry or a redelivered
+  webhook finds that marker and updates the review in place instead of
+  posting a second one — and when the in-place update is itself refused,
+  one further review carrying the `final` marker, so a refusal is
+  visible even where the update is not taken and never piles past that.
+- **Refused or failed.** A review that did not run, or ran and stopped,
+  closes its status with one reason class, each a fixed sentence in the
+  service's own text: the source archive over the upload cap, a source
+  tree the archive limits refused, the day's budget spent, a refused
+  model key, no funding source available to the review, an
+  unresolvable tenant credential, an unmintable read
+  token, the wall-clock deadline, a comment that never landed, or an
+  internal error. The child's log text, the pull request's content and
+  the model's output are never echoed into a status body. A refusal —
+  the review never ran — concludes a check run `neutral`; a deadline or
+  an internal error concludes it `failure`. A refused key's own error
+  post (D92) already names its cause on the pull request, so the status
+  adds no second conversation entry for it: it closes the check run and
+  leaves the conversation alone.
+- **Completed.** When the COMMENT review posts, the check run concludes
+  `success`; the conversation shows the review itself and the status
+  review adds nothing. A head superseded mid-review closes as
+  `neutral` ("superseded"); its status review is updated only when the
+  head already has one, so a review that never started leaves no
+  conversation entry behind.
+
+A status failure is a telemetry event (`review status not posted`) and
+never blocks, retries, or fails the review itself.
 
 ## Downgrading
 

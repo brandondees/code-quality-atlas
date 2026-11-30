@@ -332,7 +332,7 @@ def service_deadline(
                 f"{SERVICE_DEADLINE_ENV} must be at least the agentic "
                 f"child's configured review wall ({wall:.0f} s, "
                 f"ATLAS_REVIEW_WALL_S), not {raw!r}: a shorter parent wall "
-                "SIGTERMs a healthy review and posts nothing"
+                "SIGTERMs a healthy review and posts no review"
             )
         if value > MAX_SERVICE_DEADLINE_S:
             raise ValueError(_deadline_bounds_message(raw))

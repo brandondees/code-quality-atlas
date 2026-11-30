@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from atlas_reviewer import service_status
 from atlas_reviewer.budget import (
     DEFAULT_REPO_DAILY_BUDGET_USD,
     DailySpend,
@@ -889,6 +890,7 @@ class Worker:
         *,
         funding: FundingSelector | None = None,
         tenant_active: Callable[[], bool] | None = None,
+        status: service_status.StatusSink | None = None,
     ) -> None:
         self._board = board
         self._runner = runner
@@ -918,6 +920,45 @@ class Worker:
         # source. Keyed by repository, pull request, and head, and
         # cleared when that job settles. Another head does not read it.
         self._head_causes: dict[tuple[str, int, str], str] = {}
+        # The status layer (issue #910): the publisher that says on the
+        # pull request that a review was admitted, refused, failed,
+        # superseded or completed. None -- the tests' direct
+        # constructions, and a deployment without the App credentials --
+        # publishes no status, exactly as it posts no review.
+        self._status = status
+
+    def _status_update(
+        self,
+        event: PrEvent,
+        phase: str,
+        reason: str = "",
+        *,
+        covered_by_post: bool = False,
+    ) -> None:
+        """One status publish attempt. The status is advisory: a failure
+        or a raise here is a telemetry event, never a review failure, a
+        blocked review, or a dead worker."""
+        if self._status is None:
+            return
+        try:
+            error = self._status.publish(
+                event, phase, reason, covered_by_post=covered_by_post
+            )
+        except Exception as exc:  # noqa: BLE001 -- the status must never fail a review
+            error = f"{type(exc).__name__}: {exc}"
+        fields: dict[str, str | int] = {**_fields(event), "phase": phase}
+        if reason:
+            fields["reason"] = reason
+        if error:
+            self._telemetry.record(
+                "service",
+                "review status not posted",
+                fields,
+                status=ERROR,
+                error=error,
+            )
+            return
+        self._telemetry.record("service", "review status", fields)
 
     def healthy(self) -> bool:
         """False once a worker thread has died. ``/health`` then fails
@@ -1057,6 +1098,12 @@ class Worker:
         else:
             if committed is JobState.SUPERSEDED:
                 self._note(job, committed, _fields(job.event))
+            else:
+                # A job the worker itself crashed on fails closed with the
+                # internal-error class on the PR (issue #910).
+                self._status_update(
+                    job.event, service_status.FAILED, service_status.INTERNAL_ERROR
+                )
         self._telemetry.record(
             "service",
             "worker error",
@@ -1196,6 +1243,11 @@ class Worker:
         if remembered:
             self._publish(job, _key_refusal_report(remembered))
             return True
+        # The budget's own refusal is on the telemetry above; the pull
+        # request learns it here (issue #910). A head with a remembered
+        # cause posts the D92 error instead, and its status rides that
+        # post's success in `_send`.
+        self._status_update(job.event, service_status.REFUSED, service_status.BUDGET)
         committed = self._settle(job, JobState.FAILED)
         if committed is JobState.SUPERSEDED:
             self._note(job, committed, fields)
@@ -1230,9 +1282,16 @@ class Worker:
             self._note_skipped_sources(fields)
             if token is not None:
                 choice = active_choice.get()
-            run = (
-                skipped if skipped is not None else self._runner(job.event, job.cancel)
-            )
+            if skipped is None:
+                # The acknowledgement goes out before the child runs, so a
+                # refusal at the child's staging -- the exit-3 shape issue
+                # #910 was found on -- lands on a PR that already shows the
+                # review was admitted (issue #910). A funding refusal
+                # replaces the child and is not an acknowledgement.
+                self._status_update(job.event, service_status.STARTED)
+                run = self._runner(job.event, job.cancel)
+            else:
+                run = skipped
         except Exception as exc:  # noqa: BLE001 -- a review bug must not post
             run = ReviewRun(False, error=f"{type(exc).__name__}: {exc}")
         finally:
@@ -1264,6 +1323,11 @@ class Worker:
                 status=ERROR,
                 error=run.error or "review failed",
             )
+            # The pull request learns what stopped the review, as one
+            # reason class from the fixed mapping -- never the child's
+            # stderr text (issue #910).
+            phase, reason = service_status.phase_for_error(run.error or "review failed")
+            self._status_update(job.event, phase, reason)
             return
         if self._advance_on_refusal(job, run.report, choice):
             return
@@ -1531,6 +1595,19 @@ class Worker:
         else:
             step = "review posted"
         self._telemetry.record("service", step, fields)
+        if report.review_error:
+            # The refused key's error post is on the pull request now, so
+            # the conversation gains nothing; the check run still closes
+            # neutral with the cause's class (issue #910).
+            self._status_update(
+                job.event,
+                service_status.REFUSED,
+                service_status.KEY_REFUSED,
+                covered_by_post=True,
+            )
+        else:
+            # Completion is tied to the posted review (issue #910).
+            self._status_update(job.event, service_status.COMPLETED)
 
     def _record_post_refusal(
         self, job: Job, fields: dict[str, str | int], error: str
@@ -1545,6 +1622,12 @@ class Worker:
             fields,
             status=ERROR,
             error=error,
+        )
+        # The review finished; its comment did not land. The PR status
+        # says so (issue #910) -- this is not a judgment of the code
+        # either, and the findings live in the service log.
+        self._status_update(
+            job.event, service_status.FAILED, service_status.POST_FAILED
         )
 
     def _save_refusal_draft(self, job: Job, cause: str) -> None:
@@ -1593,6 +1676,9 @@ class Worker:
                     status=ERROR,
                     error="no draft to post",
                 )
+                self._status_update(
+                    job.event, service_status.FAILED, service_status.INTERNAL_ERROR
+                )
             else:
                 self._note(job, committed, _fields(job.event))
             return
@@ -1626,6 +1712,9 @@ class Worker:
                 {**fields, "attempts": job.attempts},
                 status=ERROR,
                 error=f"post attempts exhausted: {error}",
+            )
+            self._status_update(
+                job.event, service_status.FAILED, service_status.POST_FAILED
             )
             return
         base = _POST_BACKOFF_S[min(job.attempts - 1, len(_POST_BACKOFF_S) - 1)]
@@ -1710,13 +1799,18 @@ class Worker:
     def _note(
         self, job: Job, committed: JobState, fields: dict[str, str | int]
     ) -> None:
-        del job
         step = (
             "review superseded"
             if committed is JobState.SUPERSEDED
             else "review finished"
         )
         self._telemetry.record("service", step, fields)
+        # Every supersede settle the worker sees passes through here, so
+        # this is the one place the status layer learns a head was
+        # superseded (issue #910). A head the review never started on
+        # gains no conversation entry; the publisher applies that rule.
+        if committed is JobState.SUPERSEDED:
+            self._status_update(job.event, service_status.SUPERSEDED)
 
 
 def _fields(event: PrEvent) -> dict[str, str | int]:
@@ -2143,6 +2237,7 @@ def serve(
     post_config_fetcher: PostConfigFetcher | None = None,
     post_config_reason: str = "",
     spend: DailySpend | None = None,
+    status: service_status.StatusSink | None = None,
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
@@ -2228,6 +2323,7 @@ def serve(
             installation=env.get("ATLAS_GITHUB_INSTALLATION_ID", ""),
             funding=selector,
             tenant_active=_installation_has_credentials(tenant_source),
+            status=status,
         )
         server = ReviewServer(config, board, log)
         server.worker = worker
@@ -2638,12 +2734,17 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     try:
         config = config_from_env(env)
         from atlas_reviewer.http import UrllibTransport
-        from atlas_reviewer.service_post import publisher_from_env
+        from atlas_reviewer.service_post import (
+            publisher_from_env,
+            repository_names,
+        )
+        from atlas_reviewer.service_status import status_publisher_from_env
 
         # The run-resolved tenant credentials (config slice S10): one
         # holder shared by the runner (which registers) and both
         # scrubbers (which read) -- the service log's and the poster's.
         run_secrets = RunSecrets()
+        repositories = repository_names(config.allowlist)
         publisher = publisher_from_env(
             env,
             config.allowlist,
@@ -2651,6 +2752,15 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             transport=UrllibTransport(),
             clock=SystemClock(),
             run_secrets=run_secrets,
+        )
+        # The status layer (issue #910): the same App credentials and
+        # repositories, its own mints. Its checks tokens reach the log
+        # scrubber through the secret source below.
+        status = status_publisher_from_env(
+            env,
+            repositories,
+            transport=UrllibTransport(),
+            clock=SystemClock(),
         )
     except (ServiceError, ValueError, BoundaryError) as exc:
         print(f"atlas-reviewer: {exc}", file=sys.stderr)
@@ -2672,8 +2782,10 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             secret_sources=(
                 lambda: _child_secrets(env),
                 publisher.credential_secrets,
+                status.secrets,
             ),
             run_secrets=run_secrets,
+            status=status,
         )
     except KeyboardInterrupt:
         return 0
