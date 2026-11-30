@@ -902,6 +902,7 @@ def test_probe_runner_reports_tool_availability_and_destroys(tmp_path):
     assert "tool python3: present" in text
     assert "raw exec response sample:" in text
     assert f"stdin round-trip: ok: sent {3 * 1024 * 1024} bytes" in text
+    assert "upload round-trip: ok: uploaded 75200 and 200000 bytes" in text
     assert "outbound connection: UNVERIFIED" in text
     assert api.live_names() == ()
 
