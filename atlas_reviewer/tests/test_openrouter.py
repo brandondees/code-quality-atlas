@@ -2307,7 +2307,7 @@ def test_a_null_prompt_ceiling_does_not_erase_a_tighter_row():
     assert terms.prompt_limit_tags == "deepinfra/bf16"
 
 
-def test_the_prompt_ceiling_label_names_the_tightest_row_even_when_listed_first():
+def test_the_prompt_ceiling_label_names_the_tightest_row_even_when_listed_last():
     """One null ceiling, then 800, then the tighter 500. The label is still 500's.
 
     Sibling of test_a_null_prompt_ceiling_does_not_erase_a_tighter_row above,
