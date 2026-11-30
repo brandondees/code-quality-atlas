@@ -6,7 +6,13 @@
 # reviewer refuse every review of this repo before any model call
 # (bridge_staging's "source tree refused"). export-ignore drops them from
 # archives only: clones and checkouts -- CI, the test suite, the eval path
-# and the fixture builder -- still see every file.
+# and the fixture builder -- still see every file. One consequence is
+# named rather than left implicit: the tree the reviewer service stages
+# for a review of this repo is the archive, so the suite its run_tests
+# tool runs against it does not carry the binaries either -- the tests
+# that need them skip with a reason naming this rule
+# (atlas_reviewer/tests/test_snapshot.py's _require_fixture_binaries)
+# instead of failing phantom-style on a staged tree.
 # Scoped to the six binaries, deliberately: the fixtures' small text files
 # (FIXTURE.md, the remarks, the job logs, ...) stay in the archive, where a
 # reviewer of this repo can read them. A new large fixture needs its own

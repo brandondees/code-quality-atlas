@@ -7151,7 +7151,13 @@ atlas_reviewer/*.py` plus `fixtures/eval-references` only,
 `.dockerignore` excluding the rest); and the one reader that reads an
 archive — the live staging's tarball fetch — is the one the rule fixes.
 A new fixture's rebuild commands in its FIXTURE.md are unchanged: they
-run from a checkout.
+run from a checkout. One reader the first pass missed, found by the
+round-1 review and verified by its author: the staged tree the reviewer
+service runs this repo's suite against *is* the archive, so seven
+committed-anchor tests in `test_snapshot.py` failed there. They now
+skip through `_require_fixture_binaries`, whose reason names
+`.gitattributes` and D100, so an archive-staged review reports skips
+rather than phantom failures while a checkout still runs the tests.
 
 The regression guard is `tests/test_repo_tarball_archive_under_cap.py`:
 `git archive HEAD` must stay under `MAX_TARBALL_BYTES` (a future large

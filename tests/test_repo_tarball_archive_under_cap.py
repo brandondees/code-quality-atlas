@@ -16,7 +16,14 @@ fixture landing without its own export-ignore line -- naming the cap and
 the rule file so the fix is one deliberate line away, the same shape the
 private-name guard's per-fixture entry expects.
 
-The size is the whole assertion, not the file list: what the service needs
+One context these rules deliberately change: the tree the reviewer
+service stages from GitHub's tarball is the archive, so the suite its
+`run_tests` tool runs against it lacks the six binaries. The tests that
+need them (`atlas_reviewer/tests/test_snapshot.py`'s committed-anchor
+tests) skip with a reason naming `.gitattributes` rather than failing
+there; this guard, running in CI's checkout, is what keeps a checkout
+honest. The size is the whole assertion,
+not the file list: what the service needs
 is an archive under its cap, whatever ships in it. A second test pins the
 exclusions themselves -- the six binaries absent, the fixtures' small text
 files still present -- so the rule's narrowing (binaries, not whole
