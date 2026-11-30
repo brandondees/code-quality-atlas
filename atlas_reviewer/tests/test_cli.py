@@ -3711,6 +3711,35 @@ def test_eval_run_live_fills_the_run_files_cache_fields(tmp_path, monkeypatch):
     assert record.cost_usd == 0.02
 
 
+def test_the_run_files_clean_count_is_per_lens_not_per_entry():
+    """D76's rule in the run file's `lenses_clean`: a planned lens counts
+    once when any of its entries ran clean. A lens retried after a NOT
+    RUN attempt, and a lens whose continuation ran clean a second time,
+    each count one -- counting entries instead of lenses pushes the
+    count past the plan's own size."""
+    from atlas_reviewer.attestation import AttemptOutcome, Attestation
+    from atlas_reviewer.coordinator import AgenticReview, LensResult, Verdict
+
+    clean = AttemptOutcome(Attestation.ATTESTED)
+    lenses = (
+        # One lens, two entries: the first attempt never ran, the retry
+        # ran clean -- the lens is clean, once.
+        LensResult("lens-a", 1, None, None),
+        LensResult("lens-a", 2, None, clean),
+        # Another lens whose continuation ran clean a second time: still
+        # one clean lens, whatever the entry count says.
+        LensResult("lens-b", 1, None, clean),
+        LensResult("lens-b", 2, None, clean),
+    )
+    planned = AgenticReview(
+        lenses, (), Verdict.APPROVE, planned_lenses=("lens-a", "lens-b")
+    )
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(planned, event, "recorded-fixture", 1, 0.0, ())
+    assert payload["lenses_planned"] == 2
+    assert payload["lenses_clean"] == 2
+
+
 def test_eval_lenses_owners_reads_the_parity_key():
     event = PrEvent("brandondees/code-quality-atlas", 640, "a" * 40)
     # The owner set is derived from the key, not hardcoded here: the same
