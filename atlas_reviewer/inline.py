@@ -61,6 +61,8 @@ from atlas_reviewer.diffs import split_files
 from atlas_reviewer.lens_contract import LineRange, Location
 from atlas_reviewer.quotes import (
     QUOTE_TOLERANCE,
+    # The checker's own matchers, imported rather than re-derived: two
+    # whitespace rules that can drift apart are one rule too many.
     _fragment_of,
     _quote_lines,
     _squash,

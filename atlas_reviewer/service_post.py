@@ -41,6 +41,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -64,10 +65,16 @@ from atlas_reviewer.inline import (
     place_at,
 )
 from atlas_reviewer.ledger import make_private_dirs
-from atlas_reviewer.lens_contract import ContractError, Location, parse_location
+from atlas_reviewer.lens_contract import (
+    ContractError,
+    LineRange,
+    Location,
+    WholeFile,
+    parse_location,
+)
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
-from atlas_reviewer.ports import BoundaryError, Clock, TokenSource
+from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import (
     DEFAULT_POST_CONFIG,
@@ -88,6 +95,17 @@ from atlas_reviewer.service_run import (
     RunSecrets,
     apply_severity_floor,
     parsed_finding,
+    run_dir,
+)
+from atlas_reviewer.threads import (
+    THREADS_QUERY,
+    Coverage,
+    ExistingComment,
+    ReviewThread,
+    covering,
+    parse_comments,
+    stale_threads,
+    threads_page,
 )
 
 API_URL = "https://api.github.com"
@@ -192,6 +210,12 @@ loses text to the inline body's quoting."""
 _DIFF_ACCEPT = "application/vnd.github.diff"
 _JSON_ACCEPT = "application/vnd.github+json"
 _INLINE_BATCH_FULL = "the review's inline batch is full"
+_STALE_HEADING = "## Stale threads (report only, as far as the page walk reached)"
+_STALE_SEEN = "## Stale threads"
+"""The append-once guard's marker: the heading's stable prefix, so a
+draft an older release already carried its section under is not
+appended to a second time by a newer one."""
+_ALREADY_RAISED = "already raised by an earlier comment on"
 
 
 def placement_note(placement: Placement) -> str:
@@ -261,6 +285,15 @@ def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
     return place_at(location, files)
 
 
+def _stale_section_present(text: str) -> bool:
+    """Whether the draft already carries the report's section: a heading
+    LINE the poster itself writes -- one whose stripped text opens with
+    the section's stem. The guard is structural, not a substring: a
+    finding's body can quote the heading's words, and a quoted heading
+    is not a heading."""
+    return any(line.strip().startswith(_STALE_SEEN) for line in text.splitlines())
+
+
 def _annotated_findings(
     report: ReviewReport, placements: Sequence[Placement] | None
 ) -> tuple[tuple[str, ...], int]:
@@ -280,6 +313,55 @@ def _annotated_findings(
         ),
         sum(isinstance(placement, InlinePosition) for placement in placements),
     )
+
+
+def _suppress(
+    line: str,
+    placement: Placement,
+    prior: Sequence[ExistingComment],
+    bot_login: str,
+) -> Placement:
+    """The placement the service's own earlier comment already covers,
+    read as kept: the finding stays in the body, marked as already
+    raised -- a repeat is never posted, and nothing the bot did not
+    write can suppress one (D99). The repeat is the finding's own claim
+    on the same lines: a different finding -- a regression -- on the
+    span the earlier comment holds is a new defect, and it posts. A
+    line whose claim the parse cannot read never suppresses: re-posting
+    is the safe direction."""
+    if not isinstance(placement, InlinePosition):
+        return placement
+    parsed = parsed_finding(line)
+    claim = parsed.finding if parsed is not None else ""
+    cover = covering(placement, prior, bot_login, claim)
+    if cover is None:
+        return placement
+    span = str(cover.end) if cover.start == cover.end else f"{cover.start}-{cover.end}"
+    return NotPlaceable(f"{_ALREADY_RAISED} `{cover.path}:{span}`")
+
+
+def _coverage(report: ReviewReport) -> tuple[Coverage, ...]:
+    """Every current finding's own location, as the stale-thread
+    report's quiet rule reads it. A finding covers its subject whether
+    or not it went inline -- an unplaceable finding's lines still speak
+    for the thread's subject, which is exactly when the report must not
+    call the thread stale -- and a whole-file finding covers its file. A
+    line the parse cannot type covers nothing: the report stays quiet on
+    what it can name, never on a guess."""
+    covered: list[Coverage] = []
+    for line in report.findings:
+        parsed = parsed_finding(line)
+        if parsed is None:
+            continue
+        try:
+            location: Location = parse_location(parsed.location_text)
+        except ContractError:
+            continue
+        if isinstance(location, LineRange):
+            covered.append(Coverage(location.path, location.start, location.end))
+        elif isinstance(location, WholeFile):
+            covered.append(Coverage(location.path, None, None))
+    return tuple(covered)
 
 
 def _inline_batch(
@@ -764,6 +846,7 @@ class ReviewPoster:
         secrets: Callable[[], tuple[str, ...]] | None = None,
         bot_login: str = "",
         diff_tokens: TokenSource | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self._transport = transport
         self._tokens = tokens
@@ -775,6 +858,11 @@ class ReviewPoster:
         self._now = now or time.monotonic
         self._secrets = secrets or (lambda: ())
         self._bot_login = bot_login
+        # The state directory the run directories live under: where the
+        # stale-thread report is appended to the run's draft (issue
+        # #889). None -- the tests' direct constructions -- appends
+        # nowhere.
+        self._state_dir = state_dir
         # The diff reads' own token: the comparison endpoint's
         # fine-grained permission is Contents read, which the posting
         # token does not ask for and must not -- the diff token is a
@@ -796,6 +884,7 @@ class ReviewPoster:
         event: PrEvent,
         report: ReviewReport,
         post_config: Callable[[], PostConfigRead] | None = None,
+        stale_report: Callable[[Sequence[str]], None] | None = None,
     ) -> bool:
         """True when this commit was already posted and nothing new was created.
 
@@ -834,6 +923,33 @@ class ReviewPoster:
                 )
             config = post_config() if post_config is not None else None
             placements = self._placements(event, report)
+            stale: tuple[str, ...] = ()
+            if not report.review_error:
+                # The stale-thread report is the review's own hygiene,
+                # not the inline comments' decoration: a clean review is
+                # when yesterday's threads go stale, so it runs for
+                # every review that is a review, with the current
+                # findings' own locations -- however many went inline --
+                # as its coverage. The dedupe reads the pull request's
+                # existing review comments and rides the placements;
+                # both reads are ones this post can go on without --
+                # each failure leaves the post the shape it would have
+                # had, never blocks it (issue #889, D99): the dedupe
+                # degrades to maybe-missed repeats, the report to
+                # silence.
+                covered = _coverage(report)
+                if placements is not None:
+                    try:
+                        prior = self._prior_comments(event)
+                    except Exception:  # noqa: BLE001 -- a comments read must never fail the post
+                        prior = ()
+                    placements = tuple(
+                        _suppress(line, placement, prior, self._bot_login)
+                        for line, placement in zip(
+                            report.findings, placements, strict=True
+                        )
+                    )
+                stale = self._stale_lines(event, covered)
             kept, _held = apply_severity_floor(
                 report.findings, config.floor if config is not None else None
             )
@@ -868,6 +984,8 @@ class ReviewPoster:
                 )
                 review_id = self._create(event, comment_payload(event.head_sha, body))
             self._ledger.record(ledger_key, review_id)
+            if stale:
+                self._report_stale(event, stale, stale_report)
         finally:
             self._attempt.deadline = None
             self._attempt.optional_reads = None
@@ -892,6 +1010,126 @@ class ReviewPoster:
             return None
         files = parse_hunks(diff)
         return tuple(draft_placement(line, files) for line in report.findings)
+
+    def _prior_comments(self, event: PrEvent) -> tuple[ExistingComment, ...]:
+        """The pull request's existing review comments, one page walk like
+        the review list's. A read that fails raises, and the caller
+        degrades to no dedupe -- a maybe-missed repeat is not worth
+        failing a post over; a list cut off at the page cap yields what
+        was read. The body carries every finding either way."""
+        url: str | None = self._comments_url(event)
+        items: list[Json] = []
+        pages = 0
+        while url is not None and pages < self._max_pages:
+            response = self._request("GET", url, None, optional=True)
+            _raise_for_status(response, "GitHub review-comment list")
+            try:
+                data = json.loads(response.body)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise BoundaryError(
+                    "GitHub review-comment list returned non-JSON"
+                ) from exc
+            if not isinstance(data, list):
+                raise BoundaryError("GitHub review-comment list returned a non-array")
+            items.extend(data)
+            pages += 1
+            url = next_link(response.header("Link"))
+            if url is not None and not url.startswith(f"{self._api_url}/"):
+                raise BoundaryError("refusing a review-comment-list link off the API")
+        return parse_comments(items)
+
+    def _comments_url(self, event: PrEvent) -> str:
+        owner, name = event.repo.split("/", 1)
+        return (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/"
+            f"{quote(name, safe='')}/pulls/{event.pr_number}/comments"
+            "?per_page=100"
+        )
+
+    def _stale_lines(
+        self, event: PrEvent, covered: Sequence[Coverage]
+    ) -> tuple[str, ...]:
+        """The stale-thread report's lines, or an empty report when the
+        threads read says nothing: a read that fails is a report that did
+        not happen, never a failed post, and a list cut off at the page
+        cap reports what was read (the report only ever asks a person to
+        look; it resolves nothing). The coverage is the current
+        findings' own locations, not the inline comments' -- a finding
+        the summary keeps still covers its subject."""
+        threads: list[ReviewThread] = []
+        after: str | None = None
+        try:
+            for _ in range(self._max_pages):
+                page, cursor = threads_page(self._graphql(event, after))
+                threads.extend(page)
+                if cursor is None:
+                    break
+                after = cursor
+        except Exception:  # noqa: BLE001 -- a threads read must never fail the post
+            return ()
+        return stale_threads(tuple(threads), self._bot_login, covered)
+
+    def _graphql(self, event: PrEvent, after: str | None) -> Json:
+        owner, name = event.repo.split("/", 1)
+        variables = {
+            "owner": owner,
+            "name": name,
+            "number": event.pr_number,
+            "after": after,
+        }
+        body = json.dumps({"query": THREADS_QUERY, "variables": variables}).encode()
+        response = self._request(
+            "POST", f"{self._api_url}/graphql", body, optional=True
+        )
+        _raise_for_status(response, "GitHub review threads")
+        try:
+            data = json.loads(response.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BoundaryError("GitHub GraphQL returned non-JSON") from exc
+        return data
+
+    def _report_stale(
+        self,
+        event: PrEvent,
+        lines: tuple[str, ...],
+        sink: Callable[[Sequence[str]], None] | None,
+    ) -> None:
+        """The report's two destinations: the service log, through the
+        sink this post was handed, and the run's draft -- appended under
+        its own heading, once, so a retry that re-reads the draft cannot
+        double it. The report resolves nothing (D99's report-only first
+        step)."""
+        if sink is not None:
+            # A sink that raises costs the log line, not the post: the
+            # review is already on GitHub and recorded, and a raise here
+            # would defer it for a retry whose ledger entry returns
+            # early -- the report would then never land anywhere. The
+            # draft append below is independent and runs either way.
+            with suppress(Exception):
+                sink(lines)
+        if self._state_dir is None:
+            return
+        draft = run_dir(self._state_dir, event) / "draft.md"
+        if not draft.is_file():
+            return
+        try:
+            text = draft.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return
+        if _stale_section_present(text):
+            return
+        section = (
+            "\n\n"
+            + _STALE_HEADING
+            + "\n\n"
+            + "\n".join(f"- {line}" for line in lines)
+            + "\n"
+        )
+        try:
+            with draft.open("a", encoding="utf-8") as handle:
+                handle.write(section)
+        except OSError:
+            return
 
     def _pull_diff(self, event: PrEvent) -> str:
         """The pull request's diff, pinned to the reviewed commit: the
@@ -1240,6 +1478,7 @@ def publisher_from_env(
         secrets=tokens.secrets,
         bot_login=f"{slug}[bot]",
         diff_tokens=diff_tokens,
+        state_dir=state_dir,
     )
 
 

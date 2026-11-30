@@ -127,6 +127,11 @@ The App needs Pull requests set to read and write. The service's posting
 token asks for `pull_requests: write` and no other write. The operator CLI
 still asks for read only. After the permission change, accept it on the
 installation that covers `brandondees/code-quality-atlas`.
+The service never resolves review threads (the stale-thread report is
+report-only, D99); resolving would take the GraphQL `resolveReviewThread`
+mutation, which an installation token holding only
+`pull_requests: write` is refused -- do not grant `contents: write` to
+"fix" that without a decision.
 
 The diff the inline comments anchor to is GitHub's comparison endpoint,
 whose fine-grained permission is Contents read (docs.github.com,

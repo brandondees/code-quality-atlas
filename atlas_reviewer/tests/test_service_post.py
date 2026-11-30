@@ -37,6 +37,7 @@ from atlas_reviewer.service import (
 )
 from atlas_reviewer.service_post import (
     _OPTIONAL_READS_BUDGET_S,
+    _STALE_HEADING,
     MAX_INLINE_COMMENTS,
     PostLedger,
     RefusedReviewEvent,
@@ -70,6 +71,20 @@ REPORT = ReviewReport(
 )
 
 
+EMPTY_THREADS = {
+    "data": {
+        "repository": {
+            "pullRequest": {
+                "reviewThreads": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [],
+                }
+            }
+        }
+    }
+}
+
+
 class GitHub:
     def __init__(
         self,
@@ -77,10 +92,16 @@ class GitHub:
         post_status: int = 200,
         diff: str | None = None,
         reject_once_with_comments: bool = False,
+        review_comments: list[dict[str, object]] | None = None,
+        graphql: dict[str, object] | None = None,
+        comments_status: int = 200,
     ) -> None:
         self.post_status = post_status
         self.diff = diff
         self.reject_once_with_comments = reject_once_with_comments
+        self.review_comments = review_comments
+        self.graphql = graphql
+        self.comments_status = comments_status
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.reviews: list[dict[str, object]] = []
         self.auth_seen: list[tuple[str, str]] = []
@@ -93,11 +114,21 @@ class GitHub:
                 if self.diff is None:
                     return HttpResponse(404, {}, b"")
                 return HttpResponse(200, {}, self.diff.encode("utf-8"))
+            if url.endswith("/comments?per_page=100"):
+                if self.comments_status != 200:
+                    return HttpResponse(self.comments_status, {}, b"")
+                return HttpResponse(
+                    200, {}, json.dumps(self.review_comments or []).encode()
+                )
             if url.endswith("/pulls/7"):
                 return HttpResponse(
                     200, {}, json.dumps({"base": {"sha": "c" * 40}}).encode()
                 )
             return HttpResponse(200, {}, json.dumps(self.reviews).encode())
+        if method == "POST" and url.endswith("/graphql"):
+            return HttpResponse(
+                200, {}, json.dumps(self.graphql or EMPTY_THREADS).encode()
+            )
         payload = json.loads(body)
         if self.post_status != 200:
             return HttpResponse(self.post_status, {}, b"")
@@ -152,7 +183,11 @@ def _poster(
 
 
 def _posted_body(github: GitHub) -> dict[str, str]:
-    posts = [call for call in github.calls if call[0] == "POST"]
+    """The one review-create POST's payload; the GraphQL reads a post can
+    also send are not review creates."""
+    posts = [
+        call for call in github.calls if call[0] == "POST" and "/reviews?" in call[1]
+    ]
     assert len(posts) == 1
     payload = json.loads(posts[0][2] or b"")
     assert isinstance(payload, dict)
@@ -231,7 +266,16 @@ def test_a_repeat_post_is_logged_as_already_posted(tmp_path):
         state_root=tmp_path,
     )
     worker._publish(job, REPORT)
-    assert len([call for call in github.calls if call[0] == "POST"]) == 1
+    assert (
+        len(
+            [
+                call
+                for call in github.calls
+                if call[0] == "POST" and "/reviews?" in call[1]
+            ]
+        )
+        == 1
+    )
     assert any(
         record.step == "review already posted" for record in worker._telemetry.events
     )
@@ -357,7 +401,16 @@ def test_a_finished_review_is_one_comment_with_the_banner_and_the_lists(tmp_path
         assert text in body, text
     assert marker_for(post_key(EVENT)) in body
     poster.post(EVENT, REPORT)
-    assert [call[0] for call in github.calls].count("POST") == 1
+    assert (
+        len(
+            [
+                call
+                for call in github.calls
+                if call[0] == "POST" and "/reviews?" in call[1]
+            ]
+        )
+        == 1
+    )
 
 
 def test_a_retry_finds_the_marker_when_the_local_record_was_lost(tmp_path):
@@ -451,7 +504,16 @@ def test_a_human_review_with_the_marker_does_not_suppress_the_post(tmp_path):
     )
     poster, _ = _poster(tmp_path, github)
     poster.post(EVENT, REPORT)
-    assert [call[0] for call in github.calls].count("POST") == 1
+    assert (
+        len(
+            [
+                call
+                for call in github.calls
+                if call[0] == "POST" and "/reviews?" in call[1]
+            ]
+        )
+        == 1
+    )
     other = GitHub()
     other.reviews.append(
         {
@@ -463,7 +525,16 @@ def test_a_human_review_with_the_marker_does_not_suppress_the_post(tmp_path):
     )
     again, _ = _poster(tmp_path / "other", other)
     again.post(EVENT, REPORT)
-    assert [call[0] for call in other.calls].count("POST") == 1
+    assert (
+        len(
+            [
+                call
+                for call in other.calls
+                if call[0] == "POST" and "/reviews?" in call[1]
+            ]
+        )
+        == 1
+    )
 
 
 def test_a_huge_comment_keeps_the_idempotency_marker():
@@ -970,7 +1041,10 @@ def test_an_auth_refusal_is_not_a_retryable_post_error(tmp_path):
     poster, _ = _poster(tmp_path, github)
     with pytest.raises(PostAuthError):
         poster.post(EVENT, REPORT)
-    assert [call[0] for call in github.calls] == ["GET", "POST"]
+    assert [call[0] for call in github.calls if "/graphql" not in call[1]] == [
+        "GET",
+        "POST",
+    ]
 
 
 def test_a_moved_head_is_not_created(tmp_path):
@@ -1016,7 +1090,16 @@ def test_another_apps_bot_does_not_suppress_the_post(tmp_path):
     )
     poster, _ = _poster(tmp_path, github)
     poster.post(EVENT, REPORT)
-    assert [call[0] for call in github.calls].count("POST") == 1
+    assert (
+        len(
+            [
+                call
+                for call in github.calls
+                if call[0] == "POST" and "/reviews?" in call[1]
+            ]
+        )
+        == 1
+    )
 
 
 def test_sprites_and_openrouter_secrets_do_not_reach_the_comment(tmp_path):
@@ -2272,7 +2355,9 @@ def test_a_rejected_inline_comment_retries_once_as_body_only(tmp_path):
     github = GitHub(diff=SERVICE_DIFF, reject_once_with_comments=True)
     poster, _ = _poster(tmp_path, github)
     assert poster.post(EVENT, _inline_report(PLACED, UNPLACED)) is False
-    posts = [call for call in github.calls if call[0] == "POST"]
+    posts = [
+        call for call in github.calls if call[0] == "POST" and "/reviews?" in call[1]
+    ]
     assert len(posts) == 2
     first, second = (json.loads(call[2] or b"") for call in posts)
     assert first["comments"]
@@ -2290,7 +2375,16 @@ def test_a_review_rejected_without_comments_is_not_retried(tmp_path):
     report = _inline_report(UNPLACED)
     with pytest.raises(PostRejected):
         poster.post(EVENT, report)
-    assert len([call for call in github.calls if call[0] == "POST"]) == 1
+    assert (
+        len(
+            [
+                call
+                for call in github.calls
+                if call[0] == "POST" and "/reviews?" in call[1]
+            ]
+        )
+        == 1
+    )
 
 
 def test_a_diff_the_poster_cannot_read_leaves_the_body_only_post(tmp_path):
@@ -2472,3 +2566,453 @@ def test_a_multiline_evidence_that_is_not_the_cited_lines_does_not_anchor(tmp_pa
         "(kept in this list: the quote does not sit at or near the cited "
         "lines inside the pull request's diff hunks)" in payload["body"]
     )
+
+
+# ------------------------------------------- dedupe and stale threads
+
+
+def rest_comment(**overrides: object) -> dict[str, object]:
+    """One review comment as the REST list serves it: the bot's own, on
+    calc.py's RIGHT line 2."""
+    shape: dict[str, object] = {
+        "id": 11,
+        "user": {"login": "code-quality-atlas[bot]", "type": "Bot"},
+        "path": "calc.py",
+        "side": "RIGHT",
+        "line": 2,
+        "start_line": None,
+        "in_reply_to_id": None,
+        "body": '**L1-F0** (minor): `"the sum rounds before it '
+        'accumulates"` Fix: `"sum first, round last"`',
+    }
+    shape.update(overrides)
+    return shape
+
+
+def graphql_page(**thread_overrides: object) -> dict[str, object]:
+    """One recorded GraphQL page: the bot's own thread on calc.py's line
+    5 -- a line no finding here covers."""
+    node: dict[str, object] = {
+        "id": "PRRT_1",
+        "isOutdated": True,
+        "isResolved": False,
+        "path": "calc.py",
+        "line": 5,
+        "startLine": None,
+        "comments": {
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [
+                {"author": {"login": "code-quality-atlas[bot]", "__typename": "Bot"}}
+            ],
+        },
+    }
+    node.update(thread_overrides)
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [node],
+                    }
+                }
+            }
+        }
+    }
+
+
+def test_the_bots_own_prior_comment_suppresses_the_repeat(tmp_path):
+    """An earlier comment by the service's own bot covering the same
+    path, side and lines suppresses the new inline comment; the finding
+    stays in the body, marked as already raised."""
+    github = GitHub(
+        diff=SERVICE_DIFF,
+        review_comments=[rest_comment()],
+    )
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED, UNPLACED))
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert (
+        "(kept in this list: already raised by an earlier comment on "
+        "`calc.py:2`)" in payload["body"]
+    )
+
+
+def test_a_human_comment_on_the_same_lines_never_suppresses(tmp_path):
+    github = GitHub(
+        diff=SERVICE_DIFF,
+        review_comments=[rest_comment(user={"login": "brandondees", "type": "User"})],
+    )
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    comments = _posted_body(github)["comments"]
+    assert len(comments) == 1
+
+
+def test_another_bots_comment_on_the_same_lines_never_suppresses(tmp_path):
+    github = GitHub(
+        diff=SERVICE_DIFF,
+        review_comments=[
+            rest_comment(user={"login": "coderabbit[bot]", "type": "Bot"})
+        ],
+    )
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    assert len(_posted_body(github)["comments"]) == 1
+
+
+def test_a_suppressed_finding_is_not_in_the_inline_count(tmp_path):
+    github = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment()])
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    assert "posted as inline review comments" not in _posted_body(github)["body"]
+
+
+def test_stale_threads_are_reported_and_nothing_resolves(tmp_path):
+    """The bot's own outdated thread no human replied to and no finding
+    covers is reported to the sink and the run's draft; the only GraphQL
+    sent is the read, and no resolve mutation is sent anywhere."""
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        state_dir=tmp_path,
+    )
+    draft = run_dir(tmp_path, EVENT) / "draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("the review\n", encoding="utf-8")
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT, _inline_report(PLACED), None, lambda lines: reported.append(tuple(lines))
+    )
+    assert len(reported) == 1
+    assert "PRRT_1" in reported[0][0]
+    text = draft.read_text(encoding="utf-8")
+    assert text.count(_STALE_HEADING) == 1
+    assert "PRRT_1" in text
+    graphql_posts = [call for call in github.calls if "/graphql" in call[1]]
+    assert len(graphql_posts) == 1
+    assert b"reviewThreads" in (graphql_posts[0][2] or b"")
+    assert not any(b"resolveReviewThread" in (call[2] or b"") for call in github.calls)
+
+
+def test_a_thread_a_current_finding_covers_is_not_reported(tmp_path):
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page(line=2))
+    poster, _ = _poster(tmp_path, github)
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT, _inline_report(PLACED), None, lambda lines: reported.append(tuple(lines))
+    )
+    assert reported == []
+
+
+def test_a_thread_a_human_replied_to_is_not_reported(tmp_path):
+    github = GitHub(
+        diff=SERVICE_DIFF,
+        graphql=graphql_page(
+            comments={
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [
+                    {
+                        "author": {
+                            "login": "code-quality-atlas[bot]",
+                            "__typename": "Bot",
+                        }
+                    },
+                    {"author": {"login": "brandondees", "__typename": "User"}},
+                ],
+            }
+        ),
+    )
+    poster, _ = _poster(tmp_path, github)
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT, _inline_report(PLACED), None, lambda lines: reported.append(tuple(lines))
+    )
+    assert reported == []
+
+
+def test_the_report_appends_once_and_reads_a_retry_cleanly(tmp_path):
+    """A draft that already carries the section is not appended to again,
+    so a retry that re-reads the draft re-summarizes the same file."""
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        state_dir=tmp_path,
+    )
+    draft = run_dir(tmp_path, EVENT) / "draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text(
+        "the review\n\n## Stale threads (report only)\n\n- an earlier report\n",
+        encoding="utf-8",
+    )
+    poster.post(EVENT, _inline_report(PLACED), None, lambda lines: None)
+    text = draft.read_text(encoding="utf-8")
+    # The pre-existing section was written under an older release's
+    # shorter heading; the append-once guard matches the heading's
+    # stable prefix, so the newer report does not double it.
+    assert text.count("## Stale threads") == 1
+    assert "PRRT_1" not in text
+
+
+def test_a_failing_threads_read_leaves_the_post_standing(tmp_path):
+    github = GitHub(diff=SERVICE_DIFF, graphql={"errors": [{"message": "no"}]})
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED), None, lambda lines: None)
+    payload = _posted_body(github)
+    assert payload["comments"]
+    assert "## Stale threads" not in payload["body"]
+
+
+def test_the_worker_publishes_the_stale_report_to_the_log(tmp_path):
+    """The service's own wrapper carries the report's log sink: a post
+    that finds stale threads records them on the service log."""
+    from atlas_reviewer.service import _post_config_publisher
+
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster, _ = _poster(tmp_path, github)
+    telemetry = Telemetry(SystemClock())
+    wrapped = _post_config_publisher(poster.post, lambda repo: None, telemetry)
+    wrapped(EVENT, _inline_report(PLACED))
+    assert any(record.step == "stale review threads" for record in telemetry.events)
+
+
+def test_a_failing_comments_read_still_posts_the_findings(tmp_path):
+    """A dedupe read that fails costs the dedupe, never the post: the
+    inline comments still go out, un-suppressed."""
+    github = GitHub(diff=SERVICE_DIFF, comments_status=500)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    assert _posted_body(github)["comments"]
+
+
+# ------------------------------------- the CodeRabbit round's conditions
+
+
+def test_a_clean_review_still_reports_stale_threads(tmp_path):
+    """The report is the review's own hygiene, not the inline comments':
+    a review with no findings -- the review where yesterday's threads
+    have just gone stale -- still reads the threads and reports them."""
+    github = GitHub(graphql=graphql_page())
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        state_dir=tmp_path,
+    )
+    draft = run_dir(tmp_path, EVENT) / "draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("the review\n", encoding="utf-8")
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT,
+        _inline_report(),
+        None,
+        lambda lines: reported.append(tuple(lines)),
+    )
+    assert len(reported) == 1 and "PRRT_1" in reported[0][0]
+    assert "## Stale threads" in draft.read_text(encoding="utf-8")
+
+
+def test_coverage_reaches_findings_that_cannot_go_inline(tmp_path):
+    """A finding the summary keeps -- its lines outside the diff hunks --
+    still covers its subject: a stale thread on those lines stays off the
+    report, because the review is still speaking about them."""
+    outside = inline_finding(
+        "L1-F1",
+        "calc.py:9",
+        "a finding the hunks cannot anchor",
+        evidence="no such line here",
+    )
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page(line=9))
+    poster, _ = _poster(tmp_path, github)
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT,
+        _inline_report(outside),
+        None,
+        lambda lines: reported.append(tuple(lines)),
+    )
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert reported == []
+
+
+def test_a_raising_sink_costs_the_report_not_the_post(tmp_path):
+    """The report is best-effort at both destinations: a sink that
+    raises after GitHub accepted the review costs the log line, and the
+    draft append -- the other destination -- still runs."""
+    github = GitHub(graphql=graphql_page())
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        state_dir=tmp_path,
+    )
+    draft = run_dir(tmp_path, EVENT) / "draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("the review\n", encoding="utf-8")
+
+    def raising_sink(lines):
+        raise RuntimeError("the log is down")
+
+    assert poster.post(EVENT, _inline_report(PLACED), None, raising_sink) is False
+    text = draft.read_text(encoding="utf-8")
+    assert text.count("## Stale threads") == 1
+    assert "PRRT_1" in text
+
+
+def test_the_threads_read_spends_the_optional_budget_and_the_post_stands(tmp_path):
+    """The report's own read runs inside the optional reads' budget: a
+    threads read whose budget is spent degrades to no report, and the
+    review -- inline comments included -- still posts."""
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    original = github.request
+    clock = {"t": 0.0}
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and url.endswith("/comments?per_page=100"):
+            clock["t"] += _OPTIONAL_READS_BUDGET_S + 5
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        now=lambda: clock["t"],
+    )
+    reported: list[tuple[str, ...]] = []
+    assert (
+        poster.post(
+            EVENT,
+            _inline_report(PLACED),
+            None,
+            lambda lines: reported.append(tuple(lines)),
+        )
+        is False
+    )
+    assert reported == []
+    assert _posted_body(github)["comments"]
+
+
+def test_the_comments_read_spends_the_optional_budget_and_the_post_stands(tmp_path):
+    """The dedupe's read runs inside the optional reads' budget: a read
+    whose budget is spent degrades to no dedupe -- a maybe-missed repeat
+    -- and the review posts with its inline comments, never suppressed
+    by a read that did not happen."""
+    github = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment()])
+    original = github.request
+    clock = {"t": 0.0}
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and "/compare/" in url:
+            clock["t"] += _OPTIONAL_READS_BUDGET_S + 5
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        now=lambda: clock["t"],
+    )
+    poster.post(EVENT, _inline_report(PLACED))
+    comments = _posted_body(github)["comments"]
+    assert len(comments) == 1
+    assert "(kept in this list: already raised" not in _posted_body(github)["body"]
+
+
+def test_the_stale_report_heading_names_its_scope():
+    """The heading says what the report is and how far the page walk
+    that produced it reached."""
+    assert _STALE_HEADING == (
+        "## Stale threads (report only, as far as the page walk reached)"
+    )
+
+
+# --------------------------------- the routine review's conditions
+
+
+def test_a_different_finding_on_the_same_lines_still_posts(tmp_path):
+    """The repeat is the finding's own claim on the same lines: a
+    different finding -- a regression -- on the span the earlier comment
+    holds is a new defect, and it posts instead of reading as already
+    raised."""
+    github = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment()])
+    poster, _ = _poster(tmp_path, github)
+    regression = inline_finding(
+        "L1-F9",
+        "calc.py:2",
+        "the rounding now double-counts the carry",
+        fix="mask the carry",
+        evidence="cleaned = [round(x, 2) for x in xs]",
+    )
+    poster.post(EVENT, _inline_report(regression))
+    payload = _posted_body(github)
+    assert len(payload["comments"]) == 1
+    assert "L1-F9" in payload["comments"][0]["body"]
+    assert "already raised" not in payload["body"]
+
+
+def test_a_finding_quoting_the_heading_does_not_silence_the_report(tmp_path):
+    """The append-once guard is a heading line, not a substring: a
+    finding whose text quotes "## Stale threads" does not own a heading,
+    and the report still lands in the draft once."""
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        state_dir=tmp_path,
+    )
+    quoting = inline_finding(
+        "L1-F1",
+        "calc.py:2",
+        "the draft says ## Stale threads at the top, which is misleading",
+        evidence="cleaned = [round(x, 2) for x in xs]",
+    )
+    draft = run_dir(tmp_path, EVENT) / "draft.md"
+    draft.parent.mkdir(parents=True)
+    # A real draft carries the finding's own line, so the quoted heading
+    # rides inside it; the guard must not read that as the section's.
+    draft.write_text(
+        "the review\n\n## Findings (verified quotes only)\n\n- " + quoting + "\n",
+        encoding="utf-8",
+    )
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT,
+        _inline_report(quoting),
+        None,
+        lambda lines: reported.append(tuple(lines)),
+    )
+    assert len(reported) == 1
+    text = draft.read_text(encoding="utf-8")
+    # One heading LINE: the appended section's own. The finding's quoted
+    # mention of the heading's words is text, not a heading.
+    headings = [
+        line
+        for line in text.splitlines()
+        if line.strip().startswith("## Stale threads")
+    ]
+    assert len(headings) == 1
+    assert headings[0].strip() == _STALE_HEADING
