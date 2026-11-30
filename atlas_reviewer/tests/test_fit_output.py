@@ -31,7 +31,7 @@ from atlas_reviewer.redact import Redactor
 
 from .agentic import COST, LIMITS, READ_ALL, final
 from .helpers import FakeClock
-from .test_lens_loop import attempt
+from .test_lens_loop import attempt, job
 from .test_openrouter import catalog, completion, reply, zdr_payload
 from .test_tool_model import model, request, sent
 
@@ -391,6 +391,8 @@ def _placed(model, spend, clock, request=None):
         None,
         clock.monotonic() + 600,
         clock.monotonic() + 600,
+        job(),
+        1,
     )
 
 

@@ -7082,3 +7082,43 @@ run whose models reported no cache sessions — the scripted and dry
 models record none — leaves the cache fields null: nothing reported is
 not a reported zero. `false_positive_majors` stays null on purpose;
 that judgment is the kit's against the key.
+
+## 2026-11-29 (same day) — `eval-run` logs each model call and guards the route's pin
+
+The validation run's stage-0 report ("Still broken", item 3): the Nov 25
+driver logged each model call (per-lens cost, calls, seconds) and
+refused any response from a host off the route; the in-repo `eval-run`
+gives only the run's settled cost and wall, so the per-lens cost table
+could not be built and nothing checked the provider beyond the product's
+own pinning. Both land behind `eval-run --usage-log`: one JSON object
+per settled model call, emitted where the settle happens — the lens
+loop's `_place_call` for the lenses' calls and the controller's own
+settle ladders (`_reserved_turn` for the merge and carry calls, the
+decision call's and the D73 re-assessment's own) for the rest — so the per-call cost is the amount
+the run actually committed: reported cost, reservation for a
+served-but-unpriced response, $0 for a refusal, and a hold's
+reservation on `held_usd`. The controller calls carry their own label
+(`merge`, `carry`, `decision`) with attempt 0, so every call the run's
+accounting booked has a line and the lines sum to the run file's
+`cost_usd`; the picker-routed run's selection call is the one outside
+that sum, seeded into the committed figure before the lenses run. The
+per-call facts are the existing `CallFacts`: the span wrapper, their
+one consumer, hands them back after it records the span, but only while
+the eval run's usage sink is installed, so the production path is
+untouched and a later call cannot inherit an earlier call's facts. The
+sink rides a context variable installed for one review, so no plumbing
+reaches `LensJob` or the coordinator's signatures.
+
+The guard maps the untrusted served provider text through the selected
+endpoint rows' own two spellings (`openrouter.served_provider_slugs` —
+the slug each row carries and the display name beside it — the one
+parse, no second mapping) and requires the text to name an endpoint the
+route selected, which is the pin as far as the response can show it: a
+selected row's tag or a child of a pinned slug passes, anything else is
+off-route. The run marks the call's own log line `off_route`, names the
+lens, the served text and the allowed slugs on stderr after writing what
+it has, and exits 6 — a new code, distinct from the review results and
+the boundary error, so the kit reads the run as failed. Two boundaries
+are stated rather than smoothed over: a display name several selected
+rows share cannot tell which regional endpoint served the call, and a
+response that names no provider at all cannot be checked.

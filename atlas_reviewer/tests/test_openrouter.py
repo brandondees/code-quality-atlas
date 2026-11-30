@@ -20,6 +20,7 @@ from atlas_reviewer.budget import (
 )
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.openrouter import (
+    ANTHROPIC_PINNED_PROVIDERS,
     ENV_ALLOW_SAFETY_RETENTION,
     ENV_MODEL,
     ENV_PROVIDERS,
@@ -28,6 +29,7 @@ from atlas_reviewer.openrouter import (
     PINNED_PROVIDERS,
     OpenRouterProvider,
     model_route,
+    served_provider_slugs,
 )
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -2022,6 +2024,56 @@ def test_a_display_name_next_to_a_different_tag_is_still_selected():
     adapter.complete(SMALL)
     sent = json.loads(fake.chat_requests()[0][3])
     assert sent["provider"]["only"] == ["amazon-bedrock"]
+
+
+def test_served_provider_slugs_reads_a_row_tag_and_its_display_name():
+    """The served response's provider text reaches the slug through the
+    selected rows' own two spellings, and nothing else matches: the
+    match is equality, so a lookalike host, a case variant, or a
+    whitespace-padded text is off the route, however close it reads."""
+    rows = [with_terms({"tag": "amazon-bedrock"}), with_terms({"tag": "deepinfra/fp8"})]
+    assert served_provider_slugs(rows, "amazon-bedrock") == ("amazon-bedrock",)
+    assert served_provider_slugs(rows, "Amazon Bedrock") == ("amazon-bedrock",)
+    assert served_provider_slugs(rows, "DeepInfra") == ("deepinfra/fp8",)
+    # The lookalike, the case variant, and the padded text name no row:
+    # a prefix or case-insensitive match would admit a host the route
+    # never selected.
+    assert served_provider_slugs(rows, "amazon-bedrock-evil") == ()
+    assert served_provider_slugs(rows, "amazon-bedrock/eu-west-1") == ()
+    assert served_provider_slugs(rows, "AMAZON-BEDROCK") == ()
+    assert served_provider_slugs(rows, " amazon-bedrock") == ()
+    assert served_provider_slugs(rows, "amazon bedrock") == ()
+    assert served_provider_slugs(rows, "") == ()
+    assert served_provider_slugs(rows, None) == ()
+
+
+def test_a_display_name_several_rows_share_names_all_of_them():
+    """A regional family's display name is one text for several slugs:
+    the tuple carries each, and the reader of it decides what an
+    ambiguous match is worth."""
+    rows = [with_terms({"tag": "deepinfra/fp8"}), with_terms({"tag": "deepinfra/fp4"})]
+    assert served_provider_slugs(rows, "DeepInfra") == (
+        "deepinfra/fp8",
+        "deepinfra/fp4",
+    )
+
+
+def test_the_provider_maps_a_served_provider_through_its_loaded_rows():
+    """The guard reads the mapping off the provider that served the call:
+    the route's own slugs, and the served text through the selected rows
+    the endpoint list loaded. Before any list is read there are no rows
+    and nothing maps, and a text no selected row names maps to nothing
+    either -- the route pinned one endpoint, so its rows are that
+    endpoint's alone."""
+    fake = OpenRouterFake(reply(completion()), zdr=reply(zdr_payload()))
+    adapter = OpenRouterProvider(fake, KEY)
+    assert adapter.served_slugs("Amazon Bedrock") == ()
+    adapter.preflight()
+    adapter.load_terms()
+    assert adapter.route_slugs() == ANTHROPIC_PINNED_PROVIDERS
+    assert adapter.served_slugs("Amazon Bedrock") == ()
+    assert adapter.served_slugs("Google") == ("google-vertex/global",)
+    assert adapter.served_slugs("DeepInfra") == ()
 
 
 def test_a_row_with_no_tag_is_not_selected_by_its_display_name():
