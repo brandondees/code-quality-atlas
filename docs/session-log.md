@@ -7158,6 +7158,11 @@ committed-anchor tests in `test_snapshot.py` failed there. They now
 skip through `_require_fixture_binaries`, whose reason names
 `.gitattributes` and D100, so an archive-staged review reports skips
 rather than phantom failures while a checkout still runs the tests.
+The round-2 advisory closed the mirror side: a deleted binary would
+have degraded those tests to skips in CI, so the guard now also asserts
+each binary tracked at HEAD and on disk — failing on the deletion,
+skipping (reason named) in the staged archive, where HEAD's tree does
+not track the binaries.
 
 The regression guard is `tests/test_repo_tarball_archive_under_cap.py`:
 `git archive HEAD` must stay under `MAX_TARBALL_BYTES` (a future large
