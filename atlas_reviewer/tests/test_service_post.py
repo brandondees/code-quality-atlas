@@ -37,6 +37,7 @@ from atlas_reviewer.service import (
 )
 from atlas_reviewer.service_post import (
     _OPTIONAL_READS_BUDGET_S,
+    _STALE_HEADING,
     MAX_INLINE_COMMENTS,
     PostLedger,
     RefusedReviewEvent,
@@ -2640,7 +2641,7 @@ def test_stale_threads_are_reported_and_nothing_resolves(tmp_path):
     assert len(reported) == 1
     assert "PRRT_1" in reported[0][0]
     text = draft.read_text(encoding="utf-8")
-    assert text.count("## Stale threads (report only)") == 1
+    assert text.count(_STALE_HEADING) == 1
     assert "PRRT_1" in text
     graphql_posts = [call for call in github.calls if "/graphql" in call[1]]
     assert len(graphql_posts) == 1
@@ -2703,7 +2704,10 @@ def test_the_report_appends_once_and_reads_a_retry_cleanly(tmp_path):
     )
     poster.post(EVENT, _inline_report(PLACED), None, lambda lines: None)
     text = draft.read_text(encoding="utf-8")
-    assert text.count("## Stale threads (report only)") == 1
+    # The pre-existing section was written under an older release's
+    # shorter heading; the append-once guard matches the heading's
+    # stable prefix, so the newer report does not double it.
+    assert text.count("## Stale threads") == 1
     assert "PRRT_1" not in text
 
 

@@ -202,7 +202,11 @@ loses text to the inline body's quoting."""
 _DIFF_ACCEPT = "application/vnd.github.diff"
 _JSON_ACCEPT = "application/vnd.github+json"
 _INLINE_BATCH_FULL = "the review's inline batch is full"
-_STALE_HEADING = "## Stale threads (report only)"
+_STALE_HEADING = "## Stale threads (report only, as far as the page walk reached)"
+_STALE_SEEN = "## Stale threads"
+"""The append-once guard's marker: the heading's stable prefix, so a
+draft an older release already carried its section under is not
+appended to a second time by a newer one."""
 _ALREADY_RAISED = "already raised by an earlier comment on"
 
 
@@ -1049,7 +1053,7 @@ class ReviewPoster:
             text = draft.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return
-        if _STALE_HEADING in text:
+        if _STALE_SEEN in text:
             return
         section = (
             "\n\n"
