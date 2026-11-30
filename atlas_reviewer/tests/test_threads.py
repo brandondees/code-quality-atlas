@@ -436,3 +436,39 @@ def test_a_comment_with_no_readable_claim_never_suppresses():
     assert (
         covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
     )
+
+
+def test_the_bot_login_spelling_is_normalized_on_both_sides():
+    """The identity comparison inside `covering` normalizes both sides,
+    and only a test where the two spellings differ can tell that apart
+    from plain equality: a prior comment whose login is the bare slug
+    covers when the configured login carries the `[bot]` suffix, and the
+    reverse pair covers too."""
+    bare = parse_comments(
+        [comment(user={"login": "code-quality-atlas", "type": "Bot"})]
+    )
+    assert (
+        covering(POSITION, bare, BOT, "the sum rounds before it accumulates")
+        is not None
+    )
+    suffixed = parse_comments([comment()])
+    assert (
+        covering(
+            POSITION,
+            suffixed,
+            "code-quality-atlas",
+            "the sum rounds before it accumulates",
+        )
+        is not None
+    )
+
+
+def test_an_empty_claim_never_suppresses():
+    """A finding whose claim is empty -- the parse read nothing off its
+    line, or the line carried none -- never suppresses, even against a
+    prior comment whose body also reads as no claim: two unreadable
+    claims are not the same claim, and the empty claim's failure
+    direction is the safe one, a re-post."""
+    prior = parse_comments([comment(body="no spans in here")])
+    assert covering(POSITION, prior, BOT, "") is None
+    assert covering(POSITION, prior, BOT, "   ") is None
