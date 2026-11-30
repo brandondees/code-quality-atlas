@@ -491,7 +491,9 @@ def _retry_attributes(
     if nudge:
         # The harness-injected turn this completion answers: one of
         # `unread-files`, `no-progress`, `duplicate-calls`,
-        # `quote-repair`, `session-limit`.
+        # `quote-repair`, `session-limit`, and the limits' reserve
+        # (issue #906): `turn-cap`, `lens-clock`, `review-clock`,
+        # `reservation`.
         note.set("atlas.nudge", nudge)
     if timeout_retries:
         # This completion follows a timed-out request's one retry (review

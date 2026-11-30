@@ -65,7 +65,12 @@ def test_a_call_over_the_reservation_is_sent_with_the_cap_it_can_cover(tmp_path)
     the_model = PricedModel([READ_ALL, final()])
     spend = spent("0.50")
     outcome, _, _ = attempt(tmp_path, [], model=the_model, spend=spend)
-    assert outcome.state is LensState.CLEAN
+    # Issue #906: after the read, the settled spend plus two more calls'
+    # worst cases no longer fit, so the reply turn is the held-back
+    # finalize -- the lens is partial with the reservation named, though
+    # everything it sent still fit.
+    assert outcome.state is LensState.PARTIAL
+    assert Cause.BUDGET in outcome.causes
     assert the_model.requests[0].max_output_tokens == 40_000
     assert all(r.max_output_tokens <= 40_000 for r in the_model.requests)
     assert spend.committed_usd <= LIMITS.reservation_usd
@@ -74,7 +79,11 @@ def test_a_call_over_the_reservation_is_sent_with_the_cap_it_can_cover(tmp_path)
 def test_a_call_that_fits_whole_keeps_the_models_cap(tmp_path):
     the_model = PricedModel([READ_ALL, final()])
     outcome, _, _ = attempt(tmp_path, [], model=the_model)
-    assert outcome.state is LensState.CLEAN
+    # Issue #906: the reply turn is the held-back finalize -- the
+    # reservation could not have covered a third call -- so the attempt
+    # is partial with the limit named; the first call's cap is unchanged.
+    assert outcome.state is LensState.PARTIAL
+    assert Cause.BUDGET in outcome.causes
     assert the_model.requests[0].max_output_tokens is None
 
 
@@ -121,7 +130,12 @@ def test_a_failed_calls_resend_takes_the_models_cap_again(tmp_path):
     outcome, _, spend = attempt(
         tmp_path, [], model=the_model, limits=limits, spend=spent("1.00", limits)
     )
-    assert outcome.state is LensState.CLEAN
+    # Issue #906: the reply turn is the held-back finalize -- past it the
+    # reservation could not cover another call -- so the attempt is
+    # partial with the limit named; the failed call's release and the
+    # whole-cap resends are unchanged.
+    assert outcome.state is LensState.PARTIAL
+    assert Cause.BUDGET in outcome.causes
     assert [r.max_output_tokens for r in the_model.requests] == [None, None, None]
     assert spend.calls == 3
     assert spend.committed_usd == Decimal("1.00") + 2 * COST
@@ -142,7 +156,12 @@ def test_a_timeout_resend_refits_against_the_remainder_then_left(tmp_path):
     outcome, _, spend = attempt(
         tmp_path, [], model=the_model, limits=limits, spend=spent("1.00", limits)
     )
-    assert outcome.state is LensState.CLEAN
+    # Issue #906: the reply turn is the held-back finalize -- past it the
+    # reservation could not cover another call -- so the attempt is
+    # partial with the limit named; the timeout's hold and both refits
+    # are unchanged.
+    assert outcome.state is LensState.PARTIAL
+    assert Cause.BUDGET in outcome.causes
     assert [r.max_output_tokens for r in the_model.requests] == [None, 16_000, 14_000]
     assert spend.calls == 3
 

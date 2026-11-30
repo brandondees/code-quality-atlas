@@ -2736,7 +2736,21 @@ D41 records the 2026-11-12 probe that did.
   deadline during a tool call. A limit stop names the limit, the
   configured value, the observed value, and the flag or variable that
   changes it. A token refusal is `INPUT_CAP`, `OUTPUT_CAP`,
-  `REASONING_CAP`, or `CONTEXT`, not a model error.
+  `REASONING_CAP`, or `CONTEXT`, not a model error. The turn cap, either
+  wall clock and the dollar reservation hold their last room for a
+  finalize turn of their own (#906): before the limit takes the attempt's
+  last turn -- the cap's final turn, a clock whose remaining time no
+  longer fits another full turn (one request timeout, the bound the
+  timeout retry is gated on), or a reservation that cannot cover two more
+  calls' worst cases -- the existing finalize-now prompt is injected and
+  that turn is the finalize. Its reply is judged like any final reply
+  (repair turns included while room remains), the lens is still partial
+  with the limit named even when the reply attested, and no ceiling is
+  raised: the reserve comes out of the room the attempt already had, and
+  an attempt with no room left ends as it always did. The reserve does
+  not preempt a follow-up turn already owed (the unread list, a repair, a
+  stall nudge awaiting its answer) and does not fire before the attempt
+  has verified anything -- a tool call that succeeded.
 - **Checking the reply.** The reply must meet the finding contract
   (`lens_contract.py`) and name the lens and its body digest. Each quote is
   checked against the head file at the cited lines. The cited span is the
