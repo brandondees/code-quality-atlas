@@ -1225,6 +1225,13 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     assert shape_auto_includes(("docs/rfc/007-new.md",), diff=authored) == (
         DECISION_LENS,
     )
+    # The same authored record on a repo whose files keep CRLF endings:
+    # the fold at the shared split keeps the section's path clean, so the
+    # record still classifies as authored, not as an edit of an existing
+    # one.
+    assert shape_auto_includes(
+        ("docs/rfc/007-new.md",), diff=authored.replace("\n", "\r\n")
+    ) == (DECISION_LENS,)
     # An edited record whose changed PROSE says "new file" is still an
     # edit: the new-file shape is git's header line, not the body's words
     # (the round-3 Major's repro -- the body-text match dropped the

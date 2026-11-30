@@ -179,6 +179,48 @@ def test_an_indentation_and_line_ending_difference_does_not_decide():
     assert result == InlinePosition(CALC, Side.RIGHT, 1, 1)
 
 
+CRLF_DIFF = (
+    "diff --git a/calc.py b/calc.py\r\n"
+    "--- a/calc.py\r\n"
+    "+++ b/calc.py\r\n"
+    "@@ -1,2 +1,3 @@\r\n"
+    " def total(xs):\r\n"
+    "+    cleaned = [round(x, 2) for x in xs]\r\n"
+    "+    return sum(cleaned)\r\n"
+    "diff --git a/gone.py b/gone.py\r\n"
+    "--- a/gone.py\r\n"
+    "+++ /dev/null\r\n"
+    "@@ -1,2 +0,0 @@\r\n"
+    "-import os\r\n"
+    "-os.system(cmd)\r\n"
+)
+
+
+def test_a_crlf_diff_places_its_added_lines():
+    """A repo whose files keep CRLF endings serves a diff whose every
+    line ends with a carriage return; the endings fold to LF at the
+    parse's one boundary step, so the section's path is the path the
+    finding cites and the added line is the line the quote carries --
+    the same placement an LF diff yields."""
+    result = place(
+        LineRange(CALC, 2, 2),
+        "cleaned = [round(x, 2) for x in xs]",
+        parse_hunks(CRLF_DIFF),
+    )
+    assert result == InlinePosition(CALC, Side.RIGHT, 2, 2)
+
+
+def test_a_crlf_diff_places_its_removed_lines_under_the_old_path():
+    """The deleted file's section names no new path (`+++ /dev/null`), so
+    the placement reads the old path off the `---` header -- also
+    carriage-return-terminated in a CRLF diff -- and anchors the removed
+    run LEFT under the name the finding cites."""
+    result = place(
+        LineRange(GONE, 1, 2), "import os\nos.system(cmd)", parse_hunks(CRLF_DIFF)
+    )
+    assert result == InlinePosition(GONE, Side.LEFT, 1, 2)
+
+
 def test_a_fragment_of_one_line_anchors_that_line():
     result = place(LineRange(CALC, 2, 2), "round(x, 2) for x", FILES)
     assert result == InlinePosition(CALC, Side.RIGHT, 2, 2)

@@ -2910,6 +2910,126 @@ def test_the_threads_read_spends_the_optional_budget_and_the_post_stands(tmp_pat
     assert _posted_body(github)["comments"]
 
 
+class CountingTokens:
+    """A token source that counts its mints, so a test can see which
+    reads reached the mint and which were refused before it."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def token(self) -> str:
+        self.count += 1
+        return "ghs_test"
+
+
+def test_an_optional_read_the_budget_cannot_serve_mints_no_token(tmp_path):
+    """The optional reads' budget is checked before the mint: a read the
+    spent budget cannot serve raises before a token is minted and before
+    any request is sent -- the read costs the read, not a mint the
+    request never uses -- and the post stands without it."""
+    github = GitHub(diff=SERVICE_DIFF)
+    original = github.request
+    clock = {"t": 0.0}
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and url.endswith("/pulls/7"):
+            clock["t"] += _OPTIONAL_READS_BUDGET_S + 5
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    mints = CountingTokens()
+    poster = ReviewPoster(
+        github,
+        mints,
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        now=lambda: clock["t"],
+    )
+    assert poster.post(EVENT, _inline_report(PLACED)) is False
+    # One mint per read that ran: the review list, the base read, and the
+    # create. The comparison and every later optional read were refused
+    # before their mint, so no compare or GraphQL request was sent.
+    assert mints.count == 3
+    sent = [call[1] for call in github.calls]
+    assert not any("/compare/" in url for url in sent)
+    assert not any(url.endswith("/comments?per_page=100") for url in sent)
+    assert not any(url.endswith("/graphql") for url in sent)
+    assert "comments" not in _posted_body(github)
+
+
+def test_the_diff_tokens_secrets_join_the_scrubbers_sources(tmp_path, monkeypatch):
+    """The diff reads' own mint is a second token source, and its secrets
+    join the scrubber's sources beside the posting token's: a diff-read
+    token quoted into a finding is redacted like any other minted value.
+    The posting mint's own join is pinned elsewhere; only a test whose
+    two mints return different values can tell this join apart from
+    dropping the diff source."""
+    from atlas_reviewer.service_post import publisher_from_env
+
+    class DistinctMints:
+        """One token source per construction, each minting a value of its
+        own: the factory builds the posting token first, the diff token
+        second, so the slot names the source a minted value belongs to."""
+
+        next_slot = 0
+
+        def __init__(self, *args, **kwargs) -> None:
+            DistinctMints.next_slot += 1
+            self._slot = DistinctMints.next_slot
+            self._values: list[str] = []
+
+        def token(self) -> str:
+            value = f"ghs_mint{self._slot}secretvalue"
+            self._values.append(value)
+            return value
+
+        def secrets(self) -> tuple[str, ...]:
+            return tuple(self._values)
+
+        def limit_timeout(self, seconds: float) -> None:
+            return None
+
+    DistinctMints.next_slot = 0
+    monkeypatch.setattr(
+        "atlas_reviewer.service_post.AppInstallationTokens", DistinctMints
+    )
+    posting, diff_read = "ghs_mint1secretvalue", "ghs_mint2secretvalue"
+    report = _inline_report(
+        inline_finding(
+            "L1-F1",
+            "calc.py:2",
+            f"leaked {posting} and {diff_read}",
+            fix="sum first, round last",
+            evidence="cleaned = [round(x, 2) for x in xs]",
+        )
+    )
+    github = GitHub(diff=SERVICE_DIFF)
+    poster = publisher_from_env(
+        {
+            "ATLAS_GITHUB_APP_ID": "5648875",
+            "ATLAS_GITHUB_APP_PRIVATE_KEY": "pem-secret-value",
+            "ATLAS_GITHUB_INSTALLATION_ID": "1",
+            "ATLAS_GITHUB_APP_SLUG": "code-quality-atlas",
+            "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        },
+        frozenset({REPO}),
+        tmp_path,
+        transport=github,
+        clock=SystemClock(),
+    )
+    poster.post(EVENT, report)
+    # The diff read ran, so the diff mint happened and its value is the
+    # one the finding carried; a vacuous pass here would mean the read
+    # never minted.
+    assert any("/compare/" in call[1] for call in github.calls)
+    payload = _posted_body(github)
+    assert diff_read not in payload["body"]
+    assert posting not in payload["body"]
+    for comment in payload["comments"]:
+        assert diff_read not in str(comment["body"])
+
+
 def test_the_comments_read_spends_the_optional_budget_and_the_post_stands(tmp_path):
     """The dedupe's read runs inside the optional reads' budget: a read
     whose budget is spent degrades to no dedupe -- a maybe-missed repeat
