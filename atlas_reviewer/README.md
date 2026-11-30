@@ -1046,8 +1046,16 @@ Nov 25 analysis found missing.
 fixture's pull request, no picker call; a comma-separated list fixes the
 set by name. `--run-file PATH` writes the eval-parity run file from the
 completed review — the loader's own schema, with this run's own settled
-usage recorded (the cost the review committed and the wall it took) and
-the comparison fields null — and `--tool-log PATH` logs every tool
+usage recorded: the cost the review committed and the wall the command
+took, the lens plan's size (`lenses_planned`) and the planned lenses at
+least one of whose entries ran clean (`lenses_clean`, D76's rule), and
+the run's cache sessions' reported totals (`cache_read_tokens`,
+`cache_write_tokens`, `previous_turn_misses`). A review whose models
+reported no cache sessions — the scripted and dry models record none —
+leaves the cache fields null rather than claiming a zero, and
+`false_positive_majors` stays null: whether a raised Major was a false
+positive is the kit's judgment against the key, not the run's own.
+`--tool-log PATH` logs every tool
 result, as the model saw it
 (rendered and capped), one JSON line each naming the lens that served the
 call (the pooled lenses' lines interleave in one file), so a diagnosis

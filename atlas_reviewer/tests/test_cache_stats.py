@@ -86,6 +86,24 @@ def test_cache_writes_sum_and_unreported_writes_add_nothing():
     assert one.final_prompt_tokens == 30_000
 
 
+def test_cache_reads_sum_every_turns_reported_count():
+    """The run-level read figure is every turn's reported cached count,
+    not only the sessions' opening turns': the per-call facts the usage
+    log carries are the same numbers, so the two sums agree."""
+    one = session(
+        "",
+        turn(20_000, cached=0, written=20_000),
+        turn(26_000, cached=20_000),
+        turn(30_000, cached=26_000),
+    )
+    assert one.cache_read_tokens == 46_000
+
+
+def test_unreported_reads_add_nothing_to_the_read_figure():
+    one = session("", turn(20_000), turn(26_000, cached=20_000))
+    assert one.cache_read_tokens == 20_000
+
+
 def test_final_context_is_the_last_reported_prompt_count():
     one = session("", turn(20_000), turn(None), turn(30_000), turn(None))
     assert one.final_prompt_tokens == 30_000

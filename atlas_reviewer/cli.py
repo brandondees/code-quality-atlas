@@ -54,6 +54,7 @@ from atlas_reviewer.budget import (
     DailySpend,
     ReviewBudget,
 )
+from atlas_reviewer.cache_stats import CacheSession
 from atlas_reviewer.ci_block import ci_block
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.committed_secrets import scan_diff
@@ -80,6 +81,7 @@ from atlas_reviewer.coordinator import (
     NONCE_BYTES,
     AgenticReview,
     LensState,
+    _entries_by_lens,
     _first_limit_stop,
     endpoint_class,
     first_turn,
@@ -471,6 +473,11 @@ class _Run:
     # The completed review, for the command variants that post-process it
     # (`eval-run`'s run file); None for every other command.
     review: AgenticReview | None = None
+    # The completed review's prompt-cache sessions, collected from the
+    # live adapters the review created (issue #695); empty for the
+    # scripted and dry models, which record none, and for every other
+    # command.
+    cache_sessions: tuple[CacheSession, ...] = ()
 
 
 def _review_lock(
@@ -1414,6 +1421,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                         for use in plan.uses
                         if use.status is LensStatus.NOT_RUN
                     ),
+                    planned_lenses=names,
                 )
                 run.review = review
                 span.set("atlas.review_event", review.event.value)
@@ -1427,15 +1435,25 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             )  # fmt: skip
         finally:
             release_shared()
+    # Every live adapter the review created, so the draft's prompt-cache
+    # section and `eval-run`'s run file cover each lens's own (#695). The
+    # pool creates each adapter when its lens run starts, so the
+    # collection order follows the pool's scheduling, not lens-name
+    # order; the draft orders the sessions by lens name (round-2 review,
+    # Nit 4). Dry-run and scripted models record none.
+    cache = tuple(
+        session for model in live_models for session in model.cache_sessions()
+    )
+    run.cache_sessions = cache
     return _emit_agentic_draft(
-        review, names, live_models, redactor, args, run, telemetry, out, err
+        review, names, cache, redactor, args, run, telemetry, out, err
     )
 
 
 def _emit_agentic_draft(
     review: AgenticReview,
     names: Sequence[str],
-    live_models: Sequence[OpenRouterLensModel | TenantLensModel],
+    cache: Sequence[CacheSession],
     redactor: Redactor,
     args: argparse.Namespace,
     run: _Run,
@@ -1443,13 +1461,9 @@ def _emit_agentic_draft(
     out: TextIO,
     err: TextIO,
 ) -> int:
-    """The agentic draft's render and exit codes. The pool creates each
-    adapter when its lens run starts, so the cache's collection order
-    follows the pool's scheduling, not lens-name order; the draft orders
-    the sessions by lens name (round-2 review, Nit 4)."""
-    cache = tuple(
-        session for model in live_models for session in model.cache_sessions()
-    )
+    """The agentic draft's render and exit codes. The sessions arrive
+    collected (`_cmd_agentic_review` reads each adapter once); the draft
+    orders them by lens name (round-2 review, Nit 4)."""
     written = _emit(render_draft(review, redactor, cache=cache), args.out, out, err)
     (out if written else err).write(
         f"{_telemetry_line(run, telemetry)}"
@@ -2818,14 +2832,23 @@ def _run_file_from(
     model: str,
     repetition: int,
     wall_seconds: float,
+    cache: Sequence[CacheSession],
 ) -> dict[str, object]:
     """The eval-parity run file (the loader's schema) built from the
     completed review: the lenses' states in the loader's own run/not-run
     reading, and the verified findings with the locations the grader
     matches. The cost and the wall are this run's own settled usage (the
     spend the review committed, the wall the command took); the
-    comparison fields stay null: this file is one run, not a
-    measurement."""
+    comparison fields come from the same review and its cache sessions,
+    so the validation report builds its per-run table from the file
+    alone: `lenses_planned` counts the lens plan's loaded names,
+    `lenses_clean` the planned lenses at least one of whose entries ran
+    clean (D76's rule), and the cache fields the sessions' reported
+    totals. A review with no cache sessions -- the scripted and dry
+    models record none -- leaves the cache fields null: nothing
+    reported is not a reported zero. `false_positive_majors` stays null:
+    whether a raised Major was a false positive is the kit's judgment
+    against the key, not the run's own."""
     lenses_run, lenses_not_run, lenses_failed = [], [], []
     for lens in review.lenses:
         name = lens.lens
@@ -2857,6 +2880,25 @@ def _run_file_from(
             finding["line"] = location.start
             finding["end_line"] = location.end
         findings.append(finding)
+    # The comparison fields the gate's report reads (D71's run-file
+    # fields): the plan's size, the planned lenses that ran clean by
+    # D76's at-least-one-clean-entry rule, and the cache sessions' own
+    # reported totals -- reads, writes and previous-turn misses, the
+    # misses straight from `CacheSession.misses`' definition.
+    clean = 0
+    if review.planned_lenses:
+        entries = _entries_by_lens(review.lenses)
+        clean = sum(
+            1
+            for name in review.planned_lenses
+            if any(entry.state is LensState.CLEAN for entry in entries.get(name, ()))
+        )
+    if cache:
+        cache_read: int | None = sum(session.cache_read_tokens for session in cache)
+        cache_write: int | None = sum(session.cache_write_tokens for session in cache)
+        misses: int | None = sum(session.misses for session in cache)
+    else:
+        cache_read = cache_write = misses = None
     return {
         "pr": event.pr_number,
         "model": model,
@@ -2872,13 +2914,13 @@ def _run_file_from(
         "limit_stops": _run_file_limit_stops(review),
         "findings": findings,
         "false_positive_majors": None,
-        "lenses_clean": None,
-        "lenses_planned": None,
+        "lenses_clean": clean,
+        "lenses_planned": len(review.planned_lenses),
         "cost_usd": float(review.committed_usd),
         "wall_seconds": round(wall_seconds, 1),
-        "cache_read_tokens": None,
-        "cache_write_tokens": None,
-        "previous_turn_misses": None,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "previous_turn_misses": misses,
     }
 
 
@@ -2988,7 +3030,12 @@ def _write_eval_run_file(
         return
     model = args.model or run.env.get("ATLAS_MODEL", "recorded-fixture")
     payload = _run_file_from(
-        review, load_event(Path(args.event)), model, args.repetition, wall_seconds
+        review,
+        load_event(Path(args.event)),
+        model,
+        args.repetition,
+        wall_seconds,
+        run.cache_sessions,
     )
     run_path = Path(args.run_file)
     run_path.parent.mkdir(parents=True, exist_ok=True)
