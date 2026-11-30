@@ -5572,8 +5572,7 @@ smaller findings; all fixed here, offline throughout.
 
 **The Blocker — the marker, and why every gate missed it.** The rebase's
 fixture-docstring resolution replaced the two sides' overlapping text but
-left the `<<<<<<< HEAD` line itself sitting in the module docstring --
-syntactically invisible (it is string content), so the gate, ruff, mypy
+left the `syntactically invisible (it is string content), so the gate, ruff, mypy
 and both suites stayed green over an unfinished conflict resolution. The
 line is deleted; the merged text around it was already the correct
 resolution.
@@ -5585,7 +5584,8 @@ line starting with seven `<` or seven `>` followed by a space (git's own
 `<<<<<<< HEAD` and `>>>>>>> label`), or a line that is exactly seven `=`.
 The divider's one legitimate look is a setext heading's underline, which
 directly follows the heading text -- so in a markdown or RST file a
-`=======` is flagged only when the line above is blank, while in every
+`
+
 other tracked file it is flagged outright (no shape a source file,
 fixture or workflow legitimately carries is that line; the blocker sat
 exactly there, in a `.py` file). The first narrowing draft keyed the
@@ -7123,6 +7123,7 @@ are stated rather than smoothed over: a display name several selected
 rows share cannot tell which regional endpoint served the call, and a
 response that names no provider at all cannot be checked.
 
+<<<<<<< HEAD
 ## 2026-11-30 — the eval fixtures' binaries leave GitHub's source archives (D100)
 
 The live reviewer service refused every review of this repo before any
@@ -7179,3 +7180,60 @@ archive, and `FIXTURE.md` must still be present — the narrowing asserted,
 not assumed. `.gitattributes` joined ci.yml's `python` paths-filter and
 the session-log gate's mechanical exclusions so an attributes-only PR
 still reruns the guard.
+=======
+## 2026-11-30 — the service publishes review status on the pull request (issue #910)
+
+The trigger was the Nov 30 live behavior: every review that day (#902,
+#903, #904, #908) was refused at the child's staging — the source archive
+over `MAX_TARBALL_BYTES`, the child's boundary exit — and the service
+posted nothing, because the posting layer publishes only a finished
+review; on the pull request, a refused review was indistinguishable from
+a webhook that never arrived. `atlas_reviewer/service_status.py` is the
+status layer the issue asks for, and the worker calls it at the five
+moments the review's life has: the acknowledgement the moment a claimed
+job is about to run its child (before staging, so the exit-3 refusal
+lands on a PR that already shows the review was admitted), the refusal or
+failure notice when a run settles failed, the supersede notice through
+the one `_note` choke point every supersede settle passes, the refused
+key's cause class beside the D92 error post, and completion tied to the
+posted review.
+
+Two mechanisms, in preference order, per the brief's "check run if the
+App's permissions allow it, comments either way." The check run at the
+reviewed head is preferred: `in_progress` at the ack, one completed run
+at the terminal state — `success` when the COMMENT review posts,
+`neutral` for a refusal or a superseded head, `failure` for a deadline or
+an internal error — found by name and App at the head before it is
+created, so a retry or a redelivered webhook updates the same run. The
+App's documented grant (`deploy-service.md`) names `pull_requests: write`
+as the only write, so `checks: write` is not known to be granted; the
+token is minted for it anyway at the first status update, and a mint
+refusal or a 401/403/404 on the check-run endpoints degrades the
+publisher to the comment path for the rest of the process, named once on
+the telemetry — granting the permission is what keeps the check-run path
+up from the next restart, and the runbook now says so. The comment path
+is the surface the documented grant already serves, the same COMMENT-event
+shape D92's error post established: one status review per head, body a
+fixed header plus the phase's sentence plus the
+`<!-- atlas-service-status: repo#pr#sha -->` marker, updated in place
+through the update-a-review endpoint; an update GitHub refuses falls back
+to one further review carrying the `final` marker, so a refusal is
+visible even where the update is not taken and never piles past that.
+Completion posts nothing on the comment path — the posted review is the
+completion — and a superseded head without a status review of its own
+gains none, while its check run still closes.
+
+The reason classes are the fixed set the worker's outcomes map onto
+(`size-cap`, `staging-refused`, `budget`, `key-refused`, `tenant-refused`,
+`credentials-refused`, `deadline`, `post-failed`, `internal-error`,
+`superseded`), picked by `reason_class` from fixed patterns over the run
+error — the child's stderr tail is untrusted, so the pattern match picks
+the class and the posted text is written in the module, never derived; a
+test pins that no part of the tail reaches a status body. Status posting
+failures are the worker's telemetry and nothing more — the
+`_status_update` wrapper catches its own raises, so the status layer
+cannot fail, block or crash a review. Offline throughout, per the brief:
+the tests drive the publisher through an HTTP fake and stub the checks
+mint at the class boundary; no model key, Sprite, Fly or live GitHub call
+was made.
+
