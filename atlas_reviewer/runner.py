@@ -20,8 +20,9 @@ cleanup ends at most that plus one call window after it starts:
    is uploaded or unpacked -- and proves the flip held with the
    behavioral egress check after the read-back. A runner given a
 4. cap memory; probe which tool binaries exist (tool check); upload the
-   head-SHA tarball over exec stdin to a file, confirming the byte count
-   the runner received; unpack it in a second exec; run each available tool
+   head-SHA tarball over exec stdin to a file in `UPLOAD_CHUNK_BYTES`
+   chunks, confirming the byte count the runner received after each;
+   unpack it in a second exec; run each available tool
 5. destroy -- in `finally`, and from a watchdog timer at the deadline.
    Destroy is idempotent and is verified by a follow-up existence check;
    only the final verified destroy clears the ledger entry, never the
@@ -115,8 +116,14 @@ from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
-# Under the exec stdin limit, so one upload exec always carries a tarball.
+# A review's tarball cap, refused before a runner is created. The upload
+# itself no longer needs one exec to carry the whole archive: it is
+# chunked (`UPLOAD_CHUNK_BYTES` per exec), because a live exec truncated
+# single bodies of about 67,000 to 400,000 bytes to about 68,200 (the
+# 2026-11-30 Stage 1 parity run's setup upload), while bodies under that
+# window and far above it arrived whole.
 MAX_TARBALL_BYTES = 9 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 64_000
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
 EXIT_MARKER = "__ATLAS_EXIT__="
@@ -370,7 +377,7 @@ class RunnerOutcome:
 
 @dataclass(frozen=True)
 class ProbeOutcome:
-    """`stdin_check`, `egress_check`, `framing_sample` and the report's note
+    """`stdin_check`, `upload_check`, `egress_check` and the report's note
     have been through `Telemetry.scrub`. `framing_sample` is the raw
     response to a fixed `echo`; it is scrubbed through a surrogate-escape
     decode, so every byte outside a redacted value keeps the framing it
@@ -381,6 +388,7 @@ class ProbeOutcome:
     framing_sample: bytes
     stdin_check: str
     egress_check: str = "not run"
+    upload_check: str = "not run"
 
 
 @dataclass
@@ -988,11 +996,13 @@ def probe_runner(
     first_frame_s: float = FIRST_FRAME_BUDGET_S,
 ) -> ProbeOutcome:
     """The live-protocol check: provision, probe tools, capture one raw exec
-    response for framing, round-trip stdin, try to connect out, destroy.
-    Uploads and runs nothing from a PR."""
+    response for framing, round-trip stdin, round-trip the upload payloads
+    a live exec was seen to truncate, try to connect out, destroy. Runs
+    nothing from a PR: the upload payloads are controller-built constants."""
     found: dict[str, bool] = {}
     sample: list[bytes] = []
     stdin_check: list[str] = []
+    upload_check: list[str] = []
     egress_check: list[str] = []
 
     def body(run: _Run) -> str:
@@ -1001,6 +1011,7 @@ def probe_runner(
             _raw_exec(run, _Exec("probe", "framing check", f"echo {FRAMING_CHECK}"))
         )
         stdin_check.append(_stdin_roundtrip(run))
+        upload_check.append(_upload_check(run))
         egress_check.append(_egress_check(run))
         if isinstance(probed, ExecFailed):
             return probed.detail
@@ -1018,6 +1029,7 @@ def probe_runner(
         _scrub_bytes(b"".join(sample), telemetry.scrub),
         telemetry.scrub(stdin_check[0]) if stdin_check else "not run",
         telemetry.scrub(egress_check[0]) if egress_check else "not run",
+        telemetry.scrub(upload_check[0]) if upload_check else "not run",
     )
 
 
@@ -1154,6 +1166,39 @@ def _stdin_roundtrip(run: _Run) -> str:
         return f"FAILED sending {sent} bytes: exit {code}: {guest_text(text, 200)}"
     verdict = "ok" if got == sent else "MISMATCH"
     return f"{verdict}: sent {sent} bytes, runner received {got}"
+
+
+# The body sizes a live exec truncated while carrying them whole (about
+# 68.2 KB of anything between about 67,000 and 400,000 bytes; the
+# 2026-11-30 Stage 1 parity run's setup upload): one payload inside that
+# window and one well above it, so this class fails in the probe and not
+# in a paid run.
+UPLOAD_CHECK_BYTES = (75_200, 200_000)
+UPLOAD_CHECK_PATH = "/tmp/atlas-upload-check"
+
+
+def _pattern_bytes(size: int) -> bytes:
+    """Every byte value in rotation, so a truncation cannot hide behind a
+    uniform payload."""
+    return (bytes(range(256)) * (size // 256 + 1))[:size]
+
+
+def _upload_check(run: _Run) -> str:
+    """Upload each probe payload through `_upload`, which confirms the
+    byte count the runner wrote, so a truncated body fails here instead
+    of a paid run."""
+    for n, size in enumerate(UPLOAD_CHECK_BYTES, start=1):
+        try:
+            _upload(
+                run,
+                _pattern_bytes(size),
+                f"{UPLOAD_CHECK_PATH}-{n}",
+                f"upload check {size} bytes",
+            )
+        except BoundaryError as exc:
+            return f"FAILED uploading {size} bytes: {exc}"
+    sizes = " and ".join(str(size) for size in UPLOAD_CHECK_BYTES)
+    return f"ok: uploaded {sizes} bytes"
 
 
 def _create_waits(retries: int) -> tuple[float, ...]:
@@ -1618,7 +1663,7 @@ def _recorded(run: _Run, result: Diagnostic) -> Diagnostic:
 
 def _upload(
     run: _Run,
-    tarball: bytes,
+    data: bytes,
     path: str = SOURCE_ARCHIVE,
     purpose: str = "source upload",
     *,
@@ -1629,30 +1674,59 @@ def _upload(
     runner reports back how many bytes it wrote. `path` is controller-chosen
     and inserted as is. `parents`, when given, is a directory the script
     creates first -- the setup spec's declared files may name a nested
-    path, and `cat >` creates no directories."""
-    size = len(tarball)
-    script = (
-        f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
-    ) + f"cat > {path} && wc -c < {path}"
+    path, and `cat >` creates no directories.
+
+    The body is chunked (`UPLOAD_CHUNK_BYTES` per exec): the first chunk
+    `cat >`, the rest `cat >>`, and every chunk's own `wc -c <` confirms
+    the cumulative total. A live exec truncated single bodies between
+    about 67,000 and 400,000 bytes to about 68,200 (2026-11-30, the Stage
+    1 parity run's setup upload), so a chunk stays under that window and
+    a truncated append cannot pass the count unnoticed."""
+    size = len(data)
+    chunks = [
+        data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
+    ]
+    if not chunks:
+        chunks = [b""]
+    mkdir = f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
+
+    def carry() -> int:
+        written = 0
+        for n, chunk in enumerate(chunks):
+            script = (
+                f"{mkdir if n == 0 else ''}cat {'>' if n == 0 else '>>'} {path}"
+                f" && wc -c < {path}"
+            )
+            written = _confirm_upload(
+                _exec(run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S)),
+                written + len(chunk),
+                n,
+                len(chunks),
+                purpose,
+            )
+        return written
+
     run.telemetry.span(
         "upload",
         f"{size}-byte tarball",
-        lambda: _confirm_upload(
-            _exec(run, _Exec("upload", purpose, script, tarball, UPLOAD_BUDGET_S)),
-            size,
-        ),
+        carry,
         {"bytes": size},
         lambda got: {"runner_received": got},
     )
 
 
-def _confirm_upload(result: tuple[int | None, str], size: int) -> int:
+def _confirm_upload(
+    result: tuple[int | None, str], expected: int, chunk: int, chunks: int, purpose: str
+) -> int:
+    """The runner's `wc -c` after the chunk names the cumulative total the
+    file holds so far."""
     code, text = result
     got = _last_int(text)
-    if code != 0 or got != size:
+    if code != 0 or got != expected:
         raise BoundaryError(
-            f"source upload: runner wrote {got} of {size} bytes "
-            f"(exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
+            f"{purpose}: runner wrote {got} of {expected} bytes "
+            f"(chunk {chunk + 1} of {chunks}, exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
         )
     return got
 

@@ -35,7 +35,33 @@ from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
 
 _HANG_LIMIT_S = 10.0
 _FEED_RE = re.compile(r"head -c (\d+) \| \{ ")
+# An upload exec's script inside its wrapper (`_upload`'s shape): one
+# `cat >` or `cat >>` and the trailing `wc -c <` confirmation, last before
+# the wrapper's closing brace. Only this exact shape is modeled as a file
+# write; a `wc -c` embedded anywhere else in a script keeps falling
+# through to `_answer`.
+_UPLOAD_RE = re.compile(r"cat (>{1,2}) (\S+)(?: && wc -c < (\S+))?\n\}")
+# A bare read-back exec (`wc -c < path` last before the closing brace),
+# answered from the same file model.
+_WC_READ_RE = re.compile(r"wc -c < (\S+)\n\}")
 PYENV_PYTHON = f"{PYENV_VERSIONS}/3.13.7/bin/python3"
+
+
+def _upload_answer(
+    sprite: _Sprite, upload: re.Match[str], stdin: bytes
+) -> tuple[str, int]:
+    """The runner-side model of an upload exec: the fed body lands on the
+    file whole -- `cat >` truncates, `cat >>` appends -- and the trailing
+    `wc -c <` reports the file's size, so a chunked upload's per-chunk
+    confirmation reads the running total."""
+    path = upload.group(2)
+    if upload.group(1) == ">>":
+        sprite.files[path] = sprite.files.get(path, b"") + stdin
+    else:
+        sprite.files[path] = stdin
+    if upload.group(3) is not None:
+        return str(len(sprite.files[path])), 0
+    return "", 0
 
 
 @dataclass(frozen=True)
@@ -55,6 +81,7 @@ class _Sprite:
     network_rules: list[Json] = field(default_factory=list)
     memory_mb: int | None = None
     destroyed: threading.Event = field(default_factory=threading.Event)
+    files: dict[str, bytes] = field(default_factory=dict)
 
 
 @dataclass
@@ -168,7 +195,14 @@ class FakeSprites:
             if not sprite.destroyed.wait(_HANG_LIMIT_S):
                 raise BoundaryError("fake hang limit reached; nothing destroyed it")
             raise BoundaryError("exec connection closed")
-        stdout, code = self._answer(script, _fed(script, stdin))
+        upload = _UPLOAD_RE.search(script)
+        read_back = _WC_READ_RE.search(script)
+        if upload is not None:
+            stdout, code = _upload_answer(sprite, upload, stdin)
+        elif read_back is not None:
+            stdout, code = str(len(sprite.files.get(read_back.group(1), b""))), 0
+        else:
+            stdout, code = self._answer(script, _fed(script, stdin))
         start = f"{START_MARKER}\n" if START_MARKER in script else ""
         return b"\x01" + f"{start}{stdout}\n{EXIT_MARKER}{code}\n".encode()
 
