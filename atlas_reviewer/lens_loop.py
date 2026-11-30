@@ -2818,9 +2818,10 @@ def _reservation_hit(spend: Spend, worst: Decimal) -> LimitHit:
 class _AttemptClocks:
     """The four clock marks one attempt runs between: when the attempt
     and the review started, and the two deadlines (`lens_deadline` is
-    already the review deadline's clamp). One object for the readers that
-    judge the attempt against the wall -- `_time_up`'s cut and the
-    finalize reserve's hold-back -- so neither re-derives them."""
+    already the review deadline's clamp). One object for the finalize
+    reserve's hold-back, so it need not take the marks one by one;
+    `_time_up`, the cut that judges the same marks, keeps its own
+    signature."""
 
     attempt_start: float
     review_started: float
@@ -2919,8 +2920,6 @@ def _hold_back_finalize(
     (`_with_session_stop` on a later stop, the attached hit on an
     accepted reply)."""
     reserve = _finalize_reserve(p, limits, clock, model, spend, clocks)
-    if reserve is None:
-        return
     if reserve is None:
         return
     label = _RESERVE_LABELS[reserve.limit]
