@@ -2039,7 +2039,9 @@ def _reassess_call(
     re-runs the bounded call. The call is reserved at its worst case
     against the review's shared spend (D68's derived limits and dollar
     ceiling) and settled like any turn; a BYOK refusal halts the review's
-    spend the way one in the loop does."""
+    spend the way one in the loop does. The settled call is reported to
+    the eval run's usage sink under `reassess`, like the other
+    controller calls, so the run's log carries it beside the lenses'."""
     sources = read_sources(trees.head, diff, scope)
     request = TurnRequest(
         reassess_system(lens, body, contract, fence_nonce),
@@ -2061,6 +2063,7 @@ def _reassess_call(
             limit_hit=found,
         )
     worst = reserved.worst
+    started = clock.monotonic()
     try:
         reply = model.turn(request)
     except KeyRefusedError as exc:
@@ -2069,11 +2072,13 @@ def _reassess_call(
         # and the refusal is never retried. The settle and the halt land
         # under one lock (`fail_and_halt`).
         spend.fail_and_halt(worst, None, exc.review_error)
+        report_call("reassess", 0, clock.monotonic() - started, Decimal(0))
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED, frozenset({Cause.MODEL_ERROR}), detail=str(exc)
         )
     except ByokRefusedError as exc:
         spend.settle(worst, None)
+        report_call("reassess", 0, clock.monotonic() - started, worst)
         spend.halt()
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED, frozenset({Cause.MODEL_ERROR}), detail=str(exc)
@@ -2081,6 +2086,7 @@ def _reassess_call(
     except TransportError as exc:
         # Written and never answered: a hold, not a bill (D58, D93).
         spend.hold(worst)
+        report_call("reassess", 0, clock.monotonic() - started, Decimal(0), worst)
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED,
             frozenset({Cause.TRANSPORT_ERROR}),
@@ -2096,16 +2102,25 @@ def _reassess_call(
         reported = exc.reported_cost
         if reported is not None and valid_cost(reported):
             spend.settle(worst, reported)
+            report_call("reassess", 0, clock.monotonic() - started, reported)
         elif reported is not None:
             spend.settle(worst, None)
+            report_call("reassess", 0, clock.monotonic() - started, worst)
         else:
             spend.settle_failure(worst, None)
+            report_call("reassess", 0, clock.monotonic() - started, Decimal(0))
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED,
             frozenset({_refusal_cause(exc)}),
             detail=str(exc),
         )
     spend.settle(worst, reply.cost_usd)
+    report_call(
+        "reassess",
+        0,
+        clock.monotonic() - started,
+        reply.cost_usd if valid_cost(reply.cost_usd) else worst,
+    )
     if not isinstance(reply, FinalReply):
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED,

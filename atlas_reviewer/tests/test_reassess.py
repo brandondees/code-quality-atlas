@@ -413,6 +413,34 @@ def test_the_reassessment_call_is_charged_to_the_review_s_spend(tmp_path):
     assert ledger(tmp_path).evidence_digest(REASSESS_KEY) == NEWER
 
 
+def test_the_reassessment_call_reports_to_the_usage_sink(tmp_path):
+    """The eval run's per-call log carries the re-assessment too: the
+    reused review's one settled call reports under its own label with
+    attempt 0, and the lines' costs sum to the review's committed spend
+    -- the invariant the lenses' and the other controller calls' lines
+    meet."""
+    from atlas_reviewer.call_facts import ServedCall, clear_usage_sink, note_usage_sink
+
+    review(tmp_path, [READ_ALL, final(finding())], evidence_digest=UNCHANGED)
+    seen: list[ServedCall] = []
+    note_usage_sink(seen.append)
+    try:
+        again, _, _ = review(
+            tmp_path,
+            [reassess_reply()],
+            evidence_digest=NEWER,
+            context=ci_context("check_run:7003 lint FAIL"),
+        )
+    finally:
+        clear_usage_sink()
+    # The reuse run's only model call is the re-assessment.
+    assert [item.lens for item in seen] == ["reassess"]
+    (call,) = seen
+    assert call.attempt == 0
+    assert call.cost_usd == COST
+    assert Decimal(again.committed_usd) == sum(item.cost_usd for item in seen)
+
+
 class Overpriced:
     """A model whose re-assessment call cannot fit the reservation: the
     worst case is priced, the reserve refuses, and no turn is ever sent."""

@@ -4083,6 +4083,7 @@ def test_the_usage_sink_does_not_outlive_its_run(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
     assert first_log.read_text(encoding="utf-8") == first_run_lines
 
+
 def test_eval_lenses_owners_reads_the_parity_key():
     event = PrEvent("brandondees/code-quality-atlas", 640, "a" * 40)
     # The owner set is derived from the key, not hardcoded here: the same

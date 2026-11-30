@@ -7094,7 +7094,7 @@ own pinning. Both land behind `eval-run --usage-log`: one JSON object
 per settled model call, emitted where the settle happens — the lens
 loop's `_place_call` for the lenses' calls and the controller's own
 settle ladders (`_reserved_turn` for the merge and carry calls, the
-decision call's own) for the rest — so the per-call cost is the amount
+decision call's and the D73 re-assessment's own) for the rest — so the per-call cost is the amount
 the run actually committed: reported cost, reservation for a
 served-but-unpriced response, $0 for a refusal, and a hold's
 reservation on `held_usd`. The controller calls carry their own label

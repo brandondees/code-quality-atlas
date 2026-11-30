@@ -2028,11 +2028,20 @@ def test_a_display_name_next_to_a_different_tag_is_still_selected():
 
 def test_served_provider_slugs_reads_a_row_tag_and_its_display_name():
     """The served response's provider text reaches the slug through the
-    selected rows' own two spellings, and nothing else matches."""
+    selected rows' own two spellings, and nothing else matches: the
+    match is equality, so a lookalike host, a case variant, or a
+    whitespace-padded text is off the route, however close it reads."""
     rows = [with_terms({"tag": "amazon-bedrock"}), with_terms({"tag": "deepinfra/fp8"})]
     assert served_provider_slugs(rows, "amazon-bedrock") == ("amazon-bedrock",)
     assert served_provider_slugs(rows, "Amazon Bedrock") == ("amazon-bedrock",)
     assert served_provider_slugs(rows, "DeepInfra") == ("deepinfra/fp8",)
+    # The lookalike, the case variant, and the padded text name no row:
+    # a prefix or case-insensitive match would admit a host the route
+    # never selected.
+    assert served_provider_slugs(rows, "amazon-bedrock-evil") == ()
+    assert served_provider_slugs(rows, "amazon-bedrock/eu-west-1") == ()
+    assert served_provider_slugs(rows, "AMAZON-BEDROCK") == ()
+    assert served_provider_slugs(rows, " amazon-bedrock") == ()
     assert served_provider_slugs(rows, "amazon bedrock") == ()
     assert served_provider_slugs(rows, "") == ()
     assert served_provider_slugs(rows, None) == ()

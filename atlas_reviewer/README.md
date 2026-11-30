@@ -1064,7 +1064,8 @@ reads what happened instead of inferring it from statuses.
 `--usage-log PATH` logs every settled model call the review's own
 accounting booked, one JSON object
 per line: the lens that made it and the attempt it belongs to — or the
-controller call's own label (`merge`, `carry`, `decision`) with attempt
+controller call's own label (`merge`, `carry`, `decision`, `reassess`)
+with attempt
 0 for a call outside the lens loop — the
 seconds the call took, and the cost the settle committed (`cost_usd` —
 the reported cost when the response priced, the reservation when it was
