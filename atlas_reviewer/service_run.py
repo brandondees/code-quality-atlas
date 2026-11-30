@@ -950,6 +950,105 @@ def finding_class(line: str) -> tuple[Severity | None, str]:
         return None, lens
 
 
+@dataclass(frozen=True)
+class ParsedFinding:
+    """A controller-rendered finding line, parsed into the fields an
+    inline comment is built from (issue #889): the minted id, the
+    severity, the location span's text, and the finding, fix and
+    evidence spans' text -- each already the inert text the draft
+    carries, with its JSON escaping (`quote_untrusted`'s) undone.
+
+    `evidence` is empty on a carried finding's line: the carry-forward
+    writes no evidence clause, and the location it carries is the one
+    its own quote check verified against the new head."""
+
+    id: str
+    severity: Severity | None
+    location_text: str
+    finding: str
+    fix: str = ""
+    evidence: str = ""
+
+
+_DRAFT_FINDING = re.compile(
+    r"^(?:- )?\*\*(?P<id>[^*]+)\*\* "
+    r"\[(?P<tags>[^\]]*)\] "
+    r"`(?P<location>[^`]*)` "
+    r"\([^)]*\): "
+)
+_SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
+    ("finding", None),
+    ("fix", ". Fix: "),
+    ("evidence", ". Evidence: "),
+    ("siblings", ". Siblings: "),
+    ("merge", " Merge: "),
+)
+
+
+def parsed_finding(line: str) -> ParsedFinding | None:
+    """One finding line parsed for the poster, or None when the line is
+    not a finding line this coordinator renders.
+
+    The line's spans are read in order -- finding, fix, evidence,
+    siblings, merge -- each named by the controller text between the
+    spans, so a `. Fix: ` written inside a finding's own text cannot be
+    mistaken for the fix's label: only the text *between* spans is read
+    for labels, and a span never carries a raw backtick. The span
+    content is `quote_untrusted`'s JSON string literal, undone by one
+    `json.loads`; a span another writer left plain is read literally."""
+    match = _DRAFT_FINDING.match(line)
+    if match is None:
+        return None
+
+    def unescaped(content: str) -> str:
+        """The span content's text: `quote_untrusted` writes the JSON
+        string literal of the text, so one `json.loads` reads it back; a
+        span some other writer left plain is read literally, and a value
+        that loads to something other than a string is not a span's
+        text."""
+        try:
+            loaded = json.loads(content)
+        except json.JSONDecodeError:
+            return content
+        return content if not isinstance(loaded, str) else loaded
+
+    rest = line[match.end() :]
+    spans: dict[str, str] = {}
+    position = 0
+    for label, separator in _SPAN_LABELS:
+        if separator is not None:
+            if not rest.startswith(separator, position):
+                break
+            position += len(separator)
+        if position >= len(rest) or rest[position] != "`":
+            break
+        end = rest.find("`", position + 1)
+        if end < 0:
+            break
+        text = unescaped(rest[position + 1 : end])
+        spans[label] = text
+        position = end + 1
+    if "finding" not in spans:
+        return None
+    location_text = unescaped(match.group("location"))
+    tags = match.group("tags").split(", ")
+    name = ""
+    if tags:
+        name = tags[1] if tags[0] == "carried" and len(tags) > 1 else tags[0]
+    try:
+        severity: Severity | None = Severity(name)
+    except ValueError:
+        severity = None
+    return ParsedFinding(
+        match.group("id"),
+        severity,
+        location_text,
+        spans["finding"],
+        spans.get("fix", ""),
+        spans.get("evidence", ""),
+    )
+
+
 def apply_severity_floor(
     findings: tuple[str, ...], floor: Severity | None
 ) -> tuple[tuple[str, ...], int]:

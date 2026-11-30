@@ -36,6 +36,8 @@ from atlas_reviewer.service import (
     serve,
 )
 from atlas_reviewer.service_post import (
+    _OPTIONAL_READS_BUDGET_S,
+    MAX_INLINE_COMMENTS,
     PostLedger,
     RefusedReviewEvent,
     ReviewPoster,
@@ -69,18 +71,39 @@ REPORT = ReviewReport(
 
 
 class GitHub:
-    def __init__(self, *, post_status: int = 200) -> None:
+    def __init__(
+        self,
+        *,
+        post_status: int = 200,
+        diff: str | None = None,
+        reject_once_with_comments: bool = False,
+    ) -> None:
         self.post_status = post_status
+        self.diff = diff
+        self.reject_once_with_comments = reject_once_with_comments
         self.calls: list[tuple[str, str, bytes | None]] = []
         self.reviews: list[dict[str, object]] = []
+        self.auth_seen: list[tuple[str, str]] = []
 
     def request(self, method, url, headers, body, timeout_s, max_bytes=None):
         self.calls.append((method, url, body))
+        self.auth_seen.append((url, headers.get("Authorization", "")))
         if method == "GET":
+            if headers.get("Accept") == "application/vnd.github.diff":
+                if self.diff is None:
+                    return HttpResponse(404, {}, b"")
+                return HttpResponse(200, {}, self.diff.encode("utf-8"))
+            if url.endswith("/pulls/7"):
+                return HttpResponse(
+                    200, {}, json.dumps({"base": {"sha": "c" * 40}}).encode()
+                )
             return HttpResponse(200, {}, json.dumps(self.reviews).encode())
         payload = json.loads(body)
         if self.post_status != 200:
             return HttpResponse(self.post_status, {}, b"")
+        if self.reject_once_with_comments and payload.get("comments"):
+            self.reject_once_with_comments = False
+            return HttpResponse(422, {}, b"")
         self.reviews.append(
             {
                 "id": 9,
@@ -95,6 +118,14 @@ class GitHub:
 class Tokens:
     def token(self) -> str:
         return "ghs_test"
+
+
+class DiffTokens:
+    """The diff reads' own token source, the way the factory mints it:
+    read-only, a different token than the posting one."""
+
+    def token(self) -> str:
+        return "ghs_diff"
 
 
 @pytest.fixture(autouse=True)
@@ -2060,3 +2091,384 @@ def test_the_tenant_key_does_not_reach_the_comment(tmp_path, monkeypatch):
     body = _posted_body(github)["body"]
     assert tenant_key not in body
     assert "[REDACTED" in body
+
+
+# ------------------------------------------------------- inline comments
+
+# The diff the fake GitHub serves: one hunk on calc.py whose right side
+# holds the context line 1 and the added lines 2-3. Every expected
+# position below is read off this text, not off the placement code.
+SERVICE_DIFF = """\
+diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,3 @@
+ def total(xs):
+-    return sum(xs)
++    cleaned = [round(x, 2) for x in xs]
++    return sum(cleaned)
+"""
+
+
+def inline_finding(
+    identifier: str,
+    location: str,
+    text: str,
+    *,
+    fix: str = "",
+    evidence: str = "",
+    carried: bool = False,
+    severity: str = "minor",
+    lens: str = "tracing-correctness-and-invariants",
+) -> str:
+    """One finding line in the controller's own rendered shape, the one
+    `summarize_draft` hands the poster. A non-carried line always
+    carries its `. Fix: ` span -- the renderer writes it even when the
+    fix is empty -- and the evidence rides one whitespace-collapsed
+    span, `quote_untrusted`'s shape, so the parse reaches it exactly as
+    a real draft's would."""
+    tags = f"carried, {severity}" if carried else severity
+    line = f"**{identifier}** [{tags}] `{location}` ({lens}): `{text}`"
+    if not carried:
+        line += f". Fix: `{fix}`"
+    if evidence:
+        line += f". Evidence: `{' '.join(evidence.split())}`"
+    return line
+
+
+PLACED = inline_finding(
+    "L1-F1",
+    "calc.py:2",
+    "the sum rounds before it accumulates",
+    fix="sum first, round last",
+    evidence="cleaned = [round(x, 2) for x in xs]",
+)
+UNPLACED = inline_finding(
+    "L1-F2", "calc.py:9", "a finding no hunk shows", evidence="no such line here"
+)
+CARRIED = inline_finding(
+    "P1",
+    "calc.py:3",
+    "carried from the earlier review, re-anchored",
+    carried=True,
+)
+
+
+def _inline_report(*findings: str) -> ReviewReport:
+    return ReviewReport(
+        (),
+        (),
+        "note",
+        (),
+        (),
+        (),
+        "COMMENT",
+        findings=findings,
+        coverage_complete=True,
+    )
+
+
+def test_the_payload_gains_the_comments_array(tmp_path):
+    """One placed finding posts one inline comment beside the summary
+    body, on the side and line the quote sits at; the unplaced one stays
+    in the body, and the body names both moves."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED, UNPLACED))
+    payload = _posted_body(github)
+    assert payload["event"] == "COMMENT"
+    # The review is pinned to the head the review ran at: the payload's
+    # commit_id is the event's own, never whatever the diff read met.
+    assert payload["commit_id"] == SHA
+    assert payload["comments"] == [
+        {
+            "path": "calc.py",
+            "side": "RIGHT",
+            "line": 2,
+            "body": '**L1-F1** (minor): `"the sum rounds before it '
+            'accumulates"` Fix: `"sum first, round last"`',
+        }
+    ]
+    body = payload["body"]
+    assert "(posted inline on `calc.py:2`)" in body
+    assert (
+        "(kept in this list: the quote does not sit at or near the cited "
+        "lines inside the pull request's diff hunks)" in body
+    )
+    assert (
+        "[1 finding(s) also posted as inline review comments on the lines "
+        "they quote]" in body
+    )
+
+
+def test_a_multiline_quote_spans_its_range_in_the_payload(tmp_path):
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    spanning = inline_finding(
+        "L1-F1",
+        "calc.py:2-3",
+        "spans both added lines",
+        evidence="cleaned = [round(x, 2) for x in xs]\n    return sum(cleaned)",
+    )
+    poster.post(EVENT, _inline_report(spanning))
+    comments = _posted_body(github)["comments"]
+    assert comments == [
+        {
+            "path": "calc.py",
+            "side": "RIGHT",
+            "start_line": 2,
+            "start_side": "RIGHT",
+            "line": 3,
+            "body": '**L1-F1** (minor): `"spans both added lines"`',
+        }
+    ]
+
+
+def test_a_carried_delta_finding_anchors_to_the_new_head(tmp_path):
+    """A delta review's carried finding quotes no code; its location is
+    the one the carry-forward verified against the new head, and the
+    diff served here is that head's."""
+    github = GitHub(diff=SERVICE_DIFF)
+    event = PrEvent(REPO, 7, SHA, "e" * 40)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(event, _inline_report(CARRIED))
+    comments = _posted_body(github)["comments"]
+    assert comments[0]["line"] == 3
+    assert comments[0]["side"] == "RIGHT"
+    assert "(posted inline on `calc.py:3`)" in _posted_body(github)["body"]
+
+
+def test_a_held_finding_neither_posts_inline_nor_counts(tmp_path):
+    """A below-floor preference-tier finding is not in this post in any
+    form: no inline comment, and the inline count does not name it."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    held = inline_finding(
+        "L1-F3",
+        "calc.py:2",
+        "below the floor",
+        evidence="cleaned = [round(x, 2) for x in xs]",
+        severity="nit",
+        lens="checking-restraint",
+    )
+    from atlas_reviewer.lens_contract import Severity
+
+    config = PostConfigRead(floor=Severity.MINOR, verbosity="full", notes=())
+    poster.post(EVENT, _inline_report(PLACED, UNPLACED, held), lambda: config)
+    payload = _posted_body(github)
+    comments = payload["comments"]
+    assert all("L1-F3" not in c["body"] for c in comments)
+    assert len(comments) == 1
+    assert (
+        "[1 finding(s) also posted as inline review comments on the lines "
+        "they quote]" in payload["body"]
+    )
+    assert "L1-F3" not in payload["body"]
+
+
+def test_a_rejected_inline_comment_retries_once_as_body_only(tmp_path):
+    """GitHub refuses the review over its inline comments; the one retry
+    posts the body-only review with every finding, and nothing loops."""
+    github = GitHub(diff=SERVICE_DIFF, reject_once_with_comments=True)
+    poster, _ = _poster(tmp_path, github)
+    assert poster.post(EVENT, _inline_report(PLACED, UNPLACED)) is False
+    posts = [call for call in github.calls if call[0] == "POST"]
+    assert len(posts) == 2
+    first, second = (json.loads(call[2] or b"") for call in posts)
+    assert first["comments"]
+    assert first["commit_id"] == SHA and second["commit_id"] == SHA
+    assert "comments" not in second
+    assert "(posted inline on" not in second["body"]
+    assert PLACED in second["body"] and UNPLACED in second["body"]
+    assert second["event"] == "COMMENT"
+    assert poster.post(EVENT, _inline_report(PLACED, UNPLACED)) is True
+
+
+def test_a_review_rejected_without_comments_is_not_retried(tmp_path):
+    github = GitHub(post_status=422, diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    report = _inline_report(UNPLACED)
+    with pytest.raises(PostRejected):
+        poster.post(EVENT, report)
+    assert len([call for call in github.calls if call[0] == "POST"]) == 1
+
+
+def test_a_diff_the_poster_cannot_read_leaves_the_body_only_post(tmp_path):
+    github = GitHub(diff=None)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert PLACED in payload["body"]
+    assert "posted inline" not in payload["body"]
+
+
+def test_a_report_with_no_findings_fetches_no_diff(tmp_path):
+    github = GitHub()
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, REPORT)
+    assert not [
+        call
+        for call in github.calls
+        if "pulls/7" in call[1] and "reviews" not in call[1]
+    ]
+
+
+def test_the_error_post_fetches_no_diff(tmp_path):
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    report = ReviewReport(
+        (), (), "note", (), (), (), "COMMENT", review_error="model key out of credit"
+    )
+    poster.post(EVENT, report)
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert "REVIEW ERROR" in payload["body"]
+
+
+def test_the_inline_batch_caps_and_names_the_overflow(tmp_path):
+    """The over-cap finding stays in the body, named there: the payload
+    carries at most `MAX_INLINE_COMMENTS` comments, the body's count is
+    the payload's own, and a placement past the cap reads as kept -- the
+    finding is not lost and not silently moved."""
+    findings = tuple(
+        inline_finding(
+            f"L1-F{n}",
+            "calc.py:2",
+            f"the {n}th finding",
+            evidence="cleaned = [round(x, 2) for x in xs]",
+        )
+        for n in range(1, MAX_INLINE_COMMENTS + 3)
+    )
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(*findings))
+    payload = _posted_body(github)
+    comments = payload["comments"]
+    assert len(comments) == MAX_INLINE_COMMENTS
+    assert "(kept in this list: the review's inline batch is full)" in payload["body"]
+    assert (
+        f"[{MAX_INLINE_COMMENTS} finding(s) also posted as inline review "
+        "comments on the lines they quote]" in payload["body"]
+    )
+    # The batch is the draft's first placed findings, in order; the
+    # overflow is the tail.
+    assert "L1-F1" in comments[0]["body"]
+    assert f"L1-F{MAX_INLINE_COMMENTS}" in comments[-1]["body"]
+    assert f"L1-F{MAX_INLINE_COMMENTS + 1}" not in json.dumps(comments)
+    assert f"L1-F{MAX_INLINE_COMMENTS + 1}" in payload["body"]
+
+
+def test_the_diff_read_is_pinned_to_the_reviewed_commit(tmp_path):
+    """The placements' diff and the payload's `commit_id` describe the
+    same tree: the read is the comparison of the pull request's own base
+    tip against the event's head SHA -- not the pull request's current
+    diff, which is whatever head GitHub serves at read time."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    gets = [call[1] for call in github.calls if call[0] == "GET"]
+    pr_reads = [url for url in gets if url.endswith("/pulls/7")]
+    compare_reads = [url for url in gets if "/compare/" in url]
+    assert len(pr_reads) == 1
+    assert len(compare_reads) == 1
+    assert compare_reads[0].endswith(f"/compare/{'c' * 40}...{SHA}")
+    assert _posted_body(github)["commit_id"] == SHA
+
+
+def test_a_pull_read_that_fails_leaves_the_body_only_post(tmp_path):
+    """The base tip the comparison pins to comes from one pull-request
+    read; a read that fails there costs the inline comments, never the
+    post."""
+    github = GitHub(diff=SERVICE_DIFF)
+    original = github.request
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and url.endswith("/pulls/7"):
+            return HttpResponse(500, {}, b"")
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert PLACED in payload["body"]
+
+
+def test_a_slow_diff_read_costs_the_inline_comments_not_the_review(tmp_path):
+    """The optional reads run inside their own share of the attempt: a
+    diff read whose budget is spent degrades to the body-only post, and
+    the review create still runs -- the summary review is never the
+    thing a slow diff read costs."""
+    github = GitHub(diff=SERVICE_DIFF)
+    original = github.request
+    clock = {"t": 0.0}
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and url.endswith("/pulls/7"):
+            clock["t"] += _OPTIONAL_READS_BUDGET_S + 5
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        now=lambda: clock["t"],
+    )
+    poster.post(EVENT, _inline_report(PLACED))
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert payload["commit_id"] == SHA
+    assert payload["event"] == "COMMENT"
+    assert PLACED in payload["body"]
+    assert "posted inline" not in payload["body"]
+
+
+def test_the_diff_reads_carry_their_own_token(tmp_path):
+    """The comparison's fine-grained permission is Contents read, which
+    the posting token does not ask for: the diff reads are minted their
+    own read-only token, and the create still carries the posting one."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        diff_tokens=DiffTokens(),
+    )
+    poster.post(EVENT, _inline_report(PLACED))
+    payload = _posted_body(github)
+    assert payload["comments"]
+    auths = github.auth_seen
+    diff_auths = [
+        a for url, a in auths if "/compare/" in url or url.endswith("/pulls/7")
+    ]
+    create_auths = [a for url, a in auths if "/reviews?" in url and a]
+    assert set(diff_auths) == {"Bearer ghs_diff"}
+    assert set(create_auths) == {"Bearer ghs_test"}
+
+
+def test_a_multiline_evidence_that_is_not_the_cited_lines_does_not_anchor(tmp_path):
+    """The anchor comes from the quote, not from the cited span: a
+    finding whose location sits inside a hunk but whose multiline
+    evidence is not those lines stays in the body, named."""
+    misplaced = inline_finding(
+        "L1-F1",
+        "calc.py:2-3",
+        "a finding whose quote is elsewhere",
+        evidence="line one\nline two",
+    )
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(misplaced))
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert (
+        "(kept in this list: the quote does not sit at or near the cited "
+        "lines inside the pull request's diff hunks)" in payload["body"]
+    )

@@ -54,6 +54,15 @@ READ_PERMISSIONS: Mapping[str, str] = {
 # permission includes read on that same permission.
 POST_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write"}
 POST_WRITABLE = frozenset({"pull_requests"})
+# The posting token's own scope stays pull_requests only; the diff the
+# placements are built from is GitHub's comparison endpoint, whose
+# fine-grained permission is Contents read -- a different token asks for
+# exactly that, from the same App installation (the App itself already
+# grants contents read for the parent's read-token mint), so a private
+# repository's inline comments do not depend on the posting token's
+# scope (docs.github.com, "Permissions required for fine-grained
+# personal access tokens", the Contents table's compare row).
+DIFF_READ_PERMISSIONS: Mapping[str, str] = {"contents": "read"}
 
 Encoder = Callable[[Mapping[str, Any], str], str]
 

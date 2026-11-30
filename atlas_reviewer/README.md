@@ -292,6 +292,28 @@ so a human reading only the post does not see it. The draft — the
 record the service keeps on its volume — carries every finding either
 way.
 
+**The findings can also sit on their lines.** The same one COMMENT review
+carries inline comments (issue #889, D99): the poster locates each
+finding's verified quote in the pull request's diff -- pinned to the
+reviewed commit (the comparison of the pull request's own base tip
+against the event's head SHA), so the placements and the payload's
+`commit_id` describe the same tree -- and the create-review payload
+gains a `comments` array -- one comment per
+finding that found its lines, on the side and span the quote sits at
+(head-side lines on the RIGHT, removed lines on the LEFT, always inside
+a hunk, the only lines GitHub accepts a comment on). A finding the quote
+cannot place stays in the summary body, and the body names every move:
+which findings went inline, which stayed and why, and how many went
+inline. A review GitHub rejects over an inline comment is retried once
+as the body-only review, so no finding is lost to a refused anchor. The
+diff the placements are built from is read under its own read-only
+token -- the comparison endpoint's Contents read, which the posting
+token does not carry -- and inside the optional reads' own share of the
+post attempt, so a slow read costs the inline comments, never the
+review. The event stays COMMENT; the idempotency key and the marker are
+unchanged; and a held finding -- below the severity floor -- is not in
+this post in any form.
+
 ### A push that lands mid-review (#702, D79)
 
 When a newer head arrives while a review of the previous head is still

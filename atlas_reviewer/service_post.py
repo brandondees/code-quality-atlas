@@ -7,6 +7,17 @@ REQUEST_CHANGES for any caller that tries to name one. A failed review
 never reaches this module; a review that stopped on a refused key (D92)
 does, and posts the error that cause names, not a review.
 
+The same review can also carry inline comments (issue #889, D99): the
+poster locates each finding's verified quote in the pull request's diff
+-- pinned to the reviewed commit, so the placements and the payload's
+``commit_id`` describe the same tree -- (``inline.py``), and the
+create-review payload gains a ``comments``
+array -- one comment per finding that found its lines, on the side and
+span the quote sits at. A finding the quote cannot place stays in the
+body, named there; a review GitHub rejects over an inline comment is
+retried once as the body-only review, so no finding is lost to a refused
+anchor. The event, the idempotency key and the marker are unchanged.
+
 The idempotency key is ``repo#pr#sha``. It is stored after GitHub accepts
 the review, and it is also the HTML marker at the end of the body. A retry
 lists reviews first and does not post again when that marker is already
@@ -36,13 +47,24 @@ from urllib.parse import quote
 
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
+    DIFF_READ_PERMISSIONS,
     POST_PERMISSIONS,
     POST_WRITABLE,
     AppInstallationTokens,
     normalize_pem_key,
 )
 from atlas_reviewer.http import HttpResponse, Transport
+from atlas_reviewer.inline import (
+    DiffFile,
+    InlinePosition,
+    NotPlaceable,
+    Placement,
+    parse_hunks,
+    place,
+    place_at,
+)
 from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.lens_contract import ContractError, Location, parse_location
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, TokenSource
@@ -60,7 +82,13 @@ from atlas_reviewer.service import (
     RateLimited,
     before_send,
 )
-from atlas_reviewer.service_run import ReviewReport, RunSecrets, apply_severity_floor
+from atlas_reviewer.service_run import (
+    ParsedFinding,
+    ReviewReport,
+    RunSecrets,
+    apply_severity_floor,
+    parsed_finding,
+)
 
 API_URL = "https://api.github.com"
 MAX_COMMENT_CHARS = 65_000
@@ -104,6 +132,13 @@ _EVENTS = frozenset({"APPROVE", "COMMENT", "REQUEST_CHANGES"})
 # One list-plus-create attempt. Ten pages at the 30-second socket timeout
 # would hold the worker for minutes; this deadline cuts that short.
 _ATTEMPT_DEADLINE_S = 45.0
+# The share of one attempt the optional reads own: the base-tip read, the
+# comparison, the dedupe's list and the threads page run inside it and
+# degrade when it is gone -- the body-only review is what those reads
+# exist to decorate, and it is never the thing their slow read costs.
+# The rest of the attempt deadline stays the review create's, including
+# the body-only retry.
+_OPTIONAL_READS_BUDGET_S = 15.0
 # A rate-limit header longer than this is capped so one response cannot
 # stall the machine for hours.
 _MAX_RETRY_AFTER_S = 900.0
@@ -126,9 +161,176 @@ def comment_only(event: str) -> str:
     return "COMMENT"
 
 
-def comment_payload(commit_id: str, body: str) -> dict[str, str]:
-    """The only review-create body this service sends."""
-    return {"commit_id": commit_id, "body": body, "event": comment_only("COMMENT")}
+def comment_payload(
+    commit_id: str, body: str, comments: Sequence[Mapping[str, object]] = ()
+) -> dict[str, object]:
+    """The only review-create body this service sends. `comments` are the
+    inline review comments one review carries beside its body (issue
+    #889); without them the payload is exactly the body-only one it
+    always was."""
+    payload: dict[str, object] = {
+        "commit_id": commit_id,
+        "body": body,
+        "event": comment_only("COMMENT"),
+    }
+    if comments:
+        payload["comments"] = list(comments)
+    return payload
+
+
+MAX_INLINE_COMMENTS = 100
+"""The most inline comments one review carries. GitHub's create-a-review
+reference publishes no cap on the `comments` array; this bound is ours,
+keeping one review's payload bounded -- a finding past it stays in the
+body, named there."""
+
+INLINE_FINDING_CHARS = 600
+"""An inline comment's finding and fix caps, the controller's own mint
+sizes for those fields: a field the draft already holds whole never
+loses text to the inline body's quoting."""
+
+_DIFF_ACCEPT = "application/vnd.github.diff"
+_JSON_ACCEPT = "application/vnd.github+json"
+_INLINE_BATCH_FULL = "the review's inline batch is full"
+
+
+def placement_note(placement: Placement) -> str:
+    """The Findings bullet's suffix, so no finding moves silently: an
+    inline one names where it sits, a kept one names why."""
+    if isinstance(placement, InlinePosition):
+        return f" (posted inline on `{placement}`)"
+    return f" (kept in this list: {placement.reason})"
+
+
+def inline_payload(position: InlinePosition, body: str) -> dict[str, object]:
+    """One review comment's object, in the create-a-review shape: the
+    diff side and the line -- `line` alone for a one-line comment,
+    `start_line` and `start_side` with it for a range, both ends inside
+    one hunk (the placement guarantees that)."""
+    comment: dict[str, object] = {
+        "path": position.path,
+        "side": position.side.value,
+        "body": body,
+    }
+    if position.start == position.end:
+        comment["line"] = position.start
+    else:
+        comment["start_line"] = position.start
+        comment["start_side"] = position.side.value
+        comment["line"] = position.end
+    return comment
+
+
+def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
+    """An inline comment's text: the minted id and severity, the finding
+    and its fix -- the same inert spans the summary bullet carries, so
+    the line's comment says exactly what the list's bullet says, minus
+    the evidence, which is the code the comment sits on."""
+    severity = f" ({parsed.severity.value})" if parsed.severity is not None else ""
+    text = f"**{parsed.id}**{severity}: "
+    text += quote_untrusted(parsed.finding, INLINE_FINDING_CHARS, scrub=scrub)
+    if parsed.fix:
+        text += (
+            f" Fix: {quote_untrusted(parsed.fix, INLINE_FINDING_CHARS, scrub=scrub)}"
+        )
+    return text
+
+
+def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
+    """One finding line's placement against the parsed diff: the line
+    parsed at the boundary into its location and quote, the location
+    typed, then the quote located. A line that does not parse -- not a
+    finding line this coordinator renders -- is a named refusal, never a
+    crash and never an untyped guess. A finding line that quotes no
+    code -- a carried finding's (#702), whose location the carry-forward
+    verified against this head -- anchors at that verified location
+    through `place_at`."""
+    parsed = parsed_finding(line)
+    if parsed is None:
+        return NotPlaceable(
+            "the finding's draft line does not carry a placeable location and quote"
+        )
+    try:
+        location: Location = parse_location(parsed.location_text)
+    except ContractError:
+        return NotPlaceable(
+            "the finding's draft line does not carry a placeable location and quote"
+        )
+    if parsed.evidence:
+        return place(location, parsed.evidence, files)
+    return place_at(location, files)
+
+
+def _annotated_findings(
+    report: ReviewReport, placements: Sequence[Placement] | None
+) -> tuple[tuple[str, ...], int]:
+    """The findings as the body carries them, each with its placement
+    annotation, and the count that went inline -- the payload's count:
+    every `InlinePosition` left after the batch fold is a comment the
+    payload carries. None leaves the findings untouched: no placement
+    was attempted, and the body is the pre-inline one."""
+    if placements is None:
+        return report.findings, 0
+    if len(placements) != len(report.findings):  # pragma: no cover
+        raise BoundaryError("the placements do not pair with the report's findings")
+    return (
+        tuple(
+            line + placement_note(placement)
+            for line, placement in zip(report.findings, placements, strict=True)
+        ),
+        sum(isinstance(placement, InlinePosition) for placement in placements),
+    )
+
+
+def _inline_batch(
+    lines: tuple[str, ...],
+    placements: Sequence[Placement] | None,
+    kept: tuple[str, ...],
+    scrub: Callable[[str], str],
+) -> tuple[tuple[dict[str, object], ...], tuple[Placement, ...] | None]:
+    """The inline comments one review carries, and the placements its
+    body annotates with, from one placement per finding line.
+
+    Only a finding the post carries can go inline: a finding the repo's
+    severity floor holds in the draft is not in this post in any form,
+    and its placement reads as held. The first `MAX_INLINE_COMMENTS`
+    placed findings are the batch; a placement past it reads as kept,
+    named, so the body never claims an inline home the payload does not
+    carry. With no placements (None: none attempted), the batch is empty
+    and the body is annotated with nothing -- the review is exactly the
+    body-only one this service has always sent."""
+    if placements is None:
+        return (), None
+    comments: list[dict[str, object]] = []
+    annotated: list[Placement] = []
+    next_kept = 0
+    for line, placement in zip(lines, placements, strict=True):
+        in_post = next_kept < len(kept) and kept[next_kept] == line
+        if in_post:
+            next_kept += 1
+        if not in_post:
+            # A held finding is not in this post; the annotation is
+            # unread by construction, and a held finding must not count
+            # as one that went inline.
+            annotated.append(
+                NotPlaceable("held in the draft by the repo's severity floor")
+            )
+            continue
+        if not isinstance(placement, InlinePosition):
+            annotated.append(placement)
+            continue
+        if len(comments) >= MAX_INLINE_COMMENTS:
+            annotated.append(NotPlaceable(_INLINE_BATCH_FULL))
+            continue
+        parsed = parsed_finding(line)
+        body = (
+            inline_body(parsed, scrub)
+            if parsed is not None
+            else quote_untrusted(line, INLINE_FINDING_CHARS, scrub=scrub)
+        )
+        comments.append(inline_payload(placement, body))
+        annotated.append(placement)
+    return tuple(comments), tuple(annotated)
 
 
 def post_key(event: PrEvent) -> str:
@@ -155,9 +357,19 @@ def render_comment(
     scrub: Callable[[str], str],
     delta_from: str = "",
     post: PostConfigRead | None = None,
+    placements: Sequence[Placement] | None = None,
 ) -> str:
     """The posted body: the banner, the recommended line, the findings and
     the record sections, cut to fit.
+
+    `placements` is one placement per finding in `report.findings`'s
+    order -- the inline comment each anchors to, or why it cannot (issue
+    #889). None means no placement was attempted, and the body is
+    exactly the pre-inline one: an error post, a report with no
+    findings, or a diff the poster could not read. A sequence annotates
+    every kept finding with where it went -- posted inline on its lines,
+    or kept in this list with the reason -- so nothing moves silently,
+    and names the count that went inline.
 
     `post` is the repo's own post configuration (config slice S3, D84) --
     the `REVIEW.md` lines the service reads from the repository's
@@ -225,7 +437,12 @@ def render_comment(
         if incomplete:
             head += (_INCOMPLETE,)
     config = post or DEFAULT_POST_CONFIG
-    kept, held = apply_severity_floor(report.findings, config.floor)
+    # The placements annotate the findings before the floor partitions
+    # them: the annotation is controller text at the line's end, and the
+    # floor's own parse reads the line's head, so an annotated line
+    # classifies exactly as the bare one did.
+    source, posted_inline = _annotated_findings(report, placements)
+    kept, held = apply_severity_floor(source, config.floor)
     settings: list[str] = [*config.notes]
     if config.floor is not None:
         settings.append(
@@ -309,7 +526,13 @@ def render_comment(
 
     def assemble(items: tuple[str, ...], dropped: int) -> str:
         return "\n\n".join(
-            (*head, _findings_section(items, scrub, dropped, held, incomplete), *tail)
+            (
+                *head,
+                _findings_section(
+                    items, scrub, dropped, held, incomplete, posted_inline
+                ),
+                *tail,
+            )
         )
 
     def fits(b: str) -> bool:
@@ -395,6 +618,7 @@ def _findings_section(
     dropped: int = 0,
     held: int = 0,
     incomplete: bool = False,
+    posted_inline: int = 0,
 ) -> str:
     """The Findings section, rendered unlike every other section.
 
@@ -432,7 +656,13 @@ def _findings_section(
     (config slice S3, D84) keeps out of this post -- preference-tier
     lenses' findings below the floor, carried in the draft. The section
     names the hold the way it names the cut, so a floor that emptied the
-    list cannot read as a clean review."""
+    list cannot read as a clean review.
+
+    The placement annotations (issue #889) ride on the kept lines
+    themselves -- a finding posted inline names its lines, a kept one
+    names why -- and `posted_inline` counts the inline comments the
+    payload carries; a finding the cut drops takes its own annotation
+    with it, and its inline comment still posts."""
     if items:
         listed = "\n".join(f"- {scrub(item)}" for item in items)
         if dropped:
@@ -444,6 +674,11 @@ def _findings_section(
             listed += (
                 f"\n[{held} below-floor finding(s) from preference-tier lenses"
                 " held in the draft by the repo's severity floor]"
+            )
+        if posted_inline:
+            listed += (
+                f"\n[{posted_inline} finding(s) also posted as inline review "
+                "comments on the lines they quote]"
             )
     elif incomplete:
         # Incompleteness wins the empty section (the fix brief's call on
@@ -528,6 +763,7 @@ class ReviewPoster:
         now: Callable[[], float] | None = None,
         secrets: Callable[[], tuple[str, ...]] | None = None,
         bot_login: str = "",
+        diff_tokens: TokenSource | None = None,
     ) -> None:
         self._transport = transport
         self._tokens = tokens
@@ -539,6 +775,13 @@ class ReviewPoster:
         self._now = now or time.monotonic
         self._secrets = secrets or (lambda: ())
         self._bot_login = bot_login
+        # The diff reads' own token: the comparison endpoint's
+        # fine-grained permission is Contents read, which the posting
+        # token does not ask for and must not -- the diff token is a
+        # separate mint from the same installation, read-only, serving
+        # only these reads. None shares the posting token (the tests'
+        # direct constructions).
+        self._diff_tokens = diff_tokens or tokens
         # One poster is shared by every worker. The attempt deadline is
         # per thread so one worker finishing cannot clear another's.
         self._attempt = threading.local()
@@ -573,6 +816,7 @@ class ReviewPoster:
         if self._ledger.seen(ledger_key) is not None:
             return True
         self._attempt.deadline = self._now() + _ATTEMPT_DEADLINE_S
+        self._attempt.optional_reads = self._now() + _OPTIONAL_READS_BUDGET_S
         try:
             existing = self._find(event, marker)
             if existing is not None:
@@ -588,20 +832,128 @@ class ReviewPoster:
                 raise PostNotCurrent(
                     "the head moved or the post was stopped before the review was sent"
                 )
+            config = post_config() if post_config is not None else None
+            placements = self._placements(event, report)
+            kept, _held = apply_severity_floor(
+                report.findings, config.floor if config is not None else None
+            )
+            comments, body_placements = _inline_batch(
+                report.findings, placements, kept, self._scrub
+            )
             body = render_comment(
                 report,
                 key,
                 self._scrub,
                 delta_from=event.delta_from,
-                post=post_config() if post_config is not None else None,
+                post=config,
+                placements=body_placements,
             )
-            review_id = self._create(event, comment_payload(event.head_sha, body))
+            payload = comment_payload(event.head_sha, body, comments)
+            try:
+                review_id = self._create(event, payload)
+            except PostRejected:
+                if not comments:
+                    raise
+                # A review GitHub rejects over an inline comment -- a
+                # placement it will not take -- must not lose the
+                # findings: one retry as the body-only review, every
+                # finding in the body, and no loop (issue #889).
+                body = render_comment(
+                    report,
+                    key,
+                    self._scrub,
+                    delta_from=event.delta_from,
+                    post=config,
+                    placements=None,
+                )
+                review_id = self._create(event, comment_payload(event.head_sha, body))
             self._ledger.record(ledger_key, review_id)
         finally:
             self._attempt.deadline = None
+            self._attempt.optional_reads = None
         return False
 
-    def _create(self, event: PrEvent, payload: Mapping[str, str]) -> int:
+    def _placements(
+        self, event: PrEvent, report: ReviewReport
+    ) -> tuple[Placement, ...] | None:
+        """One placement per finding in the report's order, or None when
+        none was attempted: a report with no findings, an error post
+        (which is not a review), or a diff this poster could not read --
+        the body-only post is then exactly the one this service has
+        always sent, and the missing inline comments are the feature not
+        happening, not the review failing. The reads run inside the
+        attempt's optional-reads budget, so a slow read costs the inline
+        comments, never the create."""
+        if not report.findings or report.review_error:
+            return None
+        try:
+            diff = self._pull_diff(event)
+        except Exception:  # noqa: BLE001 -- a diff read must never fail the post
+            return None
+        files = parse_hunks(diff)
+        return tuple(draft_placement(line, files) for line in report.findings)
+
+    def _pull_diff(self, event: PrEvent) -> str:
+        """The pull request's diff, pinned to the reviewed commit: the
+        comparison of the pull request's own base tip against this
+        event's head SHA, served as the diff media type renders it.
+
+        The pull request's own diff endpoint serves whatever head GitHub
+        holds at read time, while the payload pins ``commit_id`` to the
+        event's head -- a push landing between the pre-create check and
+        this read would have the placements describe a tree the payload
+        does not name. The comparison endpoint takes commit SHAs in its
+        basehead and its ``application/vnd.github.diff`` media type
+        returns the diff, and the comparison is measured from the merge
+        base its own response carries (`merge_base_commit`) -- the base
+        side is therefore the same one the review's own diff read stood
+        on, for as long as the base branch has not moved between the
+        review and this post, the condition the current-diff read always
+        ran under
+        (https://docs.github.com/en/rest/commits/commits, "Compare two
+        commits")."""
+        base = self._pull_base(event)
+        owner, name = event.repo.split("/", 1)
+        url = (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/"
+            f"{quote(name, safe='')}/compare/{quote(base, safe='')}"
+            f"...{quote(event.head_sha, safe='')}"
+        )
+        response = self._request(
+            "GET",
+            url,
+            None,
+            accept=_DIFF_ACCEPT,
+            optional=True,
+            tokens=self._diff_tokens,
+        )
+        _raise_for_status(response, "GitHub pull-request diff")
+        return response.body.decode("utf-8", errors="replace")
+
+    def _pull_base(self, event: PrEvent) -> str:
+        """The pull request's base tip, the comparison's base end: one
+        JSON read of the pull request, whose `base.sha` is a commit SHA
+        -- URL-safe where a branch name's slashes are not."""
+        owner, name = event.repo.split("/", 1)
+        url = (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/"
+            f"{quote(name, safe='')}/pulls/{event.pr_number}"
+        )
+        response = self._request(
+            "GET", url, None, optional=True, tokens=self._diff_tokens
+        )
+        _raise_for_status(response, "GitHub pull request")
+        try:
+            data = json.loads(response.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BoundaryError("GitHub pull request returned non-JSON") from exc
+        base = data.get("base") if isinstance(data, dict) else None
+        sha = base.get("sha") if isinstance(base, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise BoundaryError("GitHub pull request names no base sha")
+        return sha
+
+    def _create(self, event: PrEvent, payload: Mapping[str, object]) -> int:
         if payload.get("event") != "COMMENT":
             raise RefusedReviewEvent(str(payload.get("event")))
         response = self._request("POST", self._url(event), json.dumps(payload).encode())
@@ -655,18 +1007,43 @@ class ReviewPoster:
             return None
         return deadline - self._now()
 
-    def _request(self, method: str, url: str, body: bytes | None) -> HttpResponse:
+    def _optional_remaining(self) -> float | None:
+        """The optional reads' own share of the attempt: the budget they
+        must finish inside, so the review create -- and the body-only
+        retry a 422 earns -- always has the rest of the attempt deadline
+        to itself. None outside an attempt."""
+        deadline = getattr(self._attempt, "optional_reads", None)
+        if deadline is None:
+            return None
+        return deadline - self._now()
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        accept: str = _JSON_ACCEPT,
+        *,
+        tokens: TokenSource | None = None,
+        optional: bool = False,
+    ) -> HttpResponse:
+        source = tokens or self._tokens
         remaining = self._remaining()
         if remaining is not None and remaining <= 0:
             raise BoundaryError("post attempt deadline")
-        timeout = (
-            self._timeout_s if remaining is None else min(self._timeout_s, remaining)
-        )
-        limit = getattr(self._tokens, "limit_timeout", None)
-        if limit is not None and remaining is not None:
-            limit(remaining)
+        cap = remaining
+        if optional and cap is not None:
+            budget = self._optional_remaining()
+            if budget is not None and budget <= 0:
+                raise BoundaryError("the optional reads' budget is spent")
+            if budget is not None:
+                cap = min(cap, budget)
+        timeout = self._timeout_s if cap is None else min(self._timeout_s, cap)
+        limit = getattr(source, "limit_timeout", None)
+        if limit is not None and cap is not None:
+            limit(cap)
         try:
-            token = self._tokens.token()
+            token = source.token()
         except BoundaryError as exc:
             response = getattr(exc, "response", None)
             if isinstance(response, HttpResponse):
@@ -677,6 +1054,12 @@ class ReviewPoster:
         remaining = self._remaining()
         if remaining is not None and remaining <= 0:
             raise BoundaryError("post attempt deadline")
+        if optional:
+            budget = self._optional_remaining()
+            if budget is not None and budget <= 0:
+                raise BoundaryError("the optional reads' budget is spent")
+            if budget is not None:
+                remaining = remaining if remaining is None else min(remaining, budget)
         if remaining is not None:
             timeout = min(self._timeout_s, remaining)
         return self._transport.request(
@@ -684,7 +1067,7 @@ class ReviewPoster:
             url,
             {
                 "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
+                "Accept": accept,
                 "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "code-quality-atlas-reviewer",
                 "Content-Type": "application/json",
@@ -835,6 +1218,19 @@ def publisher_from_env(
     sources: tuple[Callable[[], Sequence[str]], ...] = (tokens.secrets,)
     if run_secrets is not None:
         sources = (*sources, run_secrets)
+    # The diff reads' own mint: the comparison endpoint's Contents read,
+    # scoped to the same installation's repositories, read-only. The
+    # posting token stays pull_requests only.
+    diff_tokens = AppInstallationTokens(
+        transport,
+        clock,
+        app_id=app_id,
+        private_key=private_key,
+        installation_id=int(installation),
+        permissions=DIFF_READ_PERMISSIONS,
+        repositories=repository_names(allowlist),
+    )
+    sources = (*sources, diff_tokens.secrets)
     redactor = Redactor(known_secrets=tuple(known), sources=sources)
     return ReviewPoster(
         transport,
@@ -843,6 +1239,7 @@ def publisher_from_env(
         lambda text: redactor(text).text,
         secrets=tokens.secrets,
         bot_login=f"{slug}[bot]",
+        diff_tokens=diff_tokens,
     )
 
 

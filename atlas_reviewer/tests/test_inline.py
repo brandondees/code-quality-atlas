@@ -15,6 +15,7 @@ from atlas_reviewer.inline import (
     Side,
     parse_hunks,
     place,
+    place_at,
 )
 from atlas_reviewer.lens_contract import DesignRef, LineRange, WholeFile
 
@@ -379,3 +380,29 @@ def test_a_header_after_a_complete_hunk_is_still_a_header():
     assert len(files[0].hunks) == 2
     assert files[0].hunks[1].left == ((5, "five"),)
     assert files[0].hunks[1].right == ((5, "five!"),)
+
+
+# ------------------------------------------------- the carried anchor
+
+
+def test_a_carried_findings_verified_location_anchors_when_in_a_hunk():
+    """A finding whose draft line quotes no code -- a carried finding's
+    (#702) -- anchors at the location its carry-forward verified against
+    this head, when that location sits inside a hunk."""
+    result = place_at(LineRange(CALC, 2, 2), FILES)
+    assert result == InlinePosition(CALC, Side.RIGHT, 2, 2)
+
+
+def test_a_carried_findings_location_outside_the_hunks_falls_back():
+    result = place_at(LineRange(CALC, 9, 9), FILES)
+    assert result == NotPlaceable(NOT_IN_HUNKS)
+
+
+def test_a_carried_finding_on_a_path_outside_the_diff_is_named():
+    result = place_at(LineRange("elsewhere.py", 1, 1), FILES)
+    assert result == NotPlaceable(NOT_IN_DIFF)
+
+
+def test_a_carried_finding_without_a_span_cites_no_line():
+    result = place_at(WholeFile(CALC), FILES)
+    assert result == NotPlaceable(NO_LINE)

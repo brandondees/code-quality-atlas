@@ -128,6 +128,13 @@ token asks for `pull_requests: write` and no other write. The operator CLI
 still asks for read only. After the permission change, accept it on the
 installation that covers `brandondees/code-quality-atlas`.
 
+The diff the inline comments anchor to is GitHub's comparison endpoint,
+whose fine-grained permission is Contents read (docs.github.com,
+"Permissions required for fine-grained personal access tokens", the
+Contents table's compare row): the service mints the diff reads their own
+installation token asking for `contents: read` -- already granted to the
+App for the read token -- and the posting token's scope is unchanged.
+
 Define `flyp` as in [`deploy-fly.md`](deploy-fly.md): the org token is
 loaded into a shell variable, and each `flyp` command exports
 `FLY_API_TOKEN` inside a subshell that unsets `FLY_ACCESS_TOKEN`. Do not
