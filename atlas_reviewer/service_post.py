@@ -41,6 +41,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -64,7 +65,13 @@ from atlas_reviewer.inline import (
     place_at,
 )
 from atlas_reviewer.ledger import make_private_dirs
-from atlas_reviewer.lens_contract import ContractError, Location, parse_location
+from atlas_reviewer.lens_contract import (
+    ContractError,
+    LineRange,
+    Location,
+    WholeFile,
+    parse_location,
+)
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
@@ -92,6 +99,7 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.threads import (
     THREADS_QUERY,
+    Coverage,
     ExistingComment,
     ReviewThread,
     covering,
@@ -314,6 +322,30 @@ def _suppress(
         return placement
     span = str(cover.end) if cover.start == cover.end else f"{cover.start}-{cover.end}"
     return NotPlaceable(f"{_ALREADY_RAISED} `{cover.path}:{span}`")
+
+
+def _coverage(report: ReviewReport) -> tuple[Coverage, ...]:
+    """Every current finding's own location, as the stale-thread
+    report's quiet rule reads it. A finding covers its subject whether
+    or not it went inline -- an unplaceable finding's lines still speak
+    for the thread's subject, which is exactly when the report must not
+    call the thread stale -- and a whole-file finding covers its file. A
+    line the parse cannot type covers nothing: the report stays quiet on
+    what it can name, never on a guess."""
+    covered: list[Coverage] = []
+    for line in report.findings:
+        parsed = parsed_finding(line)
+        if parsed is None:
+            continue
+        try:
+            location: Location = parse_location(parsed.location_text)
+        except ContractError:
+            continue
+        if isinstance(location, LineRange):
+            covered.append(Coverage(location.path, location.start, location.end))
+        elif isinstance(location, WholeFile):
+            covered.append(Coverage(location.path, None, None))
+    return tuple(covered)
 
 
 def _inline_batch(
@@ -876,26 +908,29 @@ class ReviewPoster:
             config = post_config() if post_config is not None else None
             placements = self._placements(event, report)
             stale: tuple[str, ...] = ()
-            if placements is not None:
-                # The dedupe reads the pull request's existing review
-                # comments; the stale-thread report reads its review
-                # threads. Both are reads this post can go on without --
+            if not report.review_error:
+                # The stale-thread report is the review's own hygiene,
+                # not the inline comments' decoration: a clean review is
+                # when yesterday's threads go stale, so it runs for
+                # every review that is a review, with the current
+                # findings' own locations -- however many went inline --
+                # as its coverage. The dedupe reads the pull request's
+                # existing review comments and rides the placements;
+                # both reads are ones this post can go on without --
                 # each failure leaves the post the shape it would have
                 # had, never blocks it (issue #889, D99): the dedupe
-                # degrades to maybe-missed repeats, the report to silence.
-                try:
-                    prior = self._prior_comments(event)
-                except Exception:  # noqa: BLE001 -- a comments read must never fail the post
-                    prior = ()
-                covered = tuple(
-                    placement
-                    for placement in placements
-                    if isinstance(placement, InlinePosition)
-                )
-                placements = tuple(
-                    _suppress(placement, prior, self._bot_login)
-                    for placement in placements
-                )
+                # degrades to maybe-missed repeats, the report to
+                # silence.
+                covered = _coverage(report)
+                if placements is not None:
+                    try:
+                        prior = self._prior_comments(event)
+                    except Exception:  # noqa: BLE001 -- a comments read must never fail the post
+                        prior = ()
+                    placements = tuple(
+                        _suppress(placement, prior, self._bot_login)
+                        for placement in placements
+                    )
                 stale = self._stale_lines(event, covered)
             kept, _held = apply_severity_floor(
                 report.findings, config.floor if config is not None else None
@@ -994,13 +1029,15 @@ class ReviewPoster:
         )
 
     def _stale_lines(
-        self, event: PrEvent, placed: Sequence[InlinePosition]
+        self, event: PrEvent, covered: Sequence[Coverage]
     ) -> tuple[str, ...]:
         """The stale-thread report's lines, or an empty report when the
         threads read says nothing: a read that fails is a report that did
         not happen, never a failed post, and a list cut off at the page
         cap reports what was read (the report only ever asks a person to
-        look; it resolves nothing)."""
+        look; it resolves nothing). The coverage is the current
+        findings' own locations, not the inline comments' -- a finding
+        the summary keeps still covers its subject."""
         threads: list[ReviewThread] = []
         after: str | None = None
         try:
@@ -1012,7 +1049,7 @@ class ReviewPoster:
                 after = cursor
         except Exception:  # noqa: BLE001 -- a threads read must never fail the post
             return ()
-        return stale_threads(tuple(threads), self._bot_login, placed)
+        return stale_threads(tuple(threads), self._bot_login, covered)
 
     def _graphql(self, event: PrEvent, after: str | None) -> Json:
         owner, name = event.repo.split("/", 1)
@@ -1045,7 +1082,13 @@ class ReviewPoster:
         double it. The report resolves nothing (D99's report-only first
         step)."""
         if sink is not None:
-            sink(lines)
+            # A sink that raises costs the log line, not the post: the
+            # review is already on GitHub and recorded, and a raise here
+            # would defer it for a retry whose ledger entry returns
+            # early -- the report would then never land anywhere. The
+            # draft append below is independent and runs either way.
+            with suppress(Exception):
+                sink(lines)
         if self._state_dir is None:
             return
         draft = run_dir(self._state_dir, event) / "draft.md"

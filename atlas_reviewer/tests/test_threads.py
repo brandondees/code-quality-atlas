@@ -5,6 +5,7 @@ recorded response shapes the two reads serve."""
 from atlas_reviewer.inline import InlinePosition, Side
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.threads import (
+    Coverage,
     ExistingComment,
     covering,
     parse_comments,
@@ -119,6 +120,7 @@ def page(**overrides: object) -> dict[str, object]:
         "line": 2,
         "startLine": None,
         "comments": {
+            "pageInfo": {"hasNextPage": False},
             "nodes": [{"author": {"login": BOT, "__typename": "Bot"}}],
         },
     }
@@ -206,16 +208,16 @@ def test_an_unattributed_reply_keeps_the_thread_off_the_report():
 
 
 def test_a_finding_still_covering_the_thread_keeps_it_off_the_report():
-    covered = InlinePosition("calc.py", Side.RIGHT, 2, 2)
-    assert stale_threads(parse_threads(page()), BOT, (covered,)) == ()
-    other = InlinePosition("calc.py", Side.LEFT, 9, 9)
-    assert stale_threads(parse_threads(page()), BOT, (other,)) != ()
+    covered = (Coverage("calc.py", 2, 2),)
+    assert stale_threads(parse_threads(page()), BOT, covered) == ()
+    other = (Coverage("calc.py", 9, 9),)
+    assert stale_threads(parse_threads(page()), BOT, other) != ()
 
 
 def test_a_thread_on_another_file_is_not_covered_by_this_findings():
     threads = parse_threads(page(path="other.py"))
-    placed = (InlinePosition("calc.py", Side.RIGHT, 1, 9),)
-    assert stale_threads(threads, BOT, placed) != ()
+    covered = (Coverage("calc.py", 1, 9),)
+    assert stale_threads(threads, BOT, covered) != ()
 
 
 def test_a_graphql_response_parses_to_its_page_and_cursor():
@@ -270,3 +272,63 @@ def test_a_response_without_a_page_is_a_boundary():
         pass
     else:  # pragma: no cover
         raise AssertionError("a pageless response parsed as a page")
+
+
+# ------------------------------------- the CodeRabbit round's conditions
+
+
+def test_a_person_wearing_the_bots_login_never_covers():
+    """The identity gate is both halves: the login must match AND GitHub
+    must type the author a Bot -- a person whose login string is the
+    bot's is still a person, and never suppresses."""
+    prior = parse_comments([comment(user={"login": BOT, "type": "User"})])
+    assert covering(POSITION, prior, BOT) is None
+
+
+def test_a_thread_with_an_incomplete_comment_page_is_not_reported():
+    """`comments(first: 100)` returns the first hundred; a human reply
+    past that is exactly the silence the report must not claim, so a
+    thread whose page says more is behind it stays off the report."""
+    threads = parse_threads(
+        page(
+            comments={
+                "pageInfo": {"hasNextPage": True},
+                "nodes": [{"author": {"login": BOT, "__typename": "Bot"}}],
+            }
+        )
+    )
+    assert threads[0].comments_incomplete is True
+    assert stale_threads(threads, BOT, ()) == ()
+
+
+def test_a_thread_page_that_does_not_say_it_is_complete_is_not_reported():
+    """A comment page that carries no completeness flag cannot prove
+    there is no reply behind it; the fail-safe direction is silence."""
+    threads = parse_threads(
+        page(comments={"nodes": [{"author": {"login": BOT, "__typename": "Bot"}}]})
+    )
+    assert threads[0].comments_incomplete is True
+    assert stale_threads(threads, BOT, ()) == ()
+
+
+def test_a_thread_without_a_line_stays_quiet_when_its_file_is_still_discussed():
+    """GitHub does not name a line for a thread the change has moved off
+    the diff; the report cannot place it, so a finding anywhere on its
+    file keeps it quiet -- the report does not call what it cannot place
+    uncovered."""
+    threads = parse_threads(page(line=None))
+    assert threads[0].end is None
+    covered = (Coverage("calc.py", 40, 60),)
+    assert stale_threads(threads, BOT, covered) == ()
+    elsewhere = (Coverage("other.py", 1, 2),)
+    report = stale_threads(threads, BOT, elsewhere)
+    assert len(report) == 1
+    assert "`calc.py`" in report[0] and "calc.py:" not in report[0]
+
+
+def test_a_whole_file_finding_covers_its_file():
+    """A whole-file finding names no span; its coverage is the file, and
+    a thread on that file stays quiet under it."""
+    threads = parse_threads(page())
+    covered = (Coverage("calc.py", None, None),)
+    assert stale_threads(threads, BOT, covered) == ()

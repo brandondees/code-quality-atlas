@@ -4598,7 +4598,9 @@ def test_serve_installs_the_post_config_wrapper_and_the_post_honors_it(
         )
         == 0
     )
-    posts = [call for call in github.calls if call[0] == "POST"]
+    posts = [
+        call for call in github.calls if call[0] == "POST" and "/reviews?" in call[1]
+    ]
     assert len(posts) == 1
     body = json.loads(posts[0][2] or b"")["body"]
     assert "`review_severity_floor: major`" in body

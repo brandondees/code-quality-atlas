@@ -21,8 +21,11 @@ The stale-thread report is the second read's job, and it is
 report-only: the bot's own threads GitHub marks outdated, that no human
 has replied to, and that no finding of this review still covers, are
 reported -- the run's draft and the service log carry the lines -- and
-nothing is resolved. Resolving a conversation is, per GitHub's own
-documentation, for whoever opened the pull request or has write access
+nothing is resolved. The report judges only what it can read whole: a
+thread whose comment page has more behind it stays off the report, and
+a thread whose lines GitHub no longer names stays quiet under any
+current finding on its file. Resolving a conversation is, per GitHub's
+own documentation, for whoever opened the pull request or has write access
 to the repository (docs.github.com, "Commenting on a pull request",
 Resolving conversations); over the API it is the GraphQL
 `resolveReviewThread` mutation, and an App installation token holding
@@ -54,6 +57,9 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
           line
           startLine
           comments(first: 100) {
+            pageInfo {
+              hasNextPage
+            }
             nodes {
               author { login __typename }
             }
@@ -182,8 +188,10 @@ class ReviewThread:
     """One review thread as the GraphQL page serves it: the node id a
     resolver would need, where it sits (path, inclusive line range --
     `startLine` is null on a one-line thread), whether GitHub marks it
-    resolved or outdated, and its comments in thread order, the root
-    first and the replies after."""
+    resolved or outdated, its comments in thread order -- the root first
+    and the replies after -- and whether that comment list is complete:
+    a page the thread says has more behind it is one the report cannot
+    judge replies from, and the report stays quiet on it."""
 
     id: str
     path: str
@@ -192,6 +200,7 @@ class ReviewThread:
     resolved: bool
     outdated: bool
     comments: tuple[ThreadComment, ...]
+    comments_incomplete: bool = False
 
 
 def parse_threads(page: Json) -> tuple[ReviewThread, ...]:
@@ -199,7 +208,9 @@ def parse_threads(page: Json) -> tuple[ReviewThread, ...]:
     service cannot read -- no id, no path, no comments array, a flag
     that is not a boolean -- is left out: the report only ever names the
     bot's own threads, and a thread this service cannot attribute is
-    never one of those."""
+    never one of those. A thread whose comment page does not say it is
+    complete is typed incomplete, the direction that cannot mistake a
+    hidden human reply for silence."""
     nodes = page.get("nodes") if isinstance(page, dict) else None
     if not isinstance(nodes, list):
         return ()
@@ -230,9 +241,13 @@ def _thread(node: Any) -> ReviewThread | None:
     if start is not None and (end is None or start > end):
         start = None
     comments = node.get("comments")
-    entries = comments.get("nodes") if isinstance(comments, dict) else None
+    if not isinstance(comments, dict):
+        return None
+    entries = comments.get("nodes")
     if not isinstance(entries, list):
         return None
+    page_info = comments.get("pageInfo")
+    incomplete = not isinstance(page_info, dict) or page_info.get("hasNextPage") is True
     return ReviewThread(
         identifier,
         path,
@@ -241,6 +256,7 @@ def _thread(node: Any) -> ReviewThread | None:
         resolved,
         outdated,
         tuple(_author(entry) for entry in entries),
+        incomplete,
     )
 
 
@@ -261,10 +277,23 @@ def _author(entry: Any) -> ThreadComment:
     )
 
 
+@dataclass(frozen=True)
+class Coverage:
+    """What one current finding still speaks for, as the report's quiet
+    rule reads it: the finding's file, and its line span when the
+    finding names one -- a whole-file finding covers its file (its start
+    and end are None), and a finding covers its subject whether or not
+    it went inline."""
+
+    path: str
+    start: int | None
+    end: int | None
+
+
 def stale_threads(
     threads: Sequence[ReviewThread],
     bot_login: str,
-    placed: Sequence[InlinePosition],
+    covered: Sequence[Coverage],
 ) -> tuple[str, ...]:
     """The stale-thread report's lines: the bot's own threads GitHub
     marks outdated, that no human has replied to, and that no finding of
@@ -274,32 +303,46 @@ def stale_threads(
 
     A reply the thread does not attribute to a Bot counts as a human
     reply -- "no human reply" is the report's own condition, and an
-    author the thread does not name is not known to be no human."""
+    author the thread does not name is not known to be no human. A
+    thread whose comment page has more behind it is not judged from the
+    page the report can see: a human reply past the first hundred
+    comments is exactly the silence this report must not claim, so the
+    thread stays off it."""
     lines: list[str] = []
     for thread in threads:
         if not thread.outdated or thread.resolved:
+            continue
+        if thread.comments_incomplete:
             continue
         root = thread.comments[0] if thread.comments else None
         if root is None or not root.bot or root.login != bot_login:
             continue
         if any(reply.login is None or not reply.bot for reply in thread.comments[1:]):
             continue
-        if any(_overlaps(thread, position) for position in placed):
+        if any(_overlaps(thread, coverage) for coverage in covered):
             continue
         lines.append(_line(thread))
     return tuple(lines)
 
 
-def _overlaps(thread: ReviewThread, position: InlinePosition) -> bool:
-    """Whether a current finding still covers the thread's lines: the
-    same path and an intersecting range, either side -- a finding on the
-    diff's other side of the same lines still speaks to the thread's
-    subject, and the report would rather stay quiet than call a covered
-    thread stale."""
-    if thread.path != position.path or thread.end is None:
+def _overlaps(thread: ReviewThread, coverage: Coverage) -> bool:
+    """Whether one current finding still covers the thread's subject:
+    the same file, and an intersecting span when both sides name one --
+    either side of the diff counts, because a finding on the other side
+    still speaks to the thread's subject, and the report would rather
+    stay quiet than call a covered thread stale.
+
+    A thread whose own lines GitHub does not name -- a thread the change
+    has moved off the diff -- cannot be placed, so any finding on its
+    file keeps it quiet: the report does not map the thread's original
+    line onto the current file, and it does not call what it cannot
+    place uncovered."""
+    if thread.path != coverage.path:
         return False
+    if thread.end is None or coverage.start is None or coverage.end is None:
+        return True
     start = thread.start if thread.start is not None else thread.end
-    return start <= position.end and position.start <= thread.end
+    return coverage.start <= thread.end and start <= coverage.end
 
 
 def _line(thread: ReviewThread) -> str:
