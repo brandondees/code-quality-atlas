@@ -11,11 +11,13 @@ documents for "List review comments on a pull request") and the GraphQL
 thread's `comments` with each author's `login` and `__typename`). The
 dedupe is the first read's job: a new inline comment is skipped when a
 prior comment by the service's own bot login already covers an
-overlapping line range on the same path and side. The finding is not
-lost -- it stays in the summary body, marked as already raised -- and
-nothing but the bot's own comments ever suppresses: a person's comment
-and another bot's never do, so a conversation cannot be silenced by
-anything we did not write.
+overlapping line range on the same path and side and carries the same
+claim -- the finding text the earlier comment quoted. The finding is
+not lost -- it stays in the summary body, marked as already raised --
+and nothing but the bot's own comments ever suppresses: a person's
+comment and another bot's never do, so a conversation cannot be
+silenced by anything we did not write, and a regression on the same
+lines is a new defect, not a repeat.
 
 The stale-thread report is the second read's job, and it is
 report-only: the bot's own threads GitHub marks outdated, that no human
@@ -36,6 +38,7 @@ owner, and this module resolves nothing."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -80,8 +83,8 @@ a thread ships nowhere."""
 class ExistingComment:
     """One review comment as the REST list serves it, typed: the id, the
     author's login and whether GitHub types it a Bot, the file and diff
-    side it anchors to, the inclusive line range, and the comment it
-    replies to when it is a reply."""
+    side it anchors to, the inclusive line range, the comment it replies
+    to when it is a reply, and the body the claim check reads."""
 
     id: int
     login: str
@@ -91,6 +94,7 @@ class ExistingComment:
     start: int
     end: int
     reply_to: int | None
+    body: str = ""
 
 
 def parse_comments(items: Iterable[Json]) -> tuple[ExistingComment, ...]:
@@ -134,6 +138,7 @@ def _comment(item: Any) -> ExistingComment | None:
         else start_line
     )
     reply_to = item.get("in_reply_to_id")
+    body = item.get("body")
     return ExistingComment(
         identifier,
         login,
@@ -145,30 +150,86 @@ def _comment(item: Any) -> ExistingComment | None:
         reply_to
         if isinstance(reply_to, int) and not isinstance(reply_to, bool)
         else None,
+        body if isinstance(body, str) else "",
     )
+
+
+_BOT_SUFFIX = "[bot]"
+
+
+def _bot_handle(login: str) -> str:
+    """The App identity a login names, without the `[bot]` suffix: the
+    REST user object and the GraphQL `Bot` object both name the App's
+    bot, and the suffix's presence differs between the two shapes -- the
+    schema's own `Bot.login` docstring ("The username of the actor")
+    does not settle which, so the comparison normalizes both sides
+    instead of trusting one spelling. The `Bot` typing half of the
+    identity gate still holds: a person whose login string matches is
+    still a person."""
+    return login.removesuffix(_BOT_SUFFIX)
 
 
 def covering(
     position: InlinePosition,
     prior: Sequence[ExistingComment],
     bot_login: str,
+    claim: str = "",
 ) -> ExistingComment | None:
     """The service's own bot comment that already covers the position --
-    same path, same side, an overlapping inclusive range -- or None. The
-    bot's replies count: a thread the bot continued still covers its
-    lines. Any other author's comment never does."""
+    same path, same side, an overlapping inclusive range, and the same
+    claim: the finding text the earlier comment carried, whitespace
+    collapsed, must be the finding text this one carries. A different
+    finding -- a regression -- on the same lines is a new defect, not a
+    repeat, and posts. The bot's replies count: a thread the bot
+    continued still covers its lines. Any other author's comment never
+    does.
+
+    A prior comment whose body does not carry a readable finding span
+    (an older shape, or a comment the poster did not write) never
+    suppresses: re-posting a repeat is the safe direction; silencing a
+    new defect is not."""
+    collapsed = " ".join(claim.split())
     return next(
         (
             comment
             for comment in prior
-            if comment.login == bot_login
+            if _bot_handle(comment.login) == _bot_handle(bot_login)
             and comment.bot
             and comment.path == position.path
             and comment.side == position.side.value
             and comment.start <= position.end
             and position.start <= comment.end
+            and collapsed != ""
+            and _claim_of(comment.body) == collapsed
         ),
         None,
+    )
+
+
+def _claim_of(body: str) -> str:
+    """The finding text one of the poster's own inline bodies carries:
+    the first code span after the id-and-severity head, whose content is
+    `quote_untrusted`'s JSON string literal -- read back with one
+    `json.loads`; a span another writer left plain reads literally, and
+    a body with no span reads as no claim."""
+    head = body.find("): ")
+    if head < 0:
+        return ""
+    opener = body.find("`", head)
+    if opener < 0:
+        return ""
+    closer = body.find("`", opener + 1)
+    if closer < 0:
+        return ""
+    content = body[opener + 1 : closer]
+    try:
+        loaded = json.loads(content)
+    except json.JSONDecodeError:
+        return " ".join(content.split())
+    return (
+        " ".join(loaded.split())
+        if isinstance(loaded, str)
+        else " ".join(content.split())
     )
 
 
@@ -315,7 +376,12 @@ def stale_threads(
         if thread.comments_incomplete:
             continue
         root = thread.comments[0] if thread.comments else None
-        if root is None or not root.bot or root.login != bot_login:
+        if (
+            root is None
+            or not root.bot
+            or root.login is None
+            or _bot_handle(root.login) != _bot_handle(bot_login)
+        ):
             continue
         if any(reply.login is None or not reply.bot for reply in thread.comments[1:]):
             continue
@@ -373,11 +439,12 @@ def threads_page(data: Json) -> tuple[tuple[ReviewThread, ...], str | None]:
     if data.get("errors"):
         raise BoundaryError("GitHub GraphQL returned errors")
     payload = data.get("data")
-    pull = (
-        payload.get("repository", {}).get("pullRequest")
-        if isinstance(payload, dict)
-        else None
-    )
+    if not isinstance(payload, dict):
+        raise BoundaryError("GitHub GraphQL response has no data object")
+    repository = payload.get("repository")
+    if not isinstance(repository, dict):
+        raise BoundaryError("GitHub GraphQL response has no repository")
+    pull = repository.get("pullRequest")
     if not isinstance(pull, dict):
         raise BoundaryError("GitHub GraphQL response has no pull request")
     page = pull.get("reviewThreads")

@@ -285,6 +285,15 @@ def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
     return place_at(location, files)
 
 
+def _stale_section_present(text: str) -> bool:
+    """Whether the draft already carries the report's section: a heading
+    LINE the poster itself writes -- one whose stripped text opens with
+    the section's stem. The guard is structural, not a substring: a
+    finding's body can quote the heading's words, and a quoted heading
+    is not a heading."""
+    return any(line.strip().startswith(_STALE_SEEN) for line in text.splitlines())
+
+
 def _annotated_findings(
     report: ReviewReport, placements: Sequence[Placement] | None
 ) -> tuple[tuple[str, ...], int]:
@@ -307,6 +316,7 @@ def _annotated_findings(
 
 
 def _suppress(
+    line: str,
     placement: Placement,
     prior: Sequence[ExistingComment],
     bot_login: str,
@@ -314,10 +324,16 @@ def _suppress(
     """The placement the service's own earlier comment already covers,
     read as kept: the finding stays in the body, marked as already
     raised -- a repeat is never posted, and nothing the bot did not
-    write can suppress one (D99)."""
+    write can suppress one (D99). The repeat is the finding's own claim
+    on the same lines: a different finding -- a regression -- on the
+    span the earlier comment holds is a new defect, and it posts. A
+    line whose claim the parse cannot read never suppresses: re-posting
+    is the safe direction."""
     if not isinstance(placement, InlinePosition):
         return placement
-    cover = covering(placement, prior, bot_login)
+    parsed = parsed_finding(line)
+    claim = parsed.finding if parsed is not None else ""
+    cover = covering(placement, prior, bot_login, claim)
     if cover is None:
         return placement
     span = str(cover.end) if cover.start == cover.end else f"{cover.start}-{cover.end}"
@@ -928,8 +944,10 @@ class ReviewPoster:
                     except Exception:  # noqa: BLE001 -- a comments read must never fail the post
                         prior = ()
                     placements = tuple(
-                        _suppress(placement, prior, self._bot_login)
-                        for placement in placements
+                        _suppress(line, placement, prior, self._bot_login)
+                        for line, placement in zip(
+                            report.findings, placements, strict=True
+                        )
                     )
                 stale = self._stale_lines(event, covered)
             kept, _held = apply_severity_floor(
@@ -1098,7 +1116,7 @@ class ReviewPoster:
             text = draft.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return
-        if _STALE_SEEN in text:
+        if _stale_section_present(text):
             return
         section = (
             "\n\n"

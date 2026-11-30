@@ -28,7 +28,8 @@ def comment(**overrides: object) -> dict[str, object]:
         "line": 2,
         "start_line": None,
         "in_reply_to_id": None,
-        "body": "an earlier finding",
+        "body": 'an earlier finding: **L1-F0** (minor): `"the sum rounds '
+        'before it accumulates"` Fix: `"sum first, round last"`',
     }
     shape.update(overrides)
     return shape
@@ -39,7 +40,10 @@ POSITION = InlinePosition("calc.py", Side.RIGHT, 1, 3)
 
 def test_a_comment_parses_to_its_range_and_author():
     parsed = parse_comments([comment()])
-    assert parsed == (ExistingComment(11, BOT, True, "calc.py", "RIGHT", 2, 2, None),)
+    assert parsed == (
+        ExistingComment(11, BOT, True, "calc.py", "RIGHT", 2, 2, None, parsed[0].body),
+    )
+    assert "the sum rounds before it accumulates" in parsed[0].body
 
 
 def test_a_multiline_comment_parses_its_span():
@@ -70,33 +74,60 @@ def test_an_unknown_side_is_left_out():
 
 def test_the_bots_own_overlapping_comment_covers_the_position():
     prior = parse_comments([comment(line=2, start_line=2)])
-    assert covering(POSITION, prior, BOT) is prior[0]
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates")
+        is prior[0]
+    )
 
 
 def test_touching_ranges_overlap_and_adjacent_ones_do_not():
     prior = parse_comments([comment(line=4, start_line=4)])
-    assert covering(InlinePosition("calc.py", Side.RIGHT, 3, 4), prior, BOT) is not None
-    assert covering(InlinePosition("calc.py", Side.RIGHT, 5, 9), prior, BOT) is None
+    assert (
+        covering(
+            InlinePosition("calc.py", Side.RIGHT, 3, 4),
+            prior,
+            BOT,
+            "the sum rounds before it accumulates",
+        )
+        is not None
+    )
+    assert (
+        covering(
+            InlinePosition("calc.py", Side.RIGHT, 5, 9),
+            prior,
+            BOT,
+            "the sum rounds before it accumulates",
+        )
+        is None
+    )
 
 
 def test_a_comment_on_the_other_side_never_covers():
     prior = parse_comments([comment(side="LEFT")])
-    assert covering(POSITION, prior, BOT) is None
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
+    )
 
 
 def test_a_comment_on_another_file_never_covers():
     prior = parse_comments([comment(path="other.py")])
-    assert covering(POSITION, prior, BOT) is None
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
+    )
 
 
 def test_a_human_comment_never_covers():
     prior = parse_comments([comment(user={"login": "brandondees", "type": "User"})])
-    assert covering(POSITION, prior, BOT) is None
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
+    )
 
 
 def test_another_bots_comment_never_covers():
     prior = parse_comments([comment(user={"login": "coderabbit[bot]", "type": "Bot"})])
-    assert covering(POSITION, prior, BOT) is None
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
+    )
 
 
 def test_a_bot_reply_continues_to_cover_the_thread():
@@ -106,7 +137,10 @@ def test_a_bot_reply_continues_to_cover_the_thread():
             comment(id=12, in_reply_to_id=11),
         ]
     )
-    assert covering(POSITION, prior, BOT) is prior[1]
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates")
+        is prior[1]
+    )
 
 
 def page(**overrides: object) -> dict[str, object]:
@@ -287,7 +321,9 @@ def test_a_person_wearing_the_bots_login_never_covers():
     must type the author a Bot -- a person whose login string is the
     bot's is still a person, and never suppresses."""
     prior = parse_comments([comment(user={"login": BOT, "type": "User"})])
-    assert covering(POSITION, prior, BOT) is None
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
+    )
 
 
 def test_a_thread_with_an_incomplete_comment_page_is_not_reported():
@@ -337,3 +373,66 @@ def test_a_whole_file_finding_covers_its_file():
     threads = parse_threads(page())
     covered = (Coverage("calc.py", None, None),)
     assert stale_threads(threads, BOT, covered) == ()
+
+
+# ------------------------------------- the routine review's conditions
+
+
+def test_a_bare_slug_bot_root_is_the_bots_own():
+    """The GraphQL `Bot` author's login spelling is not settled by the
+    schema's own docstring, so the identity comparison normalizes both
+    sides: a root the REST shape would spell `code-quality-atlas[bot]`
+    and one it would spell `code-quality-atlas` are the same App, and
+    either one's thread is the report's to name."""
+    threads = parse_threads(
+        page(
+            comments={
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [
+                    {
+                        "author": {
+                            "login": "code-quality-atlas",
+                            "__typename": "Bot",
+                        }
+                    }
+                ],
+            }
+        )
+    )
+    report = stale_threads(threads, BOT, ())
+    assert len(report) == 1 and "PRRT_1" in report[0]
+
+
+def test_a_null_repository_is_a_boundary_not_a_crash():
+    """A GraphQL response whose `repository` is null says nothing; the
+    parse raises the boundary the docstring promises, never an
+    AttributeError."""
+    try:
+        threads_page({"data": {"repository": None}})
+    except BoundaryError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("a null repository parsed as a page")
+
+
+def test_a_different_finding_on_the_same_lines_is_not_a_repeat():
+    """The repeat is the finding's own claim on the same lines: a
+    different finding -- a regression -- on the span the earlier comment
+    holds posts, it does not read as already raised."""
+    prior = parse_comments([comment()])
+    elsewhere = InlinePosition("calc.py", Side.RIGHT, 1, 3)
+    assert covering(elsewhere, prior, BOT, "a regression, newly minted") is None
+    assert (
+        covering(elsewhere, prior, BOT, "the sum rounds before it accumulates")
+        is not None
+    )
+
+
+def test_a_comment_with_no_readable_claim_never_suppresses():
+    """A prior comment the claim check cannot read -- an older shape's
+    body, or no body at all -- never suppresses: re-posting a repeat is
+    the safe direction; silencing a new defect is not."""
+    prior = parse_comments([comment(body=""), comment(body="no spans in here")])
+    assert (
+        covering(POSITION, prior, BOT, "the sum rounds before it accumulates") is None
+    )

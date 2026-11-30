@@ -2582,6 +2582,8 @@ def rest_comment(**overrides: object) -> dict[str, object]:
         "line": 2,
         "start_line": None,
         "in_reply_to_id": None,
+        "body": '**L1-F0** (minor): `"the sum rounds before it '
+        'accumulates"` Fix: `"sum first, round last"`',
     }
     shape.update(overrides)
     return shape
@@ -2943,3 +2945,74 @@ def test_the_stale_report_heading_names_its_scope():
     assert _STALE_HEADING == (
         "## Stale threads (report only, as far as the page walk reached)"
     )
+
+
+# --------------------------------- the routine review's conditions
+
+
+def test_a_different_finding_on_the_same_lines_still_posts(tmp_path):
+    """The repeat is the finding's own claim on the same lines: a
+    different finding -- a regression -- on the span the earlier comment
+    holds is a new defect, and it posts instead of reading as already
+    raised."""
+    github = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment()])
+    poster, _ = _poster(tmp_path, github)
+    regression = inline_finding(
+        "L1-F9",
+        "calc.py:2",
+        "the rounding now double-counts the carry",
+        fix="mask the carry",
+        evidence="cleaned = [round(x, 2) for x in xs]",
+    )
+    poster.post(EVENT, _inline_report(regression))
+    payload = _posted_body(github)
+    assert len(payload["comments"]) == 1
+    assert "L1-F9" in payload["comments"][0]["body"]
+    assert "already raised" not in payload["body"]
+
+
+def test_a_finding_quoting_the_heading_does_not_silence_the_report(tmp_path):
+    """The append-once guard is a heading line, not a substring: a
+    finding whose text quotes "## Stale threads" does not own a heading,
+    and the report still lands in the draft once."""
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        state_dir=tmp_path,
+    )
+    quoting = inline_finding(
+        "L1-F1",
+        "calc.py:2",
+        "the draft says ## Stale threads at the top, which is misleading",
+        evidence="cleaned = [round(x, 2) for x in xs]",
+    )
+    draft = run_dir(tmp_path, EVENT) / "draft.md"
+    draft.parent.mkdir(parents=True)
+    # A real draft carries the finding's own line, so the quoted heading
+    # rides inside it; the guard must not read that as the section's.
+    draft.write_text(
+        "the review\n\n## Findings (verified quotes only)\n\n- " + quoting + "\n",
+        encoding="utf-8",
+    )
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT,
+        _inline_report(quoting),
+        None,
+        lambda lines: reported.append(tuple(lines)),
+    )
+    assert len(reported) == 1
+    text = draft.read_text(encoding="utf-8")
+    # One heading LINE: the appended section's own. The finding's quoted
+    # mention of the heading's words is text, not a heading.
+    headings = [
+        line
+        for line in text.splitlines()
+        if line.strip().startswith("## Stale threads")
+    ]
+    assert len(headings) == 1
+    assert headings[0].strip() == _STALE_HEADING
