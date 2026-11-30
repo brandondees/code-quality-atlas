@@ -28,13 +28,20 @@ is an archive under its cap, whatever ships in it. A second test pins the
 exclusions themselves -- the six binaries absent, the fixtures' small text
 files still present -- so the rule's narrowing (binaries, not whole
 directories) is stated where a future edit to `.gitattributes` can break
-it on purpose rather than by drift.
+it on purpose rather than by drift. A third test closes the mirror side:
+in a real checkout the binaries must be present (tracked at HEAD and on
+disk), so a deleted fixture binary fails CI instead of degrading the
+suite to skips; the same test skips in an archive-staged tree, where
+HEAD's tree does not track the binaries and a checkout assertion would
+be a phantom failure in the reviewer's own run_tests.
 """
 
 import io
 import subprocess
 import tarfile
 from pathlib import Path
+
+import pytest
 
 from atlas_reviewer.runner import MAX_TARBALL_BYTES
 
@@ -103,3 +110,39 @@ def test_the_fixture_binaries_are_export_ignored_and_the_text_stays():
         "directory, say). The fixtures' small text files are reviewer-facing "
         "content; narrow the rule back to the binaries."
     )
+
+
+def test_the_fixture_binaries_are_present_in_a_real_checkout():
+    """A checkout -- CI's, a dev clone's -- carries the binaries the
+    export-ignore rules drop from archives: each tracked at HEAD and on
+    disk. The discriminator is HEAD's tree, not `.git`'s presence (the
+    reviewer service's staged tree carries a git repository too, a bare
+    one whose HEAD is the archive's own tree): a binary absent from
+    HEAD's tree is the staged-archive context, where this suite has no
+    business asserting checkout content, so it skips with the reason
+    named; a binary tracked at HEAD but missing on disk is the
+    regression this test exists for -- the fixture tests would report
+    skips there, silently, instead of the deletion."""
+    for name in _EXCLUDED_FIXTURE_BINARIES:
+        tracked = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{name}"],
+            check=False,
+            cwd=ROOT,
+            capture_output=True,
+            timeout=60,
+        )
+        if tracked.returncode != 0:
+            pytest.skip(
+                f"{name} is not in HEAD's tree: this is an archive-staged "
+                "tree (the export-ignored binaries are absent there), not "
+                "a checkout -- run from a checkout to assert the fixtures' "
+                "presence"
+            )
+        assert (ROOT / name).is_file(), (
+            f"{name} is tracked at HEAD but missing from the working tree "
+            "-- the fixture binaries must not be deleted from the repo: "
+            "the export-ignore rules keep them out of source archives "
+            "only, and every checkout reader (the committed-anchor tests, "
+            "the fixture loader, the builder) needs them on disk. Restore "
+            "the file."
+        )
