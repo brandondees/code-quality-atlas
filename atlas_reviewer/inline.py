@@ -24,7 +24,10 @@ RIGHT side holds the context and added lines -- the head's own text
 there -- and its LEFT side the removed lines. A quote that sits outside
 every hunk, as a finding on unchanged code beyond a hunk's context
 window does, has no legal anchor, and the finding stays in the summary
-body.
+body -- as does a quote the hunks carry only away from the cited lines,
+beyond the tolerance window: the refusal's reason names what the search
+actually showed, that the quote does not sit at or near the cited lines
+inside the hunks.
 
 The matching is the quote checker's own (`quotes.py`), reused rather
 than re-derived: the same whitespace collapse, the same one-line
@@ -75,15 +78,13 @@ class Side(StrEnum):
 
 @dataclass(frozen=True)
 class HunkSpan:
-    """One hunk's inclusive line range on one side, 1-based. A side the
-    hunk carries no lines of (a pure-add hunk's old side) runs `start`
-    to `start - 1`: empty, never one line."""
+    """One hunk's inclusive line range on one side, 1-based -- the lines
+    the hunk's body actually carries there. A side the hunk carries no
+    lines of (a pure-add hunk's old side) runs `start` to `start - 1`:
+    empty, never one line."""
 
     start: int
     end: int
-
-    def holds(self, number: int) -> bool:
-        return self.start <= number <= self.end
 
 
 @dataclass(frozen=True)
@@ -160,19 +161,33 @@ def _old_path(text: str) -> str | None:
 
 
 def _hunks(text: str) -> tuple[Hunk, ...]:
-    """The section's hunks, each with both sides' numbered lines.
+    """The section's hunks, each side's own numbered lines: `left` holds
+    the removed lines only, `right` the context and added lines -- the
+    head's own text there.
 
     A hunk header's counts are optional (`@@ -3 +3 @@` is one line) and a
-    count of 0 means that side carries no line here; the counters below
-    follow the lines actually present, so a diff cut mid-hunk still
-    yields the lines it has. The header lines before the first hunk are
-    skipped; inside a hunk every line starts with `-`, `+`, ` ` or
-    backslash, and a context line -- whatever its text, including an
-    empty one -- consumes one line on both sides. The section's own
-    final newline is the split's empty tail, not a context line."""
+    count of 0 means that side carries no line here; the counters follow
+    the lines actually present, so a diff cut mid-hunk still yields the
+    lines it has. The header lines before the first hunk are skipped;
+    inside a hunk every line starts with `-`, `+`, ` ` or backslash, and
+    a context line -- whatever its text, including an empty one --
+    consumes one line on both sides. The section's own final newline is
+    the split's empty tail, not a context line.
+
+    An `@@`-shaped line inside an unfinished hunk is content, not a
+    header: a real hunk header only follows a hunk that consumed its
+    declared counts (or opens the section's first hunk), so a recorded
+    diff text carried inside a reviewed file -- a `@@ -9,9 +9,9 @@`
+    shaped line at column 0 mid-hunk -- keeps its text and its place in
+    both counters instead of restarting them as a fictional header. The
+    reverse trade is the truncated diff's: a real header after a cut
+    hunk reads as content there. GitHub serves complete diffs, and a
+    cut one fails closed downstream either way; the ambiguity a prefix
+    stripped cannot be resolved, only bounded."""
     hunks: list[Hunk] = []
-    old_start = new_start = 0
+    old_no = new_no = 0
     old_count = new_count = 0
+    consumed_old = consumed_new = 0
     left: list[tuple[int, str]] = []
     right: list[tuple[int, str]] = []
     in_hunk = False
@@ -181,8 +196,8 @@ def _hunks(text: str) -> tuple[Hunk, ...]:
         if in_hunk:
             hunks.append(
                 Hunk(
-                    HunkSpan(old_start, old_start + old_count - 1),
-                    HunkSpan(new_start, new_start + new_count - 1),
+                    HunkSpan(old_no - consumed_old, old_no - 1),
+                    HunkSpan(new_no - consumed_new, new_no - 1),
                     tuple(left),
                     tuple(right),
                 )
@@ -193,24 +208,39 @@ def _hunks(text: str) -> tuple[Hunk, ...]:
         lines.pop()
     for line in lines:
         header = _HUNK_HEADER.match(line)
-        if header is not None:
+        if header is not None and (
+            not in_hunk or (consumed_old >= old_count and consumed_new >= new_count)
+        ):
             flush()
             in_hunk = True
-            old_start = int(header.group(1))
+            old_no = int(header.group(1))
             old_count = int(header.group(2) or 1)
-            new_start = int(header.group(3))
+            new_no = int(header.group(3))
             new_count = int(header.group(4) or 1)
             left, right = [], []
+            consumed_old = consumed_new = 0
             continue
         if not in_hunk or line.startswith("\\"):
             continue
         if line.startswith("-"):
-            left.append((old_start + len(left), line[1:]))
+            left.append((old_no, line[1:]))
+            old_no += 1
+            consumed_old += 1
         elif line.startswith("+"):
-            right.append((new_start + len(right), line[1:]))
+            right.append((new_no, line[1:]))
+            new_no += 1
+            consumed_new += 1
         else:
-            left.append((old_start + len(left), line[1:]))
-            right.append((new_start + len(right), line[1:]))
+            # A context line carries exactly one prefix character in a
+            # diff git or GitHub serves; a column-0 line that is neither
+            # a header nor marked keeps its whole text, so a recorded
+            # diff text carried inside a reviewed file is not corrupted
+            # by a strip it never earned.
+            right.append((new_no, line.removeprefix(" ")))
+            old_no += 1
+            new_no += 1
+            consumed_old += 1
+            consumed_new += 1
     flush()
     return tuple(hunks)
 
@@ -243,7 +273,10 @@ class NotPlaceable:
 NO_LINE = "the finding cites no file line"
 NO_QUOTE = "the finding quotes no code"
 NOT_IN_DIFF = "the file is not in the pull request's diff"
-NOT_IN_HUNKS = "the quote is not within the pull request's diff hunks"
+NOT_IN_HUNKS = (
+    "the quote does not sit at or near the cited lines inside the "
+    "pull request's diff hunks"
+)
 AMBIGUOUS = "the quote matches the pull request's diff hunks in more than one place"
 
 Placement = InlinePosition | NotPlaceable
@@ -304,12 +337,13 @@ def _cited_window(
 ) -> tuple[tuple[int, str], ...] | None:
     """The RIGHT-side lines the cited range names, when the whole range
     sits inside one hunk -- contiguous lines of one hunk are what a
-    comment can span; a range crossing a hunk boundary is not one."""
+    comment can span; a range crossing a hunk boundary is not one.
+    Membership is the hunk's own line list, not the header's declared
+    span: a body that carries more lines than its header counts (a
+    hand-built or cut diff) still owns every line it shows."""
     for hunk in file.hunks:
         lines = tuple(
-            line
-            for line in hunk.right
-            if hunk.new.holds(line[0]) and where.start <= line[0] <= where.end
+            line for line in hunk.right if where.start <= line[0] <= where.end
         )
         if len(lines) == where.end - where.start + 1:
             return lines

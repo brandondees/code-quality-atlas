@@ -310,3 +310,72 @@ def test_the_tolerance_default_is_the_checkers_window():
     )
     result = place(LineRange("far.txt", 1, 1), "six", files)
     assert result == NotPlaceable(NOT_IN_HUNKS)
+
+
+# ------------------------------------- the r1 review's probes (fix round 1)
+
+
+def test_a_context_quote_anchors_right_not_left():
+    """The r1 review's two-hunk probe: the second hunk's context carries
+    the quote on both sides, and the citation names the line the LEFT
+    copy sits at -- the anchor is the RIGHT placement at the matched head
+    line, because the left side is the removed lines only, the checker's
+    own rule. Before the fix the left side's context copy anchored the
+    citation's own number and preempted the right."""
+    files = parse(
+        "diff --git a/two.txt b/two.txt\n--- a/two.txt\n+++ b/two.txt\n"
+        "@@ -1,2 +1,3 @@\n one\n+two\n three\n"
+        "@@ -10,2 +11,2 @@\n alpha\n-beta\n+BETA\n"
+    )
+    result = place(LineRange("two.txt", 10, 10), "alpha", files)
+    assert result == InlinePosition("two.txt", Side.RIGHT, 11, 11)
+    assert files[0].hunks[1].left == ((11, "beta"),)
+
+
+def test_a_quote_carried_only_away_from_the_citation_is_named_accurately():
+    """The quote's text sits inside a hunk, but only beyond the tolerance
+    window from the cited lines: the refusal says what the search showed
+    -- not at or near the cited lines inside the hunks -- instead of
+    claiming the quote is nowhere in the hunks."""
+    files = parse(
+        "diff --git a/far.txt b/far.txt\n--- a/far.txt\n+++ b/far.txt\n"
+        "@@ -1,2 +1,8 @@\n one\n+two\n+three\n+four\n+five\n+six\n+seven\n+eight\n"
+    )
+    result = place(LineRange("far.txt", 1, 1), "eight", files)
+    assert result == NotPlaceable(NOT_IN_HUNKS)
+    assert result.reason == (
+        "the quote does not sit at or near the cited lines inside the "
+        "pull request's diff hunks"
+    )
+
+
+def test_a_header_shaped_line_inside_an_unfinished_hunk_is_content():
+    """A recorded diff text carried inside a reviewed file: an
+    `@@ -9,9 +9,9 @@` shaped line at column 0 mid-hunk keeps its whole
+    text and its place in both counters -- the hunk had not consumed its
+    declared counts, so the line is content, not a header."""
+    files = parse(
+        "diff --git a/patchy.txt b/patchy.txt\n--- a/patchy.txt\n+++ b/patchy.txt\n"
+        "@@ -1,2 +1,2 @@\n one\n@@ -9,9 +9,9 @@\n two\n"
+    )
+    hunk = files[0].hunks[0]
+    assert hunk.right == ((1, "one"), (2, "@@ -9,9 +9,9 @@"), (3, "two"))
+    # The left side is the removed lines only; the content line is head
+    # text, so it rides the right side alone.
+    assert hunk.left == ()
+    assert (hunk.new.start, hunk.new.end) == (1, 3)
+    result = place(LineRange("patchy.txt", 2, 2), "@@ -9,9 +9,9 @@", files)
+    assert result == InlinePosition("patchy.txt", Side.RIGHT, 2, 2)
+
+
+def test_a_header_after_a_complete_hunk_is_still_a_header():
+    """The discriminator's other side: a hunk that consumed its declared
+    counts is over, and the `@@` line that follows opens the next one --
+    the ordinary multi-hunk shape every other test here already walks."""
+    files = parse(
+        "diff --git a/seq.txt b/seq.txt\n--- a/seq.txt\n+++ b/seq.txt\n"
+        "@@ -1,1 +1,1 @@\n one\n@@ -5,1 +5,1 @@\n-five\n+five!\n"
+    )
+    assert len(files[0].hunks) == 2
+    assert files[0].hunks[1].left == ((5, "five"),)
+    assert files[0].hunks[1].right == ((5, "five!"),)
