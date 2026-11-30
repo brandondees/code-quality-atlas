@@ -47,6 +47,7 @@ from urllib.parse import quote
 
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
+    DIFF_READ_PERMISSIONS,
     POST_PERMISSIONS,
     POST_WRITABLE,
     AppInstallationTokens,
@@ -131,6 +132,13 @@ _EVENTS = frozenset({"APPROVE", "COMMENT", "REQUEST_CHANGES"})
 # One list-plus-create attempt. Ten pages at the 30-second socket timeout
 # would hold the worker for minutes; this deadline cuts that short.
 _ATTEMPT_DEADLINE_S = 45.0
+# The share of one attempt the optional reads own: the base-tip read, the
+# comparison, the dedupe's list and the threads page run inside it and
+# degrade when it is gone -- the body-only review is what those reads
+# exist to decorate, and it is never the thing their slow read costs.
+# The rest of the attempt deadline stays the review create's, including
+# the body-only retry.
+_OPTIONAL_READS_BUDGET_S = 15.0
 # A rate-limit header longer than this is capped so one response cannot
 # stall the machine for hours.
 _MAX_RETRY_AFTER_S = 900.0
@@ -755,6 +763,7 @@ class ReviewPoster:
         now: Callable[[], float] | None = None,
         secrets: Callable[[], tuple[str, ...]] | None = None,
         bot_login: str = "",
+        diff_tokens: TokenSource | None = None,
     ) -> None:
         self._transport = transport
         self._tokens = tokens
@@ -766,6 +775,13 @@ class ReviewPoster:
         self._now = now or time.monotonic
         self._secrets = secrets or (lambda: ())
         self._bot_login = bot_login
+        # The diff reads' own token: the comparison endpoint's
+        # fine-grained permission is Contents read, which the posting
+        # token does not ask for and must not -- the diff token is a
+        # separate mint from the same installation, read-only, serving
+        # only these reads. None shares the posting token (the tests'
+        # direct constructions).
+        self._diff_tokens = diff_tokens or tokens
         # One poster is shared by every worker. The attempt deadline is
         # per thread so one worker finishing cannot clear another's.
         self._attempt = threading.local()
@@ -800,6 +816,7 @@ class ReviewPoster:
         if self._ledger.seen(ledger_key) is not None:
             return True
         self._attempt.deadline = self._now() + _ATTEMPT_DEADLINE_S
+        self._attempt.optional_reads = self._now() + _OPTIONAL_READS_BUDGET_S
         try:
             existing = self._find(event, marker)
             if existing is not None:
@@ -853,6 +870,7 @@ class ReviewPoster:
             self._ledger.record(ledger_key, review_id)
         finally:
             self._attempt.deadline = None
+            self._attempt.optional_reads = None
         return False
 
     def _placements(
@@ -863,7 +881,9 @@ class ReviewPoster:
         (which is not a review), or a diff this poster could not read --
         the body-only post is then exactly the one this service has
         always sent, and the missing inline comments are the feature not
-        happening, not the review failing."""
+        happening, not the review failing. The reads run inside the
+        attempt's optional-reads budget, so a slow read costs the inline
+        comments, never the create."""
         if not report.findings or report.review_error:
             return None
         try:
@@ -899,7 +919,14 @@ class ReviewPoster:
             f"{quote(name, safe='')}/compare/{quote(base, safe='')}"
             f"...{quote(event.head_sha, safe='')}"
         )
-        response = self._request("GET", url, None, accept=_DIFF_ACCEPT)
+        response = self._request(
+            "GET",
+            url,
+            None,
+            accept=_DIFF_ACCEPT,
+            optional=True,
+            tokens=self._diff_tokens,
+        )
         _raise_for_status(response, "GitHub pull-request diff")
         return response.body.decode("utf-8", errors="replace")
 
@@ -912,7 +939,9 @@ class ReviewPoster:
             f"{self._api_url}/repos/{quote(owner, safe='')}/"
             f"{quote(name, safe='')}/pulls/{event.pr_number}"
         )
-        response = self._request("GET", url, None)
+        response = self._request(
+            "GET", url, None, optional=True, tokens=self._diff_tokens
+        )
         _raise_for_status(response, "GitHub pull request")
         try:
             data = json.loads(response.body)
@@ -978,20 +1007,43 @@ class ReviewPoster:
             return None
         return deadline - self._now()
 
+    def _optional_remaining(self) -> float | None:
+        """The optional reads' own share of the attempt: the budget they
+        must finish inside, so the review create -- and the body-only
+        retry a 422 earns -- always has the rest of the attempt deadline
+        to itself. None outside an attempt."""
+        deadline = getattr(self._attempt, "optional_reads", None)
+        if deadline is None:
+            return None
+        return deadline - self._now()
+
     def _request(
-        self, method: str, url: str, body: bytes | None, accept: str = _JSON_ACCEPT
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        accept: str = _JSON_ACCEPT,
+        *,
+        tokens: TokenSource | None = None,
+        optional: bool = False,
     ) -> HttpResponse:
+        source = tokens or self._tokens
         remaining = self._remaining()
         if remaining is not None and remaining <= 0:
             raise BoundaryError("post attempt deadline")
-        timeout = (
-            self._timeout_s if remaining is None else min(self._timeout_s, remaining)
-        )
-        limit = getattr(self._tokens, "limit_timeout", None)
-        if limit is not None and remaining is not None:
-            limit(remaining)
+        cap = remaining
+        if optional and cap is not None:
+            budget = self._optional_remaining()
+            if budget is not None and budget <= 0:
+                raise BoundaryError("the optional reads' budget is spent")
+            if budget is not None:
+                cap = min(cap, budget)
+        timeout = self._timeout_s if cap is None else min(self._timeout_s, cap)
+        limit = getattr(source, "limit_timeout", None)
+        if limit is not None and cap is not None:
+            limit(cap)
         try:
-            token = self._tokens.token()
+            token = source.token()
         except BoundaryError as exc:
             response = getattr(exc, "response", None)
             if isinstance(response, HttpResponse):
@@ -1002,6 +1054,12 @@ class ReviewPoster:
         remaining = self._remaining()
         if remaining is not None and remaining <= 0:
             raise BoundaryError("post attempt deadline")
+        if optional:
+            budget = self._optional_remaining()
+            if budget is not None and budget <= 0:
+                raise BoundaryError("the optional reads' budget is spent")
+            if budget is not None:
+                remaining = remaining if remaining is None else min(remaining, budget)
         if remaining is not None:
             timeout = min(self._timeout_s, remaining)
         return self._transport.request(
@@ -1160,6 +1218,19 @@ def publisher_from_env(
     sources: tuple[Callable[[], Sequence[str]], ...] = (tokens.secrets,)
     if run_secrets is not None:
         sources = (*sources, run_secrets)
+    # The diff reads' own mint: the comparison endpoint's Contents read,
+    # scoped to the same installation's repositories, read-only. The
+    # posting token stays pull_requests only.
+    diff_tokens = AppInstallationTokens(
+        transport,
+        clock,
+        app_id=app_id,
+        private_key=private_key,
+        installation_id=int(installation),
+        permissions=DIFF_READ_PERMISSIONS,
+        repositories=repository_names(allowlist),
+    )
+    sources = (*sources, diff_tokens.secrets)
     redactor = Redactor(known_secrets=tuple(known), sources=sources)
     return ReviewPoster(
         transport,
@@ -1168,6 +1239,7 @@ def publisher_from_env(
         lambda text: redactor(text).text,
         secrets=tokens.secrets,
         bot_login=f"{slug}[bot]",
+        diff_tokens=diff_tokens,
     )
 
 

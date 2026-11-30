@@ -306,9 +306,13 @@ cannot place stays in the summary body, and the body names every move:
 which findings went inline, which stayed and why, and how many went
 inline. A review GitHub rejects over an inline comment is retried once
 as the body-only review, so no finding is lost to a refused anchor. The
-event stays COMMENT; the idempotency key and the marker are unchanged;
-and a held finding -- below the severity floor -- is not in this post in
-any form.
+diff the placements are built from is read under its own read-only
+token -- the comparison endpoint's Contents read, which the posting
+token does not carry -- and inside the optional reads' own share of the
+post attempt, so a slow read costs the inline comments, never the
+review. The event stays COMMENT; the idempotency key and the marker are
+unchanged; and a held finding -- below the severity floor -- is not in
+this post in any form.
 
 ### A push that lands mid-review (#702, D79)
 
