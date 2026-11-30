@@ -172,7 +172,10 @@ def test_another_bots_thread_is_not_reported():
     threads = parse_threads(
         page(
             comments={
-                "nodes": [{"author": {"login": "coderabbit[bot]", "__typename": "Bot"}}]
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [
+                    {"author": {"login": "coderabbit[bot]", "__typename": "Bot"}}
+                ],
             }
         )
     )
@@ -183,10 +186,11 @@ def test_a_human_reply_keeps_the_thread_off_the_report():
     threads = parse_threads(
         page(
             comments={
+                "pageInfo": {"hasNextPage": False},
                 "nodes": [
                     {"author": {"login": BOT, "__typename": "Bot"}},
                     {"author": {"login": "brandondees", "__typename": "User"}},
-                ]
+                ],
             }
         )
     )
@@ -197,10 +201,11 @@ def test_an_unattributed_reply_keeps_the_thread_off_the_report():
     threads = parse_threads(
         page(
             comments={
+                "pageInfo": {"hasNextPage": False},
                 "nodes": [
                     {"author": {"login": BOT, "__typename": "Bot"}},
                     {"author": None},
-                ]
+                ],
             }
         )
     )

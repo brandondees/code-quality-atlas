@@ -2713,6 +2713,7 @@ def test_a_thread_a_human_replied_to_is_not_reported(tmp_path):
         diff=SERVICE_DIFF,
         graphql=graphql_page(
             comments={
+                "pageInfo": {"hasNextPage": False},
                 "nodes": [
                     {
                         "author": {
@@ -2721,7 +2722,7 @@ def test_a_thread_a_human_replied_to_is_not_reported(tmp_path):
                         }
                     },
                     {"author": {"login": "brandondees", "__typename": "User"}},
-                ]
+                ],
             }
         ),
     )
@@ -2905,3 +2906,40 @@ def test_the_threads_read_spends_the_optional_budget_and_the_post_stands(tmp_pat
     )
     assert reported == []
     assert _posted_body(github)["comments"]
+
+
+def test_the_comments_read_spends_the_optional_budget_and_the_post_stands(tmp_path):
+    """The dedupe's read runs inside the optional reads' budget: a read
+    whose budget is spent degrades to no dedupe -- a maybe-missed repeat
+    -- and the review posts with its inline comments, never suppressed
+    by a read that did not happen."""
+    github = GitHub(diff=SERVICE_DIFF, review_comments=[rest_comment()])
+    original = github.request
+    clock = {"t": 0.0}
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and "/compare/" in url:
+            clock["t"] += _OPTIONAL_READS_BUDGET_S + 5
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        now=lambda: clock["t"],
+    )
+    poster.post(EVENT, _inline_report(PLACED))
+    comments = _posted_body(github)["comments"]
+    assert len(comments) == 1
+    assert "(kept in this list: already raised" not in _posted_body(github)["body"]
+
+
+def test_the_stale_report_heading_names_its_scope():
+    """The heading says what the report is and how far the page walk
+    that produced it reached."""
+    assert _STALE_HEADING == (
+        "## Stale threads (report only, as far as the page walk reached)"
+    )
