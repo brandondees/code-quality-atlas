@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
+import ast
 import io
 import json
 import tarfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 from atlas_reviewer.domain import (
     Conclusion,
@@ -27,6 +30,18 @@ FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "sample-pr"
 HEAD = "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4"
 OLD = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807"
 NOW = datetime(2026, 11, 6, 23, 0, tzinfo=UTC)
+
+
+def ast_with_parse(parse: Callable[..., ast.AST]) -> SimpleNamespace:
+    """A stand-in for the `ast` module: every attribute of the real one, with
+    `parse` replaced. Patch it in as a module's own `ast` name
+    (`monkeypatch.setattr(module, "ast", ast_with_parse(...))`), never
+    `monkeypatch.setattr(module.ast, "parse", ...)`: `module.ast` is the
+    process-wide `ast` module, and pytest's own failure reporting calls
+    `ast.parse` to render a failed assert, so patching it there turns any
+    failure inside the test into an INTERNALERROR that aborts the run
+    (issue #876)."""
+    return SimpleNamespace(**{**vars(ast), "parse": parse})
 
 
 def source_tarball(files: dict[str, bytes] | None = None, top: str = "src") -> bytes:

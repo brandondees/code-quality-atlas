@@ -87,7 +87,7 @@ from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.telemetry import Telemetry
 
-from .helpers import HEAD, OLD, FakeClock, source_tarball
+from .helpers import HEAD, OLD, FakeClock, ast_with_parse, source_tarball
 from .test_bridge import NEW_TOKEN
 
 PYTEST = sys.executable
@@ -2751,7 +2751,9 @@ def test_a_parser_resource_failure_in_the_preflight_is_a_named_gap(
     def exploding_parse(*args, **kwargs):
         raise RecursionError("the parser ran out of stack")
 
-    monkeypatch.setattr(bridge_module.ast, "parse", exploding_parse)
+    # Patch bridge's own `ast` name, not `bridge_module.ast.parse`: that is
+    # the process-wide module pytest's failure reporting parses with (#876).
+    monkeypatch.setattr(bridge_module, "ast", ast_with_parse(exploding_parse))
     report, *_ = bridge_run(tmp_path, body)
     assert report.status is RunnerStatus.COMPLETED, report.note
     mutate, read = results
@@ -2760,6 +2762,69 @@ def test_a_parser_resource_failure_in_the_preflight_is_a_named_gap(
     assert "RecursionError" in mutate.error.text
     # The read tool is untouched by the preflight's own failure.
     assert read.status is Status.OK
+
+
+def test_the_scoped_parse_patch_leaves_the_global_ast_module_alone(monkeypatch):
+    """The stand-in replaces `parse` under bridge's own name only. The real
+    `ast.parse`, which pytest's failure reporting calls, is untouched while
+    the patch is live, and every other `ast` attribute bridge uses (node
+    classes, `walk`) is still the real one (#876)."""
+    import ast
+
+    from atlas_reviewer import bridge as bridge_module
+
+    real_parse = ast.parse
+
+    def exploding_parse(*args, **kwargs):
+        raise RecursionError("the parser ran out of stack")
+
+    monkeypatch.setattr(bridge_module, "ast", ast_with_parse(exploding_parse))
+    assert ast.parse is real_parse
+    assert bridge_module.ast.parse is exploding_parse
+    assert bridge_module.ast.walk is ast.walk
+    assert bridge_module.ast.If is ast.If
+    with pytest.raises(RecursionError):
+        bridge_module.ast.parse("x = 1")
+
+
+INNER_FAILING_TEST = """\
+from atlas_reviewer import bridge as bridge_module
+from atlas_reviewer.tests.helpers import ast_with_parse
+
+
+def exploding_parse(*args, **kwargs):
+    raise RecursionError("the parser ran out of stack")
+
+
+def test_inner(monkeypatch):
+    monkeypatch.setattr(bridge_module, "ast", ast_with_parse(exploding_parse))
+    assert 1 == 2, "the deliberate failure"
+"""
+
+
+def test_a_failed_assert_under_the_scoped_parse_patch_reports_normally(tmp_path):
+    """The failure #876 is about, end to end: a test that fails an assert
+    while the parse patch is live comes back as an ordinary FAILED with a
+    rendered traceback, not an INTERNALERROR from pytest's reporting calling
+    the patched parser. (The old `setattr(bridge_module.ast, "parse", ...)`
+    shape makes this same inner run INTERNALERROR with no tests reported.)"""
+    repo_root = Path(__file__).resolve().parents[2]
+    inner = tmp_path / "test_inner.py"
+    inner.write_text(INNER_FAILING_TEST, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(inner)],
+        check=False,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    out = proc.stdout + proc.stderr
+    assert "INTERNALERROR" not in out, out
+    assert proc.returncode == 1, out
+    assert "1 failed" in out, out
+    assert "the deliberate failure" in out, out
 
 
 # ------------------------------------------------- the controller sweep
