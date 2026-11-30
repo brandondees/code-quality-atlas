@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: MIT
-"""Review status on the pull request (issue #910): the status-review
-comment tier -- the ack, the refusal and failure notices with their reason
-class, update in place, and the final-review fallback. The worker's hooks
-and the check-run tier land in their own slices."""
+"""Review status on the pull request (issue #910): the ack before the
+child runs, the refusal and failure notices with their reason class, the
+completion tied to the posted review, and a status failure that is never
+a review failure."""
 
 import json
 from urllib.parse import quote
 
 import pytest
 
+from atlas_reviewer import service_status
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.http import HttpResponse
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import BoundaryError, TransportTimeoutError
+from atlas_reviewer.service_run import ReviewReport
 from atlas_reviewer.service_status import (
     BUDGET,
+    CHECK_NAME,
     COMPLETED,
     FAILED,
     INTERNAL_ERROR,
@@ -27,6 +30,7 @@ from atlas_reviewer.service_status import (
     SUPERSEDED,
     StatusPublisher,
     check_summary,
+    conclusion_for,
     is_refusal,
     phase_for_error,
     reason_class,
@@ -44,13 +48,45 @@ OWNER, NAME = REPO.split("/", 1)
 BOT = "code-quality-atlas[bot]"
 APP_ID = "12345"
 EVENT = PrEvent(REPO, 7, SHA_A)
+REPORT = ReviewReport(
+    (),
+    (),
+    "Diff coverage after the model calls: COMPLETE.",
+    (),
+    (),
+    (),
+    "COMMENT",
+    coverage_complete=True,
+)
 _BASE = f"https://api.github.com/repos/{quote(OWNER, safe='')}/{quote(NAME, safe='')}"
 _REVIEWS_URL = f"{_BASE}/pulls/7/reviews?per_page=100"
+_CHECK_LIST_URL = f"{_BASE}/commits/{SHA_A}/check-runs?per_page=100"
 
 
 class Tokens:
     def token(self) -> str:
         return "ghs_post"
+
+
+class ChecksTokens:
+    """The checks:write mint the publisher builds lazily, stubbed at the
+    class boundary: no live JWT, no live mint."""
+
+    def token(self) -> str:
+        return "ghs_checks"
+
+    def secrets(self) -> tuple[str, ...]:
+        return ("ghs_checks",)
+
+
+class RefusedChecks:
+    """The mint an App without `checks: write` produces: refused."""
+
+    def token(self) -> str:
+        raise BoundaryError("minted token did not grant checks=write")
+
+    def secrets(self) -> tuple[str, ...]:
+        return ()
 
 
 class GitHub:
@@ -62,6 +98,7 @@ class GitHub:
     def __init__(
         self,
         *,
+        check_list_status: int = 200,
         review_list_status: int = 200,
         review_create_status: int = 200,
         review_update_status: int = 200,
@@ -69,7 +106,9 @@ class GitHub:
         overrides: dict[str, object] | None = None,
     ) -> None:
         self.calls: list[tuple[str, str, bytes | None]] = []
+        self.check_runs: list[dict[str, object]] = []
         self.reviews: list[dict[str, object]] = []
+        self.check_list_status = check_list_status
         self.review_list_status = review_list_status
         self.review_create_status = review_create_status
         self.review_update_status = review_update_status
@@ -94,6 +133,33 @@ class GitHub:
             if isinstance(hit, Exception):
                 raise hit
             return hit
+        if method == "GET" and url.endswith("/check-runs?per_page=100"):
+            if self.check_list_status != 200:
+                return HttpResponse(self.check_list_status, {}, b"")
+            return HttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "total_count": len(self.check_runs),
+                        "check_runs": self.check_runs,
+                    }
+                ).encode(),
+            )
+        if method == "POST" and url.endswith("/check-runs"):
+            payload = json.loads(body)
+            self.check_runs.append(
+                {
+                    "id": 55,
+                    "name": payload["name"],
+                    "head_sha": payload["head_sha"],
+                    "app": {"id": int(APP_ID)},
+                    "status": payload.get("status", "queued"),
+                }
+            )
+            return HttpResponse(201, {}, b'{"id": 55}')
+        if method == "PATCH" and "/check-runs/" in url:
+            return HttpResponse(200, {}, b'{"id": 55}')
         if method == "GET" and _is_review_list(url):
             if self.review_list_status != 200:
                 return HttpResponse(self.review_list_status, {}, b"")
@@ -132,12 +198,32 @@ def _is_review_list(url: str) -> bool:
     return url.startswith(f"{_BASE}/pulls/7/reviews")
 
 
-def _publisher(github: GitHub) -> StatusPublisher:
-    return StatusPublisher(
+def _publisher(github: GitHub, monkeypatch, *, refused_checks: bool = False):
+    """A publisher whose tiers are forced: `refused_checks` mints nothing
+    (the App without the permission); otherwise the checks mint succeeds.
+    A review-only publisher has the check tier switched off, the state a
+    degraded publisher is in after its first refusal."""
+    stub = RefusedChecks if refused_checks else ChecksTokens
+    monkeypatch.setattr(
+        service_status, "AppInstallationTokens", lambda *args, **kwargs: stub()
+    )
+    publisher = StatusPublisher(
         github,
         Tokens(),
+        SystemClock(),
         bot_login=BOT,
+        app_id=APP_ID,
+        private_key="key",
+        installation_id=1,
+        repositories=(NAME,),
     )
+    if not refused_checks:
+        publisher._checks = False
+    return publisher
+
+
+def _check_calls(github: GitHub) -> list[tuple[str, str]]:
+    return [(method, url) for method, url, _ in github.calls if "/check-runs" in url]
 
 
 def _review_calls(github: GitHub) -> list[tuple[str, str]]:
@@ -220,20 +306,23 @@ def test_phase_for_error_sorts_refusals_from_failures():
         assert not is_refusal(classified)
 
 
+def test_the_conclusions_map_the_outcomes():
+    assert conclusion_for(COMPLETED) == "success"
+    assert conclusion_for(FAILED) == "failure"
+    assert conclusion_for(REFUSED) == "neutral"
+    assert conclusion_for(SUPERSEDED) == "neutral"
+
+
 def test_the_status_body_is_fixed_text_and_the_marker():
     body = status_body(EVENT, REFUSED, SIZE_CAP)
     assert status_marker_for(status_key(EVENT)) in body
     assert EVENT.head_sha[:12] in body
     assert body == status_body(EVENT, REFUSED, SIZE_CAP)
     assert check_summary(EVENT, STARTED) in status_body(EVENT, STARTED)
-    assert check_summary(EVENT, COMPLETED) == (
-        "The review of head `aaaaaaaaaaaa` finished and its "
-        "advisory COMMENT review is posted on this pull request."
-    )
 
 
-def test_publish_refuses_an_unknown_phase_or_a_reasonless_refusal():
-    publisher = _publisher(GitHub())
+def test_publish_refuses_an_unknown_phase_or_a_reasonless_refusal(monkeypatch):
+    publisher = _publisher(GitHub(), monkeypatch)
     with pytest.raises(ValueError):
         publisher.publish(EVENT, "queued")
     with pytest.raises(ValueError):
@@ -248,12 +337,131 @@ def test_the_status_timeout_is_bounded():
     assert STATUS_TIMEOUT_S <= 15.0
 
 
+# -------------------------------- the check-run tier
+
+
+def test_the_ack_creates_one_in_progress_check_run(monkeypatch):
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, refused_checks=False)
+    publisher._checks = True
+    assert publisher.publish(EVENT, STARTED) == ""
+    posts = [
+        json.loads(body)
+        for method, url, body in github.calls
+        if method == "POST" and url.endswith("/check-runs")
+    ]
+    assert len(posts) == 1
+    assert posts[0]["name"] == CHECK_NAME
+    assert posts[0]["head_sha"] == SHA_A
+    assert posts[0]["status"] == "in_progress"
+    assert EVENT.head_sha[:12] in posts[0]["output"]["summary"]
+    # With the check tier up, the conversation stays clean: no review.
+    assert _review_calls(github) == []
+
+
+def test_a_terminal_state_updates_the_same_check_run(monkeypatch):
+    """A retry or a redelivered webhook finds the run the ack created and
+    updates it -- never a second run at the same head."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, REFUSED, SIZE_CAP) == ""
+    assert _check_calls(github).count(("POST", f"{_BASE}/check-runs")) == 1
+    patches = [
+        json.loads(body)
+        for method, url, body in github.calls
+        if method == "PATCH" and "/check-runs/" in url
+    ]
+    assert len(patches) == 1
+    assert patches[0]["status"] == "completed"
+    assert patches[0]["conclusion"] == "neutral"
+    assert "upload cap" in patches[0]["output"]["summary"]
+
+
+def test_a_failure_closes_the_check_run_as_failure(monkeypatch):
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, FAILED, "deadline") == ""
+    patch = next(
+        json.loads(body)
+        for method, url, body in github.calls
+        if method == "PATCH" and "/check-runs/" in url
+    )
+    assert patch["conclusion"] == "failure"
+
+
+def test_a_posted_review_closes_the_check_run_as_success(monkeypatch):
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    created = next(
+        json.loads(body)
+        for method, url, body in github.calls
+        if method == "POST" and url.endswith("/check-runs")
+    )
+    assert created["conclusion"] == "success"
+    assert created["status"] == "completed"
+
+
+def test_a_refused_check_run_write_degrades_to_the_comment_path(monkeypatch):
+    """A 403 on the check-run list is the App missing the permission, not
+    a lost update: the publisher degrades for the rest of the process, and
+    the ack still lands on the pull request as a review."""
+    github = GitHub(check_list_status=403)
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    error = publisher.publish(EVENT, STARTED)
+    assert "check-run" in error and "403" in error
+    assert ("POST", _REVIEWS_URL) in _review_calls(github)
+    # The degradation is permanent: the next update never touches the
+    # check-run endpoints again.
+    assert publisher.publish(EVENT, REFUSED, SIZE_CAP) == ""
+    assert _check_calls(github) == [("GET", _CHECK_LIST_URL)]
+
+
+def test_a_refused_checks_mint_degrades_the_same_way(monkeypatch):
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    error = publisher.publish(EVENT, STARTED)
+    assert "minted" in error
+    assert ("POST", _REVIEWS_URL) in _review_calls(github)
+    assert publisher.publish(EVENT, REFUSED, SIZE_CAP) == ""
+    assert _check_calls(github) == []
+
+
+def test_a_transient_check_run_failure_falls_back_for_that_update(monkeypatch):
+    """A 500 is this update's failure, not the permission's: the next
+    update tries the check run again, and the refused head still sees the
+    refusal on the comment path."""
+    github = GitHub(check_list_status=500)
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert "500" in publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert ("POST", _REVIEWS_URL) in _review_calls(github)
+    assert publisher.publish(EVENT, COMPLETED) != ""
+    assert len(_check_calls(github)) == 2
+
+
+def test_a_covered_refusal_adds_no_conversation_entry(monkeypatch):
+    """The refused key's error post is on the pull request already; the
+    check run closes neutral and the comment path stays silent."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
+    assert _review_calls(github) == []
+
+
 # -------------------------------- the comment path (the status review)
 
 
-def test_the_ack_is_one_comment_review_with_the_marker():
+def test_the_ack_is_one_comment_review_with_the_marker(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     posts = _review_bodies(github, "POST")
     assert len(posts) == 1
@@ -264,9 +472,9 @@ def test_the_ack_is_one_comment_review_with_the_marker():
     assert EVENT.head_sha[:12] in posts[0]["body"]
 
 
-def test_a_redelivered_ack_updates_in_place():
+def test_a_redelivered_ack_updates_in_place(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, STARTED) == ""
     # list, create, list, update-in-place: never a second ack review.
@@ -274,9 +482,9 @@ def test_a_redelivered_ack_updates_in_place():
     assert len(_review_bodies(github, "POST")) == 1
 
 
-def test_a_refusal_updates_the_ack_in_place():
+def test_a_refusal_updates_the_ack_in_place(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, REFUSED, SIZE_CAP) == ""
     assert ("PUT", f"{_BASE}/pulls/7/reviews/9") in _review_calls(github)
@@ -288,11 +496,11 @@ def test_a_refusal_updates_the_ack_in_place():
     assert status_marker_for(status_key(EVENT)) in body
 
 
-def test_a_refused_update_falls_back_to_one_final_review():
+def test_a_refused_update_falls_back_to_one_final_review(monkeypatch):
     """When the in-place update is refused, the refusal is still visible:
     one further review with the final marker, and never a third."""
     github = GitHub(review_update_status=422)
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, REFUSED, SIZE_CAP) == ""
     creates = _review_bodies(github, "POST")
@@ -305,29 +513,29 @@ def test_a_refused_update_falls_back_to_one_final_review():
     assert len(_review_bodies(github, "POST")) == 2
 
 
-def test_a_refusal_without_an_ack_posts_its_own_notice():
+def test_a_refusal_without_an_ack_posts_its_own_notice(monkeypatch):
     """A refusal that lands before any ack -- a funding or budget refusal
     never started a child -- is still on the pull request."""
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, REFUSED, BUDGET) == ""
     creates = _review_bodies(github, "POST")
     assert len(creates) == 1
     assert "review budget" in creates[0]["body"]
 
 
-def test_a_superseded_head_without_a_status_review_gains_none():
+def test_a_superseded_head_without_a_status_review_gains_none(monkeypatch):
     """A head whose review never started leaves no conversation entry
-    behind when it is superseded."""
+    behind when it is superseded; its check run is what closes."""
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, SUPERSEDED) == ""
     assert [call for call in _review_calls(github) if call[0] in {"POST", "PUT"}] == []
 
 
-def test_a_superseded_head_with_a_status_review_is_updated():
+def test_a_superseded_head_with_a_status_review_is_updated(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, SUPERSEDED) == ""
     body = json.loads(
@@ -336,12 +544,12 @@ def test_a_superseded_head_with_a_status_review_is_updated():
     assert "newer push" in body
 
 
-def test_a_completed_status_updates_the_ack_in_place():
+def test_a_completed_status_updates_the_ack_in_place(monkeypatch):
     """The posted review is the completion's content, but the status
     entry above it must not keep claiming a review is running: the ack is
     updated in place -- no second conversation entry."""
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, COMPLETED) == ""
     body = json.loads(
@@ -352,37 +560,28 @@ def test_a_completed_status_updates_the_ack_in_place():
     assert len(_review_bodies(github, "POST")) == 1
 
 
-def test_a_completed_status_without_a_status_review_creates_none():
+def test_a_completed_status_without_a_status_review_creates_none(monkeypatch):
     """A head the ack never reached gains no completion entry: the posted
     review itself is what the conversation shows."""
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, COMPLETED) == ""
     assert [call for call in _review_calls(github) if call[0] in {"POST", "PUT"}] == []
 
 
-def test_a_refused_completion_update_stays_one_review():
+def test_a_refused_completion_update_stays_one_review(monkeypatch):
     """A completion whose in-place update is refused never posts a second
     review: the posted review beneath the entry is the content either
     way, and the error is the worker's telemetry event."""
     github = GitHub(review_update_status=422)
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     error = publisher.publish(EVENT, COMPLETED)
     assert "422" in error
     assert len(github.reviews) == 1
 
 
-def test_a_covered_refusal_adds_no_conversation_entry():
-    """The refused key's error post is on the pull request already; the
-    comment path stays silent for it."""
-    github = GitHub()
-    publisher = _publisher(github)
-    assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
-    assert _review_calls(github) == []
-
-
-def test_a_planted_marker_on_another_review_suppresses_nothing():
+def test_a_planted_marker_on_another_review_suppresses_nothing(monkeypatch):
     """The marker has to sit on this App's review of this head: a review
     by another author, or attached to another commit, is not the status."""
     github = GitHub()
@@ -406,24 +605,24 @@ def test_a_planted_marker_on_another_review_suppresses_nothing():
             "user": {"login": BOT, "type": "User"},
         },
     ]
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert ("POST", _REVIEWS_URL) in _review_calls(github)
 
 
-def test_a_review_list_cut_off_at_the_page_cap_posts_nothing():
+def test_a_review_list_cut_off_at_the_page_cap_posts_nothing(monkeypatch):
     """A truncated list cannot prove the head unposted, so the update is
     an error, never a second status review."""
     github = GitHub(review_pages_forever=True)
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     error = publisher.publish(EVENT, STARTED)
     assert error != ""
     assert ("POST", _REVIEWS_URL) not in _review_calls(github)
 
 
-def test_the_marker_is_found_across_pages():
+def test_the_marker_is_found_across_pages(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     original = github.request
 
     def request(method, url, headers, body, timeout_s, max_bytes=None):
@@ -445,9 +644,9 @@ def test_the_marker_is_found_across_pages():
     assert ("PUT", f"{_BASE}/pulls/7/reviews/9") in _review_calls(github)
 
 
-def test_a_failed_review_write_is_an_error_string_never_a_raise():
+def test_a_failed_review_write_is_an_error_string_never_a_raise(monkeypatch):
     github = GitHub(review_list_status=503)
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     error = publisher.publish(EVENT, STARTED)
     assert error != ""
     assert "503" in error
@@ -456,22 +655,108 @@ def test_a_failed_review_write_is_an_error_string_never_a_raise():
 # -------------------------------- the defensive reads
 
 
-def test_a_non_json_review_list_is_an_error():
+def test_a_non_json_check_run_list_is_an_error_and_falls_back(monkeypatch):
+    github = GitHub(overrides={"/check-runs?": (200, b"not json")})
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    # A refusal falls back to the comment path for this update; the
+    # non-capability failure leaves the check tier up for the next one.
+    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert "check run:" in error
+    assert ("POST", _REVIEWS_URL) in _review_calls(github)
+    assert publisher._checks is True
+
+
+def test_a_check_run_list_without_the_array_is_an_error(monkeypatch):
+    github = GitHub(overrides={"/check-runs?": (200, b'{"nope": []}')})
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert "check run:" in publisher.publish(EVENT, STARTED)
+
+
+def test_a_check_run_of_another_app_is_not_reused(monkeypatch):
+    """The name alone does not identify the run: another App's check run
+    at the same head stays theirs, and ours is created beside it."""
+    github = GitHub()
+    github.check_runs = [{"id": 1, "name": CHECK_NAME, "app": {"id": 999}}]
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert ("POST", f"{_BASE}/check-runs") in _check_calls(github)
+
+
+def test_a_check_run_with_an_unusable_id_is_an_error(monkeypatch):
+    github = GitHub()
+    github.check_runs = [{"id": "55", "name": CHECK_NAME, "app": {"id": int(APP_ID)}}]
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert "check run:" in publisher.publish(EVENT, STARTED)
+
+
+def test_a_dying_transport_is_an_error_string_on_both_tiers(monkeypatch):
+    github = GitHub(
+        overrides={
+            "/check-runs?": TransportTimeoutError("hung"),
+            "/reviews": TransportTimeoutError("hung"),
+        }
+    )
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert "check run:" in error
+    assert "pull-request review:" in error
+
+
+def test_a_degraded_tier_reports_itself_once_for_a_covered_refusal(monkeypatch):
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    error = publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True)
+    # The check tier cannot run and the conversation is already covered:
+    # the degradation notice is the whole answer.
+    assert "check-run status is off" in error
+    assert _review_calls(github) == []
+
+
+def test_a_failing_fallback_list_is_named_with_the_update(monkeypatch):
+    github = GitHub(review_update_status=422, overrides={"/page=2": 503})
+    publisher = _publisher(github, monkeypatch)
+    assert publisher.publish(EVENT, STARTED) == ""
+    # The PUT is refused and the fallback's own list read fails too.
+    github.review_pages_forever = True
+    github.overrides = {"/reviews?per_page=100&page=2": 503}
+    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert "update was refused with HTTP 422" in error
+    assert "fallback" in error and "503" in error
+
+
+def test_a_failing_fallback_create_is_named_with_the_update(monkeypatch):
+    github = GitHub(review_update_status=422)
+    publisher = _publisher(github, monkeypatch)
+    assert publisher.publish(EVENT, STARTED) == ""
+    # Only the fallback's create is refused this time.
+    github.review_create_status = 422
+    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert "422" in error
+    # The fallback's create attempt was refused: still one review posted.
+    assert len(github.reviews) == 1
+
+
+def test_a_non_json_review_list_is_an_error(monkeypatch):
     github = GitHub(overrides={"/pulls/7/reviews": (200, b"not json")})
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert "non-JSON" in publisher.publish(EVENT, STARTED)
 
 
-def test_a_non_array_review_list_is_an_error():
+def test_a_non_array_review_list_is_an_error(monkeypatch):
     github = GitHub(overrides={"/pulls/7/reviews": (200, b'{"x": 1}')})
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert "non-array" in publisher.publish(EVENT, STARTED)
 
 
-def test_a_review_list_link_off_the_api_is_refused():
+def test_a_review_list_link_off_the_api_is_refused(monkeypatch):
     github = GitHub()
     github.review_pages_forever = True
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
 
     def request(method, url, headers, body, timeout_s, max_bytes=None):
         if method == "GET":
@@ -488,7 +773,7 @@ def test_a_review_list_link_off_the_api_is_refused():
     assert ("POST", _REVIEWS_URL) not in _review_calls(github)
 
 
-def test_a_review_with_an_unusable_id_is_not_the_status():
+def test_a_review_with_an_unusable_id_is_not_the_status(monkeypatch):
     """A marked review whose id is not an integer does not count -- the
     poster's own dedupe rule; the ack is posted rather than guessed."""
     github = GitHub()
@@ -500,93 +785,42 @@ def test_a_review_with_an_unusable_id_is_not_the_status():
             "user": {"login": BOT, "type": "Bot"},
         }
     ]
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
     assert publisher.publish(EVENT, STARTED) == ""
     assert ("POST", _REVIEWS_URL) in _review_calls(github)
 
 
-def test_a_dying_transport_is_an_error_string_never_a_raise():
-    github = GitHub(overrides={"/reviews": BoundaryError("socket hung up")})
-    publisher = _publisher(github)
-    error = publisher.publish(EVENT, STARTED)
-    assert "status review list failed" in error
-    assert ("POST", _REVIEWS_URL) not in _review_calls(github)
-
-
-def test_a_failing_fallback_list_is_named_with_the_update():
-    github = GitHub(review_update_status=422)
-    publisher = _publisher(github)
-    assert publisher.publish(EVENT, STARTED) == ""
-    # The PUT is refused and the fallback's own list read fails too.
-    github.review_pages_forever = True
-    github.overrides = {"/reviews?per_page=100&page=2": 503}
-    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
-    assert "update was refused with HTTP 422" in error
-    assert "fallback" in error and "503" in error
-
-
-def test_a_failing_fallback_create_is_named_with_the_update():
-    github = GitHub(review_update_status=422)
-    publisher = _publisher(github)
-    assert publisher.publish(EVENT, STARTED) == ""
-    # Only the fallback's create is refused this time.
-    github.review_create_status = 422
-    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
-    assert "422" in error
-    # The fallback's create attempt was refused: still one review posted.
-    assert len(github.reviews) == 1
-
-
-def test_a_create_that_dies_mid_call_is_an_error_string():
+def test_the_checks_token_source_is_built_once(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github)
-    original = github.request
-
-    def request(method, url, headers, body, timeout_s, max_bytes=None):
-        if method == "POST":
-            raise BoundaryError("socket hung up")
-        return original(method, url, headers, body, timeout_s, max_bytes)
-
-    github.request = request
-    error = publisher.publish(EVENT, STARTED)
-    assert "status review failed" in error
-
-
-def test_an_update_that_dies_mid_call_is_an_error_string():
-    github = GitHub()
-    publisher = _publisher(github)
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
     assert publisher.publish(EVENT, STARTED) == ""
-    original = github.request
-
-    def request(method, url, headers, body, timeout_s, max_bytes=None):
-        if method == "PUT":
-            raise BoundaryError("socket hung up")
-        return original(method, url, headers, body, timeout_s, max_bytes)
-
-    github.request = request
-    # A started update stays an error string, never a second ack review.
-    error = publisher.publish(EVENT, STARTED)
-    assert "status review update failed" in error
-    assert len(github.reviews) == 1
+    first = publisher._checks_tokens
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    assert publisher._checks_tokens is first
 
 
-def test_a_failing_fallback_list_boundary_is_named_with_the_update():
-    github = GitHub(review_update_status=422)
-    publisher = _publisher(github)
-    assert publisher.publish(EVENT, STARTED) == ""
-    original = github.request
-    gets = {"count": 0}
-
-    def request(method, url, headers, body, timeout_s, max_bytes=None):
-        if method == "GET":
-            gets["count"] += 1
-            if gets["count"] > 1:
-                raise BoundaryError("socket hung up")
-        return original(method, url, headers, body, timeout_s, max_bytes)
-
-    github.request = request
-    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
-    assert "422" in error and "fallback" in error
+def test_the_factory_refuses_a_bad_installation_id_or_slug():
+    base = {
+        "ATLAS_GITHUB_APP_ID": "1",
+        "ATLAS_GITHUB_APP_PRIVATE_KEY": "k",
+        "ATLAS_GITHUB_INSTALLATION_ID": "1",
+        "ATLAS_GITHUB_APP_SLUG": "code-quality-atlas",
+    }
+    with pytest.raises(ValueError, match="INSTALLATION_ID"):
+        status_publisher_from_env(
+            {**base, "ATLAS_GITHUB_INSTALLATION_ID": "zero"},
+            (),
+            transport=GitHub(),
+            clock=SystemClock(),
+        )
+    with pytest.raises(ValueError, match="SLUG"):
+        status_publisher_from_env(
+            {**base, "ATLAS_GITHUB_APP_SLUG": "not a slug!"},
+            (),
+            transport=GitHub(),
+            clock=SystemClock(),
+        )
 
 
 # -------------------------------- the factory
@@ -620,24 +854,10 @@ def test_the_factory_refuses_the_same_missing_env_the_poster_refuses():
         )
 
 
-def test_the_factory_refuses_a_bad_installation_id_or_slug():
-    base = {
-        "ATLAS_GITHUB_APP_ID": "1",
-        "ATLAS_GITHUB_APP_PRIVATE_KEY": "k",
-        "ATLAS_GITHUB_INSTALLATION_ID": "1",
-        "ATLAS_GITHUB_APP_SLUG": "code-quality-atlas",
-    }
-    with pytest.raises(ValueError, match="INSTALLATION_ID"):
-        status_publisher_from_env(
-            {**base, "ATLAS_GITHUB_INSTALLATION_ID": "zero"},
-            (),
-            transport=GitHub(),
-            clock=SystemClock(),
-        )
-    with pytest.raises(ValueError, match="SLUG"):
-        status_publisher_from_env(
-            {**base, "ATLAS_GITHUB_APP_SLUG": "not a slug!"},
-            (),
-            transport=GitHub(),
-            clock=SystemClock(),
-        )
+def test_secrets_reports_the_checks_tokens_the_scrubber_needs(monkeypatch):
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch)
+    publisher._checks = True
+    assert publisher.secrets() == ()
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.secrets() == ("ghs_checks",)

@@ -3,14 +3,31 @@
 
 The service's posting layer publishes only a finished review: a refused or
 failed run -- the child's source tree refused for size, the parent's
-wall-clock deadline, an exhausted budget -- reaches only the telemetry, and
+wall-clock deadline, an exhausted budget -- reached only the telemetry, and
 on the pull request was indistinguishable from a webhook that never arrived
 (issue #910: every live review refused on 2026-11-30 posted nothing). This
 module is the status layer the issue asks for: an acknowledgement when a
 review is admitted and about to run, a refusal or failure notice that names
 the reason class, and completion tied to the posted review.
 
-The mechanism here is **one status review** per head -- the surface the
+Two mechanisms, in preference order:
+
+**A check run** at the head SHA -- ``in_progress`` at the acknowledgement,
+then one completed run with the conclusion the outcome maps to (``success``
+when the COMMENT review is posted, ``neutral`` for a refusal or a
+superseded head, ``failure`` for a deadline or an internal error) and a
+short summary naming the reason class. The run is found by name and App at
+the head before it is created, so a retry or a redelivered webhook updates
+the same run instead of creating a second one. Creating or updating one
+needs the App's ``checks: write`` permission, which the deployed App's
+documented grant does not name (`deploy-service.md` records
+``pull_requests: write`` as the only write and reads on the rest): the
+token is minted for it anyway, and a mint refusal, a 401, a 403 or a 404
+on the check-run endpoints degrades this publisher to the comment path for
+the rest of the process -- granting ``checks: write`` on the App is what
+would keep the check-run path up after a restart.
+
+**One status review** per head as the comment path -- the surface the
 posting token's documented ``pull_requests: write`` already serves, the
 same COMMENT-event shape the refused-key error post (D92) established. Its
 body is fixed controller text ending in the status marker
@@ -27,11 +44,13 @@ and the COMMENT review posted beneath it is the completion's content.
 
 A superseded head updates its status review only when it already has one:
 a head whose review never started gains no conversation entry for a
-supersede. The refusal and failure notices post either way; their
-visibility is what the issue asks for. When the review outcome is already
-on the pull request -- the real review, or the refused key's error post,
-was just accepted -- the caller passes ``covered_by_post`` and the comment
-path stays silent, so a refusal never appears twice in the conversation.
+supersede, while its check run -- which never enters the conversation --
+is still closed as ``neutral``. The refusal and failure notices post
+either way; their visibility is what the issue asks for. When the review
+outcome is already on the pull request -- the real review, or the refused
+key's error post, was just accepted -- the caller passes
+``covered_by_post`` and the comment path stays silent, so a refusal never
+appears twice in the conversation.
 
 Every body is fixed controller text plus the head SHA's first twelve hex
 characters. No pull-request content, no model output, and no child log
@@ -53,6 +72,8 @@ from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     POST_PERMISSIONS,
     POST_WRITABLE,
+    STATUS_CHECK_PERMISSIONS,
+    STATUS_CHECK_WRITABLE,
     AppInstallationTokens,
     normalize_pem_key,
 )
@@ -65,10 +86,12 @@ _JSON = "application/vnd.github+json"
 # thread, before the review child starts and after it settles; a hung
 # write must not hold a review past a few seconds.
 STATUS_TIMEOUT_S = 10.0
-# The status review list is walked at most this many pages before the
-# search is called cut off: posting a second status review because the
-# first sat past an unbounded page walk is the failure the cap prevents.
-_MAX_STATUS_PAGES = 10
+# The check-run list response at one head is one page; a megabyte bounds
+# a pathological reply without ever mattering for a real one.
+_MAX_LIST_BYTES = 1024 * 1024
+
+CHECK_NAME = "atlas-reviewer"
+CHECK_TITLE = "Atlas review"
 
 STARTED = "started"
 COMPLETED = "completed"
@@ -90,11 +113,6 @@ FUNDING_UNAVAILABLE = "funding-unavailable"
 POST_FAILED = "post-failed"
 INTERNAL_ERROR = "internal-error"
 
-# The refusal classes decide the phase a caller that knows only the error
-# string gets: a refusal means the review never ran (nothing here judges
-# the code); a failure (deadline, post-failed, internal error) means it
-# ran and stopped. The partition is `is_refusal`'s and
-# `phase_for_error`'s.
 _REFUSAL_CLASSES = frozenset(
     {
         SIZE_CAP,
@@ -106,6 +124,11 @@ _REFUSAL_CLASSES = frozenset(
         FUNDING_UNAVAILABLE,
     }
 )
+# The refusal classes decide the phase a caller that knows only the error
+# string gets: a refusal means the review never ran (a neutral conclusion
+# is the honest one -- the code was not judged); a failure (deadline,
+# post-failed, internal error) means it ran and stopped. The partition is
+# `is_refusal`'s and `phase_for_error`'s.
 
 # The child's stderr tail the run error carries is untrusted, and only a
 # fixed pattern over it may pick a class: the boundary exit whose tail
@@ -117,6 +140,17 @@ _OVER_CAP = "bytes"
 _MARKER_PREFIX = "<!-- atlas-service-status: "
 _MARKER_SUFFIX = " -->"
 _FINAL_MARK = " final"
+
+# The status review list is walked at most this many pages before the
+# search is called cut off: posting a second status review because the
+# first sat past an unbounded page walk is the failure the cap prevents.
+_MAX_STATUS_PAGES = 10
+# HTTP results that mean the check-run tier cannot work for this App at
+# all, not that this one write failed: the permission is missing (the
+# mint refused, or GitHub refused or does not know the endpoint for this
+# token). Anything else -- a 5xx, a rate limit, a timeout -- is this
+# update's failure, and the next update tries the check run again.
+_CAPABILITY_REFUSALS = frozenset({401, 403, 404})
 
 
 def status_key(event: PrEvent) -> str:
@@ -173,6 +207,15 @@ def phase_for_error(error: str) -> tuple[str, str]:
     if reason == SUPERSEDED:
         return SUPERSEDED, ""
     return (REFUSED if is_refusal(reason) else FAILED), reason
+
+
+def conclusion_for(phase: str) -> str:
+    """The completed check run's conclusion for one phase."""
+    if phase == COMPLETED:
+        return "success"
+    if phase == FAILED:
+        return "failure"
+    return "neutral"
 
 
 _STATUS_HEADER = (
@@ -255,8 +298,8 @@ _REASON_SENTENCES = {
 
 
 def check_summary(event: PrEvent, phase: str, reason: str = "") -> str:
-    """The status review's phase sentence: fixed controller text and the
-    head SHA's first twelve characters."""
+    """The check run's summary, and the status review's phase sentence:
+    fixed controller text and the head SHA's first twelve characters."""
     sha12 = event.head_sha[:12]
     if phase == STARTED:
         return _STARTED_SENTENCE.format(sha12=sha12)
@@ -295,26 +338,52 @@ class StatusSink(Protocol):
 
 
 class StatusPublisher:
-    """The status layer's GitHub writer: one status review per head, and
-    never a raise. `publish` reports what did not land as its return
-    value."""
+    """The status layer's GitHub writer: a check run when the App's
+    permissions allow it, one status review per head otherwise, and never
+    a raise. `publish` reports what did not land as its return value."""
 
     def __init__(
         self,
         transport: Transport,
         tokens: TokenSource,
+        clock: Clock,
         *,
         api_url: str = API_URL,
         timeout_s: float = STATUS_TIMEOUT_S,
         bot_login: str = "",
+        app_id: str = "",
+        private_key: str = "",
+        installation_id: int = 0,
+        repositories: tuple[str, ...] = (),
         scrub: Callable[[str], str] | None = None,
     ) -> None:
         self._transport = transport
         self._tokens = tokens
+        self._clock = clock
         self._api_url = api_url.rstrip("/")
         self._timeout_s = timeout_s
         self._bot_login = bot_login
+        self._app_id = app_id
+        self._private_key = private_key
+        self._installation_id = installation_id
+        self._repositories = repositories
         self._scrub = scrub or (lambda text: text)
+        # The checks token source is minted on first use: a mint GitHub
+        # refuses -- the App does not grant `checks: write` -- degrades
+        # the publisher to the comment path for the rest of the process,
+        # and the refusal is then reported once, not on every update.
+        self._checks = True
+        self._checks_tokens: AppInstallationTokens | None = None
+        self._capability_error = False
+
+    def secrets(self) -> tuple[str, ...]:
+        """The checks token source's minted tokens, for the log scrubber.
+        The review-tier tokens are the poster's own, already registered
+        there; a checks token minted after boot is not, so this source is
+        what the redactor reads for them."""
+        if self._checks_tokens is None:
+            return ()
+        return self._checks_tokens.secrets()
 
     def publish(
         self,
@@ -327,16 +396,138 @@ class StatusPublisher:
         """One status update, or an empty string when it landed (or when
         there was nothing to do). A refusal or failure the caller says is
         already visible on the pull request (`covered_by_post` -- the real
-        review, or the refused key's error post, was just accepted) adds
-        no conversation entry; a completion updates the head's existing
-        status review in place, creating none when the head has none."""
+        review, or the refused key's error post, was just accepted)
+        updates the check run but adds no conversation entry; a completion
+        updates the head's existing status review in place, creating none
+        when the head has none."""
         if phase not in _PHASES:
             raise ValueError(f"unknown review status phase {phase!r}")
         if phase in {REFUSED, FAILED} and not reason:
             raise ValueError(f"the {phase} phase needs a reason class")
-        if covered_by_post:
-            return ""
-        return self._publish_review(event, phase, reason)
+        errors: list[str] = []
+        check_done = False
+        if self._checks:
+            error = self._publish_check(event, phase, reason)
+            check_done = error == ""
+            if error and self._capability_error:
+                # The App does not serve the check-run tier. Keep the
+                # minted token source: `secrets` still has to report what
+                # it minted to the log scrubber. The degradation is named
+                # on this update's return, once per process.
+                self._checks = False
+                notice = f"check-run status is off ({error})"
+                if phase == COMPLETED or covered_by_post:
+                    return notice
+                errors.append(notice)
+            elif error:
+                errors.append(f"check run: {error}")
+        review_needed = not self._checks or (
+            phase == COMPLETED
+            or (
+                phase in {REFUSED, FAILED, SUPERSEDED}
+                and not check_done
+                and not covered_by_post
+            )
+        )
+        if review_needed:
+            error = self._publish_review(event, phase, reason)
+            if error:
+                errors.append(f"pull-request review: {error}")
+        return "; ".join(errors)
+
+    # -- the check-run tier --
+
+    def _checks_source(self) -> AppInstallationTokens:
+        """The ``checks: write`` token source, minted on first use. A mint
+        this publisher cannot get -- the App does not grant the
+        permission -- raises from `token()`; `publish` catches it and
+        degrades to the comment path."""
+        if self._checks_tokens is None:
+            self._checks_tokens = AppInstallationTokens(
+                self._transport,
+                self._clock,
+                app_id=self._app_id,
+                private_key=self._private_key,
+                installation_id=self._installation_id,
+                permissions=STATUS_CHECK_PERMISSIONS,
+                writable=STATUS_CHECK_WRITABLE,
+                repositories=self._repositories,
+            )
+        return self._checks_tokens
+
+    def _publish_check(self, event: PrEvent, phase: str, reason: str) -> str:
+        """The check run's create or update, or the error that kept it
+        from landing. A mint refusal or a 401/403/404 on the check-run
+        endpoints sets the capability flag the caller degrades on."""
+        try:
+            token = self._checks_source().token()
+        except BoundaryError as exc:
+            self._capability_error = True
+            return f"the checks token could not be minted ({exc})"
+        owner, name = event.repo.split("/", 1)
+        base = _repo_base(self._api_url, owner, name)
+        output = {
+            "title": CHECK_TITLE,
+            "summary": self._scrub(check_summary(event, phase, reason)),
+        }
+        if phase == STARTED:
+            payload: dict[str, object] = {"status": "in_progress", "output": output}
+        else:
+            payload = {
+                "status": "completed",
+                "conclusion": conclusion_for(phase),
+                "output": output,
+            }
+        try:
+            check_id = self._find_check(base, event.head_sha, token)
+            if check_id is None:
+                self._request(
+                    "POST",
+                    f"{base}/check-runs",
+                    token,
+                    {"name": CHECK_NAME, "head_sha": event.head_sha, **payload},
+                )
+            else:
+                self._request("PATCH", f"{base}/check-runs/{check_id}", token, payload)
+        except _StatusHttpError as exc:
+            if exc.status in _CAPABILITY_REFUSALS:
+                self._capability_error = True
+                return f"the check-run write was refused with HTTP {exc.status}"
+            return f"the check-run write failed with HTTP {exc.status}"
+        except BoundaryError as exc:
+            return f"the check-run write failed ({exc})"
+        return ""
+
+    def _find_check(self, base: str, sha: str, token: str) -> int | None:
+        """The App's own check run at this head, by its fixed name, or
+        None when there is none: a retry or a redelivered webhook updates
+        the run that is already there instead of creating a second."""
+        response = self._request(
+            "GET",
+            f"{base}/commits/{quote(sha, safe='')}/check-runs?per_page=100",
+            token,
+            None,
+        )
+        try:
+            data = json.loads(response.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BoundaryError("the check-run list returned non-JSON") from exc
+        runs = data.get("check_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            raise BoundaryError("the check-run list has no check_runs array")
+        app_id = int(self._app_id) if self._app_id.isdigit() else None
+        for run in runs:
+            if not isinstance(run, dict) or run.get("name") != CHECK_NAME:
+                continue
+            app = run.get("app")
+            run_app = app.get("id") if isinstance(app, dict) else None
+            if app_id is not None and run_app != app_id:
+                continue
+            check_id = run.get("id")
+            if isinstance(check_id, bool) or not isinstance(check_id, int):
+                raise BoundaryError("the check-run list holds an unusable id")
+            return check_id
+        return None
 
     # -- the comment tier --
 
@@ -380,7 +571,7 @@ class StatusPublisher:
         except _StatusHttpError as exc:
             return f"{error}; the fallback's list failed with HTTP {exc.status}"
         except BoundaryError as exc:
-            return f"{error}; the fallback's list failed ({exc})"
+            return f"{error}; the fallback's list failed ({type(exc).__name__})"
         fallback_error = self._create_review(
             url, event, body.replace(marker, final_marker)
         )
@@ -462,7 +653,9 @@ class StatusPublisher:
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
-        response = self._transport.request(method, url, headers, body, self._timeout_s)
+        response = self._transport.request(
+            method, url, headers, body, self._timeout_s, _MAX_LIST_BYTES
+        )
         if not 200 <= response.status < 300:
             raise _StatusHttpError(response.status)
         return response
@@ -470,8 +663,8 @@ class StatusPublisher:
 
 class _StatusHttpError(Exception):
     """One GitHub response whose status the caller reads. The status code
-    is carried as data; the response's body is never echoed into an error
-    string."""
+    is carried as data so the capability and transient cases can be told
+    apart; the response's body is never echoed into an error string."""
 
     def __init__(self, status: int) -> None:
         super().__init__(f"HTTP {status}")
@@ -532,9 +725,10 @@ def status_publisher_from_env(
 ) -> StatusPublisher:
     """The status publisher for one installation, from the same App
     credentials the poster resolves. The review-tier token source is its
-    own mint of the posting permission, scoped to the allowlist's
-    repositories -- the poster's cached token is not shared, and a second
-    mint an hour costs nothing."""
+    own mint of the posting permission -- the poster's cached token is
+    not shared, and a second mint an hour costs nothing; the checks
+    tier's token source is minted on first use and degrades the publisher
+    to the comment path when the App does not grant ``checks: write``."""
     app_id = _required(env, "ATLAS_GITHUB_APP_ID")
     private_key = normalize_pem_key(_required(env, "ATLAS_GITHUB_APP_PRIVATE_KEY"))
     installation = _required(env, "ATLAS_GITHUB_INSTALLATION_ID")
@@ -560,6 +754,11 @@ def status_publisher_from_env(
     return StatusPublisher(
         transport,
         tokens,
+        clock,
+        app_id=app_id,
+        private_key=private_key,
+        installation_id=int(installation),
+        repositories=repositories,
         bot_login=f"{slug}[bot]",
     )
 

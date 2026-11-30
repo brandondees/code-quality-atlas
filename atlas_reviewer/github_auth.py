@@ -54,6 +54,14 @@ READ_PERMISSIONS: Mapping[str, str] = {
 # permission includes read on that same permission.
 POST_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write"}
 POST_WRITABLE = frozenset({"pull_requests"})
+# The status layer's check-run tier (issue #910) asks for `checks: write`
+# from the same installation: the App's documented grant names
+# `pull_requests: write` as the only write (`deploy-service.md`), so this
+# mint is expected to be refused until the App grants it, and the status
+# publisher degrades to its comment path on that refusal. A mint that
+# *is* served upgrades the tier without any setting.
+STATUS_CHECK_PERMISSIONS: Mapping[str, str] = {"checks": "write"}
+STATUS_CHECK_WRITABLE = frozenset({"checks"})
 # The posting token's own scope stays pull_requests only; the diff the
 # placements are built from is GitHub's comparison endpoint, whose
 # fine-grained permission is Contents read -- a different token asks for
