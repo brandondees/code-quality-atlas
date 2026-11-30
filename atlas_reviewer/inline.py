@@ -126,16 +126,9 @@ def parse_hunks(diff: str) -> tuple[DiffFile, ...]:
     and a placement reads only what it types -- the hunk headers' line
     numbers and each side's line text. A section without hunks (a binary
     file, the pseudo-section a headerless preamble becomes) is not a
-    file a comment can anchor to and is left out.
-
-    A repository whose files keep CRLF endings serves a diff whose every
-    line ends with a carriage return, header and body alike. The
-    placement reads the section's paths and each side's line text, and a
-    carriage return the line ending leaves behind corrupts both -- a
-    path read as `calc.py\\r` answers to no finding's citation -- so the
-    pair folds to LF once here, before anything is read off the text."""
+    file a comment can anchor to and is left out."""
     files: list[DiffFile] = []
-    for section in split_files(diff.replace("\r\n", "\n")):
+    for section in split_files(diff):
         parsed = _file(section.path, section.text)
         if parsed is not None:
             files.append(parsed)

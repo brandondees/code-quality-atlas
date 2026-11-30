@@ -439,6 +439,21 @@ def test_removed_lines_of_a_deleted_file_and_of_a_rename_source_verify():
         assert result == Verified(result.finding, QuoteSource.REMOVED)
 
 
+def test_a_crlf_diffs_removed_lines_verify_under_the_clean_path():
+    """A repo whose files keep CRLF endings serves a diff whose every
+    line ends with a carriage return; the fold at the split's shared
+    entry keys the removed runs under the paths a finding cites, so the
+    quote of a removed line verifies as removed -- keyed under the
+    carriage-return-carrying path instead, it would not."""
+    crlf = read_sources(
+        source_tarball(HEAD_FILES, "org-repo-abc1234"),
+        DIFF.replace("\n", "\r\n"),
+        (),
+    )
+    result = check_quote(finding(LineRange("gone.py", 2, 2), "os.system(cmd)"), crlf)
+    assert result == Verified(result.finding, QuoteSource.REMOVED)
+
+
 def test_a_removed_line_of_another_file_does_not_verify():
     assert isinstance(check(LineRange("calc.py", 1, 2), "os.system(cmd)"), Unverified)
 
