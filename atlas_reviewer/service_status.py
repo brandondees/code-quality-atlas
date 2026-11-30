@@ -457,7 +457,7 @@ class StatusPublisher:
             token = self._checks_source().token()
         except BoundaryError as exc:
             self._capability_error = True
-            return f"the checks token could not be minted ({type(exc).__name__})"
+            return f"the checks token could not be minted ({exc})"
         owner, name = event.repo.split("/", 1)
         base = _repo_base(self._api_url, owner, name)
         output = {
@@ -489,7 +489,7 @@ class StatusPublisher:
                 return f"the check-run write was refused with HTTP {exc.status}"
             return f"the check-run write failed with HTTP {exc.status}"
         except BoundaryError as exc:
-            return f"the check-run write failed ({type(exc).__name__})"
+            return f"the check-run write failed ({exc})"
         return ""
 
     def _find_check(self, base: str, sha: str, token: str) -> int | None:
@@ -543,7 +543,7 @@ class StatusPublisher:
         except _StatusHttpError as exc:
             return f"the status review list failed with HTTP {exc.status}"
         except BoundaryError as exc:
-            return f"the status review list failed ({type(exc).__name__})"
+            return f"the status review list failed ({exc})"
         if existing is None:
             if phase == SUPERSEDED:
                 return ""
@@ -579,7 +579,7 @@ class StatusPublisher:
         except _StatusHttpError as exc:
             return f"the status review was refused with HTTP {exc.status}"
         except BoundaryError as exc:
-            return f"the status review failed ({type(exc).__name__})"
+            return f"the status review failed ({exc})"
         return ""
 
     def _update_review(
@@ -598,7 +598,7 @@ class StatusPublisher:
         except _StatusHttpError as exc:
             return f"the status review update was refused with HTTP {exc.status}"
         except BoundaryError as exc:
-            return f"the status review update failed ({type(exc).__name__})"
+            return f"the status review update failed ({exc})"
         return ""
 
     def _find_review(
