@@ -968,7 +968,7 @@ class ReviewPoster:
         items: list[Json] = []
         pages = 0
         while url is not None and pages < self._max_pages:
-            response = self._request("GET", url, None)
+            response = self._request("GET", url, None, optional=True)
             _raise_for_status(response, "GitHub review-comment list")
             try:
                 data = json.loads(response.body)
@@ -1023,7 +1023,9 @@ class ReviewPoster:
             "after": after,
         }
         body = json.dumps({"query": THREADS_QUERY, "variables": variables}).encode()
-        response = self._request("POST", f"{self._api_url}/graphql", body)
+        response = self._request(
+            "POST", f"{self._api_url}/graphql", body, optional=True
+        )
         _raise_for_status(response, "GitHub review threads")
         try:
             data = json.loads(response.body)
