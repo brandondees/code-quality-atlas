@@ -8,8 +8,10 @@ never reaches this module; a review that stopped on a refused key (D92)
 does, and posts the error that cause names, not a review.
 
 The same review can also carry inline comments (issue #889, D99): the
-poster locates each finding's verified quote in the pull request's own
-diff (``inline.py``), and the create-review payload gains a ``comments``
+poster locates each finding's verified quote in the pull request's diff
+-- pinned to the reviewed commit, so the placements and the payload's
+``commit_id`` describe the same tree -- (``inline.py``), and the
+create-review payload gains a ``comments``
 array -- one comment per finding that found its lines, on the side and
 span the quote sits at. A finding the quote cannot place stays in the
 body, named there; a review GitHub rejects over an inline comment is
@@ -872,16 +874,55 @@ class ReviewPoster:
         return tuple(draft_placement(line, files) for line in report.findings)
 
     def _pull_diff(self, event: PrEvent) -> str:
-        """The pull request's diff, as the review's own reads fetched it:
-        the same three-dot diff the placements' hunks are typed from."""
+        """The pull request's diff, pinned to the reviewed commit: the
+        comparison of the pull request's own base tip against this
+        event's head SHA, served as the diff media type renders it.
+
+        The pull request's own diff endpoint serves whatever head GitHub
+        holds at read time, while the payload pins ``commit_id`` to the
+        event's head -- a push landing between the pre-create check and
+        this read would have the placements describe a tree the payload
+        does not name. The comparison endpoint takes commit SHAs in its
+        basehead and its ``application/vnd.github.diff`` media type
+        returns the diff, and the comparison is measured from the merge
+        base its own response carries (`merge_base_commit`) -- the base
+        side is therefore the same one the review's own diff read stood
+        on, for as long as the base branch has not moved between the
+        review and this post, the condition the current-diff read always
+        ran under
+        (https://docs.github.com/en/rest/commits/commits, "Compare two
+        commits")."""
+        base = self._pull_base(event)
+        owner, name = event.repo.split("/", 1)
+        url = (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/"
+            f"{quote(name, safe='')}/compare/{quote(base, safe='')}"
+            f"...{quote(event.head_sha, safe='')}"
+        )
+        response = self._request("GET", url, None, accept=_DIFF_ACCEPT)
+        _raise_for_status(response, "GitHub pull-request diff")
+        return response.body.decode("utf-8", errors="replace")
+
+    def _pull_base(self, event: PrEvent) -> str:
+        """The pull request's base tip, the comparison's base end: one
+        JSON read of the pull request, whose `base.sha` is a commit SHA
+        -- URL-safe where a branch name's slashes are not."""
         owner, name = event.repo.split("/", 1)
         url = (
             f"{self._api_url}/repos/{quote(owner, safe='')}/"
             f"{quote(name, safe='')}/pulls/{event.pr_number}"
         )
-        response = self._request("GET", url, None, accept=_DIFF_ACCEPT)
-        _raise_for_status(response, "GitHub pull-request diff")
-        return response.body.decode("utf-8", errors="replace")
+        response = self._request("GET", url, None)
+        _raise_for_status(response, "GitHub pull request")
+        try:
+            data = json.loads(response.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BoundaryError("GitHub pull request returned non-JSON") from exc
+        base = data.get("base") if isinstance(data, dict) else None
+        sha = base.get("sha") if isinstance(base, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise BoundaryError("GitHub pull request names no base sha")
+        return sha
 
     def _create(self, event: PrEvent, payload: Mapping[str, object]) -> int:
         if payload.get("event") != "COMMENT":

@@ -36,6 +36,7 @@ from atlas_reviewer.service import (
     serve,
 )
 from atlas_reviewer.service_post import (
+    MAX_INLINE_COMMENTS,
     PostLedger,
     RefusedReviewEvent,
     ReviewPoster,
@@ -89,6 +90,10 @@ class GitHub:
                 if self.diff is None:
                     return HttpResponse(404, {}, b"")
                 return HttpResponse(200, {}, self.diff.encode("utf-8"))
+            if url.endswith("/pulls/7"):
+                return HttpResponse(
+                    200, {}, json.dumps({"base": {"sha": "c" * 40}}).encode()
+                )
             return HttpResponse(200, {}, json.dumps(self.reviews).encode())
         payload = json.loads(body)
         if self.post_status != 200:
@@ -2157,6 +2162,9 @@ def test_the_payload_gains_the_comments_array(tmp_path):
     poster.post(EVENT, _inline_report(PLACED, UNPLACED))
     payload = _posted_body(github)
     assert payload["event"] == "COMMENT"
+    # The review is pinned to the head the review ran at: the payload's
+    # commit_id is the event's own, never whatever the diff read met.
+    assert payload["commit_id"] == SHA
     assert payload["comments"] == [
         {
             "path": "calc.py",
@@ -2169,8 +2177,8 @@ def test_the_payload_gains_the_comments_array(tmp_path):
     body = payload["body"]
     assert "(posted inline on `calc.py:2`)" in body
     assert (
-        "(kept in this list: the quote is not within the pull request's "
-        "diff hunks)" in body
+        "(kept in this list: the quote does not sit at or near the cited "
+        "lines inside the pull request's diff hunks)" in body
     )
     assert (
         "[1 finding(s) also posted as inline review comments on the lines "
@@ -2253,6 +2261,7 @@ def test_a_rejected_inline_comment_retries_once_as_body_only(tmp_path):
     assert len(posts) == 2
     first, second = (json.loads(call[2] or b"") for call in posts)
     assert first["comments"]
+    assert first["commit_id"] == SHA and second["commit_id"] == SHA
     assert "comments" not in second
     assert "(posted inline on" not in second["body"]
     assert PLACED in second["body"] and UNPLACED in second["body"]
@@ -2300,3 +2309,73 @@ def test_the_error_post_fetches_no_diff(tmp_path):
     payload = _posted_body(github)
     assert "comments" not in payload
     assert "REVIEW ERROR" in payload["body"]
+
+
+def test_the_inline_batch_caps_and_names_the_overflow(tmp_path):
+    """The over-cap finding stays in the body, named there: the payload
+    carries at most `MAX_INLINE_COMMENTS` comments, the body's count is
+    the payload's own, and a placement past the cap reads as kept -- the
+    finding is not lost and not silently moved."""
+    findings = tuple(
+        inline_finding(
+            f"L1-F{n}",
+            "calc.py:2",
+            f"the {n}th finding",
+            evidence="cleaned = [round(x, 2) for x in xs]",
+        )
+        for n in range(1, MAX_INLINE_COMMENTS + 3)
+    )
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(*findings))
+    payload = _posted_body(github)
+    comments = payload["comments"]
+    assert len(comments) == MAX_INLINE_COMMENTS
+    assert "(kept in this list: the review's inline batch is full)" in payload["body"]
+    assert (
+        f"[{MAX_INLINE_COMMENTS} finding(s) also posted as inline review "
+        "comments on the lines they quote]" in payload["body"]
+    )
+    # The batch is the draft's first placed findings, in order; the
+    # overflow is the tail.
+    assert "L1-F1" in comments[0]["body"]
+    assert f"L1-F{MAX_INLINE_COMMENTS}" in comments[-1]["body"]
+    assert f"L1-F{MAX_INLINE_COMMENTS + 1}" not in json.dumps(comments)
+    assert f"L1-F{MAX_INLINE_COMMENTS + 1}" in payload["body"]
+
+
+def test_the_diff_read_is_pinned_to_the_reviewed_commit(tmp_path):
+    """The placements' diff and the payload's `commit_id` describe the
+    same tree: the read is the comparison of the pull request's own base
+    tip against the event's head SHA -- not the pull request's current
+    diff, which is whatever head GitHub serves at read time."""
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    gets = [call[1] for call in github.calls if call[0] == "GET"]
+    pr_reads = [url for url in gets if url.endswith("/pulls/7")]
+    compare_reads = [url for url in gets if "/compare/" in url]
+    assert len(pr_reads) == 1
+    assert len(compare_reads) == 1
+    assert compare_reads[0].endswith(f"/compare/{'c' * 40}...{SHA}")
+    assert _posted_body(github)["commit_id"] == SHA
+
+
+def test_a_pull_read_that_fails_leaves_the_body_only_post(tmp_path):
+    """The base tip the comparison pins to comes from one pull-request
+    read; a read that fails there costs the inline comments, never the
+    post."""
+    github = GitHub(diff=SERVICE_DIFF)
+    original = github.request
+
+    def request(method, url, headers, body, timeout_s, max_bytes=None):
+        if method == "GET" and url.endswith("/pulls/7"):
+            return HttpResponse(500, {}, b"")
+        return original(method, url, headers, body, timeout_s, max_bytes)
+
+    github.request = request
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(PLACED))
+    payload = _posted_body(github)
+    assert "comments" not in payload
+    assert PLACED in payload["body"]

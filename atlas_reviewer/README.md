@@ -294,8 +294,11 @@ way.
 
 **The findings can also sit on their lines.** The same one COMMENT review
 carries inline comments (issue #889, D99): the poster locates each
-finding's verified quote in the pull request's own diff and the
-create-review payload gains a `comments` array -- one comment per
+finding's verified quote in the pull request's diff -- pinned to the
+reviewed commit (the comparison of the pull request's own base tip
+against the event's head SHA), so the placements and the payload's
+`commit_id` describe the same tree -- and the create-review payload
+gains a `comments` array -- one comment per
 finding that found its lines, on the side and span the quote sits at
 (head-side lines on the RIGHT, removed lines on the LEFT, always inside
 a hunk, the only lines GitHub accepts a comment on). A finding the quote
