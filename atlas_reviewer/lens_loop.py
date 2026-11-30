@@ -2390,6 +2390,9 @@ def run_attempt(
     )
     retry_request: TurnRequest | None = None
     retried_request: TurnRequest | None = None
+    clocks = _AttemptClocks(
+        attempt_start, review_started, lens_deadline, review_deadline
+    )
     while True:
         stopped = _time_up(
             p, clock, limits, review_deadline, review_started,
@@ -2398,10 +2401,7 @@ def run_attempt(
         if stopped is not None:
             return _with_session_stop(stopped, p)
         if retry_request is None:
-            _hold_back_finalize(
-                p, limits, messages, clock, model, spend,
-                attempt_start, review_started, lens_deadline, review_deadline,
-            )  # fmt: skip
+            _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
             # One retry of the request that just timed out (D58 item 5):
@@ -2814,16 +2814,27 @@ def _reservation_hit(spend: Spend, worst: Decimal) -> LimitHit:
     )
 
 
+@dataclass(frozen=True)
+class _AttemptClocks:
+    """The four clock marks one attempt runs between: when the attempt
+    and the review started, and the two deadlines (`lens_deadline` is
+    already the review deadline's clamp). One object for the readers that
+    judge the attempt against the wall -- `_time_up`'s cut and the
+    finalize reserve's hold-back -- so neither re-derives them."""
+
+    attempt_start: float
+    review_started: float
+    lens_deadline: float
+    review_deadline: float
+
+
 def _finalize_reserve(
     p: _Progress,
     limits: Limits,
     clock: Clock,
     model: LensModel,
     spend: Spend,
-    attempt_start: float,
-    review_started: float,
-    lens_deadline: float,
-    review_deadline: float,
+    clocks: _AttemptClocks,
 ) -> LimitHit | None:
     """The limit about to take this attempt's last turn, or None (issue
     #906). The turn cap: the next call would be its last turn. A wall
@@ -2854,13 +2865,19 @@ def _finalize_reserve(
     timeout_s = getattr(model, "timeout_s", None)
     if timeout_s is not None:
         now = clock.monotonic()
-        if now + timeout_s >= review_deadline:
+        if now + timeout_s >= clocks.review_deadline:
             return _clock_hit(
-                "review_wall_s", limits.review_wall_s, now - review_started, timeout_s
+                "review_wall_s",
+                limits.review_wall_s,
+                now - clocks.review_started,
+                timeout_s,
             )
-        if now + timeout_s >= lens_deadline:
+        if now + timeout_s >= clocks.lens_deadline:
             return _clock_hit(
-                "lens_wall_s", limits.lens_wall_s, now - attempt_start, timeout_s
+                "lens_wall_s",
+                limits.lens_wall_s,
+                now - clocks.attempt_start,
+                timeout_s,
             )
     worst = p.last_worst
     if worst is None:
@@ -2885,10 +2902,7 @@ def _hold_back_finalize(
     clock: Clock,
     model: LensModel,
     spend: Spend,
-    attempt_start: float,
-    review_started: float,
-    lens_deadline: float,
-    review_deadline: float,
+    clocks: _AttemptClocks,
 ) -> None:
     """The four limits' finalize reserve (issue #906), before a new
     request is placed: when the next turn is the last the attempt could
@@ -2904,10 +2918,9 @@ def _hold_back_finalize(
     attests, and the limit stop rides on what the attempt then delivers
     (`_with_session_stop` on a later stop, the attached hit on an
     accepted reply)."""
-    reserve = _finalize_reserve(
-        p, limits, clock, model, spend,
-        attempt_start, review_started, lens_deadline, review_deadline,
-    )  # fmt: skip
+    reserve = _finalize_reserve(p, limits, clock, model, spend, clocks)
+    if reserve is None:
+        return
     if reserve is None:
         return
     label = _RESERVE_LABELS[reserve.limit]
