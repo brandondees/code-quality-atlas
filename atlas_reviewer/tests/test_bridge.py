@@ -693,7 +693,7 @@ REVIEWED_OPTIONS = (
 def test_the_hardening_is_exactly_the_reviewed_set():
     assert ATTRIBUTES == REVIEWED_ATTRIBUTES
     assert GIT_ENV == REVIEWED_ENV
-    assert GIT_OPTIONS == tuple(x for o in REVIEWED_OPTIONS for x in ("-c", o))
+    assert tuple(x for o in REVIEWED_OPTIONS for x in ("-c", o)) == GIT_OPTIONS
 
 
 def test_staging_and_every_tool_run_with_the_reviewed_hardening(tmp_path):

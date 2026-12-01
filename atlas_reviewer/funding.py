@@ -428,7 +428,7 @@ class FundingSelector:
                 if source.name not in self._unavailable:
                     return ""
                 cause = self._causes.get(source.name, "")
-                shown = cause if cause else UNAVAILABLE_CAUSE
+                shown = cause or UNAVAILABLE_CAUSE
                 parts.append(f"{source.name}{NOTICE_CAUSE_MARK}{shown}")
             if not parts:
                 return ""

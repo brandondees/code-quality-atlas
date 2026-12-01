@@ -695,7 +695,7 @@ def load_directory(path: Path, *, head: str | None = None) -> dict[str, Any]:
         raise EvalFormatError(f"no JSON fixtures in {path}")
     results: list[dict[str, Any]] = []
     examples = 0
-    run_counts = {name: 0 for name in sorted(RUNS)}
+    run_counts = dict.fromkeys(sorted(RUNS), 0)
     failures: list[str] = []
     seen: set[tuple[str, int, int, str]] = set()
     for file in files:

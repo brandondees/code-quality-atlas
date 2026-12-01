@@ -187,7 +187,7 @@ def test_a_non_utf8_ledger_is_unreadable(tmp_path):
 
 def test_the_budget_defaults_to_the_decided_hundred_dollars():
     assert repo_daily_budget_usd({}) == Decimal("100.00")
-    assert DEFAULT_REPO_DAILY_BUDGET_USD == Decimal("100.00")
+    assert Decimal("100.00") == DEFAULT_REPO_DAILY_BUDGET_USD
 
 
 def test_the_budget_reads_the_operator_variable():

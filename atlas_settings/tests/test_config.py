@@ -105,7 +105,7 @@ def test_unacceptable_caps_refuse_with_the_one_fixed_phrase(raw: str) -> None:
 
 
 def test_the_upper_bound_is_the_decided_one() -> None:
-    assert MAX_CAP_USD == Decimal(10000)
+    assert Decimal(10000) == MAX_CAP_USD
     assert parse_daily_cap("10000") == MAX_CAP_USD
 
 
@@ -257,7 +257,7 @@ def test_the_duplicated_constants_match_their_part_a_sources() -> None:
     assert config.ENV_APP_KEY == cli.ENV_APP_KEY
     assert config.ENV_INSTALLATION == cli.ENV_INSTALLATION_ID
     assert config.ENV_STATE_DIR == cli.ENV_STATE_DIR
-    assert config.DEFAULT_STATE_DIR == str(cli.DEFAULT_STATE_DIR)
+    assert str(cli.DEFAULT_STATE_DIR) == config.DEFAULT_STATE_DIR
     assert config.DEFAULT_REPO == service.DEFAULT_REPO
 
 
@@ -388,7 +388,7 @@ def test_every_long_public_phrase_is_in_the_redaction_guard() -> None:
             assert phrase in phrases.REDACTION_GUARD_TEXTS, name
     # The cap phrase names the config bound; the two cannot drift.
     assert "$10000" in CAP_REFUSED
-    assert MAX_CAP_USD == Decimal(10000)
+    assert Decimal(10000) == MAX_CAP_USD
 
 
 _REDACTION_MIN_CHARS = 8

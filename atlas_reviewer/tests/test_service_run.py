@@ -237,7 +237,7 @@ def test_a_stop_waits_out_sprite_cleanup_before_sigkill():
     from atlas_reviewer.sprites_api import SpritesClient
 
     window = inspect.signature(SpritesClient.__init__).parameters["timeout_s"].default
-    assert CLEANUP_WAIT_S >= CLEANUP_BUDGET_S + window
+    assert CLEANUP_BUDGET_S + window <= CLEANUP_WAIT_S
 
     class Proc:
         def __init__(self) -> None:

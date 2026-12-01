@@ -3053,7 +3053,7 @@ def test_the_sweep_run_bound_matches_the_execution_tools_clock():
     the whole-suite reason the sweep's own bound shares): the two bounds
     move together, so a suite that fits `run_tests` fits the sweep's
     scoped run too."""
-    assert SWEEP_RUN_BOUND_S == DEFAULT_LIMITS["run_tests"].timeout_s
+    assert DEFAULT_LIMITS["run_tests"].timeout_s == SWEEP_RUN_BOUND_S
 
 
 def test_sweep_groups_group_by_module_and_require_an_importer():

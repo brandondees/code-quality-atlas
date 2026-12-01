@@ -869,7 +869,7 @@ def shared_trace(env: Mapping[str, str], scrub: Scrub) -> ReviewTrace:
     scrub = _and_headers(scrub, env)
     retiring: ReviewTrace | None = None
     with _LOCK:
-        if _SHARED is None or _SHARED_ENDPOINT != endpoint:
+        if _SHARED is None or endpoint != _SHARED_ENDPOINT:
             previous = _SHARED
             _SHARED = trace_from_env(env, scrub)
             _SHARED_ENDPOINT = endpoint
