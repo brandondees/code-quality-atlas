@@ -26,7 +26,7 @@ from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import parse_setup_commands, read_repo_config
-from atlas_reviewer.runner import SetupSpec, run_session
+from atlas_reviewer.runner import EGRESS_SETTLE_ATTEMPTS, SetupSpec, run_session
 
 from .helpers import HEAD, OLD, FakeClock, source_tarball
 from .test_bridge_runs import framed
@@ -284,7 +284,9 @@ def test_a_missing_interpreter_for_the_setup_phase_fails_the_run():
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
 
-def test_an_open_egress_check_after_the_flip_fails_the_run():
+def test_an_open_egress_check_after_the_flip_fails_the_run(monkeypatch):
+    waits: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits.append)
     api = FakeSprites(
         rules=(
             ExecRule(
@@ -300,6 +302,40 @@ def test_an_open_egress_check_after_the_flip_fails_the_run():
     assert report.status is RunnerStatus.FAILED
     assert "did not hold" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    # The open verdict was settled over with the bounded rechecks first:
+    # the policy read-back alone said deny-all every time, so the check,
+    # not the read-back, had to be given the chance to close.
+    assert len(waits) == EGRESS_SETTLE_ATTEMPTS
+
+
+def test_an_open_flip_that_settles_shut_lets_the_review_run(monkeypatch):
+    """Issue #913: the `OPEN` the flip's enforcement had not propagated
+    past yet is not a refusal -- one bounded recheck that comes back
+    closed lets the review body run, every exec of it under the
+    read-back-verified deny-all."""
+    waits: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits.append)
+
+    @dataclass
+    class SettlesShut(FakeSprites):
+        checks: list[int] = field(default_factory=list)
+
+        def _answer(self, script, stdin):
+            if "create_connection" in script:
+                self.checks.append(1)
+                if len(self.checks) == 1:
+                    return (
+                        "atlas-egress:1.1.1.1:443:tried:connected:0\n"
+                        "atlas-egress:example.com:443:tried:timeout:0"
+                    ), 0
+            return super()._answer(script, stdin)
+
+    api = SettlesShut(rules=DENY_EGRESS)
+    report = run_setup(api, SetupSpec((SETUP_ECHO,)))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(api.checks) == 2
+    assert len(waits) == 1
+    assert all(api.policy_deny_at_exec[-2:])
 
 
 def test_the_egress_proof_runs_only_when_a_setup_phase_ran():
