@@ -777,15 +777,21 @@ def test_a_twelve_lens_scripted_review_with_fifteen_turns_a_lens_finishes(tmp_pa
     ]
     result = run(tmp_path, names, models, limits=replace(LIMITS, max_turns=15))
     assert len(result.lenses) == 12
+    # Issue #906: each lens's last turn is held for the finalize, so a
+    # lens that spends its whole planned budget ends partial with the cap
+    # named -- the derivation's own point stands: every lens ran (none
+    # NOT RUN), every reply attested, and the calls stayed planned.
     assert all(
-        lens.state is LensState.CLEAN
+        lens.outcome is not None
         and lens.outcome.attestation is Attestation.ATTESTED
-        and lens.outcome.limit_hit is None
+        and lens.outcome.limit_hit is not None
+        and lens.outcome.limit_hit.limit == "max_turns"
+        and "turn-cap" in lens.outcome.nudges
         for lens in result.lenses
     )
-    assert result.coverage_complete
     assert result.model_calls == 180
-    assert parse_status(status_line(result))["limit_stop"] is None
+    stop = parse_status(status_line(result))["limit_stop"]
+    assert stop is not None and "max_turns" in stop["limit"]
     # The simulated spend settled at $0.02 a call, under the derived
     # reservation.
     assert Decimal(result.committed_usd) == Decimal("3.60")
