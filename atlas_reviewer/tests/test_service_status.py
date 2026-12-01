@@ -6,17 +6,22 @@ a review failure."""
 
 import json
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from urllib.parse import quote
 
 import pytest
 
 from atlas_reviewer import service_status
+from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import MintError, PermissionRefusedError
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError, TransportTimeoutError
-from atlas_reviewer.service_run import ReviewReport
+from atlas_reviewer.service import Worker
+from atlas_reviewer.service_queue import Board, JobState
+from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.service_status import (
     _MAX_LIST_BYTES,
     BUDGET,
@@ -25,6 +30,7 @@ from atlas_reviewer.service_status import (
     FAILED,
     INTERNAL_ERROR,
     KEY_REFUSED,
+    POST_FAILED,
     REFUSED,
     SIZE_CAP,
     STAGING_REFUSED,
@@ -43,6 +49,7 @@ from atlas_reviewer.service_status import (
     status_marker_for,
     status_publisher_from_env,
 )
+from atlas_reviewer.telemetry import Telemetry
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -1233,3 +1240,400 @@ def test_secrets_reports_the_checks_tokens_the_scrubber_needs(monkeypatch):
     assert publisher.secrets() == ()
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.secrets() == ("ghs_checks",)
+
+
+# -------------------------------- the worker's hooks
+
+
+class RecordingStatus:
+    def __init__(self, *, raises: bool = False, error: str = "") -> None:
+        self.updates: list[tuple[str, str, str, bool]] = []
+        self.raises = raises
+        self.error = error
+
+    def publish(self, event, phase, reason="", *, covered_by_post=False):
+        if self.raises:
+            raise RuntimeError("the status endpoint is down")
+        self.updates.append((event.head_sha, phase, reason, covered_by_post))
+        return self.error
+
+
+class StatusLogFails:
+    """A telemetry sink whose writes fail on the status layer's events
+    and nowhere else -- a full disk where only the status log lands."""
+
+    def emit(self, event) -> None:
+        if event.step.startswith("review status"):
+            raise OSError("the status log's disk is full")
+
+
+def _worker(
+    board,
+    runner,
+    *,
+    publisher=None,
+    status=None,
+    telemetry=None,
+    spend=None,
+    root=None,
+):
+    return Worker(
+        board,
+        runner,
+        telemetry or Telemetry(SystemClock()),
+        publisher,
+        state_root=root,
+        spend=spend,
+        status=status,
+    )
+
+
+def test_the_ack_precedes_the_child_so_a_staging_refusal_is_visible(tmp_path):
+    """The done-when's shape: the exit-3 refusal of 2026-11-30 now leaves
+    the ack *and* the refusal class on the pull request, in that order."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+
+    def runner(event, cancel):
+        return ReviewRun(
+            False,
+            error=(
+                "review exited 3: \natlas-reviewer: source tree refused: "
+                "BASE is 9500 bytes, over the 9437184-byte upload cap"
+            ),
+        )
+
+    _worker(board, runner, status=status, root=tmp_path).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, REFUSED, SIZE_CAP, False),
+    ]
+    assert board.states() == ((SHA_A, JobState.FAILED),)
+
+
+def test_a_deadline_failure_names_the_deadline_class(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(False, error="review deadline"),
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, FAILED, "deadline", False),
+    ]
+
+
+def test_a_posted_review_completes_the_status(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, COMPLETED, "", False),
+    ]
+
+
+def test_a_superseded_running_review_closes_its_status(tmp_path):
+    """A push that lands mid-review takes over; the superseded head's
+    status says so, and the newer head's own review starts its own."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+
+    def runner(event, cancel):
+        board.enqueue(
+            PrEvent(REPO, 7, SHA_B),
+            at=datetime.now(UTC) + timedelta(seconds=1),
+        )
+        return ReviewRun(True, REPORT)
+
+    worker = _worker(
+        board,
+        runner,
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    )
+    assert worker.run_one() is True
+    assert worker.run_one() is True
+    # The superseded head stays in the queue's list until the trim; its
+    # state is what the status closed on.
+    assert board.states() == (
+        (SHA_A, JobState.SUPERSEDED),
+        (SHA_B, JobState.DONE),
+    )
+    assert [update[:3] for update in status.updates] == [
+        (SHA_A, STARTED, ""),
+        (SHA_A, SUPERSEDED, ""),
+        (SHA_B, STARTED, ""),
+        (SHA_B, COMPLETED, ""),
+    ]
+
+
+def test_a_key_refusal_rides_the_error_post_that_carries_it(tmp_path):
+    """The D92 error post is on the pull request; the status closes the
+    check run and adds no second conversation entry."""
+    from atlas_reviewer.service import _key_refusal_report
+
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(
+            True, _key_refusal_report("model key out of credit")
+        ),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, REFUSED, KEY_REFUSED, True),
+    ]
+
+
+def test_a_budget_refusal_is_refused_budget_on_the_pr(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    spend = DailySpend(
+        tmp_path,
+        Decimal("100.00"),
+        cap_for=no_installation_cap,
+        today=lambda: date(2026, 11, 30),
+    )
+    spend.record(REPO, Decimal("100.0000"), 4)
+    ran: list[str] = []
+
+    def runner(event, cancel):
+        ran.append(event.head_sha)
+        return ReviewRun(True, REPORT)
+
+    _worker(
+        board,
+        runner,
+        status=status,
+        root=tmp_path,
+        spend=spend,
+    ).run_one()
+    assert ran == []
+    assert status.updates == [(SHA_A, REFUSED, BUDGET, False)]
+    assert board.states() == ((SHA_A, JobState.FAILED),)
+
+
+class RacingSpend:
+    """A day's ledger whose refusal races a newer head's install: the
+    claimed job is superseded while the preflight is deciding."""
+
+    def __init__(self, board: Board) -> None:
+        self._board = board
+
+    def refusal(self, repo: str, installation: str) -> tuple[str, str]:
+        self._board.enqueue(
+            PrEvent(REPO, 7, SHA_B),
+            at=datetime.now(UTC) + timedelta(seconds=1),
+        )
+        return ("daily budget reached", "")
+
+
+def test_a_budget_refusal_for_a_superseded_head_is_superseded_only(tmp_path):
+    """The settle comes first, the way every other terminal path orders
+    it: a head the budget refusal finds already superseded is announced
+    as superseded, never also as budget-refused -- one status, not a
+    self-contradicting pair."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+
+    def runner(event, cancel):
+        return ReviewRun(True, REPORT)
+
+    worker = _worker(
+        board,
+        runner,
+        status=status,
+        root=tmp_path,
+        spend=RacingSpend(board),
+    )
+    assert worker.run_one() is True
+    # The superseded head's status is the supersede alone.
+    assert [update[:3] for update in status.updates] == [(SHA_A, SUPERSEDED, "")]
+    # The newer head takes the slot and gets the budget refusal of its
+    # own, settled before it is announced.
+    assert worker.run_one() is True
+    assert [update[:3] for update in status.updates] == [
+        (SHA_A, SUPERSEDED, ""),
+        (SHA_B, REFUSED, BUDGET),
+    ]
+    assert board.states() == (
+        (SHA_A, JobState.SUPERSEDED),
+        (SHA_B, JobState.FAILED),
+    )
+
+
+def test_a_raising_status_never_fails_the_review(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus(raises=True)
+    telemetry = Telemetry(SystemClock())
+    posted: list[str] = []
+
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        publisher=lambda event, report: posted.append(event.head_sha) or False,
+        status=status,
+        telemetry=telemetry,
+        root=tmp_path,
+    ).run_one()
+    assert posted == [SHA_A]
+    assert board.states() == ((SHA_A, JobState.DONE),)
+    failures = [
+        event for event in telemetry.events if event.step == "review status not posted"
+    ]
+    assert failures and "RuntimeError" in failures[-1].error
+
+
+def test_a_status_error_is_a_telemetry_event_not_a_failure(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus(error="the check-run write failed with HTTP 500")
+    telemetry = Telemetry(SystemClock())
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(False, error="review deadline"),
+        status=status,
+        telemetry=telemetry,
+        root=tmp_path,
+    ).run_one()
+    failures = [
+        event for event in telemetry.events if event.step == "review status not posted"
+    ]
+    assert failures and failures[-1].fields["phase"] == FAILED
+    assert board.states() == ((SHA_A, JobState.FAILED),)
+
+
+def test_a_successful_status_update_is_recorded(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    telemetry = Telemetry(SystemClock())
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(False, error="review deadline"),
+        status=status,
+        telemetry=telemetry,
+        root=tmp_path,
+    ).run_one()
+    events = [event for event in telemetry.events if event.step == "review status"]
+    assert [event.fields["phase"] for event in events] == [STARTED, FAILED]
+
+
+def test_a_failing_status_log_never_stops_the_review(tmp_path):
+    """The status layer's own telemetry is advisory end to end: a sink
+    that fails on the status events -- the STARTED one included, which
+    runs inside the review-or-fail try -- must not stop the review, fail
+    the job, or block the post."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    telemetry = Telemetry(SystemClock(), sink=StatusLogFails(), scrub=lambda text: text)
+    status = RecordingStatus()
+    posted: list[str] = []
+
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        publisher=lambda event, report: posted.append(event.head_sha) or False,
+        status=status,
+        telemetry=telemetry,
+        root=tmp_path,
+    ).run_one()
+    assert posted == [SHA_A]
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, COMPLETED, "", False),
+    ]
+    assert board.states() == ((SHA_A, JobState.DONE),)
+
+
+def test_a_worker_crash_fails_the_status_as_an_internal_error(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+
+    def runner(event, cancel):
+        raise RuntimeError("exploded")
+
+    _worker(board, runner, status=status, root=tmp_path).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, FAILED, INTERNAL_ERROR, False),
+    ]
+
+
+def test_an_already_posted_review_still_completes_the_status(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+
+    def runner(event, cancel):
+        directory = run_dir(tmp_path, event)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "draft.md").write_text("draft\n", encoding="utf-8")
+        return ReviewRun(True, REPORT)
+
+    _worker(
+        board,
+        runner,
+        publisher=lambda event, report: True,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, COMPLETED, "", False),
+    ]
+
+
+def test_a_post_failure_fails_the_status_as_post_failed(tmp_path):
+    """A post refused by GitHub leaves the review finished but unposted;
+    the status names that, not an internal error."""
+    from atlas_reviewer.service import PostAuthError, _key_refusal_report
+
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(
+            True, _key_refusal_report("model key out of credit")
+        ),
+        publisher=_raising_publisher(PostAuthError("GitHub review post HTTP 401")),
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, FAILED, POST_FAILED, False),
+    ]
+    assert board.states() == ((SHA_A, JobState.FAILED),)
+
+
+def _raising_publisher(exception):
+    def publisher(event, report):
+        raise exception
+
+    return publisher
