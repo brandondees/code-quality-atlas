@@ -1258,6 +1258,15 @@ class RecordingStatus:
         return self.error
 
 
+class StatusLogFails:
+    """A telemetry sink whose writes fail on the status layer's events
+    and nowhere else -- a full disk where only the status log lands."""
+
+    def emit(self, event) -> None:
+        if event.step.startswith("review status"):
+            raise OSError("the status log's disk is full")
+
+
 def _worker(
     board,
     runner,
@@ -1531,6 +1540,33 @@ def test_a_successful_status_update_is_recorded(tmp_path):
     ).run_one()
     events = [event for event in telemetry.events if event.step == "review status"]
     assert [event.fields["phase"] for event in events] == [STARTED, FAILED]
+
+
+def test_a_failing_status_log_never_stops_the_review(tmp_path):
+    """The status layer's own telemetry is advisory end to end: a sink
+    that fails on the status events -- the STARTED one included, which
+    runs inside the review-or-fail try -- must not stop the review, fail
+    the job, or block the post."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    telemetry = Telemetry(SystemClock(), sink=StatusLogFails(), scrub=lambda text: text)
+    status = RecordingStatus()
+    posted: list[str] = []
+
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT),
+        publisher=lambda event, report: posted.append(event.head_sha) or False,
+        status=status,
+        telemetry=telemetry,
+        root=tmp_path,
+    ).run_one()
+    assert posted == [SHA_A]
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, COMPLETED, "", False),
+    ]
+    assert board.states() == ((SHA_A, JobState.DONE),)
 
 
 def test_a_worker_crash_fails_the_status_as_an_internal_error(tmp_path):

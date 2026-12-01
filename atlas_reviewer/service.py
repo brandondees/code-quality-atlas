@@ -935,9 +935,10 @@ class Worker:
         *,
         covered_by_post: bool = False,
     ) -> None:
-        """One status publish attempt. The status is advisory: a failure
-        or a raise here is a telemetry event, never a review failure, a
-        blocked review, or a dead worker."""
+        """One status publish attempt. The status is advisory end to end:
+        a publish failure or a raise here is a telemetry event recorded
+        through `_record`'s own isolation -- the log's failure is never a
+        review failure, a blocked review, or a dead worker."""
         if self._status is None:
             return
         try:
@@ -950,15 +951,9 @@ class Worker:
         if reason:
             fields["reason"] = reason
         if error:
-            self._telemetry.record(
-                "service",
-                "review status not posted",
-                fields,
-                status=ERROR,
-                error=error,
-            )
+            _record(self._telemetry, "review status not posted", fields, error=error)
             return
-        self._telemetry.record("service", "review status", fields)
+        _record(self._telemetry, "review status", fields)
 
     def healthy(self) -> bool:
         """False once a worker thread has died. ``/health`` then fails
@@ -1596,6 +1591,13 @@ class Worker:
         else:
             step = "review posted"
         self._telemetry.record("service", step, fields)
+        # A settle that stored SUPERSEDED here means the post landed and a
+        # newer head took over while it did: the review of this head did
+        # finish and is on the pull request, so the status says completed
+        # (or refused, for the error post's cause) -- the truthful
+        # outcome. `_note`'s superseded notice is for reviews that did
+        # not post; saying "did not finish" here would contradict the
+        # review the conversation can see.
         if report.review_error:
             # The refused key's error post is on the pull request now, so
             # the conversation gains nothing; the check run still closes
