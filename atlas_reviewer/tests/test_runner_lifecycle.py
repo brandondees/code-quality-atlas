@@ -28,8 +28,9 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
     CLEANUP_BUDGET_S,
+    CONTROL_RETRIES,
+    CONTROL_RETRY_MAX_S,
     CREATE_RETRY_AFTER_CAP_S,
-    CREATE_UNKNOWN_RETRIES,
     DEFAULT_CREATE_RETRIES,
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_SETTLE_S,
@@ -273,7 +274,7 @@ def test_a_success_stall_that_never_settles_gives_up_with_nothing_left(monkeypat
     assert outcome.report.status is RunnerStatus.FAILED
     assert "create" in outcome.report.note
     sequence = ops(api)
-    assert sequence.count("create") == 1 + CREATE_UNKNOWN_RETRIES
+    assert sequence.count("create") == 1 + CONTROL_RETRIES
     for index, op in enumerate(sequence):
         if op == "create" and index + 3 <= len(sequence):
             assert sequence[index + 1 : index + 3] == ["delete", "exists"]
@@ -426,6 +427,117 @@ def test_a_stall_retry_that_runs_out_of_deadline_starts_no_second_create(monkeyp
     assert ops(api).count("create") == 1
     assert api.live_names() == ()
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+# The policy calls of `_provision` retry the same verdict losses the
+# create does (#934), on the same short schedule, and stay fail-closed
+# whatever the retries saw: no exec runs unless the read-back is deny-all.
+
+
+def _flaky(method_name, failure, times):
+    """A FakeSprites whose first `times` calls of `method_name` raise
+    `failure`, with the rest running the fake's own answer."""
+    original = getattr(FakeSprites, method_name)
+
+    class _Flaky(FakeSprites):
+        left = times
+
+        def _flaky_call(self, *args, _original=original, _name=method_name):
+            if _Flaky.left > 0:
+                _Flaky.left -= 1
+                self._record(_name, *args)
+                raise failure
+            return _original(self, *args)
+
+    setattr(_Flaky, method_name, _Flaky._flaky_call)
+    return _Flaky
+
+
+@pytest.mark.parametrize("stage", ["set_network_policy", "get_network_policy"])
+def test_a_verdict_loss_on_a_policy_call_is_retried_and_the_run_completes(
+    monkeypatch, stage
+):
+    api = _flaky(stage, BoundaryError("Sprites HTTP 503 for POST"), 1)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count(stage) == 2
+    assert api.live_names() == ()
+    # fail-closed held: every exec ran under deny-all
+    assert all(api.policy_deny_at_exec)
+
+
+def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
+    """Exhausting the schedule still refuses to run the lens: the flip or
+    its read-back never confirmed, so the run fails with no exec at all,
+    and the runner is destroyed."""
+    api = _flaky(
+        "set_network_policy", StreamTimeoutError("no response within 30s"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "exec" not in ops(api)
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ops(api).count("set_network_policy") == 1 + CONTROL_RETRIES
+    assert ops(api).count("get_network_policy") == 0
+
+
+def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
+    api = _flaky(
+        "get_network_policy", BoundaryError("Sprites HTTP 503 for GET"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "exec" not in ops(api)
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ops(api).count("get_network_policy") == 1 + CONTROL_RETRIES
+
+
+def test_a_read_back_that_is_not_deny_all_is_not_retried():
+    """A read-back that answered with the wrong content is a verdict, not
+    a lost one: the schedule does not retry what the control plane said."""
+    api = FakeSprites(
+        rules=OK_RULES, policy_read_back={"rules": [{"include": "defaults"}]}
+    )
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("get_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_rate_limited_policy_call_is_retried_on_the_short_schedule(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "set_network_policy",
+        RateLimitedError("Sprites HTTP 429 for POST", retry_after=0.0),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("set_network_policy") == 2
+    assert len(slept) == 1 and slept[0] <= CONTROL_RETRY_MAX_S
+
+
+def test_a_policy_retry_that_runs_out_of_deadline_starts_no_second_call(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
+    api = _flaky(
+        "set_network_policy", StreamTimeoutError("no response within 30s"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert ops(api).count("set_network_policy") == 1
+    assert "exec" not in ops(api)
+    assert api.live_names() == ()
+
+
+def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls():
+    api = _flaky("set_memory_limit", BoundaryError("Sprites HTTP 503 for POST"), 1)(
+        rules=OK_RULES
+    )
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("set_memory_limit") == 2
 
 
 def test_a_losing_create_cannot_delete_the_winners_sprite():

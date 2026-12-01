@@ -217,9 +217,8 @@ DEFAULT_CREATE_RETRIES = 6
 # the name is this run's Sprite -- and the waits are short -- 0.5s, 1s,
 # 2s -- because a stalled control plane costs a lens seconds of waiting,
 # not the 429 schedule's minutes. `_provision`'s other control-plane
-# calls adopt the same schedule in the stacked slice (#936); until that
-# lands, only the create path waits on it.
-CREATE_UNKNOWN_RETRIES = 3
+# calls adopt the same schedule in the stacked slice (#936).
+CONTROL_RETRIES = 3
 CONTROL_RETRY_BASE_S = 0.5
 CONTROL_RETRY_MAX_S = 8.0
 # How many creates one review may have in flight at once. The 2026-11-14
@@ -1341,6 +1340,44 @@ def _control_waits(retries: int) -> tuple[float, ...]:
     )
 
 
+def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T]) -> T:
+    """One control-plane call with the verdict-loss schedule (#934): a
+    stalled response, a 5xx, a dead connection -- and a 429, which is a
+    rate refusal, not a verdict on the request -- is retried on
+    `_control_waits`, honoring the server's Retry-After; a 4xx refusal is
+    final. The runner's deadline bounds the loop, checked before and after
+    every wait. Exhaustion re-raises the last error, and the caller's own
+    check after this returns is what stays fail-closed: an egress flip
+    whose read-back never confirmed deny-all raises, and no lens runs."""
+    t = run.telemetry
+    waits = _control_waits(CONTROL_RETRIES)
+    attempt = 0
+    while True:
+        try:
+            return call()
+        except RateLimitedError as exc:
+            if attempt >= len(waits):
+                raise
+            error: BoundaryError = exc
+            delay = _wait_s(exc.retry_after, waits[attempt])
+        except RefusedError:
+            raise
+        except BoundaryError as exc:
+            if attempt >= len(waits):
+                raise
+            error = exc
+            delay = _wait_s(None, waits[attempt])
+        t.record(
+            stage, "retried",
+            {"step": step, "attempt": attempt + 1, "wait_s": round(delay, 1)},
+            status=ERROR, error=str(error),
+        )  # fmt: skip
+        run.deadline.check(f"{step} retry")
+        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{step} retry")
+        attempt += 1
+
+
 def _create_waits(retries: int) -> tuple[float, ...]:
     """`retries` waits, doubling from `CREATE_BACKOFF_BASE_S` and capped at
     `CREATE_BACKOFF_MAX_S`. The default six spend at most about two minutes
@@ -1411,7 +1448,7 @@ def _create_attempts(run: _Run) -> None:
     commit may hold the name."""
     api, name, t = run.api, run.name, run.telemetry
     waits = _create_waits(run.create_retries)
-    stall_waits = _control_waits(CREATE_UNKNOWN_RETRIES)
+    stall_waits = _control_waits(CONTROL_RETRIES)
     waits_done = 0
     stalls_done = 0
     while True:
@@ -1569,17 +1606,29 @@ def _provision(run: _Run) -> None:
     run.deadline.check("network policy")
     t.span(
         "egress", "set deny-all",
-        lambda: api.set_network_policy(name, DENY_ALL), {"rules": len(DENY_ALL)},
+        lambda: _control_retries(
+            run, "egress", "set deny-all",
+            lambda: api.set_network_policy(name, DENY_ALL),
+        ),
+        {"rules": len(DENY_ALL)},
     )  # fmt: skip
     t.span(
         "egress", "read back",
-        lambda: _require_deny_all(api.get_network_policy(name)),
+        lambda: _require_deny_all(
+            _control_retries(
+                run, "egress", "read back",
+                lambda: api.get_network_policy(name),
+            )
+        ),
         after=lambda _: {"deny_all": True},
     )  # fmt: skip
     run.deadline.check("resource policy")
     t.span(
         "resources", "memory limit",
-        lambda: api.set_memory_limit(name, MEMORY_LIMIT_MB),
+        lambda: _control_retries(
+            run, "resources", "memory limit",
+            lambda: api.set_memory_limit(name, MEMORY_LIMIT_MB),
+        ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
     if spec is not None:
