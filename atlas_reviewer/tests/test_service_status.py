@@ -5,6 +5,7 @@ completion tied to the posted review, and a status failure that is never
 a review failure."""
 
 import json
+from collections.abc import Callable
 from urllib.parse import quote
 
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from atlas_reviewer import service_status
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.github_auth import MintError
+from atlas_reviewer.github_auth import MintError, PermissionRefusedError
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError, TransportTimeoutError
 from atlas_reviewer.service_run import ReviewReport
@@ -82,10 +83,11 @@ class ChecksTokens:
 
 
 class RefusedChecks:
-    """The mint an App without `checks: write` produces: refused."""
+    """The mint an App without `checks: write` produces: the token comes
+    back without the write -- the capability-shaped refusal."""
 
     def token(self) -> str:
-        raise BoundaryError("minted token did not grant checks=write")
+        raise PermissionRefusedError("minted token did not grant checks=write")
 
     def secrets(self) -> tuple[str, ...]:
         return ()
@@ -102,17 +104,33 @@ class TransientMintChecks:
 
 
 class MintRefusedChecks:
-    """The mint GitHub answers with an HTTP status of the test's choosing
-    -- the capability verdict lives in that status."""
+    """The mint GitHub answers with an HTTP response of the test's
+    choosing -- the capability verdict lives in that status, and a rate
+    limit in the response's headers or body reclassifies it."""
 
-    def __init__(self, status: int) -> None:
-        self._status = status
+    def __init__(
+        self,
+        status: int,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> None:
+        self._response = HttpResponse(status, headers or {}, body)
 
     def token(self) -> str:
         raise MintError(
-            f"GitHub App token mint: HTTP {self._status}",
-            HttpResponse(self._status, {}, b""),
+            f"GitHub App token mint: HTTP {self._response.status}", self._response
         )
+
+    def secrets(self) -> tuple[str, ...]:
+        return ()
+
+
+class UnreadableMintChecks:
+    """A mint that answered 201 but whose answer this caller cannot
+    read: not a verdict about the permission."""
+
+    def token(self) -> str:
+        raise BoundaryError("GitHub App token mint returned non-JSON")
 
     def secrets(self) -> tuple[str, ...]:
         return ()
@@ -153,8 +171,8 @@ class GitHub:
                 if isinstance(override, Exception):
                     return override
                 if isinstance(override, tuple):
-                    status, payload = override
-                    return HttpResponse(status, {}, payload)
+                    status, headers, payload = override
+                    return HttpResponse(status, headers, payload)
                 return HttpResponse(override, {}, b"")
         return None
 
@@ -237,18 +255,22 @@ def _is_review_list(url: str) -> bool:
 
 
 def _publisher(
-    github: GitHub, monkeypatch, *, refused_checks: bool = False, checks_factory=None
+    github: GitHub,
+    monkeypatch,
+    *,
+    tier: str = "comment",
+    checks_factory: Callable[[], object] = ChecksTokens,
 ):
-    """A publisher whose tiers are forced: `refused_checks` mints nothing
-    (the App without the permission); `checks_factory` builds the checks
-    token source the tier mints lazily, per call. A review-only publisher
-    -- neither given -- has the check tier switched off, the state a
-    degraded publisher is in after its first refusal."""
-    stub = RefusedChecks if refused_checks else ChecksTokens
-    if checks_factory is not None:
-        stub = checks_factory
+    """A publisher with one tier forced, so no test writes the tier
+    flag by hand. ``tier="comment"`` is the state a degraded publisher
+    is in after its first capability refusal -- the check tier off, the
+    comment path the only writer. ``tier="checks"`` leaves the tier up,
+    minting through `checks_factory` -- what each test varies: the
+    permission refusal, a rate-limited mint, a transient transport."""
     monkeypatch.setattr(
-        service_status, "AppInstallationTokens", lambda *args, **kwargs: stub()
+        service_status,
+        "AppInstallationTokens",
+        lambda *args, **kwargs: checks_factory(),
     )
     publisher = StatusPublisher(
         github,
@@ -260,8 +282,7 @@ def _publisher(
         installation_id=1,
         repositories=(NAME,),
     )
-    if not refused_checks and checks_factory is None:
-        publisher._checks = False
+    publisher._checks = tier == "checks"
     return publisher
 
 
@@ -385,8 +406,7 @@ def test_the_status_timeout_is_bounded():
 
 def test_the_ack_creates_one_in_progress_check_run(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch, refused_checks=False)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, STARTED) == ""
     posts = [
         json.loads(body)
@@ -406,8 +426,7 @@ def test_a_terminal_state_updates_the_same_check_run(monkeypatch):
     """A retry or a redelivered webhook finds the run the ack created and
     updates it -- never a second run at the same head."""
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, REFUSED, SIZE_CAP) == ""
     assert _check_calls(github).count(("POST", f"{_BASE}/check-runs")) == 1
@@ -424,8 +443,7 @@ def test_a_terminal_state_updates_the_same_check_run(monkeypatch):
 
 def test_a_failure_closes_the_check_run_as_failure(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.publish(EVENT, FAILED, "deadline") == ""
     patch = next(
@@ -438,8 +456,7 @@ def test_a_failure_closes_the_check_run_as_failure(monkeypatch):
 
 def test_a_posted_review_closes_the_check_run_as_success(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, COMPLETED) == ""
     created = next(
         json.loads(body)
@@ -455,8 +472,7 @@ def test_a_refused_check_run_write_degrades_to_the_comment_path(monkeypatch):
     a lost update: the publisher degrades for the rest of the process, and
     the ack still lands on the pull request as a review."""
     github = GitHub(check_list_status=403)
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     error = publisher.publish(EVENT, STARTED)
     assert "check-run" in error and "403" in error
     assert ("POST", _REVIEWS_URL) in _review_calls(github)
@@ -468,7 +484,9 @@ def test_a_refused_check_run_write_degrades_to_the_comment_path(monkeypatch):
 
 def test_a_refused_checks_mint_degrades_the_same_way(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    publisher = _publisher(
+        github, monkeypatch, tier="checks", checks_factory=RefusedChecks
+    )
     error = publisher.publish(EVENT, STARTED)
     assert "minted" in error
     assert ("POST", _REVIEWS_URL) in _review_calls(github)
@@ -481,7 +499,10 @@ def test_a_mint_refused_with_403_degrades_the_tier(monkeypatch):
     GitHub refusing the permission."""
     github = GitHub()
     publisher = _publisher(
-        github, monkeypatch, checks_factory=lambda: MintRefusedChecks(403)
+        github,
+        monkeypatch,
+        tier="checks",
+        checks_factory=lambda: MintRefusedChecks(403),
     )
     error = publisher.publish(EVENT, STARTED)
     assert "check-run status is off" in error
@@ -494,7 +515,10 @@ def test_a_mint_refused_with_500_does_not_degrade_the_tier(monkeypatch):
     permission's absence: the tier stays up for the next update."""
     github = GitHub()
     publisher = _publisher(
-        github, monkeypatch, checks_factory=lambda: MintRefusedChecks(500)
+        github,
+        monkeypatch,
+        tier="checks",
+        checks_factory=lambda: MintRefusedChecks(500),
     )
     assert "HTTP 500" in publisher.publish(EVENT, STARTED)
     assert publisher._checks is True
@@ -505,7 +529,9 @@ def test_a_transient_mint_failure_does_not_degrade_the_tier(monkeypatch):
     permission's: degrading here would latch one blip over a long-lived
     process's remaining reviews."""
     github = GitHub()
-    publisher = _publisher(github, monkeypatch, checks_factory=TransientMintChecks)
+    publisher = _publisher(
+        github, monkeypatch, tier="checks", checks_factory=TransientMintChecks
+    )
     assert "could not be minted" in publisher.publish(EVENT, STARTED)
     assert publisher._checks is True
     # The next update retries the mint -- the same transient error, not
@@ -516,13 +542,85 @@ def test_a_transient_mint_failure_does_not_degrade_the_tier(monkeypatch):
     assert publisher._checks is True
 
 
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        ({"Retry-After": "30"}, b""),
+        ({"x-ratelimit-remaining": "0"}, b""),
+        ({}, b"You have exceeded a secondary rate limit for this request"),
+    ],
+)
+def test_a_rate_limited_mint_does_not_degrade_the_tier(
+    monkeypatch, headers: dict[str, str], body: bytes
+):
+    """A rate-limited 403 is GitHub having a moment, not the permission's
+    absence -- the shape the secondary limits and an exhausted primary
+    limit both take -- so it must not latch the tier off."""
+    github = GitHub()
+    publisher = _publisher(
+        github,
+        monkeypatch,
+        tier="checks",
+        checks_factory=lambda: MintRefusedChecks(403, headers, body),
+    )
+    assert "rate limited" in publisher.publish(EVENT, STARTED)
+    assert publisher._checks is True
+    # The next update retries the mint instead of reporting the tier off.
+    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert "check-run status is off" not in error
+    assert publisher._checks is True
+
+
+def test_an_unreadable_mint_response_does_not_degrade_the_tier(monkeypatch):
+    """A mint that answered but whose answer cannot be read -- a non-JSON
+    body, or an expiry behind a skewed local clock -- says nothing about
+    the permission, so it is this update's error and the next update
+    retries the tier."""
+    github = GitHub()
+    publisher = _publisher(
+        github, monkeypatch, tier="checks", checks_factory=UnreadableMintChecks
+    )
+    assert "could not be minted" in publisher.publish(EVENT, STARTED)
+    assert publisher._checks is True
+    error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
+    assert "check-run status is off" not in error
+    assert publisher._checks is True
+
+
+def test_a_mint_refusal_with_no_readable_body_still_degrades(monkeypatch):
+    """No rate-limit signal in the headers and no readable body: the 403
+    is the capability refusal it looks like."""
+    github = GitHub()
+    publisher = _publisher(
+        github,
+        monkeypatch,
+        tier="checks",
+        checks_factory=lambda: MintRefusedChecks(403, None, None),
+    )
+    assert "check-run status is off" in publisher.publish(EVENT, STARTED)
+    assert publisher._checks is False
+
+
+def test_a_rate_limited_check_run_write_does_not_degrade_the_tier(monkeypatch):
+    """A rate-limited 403 on the write -- the shape the secondary limits
+    fire on content-creating calls -- is this update's error, not the
+    permission's absence."""
+    github = GitHub(
+        overrides={"/check-runs": (403, {"Retry-After": "30"}, b"rate limited")}
+    )
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert "rate limited" in publisher.publish(EVENT, STARTED)
+    assert publisher._checks is True
+    assert publisher.publish(EVENT, REFUSED, SIZE_CAP) != ""
+    assert publisher._checks is True
+
+
 def test_a_transient_check_run_failure_falls_back_for_that_update(monkeypatch):
     """A 500 is this update's failure, not the permission's: the next
     update tries the check run again, and the refused head still sees the
     refusal on the comment path."""
     github = GitHub(check_list_status=500)
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert "500" in publisher.publish(EVENT, REFUSED, SIZE_CAP)
     assert ("POST", _REVIEWS_URL) in _review_calls(github)
     assert publisher.publish(EVENT, COMPLETED) != ""
@@ -535,8 +633,7 @@ def test_the_ack_rides_the_comment_tier_when_the_check_write_fails(monkeypatch):
     rides the comment tier for that update, and the tier stays up for the
     next one."""
     github = GitHub(check_list_status=500)
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     error = publisher.publish(EVENT, STARTED)
     assert "check run:" in error
     assert ("POST", _REVIEWS_URL) in _review_calls(github)
@@ -548,8 +645,7 @@ def test_the_check_run_is_found_across_pages(monkeypatch):
     App's run on a later page: every update must not create a duplicate
     run because the first page missed."""
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     original = github.request
 
     def request(method, url, headers, body, timeout_s, max_bytes=None):
@@ -577,8 +673,7 @@ def test_a_check_run_list_cut_off_at_the_page_cap_creates_nothing(monkeypatch):
     """A truncated check-run list cannot prove the run absent, so the
     update is an error, never a duplicate create."""
     github = GitHub(check_pages_forever=True)
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     error = publisher.publish(EVENT, STARTED)
     assert error != ""
     assert ("POST", f"{_BASE}/check-runs") not in _check_calls(github)
@@ -590,8 +685,7 @@ def test_the_response_cap_scopes_to_the_check_run_list(monkeypatch):
     and keeps the transport's default -- a cap there breaks the comment
     tier on exactly the busy PRs a reviewer service serves."""
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     github.check_runs = [{"id": 55, "name": CHECK_NAME, "app": {"id": int(APP_ID)}}]
     assert publisher.publish(EVENT, STARTED) == ""
     # The completion reaches the comment tier, whose list read is the one
@@ -607,8 +701,7 @@ def test_a_covered_refusal_adds_no_conversation_entry(monkeypatch):
     """The refused key's error post is on the pull request already; the
     check run closes neutral and the comment path stays silent."""
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
     assert _review_calls(github) == []
 
@@ -882,9 +975,8 @@ def test_a_covered_refusal_with_the_tier_off_adds_no_entry(monkeypatch):
 
 
 def test_a_non_json_check_run_list_is_an_error_and_falls_back(monkeypatch):
-    github = GitHub(overrides={"/check-runs?": (200, b"not json")})
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    github = GitHub(overrides={"/check-runs?": (200, {}, b"not json")})
+    publisher = _publisher(github, monkeypatch, tier="checks")
     # A refusal falls back to the comment path for this update; the
     # non-capability failure leaves the check tier up for the next one.
     error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
@@ -894,9 +986,8 @@ def test_a_non_json_check_run_list_is_an_error_and_falls_back(monkeypatch):
 
 
 def test_a_check_run_list_without_the_array_is_an_error(monkeypatch):
-    github = GitHub(overrides={"/check-runs?": (200, b'{"nope": []}')})
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    github = GitHub(overrides={"/check-runs?": (200, {}, b'{"nope": []}')})
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert "check run:" in publisher.publish(EVENT, STARTED)
 
 
@@ -905,8 +996,7 @@ def test_a_check_run_of_another_app_is_not_reused(monkeypatch):
     at the same head stays theirs, and ours is created beside it."""
     github = GitHub()
     github.check_runs = [{"id": 1, "name": CHECK_NAME, "app": {"id": 999}}]
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, STARTED) == ""
     assert ("POST", f"{_BASE}/check-runs") in _check_calls(github)
 
@@ -916,8 +1006,7 @@ def test_a_check_run_of_another_name_is_skipped(monkeypatch):
     `atlas-reviewer` run is the status layer's."""
     github = GitHub()
     github.check_runs = [{"id": 2, "name": "ci/unit", "app": {"id": int(APP_ID)}}]
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, STARTED) == ""
     assert ("POST", f"{_BASE}/check-runs") in _check_calls(github)
 
@@ -925,8 +1014,7 @@ def test_a_check_run_of_another_name_is_skipped(monkeypatch):
 def test_a_check_run_with_an_unusable_id_is_an_error(monkeypatch):
     github = GitHub()
     github.check_runs = [{"id": "55", "name": CHECK_NAME, "app": {"id": int(APP_ID)}}]
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert "check run:" in publisher.publish(EVENT, STARTED)
 
 
@@ -937,8 +1025,7 @@ def test_a_dying_transport_is_an_error_string_on_both_tiers(monkeypatch):
             "/reviews": TransportTimeoutError("hung"),
         }
     )
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     error = publisher.publish(EVENT, REFUSED, SIZE_CAP)
     assert "check run:" in error
     assert "pull-request review:" in error
@@ -946,7 +1033,9 @@ def test_a_dying_transport_is_an_error_string_on_both_tiers(monkeypatch):
 
 def test_a_degraded_tier_reports_itself_once_for_a_covered_refusal(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    publisher = _publisher(
+        github, monkeypatch, tier="checks", checks_factory=RefusedChecks
+    )
     error = publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True)
     # The check tier cannot run and the conversation is already covered:
     # the degradation notice is the whole answer.
@@ -959,7 +1048,9 @@ def test_a_covered_refusal_after_degradation_adds_no_entry(monkeypatch):
     adds no conversation entry -- the check tier's absence does not
     resurrect one the caller says is already there."""
     github = GitHub()
-    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    publisher = _publisher(
+        github, monkeypatch, tier="checks", checks_factory=RefusedChecks
+    )
     # The acknowledgement lands on the comment path as the tier degrades.
     assert "check-run status is off" in publisher.publish(EVENT, STARTED)
     before = len(github.calls)
@@ -972,7 +1063,9 @@ def test_a_covered_refusal_after_a_failed_ack_create_posts_nothing(monkeypatch):
     place; a covered refusal still adds none rather than creating the
     entry the caller says exists."""
     github = GitHub(review_create_status=422)
-    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    publisher = _publisher(
+        github, monkeypatch, tier="checks", checks_factory=RefusedChecks
+    )
     assert publisher.publish(EVENT, STARTED) != ""
     github.review_create_status = 200
     assert publisher.publish(EVENT, REFUSED, SIZE_CAP, covered_by_post=True) == ""
@@ -1004,13 +1097,13 @@ def test_a_failing_fallback_create_is_named_with_the_update(monkeypatch):
 
 
 def test_a_non_json_review_list_is_an_error(monkeypatch):
-    github = GitHub(overrides={"/pulls/7/reviews": (200, b"not json")})
+    github = GitHub(overrides={"/pulls/7/reviews": (200, {}, b"not json")})
     publisher = _publisher(github, monkeypatch)
     assert "non-JSON" in publisher.publish(EVENT, STARTED)
 
 
 def test_a_non_array_review_list_is_an_error(monkeypatch):
-    github = GitHub(overrides={"/pulls/7/reviews": (200, b'{"x": 1}')})
+    github = GitHub(overrides={"/pulls/7/reviews": (200, {}, b'{"x": 1}')})
     publisher = _publisher(github, monkeypatch)
     assert "non-array" in publisher.publish(EVENT, STARTED)
 
@@ -1054,8 +1147,7 @@ def test_a_review_with_an_unusable_id_is_not_the_status(monkeypatch):
 
 def test_the_checks_token_source_is_built_once(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.publish(EVENT, STARTED) == ""
     first = publisher._checks_tokens
     assert publisher.publish(EVENT, COMPLETED) == ""
@@ -1137,8 +1229,7 @@ def test_the_factory_refuses_the_same_missing_env_the_poster_refuses():
 
 def test_secrets_reports_the_checks_tokens_the_scrubber_needs(monkeypatch):
     github = GitHub()
-    publisher = _publisher(github, monkeypatch)
-    publisher._checks = True
+    publisher = _publisher(github, monkeypatch, tier="checks")
     assert publisher.secrets() == ()
     assert publisher.publish(EVENT, STARTED) == ""
     assert publisher.secrets() == ("ghs_checks",)

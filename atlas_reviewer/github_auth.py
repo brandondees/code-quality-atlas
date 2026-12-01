@@ -40,6 +40,18 @@ class MintError(BoundaryError):
         self.response = response
 
 
+class PermissionRefusedError(BoundaryError):
+    """A mint whose token came back without a write the caller asked for
+    -- the App does not grant the permission, and retrying cannot change
+    that. A subclass of `BoundaryError`, so every existing handler keeps
+    working; the status layer's check-run tier reads the subtype to tell
+    this permanent refusal from a mint response it merely failed to
+    read."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
 API_URL = "https://api.github.com"
 JWT_BACKDATE_S = 60
 JWT_LIFETIME_S = 540
@@ -225,7 +237,7 @@ class AppInstallationTokens:
             and (not isinstance(granted, dict) or granted.get(name) != "write")
         )
         if missing:
-            raise BoundaryError(
+            raise PermissionRefusedError(
                 f"minted token did not grant {', '.join(missing)}=write"
             )
         return _Cached(token, _expiry(expires, self._clock.now()))

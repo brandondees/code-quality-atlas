@@ -23,12 +23,15 @@ needs the App's ``checks: write`` permission, which the deployed App's
 documented grant does not name (`deploy-service.md` records
 ``pull_requests: write`` as the only write and reads on the rest): the
 token is minted for it anyway, and a capability-shaped refusal -- a mint
-GitHub answers with a 401, a 403 or a 404, a minted token that comes back
-without the write, or a 401, a 403 or a 404 on the check-run endpoints --
-degrades this publisher to the comment path for the rest of the process,
-while a transport failure or a server-side mint error is that update's
-error and the next update retries the tier. Granting ``checks: write`` on
-the App is what would keep the check-run path up after a restart.
+GitHub answers with a non-rate-limited 401, 403 or 404, a minted token
+that comes back without the write, or a non-rate-limited 401, 403 or 404
+on the check-run endpoints -- degrades this publisher to the comment path
+for the rest of the process, while a rate-limited 403 (GitHub's
+secondary limits, and exhausted primary limits, fire on exactly these
+writes), a transport failure, a server-side mint error, and a mint
+response this caller failed to read are that update's error, and the
+next update retries the tier. Granting ``checks: write`` on the App is
+what would keep the check-run path up after a restart.
 
 **One status review** per head as the comment path -- the surface the
 posting token's documented ``pull_requests: write`` already serves, the
@@ -79,6 +82,7 @@ from atlas_reviewer.github_auth import (
     STATUS_CHECK_WRITABLE,
     AppInstallationTokens,
     MintError,
+    PermissionRefusedError,
     normalize_pem_key,
 )
 from atlas_reviewer.http import HttpResponse, Transport
@@ -480,16 +484,24 @@ class StatusPublisher:
     def _publish_check(self, event: PrEvent, phase: str, reason: str) -> str:
         """The check run's create or update, or the error that kept it
         from landing. Only a capability-shaped refusal -- GitHub refusing
-        the mint with 403/404, or the minted token coming back without
-        the write -- sets the capability flag the caller degrades on; a
-        transport failure or a server-side mint error is this update's
-        error, and the next update retries the tier."""
+        the mint with a non-rate-limited 401/403/404, the minted token
+        coming back without the write -- sets the capability flag the
+        caller degrades on. A rate-limited 403 (the shape GitHub's
+        secondary limits and exhausted primary limits take) is transient
+        at the mint and at the write alike, as is a mint response this
+        caller failed to read -- a non-JSON body or an expiry behind a
+        skewed clock says nothing about the permission, and degrading on
+        it would hide a recoverable tier behind one bad response. A
+        transport failure is the same: this update's error, and the next
+        update retries the tier."""
         try:
             token = self._checks_source().token()
         except MintError as exc:
-            # The mint's own HTTP result is the capability verdict: a 403
-            # or 404 is GitHub refusing the permission, anything else is
-            # GitHub having a moment.
+            if _rate_limited(exc.response):
+                return (
+                    f"the checks token could not be minted with HTTP "
+                    f"{exc.response.status} (rate limited)"
+                )
             if exc.response.status in _CAPABILITY_REFUSALS:
                 self._capability_error = True
                 return f"the checks token could not be minted ({exc})"
@@ -501,12 +513,17 @@ class StatusPublisher:
             # would latch one blip over a long-lived process's remaining
             # reviews.
             return f"the checks token could not be minted ({type(exc).__name__})"
-        except BoundaryError as exc:
-            # The mint succeeded but the token is unusable for this tier
-            # -- the granted-permission refusal above all -- or the App
-            # credentials themselves are wrong; neither heals by retrying.
+        except PermissionRefusedError as exc:
+            # The mint succeeded and the token says the App does not
+            # grant the write; retrying cannot change that.
             self._capability_error = True
             return f"the checks token could not be minted ({exc})"
+        except BoundaryError as exc:
+            # The mint's answer could not be read -- a non-JSON body, or
+            # an expiry at or behind a skewed local clock. That is not a
+            # verdict about the permission, so it is this update's error
+            # and the next update retries the tier.
+            return f"the checks token could not be minted ({type(exc).__name__})"
         owner, name = event.repo.split("/", 1)
         base = _repo_base(self._api_url, owner, name)
         output = {
@@ -533,9 +550,16 @@ class StatusPublisher:
             else:
                 self._request("PATCH", f"{base}/check-runs/{check_id}", token, payload)
         except _StatusHttpError as exc:
-            if exc.status in _CAPABILITY_REFUSALS:
+            # A 403 is a capability refusal only when it is not the
+            # rate-limited shape -- content-creating writes are exactly
+            # where GitHub's secondary limits fire.
+            if exc.status in _CAPABILITY_REFUSALS and not _rate_limited(exc.response):
                 self._capability_error = True
                 return f"the check-run write was refused with HTTP {exc.status}"
+            if _rate_limited(exc.response):
+                return (
+                    f"the check-run write failed with HTTP {exc.status} (rate limited)"
+                )
             return f"the check-run write failed with HTTP {exc.status}"
         except BoundaryError as exc:
             return f"the check-run write failed ({exc})"
@@ -724,18 +748,40 @@ class StatusPublisher:
             method, url, headers, body, self._timeout_s, max_bytes
         )
         if not 200 <= response.status < 300:
-            raise _StatusHttpError(response.status)
+            raise _StatusHttpError(response)
         return response
 
 
 class _StatusHttpError(Exception):
-    """One GitHub response whose status the caller reads. The status code
-    is carried as data so the capability and transient cases can be told
-    apart; the response's body is never echoed into an error string."""
+    """One GitHub response whose status the caller reads. The response is
+    carried so a 403 can be told apart from its rate-limited twin; the
+    body is never echoed into an error string."""
 
-    def __init__(self, status: int) -> None:
-        super().__init__(f"HTTP {status}")
-        self.status = status
+    def __init__(self, response: HttpResponse) -> None:
+        super().__init__(f"HTTP {response.status}")
+        self.status = response.status
+        self.response = response
+
+
+def _rate_limited(response: HttpResponse) -> bool:
+    """Whether one GitHub response is a rate limit rather than a refusal:
+    it carries ``Retry-After``, or ``x-ratelimit-remaining: 0``, or the
+    body says ``secondary rate limit``. The same three signals
+    `service_post._raise_for_status` reads through its ``_retry_wait`` and
+    ``_secondary_limit``; the two classifiers are written to the same
+    shape rather than shared because `service_post` imports `service`,
+    and `service` imports this module. A rate-limited 403 is GitHub
+    having a moment, not the permission's absence, so it must never
+    degrade the check-run tier."""
+    if response.header("Retry-After") is not None:
+        return True
+    if response.header("x-ratelimit-remaining") == "0":
+        return True
+    try:
+        body = response.body.decode("utf-8", errors="replace").lower()
+    except (UnicodeError, AttributeError):
+        return False
+    return "secondary rate limit" in body
 
 
 def _review_payload(event: PrEvent, body: str) -> dict[str, object]:
