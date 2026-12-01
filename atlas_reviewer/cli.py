@@ -1951,9 +1951,9 @@ def _cmd_probe(args: argparse.Namespace, run: _Run) -> int:
 
 PROBE_CONCURRENCY = 3
 PROBE_CONCURRENCY_MAX = 16
-# The protocol probe's payloads need the room: the 8 MiB upload alone is
-# 131 chunked execs, which the 120s default the flag carried before them
-# could not hold.
+# The protocol probe's payloads need the room: the 8 MiB upload alone
+# runs as one chunked exec after another at the runner's chunk size,
+# which the 120s default the flag carried before them could not hold.
 PROBE_DEADLINE_S = 600.0
 
 
@@ -2396,8 +2396,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=PROBE_DEADLINE_S,
         help=(
             "per-runner wall clock; the default 600 fits the protocol "
-            "probe's payloads -- the 8 MiB upload alone is 131 chunked "
-            "execs -- where the old 120s default predated them"
+            "probe's payloads, whose 8 MiB upload runs as one chunked "
+            "exec after another -- the old 120s default predated them"
         ),
     )
     probe.add_argument(

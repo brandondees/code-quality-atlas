@@ -1372,9 +1372,9 @@ the lenses end to end through a scripted reviewer, and can exit 0, 4 or 5
   One exec shape).
 - `--deadline-seconds N` on `probe-runner` is the per-probe wall clock
   (default 600): the protocol probe's upload round-trip carries 75 KB,
-  200 KB, 3 MiB and 8 MiB chunked payloads -- 187 chunked execs at the
-  64 KB chunk size -- which the 120s default the flag predated cannot
-  hold.
+  200 KB, 3 MiB and 8 MiB payloads, chunked and confirmed one
+  64,000-byte exec at a time, which the 120s default the flag predated
+  cannot hold.
 
 Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`.
 

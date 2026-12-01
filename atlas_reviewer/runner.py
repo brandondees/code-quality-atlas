@@ -1301,9 +1301,9 @@ def _stdin_roundtrip(run: _Run) -> str:
 # 2026-11-30 Stage 1 parity run's setup upload): one payload inside that
 # window and one well above it, so this class fails in the probe and not
 # in a paid run -- and, since #929 saw a persistent short chunk 22
-# (1,372,696 of 1,408,000 bytes, chunk 22 of a 64 KB-chunked upload) on
-# the 3-8 MB tree and history-bundle sizes the earlier probe never sent,
-# payloads at those sizes too: 50 and 131 chunks of `UPLOAD_CHUNK_BYTES`.
+# (1,372,696 of 1,408,000 bytes) on the 3-8 MB tree and history-bundle
+# sizes the earlier probe never sent, payloads at those sizes too. The
+# chunking is `_upload`'s, at `UPLOAD_CHUNK_BYTES` per exec.
 UPLOAD_CHECK_BYTES = (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
 UPLOAD_CHECK_PATH = "/tmp/atlas-upload-check"
 

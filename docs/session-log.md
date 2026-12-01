@@ -7398,3 +7398,25 @@ because the payloads the probe now carries — 187 chunked execs of
 round-trips — cannot fit the 120s default the flag predated, and a probe
 that dies at its own deadline reads as a defect. The README's probe
 section and flag list carry the same numbers.
+
+## 2026-12-01 — the #934 stack's fix round 2
+
+Four small closures from the routine reviews. The transport's drain now
+applies its byte cap on every path, including the read that completes a
+`Connection: close` response — the `isclosed` end had handed back the
+final accumulation before the cap was consulted, and an oversized
+close-length echo came back whole instead of raising; a regression test
+sends exactly that shape. After a `cleaned` create the final destroy
+verifies only — the retry loop had re-opened a window for a sibling's
+create to land on the freed name, and the delete could not tell it from
+anything of this run's, while the cleaned create itself had already
+completed server-side before its cleanup deleted it. The policy-call
+retry retries verdict losses only (`_is_verdict_loss`): a streamed
+response that stopped arriving, a socket timeout, or the plain boundary
+error a 5xx, a dead connection or an unreadable body arrives as — an
+oversized response or another delivered answer raises at once, pinned by
+tests, beside the pin that a 403 refusal is attempted exactly once. And
+the chunk-count arithmetic the reviews caught in the probe's prose is
+gone: the comments, help text and README name `UPLOAD_CHUNK_BYTES` and
+the 64,000-byte exec instead of per-payload chunk tallies, and the
+deadline test asserts the parser's own default rather than a constant.

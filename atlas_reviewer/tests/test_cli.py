@@ -964,10 +964,12 @@ def test_probe_runner_runs_concurrent_probes_and_destroys_every_sprite(tmp_path)
 
 
 def test_the_probe_deadline_default_fits_its_payloads():
-    """The 8 MiB upload is 131 chunked execs; the 120s default the flag
-    carried before the payloads grew could not hold the probe's own
-    round-trips, and a probe that dies at its deadline reads as a defect."""
-    assert cli.PROBE_DEADLINE_S == 600.0
+    """The parser's own default is what a bare `probe-runner` runs under:
+    the 8 MiB upload goes out as one chunked exec after another at the
+    runner's chunk size, and the 120s default the flag carried before the
+    payloads grew could not hold the probe's own round-trips."""
+    args = cli.build_parser().parse_args(["probe-runner"])
+    assert args.deadline_seconds == 600.0
 
 
 def test_probe_runner_refuses_a_concurrency_outside_its_bounds(tmp_path):

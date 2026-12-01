@@ -2156,10 +2156,9 @@ def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
 
 def test_the_probe_uploads_cover_the_short_chunk_class():
     """#929's short chunk died at 1,372,696 of 1,408,000 bytes -- chunk 22
-    of a 64 KB-chunked upload -- which the 75 KB (2 chunks) and 200 KB
-    (4 chunks) payloads could never reach. The 3 MiB (50 chunks) and
-    8 MiB (131 chunks) payloads put that class in the probe, on the fake,
-    instead of in a live or paid review."""
+    of a 64,000-byte-chunked upload -- which the 75 KB and 200 KB payloads
+    could never reach. The 3 MiB and 8 MiB payloads put that class in the
+    probe, on the fake, instead of in a live or paid review."""
     assert UPLOAD_CHECK_BYTES == (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
     assert max(UPLOAD_CHECK_BYTES) // UPLOAD_CHUNK_BYTES > 22
 
