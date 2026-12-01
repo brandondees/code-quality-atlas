@@ -117,6 +117,7 @@ from atlas_reviewer.ports import (
     RunnerLedger,
     SpritesApi,
     StreamTimeoutError,
+    TransportTimeoutError,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
@@ -1346,8 +1347,9 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
     rate refusal, not a verdict on the request -- is retried on
     `_control_waits`, honoring the server's Retry-After; a 4xx refusal or
     a 404 is final, the same definitive answers the create path never
-    retries. The runner's deadline bounds the loop, checked before and
-    after every wait. Exhaustion re-raises the last error, and the
+    retries, and so is every other `BoundaryError` that delivered an
+    answer (`_is_verdict_loss`). The runner's deadline bounds the loop,
+    checked before and after every wait. Exhaustion re-raises the last error, and the
     caller's own check after this returns is what stays fail-closed: an
     egress flip whose read-back never confirmed deny-all raises, and no
     lens runs."""
@@ -1365,7 +1367,7 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         except (RefusedError, NotFoundError):
             raise
         except BoundaryError as exc:
-            if attempt >= len(waits):
+            if attempt >= len(waits) or not _is_verdict_loss(exc):
                 raise
             error = exc
             delay = _wait_s(None, waits[attempt])
@@ -1378,6 +1380,19 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
         run.deadline.check(f"{step} retry")
         attempt += 1
+
+
+def _is_verdict_loss(exc: BoundaryError) -> bool:
+    """Whether this failure lost the call's answer rather than delivering
+    one: a streamed response that stopped arriving, a socket timeout, or
+    the plain boundary error a 5xx, a dead connection or an unreadable
+    body arrives as -- the shapes worth a retry. Every other
+    `BoundaryError` subclass -- an oversized response, a refused key --
+    is an answer of its own, and retrying it would only replay it."""
+    return (
+        isinstance(exc, (StreamTimeoutError, TransportTimeoutError))
+        or type(exc) is BoundaryError
+    )
 
 
 def _create_waits(retries: int) -> tuple[float, ...]:

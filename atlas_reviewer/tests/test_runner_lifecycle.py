@@ -23,6 +23,7 @@ from atlas_reviewer.ports import (
     NotFoundError,
     RateLimitedError,
     RefusedError,
+    ResponseTooLargeError,
     StreamTimeoutError,
 )
 from atlas_reviewer.redact import Redactor
@@ -384,14 +385,14 @@ def test_a_sprite_landing_after_the_cleanup_is_not_deleted_at_the_final_destroy(
         checks["n"] += 1
         # One existence check per cleanup, then the final destroy's own:
         # the last one is where the sibling's Sprite has appeared.
-        if checks["n"] == 1 + CREATE_UNKNOWN_RETRIES + 1:
+        if checks["n"] == 1 + CONTROL_RETRIES + 1:
             FakeSprites.create(api, NAME)
         return checked(name)
 
     api.exists = sibling_lands_before_the_final_check
     outcome = run(api, ledger)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert ops(api).count("delete") == 1 + CREATE_UNKNOWN_RETRIES
+    assert ops(api).count("delete") == 1 + CONTROL_RETRIES
     assert api.live_names() == (NAME,)
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
@@ -541,6 +542,36 @@ def test_a_policy_retry_that_runs_out_of_deadline_starts_no_second_call(monkeypa
     assert ops(api).count("set_network_policy") == 1
     assert "exec" not in ops(api)
     assert api.live_names() == ()
+
+
+def test_a_policy_refusal_is_attempted_exactly_once():
+    """A 4xx refusal from a policy call is final: one attempt, no retry;
+    the run fails and the runner is destroyed. Killing the mutant that
+    drops the definitive branch, which would spend the schedule's waits
+    replaying a refusal."""
+    api = _flaky(
+        "set_network_policy", RefusedError("Sprites HTTP 403 for POST"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("set_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_policy_answer_that_is_not_a_verdict_loss_is_never_retried():
+    """An oversized response is an answer, not a lost one: the schedule
+    does not spend its waits replaying it."""
+    api = _flaky(
+        "get_network_policy",
+        ResponseTooLargeError(
+            "response from https://api.sprites.dev exceeded 100 bytes"
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("get_network_policy") == 1
+    assert "exec" not in ops(api)
 
 
 def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls():
