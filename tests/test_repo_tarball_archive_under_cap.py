@@ -226,21 +226,42 @@ def test_a_committed_deletion_fails_the_presence_pin_not_skips(tmp_path):
         # this test builds only exists where a checkout does.
         pytest.skip(not_a_checkout)
     clone = tmp_path / "clone"
-    subprocess.run(
+    cloned = subprocess.run(
         ["git", "clone", "-q", f"file://{ROOT}", str(clone)],
-        check=True,
+        check=False,
         capture_output=True,
+        text=True,
         timeout=600,
         env=_clean_git_env(),
     )
+    assert cloned.returncode == 0, f"the scratch clone failed:\n{cloned.stderr}"
 
     def git(*args: str) -> None:
-        subprocess.run(
-            ["git", "-C", str(clone), *args],
-            check=True,
+        # The identity rides this test's own `-c` flags, not the
+        # environment or a global config: a CI runner has neither, and a
+        # bare `git commit` exits 128 there ("Author identity unknown")
+        # before the test reaches its assertion. A failing step names
+        # itself and carries git's stderr, so the failure is legible
+        # instead of a captured-and-swallowed CalledProcessError.
+        run = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(clone),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                *args,
+            ],
+            check=False,
             capture_output=True,
+            text=True,
             timeout=120,
             env=_clean_git_env(),
+        )
+        assert run.returncode == 0, (
+            f"the scratch clone's git step failed ({' '.join(args)}):\n{run.stderr}"
         )
 
     binary = _EXCLUDED_FIXTURE_BINARIES[0]
