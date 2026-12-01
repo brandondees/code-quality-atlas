@@ -7363,3 +7363,22 @@ present is `DESTROY_UNVERIFIED` with the entry standing, and nothing is
 deleted. Nothing is lost — the cleaned create had already completed
 server-side when the cleanup deleted it, so this run's own Sprite cannot
 land later; the check the old delete was performing is the cleanup's own.
+
+## 2026-12-01 — the exec POST's `[Errno 9] Bad file descriptor`, found and fixed (#934)
+
+The probe's third client-side failure is a use-after-close in the
+streaming transport, not a server behavior: the exec request always
+sends `Connection: close`, an HTTP/1.1 server answers in kind with a
+`Content-Length` body, and CPython closes the connection in the same
+`read1` that returns the body's final byte — `getresponse()` had already
+closed it up front for a will-close response, deferred only while the
+response's file object lived. `_drain` then went around its loop once
+more and set a socket timeout on the closed fd: `[Errno 9]`, surfaced as
+`BoundaryError: POST .../exec failed: [Errno 9] Bad file descriptor`,
+past every cutoff's check. The drain now ends when the response reports
+itself closed, returning the bytes it holds — for a fully read
+Content-Length body, the whole body — so the live shape (three probes
+losing one exec POST each at about 29s) is gone at the source rather
+than absorbed by a retry. The regression test stands a local HTTP/1.1
+`Connection: close` + Content-Length server in front of the real
+transport and failed with the live error before the fix.

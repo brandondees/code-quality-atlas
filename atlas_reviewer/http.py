@@ -318,8 +318,14 @@ def _drain(
             first.cancel()
         if cut():
             raise stream.stalled(bytes(received + chunk), resp.status)
-        if not chunk:
-            return bytes(received)
+        # A `Connection: close` response closes the connection in the same
+        # `read1` that returns its last byte (`HTTPResponse.read1` closes
+        # it once `Content-Length` is spent), so the response is over
+        # here even though the chunk was not empty -- going around again
+        # would set a timeout on the closed socket and read as
+        # `[Errno 9] Bad file descriptor` (issue #934, the live exec POST).
+        if not chunk or resp.isclosed():
+            return bytes(received + chunk)
         received += chunk
     raise ResponseTooLargeError(
         f"response from {safe_url(stream.url)} exceeded {cap} bytes"

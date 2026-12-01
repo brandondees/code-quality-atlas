@@ -316,6 +316,48 @@ def _stream(url, window, body=b"", **kwargs):
     return _streaming(**kwargs).stream("POST", url, {}, body, window)
 
 
+class _CloseLengthHandler(BaseHTTPRequestHandler):
+    """HTTP/1.1 answering `Connection: close` with a Content-Length body:
+    the shape an HTTP server answers an exec request with, since
+    `exec_request` always sends `Connection: close` itself."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200)
+        self.send_header("Connection", "close")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def close_length_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CloseLengthHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/exec"
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_a_close_length_response_ends_at_its_last_byte(close_length_server):
+    """The live `[Errno 9] Bad file descriptor` on the exec POST (2026-12-01
+    probe): a `Connection: close` response closes the connection as its
+    last body byte is read -- `read1` closes it in the same call that
+    returns that byte -- and the drain must end there, not set a timeout
+    on the now-closed socket on its way around again."""
+    body = b"x" * 11200
+    resp = _stream(close_length_server, StreamWindow(5.0), body=body)
+    assert resp.status == 200
+    assert resp.body == body
+
+
 def test_stream_reads_a_body_written_in_pieces(stream_server):
     resp = _stream(f"{stream_server}/stream", StreamWindow(5.0, 1.0))
     assert (resp.status, resp.body) == (200, b"\x01one\n\x01two\n")
