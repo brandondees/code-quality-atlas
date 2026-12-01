@@ -1344,11 +1344,13 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
     """One control-plane call with the verdict-loss schedule (#934): a
     stalled response, a 5xx, a dead connection -- and a 429, which is a
     rate refusal, not a verdict on the request -- is retried on
-    `_control_waits`, honoring the server's Retry-After; a 4xx refusal is
-    final. The runner's deadline bounds the loop, checked before and after
-    every wait. Exhaustion re-raises the last error, and the caller's own
-    check after this returns is what stays fail-closed: an egress flip
-    whose read-back never confirmed deny-all raises, and no lens runs."""
+    `_control_waits`, honoring the server's Retry-After; a 4xx refusal or
+    a 404 is final, the same definitive answers the create path never
+    retries. The runner's deadline bounds the loop, checked before and
+    after every wait. Exhaustion re-raises the last error, and the
+    caller's own check after this returns is what stays fail-closed: an
+    egress flip whose read-back never confirmed deny-all raises, and no
+    lens runs."""
     t = run.telemetry
     waits = _control_waits(CONTROL_RETRIES)
     attempt = 0
@@ -1360,7 +1362,7 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
                 raise
             error: BoundaryError = exc
             delay = _wait_s(exc.retry_after, waits[attempt])
-        except RefusedError:
+        except (RefusedError, NotFoundError):
             raise
         except BoundaryError as exc:
             if attempt >= len(waits):

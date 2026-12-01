@@ -492,6 +492,18 @@ def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
     assert ops(api).count("get_network_policy") == 1 + CONTROL_RETRIES
 
 
+def test_a_read_back_404_is_a_definitive_answer_not_a_retry():
+    """A 404 on a policy call is the server's definitive answer too -- the
+    create path's rule, applied to its siblings: no retry, the run fails."""
+    api = _flaky("get_network_policy", NotFoundError("Sprites 404 for GET"), 10**9)(
+        rules=OK_RULES
+    )
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("get_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
 def test_a_read_back_that_is_not_deny_all_is_not_retried():
     """A read-back that answered with the wrong content is a verdict, not
     a lost one: the schedule does not retry what the control plane said."""
