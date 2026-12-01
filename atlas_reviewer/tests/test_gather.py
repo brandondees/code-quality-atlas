@@ -518,9 +518,9 @@ def test_a_job_log_that_cannot_be_fetched_is_unknown():
         for f in out.failures
         if f.key.kind is SourceKind.WORKFLOW_LOG
     }
-    assert logs == {
-        name: "could not fetch: GitHub HTTP 500" for name in ("ci / test", "ci / gate")
-    }
+    assert logs == dict.fromkeys(
+        ("ci / test", "ci / gate"), "could not fetch: GitHub HTTP 500"
+    )
     assert not any(i.provenance.source_id.startswith("job_log:") for i in out.items)
     evidence = classify(HEAD, out.items, failures=out.failures)
     assert all(

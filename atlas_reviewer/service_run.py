@@ -497,10 +497,8 @@ def review_argv(
     ]
     if config.mode == MODE_AGENTIC:
         argv += ["--round-log", str(round_log_path(config.state_root, event))]
-    if (
-        tenant is not None
-        or config.provider == "openrouter"
-        and config.allow_live_inference
+    if tenant is not None or (
+        config.provider == "openrouter" and config.allow_live_inference
     ):
         argv.append("--allow-live-inference")
     return argv

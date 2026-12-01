@@ -338,8 +338,8 @@ def test_reading_one_of_five_changed_files_cannot_approve(tmp_path):
         "tests/test_app.py",
         "auth/session.py",
     )
-    base = {name: b"value = 1\n" for name in names}
-    head = {name: b"value = 2\n" for name in names}
+    base = dict.fromkeys(names, b"value = 1\n")
+    head = dict.fromkeys(names, b"value = 2\n")
     diff = "".join(
         f"diff --git a/{name} b/{name}\n"
         f"--- a/{name}\n"

@@ -318,7 +318,7 @@ IMPLIED = "its paths nest over 64 deep or imply over 50000 directories"
 
 def test_the_bomb_is_small_and_names_more_directories_than_the_cap():
     assert len(BOMB) < 256 * 1024
-    assert 1_000 * 63 > DEFAULT_UNPACK.max_members
+    assert DEFAULT_UNPACK.max_members < 1_000 * 63
 
 
 def test_staging_refuses_the_implied_directory_bomb_with_measure_bypassed(

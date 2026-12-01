@@ -234,7 +234,7 @@ def _bash_command(value: Any, _revs: frozenset[Rev]) -> str:
     text = _string(value)
     if _utf8_byte_length(text) > MAX_BASH_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_BASH_CHARS} bytes")
-    if any(ord(c) < 0x20 and c not in "\n\t\r" or ord(c) == 0x7F for c in text):
+    if any((ord(c) < 0x20 and c not in "\n\t\r") or ord(c) == 0x7F for c in text):
         raise RejectedError(INVALID, "contains a control character")
     return text
 
@@ -259,7 +259,7 @@ def _probe_content(value: Any, _revs: frozenset[Rev]) -> str:
     if _utf8_byte_length(text) > MAX_PROBE_CHARS:
         raise RejectedError(INVALID, f"is over {MAX_PROBE_CHARS} bytes")
     if any(
-        ord(c) < 0x20 and c not in PROBE_ALLOWED_CONTROLS or ord(c) == 0x7F
+        (ord(c) < 0x20 and c not in PROBE_ALLOWED_CONTROLS) or ord(c) == 0x7F
         for c in text
     ):
         raise RejectedError(INVALID, "contains a control character")

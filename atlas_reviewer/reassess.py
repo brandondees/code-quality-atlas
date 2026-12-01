@@ -231,7 +231,7 @@ def parse_reassess_reply(text: str) -> ReassessReply:
         data = last_fenced_object(stripped)
         if data is NO_OBJECT:
             raise ContractError("the reply is not one JSON object") from None
-    if not isinstance(data, dict) or not _REPLY_KEYS >= set(data):
+    if not isinstance(data, dict) or not set(data) <= _REPLY_KEYS:
         raise ContractError(
             "the reply must be an object with the keys "
             "lens, body_sha256, findings and withdrawn"

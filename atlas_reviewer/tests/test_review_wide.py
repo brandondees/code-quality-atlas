@@ -86,7 +86,7 @@ def run(
             tuple(names),
             DIFF,
             trees() if trees_ is None else trees_,
-            library=StubLibrary({name: BODY for name in names}),
+            library=StubLibrary(dict.fromkeys(names, BODY)),
             model=models[0],
             limits=limits or LIMITS,
             ledger=AttemptLedger(

@@ -1084,7 +1084,7 @@ def test_the_picker_is_not_called_when_no_other_real_lens_can_fit_whole():
 
 
 def _sized(other_chars):
-    bodies = {n: "c" * 200 for n in CRITICAL_TIER}
+    bodies = dict.fromkeys(CRITICAL_TIER, "c" * 200)
     return StubLibrary({**bodies, "checking-restraint": "r" * other_chars})
 
 
