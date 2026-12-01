@@ -247,6 +247,10 @@ _MECHANICAL_PATHS_EXCLUDED_FROM_SESSION_LOG_GATE = frozenset(
         "pyproject.toml",
         ".python-version",
         ".pre-commit-config.yaml",
+        # Attribute rules (the export-ignore lines the repo-tarball size
+        # guard enforces) are repo metadata, not substantive work -- same
+        # class as .gitignore, which `python` carries and this gate skips.
+        ".gitattributes",
     }
 )
 

@@ -46,6 +46,32 @@ BASE_640 = "771925a538d6744b6017175e8fe5f170abf27a6d"
 HEAD_661 = "28854775e5965eb554b368cc3a543969a635b681"
 
 
+def _require_fixture_binaries(*fixture_dirs: Path) -> None:
+    """Skip when a committed anchor's large binaries are absent from this
+    tree.
+
+    `.gitattributes` export-ignores the fixtures' two `history.bundle`s
+    and four source tarballs from GitHub's source archives and `git
+    archive` (D100), so the tree the reviewer service stages for a review
+    of this repo -- the tree its `run_tests` tool runs this suite
+    against -- does not carry them. A checkout (CI, a dev clone) has
+    every file and runs these tests. Skipping with the reason named keeps
+    an archive-staged review from reporting phantom fixture failures,
+    while a missing binary in a real checkout is still caught by
+    `tests/test_repo_tarball_archive_under_cap.py`'s presence pin and the
+    suite run there."""
+    for fixture_dir in fixture_dirs:
+        for name in ("source.tar.gz", "history.bundle"):
+            if not (fixture_dir / name).is_file():
+                pytest.skip(
+                    f"{fixture_dir / name} is absent from this tree: "
+                    ".gitattributes export-ignores the fixture binaries "
+                    "from source archives (D100), so an archive-staged "
+                    "tree does not carry them -- run from a checkout to "
+                    "exercise this test"
+                )
+
+
 def _git_env(**overrides: str) -> dict[str, str]:
     """The environment a test's git subprocess runs under: the caller's,
     minus the repository-location overrides (so an exported `GIT_DIR` or
@@ -437,6 +463,7 @@ def test_the_committed_anchor_fixture_carries_the_documented_snapshot(
     key grades: the event names the anchor head, the pull matches it,
     the trees and the diff exist, the history bundle's ref is the
     anchor, and the setup files came from today's default branch."""
+    _require_fixture_binaries(fixture_dir)
     manifest = json.loads((fixture_dir / "snapshot.json").read_text())
     assert manifest["head_sha"] == head
     assert manifest["base_sha"] == base
@@ -476,6 +503,7 @@ def test_the_640_fixture_serves_the_anchor_through_the_loader():
     the prior rounds, the merge-base compare resolves to the base the
     diff is against, and the trees are the tarball bytes GitHub served,
     served verbatim at their SHAs."""
+    _require_fixture_binaries(PR640)
     repo = "brandondees/code-quality-atlas"
     gh = FixtureGitHub(PR640)
     listing = gh.list_check_runs(repo, HEAD_640)
@@ -665,6 +693,7 @@ def test_the_anchor_fixture_runs_offline_through_eval_run(
     file the eval-parity gate scores is written. The staged copy's
     `pytest --co` collection probe ran against the anchor's own tree on
     the way."""
+    _require_fixture_binaries(fixture_dir)
     run_file = tmp_path / f"{fixture_dir.name}-run.json"
     events = tmp_path / f"{fixture_dir.name}-events.jsonl"
     code, err = _eval_run(
@@ -747,6 +776,7 @@ def test_the_committed_fixtures_load_through_the_merged_history_loader():
     is the test the review asked for and the old shape could not pass:
     without the base file the loader answers None, the eval stages no
     history, and the run still reads green."""
+    _require_fixture_binaries(PR640, PR661)
     for fixture_dir, base in ((PR640, BASE_640), (PR661, BASE_661)):
         loaded = fixture_history(fixture_dir)
         assert loaded is not None, fixture_dir
@@ -773,6 +803,8 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     (revert-check: the same run over a fixture whose `history-base.txt`
     is missing records no upload at all -- the named no-history gap)."""
     from atlas_reviewer import bridge_staging
+
+    _require_fixture_binaries(PR640)
 
     recorded: dict[str, object] = {}
     real_upload = bridge_staging.upload_history_bundle
