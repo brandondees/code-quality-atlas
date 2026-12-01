@@ -7201,16 +7201,22 @@ Two mechanisms, in preference order, per the brief's "check run if the
 App's permissions allow it, comments either way." The check run at the
 reviewed head is preferred: `in_progress` at the ack, one completed run
 at the terminal state — `success` when the COMMENT review posts,
-`neutral` for a refusal or a superseded head, `failure` for a deadline or
-an internal error — found by name and App at the head before it is
+`neutral` for a refusal or a superseded head, `failure` for a deadline,
+a comment that never landed, or an internal error — found by name and
+App at the head before it is
 created, so a retry or a redelivered webhook updates the same run. The
 App's documented grant (`deploy-service.md`) names `pull_requests: write`
 as the only write, so `checks: write` is not known to be granted; the
 token is minted for it anyway at the first status update, and a mint
-refusal or a 401/403/404 on the check-run endpoints degrades the
-publisher to the comment path for the rest of the process, named once on
-the telemetry — granting the permission is what keeps the check-run path
-up from the next restart, and the runbook now says so. The comment path
+refusal answered with a non-rate-limited 401/403/404, a minted token
+without the write, or a non-rate-limited 401/403/404 on the check-run
+endpoints degrades the publisher to the comment path for the rest of the
+process, named once on
+the telemetry — a rate-limited 403, a server-side mint error, an
+unreadable mint response and a transport failure are that update's
+error, and the next update retries the tier — granting the permission is
+what keeps the check-run path up from the next restart, and the runbook
+now says so. The comment path
 is the surface the documented grant already serves, the same COMMENT-event
 shape D92's error post established: one status review per head, body a
 fixed header plus the phase's sentence plus the
@@ -7232,10 +7238,12 @@ claiming a review was running.
 
 The reason classes are the fixed set the worker's outcomes map onto
 (`size-cap`, `staging-refused`, `budget`, `key-refused`, `tenant-refused`,
-`credentials-refused`, `deadline`, `post-failed`, `internal-error`,
-`superseded`), picked by `reason_class` from fixed patterns over the run
-error — the child's stderr tail is untrusted, so the pattern match picks
-the class and the posted text is written in the module, never derived; a
+`credentials-refused`, `funding-unavailable`, `deadline`, `post-failed`,
+`internal-error`, `superseded`) — `reason_class` picks some from fixed
+patterns over the run error and the worker assigns `budget`,
+`key-refused` and `post-failed` directly — the child's stderr tail is
+untrusted, so the pattern match picks the class and the posted text is
+written in the module, never derived; a
 test pins that no part of the tail reaches a status body. Status posting
 failures are the worker's telemetry and nothing more — the
 `_status_update` wrapper catches its own raises, so the status layer
@@ -7243,3 +7251,45 @@ cannot fail, block or crash a review. Offline throughout, per the brief:
 the tests drive the publisher through an HTTP fake and stub the checks
 mint at the class boundary; no model key, Sprite, Fly or live GitHub call
 was made.
+
+## 2026-12-01 — the status layer's own tokens reach the scrubber, and the status docs say what the code does
+
+The atlas review of the status wiring PR (#918) and the review rounds on
+the docs PR (#919) left findings open when those merged; this entry
+records the PR that closes them. The security finding: the status
+publisher mints a review-tier token source of its own —
+`status_publisher_from_env` builds a second `AppInstallationTokens` for
+the posting permission, not the poster's cached token — but the
+publisher's `secrets()`, the source `main()` registers with the service
+log's scrubber, reported only the checks tier's minted tokens, so a
+token the review-tier mint produced could reach the log unredacted.
+`secrets()` now reports everything the publisher's own token sources
+hold, both tiers, and the review-tier source's type now says it can
+report: `SecretTokenSource` in `ports.py`, a `TokenSource` that also
+declares `secrets()`, so the publisher reads it without probing. The
+false docstring and `main()`'s comment named the poster as already
+carrying those tokens; both now say the publisher owns both mints. A
+regression test drives the review-tier mint through the publisher's own
+comment path and asserts the minted token shows up in `secrets()`.
+
+The test-quality finding gave the worker's status hooks the branch
+coverage they lacked: a post that keeps failing transiently is retried
+until the attempts run out, and the status then names post-failed; a job
+waiting to post whose draft never landed posts no review, and the status
+then says internal error. Both tests drive the worker's retry path and
+assert on the recorded status updates.
+
+The documentation findings were corrected in place, per the house
+pattern, in this log's 2026-11-30 entry and in the deploy runbook, each
+sentence now true against `service_status.py`: the check-run tier
+degrades on a non-rate-limited 401/403/404 at the mint or the check-run
+write, or on a minted token without the write — a rate-limited 403, a
+server-side mint error, an unreadable mint response and a transport
+failure are that update's error, and the next update retries the tier;
+the check run concludes `failure` for a deadline, a comment that never
+landed, or an internal error; and the reason-class list names
+`funding-unavailable`, which it had left out, with `budget`,
+`key-refused` and `post-failed` marked as the classes the worker assigns
+directly rather than through `reason_class`'s patterns. The module
+docstrings that carried the same conclusions claim were corrected with
+the code.

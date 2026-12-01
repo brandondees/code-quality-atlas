@@ -15,7 +15,8 @@ Two mechanisms, in preference order:
 **A check run** at the head SHA -- ``in_progress`` at the acknowledgement,
 then one completed run with the conclusion the outcome maps to (``success``
 when the COMMENT review is posted, ``neutral`` for a refusal or a
-superseded head, ``failure`` for a deadline or an internal error) and a
+superseded head, ``failure`` for a deadline, a comment that never
+landed, or an internal error) and a
 short summary naming the reason class. The run is found by name and App at
 the head before it is created, so a retry or a redelivered webhook updates
 the same run instead of creating a second one. Creating or updating one
@@ -226,7 +227,8 @@ def conclusion_for(phase: str) -> str:
     """The completed check run's conclusion for one phase.
 
     ``failure`` is deliberate for the failed phase, and it is the
-    service's own failure -- a deadline or an internal error -- never a
+    service's own failure -- a deadline, a comment that never landed, or
+    an internal error -- never a
     judgment of the pull request, which the summary says in the same
     breath. The refusal phases conclude ``neutral`` for exactly that
     reason: the code was not judged. A repository that marks this check
