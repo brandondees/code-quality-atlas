@@ -1489,9 +1489,9 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
         return 0
 
     monkeypatch.setattr(service_mod, "serve", serve)
-    # On the posting branch, main mints a publisher before serve. That
-    # construction needs App env this test does not set, and it is not
-    # what the assertion checks.
+    # On the posting branch, main mints a publisher and a status
+    # publisher before serve. That construction needs App env this test
+    # does not set, and it is not what the assertion checks.
     try:
         import atlas_reviewer.service_post as post_mod
     except ImportError:
@@ -1507,6 +1507,20 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
 
         monkeypatch.setattr(
             post_mod, "publisher_from_env", lambda *args, **kwargs: _Poster()
+        )
+        import atlas_reviewer.service_status as status_mod
+
+        class _Status:
+            def publish(self, *args, **kwargs):
+                return ""
+
+            def secrets(self):
+                return ()
+
+        monkeypatch.setattr(
+            status_mod,
+            "status_publisher_from_env",
+            lambda *args, **kwargs: _Status(),
         )
     sprite = "sprite-token-value"
     env = {
@@ -1851,8 +1865,8 @@ def test_a_superseded_running_job_reloads_as_superseded(tmp_path):
 
 
 def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
-    # Posting builds a publisher before it opens the queue. Stub that so
-    # this test reaches the corrupt file.
+    # Posting builds a publisher and a status publisher before it opens
+    # the queue. Stub both so this test reaches the corrupt file.
     try:
         import atlas_reviewer.service_post as post_mod
     except ImportError:
@@ -1868,6 +1882,20 @@ def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
 
         monkeypatch.setattr(
             post_mod, "publisher_from_env", lambda *args, **kwargs: _Poster()
+        )
+        import atlas_reviewer.service_status as status_mod
+
+        class _Status:
+            def publish(self, *args, **kwargs):
+                return ""
+
+            def secrets(self):
+                return ()
+
+        monkeypatch.setattr(
+            status_mod,
+            "status_publisher_from_env",
+            lambda *args, **kwargs: _Status(),
         )
     (tmp_path / "queue.json").write_text("{", encoding="utf-8")
     code = main(
