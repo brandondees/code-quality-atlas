@@ -2470,7 +2470,8 @@ a `Bridge` to the caller.
   32 KiB; 2,000 entries, 400 lines or 200 matches), cut only between
   whole UTF-8 characters, and the cut and the next diff offset are
   reported; output lost after git succeeded is an error, not an empty
-  result. A timeout is a coverage gap, never a finding. `grep` and
+  result. A timeout is never a finding; the lens loop classifies one
+  (the timeout policy, below). `grep` and
   `list_files` read git's NUL-separated output, so a newline in a file
   name cannot move a match to another file, and every name `list_files`
   shows plainly reads back through `read_file` (the rest are marked).
@@ -2589,7 +2590,15 @@ D41 records the 2026-11-12 probe that did.
   `test_runs` and `mutants_survived` next to `changed_files` (the
   status line sums them), and an inconclusive mutant is a `TOOL_GAP`
   cause -- a run that proved nothing either way is an execution gap,
-  never evidence, so a review with one open cannot approve.
+  never evidence, so a review with one open cannot approve. A run's
+  timeout is the timeout policy's instead (Brandon's Nov 26 and Dec 1
+  decisions, issue #940): a `bash` or `run_probe` timeout is noted in
+  the draft and holds nothing; any other tool's timeout -- `run_tests`,
+  `mutate`, a read tool -- holds that lens partial on `COMMAND_TIMEOUT`
+  with the command named, and the review-wide gate covers the lens only
+  when another lens ran clean and every changed file was read. The
+  runner lifecycle's timeouts (setup, create, unpack) are not
+  lens-scoped at all: they fail the run.
 - **Limits.** `lens_loop.AgenticLimits` has a $5 per-review reservation,
   kept by D43 (2026-11-12). The one-token-per-byte input bound stays,
   and the headroom is this reservation. The other defaults are still

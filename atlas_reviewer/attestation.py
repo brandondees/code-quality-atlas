@@ -121,6 +121,14 @@ class Cause(StrEnum):
     LENS_CLOCK = "the per-lens wall clock ran out"
     REVIEW_CLOCK = "the review wall clock ran out"
     TOOL_GAP = "a tool call timed out, was unavailable or hit a session limit"
+    # The timeout policy's lens-scoped half (issue #940, Brandon's Dec 1
+    # decision): a lens command -- run_tests, mutate, any tool outside
+    # the noted set -- that ran past its own clock invalidates only that
+    # lens's verdict. Distinct from TOOL_GAP, whose unavailability and
+    # session-limit readings stay fail-closed; and from the runner
+    # lifecycle's timeouts, which are never a cause here at all -- they
+    # fail the runner, and the review wall clock ends the review.
+    COMMAND_TIMEOUT = "a lens command timed out"
     NO_SOURCE_READ = "no findings, and no diff page or changed file was read"
     FILES_UNREAD = "a changed file's diff was not read in full"
 
@@ -153,6 +161,11 @@ _RETRYABLE_ATTESTATIONS = _FAILED_ATTESTATIONS
 _RETRYABLE = frozenset(
     {Cause.UNPARSED, Cause.QUOTES_FAILED, Cause.ABANDONED, Cause.TRANSPORT_ERROR}
 )
+# The lens-scoped timeouts (issue #940, Brandon's Dec 1 decision): a
+# timeout whose impact is one lens's own work -- a command the lens ran,
+# or the lens's wall clock. The review wall clock is not here: it ends
+# the review, which is impact on everything.
+_TIMEOUT_CAUSES = frozenset({Cause.COMMAND_TIMEOUT, Cause.LENS_CLOCK})
 
 
 # --------------------------------------------------------------- outcomes
@@ -225,6 +238,14 @@ class AttemptOutcome:
     # whole truth about the note (round 1 of #867). Empty on a ledger
     # line from before the field existed.
     noted_tools: tuple[str, ...] = ()
+    # The lens-scoped timeouts' tools (issue #940, Brandon's Dec 1
+    # decision): the lens commands -- run_tests, mutate, any tool outside
+    # the noted set -- that ran past their own clock. The draft renders
+    # exactly this tuple, the way it renders `noted_tools`, so the ledger
+    # carries the attestation's whole truth about the timeout. Empty when
+    # no command timed out, and on a ledger line from before the field
+    # existed.
+    timed_out_tools: tuple[str, ...] = ()
     # The re-assessment's recorded references (D73), on a `#reassess` key's
     # outcome only: `withdrawn` is each `(prior label, stated reason)` the
     # reply withdrew, and `revises` each `(finding index from 1, prior
@@ -253,6 +274,18 @@ class AttemptOutcome:
         return bool(
             self.attestation in _RETRYABLE_ATTESTATIONS or self.causes & _RETRYABLE
         )
+
+    @property
+    def timeout_partial(self) -> bool:
+        """A partial attempt held by lens-scoped timeouts alone (#940,
+        Brandon's Dec 1 decision): a timed-out lens command or the lens's
+        own wall clock. The attempt's verdict is not trusted -- the state
+        stays PARTIAL -- but the impact is the lens's own, so the
+        review-wide gate may cover the lens when another lens ran clean.
+        A failed attestation, or any cause beside the timeouts (an
+        unavailable tool, unread files, an unparsed reply), is a real gap
+        this never covers; a clean attempt is not a partial at all."""
+        return self.state is LensState.PARTIAL and self.causes <= _TIMEOUT_CAUSES
 
 
 ABANDONED = AttemptOutcome(Attestation.UNRECORDED, frozenset({Cause.ABANDONED}))
@@ -491,6 +524,7 @@ def _outcome_json(
         "dropped": [scrub(note) for note in outcome.dropped],
         "nudges": [scrub(nudge) for nudge in outcome.nudges],
         "noted_tools": [scrub(name) for name in outcome.noted_tools],
+        "timed_out_tools": [scrub(name) for name in outcome.timed_out_tools],
         "diff_prefix": scrub(outcome.diff_prefix),
         "withdrawn": [
             [scrub(prior), scrub(reason)] for prior, reason in outcome.withdrawn
@@ -554,6 +588,11 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         isinstance(name, str) and name for name in noted_tools
     ):
         raise TypeError("noted_tools must be a list of non-empty strings")
+    timed_out_tools = data.get("timed_out_tools", [])
+    if not isinstance(timed_out_tools, list) or not all(
+        isinstance(name, str) and name for name in timed_out_tools
+    ):
+        raise TypeError("timed_out_tools must be a list of non-empty strings")
     diff_prefix = data.get("diff_prefix", "")
     if not isinstance(diff_prefix, str):
         raise TypeError("diff_prefix must be a string")
@@ -573,6 +612,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         tuple(nudges),
         diff_prefix,
         tuple(noted_tools),
+        tuple(timed_out_tools),
         _withdrawn_from(data.get("withdrawn", ())),
         _revises_from(data.get("revises", ())),
     )

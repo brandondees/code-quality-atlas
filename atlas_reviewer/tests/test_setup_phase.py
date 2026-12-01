@@ -276,6 +276,23 @@ def test_a_failing_setup_command_fails_the_run_and_still_destroys():
     assert api.live_names() == ()
 
 
+def test_a_timed_out_setup_command_fails_the_run_and_still_destroys():
+    """The timeout policy's runner-lifecycle half (issue #940, Brandon's
+    Dec 1 decision): a setup command the guest's own `timeout -k` bound
+    killed -- exit 124 -- fails the run closed. A setup timeout impacts
+    every lens on that runner, so unlike a lens command's timeout it is
+    never a lens-scoped partial: the run ends FAILED and the review's
+    coverage stays incomplete."""
+    api = FakeSprites(
+        rules=(ExecRule("atlas-setup-ran", "Terminated", 124),) + DENY_EGRESS
+    )
+    report = run_setup(api, SetupSpec((SETUP_ECHO,)))
+    assert report.status is RunnerStatus.FAILED
+    assert "setup command 1 failed (exit 124)" in report.note
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+
+
 def test_a_missing_interpreter_for_the_setup_phase_fails_the_run():
     api = FakeSprites(rules=DENY_EGRESS, pythons=())
     report = run_setup(api, SetupSpec((("{python}", "--version"),)))

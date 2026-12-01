@@ -3502,7 +3502,11 @@ def test_an_inconclusive_mutant_is_a_tool_gap_and_never_a_survivor(tmp_path):
     assert Cause.TOOL_GAP in outcome.causes
 
 
-def test_a_timed_out_run_is_a_gap_and_not_a_counted_run(tmp_path):
+def test_a_timed_out_run_is_lens_scoped_and_not_a_counted_run(tmp_path):
+    """The run-counting half is D80's and stays: a timed-out run is not
+    an executed one (`test_runs` 0). The cause half is #940's: the
+    timeout holds the lens partial on the lens-scoped COMMAND_TIMEOUT,
+    not the availability TOOL_GAP."""
     from atlas_reviewer.bridge import DEFAULT_LIMITS, ToolLimits
 
     slow = b"import time\n\ndef test_slow():\n    time.sleep(10)\n"
@@ -3527,7 +3531,9 @@ def test_a_timed_out_run_is_a_gap_and_not_a_counted_run(tmp_path):
         tool_limits={**DEFAULT_LIMITS, "run_tests": ToolLimits(16 * 1024, 1)},
     )  # fmt: skip
     assert outcome.test_runs == 0
-    assert Cause.TOOL_GAP in outcome.causes
+    assert Cause.COMMAND_TIMEOUT in outcome.causes
+    assert Cause.TOOL_GAP not in outcome.causes
+    assert outcome.timed_out_tools == ("run_tests",)
 
 
 def test_a_failing_suite_still_counts_as_a_run_and_not_a_gap(tmp_path):
@@ -4124,16 +4130,23 @@ def test_the_draft_renders_exactly_what_the_loop_counted(tmp_path):
 SLEEPING_SUITE = b"import time\n\n\ndef test_two_values():\n    time.sleep(30)\n"
 
 
-def test_a_run_tests_timeout_is_still_a_gap(tmp_path):
-    """Real unavailability stays fail-closed: the run tools' clock bounds
-    the suite the verdicts are read from, so its timeout is an execution
-    gap that holds the review at COMMENT -- the policy names only the
-    guarded execs. The suite genuinely runs past the tool's own clock
-    (the sleep rides inside the guarded exec, as in the sibling tests;
-    the interpreter is staged, so the call reaches the timeout machinery
-    instead of the pre-exec refusal -- round 1 of the fix review: the
-    first cut pinned the refusal, and a mutant noting every timeout
-    passed the file)."""
+def test_a_run_tests_timeout_holds_only_its_lens_partial(tmp_path):
+    """The timeout policy's lens-scoped half (issue #940, Brandon's Dec 1
+    decision): a lens command -- run_tests here, mutate and any other
+    non-noted tool by the same branch -- that ran past its own clock
+    invalidates only what it impacted. The lens stays PARTIAL, on the
+    lens-scoped COMMAND_TIMEOUT cause -- never the availability TOOL_GAP,
+    which stays for the genuinely unavailable and session-limited -- and
+    the timed-out command is named on the outcome the draft renders. The
+    review-wide gate this cause feeds is pinned at the coordinator level
+    (`test_a_timed_out_command_partial_with_a_clean_sibling_cannot_hold_
+    the_review`): with a clean sibling and every changed file read, the
+    lens's timeout no longer holds the review at COMMENT. The suite
+    genuinely runs past the tool's own clock (the sleep rides inside the
+    guarded exec, as in the sibling tests; the interpreter is staged, so
+    the call reaches the timeout machinery instead of the pre-exec
+    refusal -- round 1 of the fix review: the first cut pinned the
+    refusal, and a mutant noting every timeout passed the file)."""
     from atlas_reviewer.bridge import DEFAULT_LIMITS, ToolLimits
 
     source, the_job = exec_source(CALC_ROUND, test_file=SLEEPING_SUITE)
@@ -4147,14 +4160,27 @@ def test_a_run_tests_timeout_is_still_a_gap(tmp_path):
         the_job=the_job, source=source, pytest_candidates=(sys.executable,),
     )  # fmt: skip
     assert outcome.state is LensState.PARTIAL
-    assert Cause.TOOL_GAP in outcome.causes
+    assert Cause.COMMAND_TIMEOUT in outcome.causes
+    assert Cause.TOOL_GAP not in outcome.causes
     assert outcome.noted_tools == ()
+    assert outcome.timed_out_tools == ("run_tests",)
     # It was a timeout, not the pre-exec refusal the first cut pinned:
     # the tool ran and was killed by its own clock.
     (run_tests,) = [tool for tool in outcome.tools if tool.tool == "run_tests"]
     # The loop's ToolUse records the status NAME; the enum's value names
     # the same state.
     assert run_tests.status == Status.TIMED_OUT.name
+    # The draft names the timed-out command on the lens line, rendered
+    # from the outcome's own tuple -- one source of truth, as with
+    # `noted_tools`.
+    from atlas_reviewer.coordinator import LensResult, render_draft, synthesize
+
+    draft = render_draft(
+        synthesize([LensResult(LENS, 1, DIGEST, outcome, attempts=1)]),
+        Redactor(),
+    )
+    line = next(line for line in draft.splitlines() if line.startswith(f"- L1 {LENS}:"))
+    assert "run_tests timed out (the lens stayed partial)" in line
 
 
 def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():

@@ -1564,9 +1564,9 @@ GAP_STATUSES = frozenset(
 )
 # The tools whose own timeout is the cost of exploring (Brandon's Nov 26
 # decision): a model-chosen bash command or probe that ran past its
-# clock is noted in the draft, never a partial-lens cause. The run
-# tools' timeout stays a gap -- their clock bounds the suite the
-# verdicts are read from.
+# clock is noted in the draft, never a partial-lens cause. A timeout on
+# any other tool is the policy's lens-scoped half (issue #940): the lens
+# stays partial, and the review-wide gate reads the cause.
 NOTED_TIMEOUT_TOOLS = frozenset({"bash", "run_probe"})
 
 
@@ -1655,6 +1655,12 @@ class _Progress:
     # collection is the attestation's whole truth about it (round 1 of
     # #867: a recounted copy in the renderer diverged from the ledger).
     noted_tools: list[str] = field(default_factory=list)
+    # The lens-scoped timeouts' tools (issue #940, Brandon's Dec 1
+    # decision): the lens commands -- run_tests, mutate, any tool outside
+    # the noted set -- that ran past their own clock this attempt. The
+    # names ride the outcome the way `noted_tools` do: the draft renders
+    # exactly this tuple, never a recount of the tool log.
+    timed_out_tools: list[str] = field(default_factory=list)
     unread_nudged: bool = False
     stall_nudged: bool = False
     # The no-progress detector's window (D58, D66): consecutive turns that
@@ -1787,6 +1793,7 @@ class _Progress:
                 limit_hit=limit_hit,
                 nudges=tuple(self.nudges),
                 noted_tools=tuple(self.noted_tools),
+                timed_out_tools=tuple(self.timed_out_tools),
             )
         best = held if held is not None and held.findings else self.finding_hold
         if best is not None and best.findings:
@@ -1809,6 +1816,7 @@ class _Progress:
                 limit_hit=limit_hit,
                 nudges=tuple(self.nudges),
                 noted_tools=tuple(self.noted_tools),
+                timed_out_tools=tuple(self.timed_out_tools),
             )
         return AttemptOutcome(
             Attestation.UNACKNOWLEDGED,
@@ -1823,6 +1831,7 @@ class _Progress:
             limit_hit=limit_hit,
             nudges=tuple(self.nudges),
             noted_tools=tuple(self.noted_tools),
+            timed_out_tools=tuple(self.timed_out_tools),
             diff_prefix=self.prefix_note,
         )
 
@@ -2964,9 +2973,24 @@ def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
             # (the next call can be shorter), the lens's coverage is
             # unchanged, and the attempt is noted in the draft instead
             # of held partial. Genuine unavailability -- every other
-            # status, and a timeout on the run tools, whose whole-suite
-            # clock is the review's own budget -- stays fail-closed.
+            # status -- stays fail-closed; a timeout on the run tools is
+            # the policy's lens-scoped half, the branch below (#940).
             p.noted_tools.append(result.tool)
+        elif result.status is Status.TIMED_OUT:
+            # The timeout policy's lens-scoped half (issue #940,
+            # Brandon's Dec 1 decision): a lens command -- run_tests,
+            # mutate, any tool outside the noted set -- that ran past its
+            # own clock invalidates only what it impacted. The lens's own
+            # verdict does not stand, so the attempt is held partial on
+            # COMMAND_TIMEOUT -- never the availability TOOL_GAP, which
+            # stays for the genuinely unavailable and session-limited --
+            # and the timed-out command is named. The review-wide gate
+            # covers the lens when another lens ran clean (the
+            # coordinator's `_uncovered_lens`); the review wall clock and
+            # the runner lifecycle are not this branch's -- they fail the
+            # review.
+            p.causes.add(Cause.COMMAND_TIMEOUT)
+            p.timed_out_tools.append(result.tool)
         else:
             p.causes.add(Cause.TOOL_GAP)
     if result.outcome is MutantOutcome.INCONCLUSIVE:
@@ -3372,6 +3396,7 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
             mutants_survived=p.mutants_survived,
             nudges=tuple(p.nudges),
             noted_tools=tuple(p.noted_tools),
+            timed_out_tools=tuple(p.timed_out_tools),
             diff_prefix=p.prefix_note,
             **kw,
         )
