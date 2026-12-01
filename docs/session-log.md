@@ -7202,24 +7202,21 @@ App's permissions allow it, comments either way." The check run at the
 reviewed head is preferred: `in_progress` at the ack, one completed run
 at the terminal state — `success` when the COMMENT review posts,
 `neutral` for a refusal or a superseded head, `failure` for a deadline,
-a comment that never landed, or an internal error — found by name and
-App at the head before it is
-created, so a retry or a redelivered webhook updates the same run. The
-App's documented grant (`deploy-service.md`) names `pull_requests: write`
-as the only write, so `checks: write` is not known to be granted; the
-token is minted for it anyway at the first status update, and a mint
-refusal answered with a non-rate-limited 401/403/404, a minted token
-without the write, or a non-rate-limited 401/403/404 on the check-run
-endpoints degrades the publisher to the comment path for the rest of the
-process, named once on
-the telemetry — a rate-limited 403, a server-side mint error, an
-unreadable mint response and a transport failure are that update's
-error, and the next update retries the tier — granting the permission is
-what keeps the check-run path up from the next restart, and the runbook
-now says so. The comment path
-is the surface the documented grant already serves, the same COMMENT-event
-shape D92's error post established: one status review per head, body a
-fixed header plus the phase's sentence plus the
+a comment that never landed, or an internal error — found by name and App at
+the head before it is created, so a retry or a redelivered webhook updates the
+same run. The App's documented grant (`deploy-service.md`) names
+`pull_requests: write` as the only write, so `checks: write` is not known to be
+granted; the token is minted for it anyway at the first status update, and a
+mint refusal answered with a non-rate-limited 401/403/404, a minted token
+without the write, or a non-rate-limited 401/403/404 on the check-run endpoints
+degrades the publisher to the comment path for the rest of the process, named
+once on the telemetry — a rate-limited 403, a server-side mint error, an
+unreadable mint response and a transport failure are that update's error, and
+the next update retries the tier — granting the permission is what keeps the
+check-run path up from the next restart, and the runbook now says so. The
+comment path is the surface the documented grant already serves, the same
+COMMENT-event shape D92's error post established: one status review per
+head, body a fixed header plus the phase's sentence plus the
 `<!-- atlas-service-status: repo#pr#sha -->` marker, updated in place
 through the update-a-review endpoint; an update GitHub refuses falls back
 to one further review carrying the `final` marker, so a refusal is
