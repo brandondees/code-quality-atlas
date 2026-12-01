@@ -22,10 +22,13 @@ the same run instead of creating a second one. Creating or updating one
 needs the App's ``checks: write`` permission, which the deployed App's
 documented grant does not name (`deploy-service.md` records
 ``pull_requests: write`` as the only write and reads on the rest): the
-token is minted for it anyway, and a mint refusal, a 401, a 403 or a 404
-on the check-run endpoints degrades this publisher to the comment path for
-the rest of the process -- granting ``checks: write`` on the App is what
-would keep the check-run path up after a restart.
+token is minted for it anyway, and a capability-shaped refusal -- a mint
+GitHub answers with a 401, a 403 or a 404, a minted token that comes back
+without the write, or a 401, a 403 or a 404 on the check-run endpoints --
+degrades this publisher to the comment path for the rest of the process,
+while a transport failure or a server-side mint error is that update's
+error and the next update retries the tier. Granting ``checks: write`` on
+the App is what would keep the check-run path up after a restart.
 
 **One status review** per head as the comment path -- the surface the
 posting token's documented ``pull_requests: write`` already serves, the
@@ -75,10 +78,16 @@ from atlas_reviewer.github_auth import (
     STATUS_CHECK_PERMISSIONS,
     STATUS_CHECK_WRITABLE,
     AppInstallationTokens,
+    MintError,
     normalize_pem_key,
 )
 from atlas_reviewer.http import HttpResponse, Transport
-from atlas_reviewer.ports import BoundaryError, Clock, TokenSource
+from atlas_reviewer.ports import (
+    BoundaryError,
+    Clock,
+    TokenSource,
+    TransportError,
+)
 
 API_URL = "https://api.github.com"
 _JSON = "application/vnd.github+json"
@@ -210,7 +219,16 @@ def phase_for_error(error: str) -> tuple[str, str]:
 
 
 def conclusion_for(phase: str) -> str:
-    """The completed check run's conclusion for one phase."""
+    """The completed check run's conclusion for one phase.
+
+    ``failure`` is deliberate for the failed phase, and it is the
+    service's own failure -- a deadline or an internal error -- never a
+    judgment of the pull request, which the summary says in the same
+    breath. The refusal phases conclude ``neutral`` for exactly that
+    reason: the code was not judged. A repository that marks this check
+    required would turn the service's own failures into merge blockers;
+    the check is an advisory status, and the review's verdict lives in
+    the COMMENT review the status announces."""
     if phase == COMPLETED:
         return "success"
     if phase == FAILED:
@@ -424,11 +442,13 @@ class StatusPublisher:
         # `covered_by_post` governs the comment path whatever state the
         # check tier is in -- a tier that degraded this update or an
         # earlier one does not resurrect the conversation entry the
-        # caller says is already there.
+        # caller says is already there. A check write that failed this
+        # update sends every phase to the comment path, the
+        # acknowledgement included: an ack that exists nowhere is the
+        # visibility the issue asks for, and a terminal update heals the
+        # gap a transient STARTED failure left.
         review_needed = not covered_by_post and (
-            phase == COMPLETED
-            or not self._checks
-            or (phase in {REFUSED, FAILED, SUPERSEDED} and not check_done)
+            not self._checks or not check_done or phase == COMPLETED
         )
         if review_needed:
             error = self._publish_review(event, phase, reason)
@@ -441,8 +461,9 @@ class StatusPublisher:
     def _checks_source(self) -> AppInstallationTokens:
         """The ``checks: write`` token source, minted on first use. A mint
         this publisher cannot get -- the App does not grant the
-        permission -- raises from `token()`; `publish` catches it and
-        degrades to the comment path."""
+        permission -- raises from `token()`; `publish` degrades to the
+        comment path only on the capability-shaped refusal, and retries a
+        transient one on the next update."""
         if self._checks_tokens is None:
             self._checks_tokens = AppInstallationTokens(
                 self._transport,
@@ -458,11 +479,32 @@ class StatusPublisher:
 
     def _publish_check(self, event: PrEvent, phase: str, reason: str) -> str:
         """The check run's create or update, or the error that kept it
-        from landing. A mint refusal or a 401/403/404 on the check-run
-        endpoints sets the capability flag the caller degrades on."""
+        from landing. Only a capability-shaped refusal -- GitHub refusing
+        the mint with 403/404, or the minted token coming back without
+        the write -- sets the capability flag the caller degrades on; a
+        transport failure or a server-side mint error is this update's
+        error, and the next update retries the tier."""
         try:
             token = self._checks_source().token()
+        except MintError as exc:
+            # The mint's own HTTP result is the capability verdict: a 403
+            # or 404 is GitHub refusing the permission, anything else is
+            # GitHub having a moment.
+            if exc.response.status in _CAPABILITY_REFUSALS:
+                self._capability_error = True
+                return f"the checks token could not be minted ({exc})"
+            return (
+                f"the checks token could not be minted with HTTP {exc.response.status}"
+            )
+        except TransportError as exc:
+            # A network-shaped failure heals on its own; degrading here
+            # would latch one blip over a long-lived process's remaining
+            # reviews.
+            return f"the checks token could not be minted ({type(exc).__name__})"
         except BoundaryError as exc:
+            # The mint succeeded but the token is unusable for this tier
+            # -- the granted-permission refusal above all -- or the App
+            # credentials themselves are wrong; neither heals by retrying.
             self._capability_error = True
             return f"the checks token could not be minted ({exc})"
         owner, name = event.repo.split("/", 1)
@@ -502,32 +544,48 @@ class StatusPublisher:
     def _find_check(self, base: str, sha: str, token: str) -> int | None:
         """The App's own check run at this head, by its fixed name, or
         None when there is none: a retry or a redelivered webhook updates
-        the run that is already there instead of creating a second."""
-        response = self._request(
-            "GET",
-            f"{base}/commits/{quote(sha, safe='')}/check-runs?per_page=100",
-            token,
-            None,
+        the run that is already there instead of creating a second. The
+        list is walked to its page cap, the way the status review's list
+        is: a head with more check runs than one page holds must not make
+        every update create a duplicate run, and a walk cut off at the
+        cap is an error, never a second create."""
+        page_url: str | None = (
+            f"{base}/commits/{quote(sha, safe='')}/check-runs?per_page=100"
         )
-        try:
-            data = json.loads(response.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise BoundaryError("the check-run list returned non-JSON") from exc
-        runs = data.get("check_runs") if isinstance(data, dict) else None
-        if not isinstance(runs, list):
-            raise BoundaryError("the check-run list has no check_runs array")
         app_id = int(self._app_id) if self._app_id.isdigit() else None
-        for run in runs:
-            if not isinstance(run, dict) or run.get("name") != CHECK_NAME:
-                continue
-            app = run.get("app")
-            run_app = app.get("id") if isinstance(app, dict) else None
-            if app_id is not None and run_app != app_id:
-                continue
-            check_id = run.get("id")
-            if isinstance(check_id, bool) or not isinstance(check_id, int):
-                raise BoundaryError("the check-run list holds an unusable id")
-            return check_id
+        pages = 0
+        while page_url is not None and pages < _MAX_STATUS_PAGES:
+            # The check-run list's response is bounded by construction --
+            # one page of runs without bodies -- so this is the one read
+            # the response cap serves; the status review's list carries
+            # whole review bodies and takes the transport's default.
+            response = self._request(
+                "GET", page_url, token, None, max_bytes=_MAX_LIST_BYTES
+            )
+            try:
+                data = json.loads(response.body)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise BoundaryError("the check-run list returned non-JSON") from exc
+            runs = data.get("check_runs") if isinstance(data, dict) else None
+            if not isinstance(runs, list):
+                raise BoundaryError("the check-run list has no check_runs array")
+            for run in runs:
+                if not isinstance(run, dict) or run.get("name") != CHECK_NAME:
+                    continue
+                app = run.get("app")
+                run_app = app.get("id") if isinstance(app, dict) else None
+                if app_id is not None and run_app != app_id:
+                    continue
+                check_id = run.get("id")
+                if isinstance(check_id, bool) or not isinstance(check_id, int):
+                    raise BoundaryError("the check-run list holds an unusable id")
+                return check_id
+            pages += 1
+            page_url = _next_page(self._api_url, page_url, response)
+        if page_url is not None:
+            raise BoundaryError(
+                "the check-run list was cut off before the search finished"
+            )
         return None
 
     # -- the comment tier --
@@ -641,10 +699,18 @@ class StatusPublisher:
         return None
 
     def _request(
-        self, method: str, url: str, token: str, payload: object
+        self,
+        method: str,
+        url: str,
+        token: str,
+        payload: object,
+        *,
+        max_bytes: int | None = None,
     ) -> HttpResponse:
         """One GitHub call; a non-2xx response raises, with its status as
-        data and its body never echoed."""
+        data and its body never echoed. `max_bytes` bounds only the reads
+        whose response is bounded by construction; everything else takes
+        the transport's default."""
         body = None if payload is None else json.dumps(payload).encode()
         headers = {
             "Authorization": f"Bearer {token}",
@@ -655,7 +721,7 @@ class StatusPublisher:
         if body is not None:
             headers["Content-Type"] = "application/json"
         response = self._transport.request(
-            method, url, headers, body, self._timeout_s, _MAX_LIST_BYTES
+            method, url, headers, body, self._timeout_s, max_bytes
         )
         if not 200 <= response.status < 300:
             raise _StatusHttpError(response.status)
@@ -709,7 +775,7 @@ def _next_page(api_url: str, url: str, response: HttpResponse) -> str | None:
 
     link = next_link(response.header("Link"))
     if link is not None and not link.startswith(f"{api_url.rstrip('/')}/"):
-        raise BoundaryError("refusing a status-review-list link off the API")
+        raise BoundaryError("refusing a status list link off the API")
     return link
 
 
@@ -731,6 +797,11 @@ def status_publisher_from_env(
     tier's token source is minted on first use and degrades the publisher
     to the comment path when the App does not grant ``checks: write``."""
     app_id = _required(env, "ATLAS_GITHUB_APP_ID")
+    if not app_id.isdigit():
+        # The check-run tier matches its own runs by the App's numeric id;
+        # a client id (`Iv1...`) would silently drop that match and adopt
+        # another App's run.
+        raise ValueError("ATLAS_GITHUB_APP_ID must be the App's numeric id")
     private_key = normalize_pem_key(_required(env, "ATLAS_GITHUB_APP_PRIVATE_KEY"))
     installation = _required(env, "ATLAS_GITHUB_INSTALLATION_ID")
     if (
