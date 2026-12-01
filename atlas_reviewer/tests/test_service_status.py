@@ -1716,11 +1716,22 @@ def test_exhausted_post_retries_fail_the_status_as_post_failed(tmp_path):
     def publisher(event, report):
         raise RuntimeError("the post endpoint timed out")
 
-    worker = _worker(board, runner, publisher=publisher, status=status, root=tmp_path)
+    # A clock the test advances past each attempt's backoff, so the
+    # worker's own retry loop drives the attempts -- no wait, no queue
+    # internals.
+    now = {"t": 1000.0}
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        publisher,
+        state_root=tmp_path,
+        now=lambda: now["t"],
+        status=status,
+    )
     assert worker.run_one() is True
-    job = board._jobs[0]
     for _ in range(MAX_POST_ATTEMPTS - 1):
-        job.retry_at = 0
+        now["t"] += 200.0  # past any backoff the retry schedule can pick
         worker._retry_post()
     assert status.updates == [
         (SHA_A, STARTED, "", False),
@@ -1741,7 +1752,6 @@ def test_a_post_retry_without_a_draft_fails_the_status_as_an_internal_error(
     job = board.claim()
     assert job is not None
     board.finish(job, JobState.POST_PENDING)
-    job.retry_at = 0
     status = RecordingStatus()
 
     def publisher(event, report):

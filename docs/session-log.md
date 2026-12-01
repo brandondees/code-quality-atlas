@@ -7252,7 +7252,7 @@ the tests drive the publisher through an HTTP fake and stub the checks
 mint at the class boundary; no model key, Sprite, Fly or live GitHub call
 was made.
 
-## 2026-12-01 — the status layer's own tokens reach the scrubber, and the status docs say what the code does
+## 2026-12-01 — the status layer's tokens reach the scrubber; the status docs match the code
 
 The atlas review of the status wiring PR (#918) and the review rounds on
 the docs PR (#919) left findings open when those merged; this entry

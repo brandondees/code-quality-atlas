@@ -364,9 +364,9 @@ never arrived:
   the review never ran — concludes a check run `neutral`; a deadline, a
   comment that never landed, or an internal error concludes it
   `failure`. A refused key's own error post (D92) already names its
-  cause on the pull request, so the status
-  adds no second conversation entry for it: it closes the check run and
-  leaves the conversation alone.
+  cause on the pull request, so the status adds no second conversation
+  entry for it: it closes the check run and leaves the conversation
+  alone.
 - **Completed.** When the COMMENT review posts, the check run concludes
   `success`, and the head's status review is updated in place to say the
   review finished — an update adds no conversation entry, so the
