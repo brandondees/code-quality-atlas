@@ -200,8 +200,7 @@ def test_the_coverage_lines_state_the_four_honest_facts():
     assert len(lines) == 4
     assert lines[0].startswith("Tools run: lint ruff check . exit 0 -- each in")
     assert (
-        (lines[1])
-        == "Not run: python3 -m pytest tests/ -q (the wall budget was spent)."
+        lines[1] == "Not run: python3 -m pytest tests/ -q (the wall budget was spent)."
     )
     assert "No deterministic coverage: type (configured, none ran)" in lines[2]
     # The changed `.md` file has no configured tool; the `.py` files do.

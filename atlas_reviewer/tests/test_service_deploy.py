@@ -312,7 +312,7 @@ def test_the_kill_timeout_covers_sprite_cleanup():
     from atlas_reviewer.sprites_api import SpritesClient
 
     window = inspect.signature(SpritesClient.__init__).parameters["timeout_s"].default
-    assert CLEANUP_BUDGET_S + window <= CLEANUP_WAIT_S
+    assert CLEANUP_WAIT_S >= CLEANUP_BUDGET_S + window
     assert (
         inspect.signature(Worker.stop).parameters["timeout"].default == CLEANUP_WAIT_S
     )

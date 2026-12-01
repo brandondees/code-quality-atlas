@@ -128,7 +128,7 @@ def test_the_derived_reservation_is_the_per_lens_budget_times_the_planned_lenses
     derived, record = derive_review_wide(AgenticLimits(), 12)
     assert derived.reservation_usd == Decimal("10.00") == record.reservation_usd
     assert record.ceiling == DEFAULT_REVIEW_CEILING_USD == Decimal("10.00")
-    assert Decimal(5) == DEFAULT_PER_LENS_USD
+    assert DEFAULT_PER_LENS_USD == Decimal(5)
 
 
 def test_a_two_lens_derivation_lands_exactly_on_the_ceiling():
@@ -881,7 +881,7 @@ def test_the_clamp_is_reported_from_the_value_it_bit_on():
 
 def test_the_operator_max_defaults_to_the_decided_twenty_five_dollars():
     assert operator_repo_ceiling_max({}) == Decimal("25.00")
-    assert Decimal("25.00") == DEFAULT_REPO_CEILING_MAX_USD
+    assert DEFAULT_REPO_CEILING_MAX_USD == Decimal("25.00")
 
 
 def test_the_operator_max_reads_the_operator_variable():
