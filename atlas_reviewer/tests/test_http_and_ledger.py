@@ -346,6 +346,15 @@ def close_length_server():
     srv.server_close()
 
 
+def test_a_close_length_body_over_the_cap_still_raises(close_length_server):
+    """The read that completes a `Connection: close` body closes the
+    connection in the same `read1` that returns its last byte, and the
+    response being over is not permission to hand back more than the cap:
+    a body past it still raises, whatever shape its end arrives in."""
+    with pytest.raises(BoundaryError, match="exceeded 10 bytes"):
+        _stream(close_length_server, StreamWindow(5.0), body=b"x" * 100, max_bytes=10)
+
+
 def test_a_close_length_response_ends_at_its_last_byte(close_length_server):
     """The live `[Errno 9] Bad file descriptor` on the exec POST (2026-12-01
     probe): a `Connection: close` response closes the connection as its
