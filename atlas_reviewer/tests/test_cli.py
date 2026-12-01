@@ -24,7 +24,11 @@ from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
 from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs
 from atlas_reviewer.ports import BoundaryError, NotFoundError, StreamTimeoutError
 from atlas_reviewer.rounds import RoundLog, RoundRecord
-from atlas_reviewer.runner import EGRESS_TAG, event_runner_name
+from atlas_reviewer.runner import (
+    EGRESS_SETTLE_ATTEMPTS,
+    EGRESS_TAG,
+    event_runner_name,
+)
 
 from .helpers import FIXTURE, HEAD, SOURCE_TARBALL, FakeClock, fake_token
 
@@ -935,7 +939,12 @@ def test_probe_runner_reports_tool_availability_and_destroys(tmp_path):
     assert api.live_names() == ()
 
 
-def test_probe_runner_exits_nonzero_when_the_runner_can_connect_out(tmp_path):
+def test_probe_runner_exits_nonzero_when_the_runner_can_connect_out(
+    tmp_path, monkeypatch
+):
+    waits: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits.append)
+
     class OpenEgress(FakeSprites):
         def _answer(self, script, stdin):
             if EGRESS_TAG in script:
@@ -952,6 +961,9 @@ def test_probe_runner_exits_nonzero_when_the_runner_can_connect_out(tmp_path):
     assert "outbound connection: OPEN: 1.1.1.1:443 CONNECTED" in out.getvalue()
     assert "probe: FAILED" in out.getvalue()
     assert api.live_names() == ()
+    # The open verdict was settled over with the bounded rechecks first
+    # (issue #913), and still open is what failed the probe.
+    assert len(waits) == EGRESS_SETTLE_ATTEMPTS
 
 
 def test_probe_runner_exits_nonzero_when_the_stdin_check_mismatches(tmp_path):

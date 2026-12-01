@@ -29,6 +29,8 @@ from atlas_reviewer.runner import (
     CLEANUP_BUDGET_S,
     CREATE_RETRY_AFTER_CAP_S,
     DEFAULT_CREATE_RETRIES,
+    EGRESS_SETTLE_ATTEMPTS,
+    EGRESS_SETTLE_S,
     FIRST_FRAME_BUDGET_S,
     PROBE_BUDGET_S,
     PROBE_TAG,
@@ -1346,6 +1348,94 @@ def test_every_outcome_python_names_after_trying_counts_as_no_connection(
 )
 def test_the_probe_never_reports_egress_blocked_without_evidence(rule, expected):
     assert _probe_with(rule).egress_check == expected
+
+
+def test_an_open_egress_verdict_is_rechecked_before_it_is_believed():
+    """Issue #913: under several concurrent Sprites the behavioral check
+    raced the deny-all policy's propagation -- `OPEN` on the IP literal
+    while the read-back said deny-all -- so an `OPEN` verdict is settled
+    over with bounded rechecks and only a still-open last one is
+    returned; a closed recheck's verdict is the one the probe reports."""
+    checks: list[str] = []
+
+    class SettlesShut(FakeSprites):
+        def _answer(self, script, stdin):
+            if "atlas-egress" in script:
+                checks.append(script)
+                if len(checks) == 1:
+                    return (
+                        "atlas-egress:1.1.1.1:443:tried:connected:0\n"
+                        "atlas-egress:example.com:443:tried:refused:0"
+                    ), 0
+                return (
+                    "atlas-egress:1.1.1.1:443:tried:refused:0\n"
+                    "atlas-egress:example.com:443:tried:timeout:0"
+                ), 0
+            return super()._answer(script, stdin)
+
+    outcome = _probe_with(api_cls=SettlesShut)
+    assert outcome.egress_check == (
+        "no outbound connection: 1.1.1.1:443 no connection (refused); "
+        "example.com:443 no connection (timed out)"
+    )
+    assert len(checks) == 2
+
+
+def test_an_open_egress_verdict_is_rechecked_bounded_times(monkeypatch):
+    checks: list[str] = []
+    waits: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits.append)
+
+    class StaysOpen(FakeSprites):
+        def _answer(self, script, stdin):
+            if "atlas-egress" in script:
+                checks.append(script)
+            return super()._answer(script, stdin)
+
+    api = StaysOpen(
+        rules=(
+            _egress_answer(
+                "atlas-egress:1.1.1.1:443:tried:connected:0",
+                "atlas-egress:example.com:443:tried:refused:0",
+            ),
+        )
+    )
+    outcome = probe_runner(
+        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
+    )
+    assert outcome.egress_check == (
+        "OPEN: 1.1.1.1:443 CONNECTED; example.com:443 no connection (refused)"
+    )
+    assert len(checks) == 1 + EGRESS_SETTLE_ATTEMPTS
+    assert waits == [EGRESS_SETTLE_S] * EGRESS_SETTLE_ATTEMPTS
+
+
+def test_the_egress_rechecks_stay_inside_the_run_deadline():
+    """A deadline the first `OPEN` check leaves none of stops the recheck
+    at the deadline, not past it: the run ends deadline-exceeded, never
+    waiting out the settle schedule after the wall is spent."""
+    clock = FakeClock()
+
+    class OpenOverruns(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            raw = super().exec(name, argv, stdin, timeout_s, first_byte_s)
+            if "atlas-egress" in argv[-1]:
+                _overrun(clock, False)
+            return raw
+
+    api = OpenOverruns(
+        rules=(
+            _egress_answer(
+                "atlas-egress:1.1.1.1:443:tried:connected:0",
+                "atlas-egress:example.com:443:tried:refused:0",
+            ),
+        )
+    )
+    outcome = probe_runner(
+        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=clock
+    )
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert api.live_names() == ()
 
 
 def test_an_egress_check_transport_failure_is_unverified_not_fatal():

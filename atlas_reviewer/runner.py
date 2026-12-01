@@ -151,6 +151,12 @@ GUEST_TAIL_CHARS = 300
 EGRESS_TAG = "atlas-egress"
 EGRESS_TARGETS = ("1.1.1.1:443", "example.com:443")
 EGRESS_BOUND_S = 8
+# The deny-all flip's settle-and-recheck (issue #913): an `OPEN` behavioral
+# verdict right after the flip can be the policy still propagating to the
+# guest, so it is re-checked this many times with this wait between
+# rechecks, all inside the run's deadline, before it is believed.
+EGRESS_SETTLE_ATTEMPTS = 4
+EGRESS_SETTLE_S = 2.0
 _EGRESS_RE = re.compile(
     re.escape(EGRESS_TAG)
     + r":([A-Za-z0-9.-]+:\d+):(?:untested|tried:([a-z0-9-]*):(\d+))"
@@ -1142,7 +1148,34 @@ def egress_verdict(code: int | None, text: str, targets: tuple[str, ...]) -> str
 def _egress_check(run: _Run) -> str:
     """Behavioural evidence for deny-all, next to the policy read-back:
     the read-back shows what the control plane stored, this shows whether
-    the guest could connect out to an IP literal and a hostname."""
+    the guest could connect out to an IP literal and a hostname.
+
+    An `OPEN` verdict right after the flip is re-checked on a bounded
+    settle schedule (issue #913): under several concurrent Sprites the
+    check raced the policy's enforcement -- `OPEN` on the IP literal
+    while the read-back said deny-all -- and the lag, not the policy, was
+    what failed. Each recheck waits `EGRESS_SETTLE_S`, inside the run's
+    deadline, and only a still-`OPEN` last verdict comes back as one; a
+    lens never runs with egress open."""
+    verdict = _egress_once(run)
+    for attempt in range(EGRESS_SETTLE_ATTEMPTS):
+        if not verdict.startswith("OPEN"):
+            return verdict
+        run.deadline.check("egress recheck")
+        _sleep(min(EGRESS_SETTLE_S, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check("egress recheck")
+        verdict = _egress_once(run)
+        run.telemetry.record(
+            "egress",
+            "settle recheck",
+            {"attempt": attempt + 1, "verdict": verdict},
+            status=ERROR,
+            error=f"the deny-all flip's behavioral check still read: {verdict}",
+        )  # fmt: skip
+    return verdict
+
+
+def _egress_once(run: _Run) -> str:
     try:
         code, text = _exec(
             run,
