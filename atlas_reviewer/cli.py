@@ -223,6 +223,7 @@ from atlas_reviewer.runner import (
     SETUP_FILE_MAX_BYTES,
     TRIVIAL_TOOL,
     Diagnostic,
+    ProbeOutcome,
     RunnerJob,
     SetupSpec,
     Swept,
@@ -230,6 +231,7 @@ from atlas_reviewer.runner import (
     ToolRan,
     ToolResult,
     event_runner_name,
+    probe_concurrently,
     probe_runner,
     run_disposable,
     runner_name,
@@ -1947,21 +1949,33 @@ def _cmd_probe(args: argparse.Namespace, run: _Run) -> int:
     return EXIT_OK if usable else EXIT_BOUNDARY
 
 
-def _probe_protocol(
-    args: argparse.Namespace, run: _Run, out: TextIO, telemetry: Telemetry
-) -> bool:
-    env = run.env
-    clock: Clock = SystemClock()
-    outcome = probe_runner(
-        args.sprites_factory(env),
-        FileLedger(_state_dir(args, env) / "runners.ledger"),
-        DEFAULT_TOOLS,
-        name=runner_name(clock),
-        deadline_s=args.deadline_seconds,
-        clock=clock,
-        telemetry=telemetry,
-        first_frame_s=args.first_frame_seconds,
+PROBE_CONCURRENCY = 3
+PROBE_CONCURRENCY_MAX = 16
+
+
+def _probe_concurrency(args: argparse.Namespace) -> int:
+    count = args.concurrency
+    if not 1 <= count <= PROBE_CONCURRENCY_MAX:
+        raise UsageError(
+            f"--concurrency must be between 1 and {PROBE_CONCURRENCY_MAX}, got {count}"
+        )
+    return count
+
+
+def _probe_outcome_usable(outcome: ProbeOutcome) -> bool:
+    return (
+        outcome.report.status is RunnerStatus.COMPLETED
+        and outcome.stdin_check.startswith("ok:")
+        and outcome.upload_check.startswith("ok:")
+        and not outcome.egress_check.startswith("OPEN")
     )
+
+
+def _write_probe_outcome(
+    outcome: ProbeOutcome, out: TextIO, header: str | None
+) -> None:
+    if header is not None:
+        out.write(f"== {header} ==\n")
     _write_report(outcome.report, out)
     out.writelines(
         f"tool {b}: {'present' if ok else 'ABSENT'}\n"
@@ -1971,12 +1985,46 @@ def _probe_protocol(
     out.write(f"stdin round-trip: {outcome.stdin_check}\n")
     out.write(f"upload round-trip: {outcome.upload_check}\n")
     out.write(f"outbound connection: {outcome.egress_check}\n")
-    return (
-        outcome.report.status is RunnerStatus.COMPLETED
-        and outcome.stdin_check.startswith("ok:")
-        and outcome.upload_check.startswith("ok:")
-        and not outcome.egress_check.startswith("OPEN")
+
+
+def _probe_protocol(
+    args: argparse.Namespace, run: _Run, out: TextIO, telemetry: Telemetry
+) -> bool:
+    env = run.env
+    clock: Clock = SystemClock()
+    ledger = FileLedger(_state_dir(args, env) / "runners.ledger")
+    concurrency = _probe_concurrency(args)
+    names = [runner_name(clock) for _ in range(concurrency)]
+    if len(set(names)) != len(names):
+        raise UsageError("the concurrent probes' runner names collided; rerun")
+    if concurrency == 1:
+        outcome = probe_runner(
+            args.sprites_factory(env),
+            ledger,
+            DEFAULT_TOOLS,
+            name=names[0],
+            deadline_s=args.deadline_seconds,
+            clock=clock,
+            telemetry=telemetry,
+            first_frame_s=args.first_frame_seconds,
+        )
+        _write_probe_outcome(outcome, out, None)
+        return _probe_outcome_usable(outcome)
+    outcomes = probe_concurrently(
+        args.sprites_factory(env),
+        ledger,
+        DEFAULT_TOOLS,
+        names=names,
+        deadline_s=args.deadline_seconds,
+        clock=clock,
+        telemetry=telemetry,
+        first_frame_s=args.first_frame_seconds,
     )
+    usable = True
+    for index, (name, outcome) in enumerate(zip(names, outcomes, strict=True), start=1):
+        _write_probe_outcome(outcome, out, f"probe {index} of {len(names)}: {name}")
+        usable = _probe_outcome_usable(outcome) and usable
+    return usable
 
 
 def _probe_review_sequence(
@@ -2339,6 +2387,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="live Sprites check without a model: protocol, or the review's exec sequence",
     )
     probe.add_argument("--deadline-seconds", type=_positive_seconds, default=120.0)
+    probe.add_argument(
+        "--concurrency",
+        type=int,
+        default=PROBE_CONCURRENCY,
+        help=(
+            "--sequence protocol: Sprites probed at once (issue #913: the "
+            f"failures it catches need several in flight; default {PROBE_CONCURRENCY}, "
+            f"at most {PROBE_CONCURRENCY_MAX})"
+        ),
+    )
     probe.add_argument(
         "--sequence",
         choices=tuple(_PROBE_SEQUENCES),

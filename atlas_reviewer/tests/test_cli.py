@@ -939,6 +939,38 @@ def test_probe_runner_reports_tool_availability_and_destroys(tmp_path):
     assert api.live_names() == ()
 
 
+def test_probe_runner_runs_concurrent_probes_and_destroys_every_sprite(tmp_path):
+    api = scripted_sprites({})
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "3"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_OK
+    text = out.getvalue()
+    assert text.count("== probe ") == 3
+    assert text.count("status: completed") == 3
+    assert text.count("cleanup: destroyed (verified absent)") == 3
+    assert text.count("upload round-trip: ok: uploaded 75200 and 200000 bytes") == 3
+    assert api.live_names() == ()
+
+
+def test_probe_runner_refuses_a_concurrency_outside_its_bounds(tmp_path):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "0"],
+        env={}, out=out, err=err, sprites_factory=lambda env: FakeSprites(),
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert "must be between 1 and 16" in err.getvalue()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "17"],
+        env={}, out=out, err=err, sprites_factory=lambda env: FakeSprites(),
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert "must be between 1 and 16" in err.getvalue()
+
+
 def test_probe_runner_exits_nonzero_when_the_runner_can_connect_out(
     tmp_path, monkeypatch
 ):
@@ -954,7 +986,7 @@ def test_probe_runner_exits_nonzero_when_the_runner_can_connect_out(
     api = OpenEgress()
     out = io.StringIO()
     code = cli.main(
-        ["--state-dir", str(tmp_path), "probe-runner"],
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "1"],
         env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
     )  # fmt: skip
     assert code == cli.EXIT_BOUNDARY
