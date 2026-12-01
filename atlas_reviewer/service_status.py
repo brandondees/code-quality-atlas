@@ -17,8 +17,8 @@ then one completed run with the conclusion the outcome maps to (``success``
 when the COMMENT review is posted, ``neutral`` for a refusal or a
 superseded head, ``failure`` for a deadline, a comment that never
 landed, or an internal error) and a short summary naming the reason
-class. The run is found by name and App at the
-head before it is created, so a retry or a redelivered webhook updates
+class. The run is found by name and App at the head before it is
+created, so a retry or a redelivered webhook updates
 the same run instead of creating a second one. Creating or updating one
 needs the App's ``checks: write`` permission, which the deployed App's
 documented grant does not name (`deploy-service.md` records
@@ -230,8 +230,8 @@ def conclusion_for(phase: str) -> str:
     service's own failure -- a deadline, a comment that never landed, or
     an internal error -- never a judgment of the pull request, which the
     summary says in the same breath. The refusal phases conclude
-    ``neutral`` for exactly that
-    reason: the code was not judged. A repository that marks this check
+    ``neutral`` for exactly that reason: the code was not judged. A
+    repository that marks this check
     required would turn the service's own failures into merge blockers;
     the check is an advisory status, and the review's verdict lives in
     the COMMENT review the status announces."""
