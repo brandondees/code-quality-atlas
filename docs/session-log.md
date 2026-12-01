@@ -7243,4 +7243,3 @@ cannot fail, block or crash a review. Offline throughout, per the brief:
 the tests drive the publisher through an HTTP fake and stub the checks
 mint at the class boundary; no model key, Sprite, Fly or live GitHub call
 was made.
-
