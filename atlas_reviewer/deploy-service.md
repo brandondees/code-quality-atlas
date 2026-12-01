@@ -132,9 +132,13 @@ The status layer (issue #910) runs on the same App credentials. Its
 preferred mechanism is a check run at the reviewed head, which needs
 `checks: write` — a permission the paragraph above does not grant, so the
 first status update mints a token asking for it and, when that mint is
-refused or the check-run endpoints answer 401, 403 or 404, the publisher
-degrades to its comment path for the rest of the process and names the
-degradation once on the telemetry. Granting `checks: write` on the App
+refused with a non-rate-limited 401, 403 or 404, when the minted token
+comes back without the write, or when the check-run endpoints answer a
+non-rate-limited 401, 403 or 404, the publisher degrades to its comment
+path for the rest of the process and names the degradation once on the
+telemetry; a rate-limited 403, a server-side mint error, an unreadable
+mint response and a transport failure are that update's error, and the
+next status update retries the tier. Granting `checks: write` on the App
 (and accepting it on the installation, the way the pull-requests change
 was accepted) keeps the check-run path up from the next service restart;
 no setting changes with it. The comment path needs nothing new: it is the
@@ -357,11 +361,12 @@ never arrived:
   token, the wall-clock deadline, a comment that never landed, or an
   internal error. The child's log text, the pull request's content and
   the model's output are never echoed into a status body. A refusal —
-  the review never ran — concludes a check run `neutral`; a deadline or
-  an internal error concludes it `failure`. A refused key's own error
-  post (D92) already names its cause on the pull request, so the status
-  adds no second conversation entry for it: it closes the check run and
-  leaves the conversation alone.
+  the review never ran — concludes a check run `neutral`; a deadline, a
+  comment that never landed, or an internal error concludes it
+  `failure`. A refused key's own error post (D92) already names its
+  cause on the pull request, so the status adds no second conversation
+  entry for it: it closes the check run and leaves the conversation
+  alone.
 - **Completed.** When the COMMENT review posts, the check run concludes
   `success`, and the head's status review is updated in place to say the
   review finished — an update adds no conversation entry, so the
