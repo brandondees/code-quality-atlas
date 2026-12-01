@@ -7162,7 +7162,14 @@ The round-2 advisory closed the mirror side: a deleted binary would
 have degraded those tests to skips in CI, so the guard now also asserts
 each binary tracked at HEAD and on disk — failing on the deletion,
 skipping (reason named) in the staged archive, where HEAD's tree does
-not track the binaries.
+not track the binaries. The r1 fix round corrected the discriminator
+itself: absent-from-HEAD alone cannot carry the skip, because a
+committed deletion produces the same probe result in a real checkout —
+the skip now rides the staged context's own marker (the tree is a work
+tree of a bare repository, `bridge_staging`'s `repo.git` behind the
+copy's `.git` gitdir file), and the committed-deletion shape is its own
+guard test: a scratch clone carrying `git rm` + commit must fail the
+pin naming the file, which the reverted discriminator provably does not.
 
 The regression guard is `tests/test_repo_tarball_archive_under_cap.py`:
 `git archive HEAD` must stay under `MAX_TARBALL_BYTES` (a future large
