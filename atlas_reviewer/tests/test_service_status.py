@@ -336,12 +336,48 @@ def test_a_superseded_head_with_a_status_review_is_updated():
     assert "newer push" in body
 
 
-def test_a_completed_status_posts_nothing_on_the_comment_path():
-    """The posted review is the completion; the status adds no second
-    conversation entry, and neither does a refusal the PR already shows."""
+def test_a_completed_status_updates_the_ack_in_place():
+    """The posted review is the completion's content, but the status
+    entry above it must not keep claiming a review is running: the ack is
+    updated in place -- no second conversation entry."""
+    github = GitHub()
+    publisher = _publisher(github)
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    body = json.loads(
+        next(body for method, _url, body in github.calls if method == "PUT")
+    )["body"]
+    assert "finished and its advisory COMMENT review" in body
+    assert status_marker_for(status_key(EVENT)) in body
+    assert len(_review_bodies(github, "POST")) == 1
+
+
+def test_a_completed_status_without_a_status_review_creates_none():
+    """A head the ack never reached gains no completion entry: the posted
+    review itself is what the conversation shows."""
     github = GitHub()
     publisher = _publisher(github)
     assert publisher.publish(EVENT, COMPLETED) == ""
+    assert [call for call in _review_calls(github) if call[0] in {"POST", "PUT"}] == []
+
+
+def test_a_refused_completion_update_stays_one_review():
+    """A completion whose in-place update is refused never posts a second
+    review: the posted review beneath the entry is the content either
+    way, and the error is the worker's telemetry event."""
+    github = GitHub(review_update_status=422)
+    publisher = _publisher(github)
+    assert publisher.publish(EVENT, STARTED) == ""
+    error = publisher.publish(EVENT, COMPLETED)
+    assert "422" in error
+    assert len(github.reviews) == 1
+
+
+def test_a_covered_refusal_adds_no_conversation_entry():
+    """The refused key's error post is on the pull request already; the
+    comment path stays silent for it."""
+    github = GitHub()
+    publisher = _publisher(github)
     assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
     assert _review_calls(github) == []
 

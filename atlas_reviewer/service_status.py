@@ -20,9 +20,10 @@ have to match, the way the review dedupe reads its own posts) and updates
 it in place through the update-a-review endpoint instead of posting again.
 An update GitHub refuses falls back to one further review carrying the
 ``final`` marker, so a refusal is visible even where the update is not
-taken, and never piles past that. Completion posts nothing here: the
-posted review is the completion, and the conversation should show one
-review, not two.
+taken, and never piles past that. Completion updates the head's status
+review in place to the finished sentence -- an update adds no
+conversation entry, so the conversation still shows one status review,
+and the COMMENT review posted beneath it is the completion's content.
 
 A superseded head updates its status review only when it already has one:
 a head whose review never started gains no conversation entry for a
@@ -327,13 +328,13 @@ class StatusPublisher:
         there was nothing to do). A refusal or failure the caller says is
         already visible on the pull request (`covered_by_post` -- the real
         review, or the refused key's error post, was just accepted) adds
-        no conversation entry, and a completion adds none either: the
-        posted review is the completion."""
+        no conversation entry; a completion updates the head's existing
+        status review in place, creating none when the head has none."""
         if phase not in _PHASES:
             raise ValueError(f"unknown review status phase {phase!r}")
         if phase in {REFUSED, FAILED} and not reason:
             raise ValueError(f"the {phase} phase needs a reason class")
-        if phase == COMPLETED or covered_by_post:
+        if covered_by_post:
             return ""
         return self._publish_review(event, phase, reason)
 
@@ -341,10 +342,11 @@ class StatusPublisher:
 
     def _publish_review(self, event: PrEvent, phase: str, reason: str) -> str:
         """The one status review per head: created at the acknowledgement,
-        updated in place at a terminal state, and never posted for a
-        completion -- the posted review is the completion. A superseded
-        head without a status review of its own gains none: a review that
-        never started leaves no conversation entry behind."""
+        updated in place at a terminal state -- the completion included,
+        so the entry does not keep claiming a review is running after the
+        review it announced has posted. A head with no status review gains
+        none from a completion or a supersede: a review that never started
+        leaves no conversation entry behind."""
         owner, name = event.repo.split("/", 1)
         base = _repo_base(self._api_url, owner, name)
         url = f"{base}/pulls/{event.pr_number}/reviews?per_page=100"
@@ -357,12 +359,15 @@ class StatusPublisher:
         except BoundaryError as exc:
             return f"the status review list failed ({exc})"
         if existing is None:
-            if phase == SUPERSEDED:
+            if phase in {SUPERSEDED, COMPLETED}:
                 return ""
             return self._create_review(url, event, status_body(event, phase, reason))
         body = status_body(event, phase, reason)
         error = self._update_review(base, event, existing, body)
-        if error == "" or phase == STARTED:
+        if error == "" or phase in {STARTED, COMPLETED}:
+            # A completion never piles a second review when its in-place
+            # update is refused: the posted review beneath the entry is
+            # the completion's content either way.
             return error
         # The in-place update was refused. A refusal or a failure must
         # still be visible, so the fallback is one further review carrying
