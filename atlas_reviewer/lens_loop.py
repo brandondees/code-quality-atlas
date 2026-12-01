@@ -1989,10 +1989,17 @@ def _place_call(
     try:
         reply = model.turn(send)
     except LimitRefused as exc:
-        # The turn completed at the output cap: billed, kept at its
-        # reservation.
-        spend.settle(worst, None)
-        usage(worst)
+        # The turn completed at the output cap: a served call, settled at
+        # the cost its own usage priced (issue #913) -- the reservation
+        # stays the bill only when the response carried no usable usage
+        # (D43), not when the refusal just discarded a priced one.
+        reported = exc.reported_cost
+        if reported is not None and valid_cost(reported):
+            spend.settle(worst, reported)
+            usage(reported)
+        else:
+            spend.settle(worst, None)
+            usage(worst)
         return p.cut(*_stopped(exc.hit))
     except KeyRefusedError as exc:
         # A refused key is a review error, not a spend (D92): the settle

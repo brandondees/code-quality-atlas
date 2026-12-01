@@ -58,6 +58,7 @@ from atlas_reviewer.lens_loop import (
     ToolUse,
     UserText,
 )
+from atlas_reviewer.limit_stop import LimitRefused, hit
 from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
@@ -2503,6 +2504,51 @@ def test_a_reassess_call_settles_by_what_the_response_carried():
         assert Cause.MODEL_ERROR in outcome.causes
         assert spend.committed_usd == expected, reported
         assert spend.settled_usd == expected, reported
+
+
+def test_a_reassess_call_that_stops_at_length_settles_at_its_priced_cost():
+    """Issue #913: a length finish on a controller call is a served,
+    billed call. The lens loop's fix attaches the priced cost to the
+    length refusal, so the ladder's `BoundaryError` settle books the
+    bill instead of releasing a served call at $0 -- the undercount side
+    of the same dropped-cost defect."""
+
+    class LengthRefusedPriced(ScriptedLensModel):
+        def __init__(self, reported):
+            super().__init__([])
+            self.reported = reported
+
+        def worst_case_usd(self, request):
+            return Decimal("0.10")
+
+        def turn(self, request):
+            exc = LimitRefused(hit("max_output_tokens", 64_000, "finish_reason=length"))
+            exc.reported_cost = self.reported
+            raise exc
+
+    from atlas_reviewer.coordinator import _reassess_call
+
+    spend = Spend(LIMITS.resolve(cross_limits=False))
+    outcome = _reassess_call(
+        EVENT,
+        LENS,
+        BODY,
+        "FINDING CONTRACT",
+        "f00dfeed",
+        (),
+        [checked(Severity.MAJOR)],
+        trees(),
+        DIFF,
+        CHANGED,
+        LengthRefusedPriced(Decimal("0.07")),
+        spend,
+        LIMITS.resolve(cross_limits=False),
+        FakeClock(),
+        600.0,
+    )
+    assert Cause.MODEL_ERROR in outcome.causes
+    assert spend.committed_usd == Decimal("0.07")
+    assert spend.settled_usd == Decimal("0.07")
 
 
 def test_a_credit_refused_delta_review_still_carries_the_prior_blocker(tmp_path):
