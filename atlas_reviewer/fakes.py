@@ -41,6 +41,17 @@ _FEED_RE = re.compile(r"head -c (\d+) \| \{ ")
 # write; a `wc -c` embedded anywhere else in a script keeps falling
 # through to `_answer`.
 _UPLOAD_RE = re.compile(r"cat (>{1,2}) (\S+)(?: && wc -c < (\S+))?\n\}")
+# A retry's re-sync upload (`_carry_chunk`'s retry shape, issue #913): the
+# file is rewritten back to a confirmed byte count from itself, then the
+# chunk re-appended, then the total re-counted. Modeled before `_UPLOAD_RE`,
+# whose `cat >> ... wc -c` tail it also contains.
+_RESYNC_RE = re.compile(
+    r"head -c (\d+) (\S+) > (\S+) && cat \3 > \2 && rm -f \3"
+    r" && cat (>{1,2}) \2 && wc -c < \2\n\}"
+)
+# The same retry when nothing was confirmed yet: the target is removed
+# and recreated whole by the `cat >`.
+_RESYNC_EMPTY_RE = re.compile(r"rm -f (\S+) && cat (>{1,2}) \1 && wc -c < \1\n\}")
 # A bare read-back exec (`wc -c < path` last before the closing brace),
 # answered from the same file model.
 _WC_READ_RE = re.compile(r"wc -c < (\S+)\n\}")
@@ -62,6 +73,25 @@ def _upload_answer(
     if upload.group(3) is not None:
         return str(len(sprite.files[path])), 0
     return "", 0
+
+
+def _resync_answer(
+    sprite: _Sprite, count: int, path: str, redirect: str, stdin: bytes
+) -> tuple[str, int]:
+    """The runner-side model of a retry's re-sync upload: the file is
+    rewritten back to its first `count` bytes (the last confirmed total),
+    then the re-sent chunk lands on it -- `cat >` truncates, `cat >>`
+    appends -- and the trailing `wc -c <` reports the size."""
+    kept = sprite.files.get(path, b"")[:count]
+    sprite.files[path] = stdin if redirect == ">" else kept + stdin
+    return str(len(sprite.files[path])), 0
+
+
+def _resync_empty_answer(sprite: _Sprite, path: str, stdin: bytes) -> tuple[str, int]:
+    """The retry when nothing was confirmed yet: `rm -f` then `cat >`
+    recreates the file whole from the re-sent chunk."""
+    sprite.files[path] = stdin
+    return str(len(stdin)), 0
 
 
 @dataclass(frozen=True)
@@ -195,9 +225,17 @@ class FakeSprites:
             if not sprite.destroyed.wait(_HANG_LIMIT_S):
                 raise BoundaryError("fake hang limit reached; nothing destroyed it")
             raise BoundaryError("exec connection closed")
+        resync = _RESYNC_RE.search(script)
+        resync_empty = _RESYNC_EMPTY_RE.search(script)
         upload = _UPLOAD_RE.search(script)
         read_back = _WC_READ_RE.search(script)
-        if upload is not None:
+        if resync is not None:
+            stdout, code = _resync_answer(
+                sprite, int(resync.group(1)), resync.group(2), resync.group(4), stdin
+            )
+        elif resync_empty is not None:
+            stdout, code = _resync_empty_answer(sprite, resync_empty.group(1), stdin)
+        elif upload is not None:
             stdout, code = _upload_answer(sprite, upload, stdin)
         elif read_back is not None:
             stdout, code = str(len(sprite.files.get(read_back.group(1), b""))), 0
