@@ -1247,10 +1247,11 @@ class Worker:
         # request learns it here (issue #910) -- after the settle, the
         # way every other path orders it, so a head the settle stores as
         # superseded is never also announced as budget-refused.
-        self._status_update(job.event, service_status.REFUSED, service_status.BUDGET)
         committed = self._settle(job, JobState.FAILED)
         if committed is JobState.SUPERSEDED:
             self._note(job, committed, fields)
+            return True
+        self._status_update(job.event, service_status.REFUSED, service_status.BUDGET)
         return True
 
     def _note_skipped_sources(self, fields: dict[str, str | int]) -> None:
