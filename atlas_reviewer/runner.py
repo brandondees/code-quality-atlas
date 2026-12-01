@@ -29,12 +29,14 @@ cleanup ends at most that plus one call window after it starts:
    watchdog's, which can run while `create` is still in flight, and not
    after a create whose outcome is unknown or once the cleanup budget is
    spent: those report DESTROY_UNVERIFIED and leave the entry for
-   `sweep --force-live`. A create that failed without a verdict -- a
-   stalled response or a 5xx -- is different: the server may have made
-   the Sprite anyway, so the name is deleted and verified absent before
-   the create is retried or given up (#934), and the outcome `cleaned`
-   still deletes at the final destroy, which catches the landing that
-   completes only after the cleanup looked.
+   `sweep --force-live`. A create whose success answer the server sent
+   and whose response then stalled is different: the stalled response's
+   own status line names this run's Sprite, so the name is deleted and
+   verified absent before the create is retried or given up (#934), and
+   the outcome `cleaned` still deletes at the final destroy, which
+   verifies the name stays absent. Every other verdict loss -- a 5xx, a
+   server that never sent a byte, a dead connection -- stays unknown: the
+   sweep owns it.
 
 Upload and unpack are separate execs so a transport stall and a slow or
 stuck extraction fail with different labels. Every exec error names its
@@ -207,12 +209,14 @@ CREATE_BACKOFF_BASE_S = 2.0
 CREATE_BACKOFF_MAX_S = 60.0
 CREATE_RETRY_AFTER_CAP_S = 120.0
 DEFAULT_CREATE_RETRIES = 6
-# How a create that ended without a verdict is retried (#934): a stalled
-# response or a 5xx may have been answered by a server that acted, so the
-# name is deleted and verified absent before every retry, and the waits
-# are short -- 0.5s, 1s, 2s -- because a stalled control plane costs a
-# lens seconds of waiting, not the 429 schedule's minutes. The same short
-# schedule is what the other control-plane calls of `_provision` retry on.
+# How a create the server answered with success but whose response then
+# stalled is retried (#934): the name is deleted and verified absent
+# before every retry -- the success status is this run's own answer, so
+# the name is this run's Sprite -- and the waits are short -- 0.5s, 1s,
+# 2s -- because a stalled control plane costs a lens seconds of waiting,
+# not the 429 schedule's minutes. `_provision`'s other control-plane
+# calls adopt the same schedule in the stacked slice (#936); until that
+# lands, only the create path waits on it.
 CREATE_UNKNOWN_RETRIES = 3
 CONTROL_RETRY_BASE_S = 0.5
 CONTROL_RETRY_MAX_S = 8.0
@@ -447,16 +451,16 @@ CreateOutcome = Literal["not started", "unknown", "refused", "settled", "cleaned
 class _Create:
     """Whether this process's `create` made the runner. `settled` shows it
     did and the Sprite answers, so `settled` and `cleaned` may delete the
-    name: `cleaned` is a create that failed without a verdict (a stall, a
-    5xx) whose name this process then deleted and verified absent, and the
-    final destroy deletes it once more, so a Sprite the server finished
-    after the cleanup looked is still caught (#934). Another review of the
-    same commit uses the same name, which is why a bare `unknown` never
-    deletes. `refused` is a 4xx answer (nothing was made, or the name is
-    someone else's). `unknown` while it is in flight and after it raised
-    otherwise without a verified cleanup: a client-side failure (a
-    timeout, a 5xx a proxy sent after forwarding) does not show the server
-    never made the Sprite, nor that the Sprite is this process's."""
+    name: `cleaned` is a create whose success status the server sent and
+    whose response then stalled -- the status is this run's own answer, so
+    the name it names is this run's Sprite -- and this process deleted and
+    verified it absent before retrying; the final destroy deletes once
+    more, which verifies the name stays absent (#934). Another review of
+    the same commit uses the same name, which is why a bare `unknown`
+    never deletes: a 5xx, a server that never sent a byte, or a dead
+    connection does not show the server ever made the Sprite, nor that the
+    Sprite is this process's. `refused` is a 4xx answer (nothing was made,
+    or the name is someone else's)."""
 
     outcome: CreateOutcome = "not started"
 
@@ -1308,10 +1312,11 @@ def _upload_check(run: _Run) -> str:
 
 def _control_waits(retries: int) -> tuple[float, ...]:
     """`retries` short waits, doubling from `CONTROL_RETRY_BASE_S` and
-    capped at `CONTROL_RETRY_MAX_S`: the schedule a control-plane call
-    that lost its answer (#934) retries on -- with the default three, at
-    most 3.5s of waiting between attempts, against the 429 schedule's
-    minutes."""
+    capped at `CONTROL_RETRY_MAX_S`: the schedule a create whose success
+    answer stalled (#934) retries on -- with the default three, at most
+    3.5s of waiting between attempts, against the 429 schedule's minutes.
+    `_provision`'s other control-plane calls adopt it in the stacked
+    slice (#936)."""
     return tuple(
         min(CONTROL_RETRY_BASE_S * 2**i, CONTROL_RETRY_MAX_S)
         for i in range(max(retries, 0))
@@ -1372,16 +1377,20 @@ def _create_with_backoff(run: _Run) -> None:
 
 
 def _create_attempts(run: _Run) -> None:
-    """The create itself, with the 429 waits and, since #934, the verdict
-    failures' own short schedule. `unknown` is set only while a create
-    call is actually in flight or its outcome is genuinely unclear: the
-    call's own 429 says nothing was made, so the outcome goes back to
+    """The create itself, with the 429 waits and, since #934, the
+    success-stall's own short schedule. `unknown` is set only while a
+    create call is actually in flight or its outcome is genuinely unclear:
+    the call's own 429 says nothing was made, so the outcome goes back to
     `not started` for the wait, and a deadline that fires during it leaves
-    cleanup nothing to guess about. A create that failed without a verdict
-    -- a stalled response, a 5xx, a connection that died mid-exchange --
-    may have made the Sprite anyway, so the name is deleted and verified
-    absent before the retry or the give-up; only a cleanup that could not
-    verify leaves the outcome `unknown` and stops the loop."""
+    cleanup nothing to guess about. The one verdict loss the loop cleans
+    up after is a response that stopped arriving after the server had
+    already answered success: that status line is this run's own answer,
+    so the name it names is this run's Sprite, and it is deleted and
+    verified absent before the retry or the give-up. Every other ending --
+    a 5xx, a server that never sent a byte, a connection that died
+    mid-exchange -- keeps the outcome `unknown` and stops: nothing in it
+    says the server acted on this create, and a sibling review of the same
+    commit may hold the name."""
     api, name, t = run.api, run.name, run.telemetry
     waits = _create_waits(run.create_retries)
     stall_waits = _control_waits(CREATE_UNKNOWN_RETRIES)
@@ -1418,16 +1427,22 @@ def _create_attempts(run: _Run) -> None:
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
             run.deadline.check("create retry")
             waits_done += 1
-        except RefusedError:
-            # A 4xx refusal is definitive in the other direction: the
-            # server answered and did not act, so there is nothing of this
-            # create to clean up and nothing to wait out. The winner of a
-            # shared name is exactly this case.
+        except (RefusedError, NotFoundError):
+            # A 4xx answer -- a refusal or a 404 -- is definitive in the
+            # other direction: the server answered and did not act, so
+            # there is nothing of this create to clean up and nothing to
+            # wait out. The winner of a shared name is exactly the 409
+            # case, and the loser must never touch its Sprite.
             raise
-        except BoundaryError as exc:
-            # No verdict: the server may have acted. Clean the name, then
-            # retry on the short schedule or give up with the name empty.
-            if not _delete_unsettled_create(run):
+        except StreamTimeoutError as exc:
+            # The one verdict loss that carries the server's own answer:
+            # the status line arrived and the body never did. A success
+            # status names this create's own Sprite -- a name another
+            # review of the commit holds is refused with a 4xx, which
+            # completes instead of stalling -- so only that shape is
+            # cleaned and retried; every other stall keeps the outcome
+            # `unknown` for the sweep.
+            if not _answered_success(exc) or not _delete_unsettled_create(run):
                 raise
             if stalls_done >= len(stall_waits):
                 t.record(
@@ -1445,20 +1460,39 @@ def _create_attempts(run: _Run) -> None:
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
             run.deadline.check("create retry")
             stalls_done += 1
+        except BoundaryError:
+            # A 5xx, a dead connection, an unreadable answer: nothing here
+            # says the server acted on this create, and a sibling review
+            # of the same commit may hold the name live, so the delete
+            # stays with the sweep (#934 fix round 1).
+            raise
+
+
+def _answered_success(exc: StreamTimeoutError) -> bool:
+    """Whether the stalled response's own status line says the server
+    answered this create with success. The status travels on this run's
+    connection, so a 2xx there is this run's Sprite made; a name a sibling
+    review holds is refused with a 4xx, which completes instead of
+    stalling, and a server that sent no status at all shows nothing about
+    whose create the name would belong to."""
+    status = exc.response_status
+    return status is not None and 200 <= status < 300
 
 
 def _delete_unsettled_create(run: _Run) -> bool:
-    """Delete the runner name after a create that ended without a verdict:
-    the server may have made the Sprite anyway, and the 2026-12-01 probe
-    leaked exactly that (`cqa-rev-*` sitting until a `sweep --force-live`).
-    The delete is sent whatever the name's current state -- a 404 is the
-    answer where nothing was made -- and the existence check after it is
-    the verdict: True, and the create's outcome `cleaned`, only when the
-    name is verified absent, so a retry starts from an empty name and a
-    give-up leaves nothing behind. False leaves the outcome `unknown`, and
-    the caller stops: retrying a create over a name nothing verified can
-    only end in the refusal that reads like another review's Sprite, and
-    the ledger entry stays for the sweep."""
+    """Delete the runner name after a create whose success answer the
+    server sent and whose response then stalled: the Sprite was made -- the
+    2026-12-01 probe leaked exactly that (`cqa-rev-*` sitting until a
+    `sweep --force-live`) -- and the success status is this run's own
+    answer, so the delete is this run's own. The delete is sent whatever
+    the name's current state -- a 404 is the answer where nothing was made
+    -- and the existence check after it is the verdict: True, and the
+    create's outcome `cleaned`, only when the name is verified absent, so
+    a retry starts from an empty name and a give-up leaves nothing behind.
+    False leaves the outcome `unknown`, and the caller stops: retrying a
+    create over a name nothing verified can only end in the refusal that
+    reads like another review's Sprite, and the ledger entry stays for the
+    sweep."""
     api, name, t = run.api, run.name, run.telemetry
     try:
         t.span(

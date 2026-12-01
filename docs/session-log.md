@@ -7312,3 +7312,22 @@ nothing, so the losing-create race is untouched. The probe's other three
 findings (the deny-all and read-back retries, the exec transport's
 `[Errno 9]`, the 3 MiB and 8 MiB probe uploads) are the slices stacked
 above this one.
+
+## 2026-12-01 — the #934 create cleanup narrowed to the success-stall (fix round 1)
+
+The live atlas review of the create slice read the same hazard five
+lenses deep: the first cut deleted the shared runner name after every
+create that lost its answer, and a sibling review of the same commit --
+deterministic name, real path once review concurrency passes one -- could
+lose its live Sprite to that delete. The rule now: the delete-and-retry
+path runs only when the stalled create response carried the server's own
+success status line, which the streaming transport now records on
+`StreamTimeoutError.response_status`; a 2xx on this run's own connection
+is this run's Sprite made (a held name is refused with a 4xx, which
+completes rather than stalls), so the delete is provably this run's own.
+A bare 5xx, a first-byte stall, a dead connection and a stalled 4xx keep
+the old unknown-outcome shape -- ledger entry standing, sweep the
+backstop -- and a create 404 is a definitive refusal again, failing at
+once with nothing deleted. D103 carries the assumption (Sprites refuses
+an existing name with 4xx) and its revisit trigger, and D41 now points at
+the exception.

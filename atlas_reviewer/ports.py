@@ -113,15 +113,24 @@ class TransportTimeoutError(TransportError):
 
 class StreamTimeoutError(BoundaryError):
     """A streamed response stopped arriving. `received` is every body byte
-    that did arrive, and `first_byte` says the wait that ran out was the
-    one for the first of them."""
+    that did arrive, `first_byte` says the wait that ran out was the one
+    for the first of them, and `response_status`, when the status line had
+    already arrived, is the status the server was answering with -- the
+    server's own word on what it did with the request, readable before the
+    body ever completed."""
 
     def __init__(
-        self, message: str, received: bytes = b"", *, first_byte: bool = False
+        self,
+        message: str,
+        received: bytes = b"",
+        *,
+        first_byte: bool = False,
+        response_status: int | None = None,
     ) -> None:
         super().__init__(message)
         self.received = received
         self.first_byte = first_byte
+        self.response_status = response_status
 
 
 class Clock(Protocol):
