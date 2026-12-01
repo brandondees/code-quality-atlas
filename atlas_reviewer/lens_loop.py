@@ -74,7 +74,18 @@ injected (D58's detector as D66 amends it), by the same window on the
 paged and the shared-prefix path alike. A final reply the harness has
 already judged is kept when the follow-up turn it earned can never run,
 and -- when it carried findings -- across the tool work the nudge asked
-for, until a newer final reply is judged.
+for, until a newer final reply is judged. The turn cap, the per-lens and
+review wall clocks and the dollar reservation hold back their last room
+for a finalize turn of their own (issue #906): before the limit takes
+the attempt's last turn -- the turn cap's final turn, a clock whose
+remaining time no longer fits another full turn, a reservation that
+cannot cover two more calls' worst cases -- the existing finalize-now
+prompt is injected and that turn is the finalize, its reply judged like
+any final reply with the limit's cause and stop attached, so findings
+already verified survive a limit that would otherwise discard them. The
+attempt is still reported partial, never clean, and no ceiling is
+raised: the reserve comes out of the room the attempt already had, and
+an attempt with no room left ends as it always did.
 
 The five review limits have defaults Brandon set on 2026-11-11, for
 headroom: a $5 reservation, 50 calls, 50 turns, 20 minutes per lens and
@@ -1720,6 +1731,26 @@ class _Progress:
     last_refusal: str = ""
     session_stop: LimitHit | None = None
     finalizing: bool = False
+    # The limits' own finalize reserve (issue #906): the turn held back
+    # for "finalize with what you have" before the turn cap, a wall clock
+    # or the dollar reservation lands, and the limit stop built when it
+    # fired -- the limit that bounded this attempt even when the finalize
+    # reply itself attests, so the attempt is still reported partial and
+    # the limit is named. One reserve per attempt: once fired, the nudge
+    # is in the conversation and the follow-up turns it queues are
+    # today's, judged and placed only while room remains.
+    limit_nudged: bool = False
+    reserve_hit: LimitHit | None = None
+    # A finalize nudge the harness injected whose answering turn has not
+    # been placed yet -- the stall detector's (the session stop's own
+    # `finalizing` covers it): the reserve waits for that answer before
+    # judging the boundary, so a turn the model spends finalizing on its
+    # own is not relabelled by a reserve of its own.
+    nudge_awaited: bool = False
+    # The worst case the attempt's last placed call reserved (D49): the
+    # per-call size the dollar reserve's two-call estimate uses, recorded
+    # by `_place_call` so the reserve never re-prices a request itself.
+    last_worst: Decimal | None = None
 
     def unread(self) -> tuple[str, ...]:
         """The changed files this attempt has not read the whole diff of.
@@ -1938,6 +1969,7 @@ def _place_call(
     if not isinstance(reserved, _Reserved):
         return p.cut(*reserved)
     worst = reserved.worst
+    p.last_worst = worst
     send = reserved.request
     _flush_pending_repair(p)
     call_started = clock.monotonic()
@@ -2358,6 +2390,9 @@ def run_attempt(
     )
     retry_request: TurnRequest | None = None
     retried_request: TurnRequest | None = None
+    clocks = _AttemptClocks(
+        attempt_start, review_started, lens_deadline, review_deadline
+    )
     while True:
         stopped = _time_up(
             p, clock, limits, review_deadline, review_started,
@@ -2366,6 +2401,7 @@ def run_attempt(
         if stopped is not None:
             return _with_session_stop(stopped, p)
         if retry_request is None:
+            _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
             # One retry of the request that just timed out (D58 item 5):
@@ -2377,6 +2413,8 @@ def run_attempt(
             note_timeout_retry()
         failures: list[str] = []
         timeout_retry = False
+        # The call now being placed answers whatever nudge waited for it.
+        p.nudge_awaited = False
         while True:
             # Every call prices and reserves its own worst case and counts
             # toward max_calls (D49). A failed call settles by what the
@@ -2524,10 +2562,8 @@ def _session_limit_nudge(limits: SessionLimits) -> str:
     calls."""
     return (
         f"This attempt's tool budget is spent ({limits.max_calls} calls, "
-        f"{limits.max_output_bytes} output bytes, per attempt). Finalize "
-        "now with what you have: reply with exactly one JSON object, in "
-        "the shape the Finding contract defines, and nothing else. Any "
-        "further tool call will be refused."
+        f"{limits.max_output_bytes} output bytes, per attempt). "
+        f"{_FINALIZE_NOW} Any further tool call will be refused."
     )
 
 
@@ -2589,6 +2625,7 @@ def _note_stall_trigger(p: _Progress, limits: Limits, messages: list[Message]) -
     trigger = _stall(p, limits)
     if trigger is not None:
         p.stall_nudged = True
+        p.nudge_awaited = True
         p.nudges.append(trigger)
         note_nudge(trigger)
         messages.append(UserText(_finalize_nudge(trigger, p)))
@@ -2724,6 +2761,176 @@ def _time_up(
     if p.turns >= limits.max_turns:
         return p.cut(*_stopped(hit("max_turns", limits.max_turns, f"{p.turns} used")))
     return None
+
+
+# The finalize-now turn's shared instruction (D58, issue #693, #906):
+# the stall detector's, the spent bridge's and the limits' reserve all
+# end their nudge with it.
+_FINALIZE_NOW = (
+    "Finalize now with what you have: reply with exactly one JSON "
+    "object, in the shape the Finding contract defines, and nothing else."
+)
+
+# The limits' own finalize reserve (issue #906): the nudge label per
+# limit, controller text like the other harness-injected turns'.
+_RESERVE_LABELS = {
+    "max_turns": "turn-cap",
+    "lens_wall_s": "lens-clock",
+    "review_wall_s": "review-clock",
+    "reservation_usd": "reservation",
+}
+
+
+def _turn_cap_hit(p: _Progress, limits: Limits) -> LimitHit:
+    return hit(
+        "max_turns",
+        limits.max_turns,
+        f"next turn {p.turns + 1} of {limits.max_turns}, held for the finalize",
+    )
+
+
+def _clock_hit(
+    limit: str, configured: float, elapsed: float, timeout_s: float
+) -> LimitHit:
+    return hit(
+        limit,
+        configured,
+        f"{elapsed:.3f}s elapsed; another full turn ({timeout_s:g}s) would not fit",
+    )
+
+
+def _reservation_hit(spend: Spend, worst: Decimal) -> LimitHit:
+    _, settled, _ = spend.snapshot()
+    observed = (
+        f"${settled} settled; room for one more call's worst case (${worst}) only"
+    )
+    if spend.derivation is None:
+        return hit("reservation_usd", f"${spend.limits.reservation_usd}", observed)
+    return LimitHit(
+        "reservation_usd",
+        spend.derivation.reservation_configured(),
+        observed,
+        spend.derivation.reservation_setting(),
+    )
+
+
+@dataclass(frozen=True)
+class _AttemptClocks:
+    """The four clock marks one attempt runs between: when the attempt
+    and the review started, and the two deadlines (`lens_deadline` is
+    already the review deadline's clamp). One object for the finalize
+    reserve's hold-back, so it need not take the marks one by one;
+    `_time_up`, the cut that judges the same marks, keeps its own
+    signature."""
+
+    attempt_start: float
+    review_started: float
+    lens_deadline: float
+    review_deadline: float
+
+
+def _finalize_reserve(
+    p: _Progress,
+    limits: Limits,
+    clock: Clock,
+    model: LensModel,
+    spend: Spend,
+    clocks: _AttemptClocks,
+) -> LimitHit | None:
+    """The limit about to take this attempt's last turn, or None (issue
+    #906). The turn cap: the next call would be its last turn. A wall
+    clock: another full turn -- one request timeout, the same bound the
+    timeout retry is gated on (review M2) -- no longer fits before the
+    deadline, and a model that names no timeout is not gated, as there.
+    The dollar reservation: the settled spend plus two more calls' worst
+    cases -- this turn's and the finalize's, estimated at the last placed
+    call's own worst case, never re-priced here (`worst_case_usd` is the
+    model's to call) -- no longer fit, read at the settled spend, which
+    counts other lenses' settled bills and their held reservations but
+    not their in-flight worst cases: an un-settled reservation cannot
+    fire it, a held one can. A queued follow-up turn
+    (the unread list, a repair) is answered first: the reserve does not
+    preempt work already owed, and the turn after it is judged on its own
+    merits."""
+    if p.limit_nudged or p.finalizing or p.nudge_awaited:
+        return None
+    if (p.held_outcome is not None and not p.held_placed) or p.quote_repair_pending:
+        return None
+    if not any(tool.status == Status.OK.name for tool in p.tools):
+        # Nothing verified to finalize from yet: an attempt whose tool
+        # calls all refused, or that has not called a tool at all, is
+        # told nothing -- "finalize with what you have" with nothing in
+        # hand would spend the last room on an empty reply instead of the
+        # read that could fill it.
+        return None
+    if p.turns + 1 >= limits.max_turns:
+        return _turn_cap_hit(p, limits)
+    timeout_s = getattr(model, "timeout_s", None)
+    if timeout_s is not None:
+        now = clock.monotonic()
+        if now + timeout_s >= clocks.review_deadline:
+            return _clock_hit(
+                "review_wall_s",
+                limits.review_wall_s,
+                now - clocks.review_started,
+                timeout_s,
+            )
+        if now + timeout_s >= clocks.lens_deadline:
+            return _clock_hit(
+                "lens_wall_s",
+                limits.lens_wall_s,
+                now - clocks.attempt_start,
+                timeout_s,
+            )
+    worst = p.last_worst
+    if worst is None:
+        return None
+    _, settled, _ = spend.snapshot()
+    if settled + 2 * worst > spend.limits.reservation_usd:
+        return _reservation_hit(spend, worst)
+    return None
+
+
+def _limit_finalize_nudge(reserve: LimitHit) -> str:
+    """The turn the limits' reserve earns (issue #906): finalize now with
+    what you have -- the limit leaves this attempt this one turn, and no
+    more tool work after it."""
+    return f"{reserve.limit} is at its edge ({reserve.observed}). {_FINALIZE_NOW}"
+
+
+def _hold_back_finalize(
+    p: _Progress,
+    limits: Limits,
+    messages: list[Message],
+    clock: Clock,
+    model: LensModel,
+    spend: Spend,
+    clocks: _AttemptClocks,
+) -> None:
+    """The four limits' finalize reserve (issue #906), before a new
+    request is placed: when the next turn is the last the attempt could
+    get under the turn cap, a wall clock or the dollar reservation, that
+    turn is held for "finalize with what you have" instead of more tool
+    work. The existing finalize turn is the mechanism -- the nudge goes
+    into this conversation and the reply is judged like any final reply,
+    repair turns included while room remains -- so nothing is raised: the
+    reserve comes out of the ceilings the attempt already runs under,
+    and when no room is left at all the attempt ends as it always did.
+    The limit's cause lands on the progress now, so the attempt is still
+    reported partial -- never clean -- even when the finalize reply
+    attests, and the limit stop rides on what the attempt then delivers
+    (`_with_session_stop` on a later stop, the attached hit on an
+    accepted reply)."""
+    reserve = _finalize_reserve(p, limits, clock, model, spend, clocks)
+    if reserve is None:
+        return
+    label = _RESERVE_LABELS[reserve.limit]
+    p.limit_nudged = True
+    p.reserve_hit = reserve
+    p.causes.add(_LIMIT_CAUSES[reserve.limit])
+    p.nudges.append(label)
+    note_nudge(label)
+    messages.append(UserText(_limit_finalize_nudge(reserve)))
 
 
 def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
@@ -2943,6 +3150,17 @@ def _accept_or_repair(
         )
     p.held_outcome = None
     p.held_placed = False
+    if p.reserve_hit is not None and outcome.limit_hit is None:
+        # The limits' reserve (issue #906): an accepted reply from the
+        # held-back finalize turn carries the limit that bounded the
+        # attempt, so the report names it even though the reply attested.
+        reserve = p.reserve_hit
+        detail = (
+            f"{outcome.detail}; {reserve.message()}"
+            if outcome.detail
+            else reserve.message()
+        )
+        outcome = replace(outcome, limit_hit=reserve, detail=detail)
     return outcome
 
 
@@ -3091,11 +3309,7 @@ def _finalize_nudge(trigger: str, p: _Progress) -> str:
             f"No turn {since} has brought new content or a new finding: "
             f"{p.stall_turns} turns without progress, as of turn {p.turns}."
         )
-    return (
-        f"{why} Finalize now with what you have: reply with exactly one "
-        "JSON object, in the shape the Finding contract defines, and "
-        "nothing else."
-    )
+    return f"{why} {_FINALIZE_NOW}"
 
 
 def _stall(p: _Progress, limits: Limits) -> str | None:

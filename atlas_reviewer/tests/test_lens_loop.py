@@ -5,7 +5,7 @@ exec here) with a scripted model. No model, Sprite or GitHub call is made."""
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 import pytest
@@ -45,6 +45,7 @@ from atlas_reviewer.lens_loop import (
     AssistantText,
     LensJob,
     LimitsUnsetError,
+    ModelTurn,
     SharedGrounding,
     SharedSweep,
     Spend,
@@ -166,6 +167,23 @@ def attempt(tmp_path, script, *, limits=LIMITS, clock=None, spend=None, deadline
     )  # fmt: skip
     assert report.status is RunnerStatus.COMPLETED, report.note
     return out["outcome"], model, spend
+
+
+@dataclass
+class _TimedModel(ScriptedLensModel):
+    """A scripted model that names its request timeout -- the bound the
+    timeout retry is gated on, and the per-turn duration a clock's
+    finalize reserve holds back -- and records when each call was
+    issued, so a clock test can hold the wall itself."""
+
+    timeout_s: float = 100.0
+    clock: FakeClock | None = None
+    issued_at: list[float] = field(default_factory=list)
+
+    def turn(self, request: TurnRequest) -> ModelTurn:
+        if self.clock is not None:
+            self.issued_at.append(self.clock.monotonic())
+        return super().turn(request)
 
 
 # ------------------------------------------------------------------ limits
@@ -794,7 +812,7 @@ def test_a_valid_reply_survives_a_follow_up_that_never_runs(tmp_path):
     (checked,) = outcome.findings
     assert checked.verified
     assert outcome.causes == {Cause.FILES_UNREAD, Cause.TURN_CAP}
-    assert outcome.nudges == ("unread-files",)
+    assert outcome.nudges == ("turn-cap", "unread-files")
     assert outcome.limit_hit is not None
     assert outcome.limit_hit.limit == "max_turns"
     assert outcome.unread == ("config/keys.py",)
@@ -1388,7 +1406,11 @@ def test_a_quote_repair_turn_that_never_runs_keeps_the_rejected_reply(tmp_path):
     assert [c.verified for c in outcome.findings] == [True, False]
     assert outcome.causes == {Cause.QUOTES_FAILED, Cause.TURN_CAP}
     assert outcome.state is LensState.PARTIAL
-    assert outcome.nudges == ()
+    # The turn cap's last turn is held for the finalize (issue #906), so
+    # the reserve fired before the reply was judged; the repair turn it
+    # queued still never ran and is not counted as one (round-1 review of
+    # #703, Minor 2).
+    assert outcome.nudges == ("turn-cap",)
 
 
 def test_the_repair_message_marks_a_cut_quote():
@@ -1569,6 +1591,333 @@ def test_the_dollar_reservation_holds_the_worst_case_before_each_call(tmp_path):
     assert outcome.limit_hit is not None
     assert outcome.limit_hit.limit == "reservation_usd"
     assert outcome.limit_hit.setting == "--reservation-usd or ATLAS_RESERVATION_USD"
+
+
+# ------------------------------------------------- the limits' finalize reserve
+
+
+def _finalize_reply_or(step, reply):
+    """A script entry that answers the attempt's finalize-now nudge with
+    `reply` and any other turn with `step` -- the model a reserve test
+    scripts, so the test fails when the reserve it exercises is removed:
+    the model then never finalizes and the cut keeps no finding. Either
+    part may be a callable of the request, the scripted model's own
+    rule, so a turn's clock advance can sit underneath."""
+
+    def run(request):
+        last = request.messages[-1]
+        nudged = isinstance(last, UserText) and (
+            "Finalize now with what you have" in last.text
+        )
+        chosen = reply if nudged else step
+        return chosen(request) if callable(chosen) else chosen
+
+    return run
+
+
+def _finalize_or(step):
+    """The reserve tests' default script entry: the finalize-now nudge is
+    answered with a verified finding's reply, everything else with
+    `step`."""
+    return _finalize_reply_or(step, final(finding()))
+
+
+def _tool_turn(pattern):
+    return tools(("grep", {"pattern": pattern}))
+
+
+def test_the_turn_cap_holds_its_last_turn_for_the_finalize(tmp_path):
+    """Issue #906: the turn cap's last turn is the finalize turn, not more
+    tool work. The model that only finalizes when nudged delivers its
+    verified finding on that held turn; the attempt is still partial, the
+    cap named, and no turn beyond it was spent."""
+    limits = replace(LIMITS, max_turns=4)
+    script = [
+        READ_ALL,
+        _finalize_or(_tool_turn("t2")),
+        _finalize_or(_tool_turn("t3")),
+        _finalize_or(_tool_turn("t4")),
+    ]
+    outcome, model, _ = attempt(tmp_path, script, limits=limits)
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.attestation is Attestation.ATTESTED
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.causes == {Cause.TURN_CAP}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_turns"
+    assert outcome.limit_hit.observed == "next turn 4 of 4, held for the finalize"
+    assert outcome.nudges == ("turn-cap",)
+    assert outcome.turns == 4
+    nudge = model.requests[3].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert "max_turns is at its edge" in nudge.text
+    assert "Finalize now with what you have" in nudge.text
+
+
+def test_the_lens_wall_clock_holds_a_finalize_turn(tmp_path):
+    """Issue #906: when another full turn -- one request timeout, the
+    bound the timeout retry is gated on -- no longer fits the lens wall,
+    the next turn is the finalize instead of more tool work. The verified
+    finding survives, the attempt is partial with the clock named, and
+    every call was still issued before the deadline."""
+    clock = FakeClock()
+    model = _TimedModel(
+        [
+            advance(clock, 50, READ_ALL),
+            _finalize_or(advance(clock, 200, _tool_turn("t3"))),
+            _finalize_or(advance(clock, 100, _tool_turn("t4"))),
+            _finalize_or(_tool_turn("t5")),
+        ],
+        clock=clock,
+    )
+    limits = replace(LIMITS, lens_wall_s=400, review_wall_s=1000, max_turns=10)
+    outcome, _, _ = attempt(tmp_path, [], limits=limits, clock=clock, model=model)
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.attestation is Attestation.ATTESTED
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.causes == {Cause.LENS_CLOCK}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "lens_wall_s"
+    assert outcome.limit_hit.observed == (
+        "350.000s elapsed; another full turn (100s) would not fit"
+    )
+    assert outcome.nudges == ("lens-clock",)
+    assert outcome.turns == 4
+    # The ceiling held: no call was issued at or past the lens deadline.
+    assert all(t < 400 for t in model.issued_at)
+
+
+def test_the_review_wall_clock_holds_a_finalize_turn(tmp_path):
+    """Issue #906: the review wall, not the lens wall, is the clock that
+    binds, and its reserve names it: the finalize turn is held before the
+    review's deadline, issued while the review clock still ran."""
+    clock = FakeClock()
+    model = _TimedModel(
+        [
+            advance(clock, 50, READ_ALL),
+            _finalize_or(advance(clock, 200, _tool_turn("t3"))),
+            _finalize_or(_tool_turn("t4")),
+        ],
+        clock=clock,
+    )
+    limits = replace(LIMITS, lens_wall_s=1000, review_wall_s=1000, max_turns=10)
+    outcome, _, _ = attempt(
+        tmp_path, [], limits=limits, clock=clock, model=model, deadline=350
+    )
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.attestation is Attestation.ATTESTED
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.causes == {Cause.REVIEW_CLOCK}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "review_wall_s"
+    assert outcome.nudges == ("review-clock",)
+    assert all(t < 350 for t in model.issued_at)
+
+
+def test_the_dollar_reservation_holds_a_finalize_turn(tmp_path):
+    """Issue #906: when the settled spend plus two more calls' worst
+    cases -- this turn's and the finalize's -- no longer fit, the next
+    turn is the finalize. Its call reserves and settles inside the
+    reservation, and the finding it verified is kept, partial, with the
+    reservation named. Without the reserve the model never finalizes and
+    the later dollar stop discards its work."""
+    limits = replace(
+        LIMITS, reservation_usd=Decimal("0.30"), max_calls=20, max_turns=10
+    )
+    script = [
+        READ_ALL,
+        _finalize_or(replace(_tool_turn("t2"), cost_usd=Decimal("0.05"))),
+        _finalize_or(replace(_tool_turn("t3"), cost_usd=Decimal("0.05"))),
+        _finalize_or(replace(_tool_turn("t4"), cost_usd=Decimal("0.05"))),
+    ]
+    model = ScriptedLensModel(script, worst_usd=Decimal("0.10"))
+    outcome, _, spend = attempt(tmp_path, [], limits=limits, model=model)
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.attestation is Attestation.ATTESTED
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.causes == {Cause.BUDGET}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "reservation_usd"
+    assert "room for one more call's worst case" in outcome.limit_hit.observed
+    assert outcome.nudges == ("reservation",)
+    # The ceilings held: the finalize call spent inside the reservation,
+    # and the attempt ended on the reservation, not the turn cap.
+    assert spend.committed_usd <= Decimal("0.30")
+    assert outcome.turns == 4
+
+
+def test_an_attempt_that_finishes_before_any_limit_earns_no_reserve(tmp_path):
+    """Issue #906's unchanged case: an attempt that gives its final reply
+    with room to spare settles clean, with no limit nudge and no stop."""
+    outcome, _, _ = attempt(tmp_path, [READ_ALL, final()])
+    assert outcome.state is LensState.CLEAN
+    assert outcome.causes == set()
+    assert outcome.nudges == ()
+    assert outcome.limit_hit is None
+
+
+def test_the_session_stop_owns_the_reply_when_both_would_fire(tmp_path):
+    """The reserve is the existing finalize turn, not a second one: when
+    the repeated-refusal stop has already held a finalize turn, the
+    reserve does not fire on top of it -- the spent bridge is the harder
+    limit, and its stop is the one on the outcome. Here the session
+    finalize turn is also the turn cap's last, and only the session stop
+    fired."""
+    spent = tools(*[("read_file", {"path": "calc.py"})] * 4)
+    outcome, _, _ = attempt(
+        tmp_path,
+        [tools(("diff_file", {"path": "calc.py"})), spent, final(finding())],
+        limits=replace(LIMITS, max_turns=3),
+        session_limits=SessionLimits(max_calls=1),
+    )
+    assert outcome.nudges == ("session-limit",)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "session_limits"
+
+
+def test_a_follow_up_owed_is_answered_before_the_reserve_fires(tmp_path):
+    """The reserve does not preempt work already owed: the unread-list
+    nudge queued at the second-to-last turn is answered on the last turn,
+    and only a turn after that would be the finalize -- which the cap
+    then ends, the judged reply kept."""
+    outcome, model, _ = attempt(
+        tmp_path,
+        [
+            READ_DIFF,
+            _finalize_or(final(finding())),
+            _finalize_or(tools(("diff_file", {"path": "config/keys.py"}))),
+        ],
+        limits=replace(LIMITS, max_turns=3),
+    )
+    assert outcome.nudges == ("unread-files",)
+    assert Cause.TURN_CAP in outcome.causes
+    assert all(
+        not (isinstance(m, UserText) and "Finalize now" in m.text)
+        for m in model.requests[2].messages
+    )
+
+
+def test_a_finalize_reply_outside_the_contract_is_handled_as_today(tmp_path):
+    """The held-back finalize turn's reply goes through the same contract
+    check as any final reply: one that fails it earns the repair turn,
+    which the turn cap leaves no room for, so the unparsed hold stands --
+    no unverified finding is posted, and the attempt stays retryable."""
+    script = [
+        READ_ALL,
+        _finalize_reply_or(_tool_turn("t2"), final(text="no schema here")),
+    ]
+    outcome, _, _ = attempt(tmp_path, script, limits=replace(LIMITS, max_turns=2))
+    assert outcome.findings == ()
+    assert outcome.causes == {Cause.UNPARSED, Cause.TURN_CAP}
+    assert outcome.state is LensState.FAILED
+    assert outcome.retryable
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_turns"
+
+
+def test_a_finalize_reply_whose_quotes_fail_keeps_no_verified_claim(tmp_path):
+    """A quote-failed reply on the held-back finalize turn is held like
+    any judged reply: the repair turn it earns does not fit the cap, so
+    the unverified finding travels with the outcome unverified and never
+    posts, with the cap named."""
+    bad = finding(evidence="text that is in no file at all")
+    script = [READ_ALL, _finalize_reply_or(_tool_turn("t2"), final(bad))]
+    outcome, _, _ = attempt(tmp_path, script, limits=replace(LIMITS, max_turns=2))
+    (checked,) = outcome.findings
+    assert not checked.verified
+    assert outcome.causes == {Cause.QUOTES_FAILED, Cause.TURN_CAP}
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_turns"
+
+
+def test_a_disobeyed_finalize_nudge_is_not_fired_again_at_the_refusal(tmp_path):
+    """The one-finalize guarantee through the post-nudge refusal path: the
+    model that answers the held turn with more tool work is not nudged
+    again at the next boundary -- the reservation's genuine stop ends the
+    attempt as any dollar stop does, with the first nudge still the only
+    one in the record. A mutant that drops the `limit_nudged` gate fires
+    the reserve again at the refusal's boundary and this reads two."""
+    limits = replace(
+        LIMITS, reservation_usd=Decimal("0.25"), max_calls=20, max_turns=10
+    )
+    script = [
+        READ_ALL,
+        replace(_tool_turn("t2"), cost_usd=Decimal("0.05")),
+        replace(_tool_turn("t3"), cost_usd=Decimal("0.05")),
+        replace(_tool_turn("t4"), cost_usd=Decimal("0.05")),
+    ]
+    model = ScriptedLensModel(script, worst_usd=Decimal("0.10"))
+    outcome, _, spend = attempt(tmp_path, [], limits=limits, model=model)
+    assert outcome.nudges == ("reservation",)
+    assert outcome.findings == ()
+    assert outcome.causes == {Cause.BUDGET}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "reservation_usd"
+    assert spend.committed_usd <= Decimal("0.25")
+
+
+def test_a_reserve_does_not_fire_when_nothing_has_verified(tmp_path):
+    """The nothing-verified guard: an attempt whose every tool call was
+    refused has nothing to finalize from, so the dollar boundary it
+    reaches fires no reserve -- the ordinary dollar stop ends it, with no
+    nudge in the record. A mutant that drops the guard fires at the first
+    boundary and the nudge appears."""
+    limits = replace(
+        LIMITS,
+        reservation_usd=Decimal("0.25"),
+        max_calls=20,
+        max_turns=10,
+        no_progress_turns=50,
+        duplicate_calls=50,
+    )
+    refused = [tools(("rm", {"path": f"x{n}"})) for n in range(1, 9)]
+    outcome, _, spend = attempt(tmp_path, refused, limits=limits)
+    assert all(tool.status == Status.REJECTED.name for tool in outcome.tools)
+    assert outcome.findings == ()
+    # Nothing was ever read, so the cut carries the unread files too.
+    assert outcome.causes == {Cause.BUDGET, Cause.FILES_UNREAD}
+    assert outcome.nudges == ()
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "reservation_usd"
+    assert spend.committed_usd <= Decimal("0.25")
+
+
+def test_the_lens_clock_reserve_fires_at_the_exact_boundary(tmp_path):
+    """The lens clock's exact boundary: the attempt's elapsed time plus
+    one full request timeout reaching the lens wall exactly is the
+    boundary -- the finalize turn is issued with zero slack, three turns
+    used, and the stop names the second the wall was met. A `>=`/`>`
+    off-by-one fires one turn later, spends a fourth turn on tool work
+    and reads `350.000s`, so both the turn count and the observed time
+    kill it."""
+    clock = FakeClock()
+    model = _TimedModel(
+        [
+            advance(clock, 50, READ_ALL),
+            _finalize_or(advance(clock, 250, _tool_turn("t3"))),
+            _finalize_or(_tool_turn("t4")),
+        ],
+        clock=clock,
+    )
+    limits = replace(LIMITS, lens_wall_s=400, review_wall_s=1000, max_turns=10)
+    outcome, _, _ = attempt(tmp_path, [], limits=limits, clock=clock, model=model)
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.attestation is Attestation.ATTESTED
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.causes == {Cause.LENS_CLOCK}
+    assert outcome.turns == 3
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.observed == (
+        "300.000s elapsed; another full turn (100s) would not fit"
+    )
+    assert all(t < 400 for t in model.issued_at)
 
 
 def test_a_zero_cost_is_a_cost_and_settles_at_zero(tmp_path):

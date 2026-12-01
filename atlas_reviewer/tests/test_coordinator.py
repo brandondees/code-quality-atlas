@@ -748,7 +748,7 @@ def test_the_held_folds_the_attempts_current_state(tmp_path):
     assert outcome.unread == ()
     assert outcome.turns == 5
     assert len(outcome.tools) == 2
-    assert outcome.nudges == ("unread-files", "quote-repair")
+    assert outcome.nudges == ("unread-files", "quote-repair", "turn-cap")
     assert Cause.QUOTES_FAILED in outcome.causes
     assert Cause.UNPARSED in outcome.causes
     assert Cause.TURN_CAP in outcome.causes
@@ -766,7 +766,10 @@ def test_a_budget_stop_before_the_repair_call_leaves_it_uncounted(tmp_path):
     )
     (lens,) = result.lenses
     outcome = lens.outcome
-    assert outcome.nudges == ()
+    # Issue #906: the settled spend plus two more calls' worst cases no
+    # longer fit, so the reply turn is the held-back finalize -- the
+    # budget stop it names is the one the repair call then meets.
+    assert outcome.nudges == ("reservation",)
     assert [c.verified for c in outcome.findings] == [True, False]
     assert outcome.causes == {Cause.QUOTES_FAILED, Cause.BUDGET}
     assert outcome.limit_hit is not None
@@ -786,7 +789,9 @@ def test_a_repair_turn_queued_but_never_sent_is_not_counted(tmp_path):
         limits=replace(LIMITS, max_turns=2, retries=0),
     )
     (lens,) = result.lenses
-    assert lens.outcome.nudges == ()
+    # Issue #906: the cap's last turn is held for the finalize, so the
+    # reserve fired before the reply that queued the repair was judged.
+    assert lens.outcome.nudges == ("turn-cap",)
     assert [c.verified for c in lens.outcome.findings] == [True, False]
     assert "quote-repair turn" not in render_draft(result, Redactor())
 

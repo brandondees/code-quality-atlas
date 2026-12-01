@@ -139,7 +139,8 @@ def report_call(
 def note_nudge(label: str) -> None:
     """Name the harness-injected turn the next model call answers: one of
     `unread-files`, `no-progress`, `duplicate-calls`, `quote-repair`,
-    `session-limit`."""
+    `session-limit`, and the limits' reserve (issue #906): `turn-cap`,
+    `lens-clock`, `review-clock`, `reservation`."""
     _NUDGE.set(label)
 
 

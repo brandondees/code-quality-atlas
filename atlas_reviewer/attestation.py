@@ -210,8 +210,9 @@ class AttemptOutcome:
     dropped: tuple[str, ...] = ()
     # The harness-injected turns this attempt answered, in order:
     # `unread-files`, `no-progress`, `duplicate-calls` (D58),
-    # `quote-repair` (D64), `session-limit` (issue #693). Controller
-    # labels, not model text.
+    # `quote-repair` (D64), `session-limit` (issue #693), and the limits'
+    # finalize reserve (issue #906): `turn-cap`, `lens-clock`,
+    # `review-clock`, `reservation`. Controller labels, not model text.
     nudges: tuple[str, ...] = ()
     # The shared diff prefix's decision for this attempt (D65), controller
     # text: that the prefix was inlined and at what size, or why the diff
