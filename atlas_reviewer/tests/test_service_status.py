@@ -717,6 +717,31 @@ def test_a_degraded_tier_reports_itself_once_for_a_covered_refusal(monkeypatch):
     assert _review_calls(github) == []
 
 
+def test_a_covered_refusal_after_degradation_adds_no_entry(monkeypatch):
+    """The tier went off on an earlier update; a covered refusal still
+    adds no conversation entry -- the check tier's absence does not
+    resurrect one the caller says is already there."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    # The acknowledgement lands on the comment path as the tier degrades.
+    assert "check-run status is off" in publisher.publish(EVENT, STARTED)
+    before = len(github.calls)
+    assert publisher.publish(EVENT, REFUSED, KEY_REFUSED, covered_by_post=True) == ""
+    assert len(github.calls) == before
+
+
+def test_a_covered_refusal_after_a_failed_ack_create_posts_nothing(monkeypatch):
+    """The degraded tier and a refused ack create left no status review in
+    place; a covered refusal still adds none rather than creating the
+    entry the caller says exists."""
+    github = GitHub(review_create_status=422)
+    publisher = _publisher(github, monkeypatch, refused_checks=True)
+    assert publisher.publish(EVENT, STARTED) != ""
+    github.review_create_status = 200
+    assert publisher.publish(EVENT, REFUSED, SIZE_CAP, covered_by_post=True) == ""
+    assert github.reviews == []
+
+
 def test_a_failing_fallback_list_is_named_with_the_update(monkeypatch):
     github = GitHub(review_update_status=422, overrides={"/page=2": 503})
     publisher = _publisher(github, monkeypatch)

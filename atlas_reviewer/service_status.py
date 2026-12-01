@@ -416,18 +416,19 @@ class StatusPublisher:
                 # on this update's return, once per process.
                 self._checks = False
                 notice = f"check-run status is off ({error})"
-                if phase == COMPLETED or covered_by_post:
+                if covered_by_post:
                     return notice
                 errors.append(notice)
             elif error:
                 errors.append(f"check run: {error}")
-        review_needed = not self._checks or (
+        # `covered_by_post` governs the comment path whatever state the
+        # check tier is in -- a tier that degraded this update or an
+        # earlier one does not resurrect the conversation entry the
+        # caller says is already there.
+        review_needed = not covered_by_post and (
             phase == COMPLETED
-            or (
-                phase in {REFUSED, FAILED, SUPERSEDED}
-                and not check_done
-                and not covered_by_post
-            )
+            or not self._checks
+            or (phase in {REFUSED, FAILED, SUPERSEDED} and not check_done)
         )
         if review_needed:
             error = self._publish_review(event, phase, reason)
