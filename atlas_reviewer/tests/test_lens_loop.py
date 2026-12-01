@@ -1836,6 +1836,90 @@ def test_a_finalize_reply_whose_quotes_fail_keeps_no_verified_claim(tmp_path):
     assert outcome.limit_hit.limit == "max_turns"
 
 
+def test_a_disobeyed_finalize_nudge_is_not_fired_again_at_the_refusal(tmp_path):
+    """The one-finalize guarantee through the post-nudge refusal path: the
+    model that answers the held turn with more tool work is not nudged
+    again at the next boundary -- the reservation's genuine stop ends the
+    attempt as any dollar stop does, with the first nudge still the only
+    one in the record. A mutant that drops the `limit_nudged` gate fires
+    the reserve again at the refusal's boundary and this reads two."""
+    limits = replace(
+        LIMITS, reservation_usd=Decimal("0.25"), max_calls=20, max_turns=10
+    )
+    script = [
+        READ_ALL,
+        replace(_tool_turn("t2"), cost_usd=Decimal("0.05")),
+        replace(_tool_turn("t3"), cost_usd=Decimal("0.05")),
+        replace(_tool_turn("t4"), cost_usd=Decimal("0.05")),
+    ]
+    model = ScriptedLensModel(script, worst_usd=Decimal("0.10"))
+    outcome, _, spend = attempt(tmp_path, [], limits=limits, model=model)
+    assert outcome.nudges == ("reservation",)
+    assert outcome.findings == ()
+    assert outcome.causes == {Cause.BUDGET}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "reservation_usd"
+    assert spend.committed_usd <= Decimal("0.25")
+
+
+def test_a_reserve_does_not_fire_when_nothing_has_verified(tmp_path):
+    """The nothing-verified guard: an attempt whose every tool call was
+    refused has nothing to finalize from, so the dollar boundary it
+    reaches fires no reserve -- the ordinary dollar stop ends it, with no
+    nudge in the record. A mutant that drops the guard fires at the first
+    boundary and the nudge appears."""
+    limits = replace(
+        LIMITS,
+        reservation_usd=Decimal("0.25"),
+        max_calls=20,
+        max_turns=10,
+        no_progress_turns=50,
+        duplicate_calls=50,
+    )
+    refused = [tools(("rm", {"path": f"x{n}"})) for n in range(1, 9)]
+    outcome, _, spend = attempt(tmp_path, refused, limits=limits)
+    assert all(tool.status == Status.REJECTED.name for tool in outcome.tools)
+    assert outcome.findings == ()
+    # Nothing was ever read, so the cut carries the unread files too.
+    assert outcome.causes == {Cause.BUDGET, Cause.FILES_UNREAD}
+    assert outcome.nudges == ()
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "reservation_usd"
+    assert spend.committed_usd <= Decimal("0.25")
+
+
+def test_the_lens_clock_reserve_fires_at_the_exact_boundary(tmp_path):
+    """The lens clock's exact boundary: the attempt's elapsed time plus
+    one full request timeout reaching the lens wall exactly is the
+    boundary -- the finalize turn is issued with zero slack, three turns
+    used, and the stop names the second the wall was met. A `>=`/`>`
+    off-by-one fires one turn later, spends a fourth turn on tool work
+    and reads `350.000s`, so both the turn count and the observed time
+    kill it."""
+    clock = FakeClock()
+    model = _TimedModel(
+        [
+            advance(clock, 50, READ_ALL),
+            _finalize_or(advance(clock, 250, _tool_turn("t3"))),
+            _finalize_or(_tool_turn("t4")),
+        ],
+        clock=clock,
+    )
+    limits = replace(LIMITS, lens_wall_s=400, review_wall_s=1000, max_turns=10)
+    outcome, _, _ = attempt(tmp_path, [], limits=limits, clock=clock, model=model)
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.attestation is Attestation.ATTESTED
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.causes == {Cause.LENS_CLOCK}
+    assert outcome.turns == 3
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.observed == (
+        "300.000s elapsed; another full turn (100s) would not fit"
+    )
+    assert all(t < 400 for t in model.issued_at)
+
+
 def test_a_zero_cost_is_a_cost_and_settles_at_zero(tmp_path):
     model = ScriptedLensModel([replace(READ_ALL, cost_usd=Decimal(0)), final()])
     _, _, spend = attempt(tmp_path, [], model=model)

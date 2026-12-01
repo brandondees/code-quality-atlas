@@ -2845,8 +2845,10 @@ def _finalize_reserve(
     The dollar reservation: the settled spend plus two more calls' worst
     cases -- this turn's and the finalize's, estimated at the last placed
     call's own worst case, never re-priced here (`worst_case_usd` is the
-    model's to call) -- no longer fit, read with nothing in flight so
-    another lens's temporary hold cannot fire it. A queued follow-up turn
+    model's to call) -- no longer fit, read at the settled spend, which
+    counts other lenses' settled bills and their held reservations but
+    not their in-flight worst cases: an un-settled reservation cannot
+    fire it, a held one can. A queued follow-up turn
     (the unread list, a repair) is answered first: the reserve does not
     preempt work already owed, and the turn after it is judged on its own
     merits."""
