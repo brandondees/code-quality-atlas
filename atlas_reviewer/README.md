@@ -1627,8 +1627,8 @@ header is refused (D39).
 protocol probe, the stdin round-trip did not come back `ok`, the upload
 round-trip did not (its payloads are the body sizes a live exec was seen
 to truncate while carrying them whole -- 75 KB and 200 KB -- plus, since
-#929 saw a persistent short chunk 22 there, the 3 MiB and 8 MiB sizes
-the tree and history-bundle uploads run at), or the
+issue #929 saw a persistent short chunk 22 there, the 3 MiB and 8 MiB
+sizes the tree and history-bundle uploads run at), or the
 outbound-connection check got out (`OPEN`), so a script cannot take an
 unusable runner for a ready one. That check tries a bounded TCP connect to
 an IP literal and to a hostname; `no outbound connection` means both were
