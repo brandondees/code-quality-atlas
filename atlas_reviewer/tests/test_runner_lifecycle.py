@@ -61,6 +61,7 @@ from atlas_reviewer.runner import (
     parse_exit,
     parse_paths,
     parse_probe,
+    probe_concurrently,
     probe_runner,
     probe_script,
     run_disposable,
@@ -2027,6 +2028,79 @@ def test_the_probe_recovers_a_truncated_upload_payload():
     )
     assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
     assert outcome.report.status is RunnerStatus.COMPLETED
+
+
+def test_probes_run_concurrently_and_every_sprite_is_destroyed():
+    """Issue #913's probe requirement: several Sprites in flight at once,
+    so the short-write and egress-race failures reproduce where they only
+    appear under load -- and every Sprite the probe created is destroyed
+    before the probe returns. The barrier makes the overlap itself the
+    proof: a probe serialized behind its siblings never meets them."""
+    barrier = threading.Barrier(3)
+    met: list[int] = []
+
+    class MeetsTheOthers(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "atlas-probe" in argv[-1]:
+                met.append(barrier.wait(_SYNC_WAIT_S))
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = MeetsTheOthers(rules=OK_RULES)
+    clock = FakeClock()
+    names = [runner_name(clock) for _ in range(3)]
+    outcomes = probe_concurrently(
+        api, MemoryLedger(), TOOLS, names=names,
+        deadline_s=60, clock=clock,
+    )  # fmt: skip
+    assert [o.report.runner_name for o in outcomes] == names
+    assert all(o.report.status is RunnerStatus.COMPLETED for o in outcomes)
+    assert all(o.upload_check.startswith("ok:") for o in outcomes)
+    assert sorted(met) == [0, 1, 2]
+    assert api.live_names() == ()
+
+
+def test_a_failed_concurrent_probe_still_destroys_the_survivors():
+    """A create one concurrent probe was refused is fatal to the probe
+    command -- it raises out after every thread has joined -- and the
+    Sprites the siblings created are still destroyed: no probe leaves a
+    runner behind, its own or a sibling's."""
+
+    @dataclass
+    class SecondCreateRefused(FakeSprites):
+        created: list[str] = field(default_factory=list)
+
+        def create(self, name):
+            self.created.append(name)
+            if len(self.created) == 2:
+                raise RefusedError("Sprites HTTP 409: sprite already exists")
+            super().create(name)
+
+    api = SecondCreateRefused(rules=OK_RULES)
+    clock = FakeClock()
+    names = [runner_name(clock) for _ in range(3)]
+    with pytest.raises(CreateRefusedError):
+        probe_concurrently(
+            api, MemoryLedger(), TOOLS, names=names,
+            deadline_s=60, clock=clock,
+        )  # fmt: skip
+    assert api.live_names() == ()
+
+
+def test_a_concurrent_probe_thread_crash_is_raised_after_every_destroy():
+    class Crashes(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "atlas-probe" in argv[-1]:
+                raise RuntimeError("crashed mid-probe")
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = Crashes(rules=OK_RULES)
+    clock = FakeClock()
+    names = [runner_name(clock) for _ in range(2)]
+    with pytest.raises(RuntimeError, match="crashed mid-probe"):
+        probe_concurrently(
+            api, MemoryLedger(), TOOLS, names=names, deadline_s=60, clock=clock
+        )
+    assert api.live_names() == ()
 
 
 def test_destroy_attempts_and_verification_are_recorded_when_delete_fails():

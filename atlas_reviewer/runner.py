@@ -1047,6 +1047,56 @@ def _scrub_bytes(raw: bytes, scrub: Callable[[str], str]) -> bytes:
     return scrub(text).encode("utf-8", "surrogateescape")
 
 
+def probe_concurrently(
+    api: SpritesApi,
+    ledger: RunnerLedger,
+    tools: tuple[ToolSpec, ...],
+    *,
+    names: Sequence[str],
+    deadline_s: float,
+    clock: Clock,
+    telemetry: Telemetry | None = None,
+    first_frame_s: float = FIRST_FRAME_BUDGET_S,
+) -> tuple[ProbeOutcome, ...]:
+    """Several protocol probes in flight at once (issue #913): the live
+    failures the probe exists to catch -- short chunked uploads, a
+    deny-all flip the behavioral check races -- only appeared with
+    several Sprites running concurrently, so the probe runs this many
+    runners at once. Each is its own disposable runner -- created,
+    probed, destroyed in its own thread -- and every thread is joined
+    before this returns, so no Sprite outlives the probe whatever any
+    sibling did; a thread that ended without an outcome is the failure
+    it is, raised after the joins. The telemetry is one shared sink: the
+    runners' events interleave in it, in the order they happened."""
+    outcomes: list[ProbeOutcome | None] = [None] * len(names)
+    failures: list[BaseException] = []
+
+    def probe_one(index: int, name: str) -> None:
+        try:
+            outcomes[index] = probe_runner(
+                api, ledger, tools, name=name, deadline_s=deadline_s,
+                clock=clock, telemetry=telemetry, first_frame_s=first_frame_s,
+            )  # fmt: skip
+        except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(
+            target=probe_one, args=(index, name), name=f"atlas-probe-{name}"
+        )
+        for index, name in enumerate(names)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failures:
+        raise failures[0]
+    if any(outcome is None for outcome in outcomes):
+        raise BoundaryError("a concurrent probe thread ended without an outcome")
+    return tuple(outcome for outcome in outcomes if outcome is not None)
+
+
 _EGRESS_CONNECT = """import socket,sys
 h,p=sys.argv[1].rsplit(':',1)
 try:
