@@ -7331,3 +7331,17 @@ backstop -- and a create 404 is a definitive refusal again, failing at
 once with nothing deleted. D103 carries the assumption (Sprites refuses
 an existing name with 4xx) and its revisit trigger, and D41 now points at
 the exception.
+
+## 2026-12-01 — the final destroy after a `cleaned` create verifies only (fix round 2)
+
+The routine review's Minor on the create slice held even after the
+success-stall narrowing: the final destroy still sent a delete after
+`cleaned`, and the retry loop that follows the cleanup had re-opened a
+window for a *sibling's* create to land on the freed name before the run
+ended — that delete could not tell a sibling's landing from anything of
+this run's. The final destroy after `cleaned` now runs the existence
+check alone: absent is `DESTROYED_VERIFIED` with the ledger cleared,
+present is `DESTROY_UNVERIFIED` with the entry standing, and nothing is
+deleted. Nothing is lost — the cleaned create had already completed
+server-side when the cleanup deleted it, so this run's own Sprite cannot
+land later; the check the old delete was performing is the cleanup's own.

@@ -365,6 +365,37 @@ def test_a_delete_that_leaves_the_name_stops_the_retry():
     assert ledger.pending() == (NAME,)
 
 
+def test_a_sprite_landing_after_the_cleanup_is_not_deleted_at_the_final_destroy(
+    monkeypatch,
+):
+    """After a `cleaned` outcome the final destroy verifies only: the
+    stalled create had already completed server-side when the cleanup
+    deleted it, so a name present at the end did not come from this run --
+    a sibling review's landing between the cleanup and the give-up is the
+    sweep's call, not this run's delete."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _acting_create(_SUCCESS_STALL, 10**9)(rules=OK_RULES)
+    ledger = MemoryLedger()
+    checked = api.exists
+    checks = {"n": 0}
+
+    def sibling_lands_before_the_final_check(name):
+        checks["n"] += 1
+        # One existence check per cleanup, then the final destroy's own:
+        # the last one is where the sibling's Sprite has appeared.
+        if checks["n"] == 1 + CREATE_UNKNOWN_RETRIES + 1:
+            FakeSprites.create(api, NAME)
+        return checked(name)
+
+    api.exists = sibling_lands_before_the_final_check
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("delete") == 1 + CREATE_UNKNOWN_RETRIES
+    assert api.live_names() == (NAME,)
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+
+
 def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
     """When the delete or its verification itself fails, the name cannot
     be known absent, so no retry starts over it and the ledger entry

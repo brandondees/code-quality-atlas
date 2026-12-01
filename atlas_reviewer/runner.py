@@ -33,8 +33,10 @@ cleanup ends at most that plus one call window after it starts:
    and whose response then stalled is different: the stalled response's
    own status line names this run's Sprite, so the name is deleted and
    verified absent before the create is retried or given up (#934), and
-   the outcome `cleaned` still deletes at the final destroy, which
-   verifies the name stays absent. Every other verdict loss -- a 5xx, a
+   the outcome `cleaned` makes the final destroy a verification only: the
+   stalled create had already completed server-side when the cleanup
+   deleted it, so a name present at the end is not this run's and is left
+   for the sweep. Every other verdict loss -- a 5xx, a
    server that never sent a byte, a dead connection -- stays unknown: the
    sweep owns it.
 
@@ -454,8 +456,9 @@ class _Create:
     name: `cleaned` is a create whose success status the server sent and
     whose response then stalled -- the status is this run's own answer, so
     the name it names is this run's Sprite -- and this process deleted and
-    verified it absent before retrying; the final destroy deletes once
-    more, which verifies the name stays absent (#934). Another review of
+    verified it absent before retrying; the final destroy then verifies
+    the name only, deleting nothing, because nothing of this run's can
+    land after a create the server had already finished (#934). Another review of
     the same commit uses the same name, which is why a bare `unknown`
     never deletes: a 5xx, a server that never sent a byte, or a dead
     connection does not show the server ever made the Sprite, nor that the
@@ -702,7 +705,22 @@ class _Destroyer:
     def _destroy(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if trigger == "watchdog":
             telemetry.record("watchdog", "fired", {"runner": self._name})
-        if self._create.outcome not in ("settled", "cleaned"):
+        outcome = self._create.outcome
+        if outcome == "cleaned":
+            # The success-stall create had already completed server-side
+            # when its cleanup deleted it, so nothing of this run's can
+            # land later: the final check is verification only. A name
+            # present now did not come from this run -- a sibling review's
+            # landing between the cleanup and this check is the sweep's
+            # call to delete, not this run's (#934 fix round 2).
+            if self._budget_left() <= 0:
+                return self._budget_spent(
+                    telemetry, trigger, "before the existence check"
+                )
+            return self._outcome(
+                telemetry, trigger, self._verified_status(telemetry, trigger)
+            )
+        if outcome != "settled":
             return self._without_delete(telemetry, trigger)
         for n in (1, 2):
             if self._budget_left() <= 0:
