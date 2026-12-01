@@ -64,6 +64,7 @@ _KNOWN_EXTERNAL_READS = (
     "fly.toml",
     ".dockerignore",
     ".gitignore",
+    ".gitattributes",  # test_repo_tarball_archive_under_cap.py's export-ignore rules
 )
 
 
