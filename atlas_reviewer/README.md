@@ -539,10 +539,10 @@ the picker's fixed 8-lens cap, so a plan with more lenses is now an
 ordinary outcome of the guideline, not a misconfiguration; the same two
 levers cover it, and no lens-count cap was added to keep plans inside
 the deadline. A review the
-parent kills at the deadline posts nothing: the job
-fails, the failure is a telemetry
-event, and the review child's own stop has already destroyed its Sprite.
-A later push of the same head can queue it again. The child
+parent kills at the deadline posts no review: the job fails, the failure
+is a telemetry event, the review child's own stop has already destroyed
+its Sprite, and the status layer (issue #910) names the deadline class on
+the pull request. A later push of the same head can queue it again. The child
 process receives only an allowlist: the OpenRouter key, because it calls
 the model, the Sprites token, because it creates and destroys the Sprite,
 a read-only installation token, `ATLAS_MODEL`, `ATLAS_PROVIDERS`,
@@ -552,8 +552,9 @@ knobs and `ATLAS_REVIEW_CEILING_USD` included; the one-shot command
 ignores them), and the process basics.
 It does not receive the webhook secret, the App private key, or a Fly API
 token. Exit 0, 4 and 5 are finished
-reviews and are posted. Any other exit posts nothing; the failure is a
-telemetry event.
+reviews and are posted. Any other exit posts no review; the failure or
+refusal is named on the pull request by the status layer (issue #910)
+with its reason class, and on the telemetry event.
 
 The post is one pull-request review whose event is COMMENT. The body says
 the review is advisory and not a substitute for the full Claude Code
@@ -3050,6 +3051,7 @@ D41 records the 2026-11-12 probe that did.
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |
+| `service_status.py` | the review's status on its own pull request (#910): the acknowledgement before the child runs, the refusal and failure notices as one reason class each, completion tied to the posted review — a check run when the App serves `checks: write`, one in-place status review per head otherwise; every body is fixed service text, and a status failure is a telemetry event, never a review failure | GitHub |
 | `service.py` | webhook HTTP server and the review worker; after the operator's envelope passes, reads the repo's default-branch `REVIEW.md` (the branch that changes only through reviewed merges, never the PR head or the PR's own base branch) through a read-only App client built from the same credentials as the head-change classifier's, and applies the repo's own narrowing, logging every skip with its reason and every failed or unusable read as a recorded gap; the handler's GitHub reads share one overall budget | network |
 
 ## Trust boundaries

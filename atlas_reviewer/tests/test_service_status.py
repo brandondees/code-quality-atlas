@@ -8,6 +8,7 @@ import json
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -1637,3 +1638,18 @@ def _raising_publisher(exception):
         raise exception
 
     return publisher
+
+
+# -------------------------------- the runbook's own claims
+
+
+def test_the_runbook_documents_the_status_mechanism_and_its_permission():
+    """The deploy runbook is where the App's permissions are recorded; the
+    status layer's claims live there and stay pinned here."""
+    runbook = (
+        Path(__file__).parents[2] / "atlas_reviewer/deploy-service.md"
+    ).read_text(encoding="utf-8")
+    assert "issue #910" in runbook
+    assert "atlas-reviewer" in runbook and "check run" in runbook
+    assert "checks: write" in runbook
+    assert "pull_requests: write" in runbook

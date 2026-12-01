@@ -7179,3 +7179,67 @@ archive, and `FIXTURE.md` must still be present — the narrowing asserted,
 not assumed. `.gitattributes` joined ci.yml's `python` paths-filter and
 the session-log gate's mechanical exclusions so an attributes-only PR
 still reruns the guard.
+
+## 2026-11-30 — the service publishes review status on the pull request (issue #910)
+
+The trigger was the Nov 30 live behavior: every review that day —
+issues #902, #903, #904, and #908 — was refused at the child's staging —
+the source archive over `MAX_TARBALL_BYTES`, the child's boundary exit —
+and the service posted nothing, because the posting layer publishes only
+a finished review; on the pull request, a refused review was
+indistinguishable from a webhook that never arrived. `atlas_reviewer/service_status.py` is the
+status layer the issue asks for, and the worker calls it at the five
+moments the review's life has: the acknowledgement the moment a claimed
+job is about to run its child (before staging, so the exit-3 refusal
+lands on a PR that already shows the review was admitted), the refusal or
+failure notice when a run settles failed, the supersede notice through
+the one `_note` choke point every supersede settle passes, the refused
+key's cause class beside the D92 error post, and completion tied to the
+posted review.
+
+Two mechanisms, in preference order, per the brief's "check run if the
+App's permissions allow it, comments either way." The check run at the
+reviewed head is preferred: `in_progress` at the ack, one completed run
+at the terminal state — `success` when the COMMENT review posts,
+`neutral` for a refusal or a superseded head, `failure` for a deadline or
+an internal error — found by name and App at the head before it is
+created, so a retry or a redelivered webhook updates the same run. The
+App's documented grant (`deploy-service.md`) names `pull_requests: write`
+as the only write, so `checks: write` is not known to be granted; the
+token is minted for it anyway at the first status update, and a mint
+refusal or a 401/403/404 on the check-run endpoints degrades the
+publisher to the comment path for the rest of the process, named once on
+the telemetry — granting the permission is what keeps the check-run path
+up from the next restart, and the runbook now says so. The comment path
+is the surface the documented grant already serves, the same COMMENT-event
+shape D92's error post established: one status review per head, body a
+fixed header plus the phase's sentence plus the
+`<!-- atlas-service-status: repo#pr#sha -->` marker, updated in place
+through the update-a-review endpoint; an update GitHub refuses falls back
+to one further review carrying the `final` marker, so a refusal is
+visible even where the update is not taken and never piles past that.
+Completion updates the head's status review in place to the finished
+sentence — an update adds no conversation entry, so the conversation
+still shows the one status review with the posted review beneath it —
+and a superseded head without a status review of its own gains none,
+while its check run still closes. A round-1 review of the single-PR
+shape this stack came from caught two slips this entry describes as
+fixed: the covered-refusal flag now gates the comment path whatever
+state the check tier is in (a tier that degraded no longer resurrects a
+conversation entry the caller says is already there), and the completion
+is that in-place update rather than a silent no-op that left the entry
+claiming a review was running.
+
+The reason classes are the fixed set the worker's outcomes map onto
+(`size-cap`, `staging-refused`, `budget`, `key-refused`, `tenant-refused`,
+`credentials-refused`, `deadline`, `post-failed`, `internal-error`,
+`superseded`), picked by `reason_class` from fixed patterns over the run
+error — the child's stderr tail is untrusted, so the pattern match picks
+the class and the posted text is written in the module, never derived; a
+test pins that no part of the tail reaches a status body. Status posting
+failures are the worker's telemetry and nothing more — the
+`_status_update` wrapper catches its own raises, so the status layer
+cannot fail, block or crash a review. Offline throughout, per the brief:
+the tests drive the publisher through an HTTP fake and stub the checks
+mint at the class boundary; no model key, Sprite, Fly or live GitHub call
+was made.

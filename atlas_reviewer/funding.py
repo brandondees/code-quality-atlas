@@ -237,7 +237,9 @@ class FundingSelection:
     head. When at least one source matches the model and every one of
     them is marked unavailable, and this head has no recorded cause,
     the worker posts the selector's notice. A probe failure while a
-    source is still eligible posts nothing."""
+    source is still eligible posts no review -- the status layer (issue
+    #910) does record that attempt's refusal class on the pull
+    request."""
 
     choice: FundingChoice | None = None
     error: str = ""
