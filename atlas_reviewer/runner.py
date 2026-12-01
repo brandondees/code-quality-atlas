@@ -29,7 +29,12 @@ cleanup ends at most that plus one call window after it starts:
    watchdog's, which can run while `create` is still in flight, and not
    after a create whose outcome is unknown or once the cleanup budget is
    spent: those report DESTROY_UNVERIFIED and leave the entry for
-   `sweep --force-live`.
+   `sweep --force-live`. A create that failed without a verdict -- a
+   stalled response or a 5xx -- is different: the server may have made
+   the Sprite anyway, so the name is deleted and verified absent before
+   the create is retried or given up (#934), and the outcome `cleaned`
+   still deletes at the final destroy, which catches the landing that
+   completes only after the cleanup looked.
 
 Upload and unpack are separate execs so a transport stall and a slow or
 stuck extraction fail with different labels. Every exec error names its
@@ -202,6 +207,15 @@ CREATE_BACKOFF_BASE_S = 2.0
 CREATE_BACKOFF_MAX_S = 60.0
 CREATE_RETRY_AFTER_CAP_S = 120.0
 DEFAULT_CREATE_RETRIES = 6
+# How a create that ended without a verdict is retried (#934): a stalled
+# response or a 5xx may have been answered by a server that acted, so the
+# name is deleted and verified absent before every retry, and the waits
+# are short -- 0.5s, 1s, 2s -- because a stalled control plane costs a
+# lens seconds of waiting, not the 429 schedule's minutes. The same short
+# schedule is what the other control-plane calls of `_provision` retry on.
+CREATE_UNKNOWN_RETRIES = 3
+CONTROL_RETRY_BASE_S = 0.5
+CONTROL_RETRY_MAX_S = 8.0
 # How many creates one review may have in flight at once. The 2026-11-14
 # trials saw about 12 Sprites starting together draw 429s the short backoff
 # could not wait out; the coordinator passes a gate of this size
@@ -426,19 +440,23 @@ class Deadline:
         return left
 
 
-CreateOutcome = Literal["not started", "unknown", "refused", "settled"]
+CreateOutcome = Literal["not started", "unknown", "refused", "settled", "cleaned"]
 
 
 @dataclass
 class _Create:
-    """Whether this process's `create` made the runner. Only `settled`
-    shows it did, so only then may cleanup delete the name: another
-    review of the same commit uses the same name. `refused` is a 4xx
-    answer (nothing was made, or the name is someone else's). `unknown`
-    while it is in flight and after it raised otherwise: a client-side
-    failure (a timeout, a 5xx a proxy sent after forwarding) does not show
-    the server never made the Sprite, nor that the Sprite is this
-    process's."""
+    """Whether this process's `create` made the runner. `settled` shows it
+    did and the Sprite answers, so `settled` and `cleaned` may delete the
+    name: `cleaned` is a create that failed without a verdict (a stall, a
+    5xx) whose name this process then deleted and verified absent, and the
+    final destroy deletes it once more, so a Sprite the server finished
+    after the cleanup looked is still caught (#934). Another review of the
+    same commit uses the same name, which is why a bare `unknown` never
+    deletes. `refused` is a 4xx answer (nothing was made, or the name is
+    someone else's). `unknown` while it is in flight and after it raised
+    otherwise without a verified cleanup: a client-side failure (a
+    timeout, a 5xx a proxy sent after forwarding) does not show the server
+    never made the Sprite, nor that the Sprite is this process's."""
 
     outcome: CreateOutcome = "not started"
 
@@ -637,12 +655,13 @@ class _Destroyer:
         Any other trigger destroys again even after the watchdog did,
         because a create in flight when the watchdog fired can settle
         after it; for the same reason the watchdog never clears the ledger
-        entry. No trigger deletes unless this process's create settled:
-        with the create refused or never started nothing was made here, so
-        the result is NOT_CREATED; with its outcome unknown the Sprite may
-        be another review's, so the entry stays for a `sweep --force-live`
-        the operator runs and the result is DESTROY_UNVERIFIED. A telemetry write
-        failure must not stop cleanup, so cleanup is redone untraced and
+        entry. No trigger deletes unless this process's create settled or
+        was cleaned: with the create refused or never started nothing was
+        made here, so the result is NOT_CREATED; with its outcome unknown
+        the Sprite may be another review's, so the entry stays for a
+        `sweep --force-live` the operator runs and the result is
+        DESTROY_UNVERIFIED. A telemetry write failure must not stop
+        cleanup, so cleanup is redone untraced and
         the error re-raised, carrying the cleanup result as a note.
 
         Cleanup has `CLEANUP_BUDGET_S` from the first destroy: a destroy
@@ -679,7 +698,7 @@ class _Destroyer:
     def _destroy(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if trigger == "watchdog":
             telemetry.record("watchdog", "fired", {"runner": self._name})
-        if self._create.outcome != "settled":
+        if self._create.outcome not in ("settled", "cleaned"):
             return self._without_delete(telemetry, trigger)
         for n in (1, 2):
             if self._budget_left() <= 0:
@@ -1287,6 +1306,18 @@ def _upload_check(run: _Run) -> str:
     return f"ok: uploaded {sizes} bytes"
 
 
+def _control_waits(retries: int) -> tuple[float, ...]:
+    """`retries` short waits, doubling from `CONTROL_RETRY_BASE_S` and
+    capped at `CONTROL_RETRY_MAX_S`: the schedule a control-plane call
+    that lost its answer (#934) retries on -- with the default three, at
+    most 3.5s of waiting between attempts, against the 429 schedule's
+    minutes."""
+    return tuple(
+        min(CONTROL_RETRY_BASE_S * 2**i, CONTROL_RETRY_MAX_S)
+        for i in range(max(retries, 0))
+    )
+
+
 def _create_waits(retries: int) -> tuple[float, ...]:
     """`retries` waits, doubling from `CREATE_BACKOFF_BASE_S` and capped at
     `CREATE_BACKOFF_MAX_S`. The default six spend at most about two minutes
@@ -1341,14 +1372,21 @@ def _create_with_backoff(run: _Run) -> None:
 
 
 def _create_attempts(run: _Run) -> None:
-    """The create itself, with the 429 waits. `unknown` is set only while a
-    create call is actually in flight or its outcome is genuinely unclear:
-    the call's own 429 says nothing was made, so the outcome goes back to
+    """The create itself, with the 429 waits and, since #934, the verdict
+    failures' own short schedule. `unknown` is set only while a create
+    call is actually in flight or its outcome is genuinely unclear: the
+    call's own 429 says nothing was made, so the outcome goes back to
     `not started` for the wait, and a deadline that fires during it leaves
-    cleanup nothing to guess about."""
+    cleanup nothing to guess about. A create that failed without a verdict
+    -- a stalled response, a 5xx, a connection that died mid-exchange --
+    may have made the Sprite anyway, so the name is deleted and verified
+    absent before the retry or the give-up; only a cleanup that could not
+    verify leaves the outcome `unknown` and stops the loop."""
     api, name, t = run.api, run.name, run.telemetry
     waits = _create_waits(run.create_retries)
+    stall_waits = _control_waits(CREATE_UNKNOWN_RETRIES)
     waits_done = 0
+    stalls_done = 0
     while True:
         try:
             run.create.outcome = "unknown"
@@ -1380,6 +1418,79 @@ def _create_attempts(run: _Run) -> None:
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
             run.deadline.check("create retry")
             waits_done += 1
+        except RefusedError:
+            # A 4xx refusal is definitive in the other direction: the
+            # server answered and did not act, so there is nothing of this
+            # create to clean up and nothing to wait out. The winner of a
+            # shared name is exactly this case.
+            raise
+        except BoundaryError as exc:
+            # No verdict: the server may have acted. Clean the name, then
+            # retry on the short schedule or give up with the name empty.
+            if not _delete_unsettled_create(run):
+                raise
+            if stalls_done >= len(stall_waits):
+                t.record(
+                    "create", "gave up",
+                    {"attempts": stalls_done + 1},
+                    status=ERROR, error=str(exc),
+                )  # fmt: skip
+                raise
+            delay = _wait_s(None, stall_waits[stalls_done])
+            t.record(
+                "create", "stall retry",
+                {"attempt": stalls_done + 1, "wait_s": round(delay, 1)},
+            )  # fmt: skip
+            run.deadline.check("create retry")
+            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+            run.deadline.check("create retry")
+            stalls_done += 1
+
+
+def _delete_unsettled_create(run: _Run) -> bool:
+    """Delete the runner name after a create that ended without a verdict:
+    the server may have made the Sprite anyway, and the 2026-12-01 probe
+    leaked exactly that (`cqa-rev-*` sitting until a `sweep --force-live`).
+    The delete is sent whatever the name's current state -- a 404 is the
+    answer where nothing was made -- and the existence check after it is
+    the verdict: True, and the create's outcome `cleaned`, only when the
+    name is verified absent, so a retry starts from an empty name and a
+    give-up leaves nothing behind. False leaves the outcome `unknown`, and
+    the caller stops: retrying a create over a name nothing verified can
+    only end in the refusal that reads like another review's Sprite, and
+    the ledger entry stays for the sweep."""
+    api, name, t = run.api, run.name, run.telemetry
+    try:
+        t.span(
+            "create", "failed-create cleanup",
+            lambda: _delete_tolerating_absent(api, name),
+            after=lambda result: {"result": result},
+        )  # fmt: skip
+        present = t.span("create", "cleanup verify", lambda: api.exists(name))
+    except BoundaryError as cleanup_exc:
+        t.record(
+            "create", "failed-create cleanup failed",
+            status=ERROR, error=str(cleanup_exc),
+        )  # fmt: skip
+        return False
+    if present:
+        t.record(
+            "create", "failed-create cleanup failed",
+            status=ERROR, error="the name is still present after its delete",
+        )  # fmt: skip
+        return False
+    run.create.outcome = "cleaned"
+    return True
+
+
+def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
+    """The delete a cleanup wants on an absent name is the 404: it says
+    nothing was there to leak."""
+    try:
+        api.delete(name)
+    except NotFoundError:
+        return "already absent"
+    return "deleted"
 
 
 def _provision(run: _Run) -> None:

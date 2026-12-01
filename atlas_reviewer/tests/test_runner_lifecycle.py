@@ -28,6 +28,7 @@ from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
     CLEANUP_BUDGET_S,
     CREATE_RETRY_AFTER_CAP_S,
+    CREATE_UNKNOWN_RETRIES,
     DEFAULT_CREATE_RETRIES,
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_SETTLE_S,
@@ -179,16 +180,136 @@ def test_exec_failure_still_destroys():
     assert api.live_names() == ()
 
 
-def test_a_create_of_unknown_outcome_is_not_deleted_and_stays_for_a_sweep():
-    """A 503 does not show the server never made the Sprite, nor that a
-    Sprite by that name is this run's, so nothing is deleted."""
-    api = FakeSprites(fail_on={"create": BoundaryError("create 503")})
+# A create that ended without a definitive answer can be modeled two ways:
+# the server acted and the answer was lost (a stall, a 5xx after
+# forwarding -- the Sprite exists), or the server never acted (the raise
+# came before anything was made). Both get the same cleanup.
+
+
+def _acting_create(failure, times):
+    """A fake whose first `times` creates make the Sprite and then raise
+    `failure` -- the server acted, the client never learned it."""
+
+    class _Acting(FakeSprites):
+        left = times
+
+        def create(self, name):
+            if _Acting.left > 0:
+                _Acting.left -= 1
+                FakeSprites.create(self, name)
+                raise failure
+            FakeSprites.create(self, name)
+
+    return _Acting
+
+
+def _silent_create(failure, times):
+    class _Silent(FakeSprites):
+        left = times
+
+        def create(self, name):
+            if _Silent.left > 0:
+                _Silent.left -= 1
+                self._record("create", name)
+                raise failure
+            FakeSprites.create(self, name)
+
+    return _Silent
+
+
+_STALL = StreamTimeoutError("create: no response within 30s")
+_503 = BoundaryError("Sprites HTTP 503 for POST https://api.sprites.dev/v1/sprites")
+
+
+@pytest.mark.parametrize(
+    "create_failure",
+    [
+        _acting_create(_STALL, 1),
+        _acting_create(_503, 1),
+        _silent_create(_503, 1),
+    ],
+    ids=["stalled-after-acting", "5xx-after-acting", "5xx-without-acting"],
+)
+def test_a_create_that_failed_without_a_verdict_is_deleted_before_the_retry(
+    monkeypatch, create_failure
+):
+    """A create whose answer never usable-ly arrived -- the connection
+    stalled past its window, or the server answered 5xx -- may have made
+    the Sprite anyway (the 2026-12-01 probe's `cqa-rev-*` leak), so the
+    name is deleted and verified absent before the create is retried."""
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = create_failure(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api)[:4] == ["create", "delete", "exists", "create"]
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+    assert len(slept) == 1
+
+
+@pytest.mark.parametrize(
+    "create_failure",
+    [
+        _acting_create(_STALL, 10**9),
+        _acting_create(_503, 10**9),
+        _silent_create(_503, 10**9),
+    ],
+    ids=["stalled-after-acting", "5xx-after-acting", "5xx-without-acting"],
+)
+def test_a_create_that_never_settles_gives_up_with_nothing_left(
+    monkeypatch, create_failure
+):
+    """Every stall retry cleans the name first, so exhausting the schedule
+    leaves no Sprite and a verified-empty ledger; the give-up note is the
+    create's own error."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = create_failure(rules=OK_RULES)
     ledger = MemoryLedger()
     outcome = run(api, ledger)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert ops(api) == ["create"]
+    assert "create" in outcome.report.note
+    sequence = ops(api)
+    assert sequence.count("create") == 1 + CREATE_UNKNOWN_RETRIES
+    for index, op in enumerate(sequence):
+        if op == "create" and index + 3 <= len(sequence):
+            assert sequence[index + 1 : index + 3] == ["delete", "exists"]
+    assert api.live_names() == ()
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+
+
+def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
+    """When the delete or its verification itself fails, the name cannot
+    be known absent, so no retry starts over it and the ledger entry
+    stands for `sweep --force-live`."""
+    api = _acting_create(_STALL, 10**9)(rules=OK_RULES)
+
+    def failing_delete(name):
+        api._record("delete", name)
+        raise BoundaryError("Sprites HTTP 503 for DELETE")
+
+    api.delete = failing_delete
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create", "delete"]
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
+
+
+def test_a_stall_retry_that_runs_out_of_deadline_starts_no_second_create(monkeypatch):
+    """The cleanup runs before the wait, so a deadline that expires during
+    a stall wait finds a name already deleted and verified absent."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
+    api = _acting_create(_STALL, 1)(rules=OK_RULES)
+    outcome = run(api, MemoryLedger(), clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert ops(api).count("create") == 1
+    assert api.live_names() == ()
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
 
 def test_a_losing_create_cannot_delete_the_winners_sprite():
@@ -651,16 +772,23 @@ class _CreateLandsLater(FakeSprites):
         FakeSprites.create(self, name)
 
 
-def test_a_create_whose_outcome_is_unknown_stays_in_the_ledger_for_a_sweep():
+def test_a_create_landing_after_its_run_is_still_sweepable_by_name():
+    """A landing the client never sees -- the stalled create that completes
+    server-side only after every cleanup looked -- is the one Sprite no
+    client-side cleanup can catch. The run leaves the name verified absent
+    and the ledger clear, and the by-name sweep stays the backstop for
+    what lands after the run."""
     api = _CreateLandsLater(rules=OK_RULES)
     ledger = MemoryLedger()
     outcome = run(api, ledger)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
-    assert ledger.pending() == (NAME,)
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+    assert api.live_names() == ()
 
     api.land(NAME)
-    assert sweep(api, ledger) == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, True)}
+    assert api.live_names() == (NAME,)
+    assert destroy_runner(api, ledger, NAME) == CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
     assert ledger.pending() == ()
 

@@ -7290,3 +7290,25 @@ landed, or an internal error; and the reason-class list names
 directly rather than through `reason_class`'s patterns. The module
 docstrings that carried the same conclusions claim were corrected with
 the code.
+
+## 2026-12-01 — a create that lost its verdict deletes its name and retries short (#934)
+
+The Dec 1 protocol probe on main `1c5c0eda` stopped the parity Stage 1 run
+with four findings; this entry records the first slice's fix. A create
+whose 30s window ran out had its request fully sent and processed — the
+Sprites `cqa-rev-*` were made — while the runner, holding the outcome
+`unknown`, deleted nothing: the old rule kept every unknown-outcome name
+for `sweep --force-live` because the name might be another review of the
+same commit's. The probe's evidence carried the other reading (a create
+racing a sibling's gets 409 at once, not a 30s stall), so D103 reverses
+the rule for verdict-loss cases: a stalled response, a 5xx after
+forwarding, or a dead connection deletes the name, verifies it absent,
+and retries on a short schedule (0.5s doubling, three waits) before it
+gives up; the new `cleaned` create outcome deletes once more at the final
+destroy, catching a landing the cleanup's existence check raced. A
+cleanup that cannot verify keeps the old shape — outcome `unknown`, the
+ledger entry standing for the sweep — and a 4xx refusal still deletes
+nothing, so the losing-create race is untouched. The probe's other three
+findings (the deny-all and read-back retries, the exec transport's
+`[Errno 9]`, the 3 MiB and 8 MiB probe uploads) are the slices stacked
+above this one.
