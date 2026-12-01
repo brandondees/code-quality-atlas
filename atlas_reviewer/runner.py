@@ -124,6 +124,9 @@ MEMORY_LIMIT_MB = 1024
 # window and far above it arrived whole.
 MAX_TARBALL_BYTES = 9 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 64_000
+# Bounded re-appends a short or unreadable chunk count earns (issue #913)
+# before the whole upload is declared failed: the first send plus these.
+UPLOAD_CHUNK_RETRIES = 3
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
 EXIT_MARKER = "__ATLAS_EXIT__="
@@ -1681,7 +1684,17 @@ def _upload(
     the cumulative total. A live exec truncated single bodies between
     about 67,000 and 400,000 bytes to about 68,200 (2026-11-30, the Stage
     1 parity run's setup upload), so a chunk stays under that window and
-    a truncated append cannot pass the count unnoticed."""
+    a truncated append cannot pass the count unnoticed.
+
+    A chunk whose count came back short (issue #913: under several
+    concurrent Sprites the exec channel dropped tail bytes with exit 0,
+    about 8--10 short chunks per run) is retried with bounded attempts
+    instead of failing the whole upload: the retry re-syncs the file to
+    the last confirmed cumulative total -- `cat` over it rewrites it whole
+    at that length, so a partially appended chunk cannot survive as a
+    duplicate or a gap -- re-appends the full chunk, and re-counts. The
+    last chunk's confirmed total is the final file's size, and the unpack
+    (gzip CRC, tar header checksums) verifies the bytes' integrity."""
     size = len(data)
     chunks = [
         data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
@@ -1693,16 +1706,15 @@ def _upload(
     def carry() -> int:
         written = 0
         for n, chunk in enumerate(chunks):
-            script = (
-                f"{mkdir if n == 0 else ''}cat {'>' if n == 0 else '>>'} {path}"
-                f" && wc -c < {path}"
-            )
-            written = _confirm_upload(
-                _exec(run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S)),
-                written + len(chunk),
+            written = _carry_chunk(
+                run,
+                chunk,
+                path,
+                purpose,
+                written,
                 n,
                 len(chunks),
-                purpose,
+                mkdir if n == 0 else "",
             )
         return written
 
@@ -1715,20 +1727,80 @@ def _upload(
     )
 
 
-def _confirm_upload(
-    result: tuple[int | None, str], expected: int, chunk: int, chunks: int, purpose: str
+def _carry_chunk(
+    run: _Run,
+    chunk: bytes,
+    path: str,
+    purpose: str,
+    written: int,
+    n: int,
+    chunks: int,
+    prefix: str,
 ) -> int:
-    """The runner's `wc -c` after the chunk names the cumulative total the
-    file holds so far."""
-    code, text = result
-    got = _last_int(text)
-    if code != 0 or got != expected:
-        raise BoundaryError(
-            f"{purpose}: runner wrote {got} of {expected} bytes "
-            f"(chunk {chunk + 1} of {chunks}, exit {code}): "
-            f"{guest_text(text, GUEST_TAIL_CHARS)}"
-        )
-    return got
+    """Append one chunk and confirm the cumulative total, retrying a short
+    or unreadable count with bounded attempts (`UPLOAD_CHUNK_RETRIES`).
+
+    `written` is the total the previous chunks confirmed (0 before the
+    first), so the file is known to hold exactly that many bytes whenever
+    this chunk's append is the only writer since. The first attempt
+    appends plainly; a retry first rewrites the file back down to
+    `written` bytes (`head -c` into a scratch file, then `cat` over the
+    target, so no `truncate` binary is needed) and re-appends the whole
+    chunk, which makes every attempt start from a known state whatever
+    the failed one left behind. A transport failure -- the exec raised,
+    so nothing about the file is known and the deadline is already
+    burning -- is not retried here; it fails the upload as before."""
+    append = f"cat {'>' if n == 0 else '>>'} {path}"
+    script = f"{prefix}{append} && wc -c < {path}"
+    expected = written + len(chunk)
+    attempt = 0
+    code: int | None = None
+    text = ""
+    got: int | None = None
+    while True:
+        result = _exec(run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S))
+        code, text = result
+        got = _last_int(text)
+        if code == 0 and got == expected:
+            return got
+        if attempt >= UPLOAD_CHUNK_RETRIES:
+            break
+        attempt += 1
+        run.telemetry.record(
+            "upload",
+            "chunk retried",
+            {
+                "chunk": n + 1,
+                "of": chunks,
+                "attempt": attempt,
+                "runner_wrote": got,
+                "expected": expected,
+            },
+            status=ERROR,
+            error=(
+                f"runner wrote {got} of {expected} bytes (chunk {n + 1} of "
+                f"{chunks}, exit {code})"
+            ),
+        )  # fmt: skip
+        script = f"{prefix}{_resync_to(path, written)}{append} && wc -c < {path}"
+    raise BoundaryError(
+        f"{purpose}: runner wrote {got} of {expected} bytes "
+        f"(chunk {n + 1} of {chunks}, exit {code}): "
+        f"{guest_text(text, GUEST_TAIL_CHARS)}"
+    )
+
+
+def _resync_to(path: str, written: int) -> str:
+    """Script text that leaves `path` holding exactly `written` bytes: an
+    empty target is removed outright (the next `cat >` recreates it), a
+    non-empty one is rewritten from its own confirmed prefix."""
+    if written == 0:
+        return f"rm -f {path} && "
+    scratch = f"{path}.resync"
+    return (
+        f"head -c {written} {path} > {scratch} && cat {scratch} > {path} "
+        f"&& rm -f {scratch} && "
+    )
 
 
 def _unpack(run: _Run, limits: UnpackLimits) -> None:

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -32,12 +32,14 @@ from atlas_reviewer.runner import (
     FIRST_FRAME_BUDGET_S,
     PROBE_BUDGET_S,
     PROBE_TAG,
+    SOURCE_ARCHIVE,
     START_MARKER,
     STDIN_CHECK_BYTES,
     TRIVIAL_TOOL,
     UNPACK_BUDGET_S,
     UPLOAD_BUDGET_S,
     UPLOAD_CHUNK_BYTES,
+    UPLOAD_CHUNK_RETRIES,
     CreateRefusedError,
     RunnerJob,
     Swept,
@@ -1819,7 +1821,7 @@ def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
             return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
 
     api = ShortWrite(rules=OK_RULES)
-    outcome, _ = run_traced(api)
+    outcome, events = run_traced(api)
     assert outcome.report.status is RunnerStatus.FAILED
     assert (
         f"upload / {len(SOURCE_TARBALL)}-byte tarball failed after"
@@ -1829,7 +1831,112 @@ def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
         f"runner wrote 5 of {len(SOURCE_TARBALL)} bytes (chunk 1 of 1, exit 0)"
         in outcome.report.note
     )
+    retries = [e for e in events if (e.phase, e.step) == ("upload", "chunk retried")]
+    assert [e.fields["attempt"] for e in retries] == [1, 2, 3]
+    assert all(e.fields["runner_wrote"] == 5 for e in retries)
+    appends = [c for c in api.calls if c[0] == "exec" and "cat " in c[2]]
+    assert len(appends) == 1 + UPLOAD_CHUNK_RETRIES
     assert "tar -xzf" not in " ".join(c[-1] for c in api.calls)
+
+
+def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
+    """Issue #913: a chunk the exec channel delivered short with exit 0 is
+    re-sent -- the file re-synced to the last confirmed total first -- so
+    the upload recovers where the Stage 1 run's failed whole."""
+    dropped: list[bool] = []
+
+    @dataclass
+    class ShortOnce(FakeSprites):
+        captured: dict[str, bytes] = field(default_factory=dict)
+
+        def delete(self, name):
+            self.captured.update(self._get(name).files)
+            super().delete(name)
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if stdin and not dropped:
+                dropped.append(True)
+                return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = ShortOnce(rules=OK_RULES)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED
+    assert api.captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
+    (retried,) = [e for e in events if (e.phase, e.step) == ("upload", "chunk retried")]
+    assert retried.fields == {
+        "chunk": 1,
+        "of": 1,
+        "attempt": 1,
+        "runner_wrote": 5,
+        "expected": len(SOURCE_TARBALL),
+    }
+    assert retried.status == "error"
+
+
+def test_a_short_mid_chunk_resyncs_from_the_confirmed_total():
+    """A short append past the first chunk is re-sent after the file is
+    rewritten back to the previous chunks' confirmed total, so the
+    recovered file is the payload exactly -- no duplicate tail, no gap."""
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 3 + 100)
+    dropped: list[int] = []
+
+    @dataclass
+    class ShortSecondChunk(FakeSprites):
+        captured: dict[str, bytes] = field(default_factory=dict)
+
+        def delete(self, name):
+            self.captured.update(self._get(name).files)
+            super().delete(name)
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "cat >>" in argv[-1] and len(dropped) < 1:
+                dropped.append(1)
+                return super().exec(name, argv, stdin[:2000], timeout_s, first_byte_s)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = ShortSecondChunk(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock())
+
+    def body(session):
+        session.upload(payload, "/tmp/atlas-upload-mid", "mid-chunk upload check")
+        return "uploaded"
+
+    run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0,
+        clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert api.captured["/tmp/atlas-upload-mid"] == payload
+    (retried,) = [
+        e for e in telemetry.events if (e.phase, e.step) == ("upload", "chunk retried")
+    ]
+    assert retried.fields["chunk"] == 2
+    assert retried.fields["of"] == 4
+    assert retried.fields["runner_wrote"] == UPLOAD_CHUNK_BYTES + 2000
+    assert retried.fields["expected"] == UPLOAD_CHUNK_BYTES * 2
+
+
+def test_the_probe_recovers_a_truncated_upload_payload():
+    """The protocol probe's upload payloads survive a one-off truncation
+    through the same bounded retry, so the probe stays the place a
+    transient short write is discovered and survived, not a paid run."""
+    truncated: list[bool] = []
+
+    class TruncatesOnce(TruncatingExec):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if self.low <= len(stdin) <= self.high and not truncated:
+                truncated.append(True)
+                return FakeSprites.exec(
+                    self, name, argv, stdin[: self.keep], timeout_s, first_byte_s
+                )
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = TruncatesOnce(rules=OK_RULES)
+    outcome = probe_runner(
+        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
+    )
+    assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
+    assert outcome.report.status is RunnerStatus.COMPLETED
 
 
 def test_destroy_attempts_and_verification_are_recorded_when_delete_fails():
