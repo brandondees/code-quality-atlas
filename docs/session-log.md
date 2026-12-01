@@ -5572,7 +5572,8 @@ smaller findings; all fixed here, offline throughout.
 
 **The Blocker — the marker, and why every gate missed it.** The rebase's
 fixture-docstring resolution replaced the two sides' overlapping text but
-left the `syntactically invisible (it is string content), so the gate, ruff, mypy
+left the `<<<<<<< HEAD` line itself sitting in the module docstring --
+syntactically invisible (it is string content), so the gate, ruff, mypy
 and both suites stayed green over an unfinished conflict resolution. The
 line is deleted; the merged text around it was already the correct
 resolution.
@@ -5584,8 +5585,7 @@ line starting with seven `<` or seven `>` followed by a space (git's own
 `<<<<<<< HEAD` and `>>>>>>> label`), or a line that is exactly seven `=`.
 The divider's one legitimate look is a setext heading's underline, which
 directly follows the heading text -- so in a markdown or RST file a
-`
-
+`=======` is flagged only when the line above is blank, while in every
 other tracked file it is flagged outright (no shape a source file,
 fixture or workflow legitimately carries is that line; the blocker sat
 exactly there, in a `.py` file). The first narrowing draft keyed the
@@ -7123,7 +7123,6 @@ are stated rather than smoothed over: a display name several selected
 rows share cannot tell which regional endpoint served the call, and a
 response that names no provider at all cannot be checked.
 
-<<<<<<< HEAD
 ## 2026-11-30 — the eval fixtures' binaries leave GitHub's source archives (D100)
 
 The live reviewer service refused every review of this repo before any
@@ -7180,7 +7179,7 @@ archive, and `FIXTURE.md` must still be present — the narrowing asserted,
 not assumed. `.gitattributes` joined ci.yml's `python` paths-filter and
 the session-log gate's mechanical exclusions so an attributes-only PR
 still reruns the guard.
-=======
+
 ## 2026-11-30 — the service publishes review status on the pull request (issue #910)
 
 The trigger was the Nov 30 live behavior: every review that day —
