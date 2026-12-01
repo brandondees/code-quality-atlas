@@ -2757,8 +2757,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             run_secrets=run_secrets,
         )
         # The status layer (issue #910): the same App credentials and
-        # repositories, its own mints. Its checks tokens reach the log
-        # scrubber through the secret source below.
+        # repositories, its own mints -- the review tier's and the checks
+        # tier's alike. Both reach the log scrubber through the secret
+        # source below.
         status = status_publisher_from_env(
             env,
             repositories,

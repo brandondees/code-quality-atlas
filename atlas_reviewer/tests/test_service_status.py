@@ -17,10 +17,16 @@ from atlas_reviewer import service_status
 from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.github_auth import MintError, PermissionRefusedError
+from atlas_reviewer.github_auth import (
+    POST_PERMISSIONS,
+    POST_WRITABLE,
+    AppInstallationTokens,
+    MintError,
+    PermissionRefusedError,
+)
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError, TransportTimeoutError
-from atlas_reviewer.service import Worker
+from atlas_reviewer.service import MAX_POST_ATTEMPTS, Worker
 from atlas_reviewer.service_queue import Board, JobState
 from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.service_status import (
@@ -75,8 +81,15 @@ _CHECK_LIST_URL = f"{_BASE}/commits/{SHA_A}/check-runs?per_page=100"
 
 
 class Tokens:
+    """The review-tier token source the publisher is constructed with.
+    Like the live `AppInstallationTokens`, it can report what it holds
+    for the log scrubber."""
+
     def token(self) -> str:
         return "ghs_post"
+
+    def secrets(self) -> tuple[str, ...]:
+        return ("ghs_post",)
 
 
 class ChecksTokens:
@@ -268,13 +281,16 @@ def _publisher(
     *,
     tier: str = "comment",
     checks_factory: Callable[[], object] = ChecksTokens,
+    tokens: object | None = None,
 ):
     """A publisher with one tier forced, so no test writes the tier
     flag by hand. ``tier="comment"`` is the state a degraded publisher
     is in after its first capability refusal -- the check tier off, the
     comment path the only writer. ``tier="checks"`` leaves the tier up,
     minting through `checks_factory` -- what each test varies: the
-    permission refusal, a rate-limited mint, a transient transport."""
+    permission refusal, a rate-limited mint, a transient transport.
+    ``tokens`` replaces the review-tier token source, the way the
+    factory hands the publisher its own mint."""
     monkeypatch.setattr(
         service_status,
         "AppInstallationTokens",
@@ -282,7 +298,7 @@ def _publisher(
     )
     publisher = StatusPublisher(
         github,
-        Tokens(),
+        tokens if tokens is not None else Tokens(),
         SystemClock(),
         bot_login=BOT,
         app_id=APP_ID,
@@ -1235,12 +1251,53 @@ def test_the_factory_refuses_the_same_missing_env_the_poster_refuses():
         )
 
 
+def _mint_reply() -> bytes:
+    """A 201 access-token mint reply the review tier's own source reads:
+    one hour out, the posting permission and nothing else."""
+    return json.dumps(
+        {
+            "token": "ghs_review",
+            "expires_at": (SystemClock().now() + timedelta(hours=1)).isoformat(),
+            "permissions": {"pull_requests": "write"},
+        }
+    ).encode()
+
+
+def _review_tokens(github: GitHub) -> AppInstallationTokens:
+    """The review tier's own mint, the shape the factory builds: the
+    posting permission from the same App credentials, its own cache."""
+    return AppInstallationTokens(
+        github,
+        SystemClock(),
+        app_id=APP_ID,
+        private_key="key",
+        installation_id=7,
+        permissions=POST_PERMISSIONS,
+        writable=POST_WRITABLE,
+        repositories=(NAME,),
+        encode=lambda claims, key: "jwt",
+    )
+
+
 def test_secrets_reports_the_checks_tokens_the_scrubber_needs(monkeypatch):
     github = GitHub()
     publisher = _publisher(github, monkeypatch, tier="checks")
-    assert publisher.secrets() == ()
+    assert publisher.secrets() == ("ghs_post",)
     assert publisher.publish(EVENT, STARTED) == ""
-    assert publisher.secrets() == ("ghs_checks",)
+    assert publisher.secrets() == ("ghs_post", "ghs_checks")
+
+
+def test_secrets_reports_the_review_tier_mint_the_scrubber_needs(monkeypatch):
+    """The status publisher's review-tier token source is its own mint of
+    the posting permission -- the poster's cached token is not shared
+    with it -- so a token that mint produces reaches the log scrubber
+    through the same `secrets()` source the checks tier's tokens do."""
+    github = GitHub(overrides={"/access_tokens": (201, {}, _mint_reply())})
+    tokens = _review_tokens(github)
+    publisher = _publisher(github, monkeypatch, tokens=tokens)
+    assert publisher.secrets() == ("key",)
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.secrets() == ("key", "ghs_review")
 
 
 # -------------------------------- the worker's hooks
@@ -1638,6 +1695,68 @@ def _raising_publisher(exception):
         raise exception
 
     return publisher
+
+
+def test_exhausted_post_retries_fail_the_status_as_post_failed(tmp_path):
+    """A post that keeps failing transiently is retried up to
+    MAX_POST_ATTEMPTS; when the attempts run out the review stays
+    unpublished and the status names post-failed. This is the exhaustion
+    branch of `_defer_post`, not the refused-key path the PostAuthError
+    test drives."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+
+    def runner(event, cancel):
+        directory = run_dir(tmp_path, event)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "draft.md").write_text("draft\n", encoding="utf-8")
+        return ReviewRun(True, REPORT)
+
+    def publisher(event, report):
+        raise RuntimeError("the post endpoint timed out")
+
+    worker = _worker(board, runner, publisher=publisher, status=status, root=tmp_path)
+    assert worker.run_one() is True
+    job = board._jobs[0]
+    for _ in range(MAX_POST_ATTEMPTS - 1):
+        job.retry_at = 0
+        worker._retry_post()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, FAILED, POST_FAILED, False),
+    ]
+    assert board.states() == ((SHA_A, JobState.FAILED),)
+
+
+def test_a_post_retry_without_a_draft_fails_the_status_as_an_internal_error(
+    tmp_path,
+):
+    """A job waiting to post whose draft never landed -- the crash window
+    between the run settling and the draft write -- posts no review: the
+    post attempt never happens, and the status says internal error, not
+    post-failed."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    board.finish(job, JobState.POST_PENDING)
+    job.retry_at = 0
+    status = RecordingStatus()
+
+    def publisher(event, report):
+        raise AssertionError("no draft to post must not reach the publisher")
+
+    worker = _worker(
+        board,
+        lambda event, cancel: pytest.fail("the review must not run again"),
+        publisher=publisher,
+        status=status,
+        root=tmp_path,
+    )
+    worker._retry_post()
+    assert status.updates == [(SHA_A, FAILED, INTERNAL_ERROR, False)]
+    assert board.states() == ((SHA_A, JobState.FAILED),)
 
 
 # -------------------------------- the runbook's own claims

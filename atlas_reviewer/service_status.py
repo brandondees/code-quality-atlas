@@ -89,7 +89,7 @@ from atlas_reviewer.http import HttpResponse, Transport
 from atlas_reviewer.ports import (
     BoundaryError,
     Clock,
-    TokenSource,
+    SecretTokenSource,
     TransportError,
 )
 
@@ -367,7 +367,7 @@ class StatusPublisher:
     def __init__(
         self,
         transport: Transport,
-        tokens: TokenSource,
+        tokens: SecretTokenSource,
         clock: Clock,
         *,
         api_url: str = API_URL,
@@ -399,13 +399,17 @@ class StatusPublisher:
         self._capability_error = False
 
     def secrets(self) -> tuple[str, ...]:
-        """The checks token source's minted tokens, for the log scrubber.
-        The review-tier tokens are the poster's own, already registered
-        there; a checks token minted after boot is not, so this source is
-        what the redactor reads for them."""
-        if self._checks_tokens is None:
-            return ()
-        return self._checks_tokens.secrets()
+        """Everything this publisher's own token sources hold, for the
+        log scrubber: the review tier's signing key and every token it
+        has minted, plus the checks tier's once that source exists. Both
+        tiers are this publisher's own mints -- the review tier's is not
+        the poster's cached token -- so one registration here covers what
+        either has minted; a checks tier that has not minted yet holds
+        nothing to report, and reading this never mints."""
+        checks: tuple[str, ...] = ()
+        if self._checks_tokens is not None:
+            checks = self._checks_tokens.secrets()
+        return (*self._tokens.secrets(), *checks)
 
     def publish(
         self,

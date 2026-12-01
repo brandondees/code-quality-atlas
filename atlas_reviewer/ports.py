@@ -137,6 +137,16 @@ class TokenSource(Protocol):
     def token(self) -> str: ...
 
 
+class SecretTokenSource(TokenSource, Protocol):
+    """A token source that can also report everything it holds -- the
+    signing key and every token it has minted -- for a log scrubber. A
+    plain `TokenSource` hands out tokens and nothing more; a source whose
+    owner registers its mints with the redactor needs this shape. The
+    live source is `AppInstallationTokens`."""
+
+    def secrets(self) -> tuple[str, ...]: ...
+
+
 @dataclass(frozen=True)
 class Listing:
     """Every entry of one paginated GitHub list, up to the page cap.
