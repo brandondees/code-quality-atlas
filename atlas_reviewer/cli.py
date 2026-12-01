@@ -1951,6 +1951,10 @@ def _cmd_probe(args: argparse.Namespace, run: _Run) -> int:
 
 PROBE_CONCURRENCY = 3
 PROBE_CONCURRENCY_MAX = 16
+# The protocol probe's payloads need the room: the 8 MiB upload alone is
+# 131 chunked execs, which the 120s default the flag carried before them
+# could not hold.
+PROBE_DEADLINE_S = 600.0
 
 
 def _probe_concurrency(args: argparse.Namespace) -> int:
@@ -2386,7 +2390,16 @@ def build_parser() -> argparse.ArgumentParser:
         "probe-runner",
         help="live Sprites check without a model: protocol, or the review's exec sequence",
     )
-    probe.add_argument("--deadline-seconds", type=_positive_seconds, default=120.0)
+    probe.add_argument(
+        "--deadline-seconds",
+        type=_positive_seconds,
+        default=PROBE_DEADLINE_S,
+        help=(
+            "per-runner wall clock; the default 600 fits the protocol "
+            "probe's payloads -- the 8 MiB upload alone is 131 chunked "
+            "execs -- where the old 120s default predated them"
+        ),
+    )
     probe.add_argument(
         "--concurrency",
         type=int,

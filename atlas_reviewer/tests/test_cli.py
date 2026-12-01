@@ -934,7 +934,10 @@ def test_probe_runner_reports_tool_availability_and_destroys(tmp_path):
     assert "tool python3: present" in text
     assert "raw exec response sample:" in text
     assert f"stdin round-trip: ok: sent {3 * 1024 * 1024} bytes" in text
-    assert "upload round-trip: ok: uploaded 75200 and 200000 bytes" in text
+    assert (
+        "upload round-trip: ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+        in text
+    )
     assert "outbound connection: UNVERIFIED" in text
     assert api.live_names() == ()
 
@@ -951,8 +954,20 @@ def test_probe_runner_runs_concurrent_probes_and_destroys_every_sprite(tmp_path)
     assert text.count("== probe ") == 3
     assert text.count("status: completed") == 3
     assert text.count("cleanup: destroyed (verified absent)") == 3
-    assert text.count("upload round-trip: ok: uploaded 75200 and 200000 bytes") == 3
+    assert (
+        text.count(
+            "upload round-trip: ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+        )
+        == 3
+    )
     assert api.live_names() == ()
+
+
+def test_the_probe_deadline_default_fits_its_payloads():
+    """The 8 MiB upload is 131 chunked execs; the 120s default the flag
+    carried before the payloads grew could not hold the probe's own
+    round-trips, and a probe that dies at its deadline reads as a defect."""
+    assert cli.PROBE_DEADLINE_S == 600.0
 
 
 def test_probe_runner_refuses_a_concurrency_outside_its_bounds(tmp_path):

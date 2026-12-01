@@ -1370,6 +1370,11 @@ the lenses end to end through a scripted reviewer, and can exit 0, 4 or 5
 - `--first-frame-seconds N` (default 30, also on `probe-runner`) fails any
   exec that sends no input if no output byte arrives within N seconds (see
   One exec shape).
+- `--deadline-seconds N` on `probe-runner` is the per-probe wall clock
+  (default 600): the protocol probe's upload round-trip carries 75 KB,
+  200 KB, 3 MiB and 8 MiB chunked payloads -- 187 chunked execs at the
+  64 KB chunk size -- which the 120s default the flag predated cannot
+  hold.
 
 Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`.
 
@@ -1621,7 +1626,9 @@ header is refused (D39).
 `probe-runner` exits 3 when the runner did not complete or, for the
 protocol probe, the stdin round-trip did not come back `ok`, the upload
 round-trip did not (its payloads are the body sizes a live exec was seen
-to truncate while carrying them whole), or the
+to truncate while carrying them whole -- 75 KB and 200 KB -- plus, since
+#929 saw a persistent short chunk 22 there, the 3 MiB and 8 MiB sizes
+the tree and history-bundle uploads run at), or the
 outbound-connection check got out (`OPEN`), so a script cannot take an
 unusable runner for a ready one. That check tries a bounded TCP connect to
 an IP literal and to a hostname; `no outbound connection` means both were

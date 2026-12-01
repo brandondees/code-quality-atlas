@@ -44,6 +44,7 @@ from atlas_reviewer.runner import (
     TRIVIAL_TOOL,
     UNPACK_BUDGET_S,
     UPLOAD_BUDGET_S,
+    UPLOAD_CHECK_BYTES,
     UPLOAD_CHUNK_BYTES,
     UPLOAD_CHUNK_RETRIES,
     CreateRefusedError,
@@ -2153,6 +2154,16 @@ def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
     assert sum("cat >> " in s for s in uploads) == len(uploads) - len(sizes)
 
 
+def test_the_probe_uploads_cover_the_short_chunk_class():
+    """#929's short chunk died at 1,372,696 of 1,408,000 bytes -- chunk 22
+    of a 64 KB-chunked upload -- which the 75 KB (2 chunks) and 200 KB
+    (4 chunks) payloads could never reach. The 3 MiB (50 chunks) and
+    8 MiB (131 chunks) payloads put that class in the probe, on the fake,
+    instead of in a live or paid review."""
+    assert UPLOAD_CHECK_BYTES == (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
+    assert max(UPLOAD_CHECK_BYTES) // UPLOAD_CHUNK_BYTES > 22
+
+
 def test_the_probe_uploads_the_truncation_window_payloads_whole():
     """The protocol probe carries the payload sizes the live exec truncated
     through `_upload` itself, so this class fails in the probe and not in
@@ -2162,7 +2173,9 @@ def test_the_probe_uploads_the_truncation_window_payloads_whole():
     outcome = probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
     )
-    assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
+    assert outcome.upload_check == (
+        "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+    )
     assert outcome.report.status is RunnerStatus.COMPLETED
     execs = [c for c in api.calls if c[0] == "exec"]
     bodies = [
@@ -2170,7 +2183,8 @@ def test_the_probe_uploads_the_truncation_window_payloads_whole():
         for (_, _, script), stdin in zip(execs, api.stdin_seen, strict=True)
         if "cat >" in script
     ]
-    assert len(bodies) == 6
+    expected_chunks = sum(-(-size // UPLOAD_CHUNK_BYTES) for size in UPLOAD_CHECK_BYTES)
+    assert len(bodies) == expected_chunks
     assert all(len(b) <= UPLOAD_CHUNK_BYTES for b in bodies)
 
 
@@ -2476,7 +2490,9 @@ def test_the_probe_recovers_a_truncated_upload_payload():
     outcome = probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
     )
-    assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
+    assert outcome.upload_check == (
+        "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+    )
     assert outcome.report.status is RunnerStatus.COMPLETED
 
 

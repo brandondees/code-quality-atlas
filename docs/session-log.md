@@ -7382,3 +7382,19 @@ losing one exec POST each at about 29s) is gone at the source rather
 than absorbed by a retry. The regression test stands a local HTTP/1.1
 `Connection: close` + Content-Length server in front of the real
 transport and failed with the live error before the fix.
+
+## 2026-12-01 — the probe uploads at the sizes the short-chunk class lives at (#934)
+
+The probe's upload round-trip carried 75 KB and 200 KB — 2 and 4 chunks
+at the 64 KB chunk size — so it could never reproduce #929's short chunk
+22 (1,372,696 of 1,408,000 bytes, a 64 KB-chunked upload dying 36 KB
+short of its end): that class only appeared at the 3–8 MB tree and
+history-bundle sizes, and only in a live or paid review. The protocol
+probe now uploads 3 MiB (50 chunks) and 8 MiB (131 chunks) through the
+same `_upload` path with its per-chunk confirmations and bounded
+retries, so the class fails on the fake or in the probe, not in a paid
+run. The probe-runner's `--deadline-seconds` default moves to 600s,
+because the payloads the probe now carries — 187 chunked execs of
+round-trips — cannot fit the 120s default the flag predated, and a probe
+that dies at its own deadline reads as a defect. The README's probe
+section and flag list carry the same numbers.

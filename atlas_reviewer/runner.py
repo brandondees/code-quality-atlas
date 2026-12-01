@@ -1300,8 +1300,11 @@ def _stdin_roundtrip(run: _Run) -> str:
 # 68.2 KB of anything between about 67,000 and 400,000 bytes; the
 # 2026-11-30 Stage 1 parity run's setup upload): one payload inside that
 # window and one well above it, so this class fails in the probe and not
-# in a paid run.
-UPLOAD_CHECK_BYTES = (75_200, 200_000)
+# in a paid run -- and, since #929 saw a persistent short chunk 22
+# (1,372,696 of 1,408,000 bytes, chunk 22 of a 64 KB-chunked upload) on
+# the 3-8 MB tree and history-bundle sizes the earlier probe never sent,
+# payloads at those sizes too: 50 and 131 chunks of `UPLOAD_CHUNK_BYTES`.
+UPLOAD_CHECK_BYTES = (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
 UPLOAD_CHECK_PATH = "/tmp/atlas-upload-check"
 
 
@@ -1325,7 +1328,8 @@ def _upload_check(run: _Run) -> str:
             )
         except BoundaryError as exc:
             return f"FAILED uploading {size} bytes: {exc}"
-    sizes = " and ".join(str(size) for size in UPLOAD_CHECK_BYTES)
+    names = [str(size) for size in UPLOAD_CHECK_BYTES]
+    sizes = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     return f"ok: uploaded {sizes} bytes"
 
 
