@@ -363,8 +363,10 @@ never arrived:
   adds no second conversation entry for it: it closes the check run and
   leaves the conversation alone.
 - **Completed.** When the COMMENT review posts, the check run concludes
-  `success`; the conversation shows the review itself and the status
-  review adds nothing. A head superseded mid-review closes as
+  `success`, and the head's status review is updated in place to say the
+  review finished — an update adds no conversation entry, so the
+  conversation still shows the one status review with the review itself
+  beneath it. A head superseded mid-review closes as
   `neutral` ("superseded"); its status review is updated only when the
   head already has one, so a review that never started leaves no
   conversation entry behind.

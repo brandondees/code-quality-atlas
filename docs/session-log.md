@@ -7183,12 +7183,12 @@ still reruns the guard.
 =======
 ## 2026-11-30 — the service publishes review status on the pull request (issue #910)
 
-The trigger was the Nov 30 live behavior: every review that day (#902,
-#903, #904, #908) was refused at the child's staging — the source archive
-over `MAX_TARBALL_BYTES`, the child's boundary exit — and the service
-posted nothing, because the posting layer publishes only a finished
-review; on the pull request, a refused review was indistinguishable from
-a webhook that never arrived. `atlas_reviewer/service_status.py` is the
+The trigger was the Nov 30 live behavior: every review that day —
+issues #902, #903, #904, and #908 — was refused at the child's staging —
+the source archive over `MAX_TARBALL_BYTES`, the child's boundary exit —
+and the service posted nothing, because the posting layer publishes only
+a finished review; on the pull request, a refused review was
+indistinguishable from a webhook that never arrived. `atlas_reviewer/service_status.py` is the
 status layer the issue asks for, and the worker calls it at the five
 moments the review's life has: the acknowledgement the moment a claimed
 job is about to run its child (before staging, so the exit-3 refusal
@@ -7219,9 +7219,17 @@ fixed header plus the phase's sentence plus the
 through the update-a-review endpoint; an update GitHub refuses falls back
 to one further review carrying the `final` marker, so a refusal is
 visible even where the update is not taken and never piles past that.
-Completion posts nothing on the comment path — the posted review is the
-completion — and a superseded head without a status review of its own
-gains none, while its check run still closes.
+Completion updates the head's status review in place to the finished
+sentence — an update adds no conversation entry, so the conversation
+still shows the one status review with the posted review beneath it —
+and a superseded head without a status review of its own gains none,
+while its check run still closes. A round-1 review of the single-PR
+shape this stack came from caught two slips this entry describes as
+fixed: the covered-refusal flag now gates the comment path whatever
+state the check tier is in (a tier that degraded no longer resurrects a
+conversation entry the caller says is already there), and the completion
+is that in-place update rather than a silent no-op that left the entry
+claiming a review was running.
 
 The reason classes are the fixed set the worker's outcomes map onto
 (`size-cap`, `staging-refused`, `budget`, `key-refused`, `tenant-refused`,
