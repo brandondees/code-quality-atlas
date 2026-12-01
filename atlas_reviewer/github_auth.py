@@ -40,6 +40,18 @@ class MintError(BoundaryError):
         self.response = response
 
 
+class PermissionRefusedError(BoundaryError):
+    """A mint whose token came back without a write the caller asked for
+    -- the App does not grant the permission, and retrying cannot change
+    that. A subclass of `BoundaryError`, so every existing handler keeps
+    working; the status layer's check-run tier reads the subtype to tell
+    this permanent refusal from a mint response it merely failed to
+    read."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
 API_URL = "https://api.github.com"
 JWT_BACKDATE_S = 60
 JWT_LIFETIME_S = 540
@@ -54,6 +66,14 @@ READ_PERMISSIONS: Mapping[str, str] = {
 # permission includes read on that same permission.
 POST_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write"}
 POST_WRITABLE = frozenset({"pull_requests"})
+# The status layer's check-run tier (issue #910) asks for `checks: write`
+# from the same installation: the App's documented grant names
+# `pull_requests: write` as the only write (`deploy-service.md`), so this
+# mint is expected to be refused until the App grants it, and the status
+# publisher degrades to its comment path on that refusal. A mint that
+# *is* served upgrades the tier without any setting.
+STATUS_CHECK_PERMISSIONS: Mapping[str, str] = {"checks": "write"}
+STATUS_CHECK_WRITABLE = frozenset({"checks"})
 # The posting token's own scope stays pull_requests only; the diff the
 # placements are built from is GitHub's comparison endpoint, whose
 # fine-grained permission is Contents read -- a different token asks for
@@ -217,7 +237,7 @@ class AppInstallationTokens:
             and (not isinstance(granted, dict) or granted.get(name) != "write")
         )
         if missing:
-            raise BoundaryError(
+            raise PermissionRefusedError(
                 f"minted token did not grant {', '.join(missing)}=write"
             )
         return _Cached(token, _expiry(expires, self._clock.now()))
