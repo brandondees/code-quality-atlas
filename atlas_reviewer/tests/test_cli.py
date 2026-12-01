@@ -653,10 +653,11 @@ def test_sweep_needs_the_sprites_token(tmp_path):
     assert cli.ENV_SPRITES_TOKEN in err
 
 
-def _history_args(tmp_path, *, dry_run=False):
+def _history_args(tmp_path, *, dry_run=False, fixture=None):
     return SimpleNamespace(
         dry_run=dry_run,
         fixtures=str(tmp_path),
+        fixture=fixture,
         event=str(tmp_path / "event.json"),
         include_issues=False,
     )
@@ -673,6 +674,33 @@ def test_dry_run_wiring_loads_the_fixture_history(tmp_path):
     (tmp_path / "history-base.txt").write_text("a" * 40 + "\n")
     bundle, source = cli._history_wiring(
         _history_args(tmp_path, dry_run=True), {}, SourceTrees(b"", b"", "b" * 40, "c" * 40),
+        ExitStack(), lambda reason: None,
+    )  # fmt: skip
+    assert source is None
+    assert bundle == HistoryBundle(bundle=b"bundle bytes", base_sha="a" * 40)
+
+
+def test_live_eval_run_wiring_uses_the_fixture_history_without_the_network(
+    tmp_path, monkeypatch
+):
+    """A non-dry `eval-run --fixture` reads the fixture's own history
+    bundle, exactly as its dry run does: the parity key's lenses were read
+    on that bundle, and an eval holds no App credentials, so the fetch
+    path would only ever record `acquisition_failed` (the 2026-11-30
+    Stage 1 parity run). The fetch callable is pinned to explode and no
+    credential is in the environment, so reaching either is a failure."""
+    from atlas_reviewer.history_source import HistoryBundle
+
+    (tmp_path / "history.bundle").write_bytes(b"bundle bytes")
+    (tmp_path / "history-base.txt").write_text("a" * 40 + "\n")
+
+    def fetch(*_a, **_kw):
+        raise AssertionError("a fixture-carrying run must not fetch history")
+
+    monkeypatch.setattr(cli, "bundle_from_repository", fetch)
+    args = _history_args(tmp_path, fixture=str(tmp_path))
+    bundle, source = cli._history_wiring(
+        args, {}, SourceTrees(b"", b"", "b" * 40, "c" * 40),
         ExitStack(), lambda reason: None,
     )  # fmt: skip
     assert source is None
@@ -902,6 +930,7 @@ def test_probe_runner_reports_tool_availability_and_destroys(tmp_path):
     assert "tool python3: present" in text
     assert "raw exec response sample:" in text
     assert f"stdin round-trip: ok: sent {3 * 1024 * 1024} bytes" in text
+    assert "upload round-trip: ok: uploaded 75200 and 200000 bytes" in text
     assert "outbound connection: UNVERIFIED" in text
     assert api.live_names() == ()
 

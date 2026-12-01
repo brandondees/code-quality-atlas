@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,7 @@ from atlas_reviewer.runner import (
     TRIVIAL_TOOL,
     UNPACK_BUDGET_S,
     UPLOAD_BUDGET_S,
+    UPLOAD_CHUNK_BYTES,
     CreateRefusedError,
     RunnerJob,
     Swept,
@@ -43,6 +45,7 @@ from atlas_reviewer.runner import (
     ToolRan,
     ToolSpec,
     _create_waits,
+    _pattern_bytes,
     decode_exec_output,
     destroy_runner,
     egress_script,
@@ -1551,6 +1554,94 @@ def test_upload_does_not_wait_for_a_stdin_eof():
     assert f"head -c {len(SOURCE_TARBALL)} | {{ cat > " in script
 
 
+@dataclass
+class TruncatingExec(FakeSprites):
+    """The live exec behavior the 2026-11-30 Stage 1 parity run measured:
+    a body between `low` and `high` bytes arrives truncated to `keep`
+    bytes; smaller and larger bodies arrive whole."""
+
+    low: int = 67_000
+    high: int = 400_000
+    keep: int = 68_200
+
+    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+        if self.low <= len(stdin) <= self.high:
+            stdin = stdin[: self.keep]
+        return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+
+def test_the_truncating_fake_reproduces_the_live_truncation():
+    """The fake the upload tests lean on really does shorten a whole-window
+    body carried by one exec, the shape the old single-exec upload used."""
+    api = TruncatingExec()
+    api.create(NAME)
+    script = "cat > /tmp/one-shot && wc -c < /tmp/one-shot"
+    raw = api.exec(NAME, exec_argv(script, 75_200), _pattern_bytes(75_200), 30.0)
+    code, text = parse_exit(strip_start(decode_exec_output(raw)))
+    assert (code, text) == (0, "68200")
+
+
+def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
+    """`_upload` chunks a body under the truncation window's floor
+    (`UPLOAD_CHUNK_BYTES` per exec) and confirms every append's running
+    total, so a setup file the old single-exec upload truncated lands
+    whole, whatever size the window cuts at."""
+    api = TruncatingExec(rules=OK_RULES)
+    sizes = (75_200, 200_000)
+    read_back: list[int] = []
+
+    def body(session):
+        for n, size in enumerate(sizes, start=1):
+            path = f"/tmp/atlas-upload-check-{n}"
+            session.upload(_pattern_bytes(size), path, f"upload check {size} bytes")
+            code, text = session.exec("read back", f"wc -c < {path}")
+            assert code == 0
+            read_back.append(int(text))
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED
+    assert read_back == list(sizes)
+    assert all(len(s) <= UPLOAD_CHUNK_BYTES for s in api.stdin_seen)
+    uploads = [c[2] for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert sum("cat > " in s for s in uploads) == len(sizes)
+    assert sum("cat >> " in s for s in uploads) == len(uploads) - len(sizes)
+
+
+def test_the_probe_uploads_the_truncation_window_payloads_whole():
+    """The protocol probe carries the payload sizes the live exec truncated
+    through `_upload` itself, so this class fails in the probe and not in
+    a paid run; against the chunked upload the plain fake reports every
+    append whole."""
+    api = FakeSprites(rules=OK_RULES)
+    outcome = probe_runner(
+        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
+    )
+    assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
+    assert outcome.report.status is RunnerStatus.COMPLETED
+    execs = [c for c in api.calls if c[0] == "exec"]
+    bodies = [
+        stdin
+        for (_, _, script), stdin in zip(execs, api.stdin_seen, strict=True)
+        if "cat >" in script
+    ]
+    assert len(bodies) == 6
+    assert all(len(b) <= UPLOAD_CHUNK_BYTES for b in bodies)
+
+
+def test_the_probe_fails_when_an_upload_body_is_truncated():
+    """A transport that truncates what `_upload` sends is a probe failure
+    naming the payload, not a completed probe."""
+    api = TruncatingExec(low=60_000, high=400_000, keep=60_000)
+    outcome = probe_runner(
+        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
+    )
+    assert outcome.upload_check.startswith("FAILED uploading 75200 bytes")
+    assert "runner wrote 60000 of 64000 bytes" in outcome.upload_check
+
+
 def test_upload_transport_failure_names_the_size_and_still_destroys():
     class UploadTimesOut(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
@@ -1721,10 +1812,11 @@ def test_every_error_event_carries_its_label_and_elapsed_time():
 
 def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
     class ShortWrite(FakeSprites):
-        def _answer(self, script, stdin):
-            if "cat > /tmp" in script:
-                return "5", 0
-            return super()._answer(script, stdin)
+        """The transport delivers less than the script asked `head -c` for,
+        so the file the runner wrote is short however the script counts."""
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
 
     api = ShortWrite(rules=OK_RULES)
     outcome, _ = run_traced(api)
@@ -1734,7 +1826,8 @@ def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
         in outcome.report.note
     )
     assert (
-        f"runner wrote 5 of {len(SOURCE_TARBALL)} bytes (exit 0)" in outcome.report.note
+        f"runner wrote 5 of {len(SOURCE_TARBALL)} bytes (chunk 1 of 1, exit 0)"
+        in outcome.report.note
     )
     assert "tar -xzf" not in " ".join(c[-1] for c in api.calls)
 

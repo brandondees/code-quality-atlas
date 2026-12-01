@@ -169,7 +169,7 @@ class DiffSelection:
 
 def diff_paths(diff: str) -> tuple[str, ...]:
     """New-side path of every file in the diff, in order."""
-    return tuple(f.path for f in _sections(diff))
+    return tuple(f.path for f in _sections(_lf_ended(diff)))
 
 
 def scope_text(diff: str, paths: Iterable[str]) -> str:
@@ -179,6 +179,19 @@ def scope_text(diff: str, paths: Iterable[str]) -> str:
     concatenate to it."""
     wanted = frozenset(paths)
     return "".join(f.text for f in split_files(diff) if f.path in wanted)
+
+
+def _lf_ended(diff: str) -> str:
+    """The diff's text with its CR-LF line endings folded to LF, once at
+    the split every consumer reads through: a repo whose files keep CRLF
+    endings serves a diff whose every line ends with a carriage return,
+    header and body alike, and a path or line read with the ending's
+    carriage return still on it answers to nothing -- a citation of
+    `calc.py` does not match `calc.py\\r`, so the quote verifier, the
+    picker's shape reader and the placement parse would all misread the
+    same diff. Only the pair folds: a lone carriage return that is not
+    part of a line ending is content and stays."""
+    return diff.replace("\r\n", "\n")
 
 
 def _sections(diff: str) -> list[FileDiff]:
@@ -256,7 +269,11 @@ def _unquote(quoted: str) -> str:
 def split_files(diff: str) -> tuple[FileDiff, ...]:
     """Every file section in diff order. Text before the first header (or a
     diff with no headers at all) becomes one pseudo-file, so no input
-    character is silently dropped."""
+    character is silently dropped. The diff's CR-LF line endings fold to
+    LF first (`_lf_ended`), so every consumer of the split -- the quote
+    verifier, the picker's shape reader, the placement parse -- reads
+    paths and line text off the same normalized text."""
+    diff = _lf_ended(diff)
     first = _HEADER.search(diff)
     files = _sections(diff)
     preamble = diff[: first.start()] if first else diff

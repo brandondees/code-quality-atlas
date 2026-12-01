@@ -1613,7 +1613,9 @@ the walk did not count); and zero padding after the end block. Every other
 header is refused (D39).
 
 `probe-runner` exits 3 when the runner did not complete or, for the
-protocol probe, the stdin round-trip did not come back `ok` or the
+protocol probe, the stdin round-trip did not come back `ok`, the upload
+round-trip did not (its payloads are the body sizes a live exec was seen
+to truncate while carrying them whole), or the
 outbound-connection check got out (`OPEN`), so a script cannot take an
 unusable runner for a ready one. That check tries a bounded TCP connect to
 an IP literal and to a hostname; `no outbound connection` means both were

@@ -64,6 +64,33 @@ def test_a_header_only_section_with_space_b_slash_uses_its_equal_sides():
     assert diff_paths(diff) == (SPACED_B,)
 
 
+def test_a_crlf_diffs_paths_and_text_carry_no_carriage_return():
+    """A repo whose files keep CRLF endings serves a diff whose every
+    line ends with a carriage return; the pair is the line ending, and
+    it folds to LF once at the split every consumer reads through, so
+    every path (`diff_paths`, `split_files`) and every section's text is
+    the clean one. Only the pair folds: a carriage return inside a
+    line's content, one that is not part of a CR-LF pair, stays."""
+    diff = (
+        "diff --git a/calc.py b/calc.py\r\n"
+        "--- a/calc.py\r\n"
+        "+++ b/calc.py\r\n"
+        "@@ -1,2 +1,2 @@\r\n"
+        " def total(xs):\r\n"
+        "+    label = 'a\rb'\r\n"
+        "diff --git a/gone.py b/gone.py\r\n"
+        "--- a/gone.py\r\n"
+        "+++ /dev/null\r\n"
+        "@@ -1 +0,0 @@\r\n"
+        "-os.system(cmd)\r\n"
+    )
+    assert diff_paths(diff) == ("calc.py", "gone.py")
+    files = split_files(diff)
+    assert paths(files) == ["calc.py", "gone.py"]
+    assert "\r\n" not in files[0].text
+    assert "label = 'a\rb'" in files[0].text
+
+
 def test_a_rename_takes_the_path_from_rename_to():
     diff = (
         f"diff --git a/old b/y.py b/{SPACED_B}\nsimilarity index 100%\n"

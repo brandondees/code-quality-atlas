@@ -1055,8 +1055,16 @@ def _history_wiring(
     carries. Every failure path notes one coarse reason through `note`
     (module constants, never error text: round 1 of #860 -- a permanently
     broken acquisition, a bad credential or an auth scheme the remote
-    rejects, must be distinguishable from an ordinary no-history run)."""
-    if getattr(args, "dry_run", False):
+    rejects, must be distinguishable from an ordinary no-history run).
+
+    An eval run -- `--fixture` is that command's own required option,
+    whatever the model mode -- reads the fixture's own history bundle
+    instead, dry and live alike: the parity key's lenses were read on
+    that bundle, and an eval holds no App credentials, so a live eval-run
+    sent down the fetch path would only ever record
+    `acquisition_failed` (the 2026-11-30 Stage 1 parity run). A live
+    review, which carries no `--fixture`, still fetches."""
+    if getattr(args, "dry_run", False) or getattr(args, "fixture", None):
         fixture_dir = Path(args.fixtures) if args.fixtures else Path(args.event).parent
         return fixture_history(fixture_dir), None
     workdir = Path(
@@ -1961,10 +1969,12 @@ def _probe_protocol(
     )
     out.write(f"raw exec response sample: {outcome.framing_sample[:200]!r}\n")
     out.write(f"stdin round-trip: {outcome.stdin_check}\n")
+    out.write(f"upload round-trip: {outcome.upload_check}\n")
     out.write(f"outbound connection: {outcome.egress_check}\n")
     return (
         outcome.report.status is RunnerStatus.COMPLETED
         and outcome.stdin_check.startswith("ok:")
+        and outcome.upload_check.startswith("ok:")
         and not outcome.egress_check.startswith("OPEN")
     )
 
