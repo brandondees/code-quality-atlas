@@ -1209,6 +1209,11 @@ def test_a_truncated_turn_is_an_output_cap_stop():
     assert raised.value.hit.limit == "max_output_tokens"
     assert raised.value.hit.configured == "64000"
     assert raised.value.hit.observed == "finish_reason=length"
+    # A length stop is a served call: the usage priced the bill before
+    # the turn was rejected (issue #913), so the refusal carries it the
+    # way every other served refusal does, and the settle books the bill
+    # instead of keeping the reservation as spent.
+    assert raised.value.reported_cost == Decimal("0.0123")
 
 
 def test_an_empty_or_non_text_reply_is_rejected():

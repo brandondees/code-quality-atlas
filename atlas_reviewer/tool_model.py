@@ -701,7 +701,16 @@ def _turn(
         data, usage_obj, served, finish, reasoning_hint=reasoning_hint
     )  # fmt: skip
     if finish == "length":
-        raise LimitRefused(hit("max_output_tokens", output_cap, "finish_reason=length"))
+        # A length stop is a served call: the usage priced the bill the
+        # provider charged before the turn was rejected, so the refusal
+        # carries it the way every other served refusal does (issue
+        # #913) -- the settle books the bill instead of keeping the
+        # reservation as spent, and the controller ladders reading the
+        # same refusal stop releasing a served, billed call at $0.
+        raise _priced(
+            LimitRefused(hit("max_output_tokens", output_cap, "finish_reason=length")),
+            cost,
+        )
     message = choice.get("message")
     if not isinstance(message, dict):
         raise _priced(BoundaryError("model response has no message"), cost)

@@ -353,6 +353,42 @@ def test_every_exception_path_after_a_reservation_settles_it_as_spent():
     assert Cause.TRANSPORT_ERROR in outcome.causes
 
 
+def test_a_length_stop_settles_at_the_cost_its_usage_priced():
+    """Issue #913: a turn the output cap ended was served, and its usage
+    priced the bill before the turn was rejected. The settle books that
+    bill -- the reservation stays the bill only when the response
+    carried no usable usage (D43) -- so a length stop on the run's
+    largest calls no longer costs the ceiling its whole worst case.
+    Kills the always-keep mutant on the lens loop's length branch, which
+    ignored `reported_cost`."""
+
+    class RefusedPriced:
+        name = "refused-priced"
+
+        def worst_case_usd(self, request):
+            return Decimal("0.10")
+
+        def turn(self, request):
+            exc = LimitRefused(hit("max_output_tokens", 128_000, 64_000))
+            exc.reported_cost = Decimal("0.07")
+            raise exc
+
+    spend = Spend(LIMITS.resolve())
+    clock = FakeClock()
+    outcome = run_attempt(
+        job(), _NoSweepBridge(), RefusedPriced(), spend, clock,
+        review_deadline=clock.monotonic() + 600,
+        review_started=clock.monotonic(),
+    )  # fmt: skip
+    assert spend.calls == 1
+    assert spend.committed_usd == Decimal("0.07")
+    assert spend.settled_usd == Decimal("0.07")
+    assert spend.held_usd == Decimal(0)
+    assert spend.billed_usd() == Decimal("0.07")
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_output_tokens"
+
+
 def test_a_call_after_a_byok_refusal_elsewhere_in_the_review_is_not_sent():
     model = ScriptedLensModel([final()])
     spend = Spend(LIMITS.resolve())
