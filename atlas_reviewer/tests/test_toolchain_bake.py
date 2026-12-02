@@ -20,6 +20,7 @@ import pytest
 from atlas_reviewer.cli import UsageError
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.repo_config import parse_setup_commands
+from atlas_reviewer.runner import SETUP_FILE_MAX_BYTES
 from atlas_reviewer.toolchain import (
     TOOLCHAIN_DIR,
     SubprocessBake,
@@ -145,7 +146,7 @@ def test_the_venv_is_created_before_the_commands(tmp_path):
     _bake(tmp_path, runner)
     creators = [argv for argv, _cwd in runner.runs if "venv" in argv]
     assert len(creators) == 1
-    assert runner.runs.index((creators[0], runner.runs[0][1])) == 0
+    assert runner.runs[0][0] == creators[0]
 
 
 def test_a_failing_command_fails_the_bake_and_leaves_no_archive(tmp_path):
@@ -379,17 +380,22 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
-    commands = (("{python}", "-c", spawn_src),)
-    # The bound must be the spec command's, not the venv scaffolding's:
-    # a plain `python -m venv` (with ensurepip) can take seconds, so the
-    # bound here outlives that and catches the hung command instead.
+    # The command runs the test host's own interpreter directly: the
+    # fake venv step below scaffolds no python, and the pipes whose
+    # inheritance matters here are the command's own.
+    commands = ((sys.executable, "-c", spawn_src),)
+    # The bound is the spec command's alone: the venv scaffolding runs
+    # through a caller-chosen fast command, so real venv-creation timing
+    # on a loaded CI runner cannot fire the bound before the hung command
+    # even exists.
     with pytest.raises(BoundaryError, match="did not finish"):
         bake_toolchain(
             commands,
             FILES,
             tmp_path / "bake",
             sys.executable,
-            SubprocessBake(bound_s=15, env_extra={"BAKE_GRANDCHILD": str(marker)}),
+            SubprocessBake(bound_s=2, env_extra={"BAKE_GRANDCHILD": str(marker)}),
+            venv_command=("true",),
         )
     assert marker.exists(), "the grandchild ran"
     grandchild = int(marker.read_text())
@@ -496,3 +502,78 @@ def test_a_relative_workspace_is_resolved_into_the_manifest(tmp_path, monkeypatc
     )
     assert archive.venv_path == str((tmp_path / "bake" / TOOLCHAIN_DIR).resolve())
     assert archive.venv_path.startswith("/")
+
+
+def test_the_declared_files_land_before_the_first_command(tmp_path):
+    """The ordering claim the bake's contract makes: the declared files
+    are in the workspace under their own names before the first command
+    runs, so a relative `-r requirements.txt` resolves there. The fake
+    runner asserts it at command time, not after the bake returns."""
+    _bake(tmp_path, FakeBake(expect_file_at_command="requirements.txt"))
+
+
+def test_an_oversize_declared_file_is_refused(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"\0" * (SETUP_FILE_MAX_BYTES + 1))
+    with pytest.raises(UsageError, match="over the"):
+        _cmd_bake_toolchain(
+            _bake_args(tmp_path, file=[f"requirements.txt={big}"]), _bake_run()
+        )
+
+
+def test_a_malformed_file_spec_is_refused(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    for given in ("noequals", "=path"):
+        with pytest.raises(UsageError, match="NAME=PATH"):
+            _cmd_bake_toolchain(_bake_args(tmp_path, file=[given]), _bake_run())
+
+
+def test_a_malformed_env_spec_is_refused(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    with pytest.raises(UsageError, match="NAME=VALUE"):
+        _cmd_bake_toolchain(_bake_args(tmp_path, env=["NOEQ"]), _bake_run())
+
+
+def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
+    """The group kill reaches the command's own session; a descendant
+    that called setsid survives it and, holding the inherited pipes,
+    would keep the runner's reaper blocked until it exited -- the bake
+    hanging past its own bound, the property the bounded reaping exists
+    to prevent. The bake must fail closed within its bound, and the test
+    kills its own survivor."""
+    import signal
+
+    marker = tmp_path / "bake" / "survivor.pid"
+    spawn_src = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c',\n"
+        '     "import os, pathlib, time; '
+        "os.setsid(); "
+        "pathlib.Path(os.environ['BAKE_SURVIVOR'])"
+        '.write_text(str(os.getpid())); time.sleep(600)"],\n'
+        ")\n"
+        "pathlib.Path('child.pid').write_text(str(child.pid))\n"
+        "child.wait()\n"
+    )
+    commands = ((sys.executable, "-c", spawn_src),)
+    started = time.monotonic()
+    with pytest.raises(BoundaryError, match="did not finish"):
+        bake_toolchain(
+            commands,
+            FILES,
+            tmp_path / "bake",
+            sys.executable,
+            SubprocessBake(bound_s=2, env_extra={"BAKE_SURVIVOR": str(marker)}),
+            # The fake venv step keeps the bound a property of the spec
+            # command, not of real venv-creation timing.
+            venv_command=("true",),
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 60, f"the bake hung {elapsed:.0f}s past its bound"
+    survivor = int(marker.read_text())
+    os.kill(survivor, signal.SIGKILL)
