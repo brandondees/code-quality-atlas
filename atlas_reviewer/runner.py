@@ -18,7 +18,10 @@ cleanup ends at most that plus one call window after it starts:
    setup spec (issue #819, D95) runs the repo's declared setup commands
    first, while egress is still allowed -- still before any PR content
    is uploaded or unpacked -- and proves the flip held with the
-   behavioral egress check after the read-back. A runner given a
+   behavioral egress check after the read-back. A runner given the
+   baked toolchain archive instead (D95's archive stand-in) uploads and
+   extracts it first -- controller scripts over default-branch-derived
+   content, no egress needed -- and proves the flip held the same way;
 4. cap memory; probe which tool binaries exist (tool check); upload the
    head-SHA tarball over exec stdin to a file in `UPLOAD_CHUNK_BYTES`
    chunks, confirming the byte count the runner received after each;
@@ -123,6 +126,11 @@ from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry
+from atlas_reviewer.toolchain import (
+    TOOLCHAIN_UNPACK,
+    ToolchainArchive,
+    refused_toolchain_archive,
+)
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
@@ -139,6 +147,16 @@ UPLOAD_CHUNK_BYTES = 64_000
 UPLOAD_CHUNK_RETRIES = 3
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
+# The baked toolchain archive's guest paths (issue #819, D95's archive
+# stand-in): the uploaded tarball, and the root the extract lands it at.
+# The extract root is also the staging probe's literal interpreter
+# candidate (`toolchain_python`), so the interpreter the bake installed
+# the repo's dev dependencies into is the one the execution tools run on.
+TOOLCHAIN_ARCHIVE_PATH = "/tmp/atlas-toolchain.tar.gz"
+TOOLCHAIN_ROOT = "/opt/atlas-toolchain"
+TOOLCHAIN_TAG = "atlas-toolchain"
+# One extract of a venv-sized tree; the run's deadline bounds it besides.
+TOOLCHAIN_BUDGET_S = 300.0
 EXIT_MARKER = "__ATLAS_EXIT__="
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
@@ -481,6 +499,13 @@ class _Run:
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
     setup: SetupSpec | None = None
+    # The baked toolchain archive (issue #819, D95): present and matching,
+    # the runner provisions from it and never opens egress at all; None
+    # falls back to the setup spec, today's path.
+    toolchain: ToolchainArchive | None = None
+    # The guest path the extract lands at; a test's local runner points it
+    # somewhere writable, the live default is the fixed root.
+    toolchain_root: str = TOOLCHAIN_ROOT
     # The interpreters the lifecycle's own resolution probes, when the
     # caller names them (the eval run's staged interpreter, D98); None
     # probes the image's trusted shapes.
@@ -849,6 +874,8 @@ def _disposable(
     create_gate: threading.Semaphore | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
 ) -> RunnerReport:
     """Run `body` on a fresh, policy-verified Sprite; always destroy it."""
     deadline = Deadline(clock, deadline_s)
@@ -856,6 +883,7 @@ def _disposable(
         api, name, deadline, telemetry, first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     destroyer = _Destroyer(api, ledger, name, telemetry, run.create, clock)
@@ -945,6 +973,8 @@ def run_session(
     create_gate: threading.Semaphore | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
 ) -> RunnerReport:
     """`body` on a fresh disposable runner with the same lifecycle as a
     review: recorded in the ledger, provisioned deny-all and verified,
@@ -955,13 +985,17 @@ def run_session(
     A `setup` spec (issue #819, D95) runs the repo's declared setup
     commands with egress still allowed, before the deny-all flip and
     before anything of the review -- the body included -- executes; every
-    exec after the flip runs under verified deny-all."""
+    exec after the flip runs under verified deny-all. A `toolchain`
+    archive, when given instead, replaces that phase: the baked toolchain
+    is uploaded and extracted on the fresh runner, which never needs
+    egress at all, and the flip follows the extract."""
     return _disposable(
         api, ledger, lambda run: body(Session(run)), name=name,
         deadline_s=deadline_s, clock=clock,
         telemetry=telemetry or Telemetry(clock), first_frame_s=first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
     )  # fmt: skip
 
 
@@ -1622,7 +1656,16 @@ def _provision(run: _Run) -> None:
         ) from exc
     run.create.outcome = "settled"
     spec = run.setup if run.setup is not None and run.setup.commands else None
-    if spec is not None:
+    if run.toolchain is not None:
+        # The baked toolchain (issue #819, D95's archive stand-in) is
+        # uploaded and extracted before the flip: the upload rides the
+        # exec-stdin path and the extract is a local tar, so the runner
+        # never needs egress at all. The archive is default-branch-derived
+        # content -- the spec's own trust level -- and nothing of the PR
+        # exists yet; the flip below is what ends provisioning, and
+        # nothing of the review runs before it.
+        _toolchain_phase(run)
+    elif spec is not None:
         # The setup phase (issue #819, D95) runs while egress is still
         # whatever the fresh image's default is, so `pip install` can
         # reach its indexes; every setup exec is still before any PR
@@ -1657,8 +1700,84 @@ def _provision(run: _Run) -> None:
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
-    if spec is not None:
+    if run.toolchain is not None or spec is not None:
         _egress_proof(run)
+
+
+def toolchain_python(root: str = TOOLCHAIN_ROOT) -> str:
+    """The interpreter the baked toolchain's extract lands at the root of:
+    the venv the bake created carries its own `bin/python3`, and the
+    staging probe asks about this path as a literal candidate, so the
+    toolchain's pytest is the one the execution tools find."""
+    return f"{root}/bin/python3"
+
+
+def toolchain_extract_script(
+    archive: str, root: str, limits: UnpackLimits = TOOLCHAIN_UNPACK
+) -> str:
+    """The extract the runner runs before the flip (issue #819, D95's
+    archive stand-in): the archive unpacked into the toolchain root within
+    `limits` (`guest_unpack`), then its own verdict line -- the tag the
+    controller requires, so an extract that stopped short of printing it
+    is a failure, never a half-installed review."""
+    return (
+        f"{unpack_script(archive, root, '--strip-components=1', limits)}"
+        f" && echo {TOOLCHAIN_TAG}:extracted"
+    )
+
+
+def _toolchain_phase(run: _Run) -> None:
+    """The baked toolchain archive, uploaded and extracted before the
+    deny-all flip (issue #819, D95's archive stand-in). The runner
+    re-holds the archive to the boundary's own standards before anything
+    runs, uploads it over the chunked exec-stdin path, and requires the
+    extract's verdict; any refusal fails the run closed -- a half-installed
+    toolchain is not a review to continue, and a failed run destroys the
+    runner before anything of the review could execute."""
+    toolchain = run.toolchain
+    assert toolchain is not None
+    refused = refused_toolchain_archive(toolchain.data)
+    if refused is not None:
+        raise BoundaryError(refused)
+    run.telemetry.record(
+        "toolchain",
+        "baked archive",
+        {"identity": toolchain.identity, "bytes": len(toolchain.data)},
+    )
+    run.deadline.check("toolchain upload")
+    _upload(run, toolchain.data, TOOLCHAIN_ARCHIVE_PATH, "toolchain archive upload")
+    run.deadline.check("toolchain extract")
+    code, text = _exec(
+        run,
+        _Exec(
+            "toolchain",
+            "toolchain extract",
+            toolchain_extract_script(TOOLCHAIN_ARCHIVE_PATH, run.toolchain_root),
+            budget_s=TOOLCHAIN_BUDGET_S,
+        ),
+    )  # fmt: skip
+    _confirm_toolchain_extract(code, text)
+
+
+def _confirm_toolchain_extract(code: int | None, text: str) -> None:
+    """The extract's verdict, read the way the source unpack's is: the
+    runner's own refusal tag names a limit, a timeout or an unreadable
+    archive; any other nonzero exit is a failure; and an exit 0 that
+    printed no verdict is one too -- the tag is what says the extract
+    completed."""
+    refused = unpack_refusal(text, TOOLCHAIN_UNPACK) if code != 0 else None
+    if refused is not None:
+        raise BoundaryError(f"toolchain extract failed (exit {code}): {refused}")
+    if code != 0:
+        raise BoundaryError(
+            f"toolchain extract failed (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    if f"{TOOLCHAIN_TAG}:extracted" not in text:
+        raise BoundaryError(
+            f"toolchain extract gave no verdict (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
 
 
 def _require_deny_all(policy: Json) -> None:
