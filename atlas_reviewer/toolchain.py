@@ -576,7 +576,6 @@ class SubprocessBake:
             _stdout, stderr = proc.communicate(timeout=self.bound_s)
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
-            proc.communicate()
             raise _bake_refused(
                 argv, f"did not finish within its {self.bound_s}s bound"
             ) from None
@@ -601,14 +600,30 @@ class SubprocessBake:
         }
 
 
+# The reaping step after a group kill is bounded too: a descendant that
+# called setsid survives the kill and holds the inherited pipes, and
+# reading them to EOF would hang the bake past its own bound -- the
+# property the group kill exists to guarantee.
+_BAKE_REAP_BOUND_S = 5
+
+
 def _kill_process_group(proc: subprocess.Popen) -> None:
     """SIGKILL the command's whole process group -- the direct child is
-    its group's leader (`start_new_session`), so its descendants fall
-    with it -- then reap."""
+    its group's leader (`start_new_session`), so its in-session
+    descendants fall with it -- and reap it bounded: a descendant that
+    called setsid survives the kill while holding the inherited pipes,
+    so the reap closes those pipes rather than reading them to EOF."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    try:
+        proc.communicate(timeout=_BAKE_REAP_BOUND_S)
+    except subprocess.TimeoutExpired:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        proc.wait()
 
 
 def _bake_refused(argv: Sequence[str], detail: str) -> BoundaryError:
@@ -622,6 +637,7 @@ def bake_toolchain(
     workspace: Path,
     python: str,
     runner: BakeCommands,
+    venv_command: Sequence[str] | None = None,
 ) -> ToolchainArchive:
     """The trusted host's bake (issue #819, D95's archive stand-in): the
     setup spec's commands, run once against a venv the bake scaffolds,
@@ -659,7 +675,12 @@ def bake_toolchain(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     venv_python = tree / "bin" / "python3"
-    runner.run([python, "-m", "venv", TOOLCHAIN_DIR], cwd=workspace)
+    runner.run(
+        list(venv_command)
+        if venv_command is not None
+        else [python, "-m", "venv", TOOLCHAIN_DIR],
+        cwd=workspace,
+    )
     for command in commands:
         argv = [
             str(venv_python) if token == PYTHON_PLACEHOLDER else token
