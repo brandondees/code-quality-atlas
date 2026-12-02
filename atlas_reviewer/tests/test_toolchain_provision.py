@@ -554,3 +554,36 @@ def test_the_fallback_note_names_no_archive_content(tmp_path):
         None,
     )
     assert "secret-ish archive bytes" not in note
+
+
+def test_a_dangling_base_interpreter_fails_closed_without_a_spec(tmp_path):
+    """`readlink -f` succeeds when only the path's last component is
+    missing, printing the link's own target string -- so a guest that
+    lacks the baked base interpreter would answer with exactly the
+    manifest's record and pass the check vacuously. The extract's answer
+    is therefore the resolved path only when it is an existing
+    executable, and `absent` otherwise: a dangling base is a mismatched
+    archive, which fails closed with no declared setup."""
+    tree = tmp_path / TOOLCHAIN_DIR
+    tree.mkdir()
+    (tree / "bin").mkdir()
+    (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
+    # The shape the vacuous pass lives in: the link's parent exists,
+    # only the final component is missing -- exactly where GNU
+    # `readlink -f` succeeds and prints the link's own target string.
+    (tree / "bin" / "python3").symlink_to("/usr/bin/python3.99")
+    dangling = "/usr/bin/python3.99"
+    archive = ToolchainArchive(
+        archive_file_name(IDENTITY),
+        IDENTITY,
+        pack_archive(tree, IDENTITY, base_interpreter=dangling),
+        dangling,
+        str(tree),
+    )
+    api = LocalSprites()
+    report = run_toolchain(api, archive, toolchain_root=str(tmp_path / "extracted"))
+    assert report.status is RunnerStatus.FAILED, report.note
+    assert "base interpreter" in report.note
+    assert "absent" in report.note
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()

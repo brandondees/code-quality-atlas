@@ -1720,14 +1720,23 @@ def toolchain_extract_script(
     `limits` (`guest_unpack`), then two verdict lines -- the extract tag
     the controller requires, and the guest's own answer for the
     interpreter the payload's `bin/python3` resolves through, which the
-    controller holds against the manifest's recorded base interpreter. An
-    extract that stops short of printing them is a failure, never a
-    half-installed review."""
+    controller holds against the manifest's recorded base interpreter.
+    The base answer is the resolved path only when it is an existing
+    executable, `absent` otherwise: GNU `readlink -f` succeeds when only
+    the path's last component is missing, printing the link's own target
+    string, so a guest that lacks the baked base interpreter would
+    otherwise answer with exactly the manifest's record and pass the
+    check vacuously. An extract that stops short of printing its lines is
+    a failure, never a half-installed review."""
     python = shlex.quote(toolchain_python(root))
     return (
         f"{unpack_script(archive, root, '--strip-components=1', limits)}"
         f" && echo {TOOLCHAIN_TAG}:extracted"
-        f' && echo "{TOOLCHAIN_TAG}-base:$(readlink -f {python} 2>/dev/null)"'
+        " && resolved=$(readlink -f "
+        f"{python} 2>/dev/null); "
+        'if [ -n "$resolved" ] && [ -x "$resolved" ]; then '
+        f'echo "{TOOLCHAIN_TAG}-base:$resolved"; '
+        f'else echo "{TOOLCHAIN_TAG}-base:absent"; fi'
     )
 
 
