@@ -159,11 +159,14 @@ TOOLCHAIN_BUDGET_S = 300.0
 
 
 def toolchain_archive_path(runner_name: str) -> str:
-    """The uploaded toolchain archive's guest path, derived from the
-    runner's own name: two runners sharing one fixed path would race
-    their chunked uploads and extracts -- the same shape the setup
-    files' neutral directory is derived per runner for."""
-    return f"/tmp/atlas-toolchain-{runner_name}.tar.gz"
+    """The uploaded toolchain archive's guest path, unique per run: two
+    runners sharing one fixed path would race their chunked uploads and
+    extracts, and even a name-derived path collides when two runs of the
+    same name go at once -- the test suite's own shared name constants
+    across xdist workers, and the nested end-to-end run's inner suite
+    against the outer workers. The nonce ends the class; a live runner's
+    name is already unique per lens."""
+    return f"/tmp/atlas-toolchain-{runner_name}-{secrets.token_hex(4)}.tar.gz"
 
 
 EXIT_MARKER = "__ATLAS_EXIT__="
