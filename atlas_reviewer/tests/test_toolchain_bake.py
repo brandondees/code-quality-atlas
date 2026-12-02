@@ -294,7 +294,7 @@ def test_the_real_bake_records_the_venv_real_base_interpreter(tmp_path):
     )
     venv_python = tmp_path / "bake" / TOOLCHAIN_DIR / "bin" / "python3"
     assert archive.base_interpreter == os.path.realpath(venv_python)
-    assert archive.venv_path == str(tmp_path / "bake" / TOOLCHAIN_DIR)
+    assert archive.venv_path == str((tmp_path / "bake" / TOOLCHAIN_DIR).resolve())
 
 
 def test_the_archive_carries_the_venv_and_nothing_else(tmp_path):
@@ -494,5 +494,5 @@ def test_a_relative_workspace_is_resolved_into_the_manifest(tmp_path, monkeypatc
     archive = bake_toolchain(
         COMMANDS, FILES, Path("bake"), sys.executable, SubprocessBake()
     )
-    assert archive.venv_path == str(tmp_path / "bake" / TOOLCHAIN_DIR)
+    assert archive.venv_path == str((tmp_path / "bake" / TOOLCHAIN_DIR).resolve())
     assert archive.venv_path.startswith("/")
