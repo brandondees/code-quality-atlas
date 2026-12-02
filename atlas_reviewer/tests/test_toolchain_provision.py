@@ -7,6 +7,7 @@ one -- is today's declared setup phase. The corrupt-or-truncated archive
 never leaves a half-installed guest running a review. Offline throughout:
 fakes and the local runner, no Sprite, no network, no secret."""
 
+import os
 from pathlib import Path
 
 from atlas_reviewer.bridge import Status, run_bridge
@@ -46,8 +47,17 @@ SPEC_FILES = {"requirements.txt": b"pytest==8.0.0\n"}
 IDENTITY = spec_identity(SPEC_COMMANDS, SPEC_FILES)
 TOOLCHAIN_PYTHON = f"{TOOLCHAIN_ROOT}/bin/python3"
 
-# The clean-egress answer, and the extract verdict the real script prints.
-EXTRACT_RULE = ExecRule("atlas-toolchain:extracted", "atlas-toolchain:extracted\n", 0)
+# The clean-egress answer, and the extract verdict the real script prints
+# -- the extract line plus the guest's own answer for the interpreter the
+# payload's python resolves through, which the manifest records. The
+# recorded base is the link's real resolution, because that is what the
+# guest's `readlink -f` answers with.
+BAKE_BASE = os.path.realpath("/usr/bin/python3")
+EXTRACT_RULE = ExecRule(
+    "atlas-toolchain:extracted",
+    f"atlas-toolchain:extracted\natlas-toolchain-base:{BAKE_BASE}\n",
+    0,
+)
 
 
 def ops(api):
@@ -63,8 +73,11 @@ def _archive(tmp_path: Path, identity: str = IDENTITY) -> ToolchainArchive:
     tree.mkdir(exist_ok=True)
     (tree / "bin").mkdir(exist_ok=True)
     (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
-    data = pack_archive(tree, identity)
-    return ToolchainArchive(archive_file_name(identity), identity, data)
+    (tree / "bin" / "python3").symlink_to("/usr/bin/python3")
+    data = pack_archive(tree, identity, base_interpreter=BAKE_BASE)
+    return ToolchainArchive(
+        archive_file_name(identity), identity, data, BAKE_BASE, str(tree)
+    )
 
 
 def run_toolchain(api, toolchain, *, setup=None, deadline_s=120.0, **kw):
@@ -103,6 +116,10 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     scripts = _scripts(api)
     assert "atlas-toolchain.tar.gz" in scripts[0]
     assert "atlas-toolchain:extracted" in scripts[1]
+    # The extract carries the guest's own answer for the interpreter the
+    # payload's python resolves through, matched against the manifest's
+    # recorded base interpreter.
+    assert "readlink" in scripts[1]
     # The behavioral egress proof is D95's contract on every provisioning
     # that ever had the image-default policy in force -- the archive path
     # included: the first exec after the flip is the proof, and a mutation
@@ -168,7 +185,8 @@ def test_an_unreadable_archive_fails_closed_before_any_exec(tmp_path):
     runs no exec at all."""
     api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
     report = run_toolchain(
-        api, ToolchainArchive(archive_file_name(IDENTITY), IDENTITY, b"garbage")
+        api,
+        ToolchainArchive(archive_file_name(IDENTITY), IDENTITY, b"garbage", "/x", "/y"),
     )
     assert report.status is RunnerStatus.FAILED
     assert "not a readable" in report.note
@@ -181,12 +199,82 @@ def test_an_archive_over_the_byte_cap_fails_closed_before_any_exec():
     report = run_toolchain(
         api,
         ToolchainArchive(
-            archive_file_name(IDENTITY), IDENTITY, b"\0" * (64 * 1024 * 1024)
+            archive_file_name(IDENTITY),
+            IDENTITY,
+            b"\0" * (64 * 1024 * 1024),
+            "/x",
+            "/y",
         ),
     )
     assert report.status is RunnerStatus.FAILED
     assert "over the" in report.note
     assert not any(c[0] == "exec" for c in api.calls)
+
+
+def test_a_base_interpreter_the_guest_lacks_falls_back_to_the_setup(tmp_path):
+    """The manifest's recorded base interpreter is held against the
+    guest's own answer: a mismatch -- a bake from a host whose
+    interpreter lives elsewhere -- is a mismatched archive, and with a
+    declared spec the run falls back to today's setup phase while egress
+    is still available, named on the record."""
+    api = FakeSprites(
+        rules=(
+            ExecRule(
+                "atlas-toolchain:extracted",
+                "atlas-toolchain:extracted\n"
+                "atlas-toolchain-base:/some/other/host/python3.11\n",
+                0,
+            ),
+        )
+        + DENY_EGRESS
+        + (ExecRule("atlas-setup-ran", "", 0),)
+    )
+    report = run_toolchain(api, _archive(tmp_path), setup=SetupSpec((SETUP_ECHO,)))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert any("atlas-setup-ran" in s for s in _scripts(api))
+    # The setup phase's execs ran before the flip, like any fallback's --
+    # upload, extract, interpreter resolution and the setup command, none
+    # denied -- and everything after the flip is denied.
+    flip = ops(api).index("set_network_policy")
+    pre_flip = [c for c in api.calls[:flip] if c[0] == "exec"]
+    assert any("atlas-setup-ran" in c[2] for c in pre_flip)
+    denies = api.policy_deny_at_exec
+    assert len(pre_flip) == len([d for d in denies if not d])
+    assert all(denies[len(pre_flip) :])
+
+
+def test_a_base_interpreter_the_guest_lacks_fails_closed_without_a_spec(tmp_path):
+    """A promised archive whose interpreter contract the guest cannot
+    satisfy, with no declared setup to fall back to, is a failed run and
+    a destroyed runner -- never a review on a half-provisioned guest."""
+    api = FakeSprites(
+        rules=(
+            ExecRule(
+                "atlas-toolchain:extracted",
+                "atlas-toolchain:extracted\n"
+                "atlas-toolchain-base:/some/other/host/python3.11\n",
+                0,
+            ),
+        )
+        + DENY_EGRESS
+    )
+    report = run_toolchain(api, _archive(tmp_path))
+    assert report.status is RunnerStatus.FAILED
+    assert "base interpreter" in report.note
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    assert not any("true" in s for s in _scripts(api))
+
+
+def test_an_extract_that_names_no_base_fails_closed_without_a_spec(tmp_path):
+    api = FakeSprites(
+        rules=(ExecRule("atlas-toolchain:extracted", "atlas-toolchain:extracted\n", 0),)
+        + DENY_EGRESS
+    )
+    report = run_toolchain(api, _archive(tmp_path))
+    assert report.status is RunnerStatus.FAILED
+    assert "base interpreter" in report.note
+    assert api.live_names() == ()
 
 
 # ----------------------------------------------------- the local extract
@@ -195,14 +283,21 @@ def test_an_archive_over_the_byte_cap_fails_closed_before_any_exec():
 def test_the_extract_lands_the_tree_at_the_toolchain_root(tmp_path):
     """Through the local runner, whose execs are real processes: the
     packed archive's tree lands under the extract root, manifest
-    included, and the extract exec ran before the flip."""
+    included, the payload's python resolves to the interpreter the
+    manifest records, and the extract exec ran before the flip."""
     tree = tmp_path / TOOLCHAIN_DIR
     tree.mkdir()
     (tree / "bin").mkdir()
     (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
     (tree / "manifest-marker").write_bytes(b"payload\n")
+    (tree / "bin" / "python3").symlink_to("/usr/bin/python3")
+    base = os.path.realpath("/usr/bin/python3")
     archive = ToolchainArchive(
-        archive_file_name(IDENTITY), IDENTITY, pack_archive(tree, IDENTITY)
+        archive_file_name(IDENTITY),
+        IDENTITY,
+        pack_archive(tree, IDENTITY, base_interpreter=base),
+        base,
+        str(tree),
     )
     root = str(tmp_path / "extracted")
     api = LocalSprites()
@@ -220,6 +315,9 @@ def test_the_extract_lands_the_tree_at_the_toolchain_root(tmp_path):
     # this runner ever ran, before the flip.
     assert extract_positions == [2]
     assert extract_positions[0] < flip
+    # The guest's own answer matched the manifest's record: no setup
+    # fallback ran.
+    assert not any("atlas-setup-ran" in s for s in _scripts(api))
 
 
 # ------------------------------------------------------- the bridge chain

@@ -1717,12 +1717,17 @@ def toolchain_extract_script(
 ) -> str:
     """The extract the runner runs before the flip (issue #819, D95's
     archive stand-in): the archive unpacked into the toolchain root within
-    `limits` (`guest_unpack`), then its own verdict line -- the tag the
-    controller requires, so an extract that stopped short of printing it
-    is a failure, never a half-installed review."""
+    `limits` (`guest_unpack`), then two verdict lines -- the extract tag
+    the controller requires, and the guest's own answer for the
+    interpreter the payload's `bin/python3` resolves through, which the
+    controller holds against the manifest's recorded base interpreter. An
+    extract that stops short of printing them is a failure, never a
+    half-installed review."""
+    python = shlex.quote(toolchain_python(root))
     return (
         f"{unpack_script(archive, root, '--strip-components=1', limits)}"
         f" && echo {TOOLCHAIN_TAG}:extracted"
+        f' && echo "{TOOLCHAIN_TAG}-base:$(readlink -f {python} 2>/dev/null)"'
     )
 
 
@@ -1756,15 +1761,52 @@ def _toolchain_phase(run: _Run) -> None:
             budget_s=TOOLCHAIN_BUDGET_S,
         ),
     )  # fmt: skip
-    _confirm_toolchain_extract(code, text)
+    base = _confirm_toolchain_extract(code, text)
+    if base != toolchain.base_interpreter:
+        run.telemetry.record(
+            "toolchain",
+            "base interpreter mismatch",
+            {
+                "baked_against": toolchain.base_interpreter,
+                "guest_answered": base or "absent",
+            },
+            status=ERROR,
+            error=(
+                f"the baked toolchain's base interpreter does not match this "
+                f"guest: baked against {toolchain.base_interpreter}, the "
+                f"guest answered {base or 'absent'!r}"
+            ),
+        )  # fmt: skip
+        spec = run.setup
+        if spec is None or not spec.commands:
+            raise BoundaryError(
+                "the baked toolchain's base interpreter does not match this "
+                f"guest (baked against {toolchain.base_interpreter}, the "
+                f"guest answered {base or 'absent'!r}), and the reviewed "
+                "repo declares no setup phase to fall back to"
+            )
+        # The mismatch is a mismatched archive, the same legitimate state a
+        # stale one is: the declared setup phase runs while egress is still
+        # available, and the flip that follows gates the review as always.
+        _setup_phase(run)
 
 
-def _confirm_toolchain_extract(code: int | None, text: str) -> None:
+def _toolchain_base_answer(text: str) -> str | None:
+    """The guest's own answer for what the payload's `bin/python3`
+    resolves to, or None when the extract printed no answer."""
+    found = re.findall(rf"^{TOOLCHAIN_TAG}-base:(.*)$", text, re.MULTILINE)
+    return found[-1] if found else None
+
+
+def _confirm_toolchain_extract(code: int | None, text: str) -> str:
     """The extract's verdict, read the way the source unpack's is: the
     runner's own refusal tag names a limit, a timeout or an unreadable
     archive; any other nonzero exit is a failure; and an exit 0 that
     printed no verdict is one too -- the tag is what says the extract
-    completed."""
+    completed. Returns the guest's base-interpreter answer the caller
+    holds against the manifest's record; an extract that names none is
+    itself the failure -- a promised archive whose interpreter contract
+    cannot be read is not one to continue on."""
     refused = unpack_refusal(text, TOOLCHAIN_UNPACK) if code != 0 else None
     if refused is not None:
         raise BoundaryError(f"toolchain extract failed (exit {code}): {refused}")
@@ -1778,6 +1820,13 @@ def _confirm_toolchain_extract(code: int | None, text: str) -> None:
             f"toolchain extract gave no verdict (exit {code}): "
             f"{guest_text(text, GUEST_TAIL_CHARS)}"
         )
+    base = _toolchain_base_answer(text)
+    if base is None:
+        raise BoundaryError(
+            f"toolchain extract named no base interpreter (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return base
 
 
 def _require_deny_all(policy: Json) -> None:
