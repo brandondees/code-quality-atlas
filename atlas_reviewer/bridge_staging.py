@@ -297,17 +297,28 @@ def git_resolve_script(
 def choose_pytest(
     text: str,
     candidates: Sequence[str] = PYTEST_CANDIDATES,
+    preferred: str | None = None,
 ) -> TrustedPython | None:
     """The interpreter the guest reported with an importable pytest. The
     default order is the newest pyenv interpreter, else the system one.
-    Only paths of the trusted shapes, or exactly a literal candidate the
-    controller itself named, are accepted from the guest's answer;
-    unreported candidates count as unavailable."""
+    A `preferred` candidate -- the baked toolchain's own interpreter,
+    whose site-packages are what the archive carries -- is selected
+    whenever the guest reported it with pytest, ahead of version
+    ordering: on an image that also carries a newer pytest-capable
+    interpreter, version ordering would otherwise stage the image's
+    interpreter and leave the toolchain's packages missing. Only paths
+    of the trusted shapes, or exactly a literal candidate the controller
+    itself named, are accepted from the guest's answer; unreported
+    candidates count as unavailable."""
     found = [
         (path, (int(a), int(b), int(c)))
         for path, a, b, c in _PYTEST_RE.findall(text)
         if trusted_path(path) or path in candidates
     ]
+    if preferred is not None:
+        baked = [c for c in found if c[0] == preferred]
+        if baked:
+            return TrustedPython(baked[0][0], ".".join(map(str, baked[0][1])))
     pyenv = sorted((c for c in found if c[0] != SYSTEM_PYTHON), key=_newest)
     system = [c for c in found if c[0] == SYSTEM_PYTHON]
     chosen = [*pyenv, *system][:1]
@@ -781,6 +792,7 @@ def stage(
     root: str = BRIDGE_ROOT,
     unpack: UnpackLimits = DEFAULT_UNPACK,
     pytest_candidates: Sequence[str] = PYTEST_CANDIDATES,
+    pytest_preferred: str | None = None,
     history_bundle: bytes | None = None,
     history_base: str = "",
 ) -> Staged:
@@ -793,7 +805,7 @@ def stage(
         stage="bridge staging",
     )
     git, version = choose_git(code, text)
-    pytest = choose_pytest(text, pytest_candidates)
+    pytest = choose_pytest(text, pytest_candidates, pytest_preferred)
     shim = choose_shim(text, pytest_candidates, pytest)
     revs = tuple(rev for rev, _ in trees.staged())
     for rev, data in trees.staged():
