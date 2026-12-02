@@ -265,7 +265,12 @@ from atlas_reviewer.tenant_provider import (
     tenant_environment,
 )
 from atlas_reviewer.tool_model import OpenRouterLensModel
-from atlas_reviewer.toolchain import ToolchainArchive, decide_toolchain
+from atlas_reviewer.toolchain import (
+    SubprocessBake,
+    ToolchainArchive,
+    bake_toolchain,
+    decide_toolchain,
+)
 from atlas_reviewer.tracing import (
     acquire_shared,
     header_values,
@@ -2530,6 +2535,42 @@ def build_parser() -> argparse.ArgumentParser:
         "directory; the anchor commits are fetched into it when absent)",
     )
     snap.set_defaults(handler=_cmd_snapshot_build)
+    bake = sub.add_parser(
+        "bake-toolchain",
+        help="bake a repo's toolchain archive from its setup spec (offline)",
+    )
+    bake.add_argument(
+        "--review-md",
+        required=True,
+        help="the REVIEW.md carrying the repo's review_setup_commands: spec",
+    )
+    bake.add_argument(
+        "--file",
+        action="append",
+        metavar="NAME=PATH",
+        help="one declared setup file's local copy, fetched from the same "
+        "default branch the spec came from; repeat per declared file",
+    )
+    bake.add_argument(
+        "--out",
+        required=True,
+        help="directory the archive is written into, named by the spec's "
+        "identity so a stale archive is visible in its name",
+    )
+    bake.add_argument(
+        "--workspace",
+        required=True,
+        help="scratch directory the bake scaffolds its venv and runs the "
+        "spec's commands in",
+    )
+    bake.add_argument(
+        "--python",
+        default=sys.executable,
+        help="the interpreter that creates the bake venv (default: the one "
+        "running this command); on a trusted host it should match the "
+        "Sprite image's own interpreter",
+    )
+    bake.set_defaults(handler=_cmd_bake_toolchain)
     return parser
 
 
@@ -2812,6 +2853,69 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
         f"snapshot written to {args.out}: {report.commits} commits, "
         f"{report.remarks} remarks, {report.check_runs} check runs, "
         f"{report.workflow_runs} workflow runs, {report.job_logs} job logs\n"
+    )
+    return EXIT_OK
+
+
+def _cmd_bake_toolchain(args: argparse.Namespace, run: _Run) -> int:
+    """The bake entrypoint (issue #819, D95's archive stand-in): the
+    trusted host turns the reviewed repo's default-branch setup spec and
+    its declared files -- fetched before this runs; this command touches
+    no network -- into the toolchain archive the review runners extract.
+    The archive is written into `--out` under the name the spec's identity
+    hashes into, so a stale archive is visible in its name, and the
+    command prints the identity a review must match to take it. An
+    unusable spec, a declared file missing from `--file`, or an extra one
+    is a usage error: a half-specified bake would produce an archive whose
+    identity matches no review."""
+    try:
+        text = Path(args.review_md).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UsageError(f"--review-md could not be read: {exc}") from None
+    read = parse_setup_commands(text)
+    if read.notes:
+        raise UsageError(" ".join(read.notes))
+    if not read.commands:
+        raise UsageError(
+            f"{args.review_md} declares no review_setup_commands: line; "
+            "there is nothing to bake"
+        )
+    files: dict[str, bytes] = {}
+    for given in args.file or ():
+        name, sep, path = given.partition("=")
+        if not sep or not name or not path:
+            raise UsageError("--file must be NAME=PATH")
+        try:
+            data = Path(path).read_bytes()
+        except OSError as exc:
+            raise UsageError(f"--file {name} could not be read: {exc}") from None
+        if len(data) > SETUP_FILE_MAX_BYTES:
+            raise UsageError(
+                f"--file {name} is over the {SETUP_FILE_MAX_BYTES}-byte "
+                "bound the setup spec's own read carries"
+            )
+        files[name] = data
+    missing = [name for name in read.files if name not in files]
+    extra = [name for name in files if name not in read.files]
+    if missing or extra:
+        named = ", ".join((*missing, *extra))
+        raise UsageError(
+            f"the setup spec's declared files and --file's set differ "
+            f"({named}); a bake must carry exactly the files the spec "
+            "declares"
+        )
+    archive = bake_toolchain(
+        read.commands, files, Path(args.workspace), args.python, SubprocessBake()
+    )
+    destination = Path(args.out)
+    destination.mkdir(parents=True, exist_ok=True)
+    written = destination / archive.name
+    written.write_bytes(archive.data)
+    run.out.write(f"baked {archive.identity} -> {written}\n")
+    run.out.write(
+        f"point {ENV_TOOLCHAIN_ARCHIVE} at it; a review whose "
+        f"default-branch setup spec's identity is not {archive.identity} "
+        "falls back to the declared setup phase\n"
     )
     return EXIT_OK
 

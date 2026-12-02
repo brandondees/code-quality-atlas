@@ -32,6 +32,15 @@ same fail-closed standards the source tarball's does (`source_archive.
 measure` -- ustar-only headers, parent-directories-first paths, no
 traversal), plus the manifest's own checks.
 
+**The bake.** `bake_toolchain` is the trusted host's entrypoint: it
+scaffolds a venv named `atlas-toolchain` in its workspace, writes the
+declared files beside it, and runs the spec's commands there with the
+`{python}` placeholder bound to the venv's own interpreter -- so the
+installs land inside the payload -- then packs that tree into the
+archive. The commands run through the `BakeCommands` port (the live
+implementation shells out, bounded); the payload's interpreter is the
+one the staging probe's literal candidate names.
+
 **No secrets.** The archive holds installed dependencies and nothing
 else: it is default-branch-derived content, the same trust level the
 setup spec and its declared files already carry, and nothing of any PR
@@ -47,12 +56,14 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
+from atlas_reviewer.interpreter import PYTHON_PLACEHOLDER
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.source_archive import UnpackLimits, measure
 
@@ -356,4 +367,108 @@ def decide_toolchain(
         BAKED,
         ToolchainArchive(archive_file_name(identity), identity, configured),
         "",
+    )
+
+
+# --- the bake ---------------------------------------------------------------
+
+
+# One bake command's own bound: the same shape the setup phase's per-command
+# bound takes (a pip resolve-and-install of a real tree can take minutes), and
+# the trusted host's own patience bounds the bake besides.
+BAKE_COMMAND_BOUND_S = 900
+# How much of a failed command's stderr the refusal names: the trusted host's
+# own tool output, still bounded.
+_BAKE_TAIL_CHARS = 300
+
+
+class BakeCommands(Protocol):
+    """One command of the bake, run in the bake workspace. The live
+    implementation is `SubprocessBake`; tests run a recording fake."""
+
+    def run(self, argv: Sequence[str], *, cwd: Path) -> None: ...
+
+
+@dataclass(frozen=True)
+class SubprocessBake:
+    """The bake's live command runner: each argv as a real subprocess in
+    the workspace, bounded, its failure a boundary error naming the
+    command and a tail of its stderr."""
+
+    bound_s: int = BAKE_COMMAND_BOUND_S
+
+    def run(self, argv: Sequence[str], *, cwd: Path) -> None:
+        try:
+            proc = subprocess.run(
+                list(argv),
+                check=False,
+                cwd=cwd,
+                capture_output=True,
+                timeout=self.bound_s,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise _bake_refused(argv, f"could not run: {exc}") from None
+        if proc.returncode != 0:
+            tail = proc.stderr.decode("utf-8", "replace")[-_BAKE_TAIL_CHARS:]
+            raise _bake_refused(
+                argv, f"failed (exit {proc.returncode}): {tail.strip()}"
+            )
+
+
+def _bake_refused(argv: Sequence[str], detail: str) -> BoundaryError:
+    program = Path(str(argv[0])).name if argv else "command"
+    return BoundaryError(f"the bake's {program} command {detail}")
+
+
+def bake_toolchain(
+    commands: Sequence[Sequence[str]],
+    files: Mapping[str, bytes],
+    workspace: Path,
+    python: str,
+    runner: BakeCommands,
+) -> ToolchainArchive:
+    """The trusted host's bake (issue #819, D95's archive stand-in): the
+    setup spec's commands, run once against a venv the bake scaffolds,
+    become the archive every fresh review runner extracts.
+
+    The venv is named `atlas-toolchain` in the workspace, because the
+    guest's extract root is the staging probe's literal interpreter
+    candidate (`bin/python3` under the root): the spec's `{python}`
+    placeholder is bound to the venv's own interpreter, so the installs
+    the commands perform land inside the payload the archive carries.
+    The declared files are written into the workspace under their own
+    names before the first command, exactly as the setup phase's uploads
+    are, so a relative `-r requirements.txt` resolves.
+
+    Fail closed: an empty spec bakes nothing, a command that fails or
+    cannot run ends the bake with no archive, and a workspace that
+    already holds a toolchain tree is refused -- a half-baked tree is
+    never packed and never reused."""
+    if not commands:
+        raise BoundaryError(
+            "the setup spec declares no commands; there is nothing to bake"
+        )
+    workspace = Path(workspace)
+    tree = workspace / TOOLCHAIN_DIR
+    if tree.exists():
+        raise BoundaryError(
+            f"the bake workspace {workspace} already holds {TOOLCHAIN_DIR}/; "
+            "clear it before baking again"
+        )
+    identity = spec_identity(commands, files)
+    workspace.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        path = workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    venv_python = tree / "bin" / "python3"
+    runner.run([python, "-m", "venv", TOOLCHAIN_DIR], cwd=workspace)
+    for command in commands:
+        argv = [
+            str(venv_python) if token == PYTHON_PLACEHOLDER else token
+            for token in command
+        ]
+        runner.run(argv, cwd=workspace)
+    return ToolchainArchive(
+        archive_file_name(identity), identity, pack_archive(tree, identity)
     )
