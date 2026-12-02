@@ -73,7 +73,7 @@ TOOLCHAIN_ARCHIVE_MAX_BYTES = 48 * 1024 * 1024
 # tens of thousands of files and can exceed the source tree's working
 # defaults, so the byte cap is raised and the rest stand.
 TOOLCHAIN_UNPACK = UnpackLimits(max_bytes=1024 * 1024 * 1024)
-# How much of the manifest the parse reads: the manifest is two fields.
+# How much of the manifest the parse reads: the manifest is four fields.
 MANIFEST_MAX_BYTES = 64 * 1024
 # One manifest path field's bound.
 _MANIFEST_PATH_CHARS = 512
@@ -150,7 +150,7 @@ def pack_archive(
     executables stay executable in the guest. `manifest=False` exists for
     the parse's own tests -- it builds the malformed archives the
     boundary must refuse; the bake itself never omits the manifest."""
-    resolved_venv = venv_path if venv_path is not None else str(tree)
+    resolved_venv = venv_path if venv_path is not None else str(tree.resolve())
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
         _add_dir(tf, TOOLCHAIN_DIR)
@@ -242,14 +242,25 @@ def _add_symlink(tf: tarfile.TarFile, name: str, target: str) -> None:
 
 
 def link_escapes_top_directory(name: str, target: str) -> bool:
-    """Whether a link member at `name` with the relative `target` would
+    """Whether a symlink member at `name` with the relative `target` would
     unpack pointing outside the archive's top-level directory -- the rule
     the pack holds for symlink members and the boundary holds for
-    symlinks and hardlinks alike; absolute symlink targets are the venv's
-    base-interpreter shape and are not escapes here, while a hardlink's
-    absolute-looking target has already had its leading slash stripped,
-    the way GNU tar reads it."""
+    symlinks; absolute symlink targets are the venv's base-interpreter
+    shape and are not escapes here."""
     resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+    return resolved != TOOLCHAIN_DIR and not resolved.startswith(TOOLCHAIN_DIR + "/")
+
+
+def hardlink_target_escapes_top_directory(target: str) -> bool:
+    """Whether a hardlink member's target names a path outside the
+    top-level directory. A tar hardlink's target lives in the
+    member-name namespace -- relative to the archive root, the same names
+    `member.name` uses -- not relative to the link's own directory the
+    way a symlink target is, so joining it onto the member's directory
+    would prefix a root-relative escape back inside and pass it. GNU tar
+    strips a leading slash, so an absolute-looking target is read as that
+    stripped form."""
+    resolved = posixpath.normpath(target.lstrip("/"))
     return resolved != TOOLCHAIN_DIR and not resolved.startswith(TOOLCHAIN_DIR + "/")
 
 
@@ -300,22 +311,20 @@ def archive_manifest(
                 and member.name != MANIFEST_MEMBER
                 and not member.name.startswith(TOOLCHAIN_DIR + "/")
             ]
-            escaping = [
-                member.name
+            escapes = [
+                (
+                    member.name,
+                    "hardlink" if member.islnk() else "symlink",
+                )
                 for member in members
                 if (
-                    (member.issym() and not member.linkname.startswith("/"))
-                    or member.islnk()
+                    member.issym()
+                    and not member.linkname.startswith("/")
+                    and link_escapes_top_directory(member.name, member.linkname)
                 )
-                and link_escapes_top_directory(
-                    member.name,
-                    # GNU tar strips a leading slash from a hardlink's
-                    # target and treats it as relative, so an
-                    # absolute-looking hardlink target is checked the
-                    # same way a relative symlink target is; a symlink's
-                    # absolute target is the venv's base-interpreter
-                    # contract and is not an escape.
-                    member.linkname.lstrip("/") if member.islnk() else member.linkname,
+                or (
+                    member.islnk()
+                    and hardlink_target_escapes_top_directory(member.linkname)
                 )
             ]
             if outside:
@@ -323,11 +332,11 @@ def archive_manifest(
                     "toolchain archive carries members outside its "
                     f"{TOOLCHAIN_DIR}/ top-level directory"
                 )
-            if escaping:
+            if escapes:
+                name, kind = escapes[0]
                 raise BoundaryError(
-                    f"toolchain archive carries a symlink at {escaping[0]} "
-                    f"whose relative target escapes the {TOOLCHAIN_DIR}/ "
-                    "top-level directory"
+                    f"toolchain archive carries a {kind} at {name} whose "
+                    f"target escapes the {TOOLCHAIN_DIR}/ top-level directory"
                 )
             entry = next((m for m in members if m.name == MANIFEST_MEMBER), None)
             raw = tf.extractfile(entry) if entry is not None else None

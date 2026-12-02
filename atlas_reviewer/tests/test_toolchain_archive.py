@@ -512,3 +512,74 @@ def test_a_hardlink_target_escaping_the_top_directory_is_refused(tmp_path):
         tf.addfile(link)
     with pytest.raises(BoundaryError, match="escapes"):
         archive_manifest(buf.getvalue())
+
+
+def test_a_hardlink_target_is_read_in_the_member_name_namespace(tmp_path):
+    """A tar hardlink's target lives in the member-name namespace --
+    relative to the archive root, the same names member.name uses -- not
+    relative to the link's own directory the way a symlink target is.
+    The forms that tell the two models apart: a root-relative escape
+    reads as inside the top directory under the joined model, and a
+    target outside the top directory reads as within it."""
+    for target in (
+        "atlas-toolchain/../../x",
+        "etc/passwd",
+        "/etc/passwd",
+    ):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+            _dir = tarfile.TarInfo(TOOLCHAIN_DIR)
+            _dir.type = tarfile.DIRTYPE
+            tf.addfile(_dir)
+            info = tarfile.TarInfo(MANIFEST_MEMBER)
+            info.size = len(
+                manifest_bytes := json.dumps(
+                    {
+                        "format": 1,
+                        "spec_sha256": IDENTITY,
+                        "base_interpreter": "/usr/bin/python3",
+                        "venv_path": "/bake/atlas-toolchain",
+                    }
+                ).encode("utf-8")
+            )
+            tf.addfile(info, io.BytesIO(manifest_bytes))
+            link = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/hardlink")
+            link.type = tarfile.LNKTYPE
+            link.linkname = target
+            tf.addfile(link)
+        with pytest.raises(BoundaryError, match="escapes"):
+            archive_manifest(buf.getvalue()), target
+
+
+def test_a_hardlink_to_a_member_of_the_top_directory_is_carried(tmp_path):
+    """The allowance the refusal exists around: a hardlink whose target
+    names a member of the top directory is the form a venv tree can
+    legitimately carry."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        _dir = tarfile.TarInfo(TOOLCHAIN_DIR)
+        _dir.type = tarfile.DIRTYPE
+        tf.addfile(_dir)
+        _bin = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/bin")
+        _bin.type = tarfile.DIRTYPE
+        tf.addfile(_bin)
+        info = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/bin/pytest")
+        info.size = len(b"#!/bin/sh\n")
+        tf.addfile(info, io.BytesIO(b"#!/bin/sh\n"))
+        manifest = tarfile.TarInfo(MANIFEST_MEMBER)
+        manifest.size = len(
+            manifest_bytes := json.dumps(
+                {
+                    "format": 1,
+                    "spec_sha256": IDENTITY,
+                    "base_interpreter": "/usr/bin/python3",
+                    "venv_path": "/bake/atlas-toolchain",
+                }
+            ).encode("utf-8")
+        )
+        tf.addfile(manifest, io.BytesIO(manifest_bytes))
+        link = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/bin/pytest2")
+        link.type = tarfile.LNKTYPE
+        link.linkname = f"{TOOLCHAIN_DIR}/bin/pytest"
+        tf.addfile(link)
+    assert archive_manifest(buf.getvalue()).identity == IDENTITY
