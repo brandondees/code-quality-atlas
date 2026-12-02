@@ -1,0 +1,345 @@
+# SPDX-License-Identifier: MIT
+"""The reviewed repo's **per-repo toolchain archive** (issue #819, D95's
+archive stand-in for the per-repo Sprite image the API cannot create yet).
+
+A fresh review Sprite ships Python with no pytest and deny-all egress, so
+nothing can be installed in it at review time. D95's setup phase installs
+the repo's dev dependencies with egress still allowed, per lens, every
+review. This module is the stand-in Brandon's direction describes when the
+Sprites API grows no image-bearing create parameter and no
+create-from-checkpoint (it has neither, OpenAPI 0.1.12): a **toolchain
+archive** baked once per repo on a trusted host -- or on a setup Sprite
+that never sees PR code -- from the repo's default-branch setup spec, its
+declared files included, then uploaded into each fresh review runner over
+the existing exec-stdin path and extracted before the deny-all flip. The
+review runner never needs network at all, and today's setup phase stays
+as the fallback whenever no matching archive is configured.
+
+**The identity.** The archive is only as good as the spec it was baked
+from, so the spec's identity -- a sha256 over the setup commands and the
+declared files' exact bytes -- is hashed into the archive's file name and
+carried in the archive's own manifest. A review whose default-branch spec
+or lockfiles changed since the bake reads a different identity, and the
+stale archive is not used: the run falls back to the declared setup phase
+and names both identities on the record.
+
+**The format.** One gzip tar, every member under one top-level directory
+(`atlas-toolchain/`), carrying `manifest.json` plus whatever the bake
+produced -- for a venv bake, the interpreter tree the staging probe's
+literal candidate names. The parse (`archive_manifest`) is the boundary:
+the archive's bytes are outside data until it passes, and it holds the
+same fail-closed standards the source tarball's does (`source_archive.
+measure` -- ustar-only headers, parent-directories-first paths, no
+traversal), plus the manifest's own checks.
+
+**No secrets.** The archive holds installed dependencies and nothing
+else: it is default-branch-derived content, the same trust level the
+setup spec and its declared files already carry, and nothing of any PR
+ever reaches the bake.
+
+Nothing here contacts a Sprite, GitHub or a model: the identity is a pure
+hash, the packer and the parse are local bytes, and the decision is a
+pure function of the spec and the configured archive's bytes."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import tarfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal
+
+from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.source_archive import UnpackLimits, measure
+
+# The archive's single top-level directory, and the manifest inside it the
+# boundary parse reads before anything else about the payload is trusted.
+TOOLCHAIN_DIR = "atlas-toolchain"
+MANIFEST_MEMBER = f"{TOOLCHAIN_DIR}/manifest.json"
+TOOLCHAIN_FORMAT = 1
+# The identity is a sha256 hex digest; the manifest must carry exactly that.
+IDENTITY_CHARS = 64
+# The compressed archive's own cap, sized like the history bundle's: the
+# chunked exec-stdin upload carries any size, so this bounds a
+# misconfiguration, not the transport.
+TOOLCHAIN_ARCHIVE_MAX_BYTES = 48 * 1024 * 1024
+# The unpacked payload's caps: a venv of the repo's full requirements is
+# tens of thousands of files and can exceed the source tree's working
+# defaults, so the byte cap is raised and the rest stand.
+TOOLCHAIN_UNPACK = UnpackLimits(max_bytes=1024 * 1024 * 1024)
+# How much of the manifest the parse reads: the manifest is two fields.
+MANIFEST_MAX_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class ToolchainArchive:
+    """One baked toolchain archive, validated at the boundary: `data` is
+    the gzip tar itself, `identity` the setup spec's identity it was baked
+    from, and `name` the file name that identity hashes into -- the name
+    an operator's bake drop carries, so a stale archive is visible before
+    its bytes are read."""
+
+    name: str
+    identity: str
+    data: bytes
+
+
+def spec_identity(commands: Sequence[Sequence[str]], files: Mapping[str, bytes]) -> str:
+    """The setup spec's identity: a sha256 over the commands in their
+    declared order and the declared files' names and exact bytes, files
+    taken in sorted-name order so the hash is canonical. The default
+    branch's spec and lockfiles *are* these bytes, so a changed spec, a
+    changed lockfile, or a changed declared file all change the identity
+    and stale the archive baked from the old one."""
+    digest = hashlib.sha256()
+    digest.update(b"atlas-toolchain-spec-v1\n")
+    for command in commands:
+        digest.update(" ".join(command).encode("utf-8") + b"\n")
+    digest.update(b"files\n")
+    for name in sorted(files):
+        data = files[name]
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(str(len(data)).encode("utf-8") + b"\0")
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def archive_file_name(identity: str) -> str:
+    """The archive file name an identity hashes into: the short prefix is
+    the operator-facing label, the manifest carries the full digest."""
+    return f"{TOOLCHAIN_DIR}-{identity[:12]}.tar.gz"
+
+
+def pack_archive(tree: Path, identity: str, *, manifest: bool = True) -> bytes:
+    """The bake's packer: the toolchain tree at `tree` as one gzip tar
+    under the single top-level directory, with the manifest member written
+    first from `identity`. Every directory is an entry listed before what
+    is in it, the shape `measure` and the guest's tar both read the same
+    way. The tree itself is only read, never written. `manifest=False`
+    exists for the parse's own tests -- it builds the malformed archives
+    the boundary must refuse; the bake itself never omits the manifest."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+        _add_dir(tf, TOOLCHAIN_DIR)
+        if manifest:
+            _add_bytes(
+                tf,
+                MANIFEST_MEMBER,
+                json.dumps(
+                    {"format": TOOLCHAIN_FORMAT, "spec_sha256": identity},
+                    sort_keys=True,
+                ).encode("utf-8"),
+            )
+        for relative in _tree_paths(tree):
+            _add_entry(tf, tree / relative, f"{TOOLCHAIN_DIR}/{relative}")
+    return buf.getvalue()
+
+
+def _tree_paths(tree: Path) -> list[Path]:
+    """Every file and symlink under `tree`, directories first (a member's
+    parent must be an earlier directory entry), each relative to `tree`.
+    A path that is not inside `tree` cannot appear: the walk is rooted
+    there and every name is made relative to it."""
+    entries: list[Path] = []
+    for root, dirs, files in os.walk(tree):
+        base = Path(root)
+        dirs.sort()
+        for name in dirs:
+            entries.append((base / name).relative_to(tree))
+        for name in sorted(files):
+            entries.append((base / name).relative_to(tree))
+    return entries
+
+
+def _add_dir(tf: tarfile.TarFile, name: str) -> None:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    tf.addfile(info)
+
+
+def _add_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mode = 0o644
+    tf.addfile(info, io.BytesIO(data))
+
+
+def _add_entry(tf: tarfile.TarFile, path: Path, name: str) -> None:
+    if path.is_dir():
+        _add_dir(tf, name)
+        return
+    if path.is_symlink():
+        info = tarfile.TarInfo(name)
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(path)
+        tf.addfile(info)
+        return
+    info = tarfile.TarInfo(name)
+    info.size = path.stat().st_size
+    info.mode = 0o644
+    with path.open("rb") as handle:
+        tf.addfile(info, handle)
+
+
+@dataclass(frozen=True)
+class ArchiveManifest:
+    """What the boundary parse read out of the archive: the setup-spec
+    identity the bake recorded. The payload's meaning is the bake's and
+    the provision path's contract; the manifest is what lets a review
+    refuse a stale one."""
+
+    identity: str
+
+
+def archive_manifest(
+    data: bytes,
+    limits: UnpackLimits = TOOLCHAIN_UNPACK,
+    max_bytes: int = TOOLCHAIN_ARCHIVE_MAX_BYTES,
+) -> ArchiveManifest:
+    """The archive's manifest, read at the boundary: over the byte cap,
+    not a readable gzip tar in the strict form both readers agree on, not
+    wholly under the one top-level directory, missing its manifest, or
+    carrying a manifest of an unknown format or a non-identity digest --
+    each a refusal naming the condition and never the archive's bytes.
+    The strict-form walk (`measure`) runs first, so the `tarfile` read
+    that follows sees exactly the headers it agreed with."""
+    if len(data) > max_bytes:
+        raise BoundaryError(
+            f"toolchain archive is {len(data)} bytes, over the "
+            f"{max_bytes}-byte cap; not read"
+        )
+    try:
+        measure(data, limits)
+    except BoundaryError as exc:
+        raise BoundaryError(
+            f"toolchain archive is not a readable toolchain archive: {exc}"
+        ) from None
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        members = tf.getmembers()
+        outside = [
+            member.name
+            for member in members
+            if member.name != TOOLCHAIN_DIR
+            and member.name != MANIFEST_MEMBER
+            and not member.name.startswith(TOOLCHAIN_DIR + "/")
+        ]
+        if outside:
+            raise BoundaryError(
+                "toolchain archive carries members outside its "
+                f"{TOOLCHAIN_DIR}/ top-level directory"
+            )
+        entry = next((m for m in members if m.name == MANIFEST_MEMBER), None)
+        raw = tf.extractfile(entry) if entry is not None else None
+        if raw is None:
+            raise BoundaryError(
+                f"toolchain archive carries no {MANIFEST_MEMBER} manifest"
+            )
+        payload = raw.read(MANIFEST_MAX_BYTES + 1)
+        if len(payload) > MANIFEST_MAX_BYTES:
+            raise BoundaryError(
+                f"toolchain archive's manifest is over the "
+                f"{MANIFEST_MAX_BYTES}-byte read bound"
+            )
+    try:
+        manifest = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise BoundaryError(
+            f"toolchain archive's {MANIFEST_MEMBER} is not a JSON object"
+        ) from None
+    if not isinstance(manifest, dict):
+        raise BoundaryError(
+            f"toolchain archive's {MANIFEST_MEMBER} is not a JSON object"
+        )
+    if manifest.get("format") != TOOLCHAIN_FORMAT:
+        raise BoundaryError(
+            f"toolchain archive's manifest is of format "
+            f"{manifest.get('format')!r}, not format {TOOLCHAIN_FORMAT}"
+        )
+    identity = manifest.get("spec_sha256")
+    if not isinstance(identity, str) or len(identity) != IDENTITY_CHARS:
+        raise BoundaryError(
+            f"toolchain archive's manifest carries no {IDENTITY_CHARS}-hex "
+            "spec_sha256 identity"
+        )
+    if any(c not in "0123456789abcdef" for c in identity):
+        raise BoundaryError(
+            f"toolchain archive's manifest carries no {IDENTITY_CHARS}-hex "
+            "spec_sha256 identity"
+        )
+    return ArchiveManifest(identity)
+
+
+BAKED: Final = "baked"
+FALLBACK: Final = "fallback"
+NONE: Final = "none"
+_ToolchainOutcome = Literal["baked", "fallback", "none"]
+
+
+@dataclass(frozen=True)
+class ToolchainDecision:
+    """How one review's toolchain will be provisioned, as one typed value
+    rather than scattered flags: `baked` carries the validated archive and
+    the run provisions from it with no egress anywhere; `fallback` runs
+    today's declared setup phase -- the archive was absent, stale, or
+    unreadable, and `note` names which, never echoing archive content;
+    `none` is the ordinary runner (no archive configured, no setup spec
+    declared)."""
+
+    outcome: _ToolchainOutcome
+    archive: ToolchainArchive | None
+    note: str
+
+
+def decide_toolchain(
+    commands: Sequence[Sequence[str]],
+    files: Mapping[str, bytes],
+    configured: bytes | None,
+) -> ToolchainDecision:
+    """Which provisioning the review takes. No archive configured is
+    today's behavior exactly: the setup phase when a spec declares one,
+    the ordinary runner when not. A configured archive is taken only when
+    it parses and its manifest's identity is this review's own spec
+    identity -- the stale or unreadable archive is a legitimate state, and
+    the fallback it produces is the setup phase the review ran before this
+    archive existed, with the reason named."""
+    if configured is None:
+        if commands:
+            return ToolchainDecision(FALLBACK, None, "")
+        return ToolchainDecision(NONE, None, "")
+    if not commands:
+        return ToolchainDecision(
+            FALLBACK,
+            None,
+            "the configured toolchain archive has no setup spec to match "
+            "(the reviewed repo's default branch declares none); it is "
+            "ignored and the runner runs no setup phase",
+        )
+    try:
+        manifest = archive_manifest(configured)
+    except BoundaryError as exc:
+        return ToolchainDecision(
+            FALLBACK,
+            None,
+            f"the configured toolchain archive is unusable ({exc}); it is "
+            "ignored and the runner runs the declared setup phase",
+        )
+    identity = spec_identity(commands, files)
+    if manifest.identity != identity:
+        return ToolchainDecision(
+            FALLBACK,
+            None,
+            f"the configured toolchain archive was baked from the setup "
+            f"spec whose identity is {manifest.identity}, but this "
+            f"review's default-branch setup spec's identity is {identity}; "
+            "it is stale and the runner runs the declared setup phase",
+        )
+    return ToolchainDecision(
+        BAKED,
+        ToolchainArchive(archive_file_name(identity), identity, configured),
+        "",
+    )
