@@ -941,21 +941,34 @@ that never sees PR content, into a toolchain archive —
 `bake-toolchain --review-md REVIEW.md --file requirements.txt=requirements.txt
 --out archives/ --workspace ws/` scaffolds a venv named `atlas-toolchain`,
 runs the spec's commands inside it with `{python}` bound to the venv's
-own interpreter, and packs the tree into one gzip tar. The archive's file
+own interpreter, and packs the tree into one gzip tar. The bake's
+commands run on an explicit minimal environment — PATH with the venv's
+bin first, HOME and TMPDIR inside the workspace, LANG, VIRTUAL_ENV, plus
+only the variables the operator names with `--env` — so no ambient
+credential of the trusted host reaches a build. The archive's file
 name and manifest carry the setup spec's **identity** — a sha256 over
 the commands and the declared files' bytes — so a changed spec or
-lockfile stale the archive visibly. A review takes the archive when
+lockfile leaves the archive visibly stale; the manifest also records the
+payload's **interpreter contract** — the absolute path of the
+interpreter the venv was built from, and the bake path the venv lived
+at. A review takes the archive when
 `ATLAS_TOOLCHAIN_ARCHIVE` names one whose identity matches the
 default-branch spec it just read: the runner uploads it over the chunked
 exec-stdin path, extracts it into the toolchain root before the deny-all
 flip — the runner never needs egress — and the extracted venv's
 interpreter joins the staging probe's pytest candidates, so `run_tests`
-and `mutate` find the toolchain's pytest. Anything else — no archive
-configured, an unreadable or over-cap one, an identity that does not
-match — falls back to the per-lens setup phase above, with the reason
-named; an extract that fails or finishes without its verdict fails the
-run closed and destroys the runner, so no half-installed guest carries a
-review. The archive holds installed dependencies and nothing else: it is
+and `mutate` find the toolchain's pytest. The extract's own verdict
+carries the guest's answer for what that python resolves to, held
+against the manifest's record: a match continues on the archive; a
+mismatch — a bake from a host whose interpreter lives elsewhere — is a
+mismatched archive, named, which falls back to the per-lens setup phase
+above while egress is still available, or fails the run closed when the
+repo declares none. Anything else — no archive configured, an unreadable
+or over-cap one, an identity that does not match — falls back to the
+per-lens setup phase above, with the reason named; an extract that
+fails, or finishes without its verdicts, fails the run closed and
+destroys the runner, so no half-installed guest carries a review. The
+archive holds installed dependencies and nothing else: it is
 default-branch-derived content, nothing of any PR reaches the bake, and
 sharing setup across lenses by checkpoint restore stays retired until
 the API can clone a Sprite (D95's record).

@@ -7444,15 +7444,22 @@ at all — then the flip, its read-back, the memory cap and the behavioral
 egress proof run exactly as the setup path's do, and the extracted venv's
 interpreter joins the staging probe's pytest candidates as a literal
 controller-named path, so `run_tests`, `mutate` and the sweep find the
-toolchain's pytest. Every fallback stays today's behavior: no archive,
-an unreadable or over-cap one, an identity that does not match this
-review's default-branch spec, or a repo that declares no spec — the
-per-lens setup-then-deny path runs, with the reason named and no archive
-content echoed; an extract that fails or finishes without its verdict
-fails the run closed and destroys the runner. The checkpoint sharing
-design stays retired; it returns as a new decision when the API can clone
-a Sprite, not as a revert. All slices are offline (fakes, the local
-runner, a real venv bake on the test host); the live checks — a fresh
-review of this repo whose `run_tests`/`mutate` return real results from
-the archive with egress denied throughout — are the parent's, run after
-merge.
+toolchain's pytest. The fallbacks split by what they have to fall back
+to: no archive configured runs the per-lens setup-then-deny path exactly
+as before, silently; an archive whose identity does not match this
+review's default-branch spec, or one that is unreadable or over its cap,
+runs it with the reason named and no archive content echoed; an archive
+configured against a repo that declares no spec runs no setup phase at
+all, named. The extract's verdict also carries the guest's own
+`readlink -f` answer for the payload's interpreter, held against the
+manifest's recorded base interpreter — the identity hash covers the
+spec, not the host the bake ran on, and this check covers the host: a
+mismatch falls back to the declared setup phase while egress is still
+available, named, and fails closed with no declared setup. An extract
+that fails or finishes without its verdicts fails the run closed and
+destroys the runner. The checkpoint sharing design stays retired; it
+returns as a new decision when the API can clone a Sprite, not as a
+revert. All slices are offline (fakes, the local runner, a real venv
+bake on the test host); the live checks — a fresh review of this repo
+whose `run_tests`/`mutate` return real results from the archive with
+egress denied throughout — are the parent's, run after merge.
