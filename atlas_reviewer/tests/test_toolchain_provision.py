@@ -633,8 +633,11 @@ def test_a_refused_unpack_keeps_its_typed_refusal_and_exit(tmp_path):
 def test_two_runners_upload_their_archives_to_distinct_guest_paths(tmp_path):
     """CI runs the suite's workers in parallel, and two local runners
     sharing one fixed guest archive path race their chunked uploads and
-    extracts -- the same shape the setup files' neutral directory was
-    derived per runner for. Each runner's upload names its own path."""
+    extracts. The race this pins is the one that actually reproduced:
+    the suite's tests share one runner-name constant, so two runs of the
+    SAME name -- this test's two, and the nested end-to-end run's inner
+    suite against the outer workers -- must still upload to two paths,
+    which only the per-run nonce gives them."""
     paths = []
     for suffix in ("one", "two"):
         api = LocalSprites()
@@ -647,7 +650,7 @@ def test_two_runners_upload_their_archives_to_distinct_guest_paths(tmp_path):
             api,
             MemoryLedger(),
             body,
-            name=f"cqa-rev-20261123-120000-{suffix}",
+            name=NAME,
             deadline_s=120.0,
             clock=FakeClock(),
             toolchain=_archive(tmp_path),
