@@ -119,11 +119,15 @@ def pack_archive(tree: Path, identity: str, *, manifest: bool = True) -> bytes:
     under the single top-level directory, with the manifest member written
     first from `identity`. Every directory is an entry listed before what
     is in it, the shape `measure` and the guest's tar both read the same
-    way. The tree itself is only read, never written. `manifest=False`
-    exists for the parse's own tests -- it builds the malformed archives
-    the boundary must refuse; the bake itself never omits the manifest."""
+    way; pax extended headers carry the names a venv tree can hold that
+    the ustar header's ceiling cannot, and `measure` reads exactly those
+    keys back. The tree itself is only read, never written. Files keep
+    their own modes, so the bake's executables stay executable in the
+    guest. `manifest=False` exists for the parse's own tests -- it builds
+    the malformed archives the boundary must refuse; the bake itself
+    never omits the manifest."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
         _add_dir(tf, TOOLCHAIN_DIR)
         if manifest:
             _add_bytes(
@@ -181,7 +185,7 @@ def _add_entry(tf: tarfile.TarFile, path: Path, name: str) -> None:
         return
     info = tarfile.TarInfo(name)
     info.size = path.stat().st_size
-    info.mode = 0o644
+    info.mode = path.stat().st_mode & 0o777
     with path.open("rb") as handle:
         tf.addfile(info, handle)
 

@@ -127,6 +127,20 @@ def test_the_archive_file_name_carries_the_identity():
     assert name.endswith(".tar.gz")
 
 
+def test_a_path_over_the_ustar_bound_still_packs_and_parses(tmp_path):
+    """A venv tree can carry paths longer than the ustar header's
+    255-character ceiling; the packer must not fail on one, and the parse
+    must read the same name back."""
+    long_name = "/".join(
+        ["site-packages", *(f"directory-{n:02d}" for n in range(40)), "module.py"]
+    )
+    tree = _tree(tmp_path, {long_name: b"x\n"})
+    data = pack_archive(tree, IDENTITY)
+    assert archive_manifest(data).identity == IDENTITY
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        assert f"{TOOLCHAIN_DIR}/{long_name}" in tf.getnames()
+
+
 # -------------------------------------------------------- the boundary parse
 
 
