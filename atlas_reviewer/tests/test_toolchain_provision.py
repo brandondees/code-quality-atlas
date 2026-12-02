@@ -24,6 +24,7 @@ from atlas_reviewer.runner import (
     run_session,
 )
 from atlas_reviewer.toolchain import (
+    TOOLCHAIN_ARCHIVE_MAX_BYTES,
     TOOLCHAIN_DIR,
     archive_file_name,
     pack_archive,
@@ -102,6 +103,11 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     scripts = _scripts(api)
     assert "atlas-toolchain.tar.gz" in scripts[0]
     assert "atlas-toolchain:extracted" in scripts[1]
+    # The behavioral egress proof is D95's contract on every provisioning
+    # that ever had the image-default policy in force -- the archive path
+    # included: the first exec after the flip is the proof, and a mutation
+    # that drops it for this path fails here.
+    assert "atlas-egress" in scripts[2]
     sequence = ops(api)
     flip = sequence.index("set_network_policy")
     assert sequence[flip : flip + 3] == [
@@ -420,6 +426,25 @@ def test_the_cli_names_a_configured_archive_with_no_spec(tmp_path):
     )
     assert archive is None
     assert "no setup spec" in note
+
+
+def test_an_archive_over_the_cap_is_named_before_its_bytes_are_read(tmp_path):
+    """The cap check runs on the configured file's size before its bytes
+    are read: an over-cap misconfiguration is refused without loading the
+    file at all."""
+    path = tmp_path / "atlas-toolchain-huge.tar.gz"
+    with open(path, "wb") as handle:
+        handle.seek(TOOLCHAIN_ARCHIVE_MAX_BYTES)
+        handle.write(b"\0")
+    archive, note, _root = _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        None,
+    )
+    assert archive is None
+    # The refusal is the size check's own note, not the unreadable
+    # archive's: the file's size refused it before its bytes were read.
+    assert note.startswith("the configured toolchain archive is over the")
 
 
 def test_the_fallback_note_names_no_archive_content(tmp_path):

@@ -266,7 +266,11 @@ from atlas_reviewer.tenant_provider import (
     tenant_environment,
 )
 from atlas_reviewer.tool_model import OpenRouterLensModel
-from atlas_reviewer.toolchain import ToolchainArchive, decide_toolchain
+from atlas_reviewer.toolchain import (
+    TOOLCHAIN_ARCHIVE_MAX_BYTES,
+    ToolchainArchive,
+    decide_toolchain,
+)
 from atlas_reviewer.tracing import (
     acquire_shared,
     header_values,
@@ -1730,8 +1734,25 @@ def _toolchain_wiring(
     root = TOOLCHAIN_ROOT if scratch is None else str(Path(scratch) / "toolchain")
     if not path:
         return None, "", root
+    configured_path = Path(path)
     try:
-        configured = Path(path).read_bytes()
+        size = configured_path.stat().st_size
+    except OSError:
+        return None, _TOOLCHAIN_UNREADABLE_NOTE, root
+    if size > TOOLCHAIN_ARCHIVE_MAX_BYTES:
+        # The cap is checked on the file's size before its bytes are read:
+        # an over-cap misconfiguration is refused without loading it.
+        return (
+            None,
+            (
+                f"the configured toolchain archive is over the "
+                f"{TOOLCHAIN_ARCHIVE_MAX_BYTES}-byte cap; it is ignored and the "
+                "runner runs the declared setup phase"
+            ),
+            root,
+        )
+    try:
+        configured = configured_path.read_bytes()
     except OSError:
         return None, _TOOLCHAIN_UNREADABLE_NOTE, root
     decision = decide_toolchain(
