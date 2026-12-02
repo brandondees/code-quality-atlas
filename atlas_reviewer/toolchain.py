@@ -644,7 +644,7 @@ def bake_toolchain(
         raise BoundaryError(
             "the setup spec declares no commands; there is nothing to bake"
         )
-    workspace = Path(workspace)
+    workspace = Path(workspace).resolve()
     tree = workspace / TOOLCHAIN_DIR
     if tree.exists():
         raise BoundaryError(

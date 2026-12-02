@@ -477,3 +477,15 @@ def test_the_bake_command_passes_the_env_the_operator_names(tmp_path, monkeypatc
     assert code == 0
     (runner,) = seen
     assert runner.env_extra == {"HTTPS_PROXY": "http://proxy:3128"}
+
+
+def test_a_relative_workspace_is_resolved_into_the_manifest(tmp_path, monkeypatch):
+    """The manifest's `venv_path` is the contract an operator reads and
+    the provision path may compare against, so it is absolute even when
+    the operator passed a relative `--workspace`."""
+    monkeypatch.chdir(tmp_path)
+    archive = bake_toolchain(
+        COMMANDS, FILES, Path("bake"), sys.executable, SubprocessBake()
+    )
+    assert archive.venv_path == str(tmp_path / "bake" / TOOLCHAIN_DIR)
+    assert archive.venv_path.startswith("/")
