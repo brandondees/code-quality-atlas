@@ -363,11 +363,29 @@ class HttpResult:
 
 
 # The read behind the comment trigger (D105): one repository and issue
-# number in, the pull request's current head SHA out. The
-# ``issue_comment`` payload carries no head, so the handler reads the
-# current one before queueing; the reader raises on a reply it cannot
-# name a head from, and the caller treats that as the gap.
-CommentHeadReader = Callable[[str, int], str]
+# number in, the pull request's current head, state and draft flag out.
+# The ``issue_comment`` payload carries no head, so the handler reads
+# the current one before queueing; the reader raises on a reply it
+# cannot name a head from, and the caller treats that as the gap. The
+# state and the draft flag ride the same reply and are the
+# authoritative answer -- the payload named them first, but the comment
+# and the read are two moments -- and the caller holds the enqueue
+# against them.
+CommentHeadReader = Callable[[str, int], "CommentHead"]
+
+
+@dataclass(frozen=True)
+class CommentHead:
+    """The comment trigger's read result. ``state`` and ``draft`` stay
+    the values the reply carried, typed loose so a reply that omits
+    them is visible to the fail-closed checks rather than defaulted
+    into an admit."""
+
+    head_sha: str
+    state: object
+    draft: object
+
+
 # The fixed reason a comment trigger's head resolution failed under.
 HEAD_READ_REASON = "head"
 
@@ -533,13 +551,16 @@ def _comment_command(
     as on any delivery, before the read: a repo over its day's budget
     costs no read and no review.
 
-    The head SHA is resolved with one bounded read -- the payload does
-    not carry it -- and a read that fails, times out, or names no head
-    ignores the comment with the fixed reason and the gap on the
-    telemetry. The queue's own dedupe then decides, exactly as a
-    ``pull_request`` delivery would: a head already settled is a
-    duplicate, a newer head decides keep-or-cancel under the configured
-    policy."""
+    The head is resolved with one bounded read -- the payload does not
+    carry it -- and the read's own authoritative answer is what the
+    enqueue is held against: the comment and the read are two moments,
+    and a pull request that closed or turned draft in between, or whose
+    payload carried no draft flag at all, must not queue a paid review.
+    A read that fails, times out, or names no head ignores the comment
+    with the fixed reason and the gap on the telemetry. The queue's own
+    dedupe then decides, exactly as a ``pull_request`` delivery would:
+    a head already settled is a duplicate, a newer head decides
+    keep-or-cancel under the configured policy."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
     trigger = admit_comment(payload, config.allowlist, config.review_command_login)
     if isinstance(trigger, Ignored):
@@ -552,6 +573,7 @@ def _comment_command(
                 telemetry,
                 "review skipped",
                 {**fields, "reason": skip_reason(refusal)},
+                start_s=started,
                 error=f"{refusal} ({gap})" if gap else refusal,
             )
             return HttpResult(202, b"ignored\n", f"ignored:{skip_reason(refusal)}")
@@ -561,17 +583,17 @@ def _comment_command(
             " or malformed, so the pull request's current head cannot be"
             " resolved"
         )
-        sha = None
+        head: CommentHead | None = None
         timed_out = False
     else:
-        sha, gap, timed_out = _call_bounded(
+        head, gap, timed_out = _call_bounded(
             head_reader,
             trigger.repo,
             trigger.pr_number,
             budget_s=_READ_BUDGET_S,
             what="head read",
         )
-    if not isinstance(sha, str) or not sha:
+    if not isinstance(head, CommentHead) or not head.head_sha:
         _record(
             telemetry,
             "review skipped",
@@ -581,8 +603,17 @@ def _comment_command(
             timed_out=timed_out,
         )
         return HttpResult(202, b"ignored\n", f"ignored:{HEAD_READ_REASON}")
+    # The read's answer, not the payload's, is the authority (round-1
+    # review of #954, M1): both checks fail closed, so a state or a
+    # draft flag the read does not carry is a refusal, not an admit.
+    if head.state != "open":
+        return HttpResult(202, b"ignored\n", "ignored:state")
+    if head.draft is not False:
+        return HttpResult(202, b"ignored\n", "ignored:draft")
     try:
-        event = PrEvent(repo=trigger.repo, pr_number=trigger.pr_number, head_sha=sha)
+        event = PrEvent(
+            repo=trigger.repo, pr_number=trigger.pr_number, head_sha=head.head_sha
+        )
     except InvalidEventError as exc:
         _record(
             telemetry,
@@ -2786,16 +2817,21 @@ def _comment_head_reader(
 
     An ``issue_comment`` payload names the issue, never the pull
     request's head, so the trigger reads the pull request's current
-    state with one call and names the head it carries. A reply without
-    a usable head raises -- the gap the handler records and the comment
-    is ignored for -- and a pull request that is not found raises too:
-    the comment's own payload checks ran first, so a miss here is a
-    drift between the payload and the API, not a shape to admit."""
+    state with one call and names the head, the state and the draft
+    flag it carries (round-1 review of #954, M1: the reply is the
+    authoritative answer for all three, because the comment and the
+    read are two moments). A reply without a usable head raises -- the
+    gap the handler records and the comment is ignored for -- and a
+    pull request that is not found raises too: the comment's own
+    payload checks ran first, so a miss here is a drift between the
+    payload and the API, not a shape to admit. A state or draft flag
+    the reply omits is passed through as absent, and the handler's
+    fail-closed checks refuse it."""
     client, reason = _read_client(config, env)
     if client is None:
         return None, reason
 
-    def read(repo: str, number: int) -> str:
+    def read(repo: str, number: int) -> CommentHead:
         pull = client.get_pull(repo, number)
         head = pull.get("head") if isinstance(pull, dict) else None
         sha = head.get("sha") if isinstance(head, dict) else None
@@ -2803,7 +2839,7 @@ def _comment_head_reader(
             raise BoundaryError(
                 f"the pull request {repo}#{number} has no head SHA to review"
             )
-        return sha
+        return CommentHead(sha, pull.get("state"), pull.get("draft"))
 
     return read, ""
 

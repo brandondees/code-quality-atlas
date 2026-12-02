@@ -88,10 +88,15 @@ who is not the owner, and any body that trims to something else.
 
 The trigger identity is the repository's owner as GitHub computes it —
 the comment's `author_association` must be `OWNER` — so no service
-misconfiguration can widen it past the owner. `ATLAS_REVIEW_COMMAND_LOGIN`
-names one explicit login instead (compared without case), for a
-deployment whose review commands come from an account that is not the
-owner; set, it replaces the owner association rather than adding to it.
+misconfiguration can widen it past the owner. One boundary to know:
+`OWNER` is the association GitHub computes for the owner of a
+user-owned repository; on a repository owned by an **organization**, the
+org's owner role comes through as `MEMBER`, so a deployment on an
+org-owned repo names the account that may trigger reviews with
+`ATLAS_REVIEW_COMMAND_LOGIN` instead. That setting names one explicit
+login (compared without case), for a deployment whose review commands
+come from an account that is not the owner; set, it replaces the owner
+association rather than adding to it.
 Labels play no part in the trigger: the pull request's labels are the
 author's to set, the same author-controlled input the narrowing below
 refuses to key on, so an author cannot summon or deflect a review by
@@ -100,10 +105,15 @@ labeling their own pull request.
 The comment payload carries the issue, never the pull request's head, so
 the service resolves the current head with one read — the same read-only
 App client the other parent reads use — bounded by the handler's shared
-read budget. A read that fails, runs past the budget, or names no head
-ignores the comment with the gap recorded on the telemetry; the comment's
-request costs nothing on a repository over its daily spend bound, which
-is checked before the read. The queue then decides exactly as a
+read budget, and the read's own reply is the authoritative answer for
+the head, the state and the draft flag: the comment and the read are two
+moments, and a pull request that closed or turned draft in between must
+not queue a paid review. Both checks fail closed — a state or draft flag
+the reply does not carry is a refusal — so a payload that omitted the
+draft flag cannot slip an admit past the read. A read that fails, runs
+past the budget, or names no head ignores the comment with the gap
+recorded on the telemetry; the comment's request costs nothing on a
+repository over its daily spend bound, which is checked before the read. The queue then decides exactly as a
 `pull_request` delivery would: a head already reviewed is a duplicate, a
 newer head decides keep-or-cancel under the configured policy. The repo's
 own narrowing (the subsection below) does not apply to the trigger — it

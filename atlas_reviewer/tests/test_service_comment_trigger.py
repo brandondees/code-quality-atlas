@@ -13,6 +13,7 @@ from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.service import (
     HEAD_READ_REASON,
+    CommentHead,
     ServiceConfig,
     _comment_head_reader,
     config_from_env,
@@ -116,11 +117,17 @@ def _deliver(
     )
 
 
-def _reader(seen: list[tuple[str, int]] | None = None):
-    def read(repo: str, number: int) -> str:
+def _reader(
+    seen: list[tuple[str, int]] | None = None,
+    *,
+    head_sha: str = SHA_B,
+    state: object = "open",
+    draft: object = False,
+):
+    def read(repo: str, number: int) -> CommentHead:
         if seen is not None:
             seen.append((repo, number))
-        return SHA_B
+        return CommentHead(head_sha=head_sha, state=state, draft=draft)
 
     return read
 
@@ -194,6 +201,46 @@ def test_a_missing_draft_flag_is_not_a_draft_and_a_missing_state_is_not_open(tmp
     assert result.body == b"queued\n"
 
 
+def test_the_read_rejects_a_pull_request_that_closed_after_the_comment(tmp_path):
+    """The read's answer, not the payload's, is the authority (round-1
+    review of #954, M1): the comment lands on an open pull request, the
+    read finds it closed, and no paid review is queued. Mutant: the
+    read's state ignored, which queues here."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    result = _deliver(
+        config,
+        board,
+        _comment_body(state="open"),
+        head_reader=_reader(state="closed"),
+    )
+    assert result.detail == "ignored:state"
+    assert board.states() == ()
+    # A state the read does not carry fails closed too.
+    absent = _deliver(config, board, _comment_body(), head_reader=_reader(state=None))
+    assert absent.detail == "ignored:state"
+    assert board.states() == ()
+
+
+def test_the_read_rejects_a_pull_request_that_turned_draft_after_the_comment(
+    tmp_path,
+):
+    """Same authority rule for the draft flag (round-1 review of #954,
+    M1): the payload said not-draft, the read says draft, the comment is
+    ignored. Mutant: the read's draft ignored, which queues here."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    drafted = _deliver(config, board, _comment_body(), head_reader=_reader(draft=True))
+    assert drafted.detail == "ignored:draft"
+    assert board.states() == ()
+    # A draft flag the read does not carry fails closed: the payload's
+    # own missing flag is fail-open by shape, so the read is where the
+    # guarantee lives.
+    absent = _deliver(config, board, _comment_body(), head_reader=_reader(draft=None))
+    assert absent.detail == "ignored:draft"
+    assert board.states() == ()
+
+
 def test_an_explicit_command_login_replaces_the_owner_association(tmp_path):
     config = _config(tmp_path, review_command_login="ReleaseBot")
     board = Board(tmp_path / "queue.json")
@@ -222,7 +269,7 @@ def test_a_head_read_that_fails_or_names_nothing_is_ignored_and_recorded(tmp_pat
     telemetry = Telemetry(SystemClock())
     board = Board(tmp_path / "queue.json")
 
-    def broken(repo: str, number: int) -> str:
+    def broken(repo: str, number: int) -> CommentHead:
         raise RuntimeError("github down")
 
     failed = _deliver(
@@ -233,7 +280,7 @@ def test_a_head_read_that_fails_or_names_nothing_is_ignored_and_recorded(tmp_pat
         config,
         board,
         _comment_body(),
-        head_reader=lambda repo, number: "",
+        head_reader=_reader(head_sha=""),
         telemetry=telemetry,
     )
     assert empty.detail == f"ignored:{HEAD_READ_REASON}"
@@ -274,9 +321,9 @@ def test_a_head_read_past_the_budget_is_ignored_with_the_gap(tmp_path, monkeypat
     board = Board(tmp_path / "queue.json")
     release = threading.Event()
 
-    def slow(repo: str, number: int) -> str:
+    def slow(repo: str, number: int) -> CommentHead:
         release.wait(30)
-        return SHA_B
+        return CommentHead(SHA_B, "open", False)
 
     monkeypatch.setattr(service_module, "_READ_BUDGET_S", 0.2)
     try:
@@ -297,17 +344,39 @@ def test_a_head_read_past_the_budget_is_ignored_with_the_gap(tmp_path, monkeypat
 
 
 def test_a_spend_refusal_costs_no_head_read(tmp_path):
+    class _Clock:
+        def __init__(self) -> None:
+            self.now = 100.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = _Clock()
+    telemetry = Telemetry(clock)
     spend = DailySpend(tmp_path, Decimal(10), cap_for=no_installation_cap)
     spend.record(REPO, Decimal(100), 4)
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
     seen: list[tuple[str, int]] = []
+    clock.now = 105.0
     result = _deliver(
-        config, board, _comment_body(), head_reader=_reader(seen), spend=spend
+        config,
+        board,
+        _comment_body(),
+        head_reader=_reader(seen),
+        telemetry=telemetry,
+        spend=spend,
     )
+    clock.now = 106.0
     assert result.detail.startswith("ignored:")
     assert seen == []
     assert board.states() == ()
+    # The refusal's record is timed like every other one (round-1
+    # review of #954, nit): its start is the handler's own entry time
+    # (elapsed 5 on this clock), not the record time the absent default
+    # would take (elapsed 6).
+    refusals = [e for e in telemetry.events if e.step == "review skipped"]
+    assert refusals and refusals[0].start_s == 5.0
 
 
 def test_a_second_comment_on_the_same_head_is_a_duplicate(tmp_path):

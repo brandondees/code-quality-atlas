@@ -79,7 +79,11 @@ login whose `/atlas review` comment queues a review, compared without
 case. Unset, the trigger stays with the repository's owner as GitHub
 computes it — the comment's `author_association` must be `OWNER` — and
 the setting exists for a deployment whose review commands come from an
-account that is not the owner.
+account that is not the owner. One boundary: `OWNER` is the association
+GitHub computes for the owner of a user-owned repository; on a
+repository owned by an **organization**, the org's owner role comes
+through as `MEMBER`, so an org-owned deployment names its triggering
+account here rather than relying on the association.
 
 The child also receives the model settings when they are set on the
 Machine. They are not secrets, and they do not belong in `service.env`.
@@ -354,7 +358,11 @@ repository, posted by the repository's owner (or the one login
 head — the queue's dedupe and the head-change policy decide from there
 exactly as a `pull_request` delivery's would. The comment payload names
 the issue but not the head, so the service reads the current head with
-one bounded call; a read that fails, runs past the handler's shared read
+one bounded call, and the read's own reply is the authoritative answer
+for the head, the state and the draft flag — a pull request that closed
+or turned draft between the comment and the read, or a payload that
+omitted the draft flag, is refused by the read's fail-closed checks, not
+queued. A read that fails, runs past the handler's shared read
 budget, or names no head ignores the comment with the gap recorded on the
 telemetry. Everything else on `issue_comment` is ignored with its fixed
 reason — another action, an issue that is not a pull request, a closed or
