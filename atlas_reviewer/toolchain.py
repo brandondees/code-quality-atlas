@@ -48,6 +48,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import tarfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -99,7 +100,8 @@ def spec_identity(commands: Sequence[Sequence[str]], files: Mapping[str, bytes])
     digest = hashlib.sha256()
     digest.update(b"atlas-toolchain-spec-v1\n")
     for command in commands:
-        digest.update(" ".join(command).encode("utf-8") + b"\n")
+        digest.update(b"\0".join(token.encode("utf-8") for token in command))
+        digest.update(b"\n")
     digest.update(b"files\n")
     for name in sorted(files):
         data = files[name]
@@ -175,20 +177,52 @@ def _add_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
 
 
 def _add_entry(tf: tarfile.TarFile, path: Path, name: str) -> None:
+    if path.is_symlink():
+        _add_symlink(tf, name, os.readlink(path))
+        return
     if path.is_dir():
         _add_dir(tf, name)
-        return
-    if path.is_symlink():
-        info = tarfile.TarInfo(name)
-        info.type = tarfile.SYMTYPE
-        info.linkname = os.readlink(path)
-        tf.addfile(info)
         return
     info = tarfile.TarInfo(name)
     info.size = path.stat().st_size
     info.mode = path.stat().st_mode & 0o777
     with path.open("rb") as handle:
         tf.addfile(info, handle)
+
+
+def _add_symlink(tf: tarfile.TarFile, name: str, target: str) -> None:
+    """A symlink as a symlink -- checked before the directory test, whose
+    `is_dir()` follows links and would pack a venv's `lib64 -> lib` as an
+    empty directory. A relative target is normalized against the member's
+    own directory and refused when it escapes the top-level directory:
+    unpacked, it would point outside the extract root. An absolute target
+    is carried as the bake's recorded contract -- the venv's
+    `bin/python3 -> <base interpreter>` shape, the same trust the bake
+    itself carries."""
+    if not target.startswith("/"):
+        base = posixpath.dirname(name)
+        resolved = posixpath.normpath(posixpath.join(base, target))
+        if resolved != TOOLCHAIN_DIR and not resolved.startswith(TOOLCHAIN_DIR + "/"):
+            raise BoundaryError(
+                f"the bake tree carries a symlink at {name} whose relative "
+                f"target {target} escapes the {TOOLCHAIN_DIR}/ top-level "
+                "directory"
+            )
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.SYMTYPE
+    info.linkname = target
+    tf.addfile(info)
+
+
+def link_escapes_top_directory(name: str, target: str) -> bool:
+    """Whether a symlink member at `name` with the relative `target` would
+    unpack pointing outside the archive's top-level directory. The
+    boundary parse holds the same rule the pack does; absolute targets
+    are the venv's base-interpreter shape and are not escapes here."""
+    if target.startswith("/"):
+        return False
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+    return resolved != TOOLCHAIN_DIR and not resolved.startswith(TOOLCHAIN_DIR + "/")
 
 
 @dataclass(frozen=True)
@@ -225,31 +259,57 @@ def archive_manifest(
             f"toolchain archive is not a readable toolchain archive: {exc}"
         ) from None
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        members = tf.getmembers()
-        outside = [
-            member.name
-            for member in members
-            if member.name != TOOLCHAIN_DIR
-            and member.name != MANIFEST_MEMBER
-            and not member.name.startswith(TOOLCHAIN_DIR + "/")
-        ]
-        if outside:
+        try:
+            members = tf.getmembers()
+            outside = [
+                member.name
+                for member in members
+                if member.name != TOOLCHAIN_DIR
+                and member.name != MANIFEST_MEMBER
+                and not member.name.startswith(TOOLCHAIN_DIR + "/")
+            ]
+            escaping = [
+                member.name
+                for member in members
+                if member.issym()
+                and link_escapes_top_directory(member.name, member.linkname)
+            ]
+            if outside:
+                raise BoundaryError(
+                    "toolchain archive carries members outside its "
+                    f"{TOOLCHAIN_DIR}/ top-level directory"
+                )
+            if escaping:
+                raise BoundaryError(
+                    f"toolchain archive carries a symlink at {escaping[0]} "
+                    f"whose relative target escapes the {TOOLCHAIN_DIR}/ "
+                    "top-level directory"
+                )
+            entry = next((m for m in members if m.name == MANIFEST_MEMBER), None)
+            raw = tf.extractfile(entry) if entry is not None else None
+            if raw is None:
+                raise BoundaryError(
+                    f"toolchain archive carries no {MANIFEST_MEMBER} manifest"
+                )
+            payload = raw.read(MANIFEST_MAX_BYTES + 1)
+            if len(payload) > MANIFEST_MAX_BYTES:
+                raise BoundaryError(
+                    f"toolchain archive's manifest is over the "
+                    f"{MANIFEST_MAX_BYTES}-byte read bound"
+                )
+        except BoundaryError:
+            raise
+        except (tarfile.TarError, KeyError, OSError, EOFError) as exc:
+            # A member the tarfile read answers for differently than the
+            # strict walk did -- a manifest member that is a link to a
+            # member the archive does not carry, a header the reader
+            # chokes on -- is a refusal at the boundary, never a crash
+            # past it: decide_toolchain catches only BoundaryError, so a
+            # raw KeyError here would fail a review that should fall back.
             raise BoundaryError(
-                "toolchain archive carries members outside its "
-                f"{TOOLCHAIN_DIR}/ top-level directory"
-            )
-        entry = next((m for m in members if m.name == MANIFEST_MEMBER), None)
-        raw = tf.extractfile(entry) if entry is not None else None
-        if raw is None:
-            raise BoundaryError(
-                f"toolchain archive carries no {MANIFEST_MEMBER} manifest"
-            )
-        payload = raw.read(MANIFEST_MAX_BYTES + 1)
-        if len(payload) > MANIFEST_MAX_BYTES:
-            raise BoundaryError(
-                f"toolchain archive's manifest is over the "
-                f"{MANIFEST_MAX_BYTES}-byte read bound"
-            )
+                f"toolchain archive is not a readable toolchain archive: "
+                f"{type(exc).__name__}"
+            ) from None
     try:
         manifest = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -311,14 +371,17 @@ def decide_toolchain(
     it parses and its manifest's identity is this review's own spec
     identity -- the stale or unreadable archive is a legitimate state, and
     the fallback it produces is the setup phase the review ran before this
-    archive existed, with the reason named."""
+    archive existed, with the reason named. A configured archive against a
+    repo that declares no spec is nothing to provision at all: there is no
+    setup phase to fall back to, so the outcome is `none` with the note
+    that says why the archive was ignored."""
     if configured is None:
         if commands:
             return ToolchainDecision(FALLBACK, None, "")
         return ToolchainDecision(NONE, None, "")
     if not commands:
         return ToolchainDecision(
-            FALLBACK,
+            NONE,
             None,
             "the configured toolchain archive has no setup spec to match "
             "(the reviewed repo's default branch declares none); it is "

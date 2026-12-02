@@ -19,8 +19,11 @@ from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.toolchain import (
     BAKED,
     FALLBACK,
+    MANIFEST_MAX_BYTES,
+    MANIFEST_MEMBER,
     NONE,
     TOOLCHAIN_DIR,
+    TOOLCHAIN_FORMAT,
     ArchiveManifest,
     ToolchainDecision,
     archive_file_name,
@@ -261,9 +264,14 @@ def test_a_corrupt_archive_falls_back_with_a_named_note():
     assert decision.note
 
 
-def test_a_configured_archive_without_a_spec_falls_back_to_no_setup():
+def test_a_configured_archive_without_a_spec_is_nothing_to_provision():
+    """The routine's round-1 Minor: an archive configured against a repo
+    that declares no setup spec has nothing to fall back to -- there is no
+    setup phase to run -- so the outcome is `none`, the ordinary runner,
+    with the note that still says why the archive was ignored."""
     decision = decide_toolchain((), {}, b"whatever")
-    assert decision.outcome == FALLBACK
+    assert decision.outcome == NONE
+    assert decision.archive is None
     assert "no setup spec" in decision.note
 
 
@@ -275,3 +283,112 @@ def test_the_fallback_note_names_no_archive_content():
 def test_the_boundary_shape_round_trips():
     manifest = ArchiveManifest(IDENTITY)
     assert manifest.identity == IDENTITY
+
+
+# ------------------------------------------- symlinks, modes, identity edges
+
+
+def test_a_directory_symlink_is_packed_as_a_symlink(tmp_path):
+    """A venv's `lib64 -> lib` must survive the pack as a symlink: the
+    directory check follows links, so the symlink test comes first."""
+    tree = _tree(tmp_path, {"lib/real.py": b"x\n"})
+    (tree / "lib64").symlink_to("lib")
+    data = pack_archive(tree, IDENTITY)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        member = tf.getmember(f"{TOOLCHAIN_DIR}/lib64")
+    assert member.issym()
+    assert member.linkname == "lib"
+
+
+def test_a_relative_link_target_escaping_the_top_directory_is_refused_at_pack(
+    tmp_path,
+):
+    tree = _tree(tmp_path, {"lib/real.py": b"x\n"})
+    (tree / "escape").symlink_to("../../etc")
+    with pytest.raises(BoundaryError, match="escapes"):
+        pack_archive(tree, IDENTITY)
+
+
+def test_the_boundary_refuses_an_escaping_relative_link_target(tmp_path):
+    """The boundary holds the same rule the pack does, on its own read of
+    the tar: a relative link target that resolves outside the top-level
+    directory would unpack pointing outside the extract root."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        _dir = tarfile.TarInfo(TOOLCHAIN_DIR)
+        _dir.type = tarfile.DIRTYPE
+        tf.addfile(_dir)
+        info = tarfile.TarInfo(MANIFEST_MEMBER)
+        info.size = len(
+            manifest_bytes := json.dumps(
+                {"format": TOOLCHAIN_FORMAT, "spec_sha256": IDENTITY}
+            ).encode("utf-8")
+        )
+        tf.addfile(info, io.BytesIO(manifest_bytes))
+        escape = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/escape")
+        escape.type = tarfile.SYMTYPE
+        escape.linkname = "../outside"
+        tf.addfile(escape)
+    with pytest.raises(BoundaryError, match="escapes"):
+        archive_manifest(buf.getvalue())
+
+
+def test_an_absolute_link_target_is_carried(tmp_path):
+    """The venv's own shape: `bin/python3 -> <base interpreter>` is an
+    absolute link, and it is the bake's recorded contract, not an
+    escape -- a relative target is what could unpack outside the root."""
+    data = _archive(tmp_path, symlink="bin/python3")
+    assert archive_manifest(data).identity == IDENTITY
+
+
+def test_an_executable_file_keeps_its_mode(tmp_path):
+    tree = _tree(tmp_path, {"bin/pytest": b"#!/bin/sh\n"})
+    (tree / "bin" / "pytest").chmod(0o755)
+    with tarfile.open(fileobj=io.BytesIO(pack_archive(tree, IDENTITY))) as tf:
+        assert tf.getmember(f"{TOOLCHAIN_DIR}/bin/pytest").mode & 0o111
+
+
+def test_the_identity_distinguishes_a_joined_token_from_a_split_one():
+    one = spec_identity((("a b",),), {})
+    two = spec_identity((("a", "b"),), {})
+    assert one != two
+
+
+def test_a_manifest_of_the_right_length_but_not_hex_is_refused(tmp_path):
+    tree = _tree(tmp_path, {})
+    (tree / "manifest.json").write_text(
+        json.dumps({"format": 1, "spec_sha256": "g" * 64})
+    )
+    with pytest.raises(BoundaryError, match="identity"):
+        archive_manifest(pack_archive(tree, IDENTITY, manifest=False))
+
+
+def test_an_over_bound_manifest_is_refused(tmp_path):
+    tree = _tree(
+        tmp_path,
+        {
+            "manifest.json": b'{"format":1,"x":"'
+            + b"y" * (MANIFEST_MAX_BYTES + 1)
+            + b'"}'
+        },
+    )
+    with pytest.raises(BoundaryError, match="read bound"):
+        archive_manifest(pack_archive(tree, IDENTITY, manifest=False))
+
+
+def test_a_manifest_member_that_is_a_dangling_link_is_a_refusal(tmp_path):
+    """The tarfile phase's own failures convert at the boundary: a
+    manifest member that is a link to a member the archive does not carry
+    makes the reader raise past the walk's agreement -- and that must be
+    a refusal decide_toolchain can fall back on, never a crash."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/bin/pytest")
+        info.size = len(b"#!/bin/sh\n")
+        tf.addfile(info, io.BytesIO(b"#!/bin/sh\n"))
+        link = tarfile.TarInfo(MANIFEST_MEMBER)
+        link.type = tarfile.SYMTYPE
+        link.linkname = "nowhere"
+        tf.addfile(link)
+    with pytest.raises(BoundaryError, match="not a readable toolchain archive"):
+        archive_manifest(buf.getvalue())
