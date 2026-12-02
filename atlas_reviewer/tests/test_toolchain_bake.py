@@ -9,6 +9,7 @@ import ast
 import io
 import json
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -366,7 +367,7 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         "import os, pathlib, time\n"
         "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
         ".write_text(str(os.getpid()))\n"
-        "while not pathlib.Path(os.environ['BAKE_CHILD_READY']).exists():\n"
+        "while not pathlib.Path(os.environ['BAKE_GRANDCHILD']).exists():\n"
         "    time.sleep(0.05)\n"
         "time.sleep(120)"
     )
@@ -383,11 +384,14 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         "    stdout=subprocess.DEVNULL,\n"
         "    stderr=subprocess.DEVNULL,\n"
         ")\n"
-        # The command's own readiness marker tells the test the
-        # descendant's pid is on disk: the child waits for it before its
-        # own long sleep, so the bound cannot fire before the descendant
-        # the test asserts about even exists.
-        "pathlib.Path(os.environ['BAKE_CHILD_READY']).write_text('1')\n"
+        # The child waits for the descendant's pid marker before its
+        # own long sleep, so the pid is on disk before the child
+        # settles; against startup delays slower than that wait, the
+        # raised bound -- not this ordering -- is the protection.
+        "for _ in range(160):\n"
+        "    if pathlib.Path(os.environ['BAKE_GRANDCHILD']).exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
@@ -407,12 +411,9 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
             sys.executable,
             SubprocessBake(
                 bound_s=10,
-                env_extra={
-                    "BAKE_GRANDCHILD": str(marker),
-                    "BAKE_CHILD_READY": str(tmp_path / "bake" / "child-ready"),
-                },
+                env_extra={"BAKE_GRANDCHILD": str(marker)},
             ),
-            venv_command=("/usr/bin/true",),
+            venv_command=(shutil.which("true") or "/usr/bin/true",),
         )
     assert marker.exists(), "the grandchild ran"
     grandchild = int(marker.read_text())
@@ -567,7 +568,7 @@ def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
         "os.setsid()\n"
         "pathlib.Path(os.environ['BAKE_SURVIVOR'])"
         ".write_text(str(os.getpid()))\n"
-        "while not pathlib.Path(os.environ['BAKE_CHILD_READY']).exists():\n"
+        "while not pathlib.Path(os.environ['BAKE_SURVIVOR']).exists():\n"
         "    time.sleep(0.05)\n"
         "time.sleep(600)"
     )
@@ -577,11 +578,14 @@ def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
         "child = subprocess.Popen(\n"
         "    [sys.executable, '-c', grandchild_src],\n"
         ")\n"
-        # The command's own readiness marker tells the test the
-        # descendant's pid is on disk: the child waits for it before its
-        # own long sleep, so the pid outlives any sane startup delay and
-        # the survivor can be cleaned up whatever the assertions did.
-        "pathlib.Path(os.environ['BAKE_CHILD_READY']).write_text('1')\n"
+        # The child waits for the descendant's pid marker before its
+        # own long sleep, so the pid is on disk before the child
+        # settles; against startup delays slower than that wait, the
+        # raised bound -- not this ordering -- is the protection.
+        "for _ in range(160):\n"
+        "    if pathlib.Path(os.environ['BAKE_SURVIVOR']).exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
@@ -599,19 +603,26 @@ def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
                 sys.executable,
                 SubprocessBake(
                     bound_s=10,
-                    env_extra={
-                        "BAKE_SURVIVOR": str(marker),
-                        "BAKE_CHILD_READY": str(tmp_path / "bake" / "child-ready"),
-                    },
+                    env_extra={"BAKE_SURVIVOR": str(marker)},
                 ),
                 # The fake venv step keeps the bound a property of the
                 # spec command, not of real venv-creation timing.
-                venv_command=("/usr/bin/true",),
+                venv_command=(shutil.which("true") or "/usr/bin/true",),
             )
         elapsed = time.monotonic() - started
         assert elapsed < 60, f"the bake hung {elapsed:.0f}s past its bound"
     finally:
         # The survivor is beyond the group kill's reach; the test kills
-        # it whether the assertions passed or failed.
-        if marker.exists():
-            os.kill(int(marker.read_text()), signal.SIGKILL)
+        # it whether the assertions passed or failed. The pid file is
+        # read with a bounded retry -- a mid-write empty read must not
+        # mask the original failure with a ValueError.
+        pid = None
+        for _ in range(40):
+            if marker.exists():
+                text = marker.read_text().strip()
+                if text.isdigit():
+                    pid = int(text)
+                    break
+            time.sleep(0.05)
+        if pid is not None:
+            os.kill(pid, signal.SIGKILL)

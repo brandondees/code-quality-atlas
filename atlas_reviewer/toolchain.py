@@ -652,6 +652,11 @@ def bake_toolchain(
     names before the first command, exactly as the setup phase's uploads
     are, so a relative `-r requirements.txt` resolves.
 
+    `venv_command`, when given, replaces the standard
+    `python -m venv` scaffolding step -- the one seam a caller with its
+    own provisioning uses; the tests' fast fake step is its only current
+    caller.
+
     Fail closed: an empty spec bakes nothing, a command that fails or
     cannot run ends the bake with no archive, and a workspace that
     already holds a toolchain tree is refused -- a half-baked tree is
