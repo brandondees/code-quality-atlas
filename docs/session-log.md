@@ -7301,14 +7301,15 @@ Sprites `cqa-rev-*` were made — while the runner, holding the outcome
 for `sweep --force-live` because the name might be another review of the
 same commit's. The probe's evidence carried the other reading (a create
 racing a sibling's gets 409 at once, not a 30s stall), so D103 reverses
-the rule for verdict-loss cases: a stalled response, a 5xx after
-forwarding, or a dead connection deletes the name, verifies it absent,
-and retries on a short schedule (0.5s doubling, three waits) before it
-gives up; the new `cleaned` create outcome deletes once more at the final
-destroy, catching a landing the cleanup's existence check raced. A
-cleanup that cannot verify keeps the old shape — outcome `unknown`, the
-ledger entry standing for the sweep — and a 4xx refusal still deletes
-nothing, so the losing-create race is untouched. The probe's other three
+the rule for the verdict-loss case the probe caught: a create whose
+success answer the server sent before the response stalled deletes the
+name, verifies it absent, and retries on a short schedule (0.5s doubling,
+three waits) before it gives up; the `cleaned` outcome's final destroy
+verifies the name only, deleting nothing. Every other verdict loss keeps
+the old shape — outcome `unknown`, the ledger entry standing for the
+sweep — and a 4xx refusal still deletes nothing, so the losing-create
+race is untouched. (The two dated entries below record how this rule
+narrowed from its first cut, which deleted on every verdict loss.) The probe's other three
 findings (the deny-all and read-back retries, the exec transport's
 `[Errno 9]`, the 3 MiB and 8 MiB probe uploads) are the slices stacked
 above this one.
