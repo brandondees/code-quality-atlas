@@ -7534,6 +7534,25 @@ newest events of one run. The child's step rides as `sprites_step`,
 because an event's `step` is the service's own and the event's fields
 overwrite its head in the JSON line.
 
+## 2026-12-02 — idempotent execs retry a lost request on the control schedule (D106 update)
+
+The incident's first exec failures — "resolve python", "setup file
+requirements.txt" — killed their lenses because `exec` never retried a
+5xx while every control-plane call did. The idempotent execs (the
+availability probe, the interpreter resolution, the egress check, the
+stdin round-trip, the framing check, the tool version checks) now retry
+the plain boundary error a 5xx, a reset connection or an SSL read cut
+short arrives as, and a 429 with its Retry-After, on the same
+`_control_waits` schedule, bounded, deadline-checked before and after
+every wait, with each attempt's labeled failure and each retry's attempt
+number in the run's events. Deliberately outside the schedule: a stream
+that stopped arriving or a socket timeout (the command may still be
+running server-side, and D28's first-frame fail-fast is a label the
+probes produce), any 4xx refusal, an oversized response. Tool runs,
+setup commands, the unpack and upload chunks are attempted once — the
+chunked upload's own retry, re-synced to what the Sprite already
+received, is the next slice.
+
 ## 2026-12-03 — the evidence slice's fix round
 
 The protocol review's advisory on the evidence slice: the request-id

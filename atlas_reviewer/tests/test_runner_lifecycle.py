@@ -702,6 +702,162 @@ def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch)
     assert ops(api).count("set_memory_limit") == 2
 
 
+# The idempotent execs -- the availability probe, the interpreter
+# resolution, the egress check, the stdin round-trip, the framing check
+# and the tool version checks -- retry a verdict loss on the same
+# control schedule the policy calls use; a non-idempotent exec (a tool
+# run, a setup command, an unpack, an upload chunk) is attempted once.
+
+
+def _exec_500() -> BoundaryError:
+    return _sprites_500("POST", f"https://api.sprites.dev/v1/sprites/{NAME}/exec")
+
+
+def _exec_count(tools=TOOLS):
+    """The execs one clean run of `tools` makes, so a retry test asserts
+    the delta rather than a count that drifts with the job."""
+    api = FakeSprites(rules=OK_RULES)
+    run(api, tools=tools)
+    return ops(api).count("exec")
+
+
+def test_a_verdict_loss_on_an_idempotent_exec_is_retried_and_the_run_completes(
+    monkeypatch,
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("exec", _exec_500(), 1)(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=60.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("exec") == _exec_count() + 1
+    assert api.live_names() == ()
+    retried = [e for e in telemetry.events if e.step == "retried"]
+    assert len(retried) == 1
+    assert retried[0].phase == "exec"
+    assert retried[0].fields["attempt"] == 1
+    assert retried[0].fields["http_status"] == 500
+    assert retried[0].fields["request_id"] == "01ABC"
+    assert retried[0].fields["endpoint"].endswith("/exec")
+
+
+def test_an_idempotent_exec_that_never_answers_fails_the_run(monkeypatch):
+    """Exhausting the schedule fails the run closed: the probe never
+    answered, so nothing past it runs, and the runner is destroyed."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("exec", _exec_500(), 10**9)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == CONTROL_RETRIES + 1
+    assert api.live_names() == ()
+
+
+def test_a_refusal_on_an_idempotent_exec_is_attempted_exactly_once():
+    """A 4xx refusal is an answer: one attempt, no retry."""
+    api = _flaky(
+        "exec", RefusedError("Sprites HTTP 403 for POST https://api.sprites.dev"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_an_exec_answer_that_is_not_a_verdict_loss_is_never_retried():
+    flaky = _flaky(
+        "exec",
+        ResponseTooLargeError("response from https://api.sprites.dev exceeded 100 bytes"),
+        10**9,
+    )  # fmt: skip
+    api = flaky(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_an_exec_retry_that_runs_out_of_deadline_starts_no_second_exec(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
+    api = _flaky("exec", _exec_500(), 10**9)(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert ops(api).count("exec") == 1
+    assert api.live_names() == ()
+
+
+def test_a_rate_limited_exec_is_retried_on_the_short_schedule(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "exec",
+        RateLimitedError("Sprites HTTP 429 for POST", retry_after=0.0),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("exec") == _exec_count() + 1
+    assert len(slept) == 1 and slept[0] <= CONTROL_RETRY_MAX_S
+
+
+def test_a_stalled_refusal_on_an_exec_is_attempted_exactly_once(monkeypatch):
+    """A stall whose status line already refused the request delivered
+    its verdict; the schedule does not replay a 403."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "exec",
+        StreamTimeoutError(
+            "exec: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=403,
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_a_stalled_rate_limit_on_an_exec_is_not_retried(monkeypatch):
+    """The exec schedule retries lost requests, not stalled responses:
+    even a 429 whose status line arrived is an answer the exec path does
+    not replay -- the command may already be running server-side."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "exec",
+        StreamTimeoutError(
+            "exec: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=429,
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_a_non_idempotent_exec_is_never_retried():
+    """The tool run's exec carries PR code's effects; a 5xx on it is one
+    failure, not a schedule. Killing the mutant that retries every exec
+    would double-run the tool."""
+
+    class _RunFails(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "ruff check" in argv[-1]:
+                self._record("exec", name, argv[-1])
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _RunFails(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    run_scripts = [c[2] for c in api.calls if c[0] == "exec" and "ruff check" in c[2]]
+    assert run_scripts == [run_scripts[0]] and len(run_scripts) == 1
+
+
 def test_a_losing_create_cannot_delete_the_winners_sprite():
     """Two reviews of one commit share a runner name. The loser's create
     is refused; it deletes nothing, leaves no ledger entry, and stops."""
@@ -1291,6 +1447,10 @@ def test_a_diagnostic_that_swallows_the_deadline_does_not_make_the_run_complete(
 
 
 def test_a_stdin_check_that_swallows_the_deadline_does_not_make_the_probe_complete():
+    """The stdin round-trip is idempotent, so a connection closed
+    mid-transfer is retried -- but the deadline the overrun burned is
+    checked before the second attempt, and the deadline's own error is
+    the report: the probe never reads complete."""
     clock = FakeClock()
 
     class StdinOverruns(FakeSprites):
@@ -1304,7 +1464,7 @@ def test_a_stdin_check_that_swallows_the_deadline_does_not_make_the_probe_comple
         StdinOverruns(), MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=clock
     )
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
-    assert outcome.stdin_check.startswith("FAILED sending")
+    assert outcome.stdin_check == "not run"
 
 
 def _overrun(clock, fails):
@@ -2397,8 +2557,13 @@ def test_each_exec_records_purpose_timeouts_bytes_frames_and_exit():
     assert execs["ruff run"]["exit_status"] == 1
 
 
-def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout():
-    """The second pilot's unwrapped 'The read operation timed out'."""
+def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout(
+    monkeypatch,
+):
+    """The second pilot's unwrapped 'The read operation timed out'. The
+    tool check is idempotent, so the lost read is retried on the control
+    schedule first; the label the exhaustion raises with is still the
+    step's, never a bare timeout."""
     clock = FakeClock()
 
     class ProbeTimesOut(FakeSprites):
@@ -2411,18 +2576,19 @@ def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout():
                 )
             return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     outcome, events = run_traced(ProbeTimesOut(rules=OK_RULES), clock=clock)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert outcome.report.note.startswith(
-        "exec / tool check failed after 60.0s (60.0s into the run): POST "
-    )
-    (failed,) = [e for e in events if e.status == "error"]
-    assert (failed.phase, failed.step, failed.duration_s) == (
+    assert outcome.report.note.startswith("exec / tool check failed after 60.0s (")
+    (first_failure, *rest) = [e for e in events if e.status == "error"]
+    assert (first_failure.phase, first_failure.step, first_failure.duration_s) == (
         "exec",
         "tool check",
         60.0,
     )
-    assert failed.fields["timeout_s"] == PROBE_BUDGET_S
+    assert first_failure.fields["timeout_s"] == PROBE_BUDGET_S
+    retried = [e for e in rest if e.step == "retried"]
+    assert [e.fields["attempt"] for e in retried] == [1, 2, 3]
     assert "upload" not in {e.phase for e in events}
     assert events[-1].fields["cleanup"] == "destroyed (verified absent)"
 

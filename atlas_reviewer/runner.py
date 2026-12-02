@@ -89,6 +89,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Literal
 
@@ -533,7 +534,12 @@ class _Run:
 @dataclass(frozen=True)
 class _Exec:
     """One exec: the lifecycle stage it belongs to, what it is for (its
-    telemetry step), the script, the stdin bytes, and its own budget."""
+    telemetry step), the script, the stdin bytes, and its own budget.
+    `idempotent` marks the execs whose re-run cannot corrupt anything --
+    the read-only probes and the version checks -- which is what makes a
+    verdict loss on them retryable; a non-idempotent exec (a tool run, a
+    setup command, an unpack, an upload chunk) raises on its first
+    failure and its own owner decides what a retry may re-send."""
 
     stage: str
     purpose: str
@@ -541,6 +547,7 @@ class _Exec:
     stdin: bytes = b""
     budget_s: float | None = None
     sprite_env: bool = False
+    idempotent: bool = False
 
 
 def runner_name(
@@ -1105,7 +1112,15 @@ def probe_runner(
     def body(run: _Run) -> str:
         probed = _probe(run, tools)
         sample.append(
-            _raw_exec(run, _Exec("probe", "framing check", f"echo {FRAMING_CHECK}"))
+            _raw_exec(
+                run,
+                _Exec(
+                    "probe",
+                    "framing check",
+                    f"echo {FRAMING_CHECK}",
+                    idempotent=True,
+                ),
+            )
         )
         stdin_check.append(_stdin_roundtrip(run))
         upload_check.append(_upload_check(run))
@@ -1317,7 +1332,13 @@ def _egress_once(run: _Run) -> str:
     try:
         code, text = _exec(
             run,
-            _Exec("probe", "egress check", egress_script(), budget_s=PROBE_BUDGET_S),
+            _Exec(
+                "probe",
+                "egress check",
+                egress_script(),
+                budget_s=PROBE_BUDGET_S,
+                idempotent=True,
+            ),
         )
     except BoundaryError as exc:
         return f"UNVERIFIED: the egress check failed: {exc}"
@@ -1331,7 +1352,14 @@ def _stdin_roundtrip(run: _Run) -> str:
     try:
         code, text = _exec(
             run,
-            _Exec("probe", "stdin round-trip", "wc -c", bytes(sent), UPLOAD_BUDGET_S),
+            _Exec(
+                "probe",
+                "stdin round-trip",
+                "wc -c",
+                bytes(sent),
+                UPLOAD_BUDGET_S,
+                idempotent=True,
+            ),
         )
     except BoundaryError as exc:
         return f"FAILED sending {sent} bytes: {exc}"
@@ -1437,6 +1465,17 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
         run.deadline.check(f"{step} retry")
         attempt += 1
+
+
+def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
+    """Whether a failed exec's request may be re-sent: the plain boundary
+    error a 5xx, a reset connection or an SSL read cut short arrives as.
+    Not a stream that stopped arriving and not a socket timeout: the
+    command may still be running server-side, and the first-frame
+    fail-fast (D28) is a label the probes exist to produce, not a retry
+    signal. A 4xx refusal and an oversized response are answers, and the
+    429 rate refusal is retried on its own branch."""
+    return type(exc) is BoundaryError
 
 
 def _is_verdict_loss(exc: BoundaryError) -> bool:
@@ -2033,24 +2072,62 @@ def _egress_proof(run: _Run) -> None:
 
 
 def _raw_exec(run: _Run, step: _Exec) -> bytes:
-    left = run.deadline.check(step.purpose)
-    timeout = left if step.budget_s is None else min(left, step.budget_s)
-    first = None if step.stdin else min(run.first_frame_s, timeout)
-    fields: Fields = {
-        "stage": step.stage,
-        "purpose": step.purpose,
-        "timeout_s": round(timeout, 1),
-        "first_frame_s": None if first is None else round(first, 1),
-        "bytes_sent": len(step.stdin),
-        "env": "sprite default" if step.sprite_env else "minimal",
-    }
-    return run.telemetry.span(
-        "exec",
-        step.purpose,
-        lambda: _send(run, step, timeout, first),
-        fields,
-        _exec_fields,
-    )
+    """One exec's send, with the verdict-loss schedule behind it when the
+    exec is idempotent: a 5xx, a reset connection, an SSL read cut short
+    (`_is_exec_verdict_loss`) and a 429, whose Retry-After is honored,
+    are retried on the control schedule (`_control_waits`), each failed
+    attempt and each retry recorded in the run's events with its attempt
+    and the request's evidence. A 4xx refusal, an oversized response, a
+    stalled response or a socket timeout is an answer, not a lost one,
+    and raises at once; a non-idempotent exec never retries here. The
+    deadline bounds the loop, checked before and after every wait, and
+    each attempt gets its own window from what is left."""
+    waits = _control_waits(CONTROL_RETRIES) if step.idempotent else ()
+    attempt = 0
+    while True:
+        left = run.deadline.check(step.purpose)
+        timeout = left if step.budget_s is None else min(left, step.budget_s)
+        first = None if step.stdin else min(run.first_frame_s, timeout)
+        fields: Fields = {
+            "stage": step.stage,
+            "purpose": step.purpose,
+            "timeout_s": round(timeout, 1),
+            "first_frame_s": None if first is None else round(first, 1),
+            "bytes_sent": len(step.stdin),
+            "env": "sprite default" if step.sprite_env else "minimal",
+        }
+        try:
+            return run.telemetry.span(
+                "exec",
+                step.purpose,
+                partial(_send, run, step, timeout, first),
+                fields,
+                _exec_fields,
+            )
+        except RateLimitedError as exc:
+            if attempt >= len(waits):
+                raise
+            error: BoundaryError = exc
+            delay = _wait_s(exc.retry_after, waits[attempt])
+        except BoundaryError as exc:
+            if attempt >= len(waits) or not _is_exec_verdict_loss(exc):
+                raise
+            error = exc
+            delay = _wait_s(None, waits[attempt])
+        run.telemetry.record(
+            "exec", "retried",
+            {
+                "purpose": step.purpose,
+                "attempt": attempt + 1,
+                "wait_s": round(delay, 1),
+                **failure_evidence(error),
+            },
+            status=ERROR, error=str(error),
+        )  # fmt: skip
+        run.deadline.check(f"{step.purpose} retry")
+        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{step.purpose} retry")
+        attempt += 1
 
 
 def _send(run: _Run, step: _Exec, timeout: float, first: float | None) -> bytes:
@@ -2103,7 +2180,11 @@ def _probe(run: _Run, tools: tuple[ToolSpec, ...]) -> Availability:
     code, text = _exec(
         run,
         _Exec(
-            "tool check", "tool check", probe_script(binaries), budget_s=PROBE_BUDGET_S
+            "tool check",
+            "tool check",
+            probe_script(binaries),
+            budget_s=PROBE_BUDGET_S,
+            idempotent=True,
         ),
     )
     if code != 0:
@@ -2160,6 +2241,7 @@ def _resolve_python(run: _Run) -> Resolved:
                 candidates=candidates_glob(run.python_candidates),
             ),
             budget_s=PROBE_BUDGET_S,
+            idempotent=True,
         ),
     )
     if code != 0:
@@ -2444,6 +2526,7 @@ def _run_tool(run: _Run, tool: ToolSpec, python: TrustedPython | None) -> ToolRe
             f"{tool.name} version",
             f"cd {WORKDIR} && {version_cmd}",
             budget_s=budget,
+            idempotent=True,
         ),
     )
     if v_code != 0:
