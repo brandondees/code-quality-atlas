@@ -417,9 +417,18 @@ def test_a_manifest_member_that_is_a_dangling_link_is_a_refusal(tmp_path):
     """The tarfile phase's own failures convert at the boundary: a
     manifest member that is a link to a member the archive does not carry
     makes the reader raise past the walk's agreement -- and that must be
-    a refusal decide_toolchain can fall back on, never a crash."""
+    a refusal decide_toolchain can fall back on, never a crash. The
+    archive is properly shaped -- every parent directory an entry before
+    what it holds -- so the strict walk passes it and the refusal comes
+    from the tarfile phase the conversion owns, not from `measure`."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        _dir = tarfile.TarInfo(TOOLCHAIN_DIR)
+        _dir.type = tarfile.DIRTYPE
+        tf.addfile(_dir)
+        _bin = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/bin")
+        _bin.type = tarfile.DIRTYPE
+        tf.addfile(_bin)
         info = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/bin/pytest")
         info.size = len(b"#!/bin/sh\n")
         tf.addfile(info, io.BytesIO(b"#!/bin/sh\n"))
