@@ -280,7 +280,13 @@ current head, and that comment trigger does not go through this
 narrowing, because it is the request itself rather than an event to
 skip. Remove the line, or narrow it to the events the service should
 cover again, when the service is reliable enough to review
-automatically.
+automatically. The line is pinned by this repo's own tests, not frozen:
+the template-sync test keeps the root copy and the template in step, so
+removing the line fails CI until the template's example goes with it —
+narrowing it needs no template change, because the sync test compares
+the line's presence, not its value — and the service's
+admission-parser test refuses an entry that is not a skippable event or
+a line it cannot parse.
 
 ```text
 # review_skip_events: opened, synchronize, ready_for_review, edited   # example — uncomment to skip those deliveries, or delete to review on every admitted event
