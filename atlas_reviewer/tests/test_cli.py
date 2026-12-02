@@ -1227,10 +1227,12 @@ def test_a_live_review_that_loses_the_create_race_stops_and_deletes_nothing(
 def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_lost_create(
     tmp_path, monkeypatch
 ):
-    """This review's create times out and never lands, so its name stays in
-    the ledger. A review of the same commit on another machine then creates
-    that name. A plain sweep here must not delete the other review's Sprite."""
+    """This review's create times out and its cleanup cannot verify the
+    delete, so its name stays in the ledger. A review of the same commit
+    on another machine then creates that name. A plain sweep here must not
+    delete the other review's Sprite."""
     api = scripted_sprites({})
+    api.fail_on["delete"] = BoundaryError("Sprites HTTP 503 for DELETE")
 
     def create_times_out(name):
         api.calls.append(("create", name))
@@ -1251,7 +1253,6 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     assert code == cli.EXIT_USAGE
     assert "add --force-live" in err.getvalue()
     assert api.live_names() == (EVENT_RUNNER,)
-    assert "delete" not in [c[0] for c in api.calls]
 
 
 def test_a_plain_sweep_of_an_empty_ledger_needs_no_force_live(tmp_path):

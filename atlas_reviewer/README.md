@@ -1576,9 +1576,14 @@ anything when a Sprite already has that name. That check is only a hint:
 the create is the claim. When two reviews of one commit race, Sprites
 refuses the second create and that review exits 3. A review deletes only
 a runner its own create made, so the loser never touches the winner's
-Sprite. A create whose outcome is unknown (a timeout or a 5xx) is not
-deleted either; its name stays in the ledger and the review reports
-cleanup not verified. That name may now be the runner of a review of the
+Sprite. A create whose outcome is unknown is not deleted either: a 5xx,
+a server that never sent a byte, or a dead connection does not say the
+server acted, and the name may be a sibling review's -- its name stays in
+the ledger and the review reports cleanup not verified. The one exception
+is a create whose success status the server sent before the response
+stalled: that status is this review's own answer, so the name it names is
+this review's Sprite, and it is deleted and verified absent before the
+create is retried. An unknown name may now be the runner of a review of the
 same commit on another machine. `sweep --event` and `sweep --runner`
 record those names in this state directory's ledger and then sweep it, so
 a runner recorded only on another machine's disk can still be destroyed

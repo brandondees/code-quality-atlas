@@ -7290,3 +7290,59 @@ landed, or an internal error; and the reason-class list names
 directly rather than through `reason_class`'s patterns. The module
 docstrings that carried the same conclusions claim were corrected with
 the code.
+
+## 2026-12-01 — a create that lost its verdict deletes its name and retries short (#934)
+
+The Dec 1 protocol probe on main `1c5c0eda` stopped the parity Stage 1 run
+with four findings; this entry records the first slice's fix. A create
+whose 30s window ran out had its request fully sent and processed — the
+Sprites `cqa-rev-*` were made — while the runner, holding the outcome
+`unknown`, deleted nothing: the old rule kept every unknown-outcome name
+for `sweep --force-live` because the name might be another review of the
+same commit's. The probe's evidence carried the other reading (a create
+racing a sibling's gets 409 at once, not a 30s stall), so D103 reverses
+the rule for the verdict-loss case the probe caught: a create whose
+success answer the server sent before the response stalled deletes the
+name, verifies it absent, and retries on a short schedule (0.5s doubling,
+three waits) before it gives up; the `cleaned` outcome's final destroy
+verifies the name only, deleting nothing. Every other verdict loss keeps
+the old shape — outcome `unknown`, the ledger entry standing for the
+sweep — and a 4xx refusal still deletes nothing, so the losing-create
+race is untouched. (The two dated entries below record how this rule
+narrowed from its first cut, which deleted on every verdict loss.) The probe's other three
+findings (the deny-all and read-back retries, the exec transport's
+`[Errno 9]`, the 3 MiB and 8 MiB probe uploads) are the slices stacked
+above this one.
+
+## 2026-12-01 — the #934 create cleanup narrowed to the success-stall (fix round 1)
+
+The live atlas review of the create slice read the same hazard five
+lenses deep: the first cut deleted the shared runner name after every
+create that lost its answer, and a sibling review of the same commit --
+deterministic name, real path once review concurrency passes one -- could
+lose its live Sprite to that delete. The rule now: the delete-and-retry
+path runs only when the stalled create response carried the server's own
+success status line, which the streaming transport now records on
+`StreamTimeoutError.response_status`; a 2xx on this run's own connection
+is this run's Sprite made (a held name is refused with a 4xx, which
+completes rather than stalls), so the delete is provably this run's own.
+A bare 5xx, a first-byte stall, a dead connection and a stalled 4xx keep
+the old unknown-outcome shape -- ledger entry standing, sweep the
+backstop -- and a create 404 is a definitive refusal again, failing at
+once with nothing deleted. D103 carries the assumption (Sprites refuses
+an existing name with 4xx) and its revisit trigger, and D41 now points at
+the exception.
+
+## 2026-12-01 — the final destroy after a `cleaned` create verifies only (fix round 2)
+
+The routine review's Minor on the create slice held even after the
+success-stall narrowing: the final destroy still sent a delete after
+`cleaned`, and the retry loop that follows the cleanup had re-opened a
+window for a *sibling's* create to land on the freed name before the run
+ended — that delete could not tell a sibling's landing from anything of
+this run's. The final destroy after `cleaned` now runs the existence
+check alone: absent is `DESTROYED_VERIFIED` with the ledger cleared,
+present is `DESTROY_UNVERIFIED` with the entry standing, and nothing is
+deleted. Nothing is lost — the cleaned create had already completed
+server-side when the cleanup deleted it, so this run's own Sprite cannot
+land later; the check the old delete was performing is the cleanup's own.
