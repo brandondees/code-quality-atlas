@@ -587,3 +587,39 @@ def test_a_dangling_base_interpreter_fails_closed_without_a_spec(tmp_path):
     assert "absent" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
+
+
+def test_a_refused_unpack_keeps_its_typed_refusal_and_exit(tmp_path):
+    """The base query runs only after the unpack succeeded, inside the
+    same `&&` chain: a refused or failed unpack keeps its nonzero exit
+    and its typed refusal reason (`unpack_refusal`), instead of the
+    script's last echo making the whole thing exit 0 with `base:absent`
+    and the reason collapsing into `gave no verdict`."""
+    import subprocess
+
+    from atlas_reviewer.guest_unpack import EXTRACT_TIMEOUT_S
+    from atlas_reviewer.runner import (
+        TOOLCHAIN_UNPACK,
+        exec_argv,
+        toolchain_extract_script,
+    )
+
+    archive_path = tmp_path / "not-a-tar.tar.gz"
+    archive_path.write_bytes(b"garbage, not a tarball")
+    script = toolchain_extract_script(
+        str(archive_path), str(tmp_path / "root"), TOOLCHAIN_UNPACK
+    )
+    proc = subprocess.run(
+        list(exec_argv(script, 0)),
+        check=False,
+        capture_output=True,
+        timeout=EXTRACT_TIMEOUT_S * 3,
+    )
+    from atlas_reviewer.guest_unpack import unpack_refusal
+    from atlas_reviewer.runner import decode_exec_output, parse_exit, strip_start
+
+    code, text = parse_exit(strip_start(decode_exec_output(proc.stdout)))
+    assert code != 0, text
+    assert "atlas-toolchain:extracted" not in text
+    assert "atlas-toolchain-base:" not in text
+    assert unpack_refusal(text, TOOLCHAIN_UNPACK) is not None

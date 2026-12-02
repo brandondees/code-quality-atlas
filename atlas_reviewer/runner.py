@@ -1726,17 +1726,25 @@ def toolchain_extract_script(
     the path's last component is missing, printing the link's own target
     string, so a guest that lacks the baked base interpreter would
     otherwise answer with exactly the manifest's record and pass the
-    check vacuously. An extract that stops short of printing its lines is
-    a failure, never a half-installed review."""
+    check vacuously. The base query runs only after the unpack and its
+    own echo succeeded, inside the same `&&` chain -- a refused or failed
+    unpack keeps its nonzero exit and the refusal tag `unpack_refusal`
+    reads, instead of the script's last echo making the whole thing exit
+    0 with `base:absent` and the typed reason lost. An extract that stops
+    short of printing its lines is a failure, never a half-installed
+    review."""
     python = shlex.quote(toolchain_python(root))
-    return (
-        f"{unpack_script(archive, root, '--strip-components=1', limits)}"
-        f" && echo {TOOLCHAIN_TAG}:extracted"
-        " && resolved=$(readlink -f "
+    base_query = (
+        "resolved=$(readlink -f "
         f"{python} 2>/dev/null); "
         'if [ -n "$resolved" ] && [ -x "$resolved" ]; then '
         f'echo "{TOOLCHAIN_TAG}-base:$resolved"; '
         f'else echo "{TOOLCHAIN_TAG}-base:absent"; fi'
+    )
+    return (
+        f"{unpack_script(archive, root, '--strip-components=1', limits)}"
+        f" && echo {TOOLCHAIN_TAG}:extracted"
+        f" && {{ {base_query}; }}"
     )
 
 
