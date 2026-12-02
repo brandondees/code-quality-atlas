@@ -94,10 +94,8 @@ OK_RULES = (
 # depends on how long anything took.
 _SYNC_WAIT_S = 10.0
 
-
 def _no_secrets(text):
     return text
-
 
 def run(api, ledger=None, clock=None, deadline_s=60.0, tools=TOOLS):
     return run_disposable(
@@ -109,10 +107,8 @@ def run(api, ledger=None, clock=None, deadline_s=60.0, tools=TOOLS):
         clock=clock or FakeClock(),
     )
 
-
 def ops(api):
     return [c[0] for c in api.calls]
-
 
 def test_success_runs_tools_and_destroys_verified():
     api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
@@ -125,7 +121,6 @@ def test_success_runs_tools_and_destroys_verified():
     assert ruff == ToolRan(TOOLS[0], "ruff 0.17.3", 1, "a.py:1:1: F401 unused import")
     assert isinstance(shellcheck, ToolAbsent)
 
-
 def test_deny_all_is_set_and_read_back_before_any_exec():
     api = FakeSprites(rules=OK_RULES)
     run(api)
@@ -134,7 +129,6 @@ def test_deny_all_is_set_and_read_back_before_any_exec():
     assert sequence[:3] == ["create", "set_network_policy", "get_network_policy"]
     assert sequence.index("set_memory_limit") < first_exec
     assert sequence[-2:] == ["delete", "exists"]
-
 
 @pytest.mark.parametrize(
     "read_back",
@@ -175,14 +169,12 @@ def test_policy_read_back_that_is_not_deny_all_blocks_execution(read_back):
     assert "exec" not in ops(api)
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
-
 def test_exec_failure_still_destroys():
     api = FakeSprites(rules=OK_RULES, fail_on={"exec": BoundaryError("exec 500")})
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.FAILED
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
-
 
 def _sprites_500(method: str, url: str) -> BoundaryError:
     """A 500 the live adapter raises, with the evidence `_mark` leaves on
@@ -192,7 +184,6 @@ def _sprites_500(method: str, url: str) -> BoundaryError:
     exc.http_status = 500
     exc.request_id = "01ABC"
     return exc
-
 
 def test_an_exec_failure_event_names_the_request_it_failed():
     """A Sprites 500 on an exec kills the lens today (the Dec 2 incident);
@@ -226,7 +217,6 @@ def test_an_exec_failure_event_names_the_request_it_failed():
     assert failures[0].fields["request_id"] == "01ABC"
     assert failures[0].duration_s >= 0.0
 
-
 def test_a_policy_retry_event_carries_the_requests_evidence(monkeypatch):
     """The retried event names the attempt of the schedule it was on and
     the request it retried, beside the existing wait."""
@@ -254,14 +244,12 @@ def test_a_policy_retry_event_carries_the_requests_evidence(monkeypatch):
     assert retried[0].fields["request_id"] == "01ABC"
     assert retried[0].fields["endpoint"].endswith("/policy/network")
 
-
 # A create that lost its answer is modeled by what the client can know: a
 # success status the server sent before the body stalled (the Sprite is
 # this run's own -- a held name is refused with a 4xx, which completes
 # rather than stalling), a first-byte stall (the server said nothing), a
 # 5xx or a dead connection (nothing says the server acted), and a 404 (a
 # definitive no-act answer).
-
 
 def _acting_create(failure, times):
     """A fake whose first `times` creates make the Sprite and then raise
@@ -279,7 +267,6 @@ def _acting_create(failure, times):
 
     return _Acting
 
-
 def _silent_create(failure, times):
     class _Silent(FakeSprites):
         left = times
@@ -292,7 +279,6 @@ def _silent_create(failure, times):
             FakeSprites.create(self, name)
 
     return _Silent
-
 
 _SUCCESS_STALL = StreamTimeoutError(
     "create: response incomplete after 0 byte(s) within 30s",
@@ -316,7 +302,6 @@ _DEAD = BoundaryError(
 )
 _NOT_FOUND = NotFoundError("Sprites 404 for POST https://api.sprites.dev/v1/sprites")
 
-
 def test_a_create_the_server_answered_then_stalled_is_deleted_before_the_retry(
     monkeypatch,
 ):
@@ -334,7 +319,6 @@ def test_a_create_the_server_answered_then_stalled_is_deleted_before_the_retry(
     assert api.live_names() == ()
     assert ledger.pending() == ()
     assert len(slept) == 1
-
 
 def test_a_success_stall_that_never_settles_gives_up_with_nothing_left(monkeypatch):
     """Every success-stall retry cleans the name first, so exhausting the
@@ -354,7 +338,6 @@ def test_a_success_stall_that_never_settles_gives_up_with_nothing_left(monkeypat
     assert api.live_names() == ()
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert ledger.pending() == ()
-
 
 @pytest.mark.parametrize(
     "create_failure",
@@ -387,7 +370,6 @@ def test_a_verdict_loss_without_a_success_answer_stays_unknown_for_the_sweep(
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
-
 @pytest.mark.parametrize(
     "create_failure",
     [_silent_create(_503, 10**9), _silent_create(_REFUSED_STALL, 10**9)],
@@ -409,7 +391,6 @@ def test_a_sibling_holding_the_name_survives_this_runs_verdict_loss(create_failu
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
-
 def test_a_create_404_is_a_definitive_refusal():
     """A 404 answer to the create is the server's definitive no-act: the
     create fails at once as refused, with no delete and no retry."""
@@ -420,7 +401,6 @@ def test_a_create_404_is_a_definitive_refusal():
     assert ops(api) == ["create"]
     assert api.live_names() == ()
     assert ledger.pending() == ()
-
 
 def test_a_delete_that_leaves_the_name_stops_the_retry():
     """The cleanup's existence check is what makes `cleaned` honest: a
@@ -437,7 +417,6 @@ def test_a_delete_that_leaves_the_name_stops_the_retry():
     assert api.live_names() == (NAME,)
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
-
 
 def test_a_sprite_landing_after_the_cleanup_is_not_deleted_at_the_final_destroy(
     monkeypatch,
@@ -469,7 +448,6 @@ def test_a_sprite_landing_after_the_cleanup_is_not_deleted_at_the_final_destroy(
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
-
 def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
     """When the delete or its verification itself fails, the name cannot
     be known absent, so no retry starts over it and the ledger entry
@@ -488,7 +466,6 @@ def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
-
 def test_a_stall_retry_that_runs_out_of_deadline_starts_no_second_create(monkeypatch):
     """The cleanup runs before the wait, so a deadline that expires during
     a stall wait finds a name already deleted and verified absent."""
@@ -501,11 +478,9 @@ def test_a_stall_retry_that_runs_out_of_deadline_starts_no_second_create(monkeyp
     assert api.live_names() == ()
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
-
 # The policy calls of `_provision` retry the same verdict losses the
 # create does (#934), on the same short schedule, and stay fail-closed
 # whatever the retries saw: no exec runs unless the read-back is deny-all.
-
 
 def _flaky(method_name, failure, times):
     """A FakeSprites whose first `times` calls of `method_name` raise
@@ -525,7 +500,6 @@ def _flaky(method_name, failure, times):
     setattr(_Flaky, method_name, _Flaky._flaky_call)
     return _Flaky
 
-
 @pytest.mark.parametrize("stage", ["set_network_policy", "get_network_policy"])
 def test_a_verdict_loss_on_a_policy_call_is_retried_and_the_run_completes(
     monkeypatch, stage
@@ -538,7 +512,6 @@ def test_a_verdict_loss_on_a_policy_call_is_retried_and_the_run_completes(
     assert api.live_names() == ()
     # fail-closed held: every exec ran under deny-all
     assert all(api.policy_deny_at_exec)
-
 
 def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
     """Exhausting the schedule still refuses to run the lens: the flip or
@@ -555,7 +528,6 @@ def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
     assert ops(api).count("set_network_policy") == 1 + CONTROL_RETRIES
     assert ops(api).count("get_network_policy") == 0
 
-
 def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky(
@@ -566,7 +538,6 @@ def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
     assert "exec" not in ops(api)
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert ops(api).count("get_network_policy") == 1 + CONTROL_RETRIES
-
 
 def test_a_read_back_404_is_a_definitive_answer_not_a_retry():
     """A 404 on a policy call is the server's definitive answer too -- the
@@ -579,7 +550,6 @@ def test_a_read_back_404_is_a_definitive_answer_not_a_retry():
     assert ops(api).count("get_network_policy") == 1
     assert "exec" not in ops(api)
 
-
 def test_a_read_back_that_is_not_deny_all_is_not_retried():
     """A read-back that answered with the wrong content is a verdict, not
     a lost one: the schedule does not retry what the control plane said."""
@@ -590,7 +560,6 @@ def test_a_read_back_that_is_not_deny_all_is_not_retried():
     assert outcome.report.status is RunnerStatus.FAILED
     assert ops(api).count("get_network_policy") == 1
     assert "exec" not in ops(api)
-
 
 def test_a_rate_limited_policy_call_is_retried_on_the_short_schedule(monkeypatch):
     slept: list[float] = []
@@ -605,7 +574,6 @@ def test_a_rate_limited_policy_call_is_retried_on_the_short_schedule(monkeypatch
     assert ops(api).count("set_network_policy") == 2
     assert len(slept) == 1 and slept[0] <= CONTROL_RETRY_MAX_S
 
-
 def test_a_policy_retry_that_runs_out_of_deadline_starts_no_second_call(monkeypatch):
     clock = FakeClock()
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
@@ -617,7 +585,6 @@ def test_a_policy_retry_that_runs_out_of_deadline_starts_no_second_call(monkeypa
     assert ops(api).count("set_network_policy") == 1
     assert "exec" not in ops(api)
     assert api.live_names() == ()
-
 
 def test_a_policy_refusal_is_attempted_exactly_once():
     """A 4xx refusal from a policy call is final: one attempt, no retry;
@@ -631,7 +598,6 @@ def test_a_policy_refusal_is_attempted_exactly_once():
     assert outcome.report.status is RunnerStatus.FAILED
     assert ops(api).count("set_network_policy") == 1
     assert "exec" not in ops(api)
-
 
 def test_a_policy_answer_that_is_not_a_verdict_loss_is_never_retried():
     """An oversized response is an answer, not a lost one: the schedule
@@ -647,7 +613,6 @@ def test_a_policy_answer_that_is_not_a_verdict_loss_is_never_retried():
     assert outcome.report.status is RunnerStatus.FAILED
     assert ops(api).count("get_network_policy") == 1
     assert "exec" not in ops(api)
-
 
 def test_a_stalled_refusal_is_attempted_exactly_once(monkeypatch):
     """A stall whose status line already refused the request delivered its
@@ -668,7 +633,6 @@ def test_a_stalled_refusal_is_attempted_exactly_once(monkeypatch):
     assert outcome.report.status is RunnerStatus.FAILED
     assert ops(api).count("set_network_policy") == 1
     assert "exec" not in ops(api)
-
 
 def test_a_stalled_rate_limit_is_still_retried(monkeypatch):
     """A 429 is the one 4xx whose answer asks for a retry: its Retry-After
@@ -691,7 +655,6 @@ def test_a_stalled_rate_limit_is_still_retried(monkeypatch):
     assert ops(api).count("set_network_policy") == 2
     assert len(slept) == 1
 
-
 def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch):
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky("set_memory_limit", BoundaryError("Sprites HTTP 503 for POST"), 1)(
@@ -700,7 +663,6 @@ def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch)
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
     assert ops(api).count("set_memory_limit") == 2
-
 
 def test_a_losing_create_cannot_delete_the_winners_sprite():
     """Two reviews of one commit share a runner name. The loser's create
@@ -725,7 +687,6 @@ def test_a_losing_create_cannot_delete_the_winners_sprite():
     assert ops(api).count("delete") == 1
     assert loser_ledger.pending() == ()
 
-
 _STOP_MID_DELETE = """\
 import os, signal
 from atlas_reviewer.clock import SystemClock
@@ -749,7 +710,6 @@ except KeyboardInterrupt:
     print("interrupted", flush=True)
 """
 
-
 def test_the_first_stop_during_the_final_delete_waits_for_the_delete():
     """The delete finishes and the report comes back; the stop is still
     pending afterwards, so the caller can keep that result and then end
@@ -760,7 +720,6 @@ def test_the_first_stop_during_the_final_delete_waits_for_the_delete():
         capture_output=True, text=True, timeout=30, check=False,
     )  # fmt: skip
     assert proc.stdout == "report completed done; live: ()\ninterrupted\n", proc.stderr
-
 
 _STOP_REFUSED = """\
 import os, signal
@@ -785,7 +744,6 @@ except CreateRefusedError:
     raise
 """
 
-
 def test_a_stop_during_a_refused_creates_destroy_does_not_replace_the_refusal():
     """The final destroy of a refused create still runs, and a stop there
     must leave CreateRefusedError as the exception that exits.
@@ -802,7 +760,6 @@ def test_a_stop_during_a_refused_creates_destroy_does_not_replace_the_refusal():
     assert last.startswith("atlas_reviewer.runner.CreateRefusedError:"), proc.stderr
     assert "created and deletes nothing" in last
 
-
 def test_a_refused_create_stops_with_nothing_to_clean_up():
     api = FakeSprites(fail_on={"create": RefusedError("Sprites HTTP 400")})
     ledger = MemoryLedger()
@@ -810,7 +767,6 @@ def test_a_refused_create_stops_with_nothing_to_clean_up():
         run(api, ledger)
     assert ops(api) == ["create"]
     assert ledger.pending() == ()
-
 
 def test_a_rate_limited_create_is_retried_and_then_runs(monkeypatch):
     """Sprites HTTP 429 on #636 happened before a Sprite existed. A later
@@ -833,7 +789,6 @@ def test_a_rate_limited_create_is_retried_and_then_runs(monkeypatch):
     assert ops(api)[:2] == ["create", "create"]
     assert len(slept) == 1 and 1.0 <= slept[0] <= 2.0
 
-
 def test_a_create_that_stays_rate_limited_gives_up_after_its_waits(monkeypatch):
     """The default schedule waits six times, doubling from 2s capped at
     60s -- about two minutes, not the 7s the three waits of #636's day
@@ -853,7 +808,6 @@ def test_a_create_that_stays_rate_limited_gives_up_after_its_waits(monkeypatch):
     assert len(slept) == DEFAULT_CREATE_RETRIES
     assert slept[0] <= 2.0 and 30.0 <= slept[-1] <= 60.0
 
-
 def test_a_retry_after_the_server_names_is_honored_over_the_schedule(monkeypatch):
     """A 429 carrying Retry-After is waited at least that long, whatever
     the schedule's own wait would have been."""
@@ -871,7 +825,6 @@ def test_a_retry_after_the_server_names_is_honored_over_the_schedule(monkeypatch
     assert len(slept) == DEFAULT_CREATE_RETRIES
     assert all(wait >= 45.0 for wait in slept)
 
-
 def test_a_retry_after_is_capped_so_one_value_cannot_park_the_deadline(monkeypatch):
     slept = []
     monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
@@ -888,7 +841,6 @@ def test_a_retry_after_is_capped_so_one_value_cannot_park_the_deadline(monkeypat
             name=NAME, deadline_s=600.0, clock=FakeClock(),
         )  # fmt: skip
     assert slept == [CREATE_RETRY_AFTER_CAP_S] * DEFAULT_CREATE_RETRIES
-
 
 def test_a_retry_after_past_the_deadline_starts_no_create(monkeypatch):
     """A Retry-After longer than the runner has left is truncated to what
@@ -919,7 +871,6 @@ def test_a_retry_after_past_the_deadline_starts_no_create(monkeypatch):
     assert ops(api) == ["create"]
     assert slept == [60.0]
 
-
 def test_the_default_schedule_is_the_six_doubling_waits(monkeypatch):
     """Literal pins for the values #690 asked to lengthen: the default
     retry count, the Retry-After cap, and the exact waits the schedule
@@ -944,7 +895,6 @@ def test_the_default_schedule_is_the_six_doubling_waits(monkeypatch):
     assert _create_waits(DEFAULT_CREATE_RETRIES) == (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
     assert slept == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0]
 
-
 def test_the_jitter_scales_the_scheduled_wait(monkeypatch):
     """With the jitter pinned low, every wait is half the scheduled one --
     so a schedule that lost its jitter, or its per-wait cap, names itself
@@ -965,7 +915,6 @@ def test_the_jitter_scales_the_scheduled_wait(monkeypatch):
             name=NAME, deadline_s=600.0, clock=FakeClock(),
         )  # fmt: skip
     assert slept == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
-
 
 def test_a_rate_limited_create_names_its_waits_and_its_give_up_in_telemetry(
     monkeypatch,
@@ -999,7 +948,6 @@ def test_a_rate_limited_create_names_its_waits_and_its_give_up_in_telemetry(
     assert len(gave_up) == 1
     assert gave_up[0].status is ERROR
     assert "429" in gave_up[0].error
-
 
 def test_a_create_gate_limits_how_many_creates_run_at_once():
     """The #690 runs of 2026-11-14 had about 12 pooled lenses creating
@@ -1060,7 +1008,6 @@ def test_a_create_gate_limits_how_many_creates_run_at_once():
     ]
     assert len(queued) == 1 and queued[0].fields["waited_s"] >= 0.1
 
-
 def test_a_create_slot_that_never_frees_degrades_before_any_create():
     gate = threading.BoundedSemaphore(1)
     gate.acquire()
@@ -1072,7 +1019,6 @@ def test_a_create_slot_that_never_frees_degrades_before_any_create():
     assert outcome.status is RunnerStatus.DEADLINE_EXCEEDED
     assert outcome.cleanup is CleanupStatus.NOT_CREATED
     assert ledger.pending() == ()
-
 
 def test_a_plain_refusal_on_a_retry_is_final(monkeypatch):
     slept = []
@@ -1091,7 +1037,6 @@ def test_a_plain_refusal_on_a_retry_is_final(monkeypatch):
     assert ops(api) == ["create", "create"]
     assert len(slept) == 1
 
-
 def test_a_plain_refusal_whose_text_says_429_is_not_retried(monkeypatch):
     """The retry is keyed on the `RateLimitedError` type the client raises
     for a 429, not on the message text."""
@@ -1109,7 +1054,6 @@ def test_a_plain_refusal_whose_text_says_429_is_not_retried(monkeypatch):
     assert ops(api) == ["create"]
     assert slept == []
 
-
 def test_a_lens_runner_name_has_a_twelve_digit_suffix_and_fits_a_dns_label():
     from atlas_reviewer.runner import event_runner_name, lens_runner_name
 
@@ -1119,7 +1063,6 @@ def test_a_lens_runner_name_has_a_twelve_digit_suffix_and_fits_a_dns_label():
     suffix = name.removeprefix(base + "-")
     assert len(suffix) == 12 and all(c in "0123456789abcdef" for c in suffix)
     assert len(name) <= 63
-
 
 def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch):
     clock = FakeClock()
@@ -1135,7 +1078,6 @@ def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
     assert ops(api) == ["create"]
 
-
 def test_a_run_stopped_before_create_deletes_nothing_and_leaves_no_entry():
     clock = FakeClock()
     ledger = MemoryLedger()
@@ -1148,7 +1090,6 @@ def test_a_run_stopped_before_create_deletes_nothing_and_leaves_no_entry():
     assert outcome.report.cleanup is CleanupStatus.NOT_CREATED
     assert ops(api) == []
     assert ledger.pending() == ()
-
 
 class _CreateLandsLater(FakeSprites):
     """The client gives up on `create` (its window ran out) while the
@@ -1165,7 +1106,6 @@ class _CreateLandsLater(FakeSprites):
 
     def land(self, name):
         FakeSprites.create(self, name)
-
 
 def test_a_create_whose_outcome_is_unknown_stays_in_the_ledger_for_a_sweep():
     """A landing the client never sees -- the stalled create that completes
@@ -1186,7 +1126,6 @@ def test_a_create_whose_outcome_is_unknown_stays_in_the_ledger_for_a_sweep():
     assert api.live_names() == ()
     assert ledger.pending() == ()
 
-
 def test_unexpected_exception_propagates_but_runner_is_destroyed():
     clock = FakeClock()
 
@@ -1201,7 +1140,6 @@ def test_unexpected_exception_propagates_but_runner_is_destroyed():
     assert api.live_names() == ()
     assert ops(api)[-2:] == ["delete", "exists"]
 
-
 def test_deadline_between_steps_stops_and_destroys():
     clock = FakeClock()
     api = FakeSprites(
@@ -1212,13 +1150,11 @@ def test_deadline_between_steps_stops_and_destroys():
     assert outcome.results == ()
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
-
 def test_deadline_before_create_creates_nothing():
     api = FakeSprites()
     outcome = run(api, deadline_s=0)
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
     assert "create" not in ops(api)
-
 
 def test_watchdog_destroys_a_hung_exec_at_the_deadline():
     """The fake's hung exec ends only when the Sprite is destroyed (or at
@@ -1233,7 +1169,6 @@ def test_watchdog_destroys_a_hung_exec_at_the_deadline():
     steps = [(e.phase, e.step, e.status) for e in events]
     assert ("watchdog", "fired", "ok") in steps
     assert ("deadline", "exceeded", "error") in steps
-
 
 def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
     api = FakeSprites(rules=OK_RULES, hang_on="ruff check")
@@ -1257,14 +1192,12 @@ def test_watchdog_and_final_destroys_are_told_apart_and_a_404_is_not_an_error():
         ],
     }
 
-
 def test_a_late_create_after_the_watchdog_is_never_reported_completed():
     api, _, outcome, _, events = _run_with_create_held_past_the_watchdog()
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
     assert outcome.results == ()
     assert "exec" not in ops(api)
     assert ("watchdog", "fired") in [(e.phase, e.step) for e in events]
-
 
 def test_a_diagnostic_that_swallows_the_deadline_does_not_make_the_run_complete():
     """Diagnostics are never fatal, so one that fails at the deadline
@@ -1289,7 +1222,6 @@ def test_a_diagnostic_that_swallows_the_deadline_does_not_make_the_run_complete(
     (compileall,) = outcome.results
     assert isinstance(compileall, ToolRan)
 
-
 def test_a_stdin_check_that_swallows_the_deadline_does_not_make_the_probe_complete():
     clock = FakeClock()
 
@@ -1306,12 +1238,10 @@ def test_a_stdin_check_that_swallows_the_deadline_does_not_make_the_probe_comple
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
     assert outcome.stdin_check.startswith("FAILED sending")
 
-
 def _overrun(clock, fails):
     clock.advance(1000)
     if fails:
         raise BoundaryError("exec connection closed")
-
 
 @pytest.mark.parametrize("fails", [True, False], ids=["swallowed", "returned"])
 def test_a_last_diagnostic_past_the_deadline_does_not_make_the_run_complete(fails):
@@ -1337,7 +1267,6 @@ def test_a_last_diagnostic_past_the_deadline_does_not_make_the_run_complete(fail
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 
-
 @pytest.mark.parametrize("fails", [True, False], ids=["swallowed", "returned"])
 def test_a_last_egress_check_past_the_deadline_does_not_make_the_probe_complete(
     fails,
@@ -1359,7 +1288,6 @@ def test_a_last_egress_check_past_the_deadline_does_not_make_the_probe_complete(
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 
-
 class _WatchdogDone:
     """A sink that signals once the first destroy (the watchdog's) has
     recorded its outcome, so a test can order itself after it without
@@ -1371,7 +1299,6 @@ class _WatchdogDone:
     def emit(self, event):
         if (event.phase, event.step) == ("destroy", "outcome"):
             self.done.set()
-
 
 def _run_with_create_held_past_the_watchdog(on_created=None):
     """The run's own deadline uses a clock that never moves, so only the
@@ -1397,7 +1324,6 @@ def _run_with_create_held_past_the_watchdog(on_created=None):
     )  # fmt: skip
     return api, ledger, outcome, seen, telemetry.events
 
-
 def test_the_ledger_keeps_a_runner_whose_create_lands_after_the_watchdog():
     """A controller killed between the late create and the final destroy
     must still leave the name for `sweep` to find."""
@@ -1406,7 +1332,6 @@ def test_the_ledger_keeps_a_runner_whose_create_lands_after_the_watchdog():
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
     assert ledger.pending() == ()
-
 
 def test_a_watchdog_firing_while_create_is_in_flight_deletes_nothing():
     """Until create settles the name may be another review's; the final
@@ -1418,7 +1343,6 @@ def test_a_watchdog_firing_while_create_is_in_flight_deletes_nothing():
     ]  # fmt: skip
     assert watchdog == [("no delete", "unknown"), ("outcome", None)]
     assert ops(api).count("delete") == 1
-
 
 def test_a_telemetry_write_failure_does_not_stop_cleanup():
     class FailingSink:
@@ -1446,13 +1370,11 @@ def test_a_telemetry_write_failure_does_not_stop_cleanup():
         )
     ]
 
-
 def test_destroy_that_does_not_take_effect_is_reported_and_kept_in_ledger():
     api, ledger = FakeSprites(rules=OK_RULES, delete_takes_effect=False), MemoryLedger()
     outcome = run(api, ledger)
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
-
 
 def test_delete_error_is_retried_then_reported_unverified():
     api, ledger = (
@@ -1464,11 +1386,9 @@ def test_delete_error_is_retried_then_reported_unverified():
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
 
-
 def test_existence_check_error_is_unverified():
     api = FakeSprites(rules=OK_RULES, fail_on={"exists": BoundaryError("500")})
     assert run(api).report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
-
 
 def test_runner_name_is_in_ledger_before_create():
     seen = []
@@ -1482,14 +1402,12 @@ def test_runner_name_is_in_ledger_before_create():
     run(api, SpyLedger())
     assert seen == [("record", [])]
 
-
 def test_upload_failure_is_a_failed_run():
     api = FakeSprites(rules=(ExecRule("tar -xzf", "tar: invalid", 2),))
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.FAILED
     assert "unpack / tar -xzf failed after" in outcome.report.note
     assert "source unpack failed (exit 2): tar: invalid" in outcome.report.note
-
 
 def test_guest_text_is_one_printable_bounded_line_from_the_end():
     raw = "\x1b[31mtar: \x1b]0;title\x07bad\r\nentry\x00 caf\u00e9\x1bc\n" + "x" * 50
@@ -1498,7 +1416,6 @@ def test_guest_text_is_one_printable_bounded_line_from_the_end():
     assert guest_text("\n\t", 10) == ""
     assert guest_text("abc", 0) == ""
 
-
 def test_guest_output_in_a_failure_note_is_bounded_and_printable():
     hostile = "\x1b[2J\x1b[Hfake: all checks passed\r\n" + "y" * 2000 + "\x1b[0m"
     api = FakeSprites(rules=(ExecRule("tar -xzf", hostile, 2),))
@@ -1506,7 +1423,6 @@ def test_guest_output_in_a_failure_note_is_bounded_and_printable():
     assert not any(c in note for c in "\x1b\r\n")
     assert note.endswith("y" * 100)
     assert len(note) < 600
-
 
 def test_a_failure_note_is_scrubbed_like_the_telemetry_it_came_from():
     secret = fake_token("sk-or-v1-")
@@ -1523,7 +1439,6 @@ def test_a_failure_note_is_scrubbed_like_the_telemetry_it_came_from():
     assert secret not in outcome.report.note
     assert "[REDACTED" in outcome.report.note
 
-
 def test_a_tool_version_is_printable_guest_text():
     api = FakeSprites(
         rules=(
@@ -1536,7 +1451,6 @@ def test_a_tool_version_is_printable_guest_text():
     assert isinstance(ruff, ToolRan)
     assert ruff.version == "ruff 0.17.3"
 
-
 def test_the_only_input_the_runner_gets_is_the_tarball():
     """The credential boundary itself is pinned elsewhere: the token only
     in the control-plane Authorization header
@@ -1548,12 +1462,10 @@ def test_the_only_input_the_runner_gets_is_the_tarball():
     run(api)
     assert [s for s in api.stdin_seen if s] == [SOURCE_TARBALL]
 
-
 def test_network_policy_sent_is_deny_all():
     api = FakeSprites(rules=OK_RULES)
     run(api)
     assert api.policies_sent == [(NAME, [{"action": "deny", "domain": "*"}])]
-
 
 def test_destroy_is_idempotent_and_sweep_clears_leftovers():
     api, ledger = FakeSprites(), MemoryLedger()
@@ -1568,7 +1480,6 @@ def test_destroy_is_idempotent_and_sweep_clears_leftovers():
     assert ledger.pending() == ()
     assert destroy_runner(api, ledger, NAME) is CleanupStatus.DESTROYED_VERIFIED
 
-
 def test_exec_output_decoding_and_exit_marker():
     assert decode_exec_output(b"\x01hello\x02\n") == "hello\n"
     assert parse_exit("out\n__ATLAS_EXIT__=0\nfake\n__ATLAS_EXIT__=3\n") == (
@@ -1576,7 +1487,6 @@ def test_exec_output_decoding_and_exit_marker():
         "out\n__ATLAS_EXIT__=0\nfake",
     )
     assert parse_exit("no marker") == (None, "no marker")
-
 
 def test_an_upload_without_exit_marker_is_a_failed_run():
     class NoMarker(FakeSprites):
@@ -1588,7 +1498,6 @@ def test_an_upload_without_exit_marker_is_a_failed_run():
     outcome = run(api, tools=())
     assert outcome.report.status is RunnerStatus.FAILED
     assert "exit None" in outcome.report.note
-
 
 def test_a_tool_run_without_exit_marker_reports_no_exit_code():
     """Only the tool's run exec loses its marker, so a missing marker
@@ -1608,7 +1517,6 @@ def test_a_tool_run_without_exit_marker_reports_no_exit_code():
     assert ruff.exit_code is None
     assert ruff.output.strip() == "a.py:1:1: F401 unused import"
 
-
 def test_empty_version_output_is_unknown_version():
     api = FakeSprites(
         rules=(
@@ -1621,7 +1529,6 @@ def test_empty_version_output_is_unknown_version():
     assert isinstance(ruff, ToolRan)
     assert ruff.version == "unknown"
 
-
 def test_probe_runs_after_deny_all_and_before_the_source_upload():
     api = FakeSprites(rules=OK_RULES)
     run(api)
@@ -1629,7 +1536,6 @@ def test_probe_runs_after_deny_all_and_before_the_source_upload():
     assert PROBE_TAG in scripts[0]
     assert f"head -c {len(SOURCE_TARBALL)} | " in scripts[1]
     assert "tar -xzf" in scripts[2]
-
 
 def test_binary_missing_from_probe_is_absent_and_never_executed():
     api = FakeSprites(rules=OK_RULES, installed=frozenset({"ruff"}))
@@ -1641,7 +1547,6 @@ def test_binary_missing_from_probe_is_absent_and_never_executed():
     )
     tool_scripts = [c[2] for c in api.calls if c[0] == "exec" and PROBE_TAG not in c[2]]
     assert not any("shellcheck" in s for s in tool_scripts)
-
 
 def test_failed_probe_marks_every_tool_absent():
     class BrokenProbe(FakeSprites):
@@ -1658,7 +1563,6 @@ def test_failed_probe_marks_every_tool_absent():
     availability = next(e for e in events if e.step == "availability")
     assert (availability.status, availability.fields["exit_status"]) == ("error", 2)
 
-
 def test_a_failed_interpreter_resolution_is_not_reported_as_no_interpreter():
     class BrokenResolver(FakeSprites):
         def _answer(self, script, stdin):
@@ -1673,7 +1577,6 @@ def test_a_failed_interpreter_resolution_is_not_reported_as_no_interpreter():
         "mkdir: /tmp/atlas-neutral: Read-only file system",
     )
 
-
 def test_a_resolution_that_finds_no_acceptable_interpreter_says_so():
     (result,) = run(
         FakeSprites(rules=PY_RULES, pythons=()), tools=(COMPILEALL,)
@@ -1681,7 +1584,6 @@ def test_a_resolution_that_finds_no_acceptable_interpreter_says_so():
     assert result == ToolAbsent(
         COMPILEALL, "no trusted Python interpreter was resolved"
     )
-
 
 def test_a_failed_probe_is_reported_by_the_probe_runner_not_as_absent_tools():
     class BrokenProbe(FakeSprites):
@@ -1703,7 +1605,6 @@ def test_a_failed_probe_is_reported_by_the_probe_runner_not_as_absent_tools():
         "the availability probe failed (exit 2): sh: syntax error"
     )
 
-
 def test_probe_parsing_treats_unreported_binaries_as_absent():
     text = "atlas-probe:present:ruff\nnoise atlas-probe:present:evil;rm\n"
     assert parse_probe(text, ("ruff", "shellcheck")) == {
@@ -1712,11 +1613,9 @@ def test_probe_parsing_treats_unreported_binaries_as_absent():
     }
     assert "for b in ruff shellcheck;" in probe_script(("ruff", "shellcheck", "ruff"))
 
-
 def test_tool_binary_must_be_a_bare_command_name():
     with pytest.raises(ValueError, match="bare command"):
         ToolSpec("x", "ruff; curl evil", "v", "r")
-
 
 def test_probe_runner_reports_tools_and_raw_framing_then_destroys():
     api, ledger = FakeSprites(installed=frozenset({"ruff"})), MemoryLedger()
@@ -1735,7 +1634,6 @@ def test_probe_runner_reports_tools_and_raw_framing_then_destroys():
     )
     assert ops(api)[:3] == ["create", "set_network_policy", "get_network_policy"]
 
-
 def test_the_probe_scrubs_its_raw_framing_sample_and_keeps_the_framing():
     secret = fake_token("ghs_")
     api = FakeSprites(rules=(ExecRule("echo", f"framed {secret}", 0),))
@@ -1750,17 +1648,14 @@ def test_the_probe_scrubs_its_raw_framing_sample_and_keeps_the_framing():
     assert secret.encode() not in outcome.framing_sample
     assert b"[REDACTED" in outcome.framing_sample
 
-
 def _egress_answer(*lines, exit_code=0):
     return ExecRule("atlas-egress", "\n".join(lines), exit_code)
-
 
 def _probe_with(*rules, api_cls=FakeSprites):
     api = api_cls(rules=rules)
     return probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
     )
-
 
 def test_the_probe_reports_no_outbound_connection_only_when_every_target_failed():
     outcome = _probe_with(
@@ -1773,7 +1668,6 @@ def test_the_probe_reports_no_outbound_connection_only_when_every_target_failed(
         "no outbound connection: 1.1.1.1:443 no connection (refused); "
         "example.com:443 no connection (timed out) (exit 124)"
     )
-
 
 @pytest.mark.parametrize(
     "lines,expected",
@@ -1799,7 +1693,6 @@ def test_every_outcome_python_names_after_trying_counts_as_no_connection(
 ):
     rule = _egress_answer(*(f"atlas-egress:{line}" for line in lines))
     assert _probe_with(rule).egress_check == expected
-
 
 @pytest.mark.parametrize(
     "rule,expected",
@@ -1872,7 +1765,6 @@ def test_every_outcome_python_names_after_trying_counts_as_no_connection(
 def test_the_probe_never_reports_egress_blocked_without_evidence(rule, expected):
     assert _probe_with(rule).egress_check == expected
 
-
 def test_an_open_egress_verdict_is_rechecked_before_it_is_believed():
     """Issue #913: under several concurrent Sprites the behavioral check
     raced the deny-all policy's propagation -- `OPEN` on the IP literal
@@ -1903,7 +1795,6 @@ def test_an_open_egress_verdict_is_rechecked_before_it_is_believed():
     )
     assert len(checks) == 2
 
-
 def test_an_open_egress_verdict_is_rechecked_bounded_times(monkeypatch):
     checks: list[str] = []
     waits: list[float] = []
@@ -1932,7 +1823,6 @@ def test_an_open_egress_verdict_is_rechecked_bounded_times(monkeypatch):
     assert len(checks) == 1 + EGRESS_SETTLE_ATTEMPTS
     assert waits == [EGRESS_SETTLE_S] * EGRESS_SETTLE_ATTEMPTS
 
-
 def test_the_egress_rechecks_stay_inside_the_run_deadline():
     """A deadline the first `OPEN` check leaves none of stops the recheck
     at the deadline, not past it: the run ends deadline-exceeded, never
@@ -1960,7 +1850,6 @@ def test_the_egress_rechecks_stay_inside_the_run_deadline():
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
     assert api.live_names() == ()
 
-
 def test_an_egress_check_transport_failure_is_unverified_not_fatal():
     class EgressTimesOut(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
@@ -1972,7 +1861,6 @@ def test_an_egress_check_transport_failure_is_unverified_not_fatal():
     assert outcome.egress_check.startswith("UNVERIFIED: the egress check failed: ")
     assert outcome.report.status is RunnerStatus.COMPLETED
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
-
 
 @pytest.mark.skipif(
     not (os.path.exists("/usr/bin/python3") and os.path.exists("/usr/bin/timeout"))
@@ -1999,7 +1887,6 @@ def test_the_egress_script_really_tells_a_connection_from_a_refusal():
         f"OPEN: {targets[0]} CONNECTED; {targets[1]} no connection"
     )
 
-
 def _run_egress_script(targets):
     done = subprocess.run(
         list(exec_argv(egress_script(targets), 0)),
@@ -2008,13 +1895,11 @@ def _run_egress_script(targets):
     code, text = parse_exit(strip_start(done.stdout.decode()))
     return egress_verdict(code, text, targets)
 
-
 def _not_executable(tmp_path):
     path = tmp_path / "python3"
     path.write_text("#!/bin/sh\nexit 126\n")
     path.chmod(0o755)
     return str(path)
-
 
 @pytest.mark.skipif(
     not (os.path.exists("/usr/bin/python3") and os.path.exists("/usr/bin/timeout"))
@@ -2045,7 +1930,6 @@ def test_an_attempt_that_never_ran_is_not_reported_as_no_connection(
     assert verdict.startswith("UNVERIFIED: ")
     assert "no connection" not in verdict
 
-
 def test_probe_runner_still_destroys_when_the_policy_is_wrong():
     api = FakeSprites(policy_read_back={"rules": []})
     outcome = probe_runner(
@@ -2056,12 +1940,10 @@ def test_probe_runner_still_destroys_when_the_policy_is_wrong():
     assert "exec" not in ops(api)
     assert api.live_names() == ()
 
-
 def test_runner_names_are_prefixed_and_unique():
     clock = FakeClock()
     assert runner_name(clock, lambda n: "ab" * n) == "cqa-rev-20261106-230000-ababab"
     assert runner_name(clock) != runner_name(clock)
-
 
 def test_an_event_runner_name_is_the_same_for_one_commit_and_differs_otherwise():
     sha = "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4"
@@ -2077,11 +1959,9 @@ def test_an_event_runner_name_is_the_same_for_one_commit_and_differs_otherwise()
     assert name not in others
     assert len(others) == 3
 
-
 def exec_timeouts(api):
     execs = [c for c in api.calls if c[0] == "exec"]
     return dict(zip((c[2] for c in execs), api.timeouts_seen, strict=True))
-
 
 def test_upload_exec_gets_the_dedicated_upload_budget_not_the_client_default():
     api = FakeSprites(rules=OK_RULES)
@@ -2090,13 +1970,11 @@ def test_upload_exec_gets_the_dedicated_upload_budget_not_the_client_default():
     assert timeout == UPLOAD_BUDGET_S
     assert timeout > 30.0
 
-
 def test_upload_exec_is_capped_by_the_remaining_review_deadline():
     api = FakeSprites(rules=OK_RULES)
     run(api, deadline_s=90.0)
     (timeout,) = [t for s, t in exec_timeouts(api).items() if "cat > " in s]
     assert 60.0 < timeout <= 90.0
-
 
 @pytest.mark.parametrize(
     "archive,limits,reason",
@@ -2140,7 +2018,6 @@ def test_an_archive_that_would_unpack_past_a_cap_is_refused_before_any_sprite(
     assert outcome.report.note == reason
     assert (api.calls, ledger.pending()) == ([], ())
 
-
 def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exists():
     api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
     too_big = b"x" * (10 * 1024 * 1024 + 1)
@@ -2161,13 +2038,11 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     events = [(e.phase, e.step, e.status) for e in telemetry.events]
     assert events == [("upload", "size check", "error")]
 
-
 def test_upload_does_not_wait_for_a_stdin_eof():
     api = FakeSprites(rules=OK_RULES)
     run(api)
     (script,) = [s for s in exec_timeouts(api) if "cat > " in s]
     assert f"head -c {len(SOURCE_TARBALL)} | {{ cat > " in script
-
 
 @dataclass
 class TruncatingExec(FakeSprites):
@@ -2184,7 +2059,6 @@ class TruncatingExec(FakeSprites):
             stdin = stdin[: self.keep]
         return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
-
 def test_the_truncating_fake_reproduces_the_live_truncation():
     """The fake the upload tests lean on really does shorten a whole-window
     body carried by one exec, the shape the old single-exec upload used."""
@@ -2194,7 +2068,6 @@ def test_the_truncating_fake_reproduces_the_live_truncation():
     raw = api.exec(NAME, exec_argv(script, 75_200), _pattern_bytes(75_200), 30.0)
     code, text = parse_exit(strip_start(decode_exec_output(raw)))
     assert (code, text) == (0, "68200")
-
 
 def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
     """`_upload` chunks a body under the truncation window's floor
@@ -2224,7 +2097,6 @@ def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
     assert sum("cat > " in s for s in uploads) == len(sizes)
     assert sum("cat >> " in s for s in uploads) == len(uploads) - len(sizes)
 
-
 def test_the_probe_uploads_cover_the_short_chunk_class():
     """#929's short chunk died at 1,372,696 of 1,408,000 bytes -- chunk 22
     of a 64,000-byte-chunked upload -- which the 75 KB and 200 KB payloads
@@ -2232,7 +2104,6 @@ def test_the_probe_uploads_cover_the_short_chunk_class():
     probe, on the fake, instead of in a live or paid review."""
     assert UPLOAD_CHECK_BYTES == (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
     assert max(UPLOAD_CHECK_BYTES) // UPLOAD_CHUNK_BYTES > 22
-
 
 def test_the_probe_uploads_the_truncation_window_payloads_whole():
     """The protocol probe carries the payload sizes the live exec truncated
@@ -2257,7 +2128,6 @@ def test_the_probe_uploads_the_truncation_window_payloads_whole():
     assert len(bodies) == expected_chunks
     assert all(len(b) <= UPLOAD_CHUNK_BYTES for b in bodies)
 
-
 def test_the_probe_fails_when_an_upload_body_is_truncated():
     """A transport that truncates what `_upload` sends is a probe failure
     naming the payload, not a completed probe."""
@@ -2267,7 +2137,6 @@ def test_the_probe_fails_when_an_upload_body_is_truncated():
     )
     assert outcome.upload_check.startswith("FAILED uploading 75200 bytes")
     assert "runner wrote 60000 of 64000 bytes" in outcome.upload_check
-
 
 def test_upload_transport_failure_names_the_size_and_still_destroys():
     class UploadTimesOut(FakeSprites):
@@ -2285,7 +2154,6 @@ def test_upload_transport_failure_names_the_size_and_still_destroys():
     assert "read operation timed out" in outcome.report.note
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
-
 def test_stdin_roundtrip_reports_a_short_read_as_a_mismatch():
     class ShortReads(FakeSprites):
         def _answer(self, script, stdin):
@@ -2299,7 +2167,6 @@ def test_stdin_roundtrip_reports_a_short_read_as_a_mismatch():
     assert outcome.stdin_check.startswith("MISMATCH: sent 3145728 bytes")
     assert "received 1048576" in outcome.stdin_check
     assert outcome.report.status is RunnerStatus.COMPLETED
-
 
 def test_stdin_roundtrip_transport_failure_is_reported_not_fatal_to_the_probe():
     class StdinTimesOut(FakeSprites):
@@ -2321,15 +2188,12 @@ def test_stdin_roundtrip_transport_failure_is_reported_not_fatal_to_the_probe():
     assert outcome.available == {"ruff": True, "shellcheck": True}
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
-
 def test_default_tools_are_limited_to_what_the_runner_image_is_known_to_have():
     from atlas_reviewer.runner import DEFAULT_TOOLS
 
     assert [t.binary for t in DEFAULT_TOOLS] == ["python3"]
 
-
 # --- lifecycle telemetry ----------------------------------------------------
-
 
 def run_traced(api, clock=None, deadline_s=600.0, tools=TOOLS):
     telemetry = Telemetry(clock or FakeClock())
@@ -2338,7 +2202,6 @@ def run_traced(api, clock=None, deadline_s=600.0, tools=TOOLS):
         deadline_s=deadline_s, clock=clock or FakeClock(), telemetry=telemetry,
     )  # fmt: skip
     return outcome, telemetry.events
-
 
 def test_every_lifecycle_phase_is_recorded_in_order():
     _, events = run_traced(FakeSprites(rules=OK_RULES))
@@ -2380,7 +2243,6 @@ def test_every_lifecycle_phase_is_recorded_in_order():
         "cleanup": "destroyed (verified absent)",
     }
 
-
 def test_each_exec_records_purpose_timeouts_bytes_frames_and_exit():
     _, events = run_traced(FakeSprites(rules=OK_RULES))
     execs = {e.step: e.fields for e in events if e.phase == "exec"}
@@ -2395,7 +2257,6 @@ def test_each_exec_records_purpose_timeouts_bytes_frames_and_exit():
     assert execs["source unpack"]["timeout_s"] == UNPACK_BUDGET_S
     assert execs["source unpack"]["bytes_sent"] == 0
     assert execs["ruff run"]["exit_status"] == 1
-
 
 def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout():
     """The second pilot's unwrapped 'The read operation timed out'."""
@@ -2426,7 +2287,6 @@ def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout():
     assert "upload" not in {e.phase for e in events}
     assert events[-1].fields["cleanup"] == "destroyed (verified absent)"
 
-
 def test_every_error_event_carries_its_label_and_elapsed_time():
     api = FakeSprites(rules=OK_RULES, fail_on={"create": BoundaryError("HTTP 503")})
     outcome, events = run_traced(api)
@@ -2436,8 +2296,253 @@ def test_every_error_event_carries_its_label_and_elapsed_time():
         "create / create sprite failed after 0.0s (0.0s into the run): HTTP 503"
     )
 
+# A transport failure on an upload chunk exec -- a 5xx, a reset, an SSL
+# read cut short -- is retried on the control schedule, and every retry
+# re-syncs the file to the last confirmed total from the file's own
+# bytes before it re-appends: the retry checks what the Sprite already
+# received first. A refusal, a stall or a socket timeout is not retried.
 
-def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
+def _chunk_failure(times: int, land_first: bool = False):
+    """A fake whose first `times` upload-chunk execs fail as the live
+    transport does. With `land_first`, the failed attempt's append lands
+    whole before the failure -- a response lost after the write, the
+    shape a gateway timeout produces -- so the retry must undo it."""
+
+    class _LostChunk(FakeSprites):
+        left = times
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if ("cat >" in script or "cat >>" in script) and _LostChunk.left > 0:
+                _LostChunk.left -= 1
+                # FakeSprites.exec records the call itself; with
+                # `land_first` it also appends the whole chunk before the
+                # failure -- the response lost after the write.
+                if land_first:
+                    FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    return _LostChunk
+
+def test_a_lost_chunk_exec_is_retried_and_the_file_lands_whole(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    outcome, events = run_traced(_Capture(rules=OK_RULES))
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
+    retried = [e for e in events if (e.phase, e.step) == ("upload", "chunk retried")]
+    assert len(retried) == 1
+    assert retried[0].fields["reason"] == "transport"
+    assert retried[0].fields["attempt"] == 1
+    assert retried[0].fields["http_status"] == 500
+    assert retried[0].fields["request_id"] == "01ABC"
+
+def test_a_chunk_whose_append_landed_before_the_response_was_lost_lands_whole(
+    monkeypatch,
+):
+    """The gateway-timeout shape: the append completed server-side and
+    the response never arrived. The settle reads find the file holding
+    exactly the whole chunk's total -- a `cat >>` that wrote every byte
+    has finished -- so the file is already correct and nothing is sent
+    again over it."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1, land_first=True)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    api = _Capture(rules=OK_RULES)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
+    # The received-whole verdict is on the record, and the chunk was
+    # sent exactly once -- no re-append over a finished writer.
+    received = [e for e in events if e.step == "chunk received whole"]
+    assert len(received) == 1
+    assert received[0].fields["runner_wrote"] == len(SOURCE_TARBALL)
+    chunk_sends = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_sends) == 1
+
+def _partial_chunk(fraction: float, extra_on_second_read: int = 0):
+    """A fake whose first chunk exec appends only `fraction` of the chunk
+    and then raises -- the writer the settle gate exists to catch. The
+    received-size reads answer the file's size; with
+    `extra_on_second_read`, the second read sees the file grow past the
+    whole chunk's total."""
+
+    class _Partial(FakeSprites):
+        reads = 0
+        failed = False
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            sprite = None
+            if ("cat >" in script or "cat >>" in script) and not _Partial.failed:
+                _Partial.failed = True
+                sprite = self._get(name)
+                target = script.split("cat ", 2)[1].split(" ", 1)[1].split(" &&")[0]
+                landed = (
+                    sprite.files.get(target, b"") + stdin[: int(len(stdin) * fraction)]
+                )
+                sprite.files[target] = landed
+                self._record("exec", name, script)
+                raise _exec_500()
+            if "cat" not in script and "wc -c <" in script:
+                _Partial.reads += 1
+                if _Partial.reads == 2 and extra_on_second_read:
+                    sprite = self._get(name)
+                    target = script.split("wc -c < ", 1)[1].rstrip("\n}").strip()
+                    sprite.files[target] = (
+                        sprite.files.get(target, b"") + b"x" * extra_on_second_read
+                    )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    return _Partial
+
+def test_a_chunk_whose_append_may_still_be_running_is_not_retried(monkeypatch):
+    """A gateway 5xx is the gateway giving up on an origin that may still
+    be executing the append: nothing in the Sprites API documents that a
+    5xx means the command has stopped. When the settle's two reads agree
+    on a size that is neither the confirmed prefix nor the whole chunk's
+    total, the upload fails closed with that named -- no re-send races
+    the writer, and no retry trusts a total a live writer may still be
+    changing."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_partial_chunk(0.5)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    api = _Capture(rules=OK_RULES)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "may still be running" in outcome.report.note
+    retried = [e for e in events if e.step == "chunk retried"]
+    assert retried == []
+    chunk_sends = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_sends) == 1
+    # The partial write is left exactly as the failed attempt left it.
+    assert captured[SOURCE_ARCHIVE] != SOURCE_TARBALL
+
+def test_a_chunk_whose_writer_grows_the_file_between_the_reads_is_not_retried(
+    monkeypatch,
+):
+    """Growth between the settle's two reads is a writer still running:
+    the upload fails closed whatever the size reads, and no retry's
+    count is taken from a file that is changing."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _partial_chunk(0.5, extra_on_second_read=16)(rules=OK_RULES)
+    outcome, _ = run_traced(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "may still be running" in outcome.report.note
+
+def test_a_lost_chunk_exec_that_never_recovers_fails_the_upload(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _chunk_failure(10**9)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "upload" in outcome.report.note
+    assert api.live_names() == ()
+
+def test_a_refusal_on_a_chunk_exec_is_attempted_once():
+    class _RefusedChunk(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if "cat >" in script or "cat >>" in script:
+                self._record("exec", name, script)
+                raise RefusedError("Sprites HTTP 403 for POST")
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _RefusedChunk(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+def test_a_stall_on_a_chunk_exec_is_not_retried(monkeypatch):
+    """The exec may still be running server-side; re-sending over it
+    could double the append."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class _StalledChunk(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if "cat >" in script or "cat >>" in script:
+                self._record("exec", name, script)
+                raise StreamTimeoutError(
+                    "exec: response incomplete after 0 byte(s) within 30s",
+                    b"",
+                    first_byte=False,
+                )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _StalledChunk(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+def test_a_lost_chunk_retry_that_runs_out_of_deadline_starts_no_resend():
+    clock = FakeClock()
+
+    class _LostChunk(_chunk_failure(10**9)):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if ("cat >" in argv[-1] or "cat >>" in argv[-1]) and self.left > 0:
+                self.left -= 1
+                self._record("exec", name, argv[-1])
+                clock.advance(timeout_s)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _LostChunk(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+def test_a_lost_setup_file_upload_is_retried_and_the_file_lands_whole(monkeypatch):
+    """The incident's own shape: the requirements upload's exec answers
+    500 on a fresh Sprite, the retry re-syncs and lands the file, and the
+    setup command that reads it runs."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    from atlas_reviewer.runner import NEUTRAL_DIR, SetupSpec, run_session
+
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    spec = SetupSpec(
+        commands=(("cat", "requirements.txt"),),
+        files={"requirements.txt": b"ruff==0.17.6\n"},
+    )
+    rules = (*OK_RULES, ExecRule("cat requirements.txt", "ruff==0.17.6\n", 0))
+    report = run_session(
+        _Capture(rules=rules),
+        MemoryLedger(),
+        lambda session: "setup ran",
+        name=NAME,
+        deadline_s=60.0,
+        clock=FakeClock(),
+        setup=spec,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert captured[f"{NEUTRAL_DIR}-{NAME}/requirements.txt"] == b"ruff==0.17.6\n"
+
     class ShortWrite(FakeSprites):
         """The transport delivers less than the script asked `head -c` for,
         so the file the runner wrote is short however the script counts."""
@@ -2462,7 +2567,6 @@ def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
     appends = [c for c in api.calls if c[0] == "exec" and "cat " in c[2]]
     assert len(appends) == 1 + UPLOAD_CHUNK_RETRIES
     assert "tar -xzf" not in " ".join(c[-1] for c in api.calls)
-
 
 def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
     """Issue #913: a chunk the exec channel delivered short with exit 0 is
@@ -2493,11 +2597,11 @@ def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
         "chunk": 1,
         "of": 1,
         "attempt": 1,
+        "reason": "short write",
         "runner_wrote": 5,
         "expected": len(SOURCE_TARBALL),
     }
     assert retried.status == "error"
-
 
 def test_a_short_mid_chunk_resyncs_from_the_confirmed_total():
     """A short append past the first chunk is re-sent after the file is
@@ -2540,7 +2644,6 @@ def test_a_short_mid_chunk_resyncs_from_the_confirmed_total():
     assert retried.fields["runner_wrote"] == UPLOAD_CHUNK_BYTES + 2000
     assert retried.fields["expected"] == UPLOAD_CHUNK_BYTES * 2
 
-
 def test_the_probe_recovers_a_truncated_upload_payload():
     """The protocol probe's upload payloads survive a one-off truncation
     through the same bounded retry, so the probe stays the place a
@@ -2564,7 +2667,6 @@ def test_the_probe_recovers_a_truncated_upload_payload():
         "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
     )
     assert outcome.report.status is RunnerStatus.COMPLETED
-
 
 def test_probes_run_concurrently_and_every_sprite_is_destroyed():
     """Issue #913's probe requirement: several Sprites in flight at once,
@@ -2594,7 +2696,6 @@ def test_probes_run_concurrently_and_every_sprite_is_destroyed():
     assert sorted(met) == [0, 1, 2]
     assert api.live_names() == ()
 
-
 def test_a_failed_concurrent_probe_still_destroys_the_survivors():
     """A create one concurrent probe was refused is fatal to the probe
     command -- it raises out after every thread has joined -- and the
@@ -2621,7 +2722,6 @@ def test_a_failed_concurrent_probe_still_destroys_the_survivors():
         )  # fmt: skip
     assert api.live_names() == ()
 
-
 def test_a_concurrent_probe_thread_crash_is_raised_after_every_destroy():
     class Crashes(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
@@ -2637,7 +2737,6 @@ def test_a_concurrent_probe_thread_crash_is_raised_after_every_destroy():
             api, MemoryLedger(), TOOLS, names=names, deadline_s=60, clock=clock
         )
     assert api.live_names() == ()
-
 
 def test_destroy_attempts_and_verification_are_recorded_when_delete_fails():
     api = FakeSprites(rules=OK_RULES, fail_on={"delete": BoundaryError("HTTP 500")})
@@ -2657,7 +2756,6 @@ def test_destroy_attempts_and_verification_are_recorded_when_delete_fails():
         ),
     }
 
-
 def test_a_deadline_stop_is_recorded():
     clock = FakeClock()
     api = FakeSprites(rules=(CallbackRule("tar -xzf", lambda: clock.advance(100)),))
@@ -2667,11 +2765,9 @@ def test_a_deadline_stop_is_recorded():
         (e.phase, e.step, e.status) for e in events
     ]
 
-
 def test_frames_seen_counts_stream_id_bytes():
     assert frames_seen(b"\x01hello\n\x03\x00") == "0x00:1,0x01:1,0x03:1"
     assert frames_seen(b"plain") == "none"
-
 
 def test_the_trivial_tool_runs_through_the_review_sequence():
     api = FakeSprites(rules=(ExecRule("tar -xzf", "", 0), ExecRule("echo posix-sh", "posix-sh", 0), ExecRule("find .", "12", 0)))  # fmt: skip
@@ -2684,7 +2780,6 @@ def test_the_trivial_tool_runs_through_the_review_sequence():
         "source-file-count version", "source-file-count run",
     ]  # fmt: skip
 
-
 def test_stdin_roundtrip_reports_a_nonzero_exit_as_a_failure():
     class WcFails(FakeSprites):
         def _answer(self, script, stdin):
@@ -2696,7 +2791,6 @@ def test_stdin_roundtrip_reports_a_nonzero_exit_as_a_failure():
         WcFails(), MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
     )
     assert outcome.stdin_check.startswith("FAILED sending 3145728 bytes: exit 1")
-
 
 # --- one exec shape, and failing fast on silence (D28) ----------------------
 
@@ -2711,7 +2805,6 @@ PY_RULES = (
     ExecRule("-I --version", "Python 3.13.7", 0),
     ExecRule("compileall", "", 0),
 )
-
 
 def test_exec_argv_gives_every_command_exactly_its_stdin_then_eof():
     env = ("/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8")
@@ -2731,7 +2824,6 @@ def test_exec_argv_gives_every_command_exactly_its_stdin_then_eof():
     assert strip_start(f"{START_MARKER}\nout\n") == "out\n"
     assert strip_start("no marker") == "no marker"
 
-
 def test_every_exec_of_a_review_uses_the_one_wrapper():
     api = FakeSprites(
         rules=(
@@ -2746,11 +2838,9 @@ def test_every_exec_of_a_review_uses_the_one_wrapper():
     for argv, stdin in zip(api.argv_seen, api.stdin_seen, strict=True):
         assert argv == exec_argv(_inner(argv[-1]), len(stdin))
 
-
 def _inner(script):
     body = script.split("{ ", 1)[1]
     return body.rsplit("\n}", 1)[0]
-
 
 def test_only_commands_without_input_get_the_first_frame_window():
     api = FakeSprites(rules=PY_RULES)
@@ -2762,12 +2852,10 @@ def test_only_commands_without_input_get_the_first_frame_window():
     run(api := FakeSprites(rules=PY_RULES), tools=(COMPILEALL,), deadline_s=600.0)
     assert set(api.first_bytes_seen) - {None} == {FIRST_FRAME_BUDGET_S}
 
-
 def test_the_first_frame_window_never_exceeds_the_exec_budget():
     api = FakeSprites(rules=PY_RULES)
     run(api, tools=(COMPILEALL,), deadline_s=12.0)
     assert api.first_bytes_seen[0] == 12.0
-
 
 class _SilentVersion(FakeSprites):
     """The failure behind D28: `python3 --version` sends nothing back."""
@@ -2786,7 +2874,6 @@ class _SilentVersion(FakeSprites):
                 first_byte=True,
             )
         return super().exec(name, argv, stdin, timeout_s, first_byte_s)
-
 
 def test_a_silent_tool_exec_fails_fast_with_a_stage_aware_label():
     clock = FakeClock()
@@ -2808,7 +2895,6 @@ def test_a_silent_tool_exec_fails_fast_with_a_stage_aware_label():
     assert failed.fields["timeout_s"] == 135.0
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
-
 def test_a_stalled_exec_reports_the_bytes_and_frames_that_did_arrive():
     class Stalls(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
@@ -2826,7 +2912,6 @@ def test_a_stalled_exec_reports_the_bytes_and_frames_that_did_arrive():
         "(frames 0x01:1), last output '__ATLAS_START__ tar:' (POST x: "
     )
 
-
 def test_the_tool_check_reports_where_each_binary_resolves():
     _, events = run_traced(FakeSprites(rules=PY_RULES), tools=(COMPILEALL,))
     availability = next(e for e in events if e.step == "availability")
@@ -2836,7 +2921,6 @@ def test_the_tool_check_reports_where_each_binary_resolves():
     }
     assert 'p=$(command -v "$b"' in probe_script(("python3",))
     assert 'readlink -f "$p"' in probe_script(("python3",))
-
 
 def test_resolved_paths_are_parsed_only_from_well_formed_probe_lines():
     text = (
@@ -2848,9 +2932,7 @@ def test_resolved_paths_are_parsed_only_from_well_formed_probe_lines():
         "python3": "/home/sprite/.shims/python3 -> /usr/bin/mise"
     }
 
-
 _CREDENTIAL = "opaque-credential-" + fake_token("", 24)
-
 
 def _scrubbers():
     """The default (secret patterns) and a controller-bound redactor whose
@@ -2863,7 +2945,6 @@ def _scrubbers():
             id="controller credential",
         ),
     ]
-
 
 def _leaky_review(secret, scrub, rules=(), failed_checks=()):
     class Leaky(FakeSprites):
@@ -2884,7 +2965,6 @@ def _leaky_review(secret, scrub, rules=(), failed_checks=()):
         name=NAME, deadline_s=60.0, clock=clock,
         telemetry=None if scrub is None else Telemetry(clock, scrub=scrub),
     )  # fmt: skip
-
 
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
 def test_returned_tool_and_diagnostic_text_is_scrubbed(secret, scrub):
@@ -2912,7 +2992,6 @@ def test_returned_tool_and_diagnostic_text_is_scrubbed(secret, scrub):
     assert all("[REDACTED" in text for text in (ruff.version, shellcheck.detail))
     assert any("[REDACTED" in d.detail for d in outcome.diagnostics)
 
-
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
 def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(secret, scrub):
     outcome = _leaky_review(
@@ -2924,7 +3003,6 @@ def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(secret, scrub):
     details = [r.detail for r in outcome.results if isinstance(r, ToolAbsent)]
     assert len(details) == 3
     assert all(secret not in d and "[REDACTED" in d for d in details), details
-
 
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
 def test_returned_probe_checks_are_scrubbed(secret, scrub):
@@ -2942,7 +3020,6 @@ def test_returned_probe_checks_are_scrubbed(secret, scrub):
     for text in (outcome.stdin_check, outcome.egress_check):
         assert secret not in text and "[REDACTED" in text, text
 
-
 def test_each_failed_delete_attempt_is_labelled_with_its_own_attempt():
     api = FakeSprites(rules=OK_RULES, fail_on={"delete": BoundaryError("HTTP 500")})
     outcome, events = run_traced(api)
@@ -2952,7 +3029,6 @@ def test_each_failed_delete_attempt_is_labelled_with_its_own_attempt():
         f"destroy / {e.step}" for e in deletes
     ]
     assert {e.step for e in deletes} == {"delete attempt 1", "delete attempt 2"}
-
 
 class _SlowDeletes(FakeSprites):
     """Each delete takes 70 fake seconds; records when each cleanup call
@@ -2973,7 +3049,6 @@ class _SlowDeletes(FakeSprites):
         self.cleanup_starts.append(self.clock.monotonic())
         return super().exists(name)
 
-
 @pytest.mark.parametrize("fails", [True, False], ids=["failing", "succeeding"])
 def test_no_cleanup_call_starts_after_the_cleanup_budget(fails):
     clock = FakeClock()
@@ -2991,7 +3066,6 @@ def test_no_cleanup_call_starts_after_the_cleanup_budget(fails):
     assert ("destroy", "cleanup budget spent") in [
         (e.phase, e.step) for e in telemetry.events
     ]
-
 
 def test_the_final_destroy_stops_waiting_for_a_hung_watchdog_destroy():
     """The watchdog's delete hangs past the cleanup budget while holding
