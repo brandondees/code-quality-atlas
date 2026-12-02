@@ -7420,3 +7420,46 @@ the chunk-count arithmetic the reviews caught in the probe's prose is
 gone: the comments, help text and README name `UPLOAD_CHUNK_BYTES` and
 the 64,000-byte exec instead of per-payload chunk tallies, and the
 deadline test asserts the parser's own default rather than a constant.
+
+## 2026-12-02 — the per-repo toolchain archive: the baked stand-in for the per-repo image (#819)
+
+The Sprites API still has no custom base-image parameter and no
+create-from-checkpoint (OpenAPI 0.1.12, re-checked Dec 1), so Brandon's
+per-repo image direction (Dec 1) ships as the archive stand-in his Dec 2
+2:41 AM CT approval described. `atlas_reviewer/toolchain.py` holds the
+model: the setup spec's **identity** — a sha256 over the
+`review_setup_commands:` commands and the `review_setup_files:` files'
+exact bytes — the gzip tar packer and manifest, the boundary parse that
+refuses anything unreadable, over cap, outside its single top-level
+directory, or carrying a stale or malformed manifest, and the typed
+decision (baked / fallback / none). `bake-toolchain` is the trusted
+host's offline entrypoint: it scaffolds a venv named `atlas-toolchain`,
+writes the declared files beside it, runs the spec's commands with
+`{python}` bound to the venv's own interpreter so the installs land
+inside the payload, and packs the tree under the identity-hashed name.
+The runner's provisioning gains the archive path: a matching archive is
+uploaded over the chunked exec-stdin path and extracted into the toolchain
+root **before** the deny-all flip — the review runner never needs egress
+at all — then the flip, its read-back, the memory cap and the behavioral
+egress proof run exactly as the setup path's do, and the extracted venv's
+interpreter joins the staging probe's pytest candidates as a literal
+controller-named path, so `run_tests`, `mutate` and the sweep find the
+toolchain's pytest. The fallbacks split by what they have to fall back
+to: no archive configured runs the per-lens setup-then-deny path exactly
+as before, silently; an archive whose identity does not match this
+review's default-branch spec, or one that is unreadable or over its cap,
+runs it with the reason named and no archive content echoed; an archive
+configured against a repo that declares no spec runs no setup phase at
+all, named. The extract's verdict also carries the guest's own
+`readlink -f` answer for the payload's interpreter, held against the
+manifest's recorded base interpreter — the identity hash covers the
+spec, not the host the bake ran on, and this check covers the host: a
+mismatch falls back to the declared setup phase while egress is still
+available, named, and fails closed with no declared setup. An extract
+that fails or finishes without its verdicts fails the run closed and
+destroys the runner. The checkpoint sharing design stays retired; it
+returns as a new decision when the API can clone a Sprite, not as a
+revert. All slices are offline (fakes, the local runner, a real venv
+bake on the test host); the live checks — a fresh review of this repo
+whose `run_tests`/`mutate` return real results from the archive with
+egress denied throughout — are the parent's, run after merge.
