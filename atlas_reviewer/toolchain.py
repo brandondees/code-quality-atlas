@@ -29,8 +29,9 @@ produced -- for a venv bake, the interpreter tree the staging probe's
 literal candidate names. The parse (`archive_manifest`) is the boundary:
 the archive's bytes are outside data until it passes, and it holds the
 same fail-closed standards the source tarball's does (`source_archive.
-measure` -- ustar-only headers, parent-directories-first paths, no
-traversal), plus the manifest's own checks.
+measure` -- strict headers both readers read the same way, ustar and the
+pax subset of path, linkpath and mtime, parent-directories-first paths,
+no traversal), plus the manifest's own checks.
 
 **No secrets.** The archive holds installed dependencies and nothing
 else: it is default-branch-derived content, the same trust level the
