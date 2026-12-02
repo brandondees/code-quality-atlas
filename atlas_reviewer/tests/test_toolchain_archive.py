@@ -58,7 +58,7 @@ def _archive(
     tmp_path: Path, identity: str = IDENTITY, symlink: str | None = None
 ) -> bytes:
     tree = _tree(tmp_path, {"bin/pytest": b"#!/bin/sh\n"}, symlink=symlink)
-    return pack_archive(tree, identity)
+    return pack_archive(tree, identity, base_interpreter="/usr/bin/python3")
 
 
 # ------------------------------------------------------------ the identity
@@ -118,7 +118,13 @@ def test_the_packed_archive_carries_the_payload_and_the_manifest(tmp_path):
         manifest = json.load(tf.extractfile(f"{TOOLCHAIN_DIR}/manifest.json"))
         payload = tf.extractfile(f"{TOOLCHAIN_DIR}/bin/pytest").read()
         link = tf.getmember(f"{TOOLCHAIN_DIR}/bin/python3")
-    assert manifest == {"format": 1, "spec_sha256": IDENTITY}
+    assert manifest == {
+        "format": 1,
+        "spec_sha256": IDENTITY,
+        "base_interpreter": "/usr/bin/python3",
+        "venv_path": manifest["venv_path"],
+    }
+    assert manifest["venv_path"].startswith("/")
     assert payload == b"#!/bin/sh\n"
     assert link.issym() and link.linkname == "/usr/bin/python3"
 
@@ -138,7 +144,7 @@ def test_a_path_over_the_ustar_bound_still_packs_and_parses(tmp_path):
         ["site-packages", *(f"directory-{n:02d}" for n in range(40)), "module.py"]
     )
     tree = _tree(tmp_path, {long_name: b"x\n"})
-    data = pack_archive(tree, IDENTITY)
+    data = pack_archive(tree, IDENTITY, base_interpreter="/usr/bin/python3")
     assert archive_manifest(data).identity == IDENTITY
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         assert f"{TOOLCHAIN_DIR}/{long_name}" in tf.getnames()
@@ -160,21 +166,23 @@ def test_a_truncated_archive_is_refused(tmp_path):
 
 def test_an_archive_over_the_byte_cap_is_refused(tmp_path):
     tree = _tree(tmp_path, {"big.bin": b"\0" * 1024})
-    data = pack_archive(tree, IDENTITY)
+    data = pack_archive(tree, IDENTITY, base_interpreter="/usr/bin/python3")
     with pytest.raises(BoundaryError, match="over the"):
         archive_manifest(data, max_bytes=16)
 
 
 def test_an_archive_unpacking_past_its_limits_is_refused(tmp_path):
     tree = _tree(tmp_path, {"big.bin": b"\0" * 1024})
-    data = pack_archive(tree, IDENTITY)
+    data = pack_archive(tree, IDENTITY, base_interpreter="/usr/bin/python3")
     with pytest.raises(BoundaryError, match="over"):
         archive_manifest(data, limits=UnpackLimits(max_bytes=16))
 
 
 def test_an_archive_without_the_manifest_is_refused(tmp_path):
     tree = _tree(tmp_path, {"bin/pytest": b"#!/bin/sh\n"})
-    data = pack_archive(tree, IDENTITY, manifest=False)
+    data = pack_archive(
+        tree, IDENTITY, manifest=False, base_interpreter="/usr/bin/python3"
+    )
     with pytest.raises(BoundaryError, match="manifest"):
         archive_manifest(data)
 
@@ -185,7 +193,11 @@ def test_a_manifest_of_an_unknown_format_is_refused(tmp_path):
         json.dumps({"format": 99, "spec_sha256": IDENTITY})
     )
     with pytest.raises(BoundaryError, match="format"):
-        archive_manifest(pack_archive(tree, IDENTITY, manifest=False))
+        archive_manifest(
+            pack_archive(
+                tree, IDENTITY, manifest=False, base_interpreter="/usr/bin/python3"
+            )
+        )
 
 
 def test_a_manifest_whose_identity_is_not_hex_is_refused(tmp_path):
@@ -194,12 +206,18 @@ def test_a_manifest_whose_identity_is_not_hex_is_refused(tmp_path):
         json.dumps({"format": 1, "spec_sha256": "nothex"})
     )
     with pytest.raises(BoundaryError, match="identity"):
-        archive_manifest(pack_archive(tree, IDENTITY, manifest=False))
+        archive_manifest(
+            pack_archive(
+                tree, IDENTITY, manifest=False, base_interpreter="/usr/bin/python3"
+            )
+        )
 
 
 def test_an_archive_whose_members_escape_the_top_directory_is_refused(tmp_path):
     tree = _tree(tmp_path, {"bin/pytest": b"#!/bin/sh\n"})
-    data = pack_archive(tree, IDENTITY, manifest=False)
+    data = pack_archive(
+        tree, IDENTITY, manifest=False, base_interpreter="/usr/bin/python3"
+    )
     # Rebuild the same tar with one member outside the top directory: the
     # extract's `--strip-components=1` would land such a member wherever
     # the controller's extract root points, so the parse refuses it.
@@ -281,7 +299,7 @@ def test_the_fallback_note_names_no_archive_content():
 
 
 def test_the_boundary_shape_round_trips():
-    manifest = ArchiveManifest(IDENTITY)
+    manifest = ArchiveManifest(IDENTITY, "/usr/bin/python3", "/bake/atlas-toolchain")
     assert manifest.identity == IDENTITY
 
 
@@ -293,7 +311,7 @@ def test_a_directory_symlink_is_packed_as_a_symlink(tmp_path):
     directory check follows links, so the symlink test comes first."""
     tree = _tree(tmp_path, {"lib/real.py": b"x\n"})
     (tree / "lib64").symlink_to("lib")
-    data = pack_archive(tree, IDENTITY)
+    data = pack_archive(tree, IDENTITY, base_interpreter="/usr/bin/python3")
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         member = tf.getmember(f"{TOOLCHAIN_DIR}/lib64")
     assert member.issym()
@@ -306,7 +324,7 @@ def test_a_relative_link_target_escaping_the_top_directory_is_refused_at_pack(
     tree = _tree(tmp_path, {"lib/real.py": b"x\n"})
     (tree / "escape").symlink_to("../../etc")
     with pytest.raises(BoundaryError, match="escapes"):
-        pack_archive(tree, IDENTITY)
+        pack_archive(tree, IDENTITY, base_interpreter="/usr/bin/python3")
 
 
 def test_the_boundary_refuses_an_escaping_relative_link_target(tmp_path):
@@ -344,7 +362,11 @@ def test_an_absolute_link_target_is_carried(tmp_path):
 def test_an_executable_file_keeps_its_mode(tmp_path):
     tree = _tree(tmp_path, {"bin/pytest": b"#!/bin/sh\n"})
     (tree / "bin" / "pytest").chmod(0o755)
-    with tarfile.open(fileobj=io.BytesIO(pack_archive(tree, IDENTITY))) as tf:
+    with tarfile.open(
+        fileobj=io.BytesIO(
+            pack_archive(tree, IDENTITY, base_interpreter="/usr/bin/python3")
+        )
+    ) as tf:
         assert tf.getmember(f"{TOOLCHAIN_DIR}/bin/pytest").mode & 0o111
 
 
@@ -360,7 +382,11 @@ def test_a_manifest_of_the_right_length_but_not_hex_is_refused(tmp_path):
         json.dumps({"format": 1, "spec_sha256": "g" * 64})
     )
     with pytest.raises(BoundaryError, match="identity"):
-        archive_manifest(pack_archive(tree, IDENTITY, manifest=False))
+        archive_manifest(
+            pack_archive(
+                tree, IDENTITY, manifest=False, base_interpreter="/usr/bin/python3"
+            )
+        )
 
 
 def test_an_over_bound_manifest_is_refused(tmp_path):
@@ -373,7 +399,11 @@ def test_an_over_bound_manifest_is_refused(tmp_path):
         },
     )
     with pytest.raises(BoundaryError, match="read bound"):
-        archive_manifest(pack_archive(tree, IDENTITY, manifest=False))
+        archive_manifest(
+            pack_archive(
+                tree, IDENTITY, manifest=False, base_interpreter="/usr/bin/python3"
+            )
+        )
 
 
 def test_a_manifest_member_that_is_a_dangling_link_is_a_refusal(tmp_path):
@@ -392,3 +422,46 @@ def test_a_manifest_member_that_is_a_dangling_link_is_a_refusal(tmp_path):
         tf.addfile(link)
     with pytest.raises(BoundaryError, match="not a readable toolchain archive"):
         archive_manifest(buf.getvalue())
+
+
+# ------------------------------------------------- the bake-contract fields
+
+
+def test_an_archive_without_the_bake_contract_fields_is_refused(tmp_path):
+    """The manifest records what the payload's interpreter depends on:
+    the base interpreter the venv was built from, and the bake path the
+    venv tree lived at. Neither is optional -- an archive that cannot say
+    what its python stands on is refused, not guessed about."""
+    tree = _tree(tmp_path, {})
+    data = pack_archive(tree, IDENTITY, base_interpreter=None)
+    with pytest.raises(BoundaryError, match="base_interpreter"):
+        archive_manifest(data)
+
+
+def test_a_non_absolute_base_interpreter_is_refused(tmp_path):
+    tree = _tree(tmp_path, {})
+    data = pack_archive(tree, IDENTITY, base_interpreter="relative/python3")
+    with pytest.raises(BoundaryError, match="base_interpreter"):
+        archive_manifest(data)
+
+
+def test_a_non_absolute_venv_path_is_refused(tmp_path):
+    tree = _tree(tmp_path, {})
+    data = pack_archive(
+        tree, IDENTITY, base_interpreter="/usr/bin/python3", venv_path="atlas-toolchain"
+    )
+    with pytest.raises(BoundaryError, match="venv_path"):
+        archive_manifest(data)
+
+
+def test_the_bake_contract_fields_read_back(tmp_path):
+    tree = _tree(tmp_path, {})
+    data = pack_archive(
+        tree,
+        IDENTITY,
+        base_interpreter="/usr/bin/python3.12",
+        venv_path="/bake/atlas-toolchain",
+    )
+    manifest = archive_manifest(data)
+    assert manifest.base_interpreter == "/usr/bin/python3.12"
+    assert manifest.venv_path == "/bake/atlas-toolchain"

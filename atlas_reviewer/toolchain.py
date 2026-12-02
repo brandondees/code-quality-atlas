@@ -75,6 +75,8 @@ TOOLCHAIN_ARCHIVE_MAX_BYTES = 48 * 1024 * 1024
 TOOLCHAIN_UNPACK = UnpackLimits(max_bytes=1024 * 1024 * 1024)
 # How much of the manifest the parse reads: the manifest is two fields.
 MANIFEST_MAX_BYTES = 64 * 1024
+# One manifest path field's bound.
+_MANIFEST_PATH_CHARS = 512
 
 
 @dataclass(frozen=True)
@@ -117,18 +119,33 @@ def archive_file_name(identity: str) -> str:
     return f"{TOOLCHAIN_DIR}-{identity[:12]}.tar.gz"
 
 
-def pack_archive(tree: Path, identity: str, *, manifest: bool = True) -> bytes:
+def pack_archive(
+    tree: Path,
+    identity: str,
+    *,
+    base_interpreter: str,
+    venv_path: str | None = None,
+    manifest: bool = True,
+) -> bytes:
     """The bake's packer: the toolchain tree at `tree` as one gzip tar
     under the single top-level directory, with the manifest member written
-    first from `identity`. Every directory is an entry listed before what
-    is in it, the shape `measure` and the guest's tar both read the same
-    way; pax extended headers carry the names a venv tree can hold that
-    the ustar header's ceiling cannot, and `measure` reads exactly those
-    keys back. The tree itself is only read, never written. Files keep
-    their own modes, so the bake's executables stay executable in the
-    guest. `manifest=False` exists for the parse's own tests -- it builds
-    the malformed archives the boundary must refuse; the bake itself
-    never omits the manifest."""
+    first from `identity`. `base_interpreter` is the absolute path of the
+    interpreter the venv was built from -- the payload's `bin/python3`
+    resolves through it, so the manifest records the machine the archive
+    is known to work on; `venv_path` is the absolute path the tree was
+    baked at, recorded because a venv's console scripts embed it (the
+    execution tools never run those scripts -- they run `<root>/bin/
+    python3 -m` -- so relocatability is bounded to what the staging
+    probe checks, and the manifest names both facts). Every directory is
+    an entry listed before what is in it, the shape `measure` and the
+    guest's tar both read the same way; pax extended headers carry the
+    names a venv tree can hold that the ustar header's ceiling cannot,
+    and `measure` reads exactly those keys back. The tree itself is only
+    read, never written. Files keep their own modes, so the bake's
+    executables stay executable in the guest. `manifest=False` exists for
+    the parse's own tests -- it builds the malformed archives the
+    boundary must refuse; the bake itself never omits the manifest."""
+    resolved_venv = venv_path if venv_path is not None else str(tree)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
         _add_dir(tf, TOOLCHAIN_DIR)
@@ -137,7 +154,12 @@ def pack_archive(tree: Path, identity: str, *, manifest: bool = True) -> bytes:
                 tf,
                 MANIFEST_MEMBER,
                 json.dumps(
-                    {"format": TOOLCHAIN_FORMAT, "spec_sha256": identity},
+                    {
+                        "format": TOOLCHAIN_FORMAT,
+                        "spec_sha256": identity,
+                        "base_interpreter": base_interpreter,
+                        "venv_path": resolved_venv,
+                    },
                     sort_keys=True,
                 ).encode("utf-8"),
             )
@@ -228,11 +250,15 @@ def link_escapes_top_directory(name: str, target: str) -> bool:
 @dataclass(frozen=True)
 class ArchiveManifest:
     """What the boundary parse read out of the archive: the setup-spec
-    identity the bake recorded. The payload's meaning is the bake's and
-    the provision path's contract; the manifest is what lets a review
-    refuse a stale one."""
+    identity the bake recorded, the base interpreter the payload's venv
+    was built from, and the absolute path the venv was baked at. The
+    payload's meaning is the bake's and the provision path's contract;
+    the manifest is what lets a review refuse a stale one and name the
+    interpreter assumption the guest must satisfy."""
 
     identity: str
+    base_interpreter: str
+    venv_path: str
 
 
 def archive_manifest(
@@ -336,7 +362,28 @@ def archive_manifest(
             f"toolchain archive's manifest carries no {IDENTITY_CHARS}-hex "
             "spec_sha256 identity"
         )
-    return ArchiveManifest(identity)
+    base = _manifest_path(manifest, "base_interpreter")
+    venv = _manifest_path(manifest, "venv_path")
+    return ArchiveManifest(identity, base, venv)
+
+
+def _manifest_path(manifest: dict[str, object], field: str) -> str:
+    """One of the manifest's absolute-path fields, validated at the
+    boundary: present, a string, absolute, bounded, and free of control
+    characters -- the value rides telemetry lines and a guest contract an
+    operator reads, and it is what the payload's interpreter is known to
+    stand on."""
+    value = manifest.get(field)
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or len(value) > _MANIFEST_PATH_CHARS
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+    ):
+        raise BoundaryError(
+            f"toolchain archive's manifest carries no absolute {field} path"
+        )
+    return value
 
 
 BAKED: Final = "baked"
