@@ -73,7 +73,9 @@ def _archive(tmp_path: Path, identity: str = IDENTITY) -> ToolchainArchive:
     tree.mkdir(exist_ok=True)
     (tree / "bin").mkdir(exist_ok=True)
     (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
-    (tree / "bin" / "python3").symlink_to("/usr/bin/python3")
+    python_link = tree / "bin" / "python3"
+    if not python_link.is_symlink():
+        python_link.symlink_to("/usr/bin/python3")
     data = pack_archive(tree, identity, base_interpreter=BAKE_BASE)
     return ToolchainArchive(
         archive_file_name(identity), identity, data, BAKE_BASE, str(tree)
@@ -114,7 +116,10 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     assert api.policy_deny_at_exec[:2] == [False, False]
     assert all(api.policy_deny_at_exec[2:])
     scripts = _scripts(api)
-    assert "atlas-toolchain.tar.gz" in scripts[0]
+    # The archive's guest path is the runner's own -- concurrent runners
+    # do not race one fixed upload path.
+    assert "cat > /tmp/atlas-toolchain-" in scripts[0]
+    assert ".tar.gz" in scripts[0]
     assert "atlas-toolchain:extracted" in scripts[1]
     # The extract carries the guest's own answer for the interpreter the
     # payload's python resolves through, matched against the manifest's
@@ -623,3 +628,39 @@ def test_a_refused_unpack_keeps_its_typed_refusal_and_exit(tmp_path):
     assert "atlas-toolchain:extracted" not in text
     assert "atlas-toolchain-base:" not in text
     assert unpack_refusal(text, TOOLCHAIN_UNPACK) is not None
+
+
+def test_two_runners_upload_their_archives_to_distinct_guest_paths(tmp_path):
+    """CI runs the suite's workers in parallel, and two local runners
+    sharing one fixed guest archive path race their chunked uploads and
+    extracts -- the same shape the setup files' neutral directory was
+    derived per runner for. Each runner's upload names its own path."""
+    paths = []
+    for suffix in ("one", "two"):
+        api = LocalSprites()
+
+        def body(session):
+            session.exec("body", "true")
+            return "done"
+
+        report = run_session(
+            api,
+            MemoryLedger(),
+            body,
+            name=f"cqa-rev-20261123-120000-{suffix}",
+            deadline_s=120.0,
+            clock=FakeClock(),
+            toolchain=_archive(tmp_path),
+            toolchain_root=str(tmp_path / f"extracted-{suffix}"),
+        )
+        assert report.status is RunnerStatus.COMPLETED, report.note
+        (upload,) = [
+            argv[-1]
+            for argv in api.argv_seen
+            if "atlas-toolchain" in argv[-1]
+            and ".tar.gz" in argv[-1]
+            and "cat >" in argv[-1]
+        ]
+        paths.append(upload.split("cat > ")[1].split(" ")[0])
+    assert paths[0] != paths[1]
+    assert all(path.startswith("/tmp/atlas-toolchain-") for path in paths)

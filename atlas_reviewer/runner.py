@@ -152,11 +152,20 @@ SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
 # The extract root is also the staging probe's literal interpreter
 # candidate (`toolchain_python`), so the interpreter the bake installed
 # the repo's dev dependencies into is the one the execution tools run on.
-TOOLCHAIN_ARCHIVE_PATH = "/tmp/atlas-toolchain.tar.gz"
 TOOLCHAIN_ROOT = "/opt/atlas-toolchain"
 TOOLCHAIN_TAG = "atlas-toolchain"
 # One extract of a venv-sized tree; the run's deadline bounds it besides.
 TOOLCHAIN_BUDGET_S = 300.0
+
+
+def toolchain_archive_path(runner_name: str) -> str:
+    """The uploaded toolchain archive's guest path, derived from the
+    runner's own name: two runners sharing one fixed path would race
+    their chunked uploads and extracts -- the same shape the setup
+    files' neutral directory is derived per runner for."""
+    return f"/tmp/atlas-toolchain-{runner_name}.tar.gz"
+
+
 EXIT_MARKER = "__ATLAS_EXIT__="
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
@@ -1767,14 +1776,15 @@ def _toolchain_phase(run: _Run) -> None:
         {"identity": toolchain.identity, "bytes": len(toolchain.data)},
     )
     run.deadline.check("toolchain upload")
-    _upload(run, toolchain.data, TOOLCHAIN_ARCHIVE_PATH, "toolchain archive upload")
+    archive_path = toolchain_archive_path(run.name)
+    _upload(run, toolchain.data, archive_path, "toolchain archive upload")
     run.deadline.check("toolchain extract")
     code, text = _exec(
         run,
         _Exec(
             "toolchain",
             "toolchain extract",
-            toolchain_extract_script(TOOLCHAIN_ARCHIVE_PATH, run.toolchain_root),
+            toolchain_extract_script(archive_path, run.toolchain_root),
             budget_s=TOOLCHAIN_BUDGET_S,
         ),
     )  # fmt: skip
