@@ -242,12 +242,13 @@ def _add_symlink(tf: tarfile.TarFile, name: str, target: str) -> None:
 
 
 def link_escapes_top_directory(name: str, target: str) -> bool:
-    """Whether a symlink member at `name` with the relative `target` would
-    unpack pointing outside the archive's top-level directory. The
-    boundary parse holds the same rule the pack does; absolute targets
-    are the venv's base-interpreter shape and are not escapes here."""
-    if target.startswith("/"):
-        return False
+    """Whether a link member at `name` with the relative `target` would
+    unpack pointing outside the archive's top-level directory -- the rule
+    the pack holds for symlink members and the boundary holds for
+    symlinks and hardlinks alike; absolute symlink targets are the venv's
+    base-interpreter shape and are not escapes here, while a hardlink's
+    absolute-looking target has already had its leading slash stripped,
+    the way GNU tar reads it."""
     resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
     return resolved != TOOLCHAIN_DIR and not resolved.startswith(TOOLCHAIN_DIR + "/")
 
@@ -302,8 +303,20 @@ def archive_manifest(
             escaping = [
                 member.name
                 for member in members
-                if member.issym()
-                and link_escapes_top_directory(member.name, member.linkname)
+                if (
+                    (member.issym() and not member.linkname.startswith("/"))
+                    or member.islnk()
+                )
+                and link_escapes_top_directory(
+                    member.name,
+                    # GNU tar strips a leading slash from a hardlink's
+                    # target and treats it as relative, so an
+                    # absolute-looking hardlink target is checked the
+                    # same way a relative symlink target is; a symlink's
+                    # absolute target is the venv's base-interpreter
+                    # contract and is not an escape.
+                    member.linkname.lstrip("/") if member.islnk() else member.linkname,
+                )
             ]
             if outside:
                 raise BoundaryError(

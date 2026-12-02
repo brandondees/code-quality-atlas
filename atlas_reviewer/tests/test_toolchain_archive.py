@@ -472,3 +472,34 @@ def test_the_bake_contract_fields_read_back(tmp_path):
     manifest = archive_manifest(data)
     assert manifest.base_interpreter == "/usr/bin/python3.12"
     assert manifest.venv_path == "/bake/atlas-toolchain"
+
+
+def test_a_hardlink_target_escaping_the_top_directory_is_refused(tmp_path):
+    """The escape rule covers hardlinks too: GNU tar strips a leading
+    slash from a hardlink's target and treats it as relative, so an
+    absolute-looking target is checked the way that stripped form is
+    read -- and a target carrying `..` would point outside the extract
+    root, which the boundary refuses."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        _dir = tarfile.TarInfo(TOOLCHAIN_DIR)
+        _dir.type = tarfile.DIRTYPE
+        tf.addfile(_dir)
+        info = tarfile.TarInfo(MANIFEST_MEMBER)
+        info.size = len(
+            manifest_bytes := json.dumps(
+                {
+                    "format": 1,
+                    "spec_sha256": IDENTITY,
+                    "base_interpreter": "/usr/bin/python3",
+                    "venv_path": "/bake/atlas-toolchain",
+                }
+            ).encode("utf-8")
+        )
+        tf.addfile(info, io.BytesIO(manifest_bytes))
+        link = tarfile.TarInfo(f"{TOOLCHAIN_DIR}/hardlink")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "../../outside/file"
+        tf.addfile(link)
+    with pytest.raises(BoundaryError, match="escapes"):
+        archive_manifest(buf.getvalue())
