@@ -11,7 +11,8 @@ from pathlib import Path
 
 from atlas_reviewer.bridge import Status, run_bridge
 from atlas_reviewer.bridge_staging import SourceTrees
-from atlas_reviewer.cli import _toolchain_archive
+from atlas_reviewer.cli import TOOLCHAIN_ROOT as LIVE_TOOLCHAIN_ROOT
+from atlas_reviewer.cli import _toolchain_wiring
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.local_runner import LocalSprites
@@ -340,28 +341,49 @@ def test_the_coordinator_carries_the_toolchain_into_the_lens_runner(tmp_path):
 def test_the_cli_takes_a_matching_archive_from_the_environment(tmp_path):
     path = tmp_path / archive_file_name(IDENTITY)
     path.write_bytes(_archive(tmp_path).data)
-    archive, note = _toolchain_archive(
+    archive, note, root = _toolchain_wiring(
         {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
         SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        None,
     )
     assert archive is not None
     assert archive.identity == IDENTITY
     assert note == ""
+    assert root == LIVE_TOOLCHAIN_ROOT
 
 
 def test_the_cli_without_the_variable_is_todays_setup_path():
-    assert _toolchain_archive({}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)) == (None, "")
-    assert _toolchain_archive(
-        {"ATLAS_TOOLCHAIN_ARCHIVE": "  "}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
-    ) == (None, "")
+    assert _toolchain_wiring({}, SetupSpec(SPEC_COMMANDS, SPEC_FILES), None) == (
+        None,
+        "",
+        LIVE_TOOLCHAIN_ROOT,
+    )
+    assert _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": "  "}, SetupSpec(SPEC_COMMANDS, SPEC_FILES), None
+    ) == (None, "", LIVE_TOOLCHAIN_ROOT)
+
+
+def test_a_dry_run_extracts_under_its_own_scratch(tmp_path):
+    """The dry run's local runner cannot write the live extract root, so a
+    dry run's extract lands under its own scratch directory instead."""
+    path = tmp_path / archive_file_name(IDENTITY)
+    path.write_bytes(_archive(tmp_path).data)
+    _unused, _note, root = _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        str(tmp_path / "scratch"),
+    )
+    assert root == str(tmp_path / "scratch" / "toolchain")
 
 
 def test_the_cli_names_a_stale_archive_and_falls_back(tmp_path):
     stale = spec_identity(SPEC_COMMANDS, {"requirements.txt": b"pytest==7.0.0\n"})
     path = tmp_path / archive_file_name(stale)
     path.write_bytes(_archive(tmp_path, stale).data)
-    archive, note = _toolchain_archive(
-        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    archive, note, _root = _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        None,
     )
     assert archive is None
     assert stale in note and IDENTITY in note
@@ -371,17 +393,20 @@ def test_the_cli_names_a_stale_archive_and_falls_back(tmp_path):
 def test_the_cli_names_an_unreadable_archive_and_falls_back(tmp_path):
     path = tmp_path / "atlas-toolchain-gone.tar.gz"
     path.write_bytes(b"garbage")
-    archive, note = _toolchain_archive(
-        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    archive, note, _root = _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        None,
     )
     assert archive is None
     assert note
 
 
 def test_the_cli_names_a_missing_file_and_falls_back():
-    archive, note = _toolchain_archive(
+    archive, note, _root = _toolchain_wiring(
         {"ATLAS_TOOLCHAIN_ARCHIVE": "/nonexistent/atlas-toolchain.tar.gz"},
         SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        None,
     )
     assert archive is None
     assert "could not be read" in note
@@ -390,7 +415,9 @@ def test_the_cli_names_a_missing_file_and_falls_back():
 def test_the_cli_names_a_configured_archive_with_no_spec(tmp_path):
     path = tmp_path / "atlas-toolchain-x.tar.gz"
     path.write_bytes(b"whatever")
-    archive, note = _toolchain_archive({"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, None)
+    archive, note, _root = _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, None, None
+    )
     assert archive is None
     assert "no setup spec" in note
 
@@ -398,7 +425,9 @@ def test_the_cli_names_a_configured_archive_with_no_spec(tmp_path):
 def test_the_fallback_note_names_no_archive_content(tmp_path):
     path = tmp_path / "atlas-toolchain-x.tar.gz"
     path.write_bytes(b"secret-ish archive bytes")
-    _archive_result, note = _toolchain_archive(
-        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    _archive_result, note, _root = _toolchain_wiring(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+        None,
     )
     assert "secret-ish archive bytes" not in note
