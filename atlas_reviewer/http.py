@@ -321,19 +321,18 @@ def _drain(
         if not chunk:
             return bytes(received)
         received += chunk
-        # The cap holds on every path, including the read that completes a
-        # `Connection: close` response -- that read closes the connection
-        # in the same `read1` that returns its last byte (`HTTPResponse
-        # .read1` closes it once `Content-Length` is spent), and the
-        # response being over is not permission to hand back more than
-        # `cap` (issue #934 fix round 2). Going around again on an open
-        # connection would set a timeout on a socket the response has
-        # already closed -- the `[Errno 9] Bad file descriptor` the
-        # `isclosed` end exists for.
+        # The cap applies after every accumulation, including the read
+        # that completes a `Connection: close` body.
         if len(received) > cap:
             raise ResponseTooLargeError(
                 f"response from {safe_url(stream.url)} exceeded {cap} bytes"
             )
+        # `read1` closes the response in the same call that returns its
+        # last byte (`HTTPResponse.read1` closes it once `Content-Length`
+        # is spent), so the response is over here even though the chunk
+        # was not empty; looping again would call `settimeout` on the
+        # socket the response has already closed, and raise
+        # `[Errno 9] Bad file descriptor`.
         if resp.isclosed():
             return bytes(received)
 
