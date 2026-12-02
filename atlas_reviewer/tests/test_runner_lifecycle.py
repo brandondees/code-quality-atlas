@@ -577,6 +577,49 @@ def test_a_policy_answer_that_is_not_a_verdict_loss_is_never_retried():
     assert "exec" not in ops(api)
 
 
+def test_a_stalled_refusal_is_attempted_exactly_once(monkeypatch):
+    """A stall whose status line already refused the request delivered its
+    verdict in that status -- only the body was lost -- so the schedule
+    does not spend its waits replaying a 403."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "set_network_policy",
+        StreamTimeoutError(
+            "set deny-all: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=403,
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("set_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_stalled_rate_limit_is_still_retried(monkeypatch):
+    """A 429 is the one 4xx whose answer asks for a retry: its Retry-After
+    rides in the headers the stall did deliver, and the status is the rate
+    refusal the schedule exists to wait out."""
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "set_network_policy",
+        StreamTimeoutError(
+            "set deny-all: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=429,
+        ),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("set_network_policy") == 2
+    assert len(slept) == 1
+
+
 def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch):
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky("set_memory_limit", BoundaryError("Sprites HTTP 503 for POST"), 1)(
