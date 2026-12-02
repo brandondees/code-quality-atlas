@@ -7314,6 +7314,23 @@ findings (the deny-all and read-back retries, the exec transport's
 `[Errno 9]`, the 3 MiB and 8 MiB probe uploads) are the slices stacked
 above this one.
 
+## 2026-12-01 — the deny-all flip, its read-back and the memory limit retry their lost verdicts (#934)
+
+The probe's set deny-all hang (`response incomplete after 0 byte(s)`
+within the 30s window, at every concurrency tried) and the read-back 503
+each cost a lens outright: nothing on those calls was retried. They are
+the same verdict-loss class D103 gave the create, so `_control_retries`
+now wraps all three of `_provision`'s remaining control-plane calls --
+the flip, the read-back, and the memory limit, which is the same class
+even though the probe never saw it fail. A 429 joins the retry (a rate
+refusal, not a verdict), honoring Retry-After; a 4xx refusal stays
+final; a wrong-content read-back is a verdict and is attempted exactly
+once; and the fail-closed rule is unchanged and now pinned by tests --
+exhaustion re-raises, the run fails, no exec runs, the runner is
+destroyed. The create loop keeps its own inline shape because its retry
+must delete the name between attempts, which a generic helper would have
+to grow a hook for.
+
 ## 2026-12-01 — the #934 create cleanup narrowed to the success-stall (fix round 1)
 
 The live atlas review of the create slice read the same hazard five
