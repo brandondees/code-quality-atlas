@@ -2985,6 +2985,12 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
         "ATLAS_SPRITES_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         "ATLAS_GITHUB_INSTALLATION_TOKEN",
+        # The OpenInference export's headers value (D105's stack): the
+        # collector credential the child now holds, so the parent's
+        # scrubber covers it wherever the child's stderr or a run record
+        # quotes it. `atlas_reviewer.tracing.HEADERS` is the same name;
+        # the literal keeps this list import-free.
+        "ATLAS_OTEL_HEADERS",
     )
     held = [value for name in names if len(value := env.get(name, "")) >= 8]
     for key in funding_key_values(env):

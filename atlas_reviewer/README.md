@@ -1585,8 +1585,13 @@ export on. The value is an `https` URL, or `http` to loopback
 `https://phoenix.internal:6006` is sent as
 `https://phoenix.internal:6006/v1/traces`. `ATLAS_OTEL_HEADERS` is
 comma-separated `name=value` pairs (an `Authorization` header belongs
-here) and is read only on the controller. Those values are scrubbed
-like the other controller credentials. A `Bearer`, `Basic`, or `token`
+here). The service parent passes all three settings through to the
+review child's environment allowlist, so an agentic review exports its
+spans when the operator sets them on the deployment (D105's stack).
+Those values are scrubbed
+like the other controller credentials — the headers value is registered
+with the parent's scrubber before the child starts, and the service log
+never carries it. A `Bearer`, `Basic`, or `token`
 scheme is split off, and the credential is scrubbed on its own.
 `ATLAS_OTEL_EXPORT_BODIES` exports
 scrubbed prompt and completion text only when the value is exactly `1`.
