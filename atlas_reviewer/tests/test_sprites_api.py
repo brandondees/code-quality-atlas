@@ -93,6 +93,90 @@ def test_sprites_exec_http_errors_are_checked_like_other_calls():
         SpritesClient(Recorder(ok(status=500)), "t").exec(NAME, ("true",), b"", 5.0)
 
 
+def test_a_failed_response_names_its_evidence_on_the_error():
+    """The evidence an incident is reconstructed from: the endpoint, the
+    status, and the request id the response named -- on the error itself,
+    so the failure telemetry records it whatever call failed."""
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(
+            Recorder(ok(status=500, headers={"Fly-Request-Id": "01ABC"})),
+            "t",
+        ).exec(NAME, ("true",), b"", 5.0)
+    exc = caught.value
+    assert exc.http_status == 500
+    assert exc.request_id == "01ABC"
+    assert exc.endpoint == f"POST {API_S}/v1/sprites/{NAME}/exec"
+    assert "request id 01ABC" in str(exc)
+
+
+@pytest.mark.parametrize(
+    "headers", [{"fly-request-id": "a"}, {"X-Request-Id": "b"}, {"request-id": "c"}]
+)
+def test_the_request_id_header_is_read_by_any_of_its_names(headers):
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(Recorder(ok(status=503, headers=headers)), "t").create(NAME)
+    assert caught.value.request_id == next(iter(headers.values()))
+
+
+def test_a_response_without_a_request_id_header_leaves_it_empty():
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(Recorder(ok(status=503)), "t").create(NAME)
+    assert caught.value.request_id == ""
+    assert caught.value.http_status == 503
+    assert caught.value.endpoint == f"POST {API_S}/v1/sprites"
+
+
+def test_a_refusal_and_a_missing_resource_carry_the_evidence_too():
+    with pytest.raises(RefusedError) as refused:
+        SpritesClient(Recorder(ok(status=409)), "t").create(NAME)
+    assert refused.value.http_status == 409
+    assert refused.value.endpoint == f"POST {API_S}/v1/sprites"
+    with pytest.raises(NotFoundError) as missing:
+        SpritesClient(Recorder(ok(status=404)), "t").get_network_policy(NAME)
+    assert missing.value.http_status == 404
+
+
+def test_a_rate_limited_response_keeps_its_retry_after_beside_the_evidence():
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(
+            Recorder(ok(status=429, headers={"Retry-After": "45"})), "t"
+        ).create(NAME)  # fmt: skip
+    assert caught.value.retry_after == 45.0
+    assert caught.value.http_status == 429
+
+
+def test_a_transport_failure_names_the_endpoint_without_a_status():
+    """A reset connection or an SSL read cut short raised before any
+    response arrived: the endpoint is still named, the status is not
+    invented."""
+
+    class _Reset:
+        def stream(self, *_args, **_kwargs):
+            raise BoundaryError(
+                f"POST {API_S}/v1/sprites failed: [Errno 104] Connection reset by peer"
+            )
+
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(_Reset(), "t").create(NAME)
+    assert caught.value.endpoint == f"POST {API_S}/v1/sprites"
+    assert caught.value.http_status is None
+    assert caught.value.request_id == ""
+
+
+def test_a_transport_failure_on_an_exec_names_the_exec_endpoint_too():
+    class _Reset:
+        def stream(self, *_args, **_kwargs):
+            raise BoundaryError(
+                f"POST {API_S}/v1/sprites/{NAME}/exec failed: "
+                "[Errno 104] Connection reset by peer"
+            )
+
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(_Reset(), "t").exec(NAME, ("true",), b"", 5.0)
+    assert caught.value.endpoint == f"POST {API_S}/v1/sprites/{NAME}/exec"
+    assert caught.value.http_status is None
+
+
 @pytest.mark.parametrize("status", [400, 409, 422])
 def test_a_create_answered_with_a_4xx_is_refused(status):
     with pytest.raises(RefusedError, match=f"HTTP {status}"):

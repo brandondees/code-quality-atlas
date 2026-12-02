@@ -61,6 +61,11 @@ from atlas_reviewer.ports import (
 API_URL = "https://api.sprites.dev"
 RUNNER_PREFIX = "cqa-rev-"
 EXEC_STDIN_MAX_BYTES = 10 * 1024 * 1024
+# The request-id headers a failed response may name its trace by (Fly's
+# own and the generic reverse-proxy shapes), first match wins. The value
+# goes on the error and into the failure telemetry, so an incident can be
+# found in the provider's logs without guessing which response it was.
+REQUEST_ID_HEADERS = ("fly-request-id", "x-request-id", "request-id")
 
 
 @dataclass(frozen=True)
@@ -122,18 +127,55 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+def _request_id(resp: HttpResponse) -> str:
+    """The first request-id header the response carries, or the empty
+    string when it names none."""
+    for name in REQUEST_ID_HEADERS:
+        found = resp.header(name)
+        if found:
+            return found
+    return ""
+
+
+def _describe(method: str, url: str, resp: HttpResponse) -> str:
+    """The error text every failed response raises with, its request id
+    named when the response sent one."""
+    message = f"Sprites HTTP {resp.status} for {method} {safe_url(url)}"
+    request_id = _request_id(resp)
+    return f"{message}; request id {request_id}" if request_id else message
+
+
+def _mark(
+    exc: BoundaryError, method: str, url: str, resp: HttpResponse | None
+) -> BoundaryError:
+    """Attaches the failure's evidence to the error it raises: the
+    endpoint, the HTTP status when a response arrived, and the request id
+    that response named. The telemetry reads these off the raised error,
+    so every Sprites failure is logged with what it can be traced by."""
+    exc.endpoint = f"{method} {safe_url(url)}"
+    if resp is not None:
+        exc.http_status = resp.status
+        exc.request_id = _request_id(resp)
+    return exc
+
+
 def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:
     if resp.status == 404:
-        raise NotFoundError(f"Sprites 404 for {method} {safe_url(url)}")
+        raise _mark(NotFoundError(_describe(method, url, resp)), method, url, resp)
     if resp.status == 429:
-        raise RateLimitedError(
-            f"Sprites HTTP 429 for {method} {safe_url(url)}",
-            retry_after=parse_retry_after(resp.header("Retry-After")),
+        raise _mark(
+            RateLimitedError(
+                _describe(method, url, resp),
+                retry_after=parse_retry_after(resp.header("Retry-After")),
+            ),
+            method,
+            url,
+            resp,
         )
     if 400 <= resp.status < 500:
-        raise RefusedError(f"Sprites HTTP {resp.status} for {method} {safe_url(url)}")
+        raise _mark(RefusedError(_describe(method, url, resp)), method, url, resp)
     if not 200 <= resp.status < 300:
-        raise BoundaryError(f"Sprites HTTP {resp.status} for {method} {safe_url(url)}")
+        raise _mark(BoundaryError(_describe(method, url, resp)), method, url, resp)
     return resp
 
 
@@ -159,9 +201,17 @@ class SpritesClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
         url = f"{self._api_url}{path}"
-        resp = self._transport.stream(
-            method, url, headers, body, StreamWindow(self._timeout_s)
-        )
+        try:
+            resp = self._transport.stream(
+                method, url, headers, body, StreamWindow(self._timeout_s)
+            )
+        except BoundaryError as exc:
+            # A transport failure -- a reset connection, an SSL read cut
+            # short, a stall -- raised before any response arrived: it
+            # still names its endpoint, so the failure telemetry carries
+            # what the request was even when the server never answered.
+            _mark(exc, method, url, None)
+            raise
         return _checked(method, url, resp)
 
     def _headers(self) -> dict[str, str]:
@@ -215,13 +265,17 @@ class SpritesClient:
         first_byte_s: float | None = None,
     ) -> bytes:
         request = exec_request(self._api_url, self._path(name), argv, stdin)
-        resp = self._transport.stream(
-            "POST",
-            request.url,
-            {**self._headers(), **request.headers},
-            request.body,
-            StreamWindow(timeout_s, first_byte_s),
-        )
+        try:
+            resp = self._transport.stream(
+                "POST",
+                request.url,
+                {**self._headers(), **request.headers},
+                request.body,
+                StreamWindow(timeout_s, first_byte_s),
+            )
+        except BoundaryError as exc:
+            _mark(exc, "POST", request.url, None)
+            raise
         return _checked("POST", request.url, resp).body
 
     def delete(self, name: str) -> None:

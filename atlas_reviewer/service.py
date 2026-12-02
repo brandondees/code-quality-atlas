@@ -165,8 +165,11 @@ MAX_POST_ATTEMPTS = 5
 # tight loop. They are not a cost cap: the review itself has already finished.
 _POST_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
 # One current file plus one rotated file. The cap is the operator log,
-# not the review queue.
-_SERVICE_LOG_BYTES = 1_048_576
+# not the review queue. It sits on a 1 GB-class volume next to the run
+# directories and the round logs, so it can afford to keep days of
+# service events -- a Sprites incident's evidence has to outlive Fly's
+# own log retention, which keeps about a minute.
+_SERVICE_LOG_BYTES = 64 * 1024 * 1024
 _BACKOFF_JITTER = 0.2
 
 
