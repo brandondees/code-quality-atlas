@@ -5,9 +5,12 @@ files into the toolchain archive. One test bakes for real -- a venv and a
 benign command, all offline; the rest run the commands through a fake and
 pin the fail-closed paths. No Sprite, no network, no secret."""
 
+import ast
 import io
 import json
+import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,7 +91,12 @@ def test_a_real_offline_bake_produces_a_parseable_archive(tmp_path):
 
     with tarfile.open(fileobj=io.BytesIO(archive.data)) as tf:
         manifest = json.load(tf.extractfile(f"{TOOLCHAIN_DIR}/manifest.json"))
-    assert manifest == {"format": 1, "spec_sha256": IDENTITY}
+    assert manifest == {
+        "format": 1,
+        "spec_sha256": IDENTITY,
+        "base_interpreter": os.path.realpath(tree / "bin" / "python3"),
+        "venv_path": str(tree),
+    }
 
 
 def test_a_real_bake_runs_the_declared_files_into_the_workspace(tmp_path):
@@ -204,6 +212,7 @@ def _bake_args(tmp_path: Path, **overrides):
         "out": str(tmp_path / "out"),
         "workspace": str(tmp_path / "ws"),
         "python": sys.executable,
+        "env": [],
     }
     args.update(overrides)
     return SimpleNamespace(**args)
@@ -271,3 +280,200 @@ def test_the_bake_command_refuses_an_unreadable_review_md(tmp_path):
         _cmd_bake_toolchain(
             _bake_args(tmp_path, review_md=str(tmp_path / "absent.md")), _bake_run()
         )
+
+
+# ------------------------------------------- the interpreter contract record
+
+
+def test_the_real_bake_records_the_venv_real_base_interpreter(tmp_path):
+    """The manifest's contract fields are the venv's own reality: the
+    base interpreter as the guest's `readlink -f` will answer it, and the
+    absolute path the tree was baked at."""
+    archive = bake_toolchain(
+        COMMANDS, FILES, tmp_path / "bake", sys.executable, SubprocessBake()
+    )
+    venv_python = tmp_path / "bake" / TOOLCHAIN_DIR / "bin" / "python3"
+    assert archive.base_interpreter == os.path.realpath(venv_python)
+    assert archive.venv_path == str(tmp_path / "bake" / TOOLCHAIN_DIR)
+
+
+def test_the_archive_carries_the_venv_and_nothing_else(tmp_path):
+    """The declared files exist for the commands to read in the workspace;
+    the archive carries the venv tree and its manifest, and nothing of
+    the workspace around them."""
+    archive = bake_toolchain(
+        COMMANDS, FILES, tmp_path / "bake", sys.executable, SubprocessBake()
+    )
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(archive.data)) as tf:
+        names = tf.getnames()
+    assert names
+    assert all(
+        name == TOOLCHAIN_DIR or name.startswith(TOOLCHAIN_DIR + "/") for name in names
+    )
+    assert "requirements.txt" not in names
+
+
+# ------------------------------------------------------------ the environment
+
+
+def test_the_spec_commands_run_on_a_minimal_environment(tmp_path, monkeypatch):
+    """The bake's commands do not inherit the trusted host's environment:
+    a sentinel secret-shaped variable in the parent's environment is
+    absent in the child, which sees only the allowlisted names and the
+    venv's own bin on PATH."""
+    monkeypatch.setenv("ATLAS_BAKE_SENTINEL_SECRET", "do-not-leak")
+    dump = 'import os,pathlib; pathlib.Path("envdump.txt").write_text(repr(dict(os.environ)))'
+    commands = (("{python}", "-c", dump),)
+    bake_toolchain(commands, FILES, tmp_path / "bake", sys.executable, SubprocessBake())
+    dump_text = (tmp_path / "bake" / "envdump.txt").read_text()
+    child_env = ast.literal_eval(dump_text)
+    assert "ATLAS_BAKE_SENTINEL_SECRET" not in child_env
+    venv = tmp_path / "bake" / TOOLCHAIN_DIR
+    assert child_env["VIRTUAL_ENV"] == str(venv)
+    assert child_env["PATH"].startswith(f"{venv / 'bin'}:")
+    assert child_env["HOME"] == str(tmp_path / "bake")
+    assert child_env["TMPDIR"] == str(tmp_path / "bake" / "tmp")
+    assert child_env["LANG"] == "C.UTF-8"
+
+
+def test_the_bake_passes_only_the_env_the_caller_names(tmp_path):
+    """A build that genuinely needs a variable -- a proxy, say -- gets it
+    only by the caller naming it; nothing else crosses."""
+    dump = 'import os,pathlib; pathlib.Path("envdump.txt").write_text(repr(dict(os.environ)))'
+    commands = (("{python}", "-c", dump),)
+    bake_toolchain(
+        commands,
+        FILES,
+        tmp_path / "bake",
+        sys.executable,
+        SubprocessBake(env_extra={"HTTPS_PROXY": "http://proxy:3128"}),
+    )
+    child_env = ast.literal_eval((tmp_path / "bake" / "envdump.txt").read_text())
+    assert child_env["HTTPS_PROXY"] == "http://proxy:3128"
+
+
+# ------------------------------------------------------- the process group
+
+
+def test_a_timeout_kills_the_whole_process_group(tmp_path):
+    """A hung pip build backend must not outlive its bound: the bound
+    kills the command's whole process group, the grandchild included."""
+    marker = tmp_path / "bake" / "grandchild.pid"
+    spawn_src = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([\n"
+        "    sys.executable, '-c',\n"
+        '    "import os, pathlib, time; '
+        "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
+        '.write_text(str(os.getpid())); time.sleep(120)",\n'
+        "])\n"
+        "pathlib.Path('child.pid').write_text(str(child.pid))\n"
+        "child.wait()\n"
+    )
+    commands = (("{python}", "-c", spawn_src),)
+    # The bound must be the spec command's, not the venv scaffolding's:
+    # a plain `python -m venv` (with ensurepip) can take seconds, so the
+    # bound here outlives that and catches the hung command instead.
+    with pytest.raises(BoundaryError, match="did not finish"):
+        bake_toolchain(
+            commands,
+            FILES,
+            tmp_path / "bake",
+            sys.executable,
+            SubprocessBake(bound_s=15, env_extra={"BAKE_GRANDCHILD": str(marker)}),
+        )
+    assert marker.exists(), "the grandchild ran"
+    grandchild = int(marker.read_text())
+    for _ in range(50):
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the grandchild outlived the bake's bound")
+
+
+# ------------------------------------------------------------- the command
+
+
+def test_the_bake_command_refuses_a_repeated_declared_file(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    second = tmp_path / "requirements-other.txt"
+    second.write_bytes(b"pytest==8.0.0\n")
+    with pytest.raises(UsageError, match="twice"):
+        _cmd_bake_toolchain(
+            _bake_args(
+                tmp_path,
+                file=[
+                    f"requirements.txt={tmp_path / 'requirements.txt'}",
+                    f"requirements.txt={second}",
+                ],
+            ),
+            _bake_run(),
+        )
+
+
+def test_the_bake_command_writes_the_archive_atomically(tmp_path, monkeypatch):
+    """The archive lands under its identity-hashed name only once it is
+    whole: the write goes to a temp file in the destination and is
+    renamed into place, so an interrupted write leaves no truncated
+    archive under a valid name."""
+    import os
+
+    from atlas_reviewer import cli
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    real_replace = os.replace
+    calls = []
+
+    def failing_replace(src, dst):
+        calls.append(dst)
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(cli.os, "replace", failing_replace)
+    with pytest.raises(OSError, match="interrupted"):
+        _cmd_bake_toolchain(_bake_args(tmp_path), _bake_run())
+    assert calls, "the rename was attempted"
+    destination = tmp_path / "out"
+    assert [p.name for p in destination.iterdir()] != [archive_file_name(IDENTITY)]
+    monkeypatch.setattr(cli.os, "replace", real_replace)
+    code = _cmd_bake_toolchain(
+        _bake_args(tmp_path, workspace=str(tmp_path / "ws2")), _bake_run()
+    )
+    assert code == 0
+    written = list(destination.iterdir())
+    assert [w.name for w in written] == [archive_file_name(IDENTITY)]
+    assert archive_manifest(written[0].read_bytes()).identity == IDENTITY
+    assert not [p for p in destination.iterdir() if p.suffix == ".tmp"]
+
+
+def test_the_bake_command_passes_the_env_the_operator_names(tmp_path, monkeypatch):
+    """`--env NAME=VALUE` is the one door from the operator's environment
+    into the bake's commands, for what a build genuinely needs -- a
+    proxy, say. The REVIEW.md grammar cannot carry an inline program that
+    would dump its environment, so the pin is the boundary: the parsed
+    extras are the live command runner's only extra variables, whose
+    allowlist behavior the module-level tests hold."""
+    from atlas_reviewer import cli
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+    from atlas_reviewer.toolchain import SubprocessBake
+
+    seen: list[SubprocessBake] = []
+
+    def recording_bake(commands, files, workspace, python, runner):
+        seen.append(runner)
+        return ToolchainArchive(
+            archive_file_name(IDENTITY), IDENTITY, b"placeholder", "/x", "/y"
+        )
+
+    monkeypatch.setattr(cli, "bake_toolchain", recording_bake)
+    code = _cmd_bake_toolchain(
+        _bake_args(tmp_path, env=["HTTPS_PROXY=http://proxy:3128"]), _bake_run()
+    )
+    assert code == 0
+    (runner,) = seen
+    assert runner.env_extra == {"HTTPS_PROXY": "http://proxy:3128"}

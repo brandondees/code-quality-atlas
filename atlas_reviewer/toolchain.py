@@ -58,11 +58,13 @@ import io
 import json
 import os
 import posixpath
+import signal
 import subprocess
 import tarfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
 from atlas_reviewer.interpreter import PYTHON_PLACEHOLDER
@@ -541,26 +543,72 @@ class BakeCommands(Protocol):
 class SubprocessBake:
     """The bake's live command runner: each argv as a real subprocess in
     the workspace, bounded, its failure a boundary error naming the
-    command and a tail of its stderr."""
+    command and a tail of its stderr.
+
+    The command runs on an explicit minimal environment, never the
+    trusted host's own: PATH (the venv's bin first, then the host's, so a
+    build backend's tools resolve), HOME and TMPDIR inside the workspace,
+    LANG, VIRTUAL_ENV -- and only the variables the caller names in
+    `env_extra`, for what a build genuinely needs (a proxy, say). A
+    secret that lives in the operator's environment -- the Sprite token,
+    the model key, the App private key -- does not cross.
+
+    The bound kills the command's whole process group: a hung build
+    backend's descendants die with it, not just the direct child."""
 
     bound_s: int = BAKE_COMMAND_BOUND_S
+    env_extra: Mapping[str, str] = MappingProxyType({})
 
     def run(self, argv: Sequence[str], *, cwd: Path) -> None:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 list(argv),
-                check=False,
                 cwd=cwd,
-                capture_output=True,
-                timeout=self.bound_s,
+                env=self._environment(cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
             raise _bake_refused(argv, f"could not run: {exc}") from None
+        try:
+            _stdout, stderr = proc.communicate(timeout=self.bound_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            proc.communicate()
+            raise _bake_refused(
+                argv, f"did not finish within its {self.bound_s}s bound"
+            ) from None
         if proc.returncode != 0:
-            tail = proc.stderr.decode("utf-8", "replace")[-_BAKE_TAIL_CHARS:]
+            tail = (stderr or b"").decode("utf-8", "replace")[-_BAKE_TAIL_CHARS:]
             raise _bake_refused(
                 argv, f"failed (exit {proc.returncode}): {tail.strip()}"
             )
+
+    def _environment(self, cwd: Path) -> dict[str, str]:
+        """The allowlisted environment one bake command runs under, built
+        from the workspace it runs in."""
+        venv = cwd / TOOLCHAIN_DIR
+        return {
+            "PATH": f"{venv / 'bin'}:"
+            + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(cwd),
+            "TMPDIR": str(cwd / "tmp"),
+            "LANG": "C.UTF-8",
+            "VIRTUAL_ENV": str(venv),
+            **self.env_extra,
+        }
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the command's whole process group -- the direct child is
+    its group's leader (`start_new_session`), so its descendants fall
+    with it -- then reap."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _bake_refused(argv: Sequence[str], detail: str) -> BoundaryError:
@@ -605,6 +653,7 @@ def bake_toolchain(
         )
     identity = spec_identity(commands, files)
     workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "tmp").mkdir(exist_ok=True)
     for name, data in files.items():
         path = workspace / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -617,6 +666,13 @@ def bake_toolchain(
             for token in command
         ]
         runner.run(argv, cwd=workspace)
+    # The manifest's contract is the venv's own reality: the base
+    # interpreter as the guest's `readlink -f` will answer it, and the
+    # absolute path the tree was baked at.
     return ToolchainArchive(
-        archive_file_name(identity), identity, pack_archive(tree, identity)
+        archive_file_name(identity),
+        identity,
+        pack_archive(tree, identity, base_interpreter=os.path.realpath(venv_python)),
+        os.path.realpath(venv_python),
+        str(tree),
     )

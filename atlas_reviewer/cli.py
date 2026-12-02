@@ -2599,6 +2599,15 @@ def build_parser() -> argparse.ArgumentParser:
         "running this command); on a trusted host it should match the "
         "Sprite image's own interpreter",
     )
+    bake.add_argument(
+        "--env",
+        action="append",
+        metavar="NAME=VALUE",
+        help="one variable the bake's commands genuinely need and the "
+        "minimal environment would otherwise drop (a proxy, say); "
+        "repeat as needed -- nothing else of the host's environment "
+        "crosses into the commands",
+    )
     bake.set_defaults(handler=_cmd_bake_toolchain)
     return parser
 
@@ -2914,6 +2923,10 @@ def _cmd_bake_toolchain(args: argparse.Namespace, run: _Run) -> int:
         name, sep, path = given.partition("=")
         if not sep or not name or not path:
             raise UsageError("--file must be NAME=PATH")
+        if name in files:
+            raise UsageError(
+                f"--file names {name} twice; a bake carries each declared file once"
+            )
         try:
             data = Path(path).read_bytes()
         except OSError as exc:
@@ -2933,14 +2946,41 @@ def _cmd_bake_toolchain(args: argparse.Namespace, run: _Run) -> int:
             f"({named}); a bake must carry exactly the files the spec "
             "declares"
         )
+    extras: dict[str, str] = {}
+    for given in args.env or ():
+        name, sep, value = given.partition("=")
+        if not sep or not name:
+            raise UsageError("--env must be NAME=VALUE")
+        extras[name] = value
     archive = bake_toolchain(
-        read.commands, files, Path(args.workspace), args.python, SubprocessBake()
+        read.commands,
+        files,
+        Path(args.workspace),
+        args.python,
+        SubprocessBake(env_extra=extras),
     )
     destination = Path(args.out)
     destination.mkdir(parents=True, exist_ok=True)
     written = destination / archive.name
-    written.write_bytes(archive.data)
+    # The write is atomic: the archive lands under its identity-hashed
+    # name only once it is whole, so an interrupted write leaves a temp
+    # file, never a truncated archive under a valid name.
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=destination, prefix=f"{archive.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(archive.data)
+        os.replace(temp_name, written)
+    except OSError:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
     run.out.write(f"baked {archive.identity} -> {written}\n")
+    run.out.write(
+        f"the payload's interpreter stands on {archive.base_interpreter}, "
+        "as the venv was built against it here; the guest that extracts "
+        "this archive must carry that interpreter at that path\n"
+    )
     run.out.write(
         f"point {ENV_TOOLCHAIN_ARCHIVE} at it; a review whose "
         f"default-branch setup spec's identity is not {archive.identity} "
