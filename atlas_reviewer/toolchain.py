@@ -85,11 +85,16 @@ class ToolchainArchive:
     the gzip tar itself, `identity` the setup spec's identity it was baked
     from, and `name` the file name that identity hashes into -- the name
     an operator's bake drop carries, so a stale archive is visible before
-    its bytes are read."""
+    its bytes are read. `base_interpreter` is the absolute path of the
+    interpreter the payload's venv was built from, and `venv_path` the
+    absolute path it was baked at: the manifest's recorded contract the
+    provision path holds the guest to."""
 
     name: str
     identity: str
     data: bytes
+    base_interpreter: str
+    venv_path: str
 
 
 def spec_identity(commands: Sequence[Sequence[str]], files: Mapping[str, bytes]) -> str:
@@ -455,6 +460,12 @@ def decide_toolchain(
         )
     return ToolchainDecision(
         BAKED,
-        ToolchainArchive(archive_file_name(identity), identity, configured),
+        ToolchainArchive(
+            archive_file_name(identity),
+            identity,
+            configured,
+            manifest.base_interpreter,
+            manifest.venv_path,
+        ),
         "",
     )

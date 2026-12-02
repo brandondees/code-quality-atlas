@@ -265,6 +265,13 @@ def test_the_baked_archive_carries_its_file_name(tmp_path):
     assert decision.archive.name == archive_file_name(IDENTITY)
 
 
+def test_the_baked_archive_carries_the_interpreter_contract(tmp_path):
+    decision = decide_toolchain(SPEC_COMMANDS, SPEC_FILES, _archive(tmp_path))
+    assert decision.archive is not None
+    assert decision.archive.base_interpreter == "/usr/bin/python3"
+    assert decision.archive.venv_path.startswith("/")
+
+
 def test_a_stale_archive_falls_back_and_names_both_identities(tmp_path):
     stale = spec_identity(SPEC_COMMANDS, {"requirements.txt": b"pytest==7.0.0\n"})
     decision = decide_toolchain(SPEC_COMMANDS, SPEC_FILES, _archive(tmp_path, stale))
