@@ -95,7 +95,9 @@ the child's environment allowlist carries the three through, so an
 agentic review exports its spans to the Phoenix endpoint (D105's stack).
 The endpoint and the bodies flag are settings; the headers value carries
 the collector's credential — it belongs in the secret file, and the
-service log scrubs it and never writes it.
+service log scrubs the shapes it can leak as: the whole headers line,
+each pair's value, and the scheme-stripped token an `Authorization`-style
+value carries.
 
 The child also receives the model settings when they are set on the
 Machine. They are not secrets, and they do not belong in `service.env`.

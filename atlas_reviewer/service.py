@@ -146,6 +146,7 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
+from atlas_reviewer.tracing import header_values
 from atlas_reviewer.verdict import STATUS_PREFIX
 
 if TYPE_CHECKING:
@@ -2988,7 +2989,12 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
         # The OpenInference export's headers value (D105's stack): the
         # collector credential the child now holds, so the parent's
         # scrubber covers it wherever the child's stderr or a run record
-        # quotes it. `atlas_reviewer.tracing.HEADERS` is the same name;
+        # quotes it. The whole line alone is not enough -- a leak that
+        # quotes one pair, or a token with its scheme split off, would
+        # miss -- so `tracing.header_values` adds what the child's own
+        # exporter extracts: each pair's value and the credential a
+        # `Bearer`/`Basic`/`token` value carries (round-1 review of
+        # #955, M1). `atlas_reviewer.tracing.HEADERS` is the same name;
         # the literal keeps this list import-free.
         "ATLAS_OTEL_HEADERS",
     )
@@ -2996,6 +3002,9 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
     for key in funding_key_values(env):
         if key not in held:
             held.append(key)
+    for value in header_values(env):
+        if value not in held:
+            held.append(value)
     return tuple(held)
 
 

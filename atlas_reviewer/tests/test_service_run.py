@@ -160,17 +160,46 @@ def test_the_export_headers_value_is_a_scrubbed_secret():
     """The headers value carries the collector's credential: the
     parent's scrubber covers it, so the child's stderr tail and any run
     record that quotes it never carry the value. Kills adding the
-    headers to the child allowlist without registering its value."""
+    headers to the child allowlist without registering its value — and
+    registering only the whole line, which misses a leak that quotes one
+    pair or a token with its scheme split off (round-1 review of #955,
+    M1)."""
     from atlas_reviewer.service import _child_secrets
 
     env = {
-        "ATLAS_OTEL_HEADERS": "authorization=Bearer otel-secret-value",
+        "ATLAS_OTEL_HEADERS": (
+            "authorization=Bearer otel-secret-value,x-api-key=sk-1234567890,other=y"
+        ),
         "ATLAS_OTEL_ENDPOINT": "https://phoenix.example.invalid/v1/traces",
     }
-    assert "authorization=Bearer otel-secret-value" in _child_secrets(env)
+    held = _child_secrets(env)
+    # The whole line, as a leak that quotes it verbatim.
+    assert (
+        "authorization=Bearer otel-secret-value,x-api-key=sk-1234567890,other=y" in held
+    )
+    # Each pair's value the child's own exporter extracts, long enough
+    # to scrub; the too-short `y` is not a secret-shaped value.
+    assert "Bearer otel-secret-value" in held
+    assert "otel-secret-value" in held
+    assert "sk-1234567890" in held
+    assert "y" not in held
     # The endpoint is a setting, not a credential: it is not scrubbed,
     # and a redactor that scrubbed it would shred every run's log.
-    assert "https://phoenix.example.invalid/v1/traces" not in _child_secrets(env)
+    assert "https://phoenix.example.invalid/v1/traces" not in held
+
+
+def test_the_export_headers_basic_scheme_token_is_a_scrubbed_secret():
+    """The same extractor a `Basic` value rides: the pair's whole value
+    and the scheme-stripped credential are both held. Kills a scrubber
+    that only knows the `Bearer` shape."""
+    from atlas_reviewer.service import _child_secrets
+
+    env = {
+        "ATLAS_OTEL_HEADERS": "Authorization=Basic dXNlcjpwYXNzd29yZDEyMw==",
+    }
+    held = _child_secrets(env)
+    assert "Basic dXNlcjpwYXNzd29yZDEyMw==" in held
+    assert "dXNlcjpwYXNzd29yZDEyMw==" in held
 
 
 def test_the_child_process_starts_without_the_app_key(tmp_path):
