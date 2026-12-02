@@ -7520,6 +7520,20 @@ attempt counts, and the service log's cap moves to 64 MiB a file, one
 current plus one rotated. The exec retry itself and the service-side
 relay of the child's failures are the following slices.
 
+## 2026-12-02 — the review child's Sprites failures are relayed into the service log (D106 update)
+
+The evidence slice put the endpoint, status, request id and latency on
+every failed Sprites call in the child's own events file; this slice
+closes the gap between that file and where the operator looks. When a
+run finishes — whatever its exit — the parent reads the child's events
+scoped to the run's own span (the sink's `seq` restarts per run, so an
+earlier attempt's failures are not relayed twice), and the worker
+records each Sprites failure into the service telemetry: `service.jsonl`
+and stderr now carry every failed call from every review, bounded at the
+newest events of one run. The child's step rides as `sprites_step`,
+because an event's `step` is the service's own and the event's fields
+overwrite its head in the JSON line.
+
 ## 2026-12-03 — the evidence slice's fix round
 
 The protocol review's advisory on the evidence slice: the request-id
