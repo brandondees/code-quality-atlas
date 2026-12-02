@@ -265,6 +265,7 @@ from atlas_reviewer.tenant_provider import (
     tenant_environment,
 )
 from atlas_reviewer.tool_model import OpenRouterLensModel
+from atlas_reviewer.toolchain import ToolchainArchive, decide_toolchain
 from atlas_reviewer.tracing import (
     acquire_shared,
     header_values,
@@ -285,6 +286,10 @@ ENV_INSTALLATION_TOKEN = "ATLAS_GITHUB_INSTALLATION_TOKEN"
 ENV_SPRITES_TOKEN = "ATLAS_SPRITES_TOKEN"
 ENV_OPENROUTER_KEY = "ATLAS_OPENROUTER_API_KEY"
 ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
+# The baked toolchain archive's path on the controller host (issue #819,
+# D95's archive stand-in): unset, every review runs the declared setup
+# phase exactly as before.
+ENV_TOOLCHAIN_ARCHIVE = "ATLAS_TOOLCHAIN_ARCHIVE"
 DEFAULT_STATE_DIR = Path(".atlas-reviewer-state")
 PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 SECRET_ENV = (
@@ -1225,6 +1230,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # default-branch window the S7 proposals take -- a PR cannot name
         # installs into its own review's runner while egress is allowed.
         setup, setup_notes = _setup_commands(github, event)
+        # D95's archive stand-in: a matching baked toolchain replaces the
+        # per-lens setup phase, and a stale, corrupt or unreadable one
+        # falls back to it with the reason named.
+        toolchain, toolchain_note = _toolchain_archive(env, setup)
         # S5 (D81 Q6): the repo's ordering-only path ranking, applied to
         # the changed-file listing the lenses are read in the order of,
         # and recorded in the draft. The patterns never reach a model;
@@ -1317,7 +1326,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     lens_preferences.preferences, shapes, event, auto_includes,
                 )  # fmt: skip
                 selection = _with_preference_note(
-                    selection, config, (*proposal_notes, *setup_notes)
+                    selection, config, (*proposal_notes, *setup_notes, toolchain_note)
                 )
                 names = tuple(loaded.name for loaded in plan.loaded)
                 picker_spend = _picker_spend(picker_provider)
@@ -1431,6 +1440,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     operator_ceiling_max=ceiling_max,
                     run_proposals=proposals,
                     setup=setup,
+                    toolchain=toolchain,
                     python_candidates=(
                         (args.staged_python,)
                         if getattr(args, "staged_python", None)
@@ -1685,6 +1695,39 @@ def _setup_file_note(name: str, condition: str) -> str:
         f"file {name}, and that file {condition}; no setup phase runs and "
         "the runner stays deny-all from the start"
     )
+
+
+_TOOLCHAIN_UNREADABLE_NOTE = (
+    "the configured toolchain archive could not be read; it is ignored "
+    "and the runner runs the declared setup phase"
+)
+
+
+def _toolchain_archive(
+    env: Mapping[str, str], spec: SetupSpec | None
+) -> tuple[ToolchainArchive | None, str]:
+    """The run's toolchain provisioning from the configured archive
+    (issue #819, D95's archive stand-in): `ATLAS_TOOLCHAIN_ARCHIVE` names
+    the baked archive's path on the controller host. Unset or empty is
+    today's behavior exactly -- the declared setup phase, no note. A
+    configured archive is taken only when it parses at the boundary and
+    its manifest's identity matches this review's own default-branch setup
+    spec's identity; anything else -- unreadable, corrupt, stale, or a
+    repo that declares no spec to match -- falls back to the setup phase
+    with the reason named, never any archive content echoed."""
+    path = (env.get(ENV_TOOLCHAIN_ARCHIVE) or "").strip()
+    if not path:
+        return None, ""
+    try:
+        configured = Path(path).read_bytes()
+    except OSError:
+        return None, _TOOLCHAIN_UNREADABLE_NOTE
+    decision = decide_toolchain(
+        spec.commands if spec is not None else (),
+        spec.files if spec is not None else {},
+        configured,
+    )
+    return decision.archive, decision.note
 
 
 def _with_preference_note(

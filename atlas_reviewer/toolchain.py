@@ -196,6 +196,28 @@ class ArchiveManifest:
     identity: str
 
 
+def refused_toolchain_archive(
+    data: bytes,
+    limits: UnpackLimits = TOOLCHAIN_UNPACK,
+    max_bytes: int = TOOLCHAIN_ARCHIVE_MAX_BYTES,
+) -> str | None:
+    """Why the archive's bytes may not go to a runner, or None: over the
+    cap, or not a readable gzip tar within `limits`. The controller's
+    parse holds this at the boundary before provisioning ever sees the
+    archive; the runner holds it again by its own upload, the same
+    fail-closed doubling the source tarball's check does."""
+    if len(data) > max_bytes:
+        return (
+            f"toolchain archive is {len(data)} bytes, over the "
+            f"{max_bytes}-byte cap; not uploaded"
+        )
+    try:
+        measure(data, limits)
+    except BoundaryError as exc:
+        return f"toolchain archive is not a readable toolchain archive: {exc}"
+    return None
+
+
 def archive_manifest(
     data: bytes,
     limits: UnpackLimits = TOOLCHAIN_UNPACK,
@@ -208,17 +230,9 @@ def archive_manifest(
     each a refusal naming the condition and never the archive's bytes.
     The strict-form walk (`measure`) runs first, so the `tarfile` read
     that follows sees exactly the headers it agreed with."""
-    if len(data) > max_bytes:
-        raise BoundaryError(
-            f"toolchain archive is {len(data)} bytes, over the "
-            f"{max_bytes}-byte cap; not read"
-        )
-    try:
-        measure(data, limits)
-    except BoundaryError as exc:
-        raise BoundaryError(
-            f"toolchain archive is not a readable toolchain archive: {exc}"
-        ) from None
+    refusal = refused_toolchain_archive(data, limits, max_bytes)
+    if refusal is not None:
+        raise BoundaryError(refusal)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         members = tf.getmembers()
         outside = [

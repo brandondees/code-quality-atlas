@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: MIT
+"""Issue #819's provision path for the baked toolchain archive: the
+runner uploads and extracts the archive on a fresh runner and only then
+flips deny-all and proves it; staging finds the toolchain interpreter the
+extract landed; and every fallback -- no archive, a stale one, a corrupt
+one -- is today's declared setup phase. The corrupt-or-truncated archive
+never leaves a half-installed guest running a review. Offline throughout:
+fakes and the local runner, no Sprite, no network, no secret."""
+
+from pathlib import Path
+
+from atlas_reviewer.bridge import Status, run_bridge
+from atlas_reviewer.bridge_staging import SourceTrees
+from atlas_reviewer.cli import _toolchain_archive
+from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
+from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.local_runner import LocalSprites
+from atlas_reviewer.redact import Redactor
+from atlas_reviewer.runner import (
+    TOOLCHAIN_ROOT,
+    SetupSpec,
+    ToolchainArchive,
+    run_session,
+)
+from atlas_reviewer.toolchain import (
+    TOOLCHAIN_DIR,
+    archive_file_name,
+    pack_archive,
+    spec_identity,
+)
+
+from .helpers import HEAD, OLD, FakeClock, source_tarball
+from .test_bridge_runs import framed
+from .test_bridge_runs import staged as staged_reply
+from .test_setup_phase import DENY_EGRESS
+
+EVENT = PrEvent("example-org/example-app", 42, HEAD)
+NAME = "cqa-rev-20261123-120000-abc123"
+SETUP_ECHO = ("echo", "atlas-setup-ran")
+SPEC_COMMANDS = (
+    ("{python}", "-m", "pip", "install", "--no-user", "-r", "requirements.txt"),
+)
+SPEC_FILES = {"requirements.txt": b"pytest==8.0.0\n"}
+IDENTITY = spec_identity(SPEC_COMMANDS, SPEC_FILES)
+TOOLCHAIN_PYTHON = f"{TOOLCHAIN_ROOT}/bin/python3"
+
+# The clean-egress answer, and the extract verdict the real script prints.
+EXTRACT_RULE = ExecRule("atlas-toolchain:extracted", "atlas-toolchain:extracted\n", 0)
+
+
+def ops(api):
+    return [c[0] for c in api.calls]
+
+
+def _scripts(api):
+    return [argv[-1] for argv in api.argv_seen]
+
+
+def _archive(tmp_path: Path, identity: str = IDENTITY) -> ToolchainArchive:
+    tree = tmp_path / TOOLCHAIN_DIR
+    tree.mkdir(exist_ok=True)
+    (tree / "bin").mkdir(exist_ok=True)
+    (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
+    data = pack_archive(tree, identity)
+    return ToolchainArchive(archive_file_name(identity), identity, data)
+
+
+def run_toolchain(api, toolchain, *, setup=None, deadline_s=120.0, **kw):
+    def body(session):
+        session.exec("body", "true")
+        return "done"
+
+    return run_session(
+        api,
+        MemoryLedger(),
+        body,
+        name=NAME,
+        deadline_s=deadline_s,
+        clock=FakeClock(),
+        toolchain=toolchain,
+        setup=setup,
+        **kw,
+    )
+
+
+# --------------------------------------------------- the runner lifecycle
+
+
+def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
+    """The archive path's order: the upload and the extract run before the
+    flip -- controller scripts over default-branch-derived content, no PR
+    anywhere near -- then the flip, its read-back, the memory cap, the
+    behavioral proof, and the body, all under the verified deny-all."""
+    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    report = run_toolchain(api, _archive(tmp_path))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    # One upload exec and one extract exec before the flip; everything
+    # after it denied.
+    assert api.policy_deny_at_exec[:2] == [False, False]
+    assert all(api.policy_deny_at_exec[2:])
+    scripts = _scripts(api)
+    assert "atlas-toolchain.tar.gz" in scripts[0]
+    assert "atlas-toolchain:extracted" in scripts[1]
+    sequence = ops(api)
+    flip = sequence.index("set_network_policy")
+    assert sequence[flip : flip + 3] == [
+        "set_network_policy",
+        "get_network_policy",
+        "set_memory_limit",
+    ]
+    execs_before = [i for i, c in enumerate(sequence) if c == "exec" and i < flip]
+    assert len(execs_before) == 2
+
+
+def test_the_archive_path_never_runs_the_setup_phase(tmp_path):
+    """A runner given both the archive and a spec provisions from the
+    archive alone: no pip window opens, the setup commands never exec."""
+    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    report = run_toolchain(api, _archive(tmp_path), setup=SetupSpec((SETUP_ECHO,)))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert not any("atlas-setup-ran" in s for s in _scripts(api))
+    assert api.policy_deny_at_exec[:2] == [False, False]
+
+
+def test_a_failing_extract_fails_closed_and_destroys(tmp_path):
+    """A corrupt or truncated archive -- or any extract the guest refuses
+    -- does not leave a half-installed guest running the review: the run
+    fails closed, the runner is destroyed verified, and no body exec
+    happens."""
+    api = FakeSprites(
+        rules=(
+            ExecRule(
+                "atlas-toolchain:extracted",
+                "__ATLAS_UNPACK_REFUSED__:unreadable\n",
+                2,
+            ),
+        )
+        + DENY_EGRESS
+    )
+    report = run_toolchain(api, _archive(tmp_path))
+    assert report.status is RunnerStatus.FAILED
+    assert "toolchain extract failed" in report.note
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    assert "true" not in " ".join(_scripts(api))
+
+
+def test_an_extract_that_gives_no_verdict_fails_closed(tmp_path):
+    api = FakeSprites(
+        rules=(ExecRule("atlas-toolchain:extracted", "", 0),) + DENY_EGRESS
+    )
+    report = run_toolchain(api, _archive(tmp_path))
+    assert report.status is RunnerStatus.FAILED
+    assert "gave no verdict" in report.note
+    assert api.live_names() == ()
+
+
+def test_an_unreadable_archive_fails_closed_before_any_exec(tmp_path):
+    """The runner holds the archive to the same standards the controller's
+    boundary parse did: an archive that is not a readable toolchain tar
+    runs no exec at all."""
+    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    report = run_toolchain(
+        api, ToolchainArchive(archive_file_name(IDENTITY), IDENTITY, b"garbage")
+    )
+    assert report.status is RunnerStatus.FAILED
+    assert "not a readable" in report.note
+    assert not any(c[0] == "exec" for c in api.calls)
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+def test_an_archive_over_the_byte_cap_fails_closed_before_any_exec():
+    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    report = run_toolchain(
+        api,
+        ToolchainArchive(
+            archive_file_name(IDENTITY), IDENTITY, b"\0" * (64 * 1024 * 1024)
+        ),
+    )
+    assert report.status is RunnerStatus.FAILED
+    assert "over the" in report.note
+    assert not any(c[0] == "exec" for c in api.calls)
+
+
+# ----------------------------------------------------- the local extract
+
+
+def test_the_extract_lands_the_tree_at_the_toolchain_root(tmp_path):
+    """Through the local runner, whose execs are real processes: the
+    packed archive's tree lands under the extract root, manifest
+    included, and the extract exec ran before the flip."""
+    tree = tmp_path / TOOLCHAIN_DIR
+    tree.mkdir()
+    (tree / "bin").mkdir()
+    (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
+    (tree / "manifest-marker").write_bytes(b"payload\n")
+    archive = ToolchainArchive(
+        archive_file_name(IDENTITY), IDENTITY, pack_archive(tree, IDENTITY)
+    )
+    root = str(tmp_path / "extracted")
+    api = LocalSprites()
+    report = run_toolchain(api, archive, toolchain_root=root)
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert (Path(root) / "manifest.json").exists()
+    assert (Path(root) / "manifest-marker").read_bytes() == b"payload\n"
+    flip = ops(api).index("get_network_policy")
+    extract_positions = [
+        i
+        for i, c in enumerate(api.calls)
+        if c[0] == "exec" and "atlas-toolchain:extracted" in c[2]
+    ]
+    # The create, then the upload exec, then the extract: the second exec
+    # this runner ever ran, before the flip.
+    assert extract_positions == [2]
+    assert extract_positions[0] < flip
+
+
+# ------------------------------------------------------- the bridge chain
+
+
+def test_the_archive_chain_stages_pytest_and_run_tests_returns_a_real_run(tmp_path):
+    """The offline chain the issue's acceptance rests on: the baked
+    archive uploads and extracts before the flip, the staging probe finds
+    the interpreter the extract landed, and `run_tests` returns a real
+    run -- exit 0 with pytest's own summary counts -- never the
+    tool-missing gap. One fresh runner, one create: no setup phase, no
+    checkpoint."""
+    sprites = FakeSprites(
+        rules=(
+            EXTRACT_RULE,
+            ExecRule(
+                "atlas-git",
+                (
+                    "atlas-git:/usr/bin/git\ngit version 2.43.0\n"
+                    f"atlas-pytest:{TOOLCHAIN_PYTHON}:3.13.17\n"
+                    f"atlas-shim:{TOOLCHAIN_PYTHON}:3.13.17\n"
+                ),
+                0,
+            ),
+            ExecRule(
+                "atlas-staged",
+                f"atlas-staged:base:{'b' * 40}\natlas-staged:head:{'c' * 40}\n",
+                0,
+            ),
+            ExecRule(
+                "__ATLAS_RUN__",
+                staged_reply() + framed(0, b"1 passed in 0.01s\n"),
+                0,
+            ),
+        )
+    )
+    results = []
+
+    def body(bridge):
+        assert bridge.staged.pytest is not None, (
+            "the probe must find the interpreter the extract landed"
+        )
+        results.append(bridge.call("run_tests", {}))
+        return "done"
+
+    report = run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(
+            source_tarball(
+                {
+                    "calc.py": b"def total(xs):\n    return sum(xs)\n",
+                    "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+                }
+            ),
+            source_tarball(
+                {
+                    "calc.py": b"def total(xs):\n    return sum(xs)\n",
+                    "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+                }
+            ),
+            OLD,
+            HEAD,
+        ),
+        body,
+        redactor=Redactor(),
+        changed=frozenset({"calc.py"}),
+        name=NAME,
+        deadline_s=300.0,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        toolchain=_archive(tmp_path),
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    (run_tests,) = results
+    assert run_tests.status is Status.OK
+    (record,) = run_tests.runs
+    assert record.exit == 0
+    assert record.summary.render() == "1 passed"
+    scripts = _scripts(sprites)
+    extract_index = next(
+        i for i, script in enumerate(scripts) if "atlas-toolchain:extracted" in script
+    )
+    probe_index = next(i for i, script in enumerate(scripts) if "atlas-git" in script)
+    run_index = next(i for i, script in enumerate(scripts) if "__ATLAS_RUN__" in script)
+    assert extract_index < probe_index < run_index
+    denied = [flagged for _name, flagged in sprites.policy_deny_named]
+    assert denied[extract_index] is False
+    assert denied[probe_index] and denied[run_index]
+    assert all(flagged for flagged in denied[extract_index + 1 :])
+    assert [op for op, *_rest in sprites.calls].count("create") == 1
+
+
+# -------------------------------------------------- the coordinator plumb
+
+
+def test_the_coordinator_carries_the_toolchain_into_the_lens_runner(tmp_path):
+    """The archive rides `review_lens` into the lens run's runner the way
+    the setup spec does: the lens's own runner uploads and extracts it
+    before its flip, recorded by the per-exec policy record."""
+    from .agentic import final
+    from .test_coordinator import review
+
+    api = LocalSprites()
+    result, _model, sprites = review(
+        tmp_path,
+        [final()],
+        sprites=api,
+        toolchain=_archive(tmp_path),
+        toolchain_root=str(tmp_path / "toolchain"),
+    )
+    assert sprites is api
+    denies = api.policy_deny_at_exec
+    # The upload and extract execs ran before the flip; every exec from
+    # the egress proof on ran under verified deny-all.
+    assert denies[:2] == [False, False]
+    assert denies[2:] and all(denies[2:])
+    (lens,) = result.lenses
+    assert lens.index == 1
+
+
+# ------------------------------------------------------- the cli decision
+
+
+def test_the_cli_takes_a_matching_archive_from_the_environment(tmp_path):
+    path = tmp_path / archive_file_name(IDENTITY)
+    path.write_bytes(_archive(tmp_path).data)
+    archive, note = _toolchain_archive(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+    )
+    assert archive is not None
+    assert archive.identity == IDENTITY
+    assert note == ""
+
+
+def test_the_cli_without_the_variable_is_todays_setup_path():
+    assert _toolchain_archive({}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)) == (None, "")
+    assert _toolchain_archive(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": "  "}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    ) == (None, "")
+
+
+def test_the_cli_names_a_stale_archive_and_falls_back(tmp_path):
+    stale = spec_identity(SPEC_COMMANDS, {"requirements.txt": b"pytest==7.0.0\n"})
+    path = tmp_path / archive_file_name(stale)
+    path.write_bytes(_archive(tmp_path, stale).data)
+    archive, note = _toolchain_archive(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    )
+    assert archive is None
+    assert stale in note and IDENTITY in note
+    assert "setup phase" in note
+
+
+def test_the_cli_names_an_unreadable_archive_and_falls_back(tmp_path):
+    path = tmp_path / "atlas-toolchain-gone.tar.gz"
+    path.write_bytes(b"garbage")
+    archive, note = _toolchain_archive(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    )
+    assert archive is None
+    assert note
+
+
+def test_the_cli_names_a_missing_file_and_falls_back():
+    archive, note = _toolchain_archive(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": "/nonexistent/atlas-toolchain.tar.gz"},
+        SetupSpec(SPEC_COMMANDS, SPEC_FILES),
+    )
+    assert archive is None
+    assert "could not be read" in note
+
+
+def test_the_cli_names_a_configured_archive_with_no_spec(tmp_path):
+    path = tmp_path / "atlas-toolchain-x.tar.gz"
+    path.write_bytes(b"whatever")
+    archive, note = _toolchain_archive({"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, None)
+    assert archive is None
+    assert "no setup spec" in note
+
+
+def test_the_fallback_note_names_no_archive_content(tmp_path):
+    path = tmp_path / "atlas-toolchain-x.tar.gz"
+    path.write_bytes(b"secret-ish archive bytes")
+    _archive_result, note = _toolchain_archive(
+        {"ATLAS_TOOLCHAIN_ARCHIVE": str(path)}, SetupSpec(SPEC_COMMANDS, SPEC_FILES)
+    )
+    assert "secret-ish archive bytes" not in note
