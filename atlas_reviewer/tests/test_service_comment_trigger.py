@@ -241,6 +241,61 @@ def test_the_read_rejects_a_pull_request_that_turned_draft_after_the_comment(
     assert board.states() == ()
 
 
+def test_the_reader_passes_an_absent_state_or_draft_through(tmp_path, monkeypatch):
+    """The reader layer's raw passthrough is what keeps the fail-open
+    closed (round-2 review of #954, M2): a `get_pull` reply that omits
+    `state` or `draft` must reach the handler absent, not defaulted — a
+    reader that filled the defaults in would turn every absent flag
+    into an admit shape and queue a paid review. The faked client pins
+    the reader itself; the handler pin behind it shows the refusal the
+    absent fields produce."""
+    import atlas_reviewer.service as service_module
+
+    class _Client:
+        """A `get_pull` reply that names the head and omits both
+        `state` and `draft`."""
+
+        def get_pull(self, repo: str, number: int) -> dict:
+            return {"head": {"sha": SHA_B}}
+
+    class _OpenClient(_Client):
+        def get_pull(self, repo: str, number: int) -> dict:
+            return {"head": {"sha": SHA_B}, "state": "open"}
+
+    client = _Client()
+    monkeypatch.setattr(
+        service_module, "_read_client", lambda config, env: (client, "")
+    )
+    config = _config(tmp_path)
+    reader, reason = _comment_head_reader(config, {})
+    assert reader is not None and reason == ""
+    head = reader(REPO, 7)
+    assert head.head_sha == SHA_B
+    # Absent stays absent: the fields are None, not the open/not-draft
+    # defaults a fail-open regression would fill in.
+    assert head.state is None
+    assert head.draft is None
+    board = Board(tmp_path / "queue.json")
+    result = _deliver(config, board, _comment_body(), head_reader=reader)
+    assert result.detail == "ignored:state"
+    assert board.states() == ()
+    # A reply that carries the state but omits the draft flag is
+    # refused on the draft, not defaulted into not-draft.
+    open_client = _OpenClient()
+    monkeypatch.setattr(
+        service_module, "_read_client", lambda config, env: (open_client, "")
+    )
+    reader, reason = _comment_head_reader(config, {})
+    assert reader is not None and reason == ""
+    head = reader(REPO, 7)
+    assert head.state == "open"
+    assert head.draft is None
+    board = Board(tmp_path / "queue.json")
+    result = _deliver(config, board, _comment_body(), head_reader=reader)
+    assert result.detail == "ignored:draft"
+    assert board.states() == ()
+
+
 def test_an_explicit_command_login_replaces_the_owner_association(tmp_path):
     config = _config(tmp_path, review_command_login="ReleaseBot")
     board = Board(tmp_path / "queue.json")
