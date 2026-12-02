@@ -1734,14 +1734,17 @@ def _toolchain_wiring(
     root = TOOLCHAIN_ROOT if scratch is None else str(Path(scratch) / "toolchain")
     if not path:
         return None, "", root
-    configured_path = Path(path)
     try:
-        size = configured_path.stat().st_size
+        # One open, one bounded read: at most a cap-plus-one read lands in
+        # memory, so a file that grows or is replaced after any size check
+        # cannot make the controller load an unbounded archive -- the
+        # over-cap result is refused through the same named fallback a
+        # stat-time check produced.
+        with open(path, "rb") as handle:
+            configured = handle.read(TOOLCHAIN_ARCHIVE_MAX_BYTES + 1)
     except OSError:
         return None, _TOOLCHAIN_UNREADABLE_NOTE, root
-    if size > TOOLCHAIN_ARCHIVE_MAX_BYTES:
-        # The cap is checked on the file's size before its bytes are read:
-        # an over-cap misconfiguration is refused without loading it.
+    if len(configured) > TOOLCHAIN_ARCHIVE_MAX_BYTES:
         return (
             None,
             (
@@ -1751,10 +1754,6 @@ def _toolchain_wiring(
             ),
             root,
         )
-    try:
-        configured = configured_path.read_bytes()
-    except OSError:
-        return None, _TOOLCHAIN_UNREADABLE_NOTE, root
     decision = decide_toolchain(
         spec.commands if spec is not None else (),
         spec.files if spec is not None else {},

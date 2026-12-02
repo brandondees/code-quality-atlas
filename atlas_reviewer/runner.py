@@ -1725,32 +1725,44 @@ def toolchain_python(root: str = TOOLCHAIN_ROOT) -> str:
 
 
 def toolchain_extract_script(
-    archive: str, root: str, limits: UnpackLimits = TOOLCHAIN_UNPACK
+    archive: str,
+    root: str,
+    recorded_base: str,
+    limits: UnpackLimits = TOOLCHAIN_UNPACK,
 ) -> str:
     """The extract the runner runs before the flip (issue #819, D95's
     archive stand-in): the archive unpacked into the toolchain root within
-    `limits` (`guest_unpack`), then two verdict lines -- the extract tag
-    the controller requires, and the guest's own answer for the
-    interpreter the payload's `bin/python3` resolves through, which the
-    controller holds against the manifest's recorded base interpreter.
-    The base answer is the resolved path only when it is an existing
-    executable, `absent` otherwise: GNU `readlink -f` succeeds when only
-    the path's last component is missing, printing the link's own target
-    string, so a guest that lacks the baked base interpreter would
-    otherwise answer with exactly the manifest's record and pass the
-    check vacuously. The base query runs only after the unpack and its
-    own echo succeeded, inside the same `&&` chain -- a refused or failed
-    unpack keeps its nonzero exit and the refusal tag `unpack_refusal`
-    reads, instead of the script's last echo making the whole thing exit
-    0 with `base:absent` and the typed reason lost. An extract that stops
-    short of printing its lines is a failure, never a half-installed
-    review."""
+    `limits` (`guest_unpack`), then three verdict lines -- the extract tag
+    the controller requires, the guest's own answer for the interpreter
+    the payload's `bin/python3` resolves through, and the guest's
+    resolution of the manifest's recorded base interpreter. The controller
+    cannot resolve the guest's symlinks from the host, so the recorded
+    path is resolved in the guest too: the archive is taken when both
+    resolve to the same executable, which accepts a manifest that named
+    its base by a path that is itself a symlink (`/usr/bin/python3` for a
+    bake whose base is `/usr/bin/python3.12`) without opening the door to
+    a different interpreter. The base answer is the resolved path only
+    when it is an existing executable, `absent` otherwise: GNU `readlink
+    -f` succeeds when only the path's last component is missing, printing
+    the link's own target string, so a guest that lacks the baked base
+    interpreter would otherwise answer with exactly the manifest's record
+    and pass the check vacuously. The verdict lines run only after the
+    unpack and its own echo succeeded, inside the same `&&` chain -- a
+    refused or failed unpack keeps its nonzero exit and the refusal tag
+    `unpack_refusal` reads, instead of the script's last echo making the
+    whole thing exit 0 with `base:absent` and the typed reason lost. An
+    extract that stops short of printing its lines is a failure, never a
+    half-installed review."""
     python = shlex.quote(toolchain_python(root))
+    recorded = shlex.quote(recorded_base)
     base_query = (
         "resolved=$(readlink -f "
         f"{python} 2>/dev/null); "
+        "recorded_resolved=$(readlink -f "
+        f"{recorded} 2>/dev/null); "
         'if [ -n "$resolved" ] && [ -x "$resolved" ]; then '
         f'echo "{TOOLCHAIN_TAG}-base:$resolved"; '
+        f'echo "{TOOLCHAIN_TAG}-recorded:$recorded_resolved"; '
         f'else echo "{TOOLCHAIN_TAG}-base:absent"; fi'
     )
     return (
@@ -1787,12 +1799,14 @@ def _toolchain_phase(run: _Run) -> None:
         _Exec(
             "toolchain",
             "toolchain extract",
-            toolchain_extract_script(archive_path, run.toolchain_root),
+            toolchain_extract_script(
+                archive_path, run.toolchain_root, toolchain.base_interpreter
+            ),
             budget_s=TOOLCHAIN_BUDGET_S,
         ),
     )  # fmt: skip
     base = _confirm_toolchain_extract(code, text)
-    if base != toolchain.base_interpreter:
+    if base != toolchain.base_interpreter and base != _recorded_resolution(text):
         run.telemetry.record(
             "toolchain",
             "base interpreter mismatch",
@@ -1826,6 +1840,17 @@ def _toolchain_base_answer(text: str) -> str | None:
     resolves to, or None when the extract printed no answer."""
     found = re.findall(rf"^{TOOLCHAIN_TAG}-base:(.*)$", text, re.MULTILINE)
     return found[-1] if found else None
+
+
+def _recorded_resolution(text: str) -> str | None:
+    """The guest's resolution of the manifest's recorded base path, or
+    None when the guest could not resolve it -- a missing path, or one
+    whose all-but-last components do not exist. The comparison accepts
+    the archive when the payload's python and the recorded base resolve
+    to the same executable; a resolution the guest cannot produce takes
+    the mismatch path."""
+    found = re.findall(rf"^{TOOLCHAIN_TAG}-recorded:(.*)$", text, re.MULTILINE)
+    return found[-1] if found and found[-1] else None
 
 
 def _confirm_toolchain_extract(code: int | None, text: str) -> str:

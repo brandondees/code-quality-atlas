@@ -3573,6 +3573,9 @@ def run_bridge(
             root,
             unpack,
             probe_candidates,
+            pytest_preferred=(
+                toolchain_python(toolchain_root) if toolchain is not None else None
+            ),
             history_bundle=history_bundle,
             history_base=history_base,
         )

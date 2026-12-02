@@ -16,6 +16,7 @@ from atlas_reviewer.cli import TOOLCHAIN_ROOT as LIVE_TOOLCHAIN_ROOT
 from atlas_reviewer.cli import _toolchain_wiring
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.interpreter import PYENV_VERSIONS
 from atlas_reviewer.local_runner import LocalSprites
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
@@ -612,7 +613,7 @@ def test_a_refused_unpack_keeps_its_typed_refusal_and_exit(tmp_path):
     archive_path = tmp_path / "not-a-tar.tar.gz"
     archive_path.write_bytes(b"garbage, not a tarball")
     script = toolchain_extract_script(
-        str(archive_path), str(tmp_path / "root"), TOOLCHAIN_UNPACK
+        str(archive_path), str(tmp_path / "root"), "/usr/bin/python3", TOOLCHAIN_UNPACK
     )
     proc = subprocess.run(
         list(exec_argv(script, 0)),
@@ -667,3 +668,113 @@ def test_two_runners_upload_their_archives_to_distinct_guest_paths(tmp_path):
         paths.append(upload.split("cat > ")[1].split(" ")[0])
     assert paths[0] != paths[1]
     assert all(path.startswith("/tmp/atlas-toolchain-") for path in paths)
+
+
+def test_a_reported_baked_interpreter_wins_over_a_newer_image_one(tmp_path):
+    """The README's own claim -- the toolchain's pytest is the one
+    `run_tests` and `mutate` find -- must hold when the image also
+    carries a newer interpreter that reports pytest (a customized image,
+    or the setup fallback having run on the same runner): the baked
+    interpreter is the one whose packages the archive carries, so a
+    reported baked interpreter is selected ahead of version ordering."""
+    newer_pyenv = f"{PYENV_VERSIONS}/3.14.0/bin/python3"
+    sprites = FakeSprites(
+        rules=(
+            EXTRACT_RULE,
+            ExecRule(
+                "atlas-git",
+                (
+                    "atlas-git:/usr/bin/git\ngit version 2.43.0\n"
+                    f"atlas-pytest:{newer_pyenv}:3.14.0\n"
+                    f"atlas-pytest:{TOOLCHAIN_PYTHON}:3.13.17\n"
+                    f"atlas-shim:{TOOLCHAIN_PYTHON}:3.13.17\n"
+                ),
+                0,
+            ),
+            ExecRule(
+                "atlas-staged",
+                f"atlas-staged:base:{'b' * 40}\natlas-staged:head:{'c' * 40}\n",
+                0,
+            ),
+        )
+    )
+
+    def body(bridge):
+        assert bridge.staged.pytest is not None
+        assert bridge.staged.pytest.path == TOOLCHAIN_PYTHON, (
+            f"the image's newer interpreter won: {bridge.staged.pytest.path}"
+        )
+        return "done"
+
+    report = run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(source_tarball(), source_tarball(), OLD, HEAD),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name=NAME,
+        deadline_s=300.0,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        toolchain=_archive(tmp_path),
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+
+
+def test_a_recorded_base_that_resolves_to_the_same_executable_is_taken(
+    tmp_path,
+):
+    """The manifest may record the interpreter by a path that is itself a
+    symlink (`/usr/bin/python3` for a bake whose base is
+    `/usr/bin/python3.12`): the guest resolves both the payload's python
+    and the recorded path with `readlink -f`, and when the two resolve to
+    the same executable the archive is taken -- the exact-comparison
+    failure this replaces sent a compatible archive to the setup
+    fallback, or failed closed with none declared. A recorded path the
+    guest cannot resolve, or one resolving to a different executable,
+    still takes the mismatch path."""
+    tree = tmp_path / TOOLCHAIN_DIR
+    tree.mkdir()
+    (tree / "bin").mkdir()
+    (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
+    (tree / "bin" / "python3").symlink_to("/usr/bin/python3")
+    recorded = "/usr/bin/python3"
+    archive = ToolchainArchive(
+        archive_file_name(IDENTITY),
+        IDENTITY,
+        pack_archive(tree, IDENTITY, base_interpreter=recorded),
+        recorded,
+        str(tree),
+    )
+    api = LocalSprites()
+    report = run_toolchain(api, archive, toolchain_root=str(tmp_path / "extracted"))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    # The archive path was taken: no setup fallback ran.
+    assert not any("atlas-setup-ran" in s for s in _scripts(api))
+
+
+def test_a_recorded_base_resolving_elsewhere_still_mismatches(tmp_path):
+    """The resolution allowance is not a blanket: a recorded path the
+    guest resolves to a different executable than the payload's python
+    resolves to is the mismatch it always was."""
+    tree = tmp_path / TOOLCHAIN_DIR
+    tree.mkdir()
+    (tree / "bin").mkdir()
+    (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
+    (tree / "bin" / "python3").symlink_to("/usr/bin/python3")
+    recorded = "/nonexistent/python3.11"
+    archive = ToolchainArchive(
+        archive_file_name(IDENTITY),
+        IDENTITY,
+        pack_archive(tree, IDENTITY, base_interpreter=recorded),
+        recorded,
+        str(tree),
+    )
+    api = LocalSprites()
+    report = run_toolchain(
+        api, archive, toolchain_root=str(tmp_path / "extracted-other")
+    )
+    assert report.status is RunnerStatus.FAILED, report.note
+    assert "base interpreter" in report.note
+    assert api.live_names() == ()
