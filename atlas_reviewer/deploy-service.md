@@ -387,6 +387,16 @@ event-driven admission by the delivery's pull-request fields, which a
 comment payload does not carry, and a review the owner explicitly asked
 for is the request itself. The daily spend bounds apply before that read.
 
+**This repository's own setting (D105).** The default-branch `REVIEW.md`
+of `brandondees/code-quality-atlas` carries
+`review_skip_events: opened, synchronize, ready_for_review, edited`, so
+once the `ATLAS_REVIEW_REPOS` allowlist names this repository again,
+every automatic `pull_request` delivery is skipped with the
+`repo-skip-event` reason — recorded, not silent — and the repository is
+reviewed only on request, through the comment trigger. Remove the line,
+or narrow it, when the service is reliable enough to review
+automatically again.
+
 ## The status on the pull request (issue #910)
 
 The service publishes each review's status on its own pull request, so a

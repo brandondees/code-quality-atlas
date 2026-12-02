@@ -4,11 +4,13 @@ lines, the narrowing of an already-admitted delivery, and the retarget
 (``edited`` with ``changes.base``) re-admission."""
 
 import json
+from pathlib import Path
 
 from atlas_reviewer.service_admit import (
     BASE_BRANCH_REASON,
     NO_NARROWING,
     SKIP_EVENT_REASON,
+    SKIPPABLE_EVENTS,
     Admitted,
     Ignored,
     admit,
@@ -330,3 +332,16 @@ def test_a_retarget_of_a_closed_pr_is_ignored():
     closed = _delivery("edited", changes={"base": {"ref": {"from": "old"}}})
     closed["pull_request"]["state"] = "closed"
     assert admit(closed, frozenset({"o/r"})) == Ignored("state")
+
+
+def test_this_repos_own_review_md_skips_every_event():
+    """D105's own-repo setting, pinned where the parser is tested: the
+    root `REVIEW.md` carries one usable `review_skip_events:` line
+    naming every skippable event, with no unusable-line note — so the
+    automatic `pull_request` reviews stay off while the service is not
+    yet reliable, and a copy that drops or garbles the line fails
+    here."""
+    root = Path(__file__).resolve().parents[2]
+    admission = parse_repo_admission((root / "REVIEW.md").read_text(encoding="utf-8"))
+    assert admission.skip_events == SKIPPABLE_EVENTS
+    assert admission.notes == ()

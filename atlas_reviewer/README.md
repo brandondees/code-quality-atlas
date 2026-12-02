@@ -176,7 +176,11 @@ consequence differs per event:
   for its next push, which arrives as `synchronize` — a PR that
   retargets and merges with no further push is never reviewed on its new
   base;
-- skipping all four means the repository is never reviewed.
+- skipping all four means the repository is never reviewed
+automatically — and, with the comment trigger above in place, that is
+not the same as never reviewed: an owner's `/atlas review` comment still
+queues the review of the current head, because the trigger is a request,
+not an event, and does not go through this narrowing.
 
 The owner decides; the service records every skip with its reason so the
 decision's effect is visible in the telemetry.
