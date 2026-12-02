@@ -7382,3 +7382,41 @@ losing one exec POST each at about 29s) is gone at the source rather
 than absorbed by a retry. The regression test stands a local HTTP/1.1
 `Connection: close` + Content-Length server in front of the real
 transport and failed with the live error before the fix.
+
+## 2026-12-01 — the probe uploads at the sizes the short-chunk class lives at (#934)
+
+The probe's upload round-trip carried 75 KB and 200 KB — a few chunks
+each at `UPLOAD_CHUNK_BYTES` — so it could never reproduce #929's short
+chunk 22 (1,372,696 of 1,408,000 bytes, a chunked upload dying 36 KB
+short of its end): that class only appeared at the 3–8 MB tree and
+history-bundle sizes, and only in a live or paid review. The protocol
+probe now uploads 3 MiB and 8 MiB through the same `_upload` path with
+its per-chunk confirmations and bounded retries, so the class fails on
+the fake or in the probe, not in a paid run. The probe-runner's
+`--deadline-seconds` default moves to 600s, because the payloads the
+probe now carries — one chunked exec after another at the runner's chunk
+size — cannot fit the 120s default the flag predated, and a probe that
+dies at its own deadline reads as a defect. The README's probe section
+and flag list carry the same shapes.
+
+## 2026-12-01 — the #934 stack's fix round 2
+
+Four small closures from the routine reviews. The transport's drain now
+applies its byte cap on every path, including the read that completes a
+`Connection: close` response — the `isclosed` end had handed back the
+final accumulation before the cap was consulted, and an oversized
+close-length echo came back whole instead of raising; a regression test
+sends exactly that shape. After a `cleaned` create the final destroy
+verifies only — the retry loop had re-opened a window for a sibling's
+create to land on the freed name, and the delete could not tell it from
+anything of this run's, while the cleaned create itself had already
+completed server-side before its cleanup deleted it. The policy-call
+retry retries verdict losses only (`_is_verdict_loss`): a streamed
+response that stopped arriving, a socket timeout, or the plain boundary
+error a 5xx, a dead connection or an unreadable body arrives as — an
+oversized response or another delivered answer raises at once, pinned by
+tests, beside the pin that a 403 refusal is attempted exactly once. And
+the chunk-count arithmetic the reviews caught in the probe's prose is
+gone: the comments, help text and README name `UPLOAD_CHUNK_BYTES` and
+the 64,000-byte exec instead of per-payload chunk tallies, and the
+deadline test asserts the parser's own default rather than a constant.
