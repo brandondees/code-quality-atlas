@@ -301,7 +301,7 @@ def _drain(
     def cut() -> bool:
         return first.fired.is_set() or total.fired.is_set()
 
-    while len(received) <= cap:
+    while True:
         wait = stream.wait_s(got_any=bool(received))
         if wait <= 0:
             raise stream.stalled(bytes(received), resp.status)
@@ -321,9 +321,20 @@ def _drain(
         if not chunk:
             return bytes(received)
         received += chunk
-    raise ResponseTooLargeError(
-        f"response from {safe_url(stream.url)} exceeded {cap} bytes"
-    )
+        # The cap applies after every accumulation, including the read
+        # that completes a `Connection: close` body.
+        if len(received) > cap:
+            raise ResponseTooLargeError(
+                f"response from {safe_url(stream.url)} exceeded {cap} bytes"
+            )
+        # `read1` closes the response in the same call that returns its
+        # last byte (`HTTPResponse.read1` closes it once `Content-Length`
+        # is spent), so the response is over here even though the chunk
+        # was not empty; looping again would call `settimeout` on the
+        # socket the response has already closed, and raise
+        # `[Errno 9] Bad file descriptor`.
+        if resp.isclosed():
+            return bytes(received)
 
 
 def _read(stream: object, cap: int, url: str) -> bytes:
