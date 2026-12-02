@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from http.client import HTTPConnection
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
@@ -854,6 +855,146 @@ def test_the_service_log_cap_holds_days_of_events_not_one_megabyte():
     from atlas_reviewer import service
 
     assert service._SERVICE_LOG_BYTES >= 32 * 1024 * 1024
+
+
+def _sprites_failure_line(
+    seq: int,
+    *,
+    step: str = "resolve python",
+    http_status: int | None = 500,
+    request_id: str = "",
+    attempt: int | None = None,
+    duration_s: float = 5.1,
+) -> str:
+    """One child event line as `Event.as_json` writes it, with the
+    evidence fields the Sprites adapter's errors carry. The event's own
+    `status` is ok/error and the field `http_status` is the HTTP one."""
+    event: dict[str, Any] = {
+        "seq": seq,
+        "phase": "exec",
+        "step": step,
+        "status": "error",
+        "start_s": 1.0,
+        "duration_s": duration_s,
+        "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+    }
+    if http_status is not None:
+        event["http_status"] = http_status
+    if request_id:
+        event["request_id"] = request_id
+    if attempt is not None:
+        event["attempt"] = attempt
+    return json.dumps(event)
+
+
+def test_the_failure_relay_reads_the_last_runs_sprites_failures(tmp_path):
+    """The child's events file is append-only across a head's runs and
+    `seq` restarts per run, so an earlier attempt's failures -- inside an
+    earlier span -- are not relayed a second time, and the fields are
+    trimmed to what names the failure."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    earlier = _sprites_failure_line(1, request_id="old")
+    retried = json.dumps(
+        {
+            "seq": 9,
+            "phase": "exec",
+            "step": "retried",
+            "status": "error",
+            "attempt": 2,
+            "wait_s": 1.0,
+            "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+            "http_status": 500,
+            "request_id": "01ABC",
+            "error": "Sprites HTTP 500 for POST",
+        }
+    )
+    path = tmp_path / "events.jsonl"
+    path.write_text(
+        earlier
+        + "\n"
+        + '{"seq": 1, "phase": "run", "step": "start"}\n'
+        + _sprites_failure_line(2)
+        + "\n"
+        + _sprites_failure_line(3, http_status=None, request_id="01ABC")
+        + "\n"
+        + _sprites_failure_line(4, request_id="01DEF")
+        + "\n"
+        + retried
+        + "\n",
+        encoding="utf-8",
+    )
+    failures = sprites_failures(path.with_name(path.name + ".1"), path)
+    assert [f.get("request_id", "") for f in failures] == [
+        "",
+        "01ABC",
+        "01DEF",
+        "01ABC",
+    ]
+    assert failures[0] == {
+        "sprites_step": "resolve python",
+        "http_status": 500,
+        "latency_s": 5.1,
+        "error": "",
+    }
+    assert failures[-1]["attempt"] == 2
+    assert failures[-1]["error"] == "Sprites HTTP 500 for POST"
+    # A transport failure carries no HTTP status and none is invented.
+    assert "http_status" not in failures[1]
+
+
+def test_the_failure_relay_reads_nothing_from_a_file_it_cannot_parse(tmp_path):
+    from atlas_reviewer.service_run import sprites_failures
+
+    (tmp_path / "events.jsonl").write_text("not json\n\xfe\n", encoding="utf-8")
+    assert sprites_failures(tmp_path / "events.jsonl") == ()
+    assert sprites_failures(tmp_path / "absent.jsonl") == ()
+
+
+def test_the_worker_relays_the_childs_sprites_failures_to_the_service_log(tmp_path):
+    """A review whose Sprites calls failed -- whether or not the review
+    itself posted -- leaves every failed call on the service JSONL and
+    stderr, where the operator looks first."""
+    from atlas_reviewer.service_run import ReviewRun
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("kept until the job ends\n", encoding="utf-8")
+    failure = {
+        "sprites_step": "resolve python",
+        "http_status": 500,
+        "request_id": "01ABC",
+        "latency_s": 5.1,
+        "error": "Sprites HTTP 500 for POST https://api.sprites.dev/v1/sprites/x/exec",
+    }
+    lines: list[str] = []
+
+    from atlas_reviewer.service import _LoggingSink
+
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        telemetry = Telemetry(
+            SystemClock(),
+            sink=_LoggingSink(sink, lines.append),
+            scrub=lambda text: text,
+        )
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(
+                False, error="no", sprites_failures=(failure,)
+            ),
+            telemetry,
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    logged = (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+    assert '"step": "sprites failure"' in logged
+    assert '"request_id": "01ABC"' in logged
+    assert '"http_status": 500' in logged
+    assert '"sprites_step": "resolve python"' in logged
+    assert any("sprites failure" in line and "01ABC" in line for line in lines), lines
 
 
 def test_the_module_refuses_a_port_other_than_8080(tmp_path):

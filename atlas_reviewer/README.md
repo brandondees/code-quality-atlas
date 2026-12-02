@@ -443,7 +443,12 @@ draft's cost lines when the review finished, from the last progress
 record when it was cancelled, `measured: unknown` when neither exists),
 and the queued follow-up is a `follow-up queued` event — all in
 `service.jsonl`, tagged with the heads, so the numbers the threshold is
-tuned on can be read against each decision.
+tuned on can be read against each decision. A finished review's child
+events are also scanned for Sprites failure events — every failed
+Sprites call, with the endpoint, HTTP status, request id, attempt and
+latency that names it — and each is relayed into `service.jsonl` and the
+operator log, so an incident is reconstructible from the volume alone
+even when the review itself posted.
 
 The follow-up review of a kept head is a **delta review** (`delta.py`).
 Its subject is still the whole pull request at the new head — the

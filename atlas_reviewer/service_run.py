@@ -70,6 +70,7 @@ from atlas_reviewer.funding import (
     FundingChoice,
     active_choice,
 )
+from atlas_reviewer.head_change import _is_run_start
 from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.lens_contract import Severity
@@ -456,6 +457,14 @@ class ReviewRun:
     ok: bool
     report: ReviewReport | None = None
     error: str = ""
+    sprites_failures: tuple[dict[str, Any], ...] = ()
+    """The review child's own Sprites failure events, read back from its
+    events file after the run and relayed into the service log by the
+    worker: every failed Sprites call with the endpoint, status, request
+    id, attempt and latency that names it, whatever the review's exit
+    was. Fly's own log retention keeps about a minute, so this relay --
+    into the service JSONL and stderr, on the volume -- is what makes an
+    incident reconstructible after the fact."""
 
 
 def run_dir(root: Path, event: PrEvent) -> Path:
@@ -619,20 +628,32 @@ def make_runner(
             deadline_s=deadline_s,
             clock=clock,
         )
+        events = directory / "events.jsonl"
+        failures = sprites_failures(events.with_name(events.name + ".1"), events)
         if code == _DEADLINE_EXIT:
-            return ReviewRun(False, error="review deadline")
+            return ReviewRun(False, error="review deadline", sprites_failures=failures)
         if code is None or cancel.is_set():
-            return ReviewRun(False, error="superseded")
+            return ReviewRun(False, error="superseded", sprites_failures=failures)
         if code not in POSTABLE_EXITS:
-            return ReviewRun(False, error=f"review exited {code}: {_tail(stderr_path)}")
+            return ReviewRun(
+                False,
+                error=f"review exited {code}: {_tail(stderr_path)}",
+                sprites_failures=failures,
+            )
         draft_path = directory / "draft.md"
         if not draft_path.is_file():
-            return ReviewRun(False, error=f"review exited {code} without a draft")
+            return ReviewRun(
+                False,
+                error=f"review exited {code} without a draft",
+                sprites_failures=failures,
+            )
         try:
             draft = draft_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             return ReviewRun(
-                False, error=f"could not read the draft: {type(exc).__name__}"
+                False,
+                error=f"could not read the draft: {type(exc).__name__}",
+                sprites_failures=failures,
             )
         try:
             report = summarize_draft(draft, expect=config.mode)
@@ -640,8 +661,9 @@ def make_runner(
             return ReviewRun(
                 False,
                 error=f"draft parse failed: {type(exc).__name__}: {exc}",
+                sprites_failures=failures,
             )
-        return ReviewRun(True, report)
+        return ReviewRun(True, report, sprites_failures=failures)
 
     return run
 
@@ -1292,6 +1314,65 @@ def _tail(path: Path, limit: int = 500) -> str:
     except OSError:
         return ""
     return text[-limit:]
+
+
+# How much of one child's events file the failure relay reads per file,
+# bounded: the events file is append-only across a head's runs, and the
+# relay only ever wants the last run's failures, which the file's end
+# holds.
+_SPRITES_SCAN_BYTES = 2 * 1024 * 1024
+# How many of one run's Sprites failure events the relay carries into the
+# service log at most, newest last: enough for an incident's worth of
+# failed attempts, bounded so a pathology cannot balloon the service log.
+_SPRITES_FAILURES_KEPT = 20
+
+
+def sprites_failures(*paths: Path) -> tuple[dict[str, Any], ...]:
+    """The **last run's** Sprites failure events from a review child's
+    events files, oldest first, each trimmed to what names the failure:
+    the step, the endpoint, the HTTP status, the request id, the retry
+    attempt when the event carries one, the latency, and the scrubbed
+    error.
+
+    The events file is append-only across a head's runs and the sink's
+    `seq` restarts per run, so the last `seq: 1` line delimits this run's
+    span -- an earlier attempt's failures are inside an earlier span and
+    are not relayed a second time. A file that cannot be read, or a line
+    that does not parse, contributes nothing: the relay is evidence, not
+    a gate. A failure event is one whose `endpoint` field is filled --
+    the marker the Sprites adapter leaves on every error it raises --
+    with an error status, which covers exec, control-plane and cleanup
+    calls alike."""
+    lines: list[str] = []
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines.extend(text[-_SPRITES_SCAN_BYTES:].splitlines())
+    starts = [i for i, line in enumerate(lines) if _is_run_start(line)]
+    if not starts:
+        return ()
+    failures: list[dict[str, Any]] = []
+    for line in lines[starts[-1] :]:
+        try:
+            data = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("status") != "error":
+            continue
+        endpoint = data.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint:
+            continue
+        failure: dict[str, Any] = {"sprites_step": data.get("step", "")}
+        for key in ("http_status", "request_id", "attempt"):
+            if key in data:
+                failure[key] = data[key]
+        if "duration_s" in data:
+            failure["latency_s"] = data["duration_s"]
+        failure["error"] = data.get("error", "")
+        failures.append(failure)
+    return tuple(failures[-_SPRITES_FAILURES_KEPT:])
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:
