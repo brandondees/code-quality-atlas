@@ -363,12 +363,19 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
     marker = tmp_path / "bake" / "grandchild.pid"
     spawn_src = (
         "import os, pathlib, subprocess, sys, time\n"
-        "child = subprocess.Popen([\n"
-        "    sys.executable, '-c',\n"
-        '    "import os, pathlib, time; '
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c',\n"
+        '     "import os, pathlib, time; '
         "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
-        '.write_text(str(os.getpid())); time.sleep(120)",\n'
-        "])\n"
+        '.write_text(str(os.getpid())); time.sleep(120)"],\n'
+        # The grandchild inherits the command's pipes unless they are
+        # redirected: holding them, a direct-child-only kill leaves the
+        # runner's reaper blocked on the pipes until the grandchild's own
+        # sleep ends, the poll finds it gone anyway, and the test cannot
+        # fail under the bug it targets. DEVNULL severs that.
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
