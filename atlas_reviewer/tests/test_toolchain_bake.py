@@ -362,13 +362,19 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
     """A hung pip build backend must not outlive its bound: the bound
     kills the command's whole process group, the grandchild included."""
     marker = tmp_path / "bake" / "grandchild.pid"
+    grandchild_src = (
+        "import os, pathlib, time\n"
+        "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
+        ".write_text(str(os.getpid()))\n"
+        "while not pathlib.Path(os.environ['BAKE_CHILD_READY']).exists():\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(120)"
+    )
     spawn_src = (
         "import os, pathlib, subprocess, sys, time\n"
+        f"grandchild_src = {grandchild_src!r}\n"
         "child = subprocess.Popen(\n"
-        "    [sys.executable, '-c',\n"
-        '     "import os, pathlib, time; '
-        "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
-        '.write_text(str(os.getpid())); time.sleep(120)"],\n'
+        "    [sys.executable, '-c', grandchild_src],\n"
         # The grandchild inherits the command's pipes unless they are
         # redirected: holding them, a direct-child-only kill leaves the
         # runner's reaper blocked on the pipes until the grandchild's own
@@ -377,6 +383,11 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         "    stdout=subprocess.DEVNULL,\n"
         "    stderr=subprocess.DEVNULL,\n"
         ")\n"
+        # The command's own readiness marker tells the test the
+        # descendant's pid is on disk: the child waits for it before its
+        # own long sleep, so the bound cannot fire before the descendant
+        # the test asserts about even exists.
+        "pathlib.Path(os.environ['BAKE_CHILD_READY']).write_text('1')\n"
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
@@ -394,8 +405,14 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
             FILES,
             tmp_path / "bake",
             sys.executable,
-            SubprocessBake(bound_s=2, env_extra={"BAKE_GRANDCHILD": str(marker)}),
-            venv_command=("true",),
+            SubprocessBake(
+                bound_s=10,
+                env_extra={
+                    "BAKE_GRANDCHILD": str(marker),
+                    "BAKE_CHILD_READY": str(tmp_path / "bake" / "child-ready"),
+                },
+            ),
+            venv_command=("/usr/bin/true",),
         )
     assert marker.exists(), "the grandchild ran"
     grandchild = int(marker.read_text())
@@ -407,9 +424,6 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         time.sleep(0.1)
     else:
         pytest.fail("the grandchild outlived the bake's bound")
-
-
-# ------------------------------------------------------------- the command
 
 
 def test_the_bake_command_refuses_a_repeated_declared_file(tmp_path):
@@ -544,36 +558,60 @@ def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
     would keep the runner's reaper blocked until it exited -- the bake
     hanging past its own bound, the property the bounded reaping exists
     to prevent. The bake must fail closed within its bound, and the test
-    kills its own survivor."""
+    kills its own survivor however its assertions go."""
     import signal
 
     marker = tmp_path / "bake" / "survivor.pid"
+    grandchild_src = (
+        "import os, pathlib, time\n"
+        "os.setsid()\n"
+        "pathlib.Path(os.environ['BAKE_SURVIVOR'])"
+        ".write_text(str(os.getpid()))\n"
+        "while not pathlib.Path(os.environ['BAKE_CHILD_READY']).exists():\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(600)"
+    )
     spawn_src = (
         "import os, pathlib, subprocess, sys, time\n"
+        f"grandchild_src = {grandchild_src!r}\n"
         "child = subprocess.Popen(\n"
-        "    [sys.executable, '-c',\n"
-        '     "import os, pathlib, time; '
-        "os.setsid(); "
-        "pathlib.Path(os.environ['BAKE_SURVIVOR'])"
-        '.write_text(str(os.getpid())); time.sleep(600)"],\n'
+        "    [sys.executable, '-c', grandchild_src],\n"
         ")\n"
+        # The command's own readiness marker tells the test the
+        # descendant's pid is on disk: the child waits for it before its
+        # own long sleep, so the pid outlives any sane startup delay and
+        # the survivor can be cleaned up whatever the assertions did.
+        "pathlib.Path(os.environ['BAKE_CHILD_READY']).write_text('1')\n"
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
+    # The command runs the test host's own interpreter directly: the
+    # fake venv step scaffolds no python, and the pipes whose inheritance
+    # matters here are the command's own.
     commands = ((sys.executable, "-c", spawn_src),)
     started = time.monotonic()
-    with pytest.raises(BoundaryError, match="did not finish"):
-        bake_toolchain(
-            commands,
-            FILES,
-            tmp_path / "bake",
-            sys.executable,
-            SubprocessBake(bound_s=2, env_extra={"BAKE_SURVIVOR": str(marker)}),
-            # The fake venv step keeps the bound a property of the spec
-            # command, not of real venv-creation timing.
-            venv_command=("true",),
-        )
-    elapsed = time.monotonic() - started
-    assert elapsed < 60, f"the bake hung {elapsed:.0f}s past its bound"
-    survivor = int(marker.read_text())
-    os.kill(survivor, signal.SIGKILL)
+    try:
+        with pytest.raises(BoundaryError, match="did not finish"):
+            bake_toolchain(
+                commands,
+                FILES,
+                tmp_path / "bake",
+                sys.executable,
+                SubprocessBake(
+                    bound_s=10,
+                    env_extra={
+                        "BAKE_SURVIVOR": str(marker),
+                        "BAKE_CHILD_READY": str(tmp_path / "bake" / "child-ready"),
+                    },
+                ),
+                # The fake venv step keeps the bound a property of the
+                # spec command, not of real venv-creation timing.
+                venv_command=("/usr/bin/true",),
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 60, f"the bake hung {elapsed:.0f}s past its bound"
+    finally:
+        # The survivor is beyond the group kill's reach; the test kills
+        # it whether the assertions passed or failed.
+        if marker.exists():
+            os.kill(int(marker.read_text()), signal.SIGKILL)
