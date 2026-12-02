@@ -217,8 +217,9 @@ DEFAULT_CREATE_RETRIES = 6
 # before every retry -- the success status is this run's own answer, so
 # the name is this run's Sprite -- and the waits are short -- 0.5s, 1s,
 # 2s -- because a stalled control plane costs a lens seconds of waiting,
-# not the 429 schedule's minutes. `_provision`'s other control-plane
-# calls adopt the same schedule in the stacked slice (#936).
+# not the 429 schedule's minutes. The same schedule serves
+# `_create_attempts` and `_control_retries`, which wraps `_provision`'s
+# deny-all flip, policy read-back and memory limit.
 CONTROL_RETRIES = 3
 CONTROL_RETRY_BASE_S = 0.5
 CONTROL_RETRY_MAX_S = 8.0
@@ -1330,11 +1331,11 @@ def _upload_check(run: _Run) -> str:
 
 def _control_waits(retries: int) -> tuple[float, ...]:
     """`retries` short waits, doubling from `CONTROL_RETRY_BASE_S` and
-    capped at `CONTROL_RETRY_MAX_S`: the schedule a create whose success
-    answer stalled (#934) retries on -- with the default three, at most
-    3.5s of waiting between attempts, against the 429 schedule's minutes.
-    `_provision`'s other control-plane calls adopt it in the stacked
-    slice (#936)."""
+    capped at `CONTROL_RETRY_MAX_S`: the schedule shared by
+    `_create_attempts` (a create whose success answer stalled, #934) and
+    `_control_retries` (`_provision`'s deny-all flip, policy read-back and
+    memory limit) -- with the default three, at most 3.5s of waiting
+    between attempts, against the 429 schedule's minutes."""
     return tuple(
         min(CONTROL_RETRY_BASE_S * 2**i, CONTROL_RETRY_MAX_S)
         for i in range(max(retries, 0))

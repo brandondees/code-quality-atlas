@@ -458,6 +458,7 @@ def _flaky(method_name, failure, times):
 def test_a_verdict_loss_on_a_policy_call_is_retried_and_the_run_completes(
     monkeypatch, stage
 ):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky(stage, BoundaryError("Sprites HTTP 503 for POST"), 1)(rules=OK_RULES)
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
@@ -471,6 +472,7 @@ def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
     """Exhausting the schedule still refuses to run the lens: the flip or
     its read-back never confirmed, so the run fails with no exec at all,
     and the runner is destroyed."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky(
         "set_network_policy", StreamTimeoutError("no response within 30s"), 10**9
     )(rules=OK_RULES)
@@ -483,6 +485,7 @@ def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
 
 
 def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky(
         "get_network_policy", BoundaryError("Sprites HTTP 503 for GET"), 10**9
     )(rules=OK_RULES)
@@ -574,7 +577,8 @@ def test_a_policy_answer_that_is_not_a_verdict_loss_is_never_retried():
     assert "exec" not in ops(api)
 
 
-def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls():
+def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     api = _flaky("set_memory_limit", BoundaryError("Sprites HTTP 503 for POST"), 1)(
         rules=OK_RULES
     )
