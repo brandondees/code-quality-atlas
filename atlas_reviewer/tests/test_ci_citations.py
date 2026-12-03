@@ -281,6 +281,29 @@ def test_an_uppercase_sha_citation_is_matched():
     assert f"`{STALE_SHA.upper()}`, cited in the PR body" in text
 
 
+def test_the_same_sha_in_two_cases_is_one_citation():
+    """A SHA cited twice differing only in case is one SHA: one line, not
+    two (the mutant that keys the citations by the text as written lists
+    the same identifier once per case and fails here)."""
+    text = _section(f"`gate` on `{STALE_SHA.upper()}` failed; see `{STALE_SHA}` too.")
+    assert text.count("not a commit of this PR's lineage") == 1
+    assert f"`{STALE_SHA.upper()}`, cited in the PR body" in text
+
+
+def test_a_run_claim_does_not_span_lines():
+    """The claim shape -- a SHA immediately followed by its run figure --
+    stays on one line: a paragraph carrying the SHA and the next opening
+    with "(run ...)" is a plain citation of the commit, not a claim about
+    where a run ran (the mutant that lets the claim's gap span newlines
+    names the lineage commit and fails here)."""
+    text = _section(
+        f"The rebase commit is `{OTHER_SHA[:8]}`\n\n(run 42)",
+        commits=_commits((OTHER_SHA, "Keep the round log")),
+        held=(42,),
+    )
+    assert text.endswith("None.")
+
+
 def test_a_gather_failure_says_the_evidence_is_incomplete():
     """Incomplete evidence is not absence: when the gather had a fetch
     failure or an omission, an unbacked citation reads as unsettled, not

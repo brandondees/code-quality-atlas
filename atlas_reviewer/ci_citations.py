@@ -79,8 +79,11 @@ _RUN_URL = re.compile(r"/actions/runs/(\d+)")
 # against the snapshot's SHAs.
 _SHA = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
 # A SHA cited as where a run ran: the "`<sha>` (run `<id>`)" shape, the
-# citation paired with the run id it claims.
-_RUN_CLAIM_SHA = re.compile(r"`?([0-9a-f]{7,40})`?\s*\(\s*run\s+`?#?\d+", re.IGNORECASE)
+# citation paired with the run id it claims. The gaps stay on the claim's
+# own line, like the run-word gap.
+_RUN_CLAIM_SHA = re.compile(
+    r"`?([0-9a-f]{7,40})`?[ \t]*\([ \t]*run[ \t]+`?#?\d+", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -129,7 +132,10 @@ class Mismatch:
 def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
     """Every run id and commit SHA the body and the commit subjects cite,
     in first-seen order, the same id cited in several places kept once with
-    every place named. The body arrives redacted (`PullInfo.body`); a
+    every place named. A SHA's key is its lower-cased form -- the
+    identifier is case-insensitive, so two citations differing only in
+    case are one citation -- and the line reports the SHA as the text first
+    wrote it. The body arrives redacted (`PullInfo.body`); a
     subject is raw PR-written text (`PrCommit.subject`) -- the section the
     result renders passes through the block's redactor either way."""
     shas: dict[str, CitedSha] = {}
@@ -137,13 +143,14 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
     order: list[tuple[str, str]] = []
 
     def add_sha(sha: str, run_claim: bool, where: str) -> None:
-        seen = shas.get(sha)
+        key = sha.lower()
+        seen = shas.get(key)
         if seen is None:
-            shas[sha] = CitedSha(sha, (where,), run_claim)
-            order.append(("sha", sha))
+            shas[key] = CitedSha(sha, (where,), run_claim)
+            order.append(("sha", key))
             return
-        shas[sha] = CitedSha(
-            sha,
+        shas[key] = CitedSha(
+            seen.sha,
             _with(seen.wheres, where),
             seen.run_claim or run_claim,
         )
