@@ -1029,3 +1029,111 @@ def test_a_segment_that_does_not_tokenize_leaves_its_command_unscoped():
     assert [(s.command.command, s.command.scope) for s in scoped] == [
         ('ruff check "oops .', Scope.TREE)
     ]
+
+
+def test_a_fallback_command_that_never_ran_keeps_its_own_not_run_note():
+    """The bound fallback's note names why the changed files were not
+    handed over; a run the pass never executed has its own reason -- the
+    budget, a lost runner -- and that reason is the one the gap carries:
+    the fallback's would read as the command having run over the tree
+    when it ran nowhere."""
+    from atlas_reviewer.grounding import SCOPED_LIST_BOUND_CHARS
+
+    plan = grounding_plan(WORKFLOW)
+    long_name = "x" * SCOPED_LIST_BOUND_CHARS + ".py"
+
+    def run(commands):
+        return tuple(
+            GroundingResult(command, note="the exec failed: lost runner")
+            for command in commands
+        )
+
+    results = scoped_results(plan.commands, {long_name, "a.py"}, run)
+    not_run = [result for result in results if not result.ran]
+    assert not_run
+    assert all(result.note == "the exec failed: lost runner" for result in not_run)
+    text = grounding_evidence(
+        GroundingOutcome(plan, results),
+        changed={long_name, "a.py"},
+        nonce="f00dfeed",
+    )
+    assert "not run (the exec failed: lost runner)" in text
+    assert "run over the tree instead: ruff check ." not in text
+
+
+def test_accumulated_cd_targets_reach_the_scoping_segment():
+    """`cd pkg && cd sub && ruff check .` runs ruff from `pkg/sub`: the
+    rewrite's paths are relative to the directory accumulated up to the
+    scoping segment, not the last `cd` target alone -- the last-target
+    reading drops every changed file and names a not-run the run would
+    not have had."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: cd pkg && cd sub && ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands, {"pkg/sub/a.py", "other/b.py"}
+    )
+    assert scoped[0].command.command == (
+        "cd pkg && cd sub && ruff check --force-exclude a.py"
+    )
+    assert scoped[0].command.scope is Scope.CHANGED
+
+
+def test_a_cd_after_the_check_segment_is_not_the_checks_directory():
+    """`ruff check . && cd docs` changes directory for what follows the
+    check; the check's own output paths stay root-relative, so neither the
+    scoping rewrite nor the `[changed]` marking reads the later `cd` as
+    the check's directory."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: ruff check . && cd docs && make html\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert (
+        scoped[0].command.command
+        == "ruff check --force-exclude a.py && cd docs && make html"
+    )
+    command = GroundingCommand("lint", "ruff check . && cd docs", "ruff", "ci.yml")
+    outcome = GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+    )
+    text = grounding_evidence(
+        outcome,
+        changed={"docs/a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" not in text
+    root = grounding_evidence(
+        GroundingOutcome(
+            GroundingPlan((command,)),
+            (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+        ),
+        changed={"a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" in root
+
+
+def test_a_tree_run_under_accumulated_directories_marks_its_hits():
+    """A tree run under `cd pkg && cd sub` prints paths relative to
+    `pkg/sub`, and the marking reads the accumulated directory -- the same
+    walk the scoping rewrite uses -- so the hit is marked."""
+    command = GroundingCommand(
+        "lint", "cd pkg && cd sub && ruff check .", "ruff", "ci.yml"
+    )
+    outcome = GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+    )
+    text = grounding_evidence(
+        outcome,
+        changed={"pkg/sub/a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" in text

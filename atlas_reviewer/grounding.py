@@ -593,7 +593,17 @@ def scoped_results(
                 GroundingResult(scoped_command.command, note=scoped_command.note)
             )
         elif scoped_command.note:
-            results.append(replace(next(executed), note=scoped_command.note))
+            executed_result = next(executed)
+            # The fallback's note names why the changed files were not
+            # handed over; a run the pass never executed has its own
+            # reason -- the budget, a lost runner -- and that reason is
+            # the one the gap carries, the fallback's reading as the
+            # command having run over the tree when it ran nowhere.
+            results.append(
+                replace(executed_result, note=scoped_command.note)
+                if executed_result.ran
+                else executed_result
+            )
         else:
             results.append(next(executed))
     return tuple(results)
@@ -664,7 +674,7 @@ def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
         if tokens is None:
             continue
         if len(tokens) == 2 and tokens[0] == "cd":
-            cwd = _dir_prefix(tokens[1])
+            cwd = _join_cwd(cwd, tokens[1])
             continue
         tool = _scoped_form(tokens)
         if tool is not None:
@@ -672,16 +682,32 @@ def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
     return None
 
 
+def _join_cwd(cwd: str, target: str) -> str:
+    """A `cd` target applied to the directory accumulated so far, so `cd
+    pkg && cd sub` runs the later segments from `pkg/sub` -- not from
+    `sub`, the last-target reading that drops every changed file the
+    walk's directories hold."""
+    return _dir_prefix(cwd + target) if cwd else _dir_prefix(target)
+
+
 def _cwd_of(line: str) -> str:
-    """The repo-relative directory prefix a command's later segments run
-    under: its own `cd` segments' last target, or the root. The tree-run
-    marking reads it, because a tool run from a `working-directory:` step
-    prints its hit paths relative to that directory."""
+    """The repo-relative directory prefix the command's check segment runs
+    under: the `cd` targets accumulated up to it -- the first segment the
+    pass classifies as a check -- and never the `cd`s that come after it,
+    which change the directory for what follows the check, not for the
+    check's own output paths. The tree-run marking reads it, because a
+    tool run from a `working-directory:` step prints its hit paths
+    relative to that directory."""
     cwd = ""
     for segment in _SEGMENT_PARTS.split(line)[::2]:
         tokens = _tokens(segment)
-        if tokens and len(tokens) == 2 and tokens[0] == "cd":
-            cwd = _dir_prefix(tokens[1])
+        if tokens is None:
+            continue
+        if len(tokens) == 2 and tokens[0] == "cd":
+            cwd = _join_cwd(cwd, tokens[1])
+            continue
+        if _classify(segment) is not None:
+            return cwd
     return cwd
 
 
