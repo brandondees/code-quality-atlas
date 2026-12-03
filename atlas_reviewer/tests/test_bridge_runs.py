@@ -2240,6 +2240,44 @@ def test_the_no_root_guard_is_the_first_thing_the_run_scripts_name(tmp_path):
     assert mscript.count("atlas-privilege-drop failed") == 2
 
 
+ABSOLUTE_PROBE = (
+    "import os, sys\n"
+    "print('uid', os.geteuid())\n"
+    "try:\n"
+    "    with open(sys.argv[1], encoding='utf-8') as handle:\n"
+    "        print('opened', handle.readline().strip())\n"
+    "except PermissionError as exc:\n"
+    "    print('UNREADABLE', exc)\n"
+    "    sys.exit(3)\n"
+)
+ABSOLUTE_PROBE_COMMAND = (
+    "python3 -c " + shlex.quote(ABSOLUTE_PROBE) + ' "$(pwd)/test_calc.py"'
+)
+
+
+def test_the_copy_s_absolute_paths_resolve_for_the_guard_s_user(tmp_path):
+    """Issue #875: resolving an absolute path needs search permission on
+    every ancestor directory, whatever the process's working directory --
+    so once the guard drops a root caller to `nobody`, any absolute-path
+    lookup from inside the copy fails with `PermissionError` naming the
+    leaf when an ancestor only the calling user can search sits above the
+    bridge root -- the shape a root-run pytest suite's own 0700
+    `tmp_path` produces (and pytest's own config discovery walks up from
+    the working directory with absolute candidates, which is where the
+    failures surfaced). The staging widens search for others on the
+    bridge root's ancestors before any PR content is in the runner; this
+    pin runs the real exec and reads the uid the subprocess saw and the
+    file it opened through the copy's absolute path, whatever the
+    caller's uid is -- a non-root caller reads as it did before, a root
+    one runs as `nobody` and still resolves (revert-check: the probe
+    reports UNREADABLE and exits 3)."""
+    result = one(tmp_path, "bash", {"command": ABSOLUTE_PROBE_COMMAND})
+    assert result.status is Status.OK, result
+    expected = NOBODY_UID if os.geteuid() == 0 else os.geteuid()
+    assert f"uid {expected}" in result.content.text
+    assert "opened from calc import total" in result.content.text, result.content.text
+
+
 def test_the_collection_probe_parses_its_verdicts():
     assert parse_collection(0, "atlas-collect:0:\n") == (True, "")
     ok_no_tests = parse_collection(0, "atlas-collect:5:\n")
@@ -3287,6 +3325,68 @@ def test_the_grounding_pass_runs_the_declared_commands_and_names_the_gaps(tmp_pa
     # The commands run behind the no-root guard in the sandbox, exactly
     # like the bash tool's own execs: the guard's marker is in the script.
     assert any("atlas-privilege-drop failed" in argv[-1] for argv in sprites.argv_seen)
+
+
+MODE0_TEST = (
+    "import os\n"
+    "import pathlib\n"
+    "\n"
+    "\n"
+    "def test_a_mode_0_file_is_unreadable():\n"
+    "    locked = pathlib.Path(__file__).with_name('locked.jsonl')\n"
+    "    locked.write_text('{\"v\": 1}\\n', encoding='utf-8')\n"
+    "    locked.chmod(0)\n"
+    "    try:\n"
+    "        try:\n"
+    "            locked.read_text(encoding='utf-8')\n"
+    "        except PermissionError:\n"
+    "            outcome = 'UNREADABLE'\n"
+    "        else:\n"
+    "            outcome = 'READABLE'\n"
+    "    finally:\n"
+    "        locked.chmod(0o600)\n"
+    "    print('locked', outcome, 'uid', os.geteuid())\n"
+    "    assert outcome == 'UNREADABLE'\n"
+)
+MODE0_WORKFLOW = (
+    b"jobs:\n  gate:\n    steps:\n      - run: python3 -m pytest test_locked.py -q -s\n"
+)
+
+
+def test_the_grounding_baseline_is_green_with_a_mode_0_test_in_the_tree(tmp_path):
+    """The #661 anchor's own suite carries a test that chmods a file to
+    mode 0 and asserts the read is refused -- a test that passes for any
+    non-root user and fails for root, which is why the sandbox's test
+    runs must never be a root process (D80's Nov 25 decision): a red
+    baseline here is an environment verdict, and on the live run it cost
+    the test-family lenses their turns. The grounding pre-pass's test
+    command runs behind the no-root guard, so a root controller's
+    baseline runs as `nobody`, for whom a mode-0 file is unreadable, and
+    a non-root caller could not read it anyway; this pin runs the real
+    pass over a tree carrying that test and reads the run's exit, its
+    verdict line and the uid it saw, whatever the caller's uid is."""
+    results: list[object] = []
+
+    def body(bridge):
+        plan = bridge.grounding_plan()
+        results.extend(bridge.grounding(plan.commands, clock=FakeClock()))
+        return "done"
+
+    bridge_run(
+        tmp_path,
+        body,
+        source=trees(
+            {
+                **SUITE,
+                "test_locked.py": MODE0_TEST.encode(),
+                ".github/workflows/ci.yml": MODE0_WORKFLOW,
+            }
+        ),
+    )
+    (result,) = results
+    assert result.ran and result.exit == 0, result
+    expected = NOBODY_UID if os.geteuid() == 0 else os.geteuid()
+    assert f"locked UNREADABLE uid {expected}" in result.tail
 
 
 def test_the_grounding_pass_names_a_missing_guard_interpreter(tmp_path):
