@@ -1014,11 +1014,17 @@ reported."""
 _VERIFICATION = """\
 Before you reply, exercise each changed guard, branch, loop or comparison
 you are about to call correct: a read of the code around it at head, a
-test, a probe or a mutant. Reading the pasted diff alone does not
-exercise anything. With no findings, reply with "findings": []; that
-counts when every such construct has been exercised. A construct you
-could not exercise is a gap, not a finding -- do not invent findings to
-look thorough."""
+test, a probe or a mutant. Reading the diff alone does not exercise
+anything. With no findings, reply with "findings": []; that counts when
+every such construct has been exercised. A construct you could not
+exercise is a gap, and the reply is where the gap is named: still reply,
+and name each unexercised construct in the reply's findings, the way a
+surviving mutant is reported -- cite the construct's line, name the
+guard, branch or loop the change's tests fail to pin, and put the
+evidence that would settle it (the test, the probe or the mutant) in the
+finding's fix, which the contract reads as the evidence needed to
+decide. Do not invent findings to look thorough: a construct you
+exercised and found correct is no finding."""
 
 INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_VERIFICATION}"
 PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_VERIFICATION}"

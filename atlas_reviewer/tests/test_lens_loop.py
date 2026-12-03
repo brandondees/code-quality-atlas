@@ -2910,12 +2910,15 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
             "comparison you are about to call correct"
         ),
         "a read of the code around it at head, a test, a probe or a mutant",
-        "Reading the pasted diff alone does not exercise anything",
+        "Reading the diff alone does not exercise anything",
         (
             'reply with "findings": []; that counts when every such construct '
             "has been exercised"
         ),
-        "construct you could not exercise is a gap, not a finding",
+        "a gap, and the reply is where the gap is named",
+        "name each unexercised construct in the reply's findings",
+        "the evidence needed to decide",
+        "a construct you exercised and found correct is no finding",
     ):
         assert shared in flat(INSTRUCTIONS)
         assert shared in flat(PREFIX_INSTRUCTIONS)
