@@ -7839,4 +7839,4 @@ against the frozen key, after merge and outside this repo, is the check
 (baseline main `6eb345ef`: 5 of 7 key items at $1.04; pass at least 5
 found, none of the five lost). The one-shot `review` path keeps its
 token hint and `exclude: true` — no tool loop runs there to replay
-anything. D107 carries the decision.
+anything. D108 carries the decision.
