@@ -146,6 +146,10 @@ UPLOAD_CHUNK_BYTES = 64_000
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
 UPLOAD_CHUNK_RETRIES = 3
+# The settle between the two received-size reads a lost chunk exec's
+# retry is gated on: long enough that an append still in flight shows as
+# growth between the reads, short enough to burn no deadline.
+UPLOAD_SETTLE_S = 1.0
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
 # The baked toolchain archive's guest paths (issue #819, D95's archive
@@ -158,7 +162,6 @@ TOOLCHAIN_TAG = "atlas-toolchain"
 # One extract of a venv-sized tree; the run's deadline bounds it besides.
 TOOLCHAIN_BUDGET_S = 300.0
 
-
 def toolchain_archive_path(runner_name: str) -> str:
     """The uploaded toolchain archive's guest path, unique per run: two
     runners sharing one fixed path would race their chunked uploads and
@@ -168,7 +171,6 @@ def toolchain_archive_path(runner_name: str) -> str:
     against the outer workers. The nonce ends the class; a live runner's
     name is already unique per lens."""
     return f"/tmp/atlas-toolchain-{runner_name}-{secrets.token_hex(4)}.tar.gz"
-
 
 EXIT_MARKER = "__ATLAS_EXIT__="
 START_MARKER = "__ATLAS_START__"
@@ -260,20 +262,16 @@ CONTROL_RETRY_MAX_S = 8.0
 # (`ATLAS_CREATE_CONCURRENCY`), so the burst is spread instead.
 DEFAULT_CREATE_CONCURRENCY = 4
 
-
 class DeadlineExceededError(RuntimeError):
     pass
 
-
 class PolicyNotEnforcedError(BoundaryError):
     pass
-
 
 class CreateRefusedError(BoundaryError):
     """Sprites refused to create the runner, so this run made nothing and
     deletes nothing. Not a failed run but a run that cannot start: it
     propagates instead of becoming a FAILED report."""
-
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -314,11 +312,9 @@ class ToolSpec:
     def needs_python(self) -> bool:
         return self.binary == PYTHON_BINARY
 
-
 TRIVIAL_TOOL = ToolSpec(
     "source-file-count", "sh", "echo posix-sh", "find . -type f | wc -l", timeout_s=30
 )
-
 
 @dataclass(frozen=True)
 class SetupSpec:
@@ -341,9 +337,7 @@ class SetupSpec:
     commands: tuple[tuple[str, ...], ...] = ()
     files: Mapping[str, bytes] = MappingProxyType({})
 
-
 SETUP_FILE_MAX_BYTES = 8 * 1024 * 1024
-
 
 DEFAULT_TOOLS = (
     ToolSpec(
@@ -354,7 +348,6 @@ DEFAULT_TOOLS = (
     ),
 )
 
-
 @dataclass(frozen=True)
 class RunnerJob:
     """`diagnose` adds the probe-only Python diagnostics; a review never
@@ -364,7 +357,6 @@ class RunnerJob:
     tools: tuple[ToolSpec, ...]
     diagnose: bool = False
     unpack: UnpackLimits = DEFAULT_UNPACK
-
 
 def refused_archive(data: bytes, limits: UnpackLimits = DEFAULT_UNPACK) -> str | None:
     """Why a source archive may not go to a runner, or None: over the exec
@@ -381,7 +373,6 @@ def refused_archive(data: bytes, limits: UnpackLimits = DEFAULT_UNPACK) -> str |
         return str(exc)
     return None
 
-
 @dataclass(frozen=True)
 class ToolRan:
     tool: ToolSpec
@@ -389,15 +380,12 @@ class ToolRan:
     exit_code: int | None
     output: str
 
-
 @dataclass(frozen=True)
 class ToolAbsent:
     tool: ToolSpec
     detail: str
 
-
 ToolResult = ToolRan | ToolAbsent
-
 
 @dataclass(frozen=True)
 class ExecFailed:
@@ -413,14 +401,12 @@ class ExecFailed:
     def detail(self) -> str:
         return f"the {self.what} failed (exit {self.exit_code}): {self.tail}"
 
-
 @dataclass(frozen=True)
 class Diagnostic:
     name: str
     expectation: str
     exit_code: int | None
     detail: str
-
 
 @dataclass(frozen=True)
 class RunnerOutcome:
@@ -434,7 +420,6 @@ class RunnerOutcome:
     results: tuple[ToolResult, ...]
     python: TrustedPython | None = None
     diagnostics: tuple[Diagnostic, ...] = ()
-
 
 @dataclass(frozen=True)
 class ProbeOutcome:
@@ -450,7 +435,6 @@ class ProbeOutcome:
     stdin_check: str
     egress_check: str = "not run"
     upload_check: str = "not run"
-
 
 @dataclass
 class Deadline:
@@ -477,9 +461,7 @@ class Deadline:
             )
         return left
 
-
 CreateOutcome = Literal["not started", "unknown", "refused", "settled", "cleaned"]
-
 
 @dataclass
 class _Create:
@@ -498,7 +480,6 @@ class _Create:
     or the name is someone else's)."""
 
     outcome: CreateOutcome = "not started"
-
 
 @dataclass(frozen=True)
 class _Run:
@@ -530,7 +511,6 @@ class _Run:
     # is derived from its name.
     neutral_dir: str = NEUTRAL_DIR
 
-
 @dataclass(frozen=True)
 class _Exec:
     """One exec: the lifecycle stage it belongs to, what it is for (its
@@ -549,12 +529,10 @@ class _Exec:
     sprite_env: bool = False
     idempotent: bool = False
 
-
 def runner_name(
     clock: Clock, token_hex: Callable[[int], str] = secrets.token_hex
 ) -> str:
     return f"cqa-rev-{clock.now():%Y%m%d-%H%M%S}-{token_hex(3)}"
-
 
 def event_runner_name(event: PrEvent) -> str:
     """One name per PR commit, so a runner that outlived its controller can
@@ -564,7 +542,6 @@ def event_runner_name(event: PrEvent) -> str:
     digest = hashlib.sha256(key).hexdigest()[:8]
     return f"cqa-rev-pr{event.pr_number}-{event.head_sha[:12]}-{digest}"
 
-
 def lens_runner_name(event: PrEvent, lens: str) -> str:
     """One Sprite name per lens of a commit. Parallel lenses would collide
     on `event_runner_name` alone, and one lens's cleanup deletes by name,
@@ -573,19 +550,15 @@ def lens_runner_name(event: PrEvent, lens: str) -> str:
     extra = hashlib.sha256(lens.encode()).hexdigest()[:12]
     return f"{event_runner_name(event)}-{extra}"
 
-
 # A slot wait is only noted in telemetry once it took this long: a gate
 # with room records nothing.
 _QUEUED_NOTE_S = 0.1
 
-
 def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
-
 def decode_exec_output(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace").translate(_FRAMING_BYTES)
-
 
 def frames_seen(raw: bytes) -> str:
     """Counts of each stream-id byte (0x00-0x04) in a raw exec response,
@@ -593,7 +566,6 @@ def frames_seen(raw: bytes) -> str:
     this is a diagnostic, not a parse."""
     counts = Counter(b for b in raw if b in _FRAMING_BYTES)
     return ",".join(f"0x{b:02x}:{n}" for b, n in sorted(counts.items())) or "none"
-
 
 def parse_exit(text: str) -> tuple[int | None, str]:
     """The status on the last `__ATLAS_EXIT__=<n>` line the wrapper prints,
@@ -614,7 +586,6 @@ def parse_exit(text: str) -> tuple[int | None, str]:
     last = hits[-1]
     return int(last.group(1)), text[: last.start()].rstrip("\n")
 
-
 def probe_script(binaries: tuple[str, ...]) -> str:
     """Resolves each binary without executing it, reporting where it
     resolved to and what that path finally links to."""
@@ -625,19 +596,16 @@ def probe_script(binaries: tuple[str, ...]) -> str:
         f'else echo "{PROBE_TAG}:absent:$b"; fi; done'
     )
 
-
 def parse_probe(text: str, binaries: tuple[str, ...]) -> dict[str, bool]:
     """Unreported binaries count as absent: the guest is untrusted, and a
     missing answer must become UNKNOWN, not an assumed install."""
     seen = {name: state == "present" for state, name in _PROBE_RE.findall(text)}
     return {b: seen.get(b, False) for b in binaries}
 
-
 def parse_paths(text: str) -> dict[str, str]:
     """`binary -> resolved path -> link target`, as the untrusted guest
     reported them; a diagnostic only."""
     return {b: f"{p} -> {real}" for b, p, real in _PATH_RE.findall(text)}
-
 
 def exec_argv(script: str, stdin_len: int, sprite_env: bool = False) -> tuple[str, ...]:
     """`sprite_env` drops the `env -i` prefix and so runs in the Sprite's
@@ -653,11 +621,9 @@ def exec_argv(script: str, stdin_len: int, sprite_env: bool = False) -> tuple[st
         f"echo {START_MARKER}; {feed}{{ {script}\n}}{redirect}; echo {EXIT_MARKER}$?",
     )
 
-
 def strip_start(text: str) -> str:
     _, found, rest = text.partition(f"{START_MARKER}\n")
     return rest if found else text
-
 
 def guest_text(text: str, max_chars: int) -> str:
     """Untrusted runner output made fit for a one-line note or telemetry
@@ -668,14 +634,11 @@ def guest_text(text: str, max_chars: int) -> str:
     flat = _UNPRINTABLE_RE.sub(" ", _ANSI_RE.sub("", text)).strip()
     return flat[-max_chars:] if max_chars > 0 else ""
 
-
 def _last_int(text: str) -> int | None:
     found = _INT_RE.findall(text)
     return int(found[-1]) if found else None
 
-
 Trigger = Literal["watchdog", "final", "sweep"]
-
 
 class _Destroyer:
     """Idempotent, thread-safe destroy shared by `finally` and the watchdog.
@@ -843,7 +806,6 @@ class _Destroyer:
             return False
         return not present
 
-
 def destroy_runner(
     api: SpritesApi,
     ledger: RunnerLedger,
@@ -854,14 +816,12 @@ def destroy_runner(
     the review that recorded it made is taken to have settled by now."""
     return _sweep_one(api, ledger, name, telemetry or _quiet()).cleanup
 
-
 @dataclass(frozen=True)
 class Swept:
     """`deleted` is False when the runner was already absent."""
 
     cleanup: CleanupStatus
     deleted: bool
-
 
 def _sweep_one(
     api: SpritesApi, ledger: RunnerLedger, name: str, telemetry: Telemetry
@@ -871,13 +831,10 @@ def _sweep_one(
     )
     return Swept(destroyer.destroy("sweep"), destroyer.deleted)
 
-
 def _quiet() -> Telemetry:
     return Telemetry(SystemClock())
 
-
 Body = Callable[[_Run], str]
-
 
 def _disposable(
     api: SpritesApi,
@@ -924,7 +881,6 @@ def _disposable(
             cleanup = destroyer.destroy("final")
     return RunnerReport(status, cleanup, name, note)
 
-
 def _guarded(run: _Run, body: Body) -> tuple[RunnerStatus, str]:
     """Steps that are never fatal (diagnostics, the stdin check) swallow
     their own errors, so a body can return normally after the deadline
@@ -944,11 +900,9 @@ def _guarded(run: _Run, body: Body) -> tuple[RunnerStatus, str]:
         return _deadline_reached(run, f"deadline reached by the last step ({note})")
     return RunnerStatus.COMPLETED, run.telemetry.scrub(note)
 
-
 def _deadline_reached(run: _Run, note: str) -> tuple[RunnerStatus, str]:
     run.telemetry.record("deadline", "exceeded", status=ERROR, error=note)
     return RunnerStatus.DEADLINE_EXCEEDED, run.telemetry.scrub(note)
-
 
 @dataclass(frozen=True)
 class Session:
@@ -976,7 +930,6 @@ class Session:
         """Writes `data` to the controller-chosen `path` through the same
         exec shape as the source upload; raises unless every byte landed."""
         _upload(self._run, data, path, purpose)
-
 
 def run_session(
     api: SpritesApi,
@@ -1016,7 +969,6 @@ def run_session(
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
     )  # fmt: skip
-
 
 def run_disposable(
     api: SpritesApi,
@@ -1078,7 +1030,6 @@ def run_disposable(
         tuple(replace(d, detail=scrub(d.detail)) for d in diagnostics),
     )
 
-
 def _scrubbed(result: ToolResult, scrub: Callable[[str], str]) -> ToolResult:
     match result:
         case ToolRan(version=version, output=output):
@@ -1086,7 +1037,6 @@ def _scrubbed(result: ToolResult, scrub: Callable[[str], str]) -> ToolResult:
         case ToolAbsent(detail=detail):
             return replace(result, detail=scrub(detail))
     raise TypeError(f"not a tool result: {result!r}")  # pragma: no cover
-
 
 def probe_runner(
     api: SpritesApi,
@@ -1144,11 +1094,9 @@ def probe_runner(
         telemetry.scrub(upload_check[0]) if upload_check else "not run",
     )
 
-
 def _scrub_bytes(raw: bytes, scrub: Callable[[str], str]) -> bytes:
     text = raw.decode("utf-8", "surrogateescape")
     return scrub(text).encode("utf-8", "surrogateescape")
-
 
 def probe_concurrently(
     api: SpritesApi,
@@ -1199,7 +1147,6 @@ def probe_concurrently(
         raise BoundaryError("a concurrent probe thread ended without an outcome")
     return tuple(outcome for outcome in outcomes if outcome is not None)
 
-
 _EGRESS_CONNECT = """import socket,sys
 h,p=sys.argv[1].rsplit(':',1)
 try:
@@ -1209,7 +1156,6 @@ except ConnectionRefusedError:r='refused'
 except (TimeoutError,socket.timeout):r='timeout'
 except OSError as e:r='oserror-%s'%e.errno
 print(r)"""
-
 
 def egress_script(targets: tuple[str, ...] = EGRESS_TARGETS) -> str:
     """One outbound TCP connect per `host:port` target with the system
@@ -1224,7 +1170,6 @@ def egress_script(targets: tuple[str, ...] = EGRESS_TARGETS) -> str:
         f"else r=$({attempt} 2>/dev/null); s=$?; "
         f'echo "{EGRESS_TAG}:$t:tried:$r:$s"; fi; done'
     )
-
 
 @dataclass(frozen=True)
 class _EgressResult:
@@ -1262,13 +1207,11 @@ class _EgressResult:
             f"exit {self.exit_status})"
         )
 
-
 _NO_CONNECTION = {
     "refused": "no connection (refused)",
     "timeout": "no connection (timed out)",
     "unresolved": "name not resolved",
 }
-
 
 def egress_verdict(code: int | None, text: str, targets: tuple[str, ...]) -> str:
     """`OPEN` if any target connected, `no outbound connection` only if
@@ -1296,7 +1239,6 @@ def egress_verdict(code: int | None, text: str, targets: tuple[str, ...]) -> str
     if all(r and r.no_connection for r in results):
         return f"no outbound connection: {detail}"
     return f"UNVERIFIED: {detail}"
-
 
 def _egress_check(run: _Run) -> str:
     """Behavioural evidence for deny-all, next to the policy read-back:
@@ -1327,7 +1269,6 @@ def _egress_check(run: _Run) -> str:
         )  # fmt: skip
     return verdict
 
-
 def _egress_once(run: _Run) -> str:
     try:
         code, text = _exec(
@@ -1343,7 +1284,6 @@ def _egress_once(run: _Run) -> str:
     except BoundaryError as exc:
         return f"UNVERIFIED: the egress check failed: {exc}"
     return egress_verdict(code, text, EGRESS_TARGETS)
-
 
 def _stdin_roundtrip(run: _Run) -> str:
     """Send the size of a real upload through the upload's own `head -c`
@@ -1369,7 +1309,6 @@ def _stdin_roundtrip(run: _Run) -> str:
     verdict = "ok" if got == sent else "MISMATCH"
     return f"{verdict}: sent {sent} bytes, runner received {got}"
 
-
 # The body sizes a live exec truncated while carrying them whole (about
 # 68.2 KB of anything between about 67,000 and 400,000 bytes; the
 # 2026-11-30 Stage 1 parity run's setup upload): one payload inside that
@@ -1381,12 +1320,10 @@ def _stdin_roundtrip(run: _Run) -> str:
 UPLOAD_CHECK_BYTES = (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
 UPLOAD_CHECK_PATH = "/tmp/atlas-upload-check"
 
-
 def _pattern_bytes(size: int) -> bytes:
     """Every byte value in rotation, so a truncation cannot hide behind a
     uniform payload."""
     return (bytes(range(256)) * (size // 256 + 1))[:size]
-
 
 def _upload_check(run: _Run) -> str:
     """Upload each probe payload through `_upload`, which confirms the
@@ -1406,7 +1343,6 @@ def _upload_check(run: _Run) -> str:
     sizes = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     return f"ok: uploaded {sizes} bytes"
 
-
 def _control_waits(retries: int) -> tuple[float, ...]:
     """`retries` short waits, doubling from `CONTROL_RETRY_BASE_S` and
     capped at `CONTROL_RETRY_MAX_S`: the schedule shared by
@@ -1418,7 +1354,6 @@ def _control_waits(retries: int) -> tuple[float, ...]:
         min(CONTROL_RETRY_BASE_S * 2**i, CONTROL_RETRY_MAX_S)
         for i in range(max(retries, 0))
     )
-
 
 def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T]) -> T:
     """One control-plane call with the verdict-loss schedule (#934): a
@@ -1466,6 +1401,11 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         run.deadline.check(f"{step} retry")
         attempt += 1
 
+def _is_plain_boundary_error(exc: BoundaryError) -> bool:
+    """Whether this failure is the plain boundary error a 5xx, a dead
+    connection or an unreadable body arrives as -- not a typed answer of
+    its own. The clause both retry schedules share."""
+    return type(exc) is BoundaryError
 
 def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
     """Whether a failed exec's request may be re-sent: the plain boundary
@@ -1475,9 +1415,7 @@ def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
     fail-fast (D28) is a label the probes exist to produce, not a retry
     signal. A 4xx refusal and an oversized response are answers, and the
     429 rate refusal is retried on its own branch."""
-    return type(exc) is BoundaryError
-
-
+    return _is_plain_boundary_error(exc)
 def _is_verdict_loss(exc: BoundaryError) -> bool:
     """Whether this failure lost the call's answer rather than delivering
     one: a streamed response that stopped arriving, a socket timeout, or
@@ -1491,8 +1429,7 @@ def _is_verdict_loss(exc: BoundaryError) -> bool:
     if isinstance(exc, StreamTimeoutError):
         status = exc.response_status
         return not (status is not None and 400 <= status < 500 and status != 429)
-    return isinstance(exc, TransportTimeoutError) or type(exc) is BoundaryError
-
+    return isinstance(exc, TransportTimeoutError) or _is_plain_boundary_error(exc)
 
 def _create_waits(retries: int) -> tuple[float, ...]:
     """`retries` waits, doubling from `CREATE_BACKOFF_BASE_S` and capped at
@@ -1503,7 +1440,6 @@ def _create_waits(retries: int) -> tuple[float, ...]:
         for i in range(max(retries, 0))
     )
 
-
 def _wait_s(retry_after: float | None, scheduled: float) -> float:
     """The server's Retry-After exactly, clamped to `[0,
     CREATE_RETRY_AFTER_CAP_S]` -- a Retry-After of 0 is what the server
@@ -1513,7 +1449,6 @@ def _wait_s(retry_after: float | None, scheduled: float) -> float:
     if retry_after is None:
         return scheduled * random.uniform(0.5, 1.0)
     return min(max(retry_after, 0.0), CREATE_RETRY_AFTER_CAP_S)
-
 
 def _create_with_backoff(run: _Run) -> None:
     """Sprites answers HTTP 429 when several creates arrive together.
@@ -1545,7 +1480,6 @@ def _create_with_backoff(run: _Run) -> None:
         _create_attempts(run)
     finally:
         gate.release()
-
 
 def _create_attempts(run: _Run) -> None:
     """The create itself, with the 429 waits and, since #934, the
@@ -1643,7 +1577,6 @@ def _create_attempts(run: _Run) -> None:
             # stays with the sweep (#934 fix round 1).
             raise
 
-
 def _answered_success(exc: StreamTimeoutError) -> bool:
     """Whether the stalled response's own status line says the server
     answered this create with success. The status travels on this run's
@@ -1653,7 +1586,6 @@ def _answered_success(exc: StreamTimeoutError) -> bool:
     whose create the name would belong to."""
     status = exc.response_status
     return status is not None and 200 <= status < 300
-
 
 def _delete_unsettled_create(run: _Run) -> bool:
     """Delete the runner name after a create whose success answer the
@@ -1692,7 +1624,6 @@ def _delete_unsettled_create(run: _Run) -> bool:
     run.create.outcome = "cleaned"
     return True
 
-
 def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
     """The delete a cleanup wants on an absent name is the 404: it says
     nothing was there to leak."""
@@ -1701,7 +1632,6 @@ def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
     except NotFoundError:
         return "already absent"
     return "deleted"
-
 
 def _provision(run: _Run) -> None:
     api, name, t = run.api, run.name, run.telemetry
@@ -1764,14 +1694,12 @@ def _provision(run: _Run) -> None:
     if run.toolchain is not None or spec is not None:
         _egress_proof(run)
 
-
 def toolchain_python(root: str = TOOLCHAIN_ROOT) -> str:
     """The interpreter the baked toolchain's extract lands at the root of:
     the venv the bake created carries its own `bin/python3`, and the
     staging probe asks about this path as a literal candidate, so the
     toolchain's pytest is the one the execution tools find."""
     return f"{root}/bin/python3"
-
 
 def toolchain_extract_script(
     archive: str,
@@ -1819,7 +1747,6 @@ def toolchain_extract_script(
         f" && echo {TOOLCHAIN_TAG}:extracted"
         f" && {{ {base_query}; }}"
     )
-
 
 def _toolchain_phase(run: _Run) -> None:
     """The baked toolchain archive, uploaded and extracted before the
@@ -1883,13 +1810,11 @@ def _toolchain_phase(run: _Run) -> None:
         # available, and the flip that follows gates the review as always.
         _setup_phase(run)
 
-
 def _toolchain_base_answer(text: str) -> str | None:
     """The guest's own answer for what the payload's `bin/python3`
     resolves to, or None when the extract printed no answer."""
     found = re.findall(rf"^{TOOLCHAIN_TAG}-base:(.*)$", text, re.MULTILINE)
     return found[-1] if found else None
-
 
 def _recorded_resolution(text: str) -> str | None:
     """The guest's resolution of the manifest's recorded base path, or
@@ -1900,7 +1825,6 @@ def _recorded_resolution(text: str) -> str | None:
     the mismatch path."""
     found = re.findall(rf"^{TOOLCHAIN_TAG}-recorded:(.*)$", text, re.MULTILINE)
     return found[-1] if found and found[-1] else None
-
 
 def _confirm_toolchain_extract(code: int | None, text: str) -> str:
     """The extract's verdict, read the way the source unpack's is: the
@@ -1932,14 +1856,12 @@ def _confirm_toolchain_extract(code: int | None, text: str) -> str:
         )
     return base
 
-
 def _require_deny_all(policy: Json) -> None:
     rules = policy.get("rules")
     if rules != list(DENY_ALL):
         raise PolicyNotEnforcedError(
             f"network policy read-back is not deny-all: {rules!r}"
         )
-
 
 def setup_command_script(
     command: Sequence[str], python: TrustedPython, neutral_dir: str = NEUTRAL_DIR
@@ -1961,7 +1883,6 @@ def setup_command_script(
         f"mkdir -p {shlex.quote(neutral_dir)} && cd {shlex.quote(neutral_dir)} && "
         + bounded(" ".join(argv), SETUP_BOUND_S)
     )
-
 
 def _setup_phase(run: _Run) -> None:
     """The repo's declared setup commands, one exec each, while egress is
@@ -2042,7 +1963,6 @@ def _setup_phase(run: _Run) -> None:
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
 
-
 def _egress_proof(run: _Run) -> None:
     """Behavioural evidence that the deny-all flip held, on the only
     runners that ever had egress allowed (issue #819, D95): the read-back
@@ -2070,7 +1990,6 @@ def _egress_proof(run: _Run) -> None:
     if verdict.startswith("OPEN"):
         raise PolicyNotEnforcedError(f"the deny-all flip did not hold: {verdict}")
 
-
 def _raw_exec(run: _Run, step: _Exec) -> bytes:
     """One exec's send, with the verdict-loss schedule behind it when the
     exec is idempotent: a 5xx, a reset connection, an SSL read cut short
@@ -2082,6 +2001,11 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
     and raises at once; a non-idempotent exec never retries here. The
     deadline bounds the loop, checked before and after every wait, and
     each attempt gets its own window from what is left."""
+    # The schedule's own waits are a few seconds, spent while holding the
+    # exec lock the keepalive refreshes through: the refresh runs every
+    # 60s against a 5-minute hold expiry and a stuck refresh holds the
+    # lock at most its own 15s budget, so a schedule that grows past that
+    # margin must re-check the keepalive's numbers before it lands here.
     waits = _control_waits(CONTROL_RETRIES) if step.idempotent else ()
     attempt = 0
     while True:
@@ -2129,7 +2053,6 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
         run.deadline.check(f"{step.purpose} retry")
         attempt += 1
 
-
 def _send(run: _Run, step: _Exec, timeout: float, first: float | None) -> bytes:
     argv = exec_argv(step.script, len(step.stdin), step.sprite_env)
     try:
@@ -2137,7 +2060,6 @@ def _send(run: _Run, step: _Exec, timeout: float, first: float | None) -> bytes:
     except StreamTimeoutError as exc:
         exc.args = (_timeout_text(step, exc),)
         raise
-
 
 def _timeout_text(step: _Exec, exc: StreamTimeoutError) -> str:
     if exc.first_byte:
@@ -2152,7 +2074,6 @@ def _timeout_text(step: _Exec, exc: StreamTimeoutError) -> str:
         f"output {guest_text(decode_exec_output(got), 120)!r} ({exc})"
     )
 
-
 def _exec_fields(raw: bytes) -> Fields:
     code, _ = parse_exit(decode_exec_output(raw))
     return {
@@ -2161,17 +2082,14 @@ def _exec_fields(raw: bytes) -> Fields:
         "exit_status": code,
     }
 
-
 def _exec(run: _Run, step: _Exec) -> tuple[int | None, str]:
     """One exec at a time on this runner. The lens keepalive refreshes from
     its own thread, and a tool call must not share the stream with it."""
     with run.exec_lock:
         return parse_exit(strip_start(decode_exec_output(_raw_exec(run, step))))
 
-
 Availability = dict[str, bool] | ExecFailed
 Resolved = TrustedPython | ExecFailed | None
-
 
 def _probe(run: _Run, tools: tuple[ToolSpec, ...]) -> Availability:
     binaries = tuple(t.binary for t in tools)
@@ -2208,7 +2126,6 @@ def _probe(run: _Run, tools: tuple[ToolSpec, ...]) -> Availability:
     )
     return found
 
-
 @dataclass(frozen=True)
 class _Found:
     available: Availability
@@ -2217,7 +2134,6 @@ class _Found:
     @property
     def trusted_python(self) -> TrustedPython | None:
         return self.python if isinstance(self.python, TrustedPython) else None
-
 
 def _python_for(run: _Run, job: RunnerJob) -> Resolved:
     if not (job.diagnose or any(t.needs_python for t in job.tools)):
@@ -2228,7 +2144,6 @@ def _python_for(run: _Run, job: RunnerJob) -> Resolved:
         lambda: _resolve_python(run),
         after=_python_fields,
     )
-
 
 def _resolve_python(run: _Run) -> Resolved:
     code, text = _exec(
@@ -2250,7 +2165,6 @@ def _resolve_python(run: _Run) -> Resolved:
         )
     return choose_python(text, run.python_candidates or ())
 
-
 def _python_fields(python: Resolved) -> Fields:
     match python:
         case TrustedPython(path=path, version=version):
@@ -2259,12 +2173,10 @@ def _python_fields(python: Resolved) -> Fields:
             return {"python": "resolution failed", "exit_status": code}
     return {"python": "none found"}
 
-
 def _diagnose(
     run: _Run, specs: tuple[DiagnosticSpec, ...], enabled: bool
 ) -> list[Diagnostic]:
     return [_diagnostic(run, spec) for spec in specs] if enabled else []
-
 
 def _diagnostic(run: _Run, spec: DiagnosticSpec) -> Diagnostic:
     """Never fatal: a diagnostic that fails or hangs is itself the result."""
@@ -2286,7 +2198,6 @@ def _diagnostic(run: _Run, spec: DiagnosticSpec) -> Diagnostic:
         run, Diagnostic(spec.name, spec.expectation, code, summarize(text))
     )
 
-
 def _recorded(run: _Run, result: Diagnostic) -> Diagnostic:
     run.telemetry.record(
         "diagnostic",
@@ -2298,7 +2209,6 @@ def _recorded(run: _Run, result: Diagnostic) -> Diagnostic:
         },
     )
     return result
-
 
 def _upload(
     run: _Run,
@@ -2362,7 +2272,6 @@ def _upload(
         lambda got: {"runner_received": got},
     )
 
-
 def _carry_chunk(
     run: _Run,
     chunk: bytes,
@@ -2373,32 +2282,125 @@ def _carry_chunk(
     chunks: int,
     prefix: str,
 ) -> int:
-    """Append one chunk and confirm the cumulative total, retrying a short
-    or unreadable count with bounded attempts (`UPLOAD_CHUNK_RETRIES`).
+    """Append one chunk and confirm the cumulative total, retrying a
+    short or unreadable count, and -- under the settle gate -- a lost
+    exec, with bounded attempts (`UPLOAD_CHUNK_RETRIES`).
 
     `written` is the total the previous chunks confirmed (0 before the
     first), so the file is known to hold exactly that many bytes whenever
     this chunk's append is the only writer since. The first attempt
-    appends plainly; a retry first rewrites the file back down to
-    `written` bytes (`head -c` into a scratch file, then `cat` over the
-    target, so no `truncate` binary is needed) and re-appends the whole
-    chunk, which makes every attempt start from a known state whatever
-    the failed one left behind. A transport failure -- the exec raised,
-    so nothing about the file is known and the deadline is already
-    burning -- is not retried here; it fails the upload as before."""
+    appends plainly. A short or unreadable count is an answer the exec
+    delivered, so the command has finished writing: the retry rewrites
+    the file back down to `written` bytes from the file's own bytes
+    (`_resync_to`) and re-appends the whole chunk, which makes every
+    attempt start from a known state.
+
+    A transport failure -- the exec raised with a 5xx, a reset connection
+    or an SSL read cut short (`_is_exec_verdict_loss`) -- is different:
+    nothing in the Sprites API documents that a 5xx means the command has
+    stopped, and a gateway timeout is the gateway giving up on an origin
+    that may still be executing the append. So the retry is gated on what
+    the Sprite already received, read back after a settle: the file's
+    size is read once after the waits, and the chunk is re-sent only when
+    that size names one of the two shapes a finished writer can leave --
+    exactly `written` (nothing of this chunk landed; the re-append is
+    plain) or exactly `expected` (the whole chunk landed and its writer
+    is done: a `cat >>` that wrote every byte has finished, so the file
+    is already correct and nothing is sent again). Any other size -- a
+    partial append, a total past the chunk's own -- is a writer this
+    controller cannot reason about, and the upload fails closed with that
+    named: no re-send races it, and the per-chunk count the retry would
+    trust is never taken from a file in a state like that. The waits are the control
+    schedule's, deadline-checked, each retry recorded with its attempt,
+    a `reason`, and the request's evidence. A 4xx refusal, a stall or a
+    socket timeout is not retried at all."""
+    assert len(_control_waits(CONTROL_RETRIES)) >= UPLOAD_CHUNK_RETRIES, (
+        "the chunk retry indexes the control schedule by attempt; the "
+        "schedule must have a wait for every retry the chunk budget allows"
+    )
     append = f"cat {'>' if n == 0 else '>>'} {path}"
     script = f"{prefix}{append} && wc -c < {path}"
     expected = written + len(chunk)
     attempt = 0
-    code: int | None = None
-    text = ""
-    got: int | None = None
+    waits = _control_waits(CONTROL_RETRIES)
     while True:
-        result = _exec(run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S))
-        code, text = result
-        got = _last_int(text)
-        if code == 0 and got == expected:
+        error: BoundaryError | None = None
+        code: int | None = None
+        text = ""
+        got: int | None = None
+        try:
+            code, text = _exec(
+                run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S)
+            )
+            got = _last_int(text)
+        except BoundaryError as exc:
+            if attempt >= UPLOAD_CHUNK_RETRIES or not _is_exec_verdict_loss(exc):
+                raise
+            error, code, text, got = exc, None, "", None
+        if error is None and code == 0 and got == expected:
             return got
+        if error is not None:
+            # The exec's answer is lost, and the append it carried may or
+            # may not have run: wait the schedule's wait, then read what
+            # the Sprite received, wait out the settle, and read again.
+            delay = _wait_s(None, waits[attempt])
+            run.deadline.check(f"{purpose} retry")
+            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+            run.deadline.check(f"{purpose} retry")
+            _sleep(min(UPLOAD_SETTLE_S, max(run.deadline.remaining(), 0.0)))
+            run.deadline.check(f"{purpose} retry")
+            settled = _received_total(run, path, purpose)
+            if settled == expected:
+                # The whole chunk landed and its writer is done -- a
+                # `cat >>` that wrote every byte has finished. The file is
+                # already what this chunk should leave; nothing is sent
+                # again over it.
+                run.telemetry.record(
+                    "upload",
+                    "chunk received whole",
+                    {
+                        "chunk": n + 1,
+                        "of": chunks,
+                        "runner_wrote": settled,
+                        "expected": expected,
+                        **failure_evidence(error),
+                    },
+                    status=ERROR,
+                    error=f"the exec failed, but the chunk had already landed whole: {error}",
+                )  # fmt: skip
+                return settled
+            if settled != written:
+                raise BoundaryError(
+                    f"{purpose}: the failed exec's append may still be "
+                    f"running -- after the settle the file holds {settled} "
+                    f"bytes, neither the confirmed {written} nor the whole "
+                    f"chunk's {expected} -- so it is not re-sent over: "
+                    f"{error}"
+                )
+            # Nothing of this chunk landed: the re-append is plain, and
+            # starts from the confirmed prefix by definition.
+            if attempt >= UPLOAD_CHUNK_RETRIES:
+                raise BoundaryError(
+                    f"{purpose}: the exec failed on its last attempt: {error}"
+                )
+            attempt += 1
+            run.telemetry.record(
+                "upload",
+                "chunk retried",
+                {
+                    "chunk": n + 1,
+                    "of": chunks,
+                    "attempt": attempt,
+                    "reason": "transport",
+                    "runner_wrote": settled,
+                    "expected": expected,
+                    **failure_evidence(error),
+                },
+                status=ERROR,
+                error=f"the exec failed: {error}",
+            )  # fmt: skip
+            script = f"{prefix}{append} && wc -c < {path}"
+            continue
         if attempt >= UPLOAD_CHUNK_RETRIES:
             break
         attempt += 1
@@ -2409,6 +2411,7 @@ def _carry_chunk(
                 "chunk": n + 1,
                 "of": chunks,
                 "attempt": attempt,
+                "reason": "short write",
                 "runner_wrote": got,
                 "expected": expected,
             },
@@ -2425,6 +2428,28 @@ def _carry_chunk(
         f"{guest_text(text, GUEST_TAIL_CHARS)}"
     )
 
+def _received_total(run: _Run, path: str, purpose: str) -> int:
+    """The file's current size, read back with one bounded, idempotent
+    exec -- the read the settle gate trusts the file's state to. A
+    read-back that itself fails leaves the file's state unknown, and the
+    caller fails closed on it."""
+    code, text = _exec(
+        run,
+        _Exec(
+            "upload",
+            f"{purpose} (received check)",
+            f"wc -c < {path}",
+            budget_s=PROBE_BUDGET_S,
+            idempotent=True,
+        ),
+    )
+    got = _last_int(text)
+    if code != 0 or got is None:
+        raise BoundaryError(
+            f"{purpose}: the received-size read-back failed (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return got
 
 def _resync_to(path: str, written: int) -> str:
     """Script text that leaves `path` holding exactly `written` bytes: an
@@ -2437,7 +2462,6 @@ def _resync_to(path: str, written: int) -> str:
         f"head -c {written} {path} > {scratch} && cat {scratch} > {path} "
         f"&& rm -f {scratch} && "
     )
-
 
 def _unpack(run: _Run, limits: UnpackLimits) -> None:
     """The runner holds `limits` again by its own tar (`guest_unpack`)."""
@@ -2457,7 +2481,6 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
         after=lambda code: {"exit_status": code},
     )
 
-
 def _confirm_unpack(result: tuple[int | None, str], limits: UnpackLimits) -> int:
     code, text = result
     refused = unpack_refusal(text, limits) if code != 0 else None
@@ -2469,7 +2492,6 @@ def _confirm_unpack(result: tuple[int | None, str], limits: UnpackLimits) -> int
         )
     return code
 
-
 def _tool(run: _Run, tool: ToolSpec, found: _Found) -> ToolResult:
     return run.telemetry.span(
         "tool",
@@ -2477,7 +2499,6 @@ def _tool(run: _Run, tool: ToolSpec, found: _Found) -> ToolResult:
         lambda: _run_if_available(run, tool, found),
         after=_tool_fields,
     )
-
 
 def _tool_fields(result: ToolResult) -> Fields:
     match result:
@@ -2487,13 +2508,11 @@ def _tool_fields(result: ToolResult) -> Fields:
             return {"result": "not run"}
     raise TypeError(f"not a tool result: {result!r}")  # pragma: no cover
 
-
 def _run_if_available(run: _Run, tool: ToolSpec, found: _Found) -> ToolResult:
     missing = _missing(tool, found)
     if missing:
         return ToolAbsent(tool, missing)
     return _run_tool(run, tool, found.trusted_python)
-
 
 def _missing(tool: ToolSpec, found: _Found) -> str:
     if tool.needs_python:
@@ -2509,7 +2528,6 @@ def _missing(tool: ToolSpec, found: _Found) -> str:
         case available if available.get(tool.binary, False):
             return ""
     return f"`{tool.binary}` not found by the availability probe"
-
 
 def _run_tool(run: _Run, tool: ToolSpec, python: TrustedPython | None) -> ToolResult:
     version_cmd, run_cmd = (
@@ -2538,11 +2556,9 @@ def _run_tool(run: _Run, tool: ToolSpec, python: TrustedPython | None) -> ToolRe
     code, text = _exec(run, _Exec(stage, f"{tool.name} run", script, budget_s=budget))
     return ToolRan(tool, _first_line(v_text), code, text)
 
-
 def _first_line(text: str) -> str:
     lines = text.strip().splitlines()
     return (guest_text(lines[0], VERSION_CHARS) if lines else "") or "unknown"
-
 
 def sweep(
     api: SpritesApi, ledger: RunnerLedger, telemetry: Telemetry | None = None
