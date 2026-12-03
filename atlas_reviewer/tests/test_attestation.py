@@ -136,6 +136,7 @@ def test_an_attempt_is_clean_only_when_attested_with_nothing_cut_short(
         (Attestation.ATTESTED, {Cause.COMMAND_TIMEOUT, Cause.FILES_UNREAD}, False),
         (Attestation.MISACKNOWLEDGED, {Cause.COMMAND_TIMEOUT}, False),
         (Attestation.ATTESTED, set(), False),
+        (Attestation.UNACKNOWLEDGED, set(), False),
     ],
     ids=[
         "command-timeout",
@@ -147,6 +148,7 @@ def test_an_attempt_is_clean_only_when_attested_with_nothing_cut_short(
         "timeout-and-unread",
         "failed-attestation",
         "clean-is-not-a-partial",
+        "partial-with-no-cause",
     ],
 )
 def test_the_timeout_partial_reads_only_lens_scoped_timeouts(
@@ -156,7 +158,10 @@ def test_the_timeout_partial_reads_only_lens_scoped_timeouts(
     timeout-partial exactly when its state is PARTIAL and every cause is
     a lens-scoped timeout -- a timed-out lens command or the lens's own
     wall clock. Anything else (an unavailable tool, unread files, a
-    failed attestation, a clean run) is not."""
+    failed attestation, a clean run) is not; and a partial with an empty
+    cause set -- the resume path's shape, cut short by nothing in
+    particular -- is not a timeout partial either, whatever the subset
+    check reads on the empty set."""
     outcome = AttemptOutcome(attestation, frozenset(causes))
     assert outcome.timeout_partial is covered
 

@@ -4257,6 +4257,7 @@ def _headline(review: AgenticReview, scrub: Callable[[str], str]) -> str:
                 f"the earlier review's settled result "
                 f"({len(review.reused_lenses)} reused)."
             )
+        clean = _clean_runs(review.lenses)
         timeouts = sorted(
             {
                 r.lens
@@ -4264,6 +4265,7 @@ def _headline(review: AgenticReview, scrub: Callable[[str], str]) -> str:
                 if r.state is LensState.PARTIAL
                 and r.outcome is not None
                 and r.outcome.timeout_partial
+                and r.lens not in clean
             }
         )
         if timeouts:
@@ -4271,12 +4273,22 @@ def _headline(review: AgenticReview, scrub: Callable[[str], str]) -> str:
             # headline cannot claim every lens ran whole when one ended
             # partial on a timed-out command or its own wall clock -- the
             # lens lines name what timed out, and the coverage stands on
-            # the clean lenses' reads.
-            ran += (
-                f" {' and '.join(timeouts)} ended partial on a timeout "
-                "(named in the lens lines); the clean lenses' reads "
-                "cover the change."
+            # the clean lenses' reads. The sentence replaces the
+            # ran-whole claim instead of appending to it, so the two
+            # cannot contradict each other; and a lens a later clean run
+            # recovered (#692) is not named -- its clean run is the
+            # coverage, as it is for any superseded failure.
+            named = " and ".join(timeouts)
+            ran = (
+                f"{named} ended partial on a timeout (named in the lens "
+                "lines); the clean lenses' reads cover the change."
             )
+            if review.reused_lenses:
+                ran += (
+                    " Every other planned lens ran attested or was reused "
+                    "from the earlier review's settled result "
+                    f"({len(review.reused_lenses)} reused)."
+                )
         return (
             f"**Review event: {review.event.value}.** Verdict: {review.verdict.value}. "
             + ran
@@ -4401,8 +4413,13 @@ def _uncovered_lens(lenses: Sequence[LensResult]) -> bool:
     the sibling's clean read, the unread-file gate having already held
     every changed file read. With no clean lens anywhere there is no
     sibling to stand on, so every non-clean lens blocks exactly as
-    before; and a FAILED entry, a NOT RUN entry, or any cause beside the
-    timeouts is a real gap the carve-out never touches. Supersession is
+    before. The carve-out reaches a lens with no clean entry only when
+    every entry it has is a timeout-partial: one real-gap entry keeps
+    its lens uncovered whatever timeout-partial entries sit beside it --
+    a FAILED entry, a NOT RUN entry, or any cause beside the timeouts --
+    because the timeout invalidates only its own attempt's impact, never
+    the lens's other gap; and a clean run of the same lens supersedes
+    everything, as the clean rule (#692) already does. Supersession is
     by presence, not position -- a later clean run supersedes an earlier
     NOT RUN, and a later NOT RUN does not undo an earlier clean run --
     and per lens, so one lens's clean run never covers another lens's
@@ -4417,13 +4434,9 @@ def _uncovered_lens(lenses: Sequence[LensResult]) -> bool:
         # then the only coverage the review has, so it blocks.
         return bool(entries)
     return any(
-        all(
-            entry.state is not LensState.CLEAN
-            and not (
-                entry.state is LensState.PARTIAL
-                and entry.outcome is not None
-                and entry.outcome.timeout_partial
-            )
+        all(entry.state is not LensState.CLEAN for entry in group)
+        and any(
+            entry.outcome is None or not entry.outcome.timeout_partial
             for entry in group
         )
         for group in entries.values()

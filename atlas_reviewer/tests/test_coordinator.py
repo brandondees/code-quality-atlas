@@ -1892,6 +1892,40 @@ def test_a_timed_out_command_partial_with_a_clean_sibling_cannot_hold_the_review
     draft = render_draft(result, Redactor())
     assert "run_tests timed out (the lens stayed partial)" in draft
     assert "REVIEW INCOMPLETE" not in draft
+    # The headline's timeout sentence replaces the ran-whole claim, so
+    # the two cannot contradict each other (r1 of the fix round): the
+    # ran-whole sentence is gone, and the timeout is what the headline
+    # says instead.
+    assert "Every selected lens ran whole" not in draft
+    assert "ended partial on a timeout" in draft
+    assert "the clean lenses' reads cover the change" in draft
+
+
+def test_a_recovered_timeout_partial_is_not_named_in_the_headline():
+    """A lens whose later run came back clean (#692) is recovered: the
+    headline claims every lens ran whole again, and the recovered
+    timeout-partial entry is not named beside the clean run that
+    superseded it."""
+    recovered = LensResult(
+        LENS,
+        1,
+        DIGEST,
+        AttemptOutcome(
+            Attestation.ATTESTED,
+            frozenset({Cause.COMMAND_TIMEOUT}),
+            changed_files=1,
+            timed_out_tools=("run_tests",),
+        ),
+        attempts=1,
+        scope=frozenset(OTHER_READ),
+    )
+    result = synthesize([recovered, scoped(LENS, OTHER_READ, index=2), clean_sibling()])
+    assert result.coverage_complete
+    draft = render_draft(result, Redactor())
+    assert (
+        "Every selected lens ran whole, attested, with every quote verified." in draft
+    )
+    assert "ended partial on a timeout" not in draft
 
 
 def test_a_lens_clock_partial_with_a_clean_sibling_cannot_hold_the_review():
@@ -1958,6 +1992,45 @@ def test_a_failed_lens_entry_is_never_covered_by_the_timeout_carve_out():
         Attestation.UNACKNOWLEDGED, frozenset({Cause.LENS_CLOCK, Cause.MODEL_ERROR})
     )
     result = synthesize([lens_result(failed), clean_sibling()])
+    assert not result.coverage_complete
+
+
+def test_a_real_gap_entry_is_not_superseded_by_a_timeout_partial():
+    """The mixed history the r1 fix round pinned (#942): a lens whose own
+    entries carry a real gap -- an unavailable tool here -- alongside a
+    timeout-partial run stays uncovered beside a clean sibling. The
+    timeout invalidates only what it impacted; it does not wipe the
+    lens's other gap, and only a clean run of the lens supersedes one
+    (#692's rule, unchanged). Mutant: the first cut's all-entries form,
+    which let any single timeout-partial entry cover the whole lens."""
+    gap = AttemptOutcome(
+        Attestation.ATTESTED, frozenset({Cause.TOOL_GAP}), changed_files=1
+    )
+    result = synthesize(
+        [
+            lens_result(gap),
+            timed_out(LENS, OTHER_READ, tools=("run_tests",), index=2),
+            clean_sibling(),
+        ]
+    )
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+
+
+def test_a_failed_entry_is_not_superseded_by_a_timeout_partial():
+    """The same mixed history with a failed attestation (#942): the
+    FAILED entry keeps the lens uncovered beside a clean sibling,
+    whatever timeout-partial runs sit beside it."""
+    failed = AttemptOutcome(
+        Attestation.UNACKNOWLEDGED, frozenset({Cause.MODEL_ERROR}), changed_files=1
+    )
+    result = synthesize(
+        [
+            lens_result(failed),
+            timed_out(LENS, OTHER_READ, tools=("run_tests",), index=2),
+            clean_sibling(),
+        ]
+    )
     assert not result.coverage_complete
 
 

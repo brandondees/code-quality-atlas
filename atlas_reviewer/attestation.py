@@ -284,8 +284,17 @@ class AttemptOutcome:
         review-wide gate may cover the lens when another lens ran clean.
         A failed attestation, or any cause beside the timeouts (an
         unavailable tool, unread files, an unparsed reply), is a real gap
-        this never covers; a clean attempt is not a partial at all."""
-        return self.state is LensState.PARTIAL and self.causes <= _TIMEOUT_CAUSES
+        this never covers; a clean attempt is not a partial at all; and a
+        partial with an empty cause set -- cut short by nothing in
+        particular, the shape the resume path's replayed attempt carries
+        -- is not a timeout partial either: the subset check holds
+        vacuously on the empty set, so the cause set must be non-empty
+        for a timeout to have happened at all."""
+        return (
+            bool(self.causes)
+            and self.state is LensState.PARTIAL
+            and self.causes <= _TIMEOUT_CAUSES
+        )
 
 
 ABANDONED = AttemptOutcome(Attestation.UNRECORDED, frozenset({Cause.ABANDONED}))
