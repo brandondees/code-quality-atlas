@@ -330,6 +330,62 @@ def test_an_overridden_hint_tightens_when_the_cap_shrinks_below_it():
     }
 
 
+def test_the_fit_is_safe_on_both_sides_of_the_overridden_hint_regime_edge():
+    """The explicit hint's regime edge sits at the override itself: above
+    it the sent hint is the override constant, at it and below the hint
+    is half the cap (`default_reasoning_tokens`), so the payload's byte
+    count is not smooth across the edge. A cap fitted right at the edge
+    pins the boundary on purpose, so a prompt or schema byte change that
+    moves the fitted cap across it changes what this test exercises,
+    never whether it passes: safety and one-token tightness must hold on
+    both sides, and the sent body's hint must be the constant above the
+    edge."""
+    lens, fake = model(
+        reply(completion("ok")),
+        zdr=reply(
+            zdr_payload(pricing={"internal_reasoning": "0.000006", "request": "0.0001"})
+        ),
+    )
+    lens.per_call = replace(
+        AgenticLimits().resolve(), reasoning_max_tokens=REASONING_HINT_CAP
+    )
+    full = lens.worst_case_usd(request())
+    edge = REASONING_HINT_CAP
+    budgets = {}
+    low, high = full / 64, full
+    for target in (edge - 1, edge, edge + 1):
+        while lens.output_tokens_within(request(), low) > target:
+            low /= 2
+        probe = high
+        while lens.output_tokens_within(request(), probe) < target:
+            probe = (probe + high) / 2
+        hi, lo = probe, low
+        for _ in range(80):
+            mid = (hi + lo) / 2
+            if lens.output_tokens_within(request(), mid) >= target:
+                hi = mid
+            else:
+                lo = mid
+        budgets[target] = hi
+    for target, budget in budgets.items():
+        cap = lens.output_tokens_within(request(), budget)
+        assert cap == target
+        fitted = replace(request(), max_output_tokens=cap)
+        assert lens.worst_case_usd(fitted) <= budget
+        realized = cap
+        while (
+            lens.worst_case_usd(replace(request(), max_output_tokens=realized + 1))
+            <= budget
+        ):
+            realized += 1
+            assert realized <= cap + 1
+        assert realized >= cap
+    lens.turn(replace(request(), max_output_tokens=edge + 1))
+    body = sent(fake)
+    assert body["max_tokens"] == edge + 1
+    assert body["reasoning"] == {"max_tokens": REASONING_HINT_CAP}
+
+
 def test_the_fit_fits_the_same_per_token_rate_the_reservation_prices():
     """Issue #750: the fit priced an output token at the completion rate
     PLUS the reasoning rate while the reservation (amended by the same
@@ -621,7 +677,12 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
     terms, _, selected = lens._ready()
     bounds = tool_model_module._bounds(lens.per_call, terms, uncapped)
     payload = tool_model_module._payload(
-        lens.provider, uncapped, terms, bounds, selected, lens._reasoning(bounds)
+        lens.provider,
+        uncapped,
+        terms,
+        bounds,
+        selected,
+        lens._reasoning(bounds, selected),
     )
     fixed = tool_model_module.input_token_bound(json.dumps(payload)) * terms.input_rate
     budget = fixed + terms.request_fee + Decimal("0.001")
