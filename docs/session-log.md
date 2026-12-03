@@ -7581,3 +7581,15 @@ round's two unpinned guards — the endpoint-filled filter that keeps
 model- and GitHub-side errors out of the relay, and the newest-events
 cap — are pinned now, and the README says a relayed failure is per-call
 evidence recorded even when a later retry succeeded.
+
+## 2026-12-03 — the exec-retry slice's fix round
+
+The round's one unpinned claim: the body said a 429's Retry-After is
+honored, and the only 429 test asked for zero seconds — whose honored
+wait and the ignore-mutant's scheduled wait are indistinguishable inside
+the test's bound, so the mutant that drops the honoring survived the
+suite. A test now asks for a long Retry-After and asserts the honored,
+capped value is what the retry sleeps. The two retry classifiers share
+their plain-boundary clause (one predicate, both schedules), and the
+exec-retry loop's comment records the margin its lock-held waits spend
+against the keepalive's refresh and hold-expiry numbers.

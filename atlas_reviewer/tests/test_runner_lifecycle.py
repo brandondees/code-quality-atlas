@@ -800,6 +800,25 @@ def test_a_rate_limited_exec_is_retried_on_the_short_schedule(monkeypatch):
     assert len(slept) == 1 and slept[0] <= CONTROL_RETRY_MAX_S
 
 
+def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
+    """A 429 whose Retry-After asks for more than the schedule's first wait
+    is waited out for exactly the asked-for seconds (clamped only at the
+    response cap) -- the honored value, not the schedule's, is what the
+    retry sleeps."""
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "exec",
+        RateLimitedError("Sprites HTTP 429 for POST", retry_after=30.0),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("exec") == _exec_count() + 1
+    assert len(slept) == 1
+    assert slept[0] == min(30.0, CREATE_RETRY_AFTER_CAP_S)
+
+
 def test_a_stalled_refusal_on_an_exec_is_attempted_exactly_once(monkeypatch):
     """A stall whose status line already refused the request delivered
     its verdict; the schedule does not replay a 403."""

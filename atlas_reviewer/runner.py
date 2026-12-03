@@ -1467,6 +1467,13 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         attempt += 1
 
 
+def _is_plain_boundary_error(exc: BoundaryError) -> bool:
+    """Whether this failure is the plain boundary error a 5xx, a dead
+    connection or an unreadable body arrives as -- not a typed answer of
+    its own. The clause both retry schedules share."""
+    return type(exc) is BoundaryError
+
+
 def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
     """Whether a failed exec's request may be re-sent: the plain boundary
     error a 5xx, a reset connection or an SSL read cut short arrives as.
@@ -1475,7 +1482,7 @@ def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
     fail-fast (D28) is a label the probes exist to produce, not a retry
     signal. A 4xx refusal and an oversized response are answers, and the
     429 rate refusal is retried on its own branch."""
-    return type(exc) is BoundaryError
+    return _is_plain_boundary_error(exc)
 
 
 def _is_verdict_loss(exc: BoundaryError) -> bool:
@@ -1491,7 +1498,7 @@ def _is_verdict_loss(exc: BoundaryError) -> bool:
     if isinstance(exc, StreamTimeoutError):
         status = exc.response_status
         return not (status is not None and 400 <= status < 500 and status != 429)
-    return isinstance(exc, TransportTimeoutError) or type(exc) is BoundaryError
+    return isinstance(exc, TransportTimeoutError) or _is_plain_boundary_error(exc)
 
 
 def _create_waits(retries: int) -> tuple[float, ...]:
@@ -2082,6 +2089,11 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
     and raises at once; a non-idempotent exec never retries here. The
     deadline bounds the loop, checked before and after every wait, and
     each attempt gets its own window from what is left."""
+    # The schedule's own waits are a few seconds, spent while holding the
+    # exec lock the keepalive refreshes through: the refresh runs every
+    # 60s against a 5-minute hold expiry and a stuck refresh holds the
+    # lock at most its own 15s budget, so a schedule that grows past that
+    # margin must re-check the keepalive's numbers before it lands here.
     waits = _control_waits(CONTROL_RETRIES) if step.idempotent else ()
     attempt = 0
     while True:

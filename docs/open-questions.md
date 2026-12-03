@@ -417,6 +417,8 @@ scoreable, their `needs` being exactly `run_tests` and `mutate`.
 
   **Update (2026-12-02, the exec-retry slice).** The idempotent execs — the availability probe, the interpreter resolution, the egress check, the stdin round-trip, the framing check and the tool version checks — now retry a lost request on the same control schedule: the plain boundary error a 5xx, a reset connection or an SSL read cut short arrives as, and a 429 with its Retry-After honored. Each failed attempt keeps its own labeled event and each retry records the attempt number beside the evidence, so the lens log shows what was re-sent and how often. Deliberately not retried: a stream that stopped arriving or a socket timeout (the command may still be running server-side, and D28's first-frame fail-fast is a label the probes exist to produce), a 4xx refusal, an oversized response, a stalled response of any status. Non-idempotent execs — tool runs, setup commands, the unpack, upload chunks — are attempted once here; the upload chunk's own retry, which re-syncs to what the Sprite already received before re-sending, is the next slice.
 
+  **Update (2026-12-03, fix round 1).** The Retry-After honoring this update claims is now pinned: a 429 asking for more than the schedule's first wait is slept for exactly the honored, capped value, which the zero-Retry-After test the slice shipped could not distinguish from the schedule's own wait. The plain-boundary clause the exec and control retry classifiers share is one predicate now, and the loop's comment records the margin its lock-held waits spend against the keepalive's refresh and hold-expiry numbers.
+
 ## Open questions
 
 **Live state (2026-06-12).** Most of the questions below were answered by what
