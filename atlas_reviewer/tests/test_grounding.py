@@ -612,7 +612,7 @@ def test_a_tabled_whole_tree_command_is_rewritten_to_the_changed_files():
     plan = grounding_plan(WORKFLOW)
     scoped = scope_commands(plan.commands, {"calc.py", "README.md"})
     assert [(s.command.command, s.command.scope) for s in scoped] == [
-        ("ruff check calc.py", Scope.CHANGED),
+        ("ruff check --force-exclude calc.py", Scope.CHANGED),
         ("mypy", Scope.TREE),
         ("python3 -m pytest tests/ -q", Scope.TREE),
     ]
@@ -631,8 +631,8 @@ def test_both_ruff_whole_tree_forms_scope():
     }
     scoped = scope_commands(grounding_plan(contents).commands, {"a.py", "b.pyi"})
     assert [(s.command.command, s.command.scope) for s in scoped] == [
-        ("ruff check a.py b.pyi", Scope.CHANGED),
-        ("ruff format --check a.py b.pyi", Scope.CHANGED),
+        ("ruff check --force-exclude a.py b.pyi", Scope.CHANGED),
+        ("ruff format --check --force-exclude a.py b.pyi", Scope.CHANGED),
         # A bare `ruff format .` reformats rather than checks; only the
         # forms the table names scope, and this one runs as written.
         ("ruff format .", Scope.TREE),
@@ -652,7 +652,7 @@ def test_a_whole_tree_command_with_flags_scopes_and_one_without_the_tree_path_do
     }
     scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
     assert [(s.command.command, s.command.scope) for s in scoped] == [
-        ("ruff check --select E501 a.py", Scope.CHANGED),
+        ("ruff check --select E501 --force-exclude a.py", Scope.CHANGED),
         # A flag after the tree path, or a scope the workflow named
         # itself, is the scope the repo chose: it runs as written.
         ("ruff check . --fix", Scope.TREE),
@@ -705,7 +705,7 @@ def test_a_scoped_segment_of_a_chain_scopes_and_the_rest_runs_whole():
     }
     scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
     assert scoped[0].command.command == (
-        "cd package && ruff check a.py && python3 -m pytest -q"
+        "cd package && ruff check --force-exclude a.py && python3 -m pytest -q"
     )
     assert scoped[0].command.scope is Scope.CHANGED
 
@@ -721,7 +721,9 @@ def test_the_scoping_tool_is_the_segments_own_not_the_commands_classified_one():
         )
     }
     scoped = scope_commands(grounding_plan(contents).commands, {"a.py", "b.ts"})
-    assert scoped[0].command.command == "tsc --noEmit && ruff check a.py"
+    assert (
+        scoped[0].command.command == "tsc --noEmit && ruff check --force-exclude a.py"
+    )
 
 
 def test_the_module_form_of_a_tabled_tool_scopes():
@@ -731,7 +733,7 @@ def test_the_module_form_of_a_tabled_tool_scopes():
         )
     }
     scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
-    assert scoped[0].command.command == "python3 -m ruff check a.py"
+    assert scoped[0].command.command == "python3 -m ruff check --force-exclude a.py"
 
 
 def test_the_block_says_what_each_command_ran_over():
@@ -757,7 +759,10 @@ def test_the_block_says_what_each_command_ran_over():
         changed={"calc.py"},
         nonce="f00dfeed",
     )
-    assert "- ruff check calc.py -- exit 1 (ran over the changed files)" in text
+    assert (
+        "- ruff check --force-exclude calc.py -- exit 1 (ran over the changed files)"
+        in text
+    )
     assert "- mypy -- exit 0 (clean, ran over the tree)" in text
 
 
@@ -770,7 +775,11 @@ def test_a_tree_runs_output_lines_on_changed_paths_are_marked():
     diff."""
     tree = GroundingCommand("lint", "ruff check .", "ruff", "ci.yml")
     changed_run = GroundingCommand(
-        "lint", "ruff check calc.py", "ruff", "ci.yml", scope=Scope.CHANGED
+        "lint",
+        "ruff check --force-exclude calc.py",
+        "ruff",
+        "ci.yml",
+        scope=Scope.CHANGED,
     )
     tail = "calc.py:10:1: F401 unused\nother.py:20:1: E501 too long\n"
     text = grounding_evidence(
@@ -807,5 +816,48 @@ def test_the_coverage_lines_carry_each_commands_scope():
         GroundingOutcome(plan, results), {"calc.py", "README.md"}
     )
     assert lines[0].startswith(
-        "Tools run: lint ruff check calc.py exit 0 (ran over the changed files)"
+        "Tools run: lint ruff check --force-exclude calc.py exit 0 "
+        "(ran over the changed files)"
     )
+
+
+def test_a_changed_path_absent_from_the_head_is_not_handed_to_the_tool():
+    """The rewrite's file arguments run in the head checkout, and the diff's
+    changed paths include deletions (a deletion's path is its old path), so
+    a path absent from the head is dropped from the rewrite: handed to ruff
+    it would be an E902 I/O error for the missing file -- a red run whose
+    hit is the deletion itself, labelled as the change's lint. A diff of
+    only deletions leaves the tool nothing to check, named as such."""
+    plan = grounding_plan(WORKFLOW)
+    present = {"a.py"}
+
+    def exists(path: str) -> bool:
+        return path in present
+
+    scoped = scope_commands(plan.commands, {"a.py", "gone.py"}, exists)
+    assert scoped[0].command.command == "ruff check --force-exclude a.py"
+    assert scoped[0].command.scope is Scope.CHANGED
+    only_gone = scope_commands(plan.commands, {"gone.py"}, exists)
+    assert only_gone[0].scope is None
+    assert "no changed .py, .pyi file to check" in only_gone[0].note
+
+
+def test_the_rewritten_ruff_command_keeps_the_repos_exclusions_authoritative():
+    """ruff lints files passed on the command line even when the repo's own
+    exclude config names them, unless `--force-exclude` is set -- so the
+    rewritten command carries it, keeping the repo's exclusions the
+    authority over what the scoped run checks (the skill's step 2: use the
+    repo's config, never your own defaults). A workflow line that already
+    carries the flag is not given it twice."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: ruff check .\n"
+            b"      - run: ruff format --check .\n"
+            b"      - run: ruff check --force-exclude .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert scoped[0].command.command == "ruff check --force-exclude a.py"
+    assert scoped[1].command.command == "ruff format --check --force-exclude a.py"
+    assert scoped[2].command.command == "ruff check --force-exclude a.py"

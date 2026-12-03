@@ -2328,6 +2328,7 @@ def _grounding_evidence(
                     plan.commands,
                     job.changed,
                     lambda commands: bridge.grounding(commands, clock=clock),
+                    exists=lambda path: path in bridge.head_files(),
                 )
                 if plan.configured
                 else ()

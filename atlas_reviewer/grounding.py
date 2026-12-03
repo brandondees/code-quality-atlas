@@ -113,6 +113,14 @@ _SCOPING_FORMS: Mapping[str, frozenset[tuple[str, ...]]] = {
     "ruff": frozenset({("check",), ("format", "--check")}),
 }
 
+# The rewritten command's flag that keeps the repo's own exclude config the
+# authority when the tool checks command-line files over its exclusions:
+# ruff lints a file passed on the command line even when the repo's
+# `exclude`/`extend-exclude` names it, unless `--force-exclude` is set, so a
+# rewritten `ruff check` without the flag would surface the exact noise the
+# repo deliberately silenced.
+_FORCE_EXCLUDE_TOOLS = frozenset({"ruff"})
+
 # Lines that install, fetch or otherwise change state instead of checking:
 # the pass reproduces what CI checks, not what it provisions, and the
 # sandbox's deny-all egress would fail them anyway. `python -m pytest`
@@ -532,6 +540,7 @@ class ScopedCommand:
 def scope_commands(
     commands: Sequence[GroundingCommand],
     changed: frozenset[str] | set[str],
+    exists: Callable[[str], bool] = lambda path: True,
 ) -> tuple[ScopedCommand, ...]:
     """Each declared command scoped to what is under review where the
     tool's own CLI takes the file list (skill step 2: scope each run
@@ -539,21 +548,28 @@ def scope_commands(
     workflow order: a tabled whole-tree form is rewritten to the changed
     files of the types the tool covers, a tabled tool with no changed
     file of those types is named as not run, and every other command runs
-    exactly as its workflow writes it."""
-    return tuple(_scoped(command, changed) for command in commands)
+    exactly as its workflow writes it. `exists` says which changed paths
+    exist where the commands run -- the head checkout -- and a path it
+    rejects is dropped from the rewrite, since the diff's changed paths
+    include deletions (a deletion's path is its old path) and a deleted
+    path handed to the tool is an I/O error, not the change's lint."""
+    return tuple(_scoped(command, changed, exists) for command in commands)
 
 
 def scoped_results(
     commands: Sequence[GroundingCommand],
     changed: frozenset[str] | set[str],
     run: Callable[[Sequence[GroundingCommand]], tuple[GroundingResult, ...]],
+    exists: Callable[[str], bool] = lambda path: True,
 ) -> tuple[GroundingResult, ...]:
     """The declared commands scoped to the changed files and run through
     `run` in one batch -- the pass's wall budget and shared memo are the
     runner's business and unchanged by scoping -- every result carried
     back in workflow order, a command with nothing to check as the named
-    not-run result the block and the coverage lines render."""
-    scoped = scope_commands(commands, changed)
+    not-run result the block and the coverage lines render. `exists` says
+    which changed paths exist where the commands run; see
+    `scope_commands`."""
+    scoped = scope_commands(commands, changed, exists)
     runnable = [
         scoped_command.command
         for scoped_command in scoped
@@ -572,31 +588,42 @@ def scoped_results(
 
 
 def _scoped(
-    command: GroundingCommand, changed: frozenset[str] | set[str]
+    command: GroundingCommand,
+    changed: frozenset[str] | set[str],
+    exists: Callable[[str], bool],
 ) -> ScopedCommand:
     """One command's scoping: the segment a scoping table names is
     rewritten to the changed files of the types that segment's tool
-    covers, the whole command runs as written when no segment is one, and
-    a tabled tool with no changed file of its types is named as not run.
-    A segment that does not tokenize (unbalanced quoting the shell would
-    also reject) leaves the whole command unscoped."""
+    covers -- only the files that exist where the commands run, and, for
+    a tool whose CLI checks command-line files over its own exclude
+    config, carrying the flag that keeps the repo's exclusions the
+    authority -- the whole command runs as written when no segment is
+    one, and a tabled tool with no changed file of its types is named as
+    not run. A segment that does not tokenize (unbalanced quoting the
+    shell would also reject) leaves the whole command unscoped."""
     parts = _SEGMENT_PARTS.split(command.command)
     found = _scoping_segment(parts)
     if found is None:
         return ScopedCommand(command, Scope.TREE)
     index, tool = found
     files = sorted(
-        path for path in changed if _suffix(path) in _TOOL_TYPES.get(tool, frozenset())
+        path
+        for path in changed
+        if exists(path) and _suffix(path) in _TOOL_TYPES.get(tool, frozenset())
     )
     if not files:
         types = ", ".join(sorted(_TOOL_TYPES.get(tool, frozenset())))
         return ScopedCommand(command, None, note=f"no changed {types} file to check")
     tokens = _tokens(parts[index])
     assert tokens is not None
+    rewritten = list(tokens[:-1])
+    if tool in _FORCE_EXCLUDE_TOOLS and "--force-exclude" not in tokens:
+        rewritten.append("--force-exclude")
+    rewritten.extend(files)
     segment = parts[index]
     lead = segment[: len(segment) - len(segment.lstrip())]
     trail = segment[len(segment.rstrip()) :]
-    parts[index] = f"{lead}{shlex.join((*tokens[:-1], *files))}{trail}"
+    parts[index] = f"{lead}{shlex.join(rewritten)}{trail}"
     return ScopedCommand(
         replace(command, command="".join(parts), scope=Scope.CHANGED),
         Scope.CHANGED,

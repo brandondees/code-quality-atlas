@@ -3915,7 +3915,9 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
 
     class GroundingBridge:
         """The bridge surface a no-tool-turn attempt touches: a plan with
-        one declared lint command, and a pass that counts its runs."""
+        one declared lint command, and a pass that counts its runs. The
+        head tree carries only `calc.py`, so a changed path the head does
+        not hold is visible to the scoping rewrite."""
 
         def grounding_plan(self):
             return GroundingPlan(
@@ -3926,8 +3928,11 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
                 )
             )
 
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
         def grounding(self, commands, *, clock, budget_s=None):
-            runs.append(1)
+            runs.append([command.command for command in commands])
             if fail:
                 raise BoundaryError("the grounding exec died")
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
@@ -3948,7 +3953,7 @@ def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     text = _grounding_evidence(bridge, job(), FakeClock())
     assert "tool-evidence" in text
     assert "lint:" in text
-    assert "ruff check calc.py config/keys.py -- exit 1" in text
+    assert "ruff check --force-exclude calc.py -- exit 1" in text
     assert "(ran over the changed files)" in text
     assert "F401 unused" in text
 
@@ -3969,9 +3974,9 @@ def test_the_grounding_pass_runs_once_per_review():
     share = SharedGrounding()
     first = _grounding_evidence(_grounding_bridge(runs), job(), FakeClock(), share, 60)
     second = _grounding_evidence(_grounding_bridge([]), job(), FakeClock(), share, 60)
-    assert runs == [1]
+    assert runs == [["ruff check --force-exclude calc.py"]]
     assert first == second
-    assert "ruff check calc.py config/keys.py -- exit 1" in second
+    assert "ruff check --force-exclude calc.py -- exit 1" in second
 
 
 def test_the_grounding_pre_pass_reaches_a_non_sweep_lens_first_turn(tmp_path):
@@ -3986,9 +3991,9 @@ def test_the_grounding_pre_pass_reaches_a_non_sweep_lens_first_turn(tmp_path):
             job(), _grounding_bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
             review_deadline=600, review_started=0,
         )  # fmt: skip
-    assert runs == [1]
+    assert runs == [["ruff check --force-exclude calc.py"]]
     assert (
-        "ruff check calc.py config/keys.py -- exit 1"
+        "ruff check --force-exclude calc.py -- exit 1"
         in model.requests[0].messages[0].text
     )
 
@@ -4242,6 +4247,11 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
                     ),
                 )
             )
+
+        def head_files(self):
+            from atlas_reviewer.tests.agentic import CHANGED
+
+            return {path: b"" for path in CHANGED}
 
         def grounding(self, commands, *, clock, budget_s=None):
             clock.advance(100.0)
