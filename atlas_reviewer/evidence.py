@@ -98,7 +98,7 @@ class PullInfo:
     base_sha: str = ""
     """The SHA the pull request targets (`base.sha`), full 40-hex when the
     payload names one and empty otherwise: the citation check's "the base"
-    (D109) -- a body citing it cites where the PR targets, never a stale
+    (D113) -- a body citing it cites where the PR targets, never a stale
     commit."""
     labels: tuple[str, ...] = ()
     reviewers: tuple[str, ...] = ()

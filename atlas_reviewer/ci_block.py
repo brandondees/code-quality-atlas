@@ -108,7 +108,7 @@ def ci_block(
 
     `body` is the pull request's own description text (`PullInfo.body`,
     redacted) and `base_sha` the SHA the PR targets, the two inputs the
-    citations check needs beside what the gather already collected (D109):
+    citations check needs beside what the gather already collected (D113):
     together with the gather's own lineage commits and run ids they decide
     the block's citations section, the PR-written citations the evidence
     does not back. None and empty -- a pull whose fields did not parse --
@@ -134,7 +134,7 @@ def ci_block(
     text = render_evidence(
         evidence, tuple(collected.omissions), tuple(collected.links), ()
     )
-    # The citations section (issue #972, D109): what the PR body and the
+    # The citations section (issue #972, D113): what the PR body and the
     # commit subjects cite that this evidence does not back, computed from
     # the snapshot the gather already built -- the body's redacted text,
     # the lineage commits' subjects, the head and base, the run ids the
