@@ -65,6 +65,9 @@ ATLAS_SERVICE_PROVIDER=openrouter
 ATLAS_HEAD_CHANGE_POLICY=keep
 ATLAS_HEAD_CHANGE_CANCEL_FRACTION=0.5
 ATLAS_REVIEW_COMMAND_LOGIN=
+ATLAS_OTEL_ENDPOINT=
+ATLAS_OTEL_HEADERS=
+ATLAS_OTEL_EXPORT_BODIES=
 ```
 
 `ATLAS_GITHUB_WEBHOOK_SECRET` is new. It is the App webhook secret, at
@@ -84,6 +87,17 @@ GitHub computes for the owner of a user-owned repository; on a
 repository owned by an **organization**, the org's owner role comes
 through as `MEMBER`, so an org-owned deployment names its triggering
 account here rather than relying on the association.
+
+The OpenInference export settings ride the same non-secret route into
+the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with
+`ATLAS_OTEL_HEADERS`, and `ATLAS_OTEL_EXPORT_BODIES` for span bodies),
+the child's environment allowlist carries the three through, so an
+agentic review exports its spans to the Phoenix endpoint (D105's stack).
+The endpoint and the bodies flag are settings; the headers value carries
+the collector's credential — it belongs in the secret file, and the
+service log scrubs the shapes it can leak as: the whole headers line,
+each pair's value, and the scheme-stripped token an `Authorization`-style
+value carries.
 
 The child also receives the model settings when they are set on the
 Machine. They are not secrets, and they do not belong in `service.env`.
