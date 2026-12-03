@@ -146,8 +146,8 @@ suites.
   then run only the cheap checks the docs change owes — markdownlint on the
   touched `.md` files and
   `python -m pytest tests/test_decision_updates_are_appended.py -q` — and
-  let CI on the pushed head stay the merge gate. The three full
-  pytest/coverage suites in Development setup are skipped: their inputs are
+  let CI on the pushed head stay the merge gate. The full pytest/coverage
+  suites that Development setup lists are skipped: their inputs are
   exactly what the identity check proved unchanged.
 - **When identity fails, or any non-docs file conflicts:** stop, push
   nothing, hand the branch back.
