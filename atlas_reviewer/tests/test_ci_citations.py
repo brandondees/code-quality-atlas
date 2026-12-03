@@ -468,6 +468,22 @@ def test_the_citations_keep_first_seen_order_across_the_run_words():
     assert first.startswith(f"- `{STALE_RUN}`"), text
 
 
+def test_the_cross_shape_order_is_run_words_then_urls_then_shas():
+    """Within one text the shapes keep their fixed order -- the run-word
+    citations, then the `/actions/runs/<id>` URLs, then the SHAs -- not
+    the text's own first-seen order; the records say exactly this (the
+    mutant that orders every shape by position lists the SHA first and
+    fails here)."""
+    text = _section(
+        f"first sha `{STALE_SHA}`, then run {STALE_RUN}, then a URL at "
+        "o/r/actions/runs/99999998, then sha `deadbeef` again.",
+        commits=_commits((OTHER_SHA, "Keep the round log")),
+    )
+    lines = [line for line in text.splitlines() if line.startswith("- `")]
+    order = [line.split("`")[1] for line in lines]
+    assert order == [STALE_RUN, "99999998", STALE_SHA, "deadbeef"], order
+
+
 def test_a_run_id_citation_tolerates_gaps_within_its_line():
     """ "run  id N" and "run\tid N" are the "run id N" shape with ordinary
     spacing (the mutant that allows exactly one space misses both and

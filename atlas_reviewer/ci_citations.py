@@ -31,8 +31,10 @@ What counts as cited, and what is never listed:
   digits end at a non-alphanumeric character, so a SHA's digits are never
   half a run id. The gap between the words and the digits stays on their
   own line; a paragraph ending in "run" and a decimal number opening the
-  next is prose, not a citation. The citations keep the text's own
-  first-seen order across every shape. A run id the evidence holds lists
+  next is prose, not a citation. The citations follow the text's own order
+  within each shape -- the run-word citations, then the
+  `/actions/runs/<id>` URLs, then the SHAs -- body before commit subjects.
+  A run id the evidence holds lists
   nothing.
 - A commit SHA is cited by 7 to 40 hex characters in either case, matched
   by prefix against the full SHAs the snapshot knows -- head first, then
@@ -146,8 +148,10 @@ class Mismatch:
 
 def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
     """Every run id and commit SHA the body and the commit subjects cite,
-    in first-seen order, the same id cited in several places kept once with
-    every place named. A SHA's key is its lower-cased form -- the
+    the body's before the subjects' and, within one text, the run-word
+    citations in the text's own order, then the `/actions/runs/<id>` URL
+    citations, then the SHAs; the same id cited in several places kept
+    once with every place named. A SHA's key is its lower-cased form -- the
     identifier is case-insensitive, so two citations differing only in
     case are one citation -- and the line reports the SHA as the text first
     wrote it. The body arrives redacted (`PullInfo.body`); a
@@ -185,7 +189,8 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
         # with a run is that text's claim, not this occurrence's.
         claimed = set(_RUN_CLAIM_SHA.findall(text))
         # Every run-word shape in one pass, in the text's own order: the
-        # section's lines follow first-seen order, not pattern order.
+        # run-word citations follow the text, not the pattern list; the
+        # URL citations and the SHAs follow them.
         figures = sorted(
             (match.start(), match.group(1))
             for pattern in (_RUN_ID, _RUN_ID_WORDS, _RUNS)
@@ -236,8 +241,8 @@ def unbacked_citations(
     held_run_ids: Iterable[int],
     evidence_complete: bool = True,
 ) -> tuple[Mismatch, ...]:
-    """The citations the gathered evidence does not back, in first-seen
-    order. `commits` is this PR's lineage (the snapshot's own commit
+    """The citations the gathered evidence does not back, in
+    `citations()`' order. `commits` is this PR's lineage (the snapshot's own commit
     listing, `Collected.commits`); `held_run_ids` are the run ids the
     gathered CI items hold. The head, the base and a lineage commit cited
     as a commit are never listed; a run id the evidence holds is not
