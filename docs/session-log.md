@@ -7500,10 +7500,42 @@ The mechanical work was the template contract: `templates/REVIEW.md` carries the
 
 The round-1 reviewer's Minor: the dogfood pin on this repo's own `review_skip_events:` line asserted the exact full set, which contradicts the restore path the same slice documented — the line is the owner's policy, and "narrow it to the events the service should cover again" is a legitimate move that the pin would have turned into CI red. The design (S4, D105) treats the skip set as a decision the owner may change, so the pin now holds the parse's guarantee instead of the policy's value: every entry the line carries is a skippable event and no line was present but unusable — a garbled line still fails, a narrowed one does not. The restore path in both `REVIEW.md` copies now documents the tripwire that remains: the template-sync test compares the line's presence between the copies, so removing the line outright fails CI until the template's example goes with it, while narrowing needs no template change.
 
+## 2026-12-02 — Sprites failures carry their own evidence (D106, the incident's diagnosability slice)
+
+The 2026-12-02 incident (every lens losing its first exec on a freshly
+created Sprite, each an HTTP 500 after about 5 seconds) could not be
+reconstructed afterwards: the error message named the method and URL but
+dropped the response's request-id header, the run's events carried no
+status or attempt field, and `service.jsonl` rotated at one megabyte —
+smaller than one review's events — while the Fly logs held only about a
+minute. The Sprites adapter now attaches the evidence to every error it
+raises (endpoint with the query string stripped, HTTP status when a
+response arrived, request id from the `fly-request-id`/`x-request-id`/
+`request-id` headers, also appended to the message; a transport failure
+gets the endpoint alone, no status invented), `Telemetry.span` merges it
+into the failure event it already records with the step's duration, and
+every endpoint-carrying failure is mirrored to stderr as one scrubbed
+line. The retry schedules' own records carry the evidence beside their
+attempt counts, and the service log's cap moves to 64 MiB a file, one
+current plus one rotated. The exec retry itself and the service-side
+relay of the child's failures are the following slices.
+
+## 2026-12-03 — the evidence slice's fix round
+
+The protocol review's advisory on the evidence slice: the request-id
+header's value reached error text, events and stderr whole, so a hostile
+or misbehaving proxy's oversized header landed verbatim in user-facing
+text. `_request_id` now caps the value at the adapter before anything
+sees it, pinned by a test that sends a oversized header and asserts the
+capped value on the error and its absence from the message. The D106
+entry also records the not-found wording change this slice made
+(`Sprites 404 for …` to `Sprites HTTP 404 for …; request id …`) —
+nothing in the tree matched on the old string, and the entry now says so.
+
 ## 2026-12-03 — the lens prompt loses the read-the-diff clean exit and gains the synthesizer's two rules (#971, parity slice 3, cut back to parity only)
 
 The third slice of the reviewer-parity plan, cut back by Brandon's scope call to parity with the Claude Code procedure only. Issue #971's record of the #661 live run (the operator's report, not a log in this repo) says the service ran all five key lenses and found none of the four key Minors the CC protocol review found: the hygiene lens made one `grep` and answered `[]`, the tracing lens one `run_tests` and one `bash` call and answered `[]`, and no lens called `mutate`. The prompt had made that the cheap path: its per-layout no-findings rules granted the clean exit reading alone — the paged layout's "that counts only if every changed file's diff was read in full, every page", the prefix layout's "that counts when the fenced diff block held every changed file's diff" — where the CC procedure has no stop rule at all: its agent works until it judges the review done.
 
 The change is prompt wording only; the reply JSON, the loop's acceptance logic and the verdict are untouched. Both no-findings rules lose the license and keep the bare allowance — 'With no findings, reply with "findings": []' — with no sentence saying what makes an empty reply count: the loop's coverage machinery (the paged page bookkeeping, the D58 unread nudge, D65's prefix-path attestation) decides that mechanically, as it always has. And `_EXECUTION` ports two rules the CC procedure reviews under but that lived only in the merge-side synthesizer skill, close to their source wording in `skills/synthesizing-review-findings/SKILL.md` (vendored at `.claude/skills/synthesizing-review-findings/SKILL.md`): the provisional-claim rule (a falsifiable claim the lens did not itself run, reproduce or measure — deploy-time behavior, a numeric bound holding at real scale, a tool result such as "type-checks clean, 0 errors" — is not stated as fact, in a finding or by an empty reply), and the shape-sweep rule (a confirmed defect with a nameable, reusable shape is swept for over the whole tree with a targeted grep before the finding is reported; the other hits go under the finding's `siblings`, each held to the quote-the-line gate, the pattern and scope stated so a partial sweep reads as partial, and an unsearchable shape is never presented as swept clean). The source's verdict logic stays merge-side; the "mark it unverified" reporting half stays out, since it would need a new reply field.
 
-An earlier draft of this slice went further — a per-construct verification rule, a mutate-each-changed-condition sentence, and, after two review rounds on the PR, a pinned gap-finding class — and Brandon cut it back to parity only; those left with their tests. The pin `test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share` asserts the two ported rules' sentences and the bare no-findings allowance in both layouts, the absence of both license sentences and of the cut rules' text, and that outside the reading paragraphs the two flattened texts are identical; the byte-identity and scripted-clean pins pass unchanged. Offline only: no live model call was made, and no offline test can show the prompt changes model behavior — that is the owner's post-merge live check on the #961 fixture against the frozen key (issue #971's acceptance; baseline 5 of 7 key items at $1.04). Recorded as D106, which open PR #962 renumbers if this slice merges first.
+An earlier draft of this slice went further — a per-construct verification rule, a mutate-each-changed-condition sentence, and, after two review rounds on the PR, a pinned gap-finding class — and Brandon cut it back to parity only; those left with their tests. The pin `test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share` asserts the two ported rules' sentences and the bare no-findings allowance in both layouts, the absence of both license sentences and of the cut rules' text, and that outside the reading paragraphs the two flattened texts are identical; the byte-identity and scripted-clean pins pass unchanged. Offline only: no live model call was made, and no offline test can show the prompt changes model behavior — that is the owner's post-merge live check on the #961 fixture against the frozen key (issue #971's acceptance; baseline 5 of 7 key items at $1.04). Recorded as D107, renumbered after #962's merged Sprites-failure entry took D106.

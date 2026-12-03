@@ -25,6 +25,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -140,6 +141,55 @@ def _redact_shapes(text: str) -> str:
     return redact(text).text
 
 
+def failure_evidence(exc: BaseException) -> Fields:
+    """The request evidence a failed call carries, as the fields one event
+    records it with: the endpoint, the HTTP status when a response arrived
+    (a streamed failure's own `response_status` when the adapter had not
+    already set one), and the request id that response named. Empty for a
+    failure that names none of these -- the ordinary model- or GitHub-side
+    boundary error, which records nothing new. The status is recorded as
+    `http_status`, because an event's own `status` is ok/error and the
+    event's fields overwrite its head in the JSON line."""
+    fields: dict[str, FieldValue] = {}
+    endpoint = getattr(exc, "endpoint", "")
+    if endpoint:
+        fields["endpoint"] = str(endpoint)
+    status = getattr(exc, "http_status", None)
+    if status is None:
+        status = getattr(exc, "response_status", None)
+    if status is not None:
+        fields["http_status"] = status
+    request_id = getattr(exc, "request_id", "")
+    if request_id:
+        fields["request_id"] = str(request_id)
+    return fields
+
+
+def _stderr_failure_line(
+    scrub: Callable[[str], str], phase: str, step: str, exc: BoundaryError
+) -> None:
+    """One scrubbed stderr line per Sprites-shaped failure (the adapter
+    named its endpoint), so an operator tailing logs -- or a service
+    capturing its review child's stderr -- sees the endpoint, status,
+    request id and error as it happens, not only in the events file."""
+    fields = failure_evidence(exc)
+    if not fields:
+        return
+    parts = [
+        f"{key}={fields[key]}"
+        for key in ("endpoint", "http_status", "request_id")
+        if key in fields
+    ]
+    line = f"atlas-sprites: {phase} / {step} failed: " + " ".join(parts)
+    error = str(exc)
+    if error:
+        line += f" error={scrub(error)}"
+    try:
+        print(scrub(line), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # a closed stderr is not a review failure
+
+
 def _no_fields(_result: object) -> Fields:
     return {}
 
@@ -235,9 +285,17 @@ class Telemetry:
             result = fn()
         except BoundaryError as exc:
             _label(exc, phase, step, start, self.elapsed(), opened)
+            evidence = failure_evidence(exc)
             self.record(
-                phase, step, fields, status=ERROR, start_s=start, error=str(exc)
+                phase,
+                step,
+                {**(fields or {}), **evidence},
+                status=ERROR,
+                start_s=start,
+                error=str(exc),
             )
+            if evidence:
+                _stderr_failure_line(self._scrub, phase, step, exc)
             raise
         except Exception as exc:
             self.record(
