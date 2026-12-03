@@ -95,6 +95,11 @@ class PullInfo:
     payload has no usable count, which leaves file coverage unknown."""
     author: str = ""
     base_ref: str = ""
+    base_sha: str = ""
+    """The SHA the pull request targets (`base.sha`), full 40-hex when the
+    payload names one and empty otherwise: the citation check's "the base"
+    (D109) -- a body citing it cites where the PR targets, never a stale
+    commit."""
     labels: tuple[str, ...] = ()
     reviewers: tuple[str, ...] = ()
     teams: tuple[str, ...] = ()
@@ -127,6 +132,7 @@ def parse_pull(
         ),
         author=_login(data.get("user"), redactor),
         base_ref=_text(redactor, _optional_str(_mapping(data, "base"), "ref")),
+        base_sha=_sha_or_empty(_optional_str(_mapping(data, "base"), "sha")),
         labels=_names(data, "labels", "name", redactor),
         reviewers=_names(data, "requested_reviewers", "login", redactor),
         teams=_names(data, "requested_teams", "slug", redactor),
@@ -137,6 +143,12 @@ def parse_pull(
 def _mapping(data: Json, key: str) -> Json:
     value = data.get(key)
     return value if isinstance(value, Mapping) else {}
+
+
+def _sha_or_empty(value: str) -> str:
+    """A full 40-hex SHA, or empty: anything else GitHub might send is not
+    an id to match citations against."""
+    return value if _SHA.fullmatch(value) else ""
 
 
 def _login(user: Any, redactor: Redactor) -> str:

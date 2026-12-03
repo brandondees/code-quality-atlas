@@ -1379,6 +1379,8 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     clock,
                     None if fit is None else fit - conversation_bytes,
                     collected=ci_collected,
+                    body=None if pull_info is None else pull_info.body,
+                    base_sha="" if pull_info is None else pull_info.base_sha,
                 )
                 ci_bytes = len(ci.content.text.encode("utf-8")) if ci else 0
                 # The delta highlight block (D83) takes the room the

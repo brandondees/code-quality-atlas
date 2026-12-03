@@ -1896,6 +1896,27 @@ compressed with anything but STORED or DEFLATED, is not on the text-type
 allowlist, is binary, or exceeds the size or ratio
 caps. The archive as a whole is rejected if it has more than 200 entries.
 
+**Citations the body makes that the evidence does not back**
+(`ci_citations.py`, issue #972, D109). The agentic CI block ends with one
+more section, "Cited in the PR body or commit subjects, not in this
+evidence": the run ids and commit SHAs the PR body and the lineage
+commits' subjects cite that the gathered evidence does not back, each
+line naming the cited id, where it is cited, and what the evidence knows
+about it -- not a commit of this PR's lineage, a lineage commit that is
+not the reviewed head (a commit cited as where a run ran), or no run with
+that id in the evidence. A lineage commit cited as a commit, the reviewed
+head, the base and a run id the evidence holds are never listed, and with
+nothing to list the section says "None.". An incomplete gather -- a fetch
+failure or an omission -- says the evidence is incomplete instead of
+claiming absence. The section ports the Claude Code routine's
+stale-citation catch (`commands/atlas-review-pr.md`;
+`skills/grounding-review-in-tool-output/SKILL.md`'s "a reported run is a
+claim, not evidence"; the hygiene lens's "Claims vs. evidence" check),
+which the service realizes as a computation over the snapshot it already
+holds, because it cannot look a cited run or commit up live. It is data
+inside the same fenced, redacted, room-budgeted block -- never a finding;
+the lens decides.
+
 **OpenRouter limits** (`openrouter.py`, `budget.py`, `pricing.py`). The
 model defaults to `anthropic/claude-sonnet-5.5` (`ATLAS_MODEL` or
 `--model`). There is no fallback model, no plugins and no web search. A
@@ -3216,6 +3237,7 @@ D41 records the 2026-11-12 probe that did.
 | `runner.py` | disposable-runner lifecycle (create → deny-all → verify → tool check → resolve interpreter → upload → unpack → tools → destroy), `probe_runner`, `run_session` (a `Session` on the same lifecycle), the one exec wrapper (`exec_argv`, minimal `env -i` environment) | via `SpritesApi` |
 | `interpreter.py` | the resolve script, `choose_python` (accepts only the pyenv-versions and `/usr/bin/python3` path shapes), `{python}` substitution, the probe-only diagnostic scripts and output summary | no |
 | `gather.py` | CI evidence labelled by SHA: check runs at the head and other PR commits, workflow runs, job logs for every ingested run's jobs, artifact contents at the head, omissions | via `GitHubReader` |
+| `ci_citations.py` | the `ci-evidence` block's citations section (issue #972, D109): the run ids and commit SHAs the PR body and the lineage commits' subjects cite that the gathered evidence does not back, extracted, judged and rendered pure; data for a lens, never a finding | no |
 | `snapshot.py` | the read-only PR snapshot builder behind the parity anchors' eval fixtures (`snapshot-build`): the anchor's lineage commits, the remarks posted before the anchor push, the CI at the retained commits with the jobs' logs, the trees as the exact tarball bytes GitHub serves, the diff, and the self-contained `history.bundle` with its `history-base.txt`; the build step's GitHub reads go through `gh api`, the fixture is committed and offline afterward | via `gh api` subprocesses and the local git |
 | `controller.py` | one event in, one draft and its review verdict out | via ports |
 | `harness.py` | skill-bundle harness: loads `collapsed/skills/reviewing-a-change/SKILL.md` | reads the bundle |

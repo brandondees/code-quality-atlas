@@ -1206,11 +1206,27 @@ def test_the_ci_block_takes_the_room_the_conversation_leaves(
         return seen["fit"]
 
     def ci_spy(
-        event, head_ref, github, redactor, clock, room, config=None, collected=None
+        event,
+        head_ref,
+        github,
+        redactor,
+        clock,
+        room,
+        config=None,
+        collected=None,
+        **kwargs,
     ):
         seen["room"] = room
         return real_ci(
-            event, head_ref, github, redactor, clock, room, config, collected
+            event,
+            head_ref,
+            github,
+            redactor,
+            clock,
+            room,
+            config,
+            collected,
+            **kwargs,
         )
 
     monkeypatch.setattr(cli, "_input_room_chars", fit_spy)

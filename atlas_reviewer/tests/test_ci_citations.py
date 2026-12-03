@@ -24,15 +24,29 @@ call or credential is involved."""
 
 from __future__ import annotations
 
+import json
+import shutil
+
+from atlas_reviewer.ci_block import (
+    SOURCE as CI_SOURCE,
+)
+from atlas_reviewer.ci_block import ci_block
 from atlas_reviewer.ci_citations import (
     HEADING,
     run_ids_held,
     section_text,
     unbacked_citations,
 )
-from atlas_reviewer.domain import SourceKind
-from atlas_reviewer.evidence import PrCommit
+from atlas_reviewer.clock import SystemClock
+from atlas_reviewer.domain import PrEvent, SourceKind
+from atlas_reviewer.evidence import PrCommit, parse_pull
+from atlas_reviewer.github_fixture import FixtureGitHub
+from atlas_reviewer.redact import Redactor
 from atlas_reviewer.tests import helpers
+from atlas_reviewer.tests.helpers import FIXTURE
+
+PR661 = FIXTURE.parent / "pr661"
+HEAD_661 = "28854775e5965eb554b368cc3a543969a635b681"
 
 STALE_SHA = "61273b4f"
 STALE_RUN = "43429340358"
@@ -551,4 +565,107 @@ def test_a_sha_cited_plainly_and_as_a_run_claim_is_one_run_claim_line():
     assert (
         f"`{OTHER_SHA[:8]}`, cited in the PR body and a commit subject: a "
         "lineage commit that is not the reviewed head." in text
+    )
+
+
+def test_parse_pull_carries_the_base_sha_or_nothing():
+    """The base's SHA is boundary-parsed: a full 40-hex id is kept, anything
+    else arrives as empty -- the citation check's "the base" (the mutant
+    that trusts the payload's field shape fails here)."""
+    data = {
+        "head": {"sha": HEAD_SHA, "ref": "b"},
+        "title": "t",
+        "body": "",
+        "base": {"ref": "main", "sha": BASE_SHA},
+    }
+    assert parse_pull(data, Redactor()).base_sha == BASE_SHA
+    assert (
+        parse_pull(
+            {**data, "base": {"ref": "main", "sha": "not-a-sha"}}, Redactor()
+        ).base_sha
+        == ""
+    )
+    assert parse_pull({**data, "base": {"ref": "main"}}, Redactor()).base_sha == ""
+
+
+# --- the committed #661 fixture, through `ci_block` ---
+
+
+def _pr661_block():
+    pull = json.loads((PR661 / "pull.json").read_text())
+    pull_info = parse_pull(pull, Redactor())
+    event = PrEvent("brandondees/code-quality-atlas", 661, HEAD_661)
+    block, _omissions = ci_block(
+        event,
+        pull["head"]["ref"],
+        FixtureGitHub(PR661),
+        Redactor(),
+        SystemClock(),
+        None,
+        body=pull_info.body,
+        base_sha=pull["base"]["sha"],
+    )
+    return block
+
+
+def test_the_pr661_fixture_block_names_the_stale_citations():
+    """The offline acceptance: at the #661 fixture head the block names the
+    body's stale `61273b4f` and run 43429340358 as cited and not in the
+    evidence, inside the fenced block the lenses see (the mutant that never
+    appends the section fails here)."""
+    block = _pr661_block()
+    assert block is not None
+    text = block.content.text
+    assert HEADING in text
+    assert (
+        f"`{STALE_SHA}`, cited in the PR body: not a commit of this PR's lineage."
+        in text
+    )
+    assert (
+        f"`{STALE_RUN}`, cited in the PR body: no run with that id in the evidence."
+        in text
+    )
+
+
+def test_the_pr661_block_leaves_the_head_and_the_base_unlisted():
+    """The body also cites the head (`28854775`) and the base it targets
+    (`d10fc746`): neither is a stale citation, so neither is listed (the
+    mutant that lists every cited SHA fails here)."""
+    block = _pr661_block()
+    assert block is not None
+    section = block.content.text.split(HEADING, 1)[1]
+    assert "28854775" not in section
+    assert "d10fc746" not in section
+
+
+def test_a_citations_section_that_does_not_fit_is_cut_and_named(tmp_path):
+    """The section is covered by the same cap as the rest of the block: a
+    body citing more than the room holds truncates the block's end -- where
+    the section sits -- and the cut is named (the mutant that appends the
+    section after the budget's measure overflows the room silently and
+    fails here)."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    pull = json.loads((fixtures / "pull.json").read_text())
+    cited = " ".join(f"`{i:07x}`" for i in range(0xA00000, 0xA00000 + 400))
+    pull["body"] = f"Cited commits: {cited}"
+    (fixtures / "pull.json").write_text(json.dumps(pull))
+    pull_info = parse_pull(pull, Redactor())
+    event = json.loads((fixtures / "event.json").read_text())
+    block, omissions = ci_block(
+        PrEvent(event["repo"], event["pr_number"], event["head_sha"]),
+        pull["head"]["ref"],
+        FixtureGitHub(fixtures),
+        Redactor(),
+        SystemClock(),
+        8_000,
+        body=pull_info.body,
+    )
+    assert block is not None
+    assert HEADING in block.content.text
+    assert any(
+        omission.source == CI_SOURCE
+        and omission.limit == "model input room"
+        and "the end was cut" in omission.detail
+        for omission in omissions
     )
