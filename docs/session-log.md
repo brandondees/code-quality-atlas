@@ -7500,7 +7500,7 @@ The mechanical work was the template contract: `templates/REVIEW.md` carries the
 
 The round-1 reviewer's Minor: the dogfood pin on this repo's own `review_skip_events:` line asserted the exact full set, which contradicts the restore path the same slice documented — the line is the owner's policy, and "narrow it to the events the service should cover again" is a legitimate move that the pin would have turned into CI red. The design (S4, D105) treats the skip set as a decision the owner may change, so the pin now holds the parse's guarantee instead of the policy's value: every entry the line carries is a skippable event and no line was present but unusable — a garbled line still fails, a narrowed one does not. The restore path in both `REVIEW.md` copies now documents the tripwire that remains: the template-sync test compares the line's presence between the copies, so removing the line outright fails CI until the template's example goes with it, while narrowing needs no template change.
 
-## 2026-12-02 — Sprites failures carry their own evidence (D105, the incident's diagnosability slice)
+## 2026-12-02 — Sprites failures carry their own evidence (D106, the incident's diagnosability slice)
 
 The 2026-12-02 incident (every lens losing its first exec on a freshly
 created Sprite, each an HTTP 500 after about 5 seconds) could not be
