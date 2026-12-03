@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from atlas_reviewer.lens_loop import ReasoningEffort
+
 _FACTS: ContextVar[CallFacts | None] = ContextVar("atlas_call_facts", default=None)
 _NUDGE: ContextVar[str] = ContextVar("atlas_nudge", default="")
 _RETRIES: ContextVar[int] = ContextVar("atlas_timeout_retries", default=0)
@@ -60,7 +62,7 @@ class CallFacts:
     provider: str = ""
     provider_endpoint: str = ""
     reasoning_hint: int | None = None
-    reasoning_effort: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 @dataclass(frozen=True)

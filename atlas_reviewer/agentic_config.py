@@ -29,18 +29,18 @@ from decimal import Decimal, InvalidOperation
 
 from atlas_reviewer.lens_loop import (
     MAX_CALL_RETRIES,
+    REASONING_EFFORTS,
     AgenticLimits,
     ReasoningEffort,
 )
 
 # The closed set the effort's parse accepts, keyed by the exact strings
-# the flag and the variable take. A mapping keeps the parse's return a
+# the flag and the variable take, derived from the type's own tuple so
+# the two cannot drift. A mapping keeps the parse's return a
 # `ReasoningEffort` for the type checker without a second membership
 # test downstream.
 _EFFORT_LEVELS: Mapping[str, ReasoningEffort] = {
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
+    level: level for level in REASONING_EFFORTS
 }
 
 ENV = {
