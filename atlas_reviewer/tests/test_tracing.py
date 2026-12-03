@@ -12,6 +12,7 @@ from atlas_reviewer.call_facts import CallFacts, note_call, note_nudge, take_cal
 from atlas_reviewer.fakes import ScriptedLensModel
 from atlas_reviewer.lens_loop import (
     FinalReply,
+    ReasoningSetting,
     ToolCalls,
     ToolRequest,
     TurnRequest,
@@ -232,6 +233,37 @@ def test_the_span_names_the_input_bound_the_hint_and_any_nudge():
     assert attrs["atlas.input_bound"] == model.bound_note
     assert attrs["atlas.reasoning_hint"] == 8192
     assert attrs["atlas.nudge"] == "no-progress"
+
+
+def test_the_span_names_the_effort_the_request_sent():
+    """Parity slice 2 (#970): the effort form's span carries the effort
+    the request named, and no hint -- nothing was sent as one."""
+    trace, exporter = memory_trace(scrub)
+    model = _Model(
+        FinalReply("done", Decimal("0.01")),
+        CallFacts(
+            "anthropic/claude-sonnet-5.5",
+            11,
+            4,
+            2,
+            "stop",
+            None,
+            reasoning_effort="medium",
+        ),
+    )
+    try:
+        with trace.lens(LENS):
+            wrapper = trace.wrap_model(model)
+            ask = TurnRequest("system", (), ())
+            wrapper.worst_case_usd(ask)
+            wrapper.turn(ask)
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert attrs["atlas.reasoning_effort"] == "medium"
+    assert "atlas.reasoning_hint" not in attrs
 
 
 def test_the_span_names_a_timeout_retry():
@@ -595,7 +627,7 @@ def test_a_length_response_notes_tokens_before_the_stop():
         "choices": [{"finish_reason": "length", "message": {"content": "x"}}],
     }
     with pytest.raises(LimitRefused):
-        _turn(data, terms, True, MODEL_ID, 8000)
+        _turn(data, terms, True, MODEL_ID, 8000, ReasoningSetting())
     facts = take_call()
     assert facts is not None
     assert (facts.prompt_tokens, facts.completion_tokens, facts.reasoning_tokens) == (
@@ -603,6 +635,7 @@ def test_a_length_response_notes_tokens_before_the_stop():
         4,
         3,
     )
+    assert facts.reasoning_effort == "medium"
     assert (facts.cache_read_tokens, facts.cache_write_tokens) == (6, 2)
     assert facts.provider == "Amazon Bedrock"
     assert facts.provider_endpoint == ""
@@ -1218,7 +1251,7 @@ def test_a_provider_object_keeps_its_endpoint():
         },
         "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
     }
-    assert _turn(data, terms, True, MODEL_ID, 8000).text == "ok"
+    assert _turn(data, terms, True, MODEL_ID, 8000, ReasoningSetting()).text == "ok"
     facts = take_call()
     assert facts is not None
     assert (facts.provider, facts.provider_endpoint) == ("amazon-bedrock", "us-east-1")

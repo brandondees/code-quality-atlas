@@ -247,21 +247,22 @@ def test_the_live_model_fits_a_cap_whose_worst_case_is_in_the_budget():
     """The fit's contract is safety first, tightness second: the worst
     case of the returned cap stays within the budget, and the cap is the
     largest within the fit's own whole-payload arithmetic -- not globally,
-    because the worst case is not monotonic in the cap across the
-    reasoning-hint halving regime (D50: the hint is
-    `min(output // 2, REASONING_HINT_CAP)`), and the adapter's metered
-    bound can realize one token more headroom than that arithmetic. The
-    assertions sweep several budgets so a prompt or schema byte change
-    that moves the fitted cap onto or off a regime boundary shifts which
-    budget is exercised, not whether the suite passes: safety must hold at
-    every budget, and the realized maximum may sit at most one token above
-    the returned cap (the fit's whole-payload bound is conservative by at
-    most the per-message overhead). The fee is set at or above the
-    per-token rate, so the fee-drop mutant shifts the fit's floor by at
-    least one token and overshoots the budget, dying on the safety
-    assertion. The prices live on the ZDR endpoint rows, because
+    because the payload's byte count is not smooth in the cap (the
+    `max_tokens` digits grow a byte at the power boundaries) and the
+    adapter's metered bound can realize one token more headroom than that
+    arithmetic. The assertions sweep several budgets so a prompt or schema
+    byte change that moves the fitted cap onto or off a byte boundary
+    shifts which budget is exercised, not whether the suite passes: safety
+    must hold at every budget, and the realized maximum may sit at most
+    one token above the returned cap (the fit's whole-payload bound is
+    conservative by at most the per-message overhead). The fee is set at
+    or above the per-token rate, so the fee-drop mutant shifts the fit's
+    floor by at least one token and overshoots the budget, dying on the
+    safety assertion. The prices live on the ZDR endpoint rows, because
     `load_terms` prices from the rows the route selected, not from the
-    catalog's headline numbers."""
+    catalog's headline numbers. The default request names the reasoning
+    effort, so the sent body carries no token hint: the provider allocates
+    its own share of the output cap."""
     lens, fake = model(
         reply(completion("ok")),
         zdr=reply(
@@ -292,29 +293,23 @@ def test_the_live_model_fits_a_cap_whose_worst_case_is_in_the_budget():
         assert realized >= cap
     lens.turn(replace(request(), max_output_tokens=cap))
     body = sent(fake)
-    hint = default_reasoning_tokens(FULL)
-    if hint >= cap:
-        hint = default_reasoning_tokens(cap)
     assert body["max_tokens"] == cap
-    assert body["reasoning"]["max_tokens"] == hint
-    assert cap - hint > 1
+    assert body["reasoning"] == {"effort": "medium"}
 
 
-def test_the_fit_is_safe_on_both_sides_of_the_hint_halving_regime_edge():
-    """The hint's regime boundary sits at twice `REASONING_HINT_CAP`:
-    below it the hint grows with the cap, from there up the hint is the
-    constant cap. A cap fitted right at the edge pins the boundary on
-    purpose, so a prompt or schema byte change that moves the fitted cap
-    across it changes what this test exercises, never whether it passes:
-    safety and one-token tightness must hold on both sides, and the sent
-    body's hint must be the capped one above the edge."""
+def test_an_overridden_hint_tightens_when_the_cap_shrinks_below_it():
+    """The explicit token hint keeps the `max_tokens` form, and a fitted
+    cap below the override still leaves the reply room: the sent hint
+    becomes half that cap (`default_reasoning_tokens`, D50's halving
+    regime, its remaining half now that the default sends the effort
+    instead). The pure-function pins hold on both sides of the regime
+    edge the old hint default sat at."""
     lens, fake = model(
         reply(completion("ok")),
         zdr=reply(
             zdr_payload(pricing={"internal_reasoning": "0.000006", "request": "0.0001"})
         ),
     )
-    full = lens.worst_case_usd(request())
     edge = 2 * REASONING_HINT_CAP
     assert default_reasoning_tokens(edge - 1) == REASONING_HINT_CAP - 1
     assert default_reasoning_tokens(edge) == REASONING_HINT_CAP
@@ -324,6 +319,38 @@ def test_the_fit_is_safe_on_both_sides_of_the_hint_halving_regime_edge():
     # halving regime's cap is caught here and not at the boundary itself,
     # where the two agree.
     assert default_reasoning_tokens(edge + 2) == REASONING_HINT_CAP
+    lens.per_call = replace(
+        AgenticLimits().resolve(), reasoning_max_tokens=REASONING_HINT_CAP
+    )
+    lens.turn(replace(request(), max_output_tokens=REASONING_HINT_CAP - 1))
+    body = sent(fake)
+    assert body["max_tokens"] == REASONING_HINT_CAP - 1
+    assert body["reasoning"] == {
+        "max_tokens": default_reasoning_tokens(REASONING_HINT_CAP - 1)
+    }
+
+
+def test_the_fit_is_safe_on_both_sides_of_the_overridden_hint_regime_edge():
+    """The explicit hint's regime edge sits at the override itself: above
+    it the sent hint is the override constant, at it and below the hint
+    is half the cap (`default_reasoning_tokens`), so the payload's byte
+    count is not smooth across the edge. A cap fitted right at the edge
+    pins the boundary on purpose, so a prompt or schema byte change that
+    moves the fitted cap across it changes what this test exercises,
+    never whether it passes: safety and one-token tightness must hold on
+    both sides, and the sent body's hint must be the constant above the
+    edge."""
+    lens, fake = model(
+        reply(completion("ok")),
+        zdr=reply(
+            zdr_payload(pricing={"internal_reasoning": "0.000006", "request": "0.0001"})
+        ),
+    )
+    lens.per_call = replace(
+        AgenticLimits().resolve(), reasoning_max_tokens=REASONING_HINT_CAP
+    )
+    full = lens.worst_case_usd(request())
+    edge = REASONING_HINT_CAP
     budgets = {}
     low, high = full / 64, full
     for target in (edge - 1, edge, edge + 1):
@@ -353,10 +380,10 @@ def test_the_fit_is_safe_on_both_sides_of_the_hint_halving_regime_edge():
             realized += 1
             assert realized <= cap + 1
         assert realized >= cap
-    lens.turn(replace(request(), max_output_tokens=edge + 2))
+    lens.turn(replace(request(), max_output_tokens=edge + 1))
     body = sent(fake)
-    assert body["max_tokens"] == edge + 2
-    assert body["reasoning"]["max_tokens"] == REASONING_HINT_CAP
+    assert body["max_tokens"] == edge + 1
+    assert body["reasoning"] == {"max_tokens": REASONING_HINT_CAP}
 
 
 def test_the_fit_fits_the_same_per_token_rate_the_reservation_prices():
@@ -615,8 +642,10 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
     # input tokens' worth) than the output token costs, so the fitted
     # candidates keep fitting all the way to the resolved cap.
 
-    def shrinking_payload(provider, request, terms, limits, selected):
-        payload = original_payload(provider, request, terms, limits, selected)
+    def shrinking_payload(provider, request, terms, limits, selected, reasoning):
+        payload = original_payload(
+            provider, request, terms, limits, selected, reasoning
+        )
         headroom = FULL - (request.max_output_tokens or 0)
         if headroom:
             padded = []
@@ -648,7 +677,12 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
     terms, _, selected = lens._ready()
     bounds = tool_model_module._bounds(lens.per_call, terms, uncapped)
     payload = tool_model_module._payload(
-        lens.provider, uncapped, terms, bounds, selected
+        lens.provider,
+        uncapped,
+        terms,
+        bounds,
+        selected,
+        lens._reasoning(bounds, selected),
     )
     fixed = tool_model_module.input_token_bound(json.dumps(payload)) * terms.input_rate
     budget = fixed + terms.request_fee + Decimal("0.001")
