@@ -75,6 +75,52 @@ A head whose review failed can be queued again. A newer head SHA
 cancels the review of the previous one, and that cancelled review is not
 posted — unless the head-change policy below decides to keep it.
 
+### The comment trigger: a review on request
+
+One `issue_comment` delivery is more than acknowledged. A `created`
+comment on an open, non-draft pull request in an allowlisted repository,
+posted by the repository's owner, whose trimmed body is exactly
+`/atlas review`, queues the usual review of the pull request's **current
+head** (D105). Everything else on `issue_comment` is ignored with its
+fixed reason: another action, an issue that is not a pull request, a
+closed or draft pull request, a repository off the allowlist, a commenter
+who is not the owner, and any body that trims to something else.
+
+The trigger identity is the repository's owner as GitHub computes it —
+the comment's `author_association` must be `OWNER` — so no service
+misconfiguration can widen it past the owner. One boundary to know:
+`OWNER` is the association GitHub computes for the owner of a
+user-owned repository; on a repository owned by an **organization**, the
+org's owner role comes through as `MEMBER`, so a deployment on an
+org-owned repo names the account that may trigger reviews with
+`ATLAS_REVIEW_COMMAND_LOGIN` instead. That setting names one explicit
+login (compared without case), for a deployment whose review commands
+come from an account that is not the owner; set, it replaces the owner
+association rather than adding to it.
+Labels play no part in the trigger: the pull request's labels are the
+author's to set, the same author-controlled input the narrowing below
+refuses to key on, so an author cannot summon or deflect a review by
+labeling their own pull request.
+
+The comment payload carries the issue, never the pull request's head, so
+the service resolves the current head with one read — the same read-only
+App client the other parent reads use — bounded by the handler's shared
+read budget, and the read's own reply is the authoritative answer for
+the head, the state and the draft flag: the comment and the read are two
+moments, and a pull request that closed or turned draft in between must
+not queue a paid review. Both checks fail closed — a state or draft flag
+the reply does not carry is a refusal — so a payload that omitted the
+draft flag cannot slip an admit past the read. A read that fails, runs
+past the budget, or names no head ignores the comment with the gap
+recorded on the telemetry; the comment's request costs nothing on a
+repository over its daily spend bound, which is checked before the read. The queue then decides exactly as a
+`pull_request` delivery would: a head already reviewed is a duplicate, a
+newer head decides keep-or-cancel under the configured policy. The repo's
+own narrowing (the subsection below) does not apply to the trigger — it
+narrows event-driven admission by the delivery's pull-request fields,
+which a comment payload does not carry, and a review the owner explicitly
+asked for is the request itself.
+
 ### A repo's own narrowing of when it is reviewed
 
 A repository may narrow — never widen — when the service reviews it, with
@@ -130,7 +176,11 @@ consequence differs per event:
   for its next push, which arrives as `synchronize` — a PR that
   retargets and merges with no further push is never reviewed on its new
   base;
-- skipping all four means the repository is never reviewed.
+- skipping all four means the repository is never reviewed
+automatically — and, with the comment trigger above in place, that is
+not the same as never reviewed: an owner's `/atlas review` comment still
+queues the review of the current head, because the trigger is a request,
+not an event, and does not go through this narrowing.
 
 The owner decides; the service records every skip with its reason so the
 decision's effect is visible in the telemetry.
@@ -934,6 +984,49 @@ import found `/tmp/.local/.../pytest`. Write the spec's installs with
 pytest` — which lands in the interpreter's own site-packages, imports
 under `-I`, and is what this repo's own `REVIEW.md` sets.
 
+**The baked toolchain archive (D95's archive stand-in).** A fresh review
+runner can be provisioned without any install step at all: the repo's
+dev dependencies are baked **once**, on a trusted host or a setup Sprite
+that never sees PR content, into a toolchain archive —
+`bake-toolchain --review-md REVIEW.md --file requirements.txt=requirements.txt
+--out archives/ --workspace ws/` scaffolds a venv named `atlas-toolchain`,
+runs the spec's commands inside it with `{python}` bound to the venv's
+own interpreter, and packs the tree into one gzip tar. The bake's
+commands run on an explicit minimal environment — PATH with the venv's
+bin first, HOME and TMPDIR inside the workspace, LANG, VIRTUAL_ENV, plus
+only the variables the operator names with `--env` — so no ambient
+credential of the trusted host reaches a build. The archive's file
+name and manifest carry the setup spec's **identity** — a sha256 over
+the commands and the declared files' bytes — so a changed spec or
+lockfile leaves the archive visibly stale; the manifest also records the
+payload's **interpreter contract** — the absolute path of the
+interpreter the venv was built from, and the bake path the venv lived
+at. A review takes the archive when
+`ATLAS_TOOLCHAIN_ARCHIVE` names one whose identity matches the
+default-branch spec it just read: the runner uploads it over the chunked
+exec-stdin path, extracts it into the toolchain root before the deny-all
+flip — the runner never needs egress — and the extracted venv's
+interpreter joins the staging probe's pytest candidates, so `run_tests`
+and `mutate` find the toolchain's pytest. The extract's own verdict
+carries the guest's answer for what that python resolves to, held
+against the manifest's record: a match continues on the archive; a
+mismatch — a bake from a host whose interpreter lives elsewhere — is a
+mismatched archive, named, which falls back to the per-lens setup phase
+above while egress is still available, or fails the run closed when the
+repo declares none. Anything else splits the way the decision does: no
+archive configured runs today's per-lens setup phase above exactly as
+before, silently; an archive configured against a repo that declares no
+setup spec runs no setup phase at all, and the note names why; and an
+unreadable or over-cap archive, or one whose identity does not match,
+falls back to the per-lens setup phase above with the reason named. An
+extract that fails, or finishes without its verdicts, fails the run
+closed and destroys the runner, so no half-installed guest carries a
+review. The
+archive holds installed dependencies and nothing else: it is
+default-branch-derived content, nothing of any PR reaches the bake, and
+sharing setup across lenses by checkpoint restore stays retired until
+the API can clone a Sprite (D95's record).
+
 **The execution environment (D80's 2026-11-26 update).** The setup spec
 this repo sets installs the repo's **full requirements**
 (`{python} -m pip install --no-user -r requirements.txt`, hash-pinned),
@@ -1500,8 +1593,14 @@ export on. The value is an `https` URL, or `http` to loopback
 `https://phoenix.internal:6006` is sent as
 `https://phoenix.internal:6006/v1/traces`. `ATLAS_OTEL_HEADERS` is
 comma-separated `name=value` pairs (an `Authorization` header belongs
-here) and is read only on the controller. Those values are scrubbed
-like the other controller credentials. A `Bearer`, `Basic`, or `token`
+here). The service parent passes all three settings through to the
+review child's environment allowlist, so an agentic review exports its
+spans when the operator sets them on the deployment (D105's stack).
+Those values are scrubbed
+like the other controller credentials — the parent's scrubber holds
+what the child holds before the child starts: the whole headers line,
+each pair's value, and the scheme-stripped token a `Bearer`, `Basic`,
+or `token` value carries. A `Bearer`, `Basic`, or `token`
 scheme is split off, and the credential is scrubbed on its own.
 `ATLAS_OTEL_EXPORT_BODIES` exports
 scrubbed prompt and completion text only when the value is exactly `1`.

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 """Decide whether one GitHub webhook delivery becomes a review job. Pure.
 
-The body is untrusted. A delivery is admitted only when the HMAC matches,
-the event is a non-draft ``pull_request`` of ``opened``, ``synchronize``
-or ``ready_for_review``, or a retarget -- an ``edited`` delivery whose
-``changes`` carries ``base`` -- and the repository is on the allowlist.
-Anything else is ignored. The dedupe key is the repository, the PR
-number and the head SHA; this module only names that commit.
+The body is untrusted. A ``pull_request`` delivery is admitted only when
+the HMAC matches, the event is a non-draft ``pull_request`` of
+``opened``, ``synchronize`` or ``ready_for_review``, or a retarget -- an
+``edited`` delivery whose ``changes`` carries ``base`` -- and the
+repository is on the allowlist. An ``issue_comment`` delivery is
+admitted only on the one comment trigger below. Anything else is
+ignored. The dedupe key is the repository, the PR number and the head
+SHA; this module only names that commit.
 """
 
 from __future__ import annotations
@@ -166,6 +168,99 @@ def _updated_at(raw: object) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed
+
+
+# The comment trigger (D105): a review the service runs on request, not
+# on an event. One comment shape is admitted -- a ``created`` comment on
+# an open, non-draft pull request in an allowlisted repository, posted by
+# the repository's owner, whose trimmed body is exactly
+# ``/atlas review`` -- and the pull request's current head SHA is what
+# gets reviewed. Every other ``issue_comment`` delivery is ignored, and
+# so is every comment from anyone else: the trigger is a request the
+# repo's owner makes, not a door any commenter opens. Labels stay out of
+# the trigger on purpose -- the PR author controls them, the same
+# author-controlled input the narrowing above refuses to key on.
+COMMENT_EVENT = "issue_comment"
+COMMENT_ACTION = "created"
+REVIEW_COMMAND = "/atlas review"
+OWNER_ASSOCIATION = "OWNER"
+
+
+@dataclass(frozen=True)
+class CommentTrigger:
+    """A comment that passed admission, without the head SHA: an
+    ``issue_comment`` payload carries the issue, never the pull request's
+    head, so the caller resolves the current head with one read and
+    builds the ``PrEvent`` from it. ``updated_at`` is the comment's own
+    ``created_at``, the time the request was made."""
+
+    repo: str
+    pr_number: int
+    updated_at: datetime | None = None
+
+
+def admit_comment(
+    payload: Mapping[str, Any],
+    allowlist: frozenset[str],
+    command_login: str = "",
+) -> CommentTrigger | Ignored:
+    """Admit one already-authenticated ``issue_comment`` payload on the
+    comment trigger, or the ``Ignored`` with its fixed reason.
+
+    ``command_login`` narrows the trigger identity to one explicit
+    login, compared without case -- GitHub logins are case-insensitive
+    -- for a deployment whose reviewer commands come from an account
+    that is not the repository's owner. Unset, the trigger identity is
+    the repository's owner as GitHub itself computes it: the comment's
+    ``author_association`` must be ``OWNER``, so no deployment
+    misconfiguration can widen the trigger past the repo's owner.
+
+    The checks run in a fixed order and the first hit wins: action,
+    shape, PR-ness, state, draft, allowlist, commenter, command,
+    number. The issue's ``state`` must be ``open`` exactly; a missing
+    state is not open. A ``draft`` flag the payload does not carry is
+    not a draft here -- the caller's head read names the current head,
+    not the draft state, and an ``issue_comment`` payload for a pull
+    request carries the flag."""
+    if payload.get("action") != COMMENT_ACTION:
+        return Ignored("action")
+    issue = payload.get("issue")
+    comment = payload.get("comment")
+    repository = payload.get("repository")
+    if (
+        not isinstance(issue, dict)
+        or not isinstance(comment, dict)
+        or not isinstance(repository, dict)
+    ):
+        return Ignored("shape")
+    if not isinstance(issue.get("pull_request"), dict):
+        return Ignored("not-a-pr")
+    if issue.get("state") != "open":
+        return Ignored("state")
+    if issue.get("draft") is True:
+        return Ignored("draft")
+    repo = repository.get("full_name")
+    if not isinstance(repo, str) or repo not in allowlist:
+        return Ignored("allowlist")
+    if not _commenter_ok(comment, command_login):
+        return Ignored("commenter")
+    body = comment.get("body")
+    if not isinstance(body, str) or body.strip() != REVIEW_COMMAND:
+        return Ignored("command")
+    number = issue.get("number")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        return Ignored("event")
+    return CommentTrigger(repo, number, _updated_at(comment.get("created_at")))
+
+
+def _commenter_ok(comment: Mapping[str, Any], command_login: str) -> bool:
+    if command_login:
+        user = comment.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(login, str):
+            return False
+        return login.strip().lower() == command_login.strip().lower()
+    return comment.get("author_association") == OWNER_ASSOCIATION
 
 
 REVIEW_MD = "REVIEW.md"

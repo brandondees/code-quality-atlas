@@ -30,6 +30,19 @@ class BoundaryError(RuntimeError):
     no response was priced -- a transport failure, a status refusal, a
     body that never parsed far enough to price."""
 
+    endpoint: str = ""
+    """The failed request's method and URL, named by the adapter that
+    raised, with any query string and credential left out. Empty when the
+    failure has no request of its own to name."""
+
+    http_status: int | None = None
+    """The HTTP status the failure's response carried, when one arrived;
+    None for a transport failure the server never answered."""
+
+    request_id: str = ""
+    """The request id the failed response's headers named, when it sent
+    one -- the handle a provider's own logs are searched by."""
+
 
 class KeyRefusedError(BoundaryError):
     """The model endpoint refused the key: credit exhausted (HTTP 402) or

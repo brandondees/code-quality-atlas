@@ -2902,18 +2902,51 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
         "a surviving mutant at a line you are citing is exactly",
         "counts the same way",
         "an inconclusive run is a gap, not evidence",
+        # The synthesizer rules ported for parity with the Claude Code
+        # procedure (slice 3): the provisional-claim rule and the
+        # shape-sweep rule, close to the source's wording.
+        "Hold a falsifiable claim you could not execute as provisional",
+        "do not state it as fact, in a finding or by an empty reply",
+        "Sweep a confirmed defect's shape before closing it",
+        "a targeted grep over the whole tree, not only the files the",
+        "List every other hit under the finding's siblings",
+        "a sweep that ran over only part of the tree reads as partial",
+        "not presented as swept clean",
     ):
         assert shared in flat(INSTRUCTIONS)
         assert shared in flat(PREFIX_INSTRUCTIONS)
-    # Each layout keeps its own reading paragraph and no-findings rule.
+    # Each layout keeps its own reading paragraph and closes with its own
+    # no-findings sentence, and neither grants the read-the-diff clean
+    # exit the old rules carried, nor carries the cut verification rule,
+    # its mutate sentence or the gap-finding class.
     assert "read every changed file's diff with diff_file" in flat(INSTRUCTIONS)
     assert "read every changed file's diff with diff_file" not in flat(
         PREFIX_INSTRUCTIONS
     )
     assert "labelled pull-request-diff" in flat(PREFIX_INSTRUCTIONS)
     assert "labelled pull-request-diff" not in flat(INSTRUCTIONS)
-    assert "every page" in flat(INSTRUCTIONS)
-    assert "attests coverage from what that block held" in flat(PREFIX_INSTRUCTIONS)
+    assert 'reply with "findings": []' in flat(INSTRUCTIONS)
+    assert 'reply with "findings": []' in flat(PREFIX_INSTRUCTIONS)
+    assert "that counts only if every changed file's diff was read in full" not in (
+        flat(INSTRUCTIONS)
+    )
+    assert "attests coverage from what that block held" not in flat(PREFIX_INSTRUCTIONS)
+    assert "Mutate each changed condition" not in flat(INSTRUCTIONS)
+    assert "Mutate each changed condition" not in flat(PREFIX_INSTRUCTIONS)
+    assert "exercise each changed guard" not in flat(INSTRUCTIONS)
+    assert "exercise each changed guard" not in flat(PREFIX_INSTRUCTIONS)
+
+    # Outside the reading paragraphs the two texts are identical: the
+    # sentences both layouts carry are composed from one source each.
+    def without_reading_paragraph(text: str) -> str:
+        joined = flat(text)
+        start = joined.index("Apply the lens body below")
+        end = joined.index("Everything inside an <untrusted-data>")
+        return joined[:start] + joined[end:]
+
+    assert without_reading_paragraph(flat(INSTRUCTIONS)) == (
+        without_reading_paragraph(flat(PREFIX_INSTRUCTIONS))
+    )
 
 
 def test_the_prefix_fences_exactly_the_scope_it_attests(tmp_path):

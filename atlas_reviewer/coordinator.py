@@ -235,6 +235,7 @@ from atlas_reviewer.rounds import (
 )
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
+    TOOLCHAIN_ROOT,
     CreateRefusedError,
     SetupSpec,
     event_runner_name,
@@ -253,6 +254,7 @@ from atlas_reviewer.synthesis import (
 )
 from atlas_reviewer.telemetry import ERROR, Telemetry
 from atlas_reviewer.tool_model import OpenRouterLensModel
+from atlas_reviewer.toolchain import ToolchainArchive
 from atlas_reviewer.tracing import (
     ReviewTrace,
     acquire_shared,
@@ -767,6 +769,8 @@ def review_lens(
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
@@ -826,6 +830,8 @@ def review_lens(
             approval_channel=approval_channel,
             setup=setup,
             python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
             history=history,
             pr_body=pr_body,
             tool_log=tool_log,
@@ -883,6 +889,8 @@ def review_lenses(
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
     history: HistoryBundle | None = None,
     history_source: Callable[[PrEvent], HistoryBundle | None] | None = None,
     pr_body: str = "",
@@ -1101,6 +1109,8 @@ def review_lenses(
             approval_channel=approval_channel,
             setup=setup,
             python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
             history=history,
             pr_body=pr_body,
             # The eval run's diagnostic sink reaches the lenses only
@@ -1147,6 +1157,8 @@ def _review_lenses(
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
@@ -1256,6 +1268,8 @@ def _review_lenses(
             approval_channel=approval_channel,
             setup=runner_setup,
             python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
             history=history,
             pr_body=pr_body,
             tool_log=tool_log,
@@ -1662,6 +1676,8 @@ def _review_one(
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
@@ -1833,6 +1849,8 @@ def _review_one(
     report = run_bridge_call(
         setup=setup,
         python_candidates=python_candidates,
+        toolchain=toolchain,
+        toolchain_root=toolchain_root,
         history_bundle=history.bundle if history is not None else None,
         history_base=history.base_sha if history is not None else "",
     )

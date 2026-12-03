@@ -9,6 +9,13 @@ draft and writes nothing to GitHub.
 
 The webhook secret and the App private key stay in this process. The
 review child is started without either.
+
+One ``issue_comment`` delivery is more than acknowledged: a ``created``
+comment on an open, non-draft pull request in an allowlisted repository,
+posted by the repository's owner (or the one login
+``ATLAS_REVIEW_COMMAND_LOGIN`` names), whose trimmed body is exactly
+``/atlas review``, queues the usual review of the pull request's current
+head -- the one review the service runs on request (D105).
 """
 
 from __future__ import annotations
@@ -38,7 +45,7 @@ from atlas_reviewer.budget import (
     skip_reason,
 )
 from atlas_reviewer.clock import SystemClock
-from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import (
     FundingChoice,
     FundingSelector,
@@ -95,9 +102,11 @@ from atlas_reviewer.repo_config import (
 from atlas_reviewer.review_wide import operator_repo_ceiling_max
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service_admit import (
+    COMMENT_EVENT,
     EVENT_HEADER,
     MAX_ADMISSION_BYTES,
     NO_NARROWING,
+    REVIEW_COMMAND,
     REVIEW_MD,
     SIGNATURE_HEADER,
     AdmissionReader,
@@ -105,6 +114,7 @@ from atlas_reviewer.service_admit import (
     Ignored,
     RepoAdmission,
     admit,
+    admit_comment,
     default_branch,
     narrow,
     parse_delivery,
@@ -136,6 +146,7 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
+from atlas_reviewer.tracing import header_values
 from atlas_reviewer.verdict import STATUS_PREFIX
 
 if TYPE_CHECKING:
@@ -154,8 +165,11 @@ MAX_POST_ATTEMPTS = 5
 # tight loop. They are not a cost cap: the review itself has already finished.
 _POST_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
 # One current file plus one rotated file. The cap is the operator log,
-# not the review queue.
-_SERVICE_LOG_BYTES = 1_048_576
+# not the review queue. It sits on a 1 GB-class volume next to the run
+# directories and the round logs, so it can afford to keep days of
+# service events -- a Sprites incident's evidence has to outlive Fly's
+# own log retention, which keeps about a minute.
+_SERVICE_LOG_BYTES = 64 * 1024 * 1024
 _BACKOFF_JITTER = 0.2
 
 
@@ -272,6 +286,13 @@ class ServiceConfig:
     # sweep deletes it, catching a missed `installation.deleted`
     # webhook.
     installation_retention_days: int = DEFAULT_RETENTION_DAYS
+    # The comment trigger's identity (D105): the one login whose
+    # `/atlas review` comment queues a review, compared without case.
+    # Empty -- the default -- leaves the trigger with the repository's
+    # owner as GitHub computes it, the comment's `author_association`
+    # being `OWNER`; the setting exists for a deployment whose review
+    # commands come from an account that is not the owner.
+    review_command_login: str = ""
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -345,6 +366,34 @@ class HttpResult:
     detail: str = ""
 
 
+# The read behind the comment trigger (D105): one repository and issue
+# number in, the pull request's current head, state and draft flag out.
+# The ``issue_comment`` payload carries no head, so the handler reads
+# the current one before queueing; the reader raises on a reply it
+# cannot name a head from, and the caller treats that as the gap. The
+# state and the draft flag ride the same reply and are the
+# authoritative answer -- the payload named them first, but the comment
+# and the read are two moments -- and the caller holds the enqueue
+# against them.
+CommentHeadReader = Callable[[str, int], "CommentHead"]
+
+
+@dataclass(frozen=True)
+class CommentHead:
+    """The comment trigger's read result. ``state`` and ``draft`` stay
+    the values the reply carried, typed loose so a reply that omits
+    them is visible to the fail-closed checks rather than defaulted
+    into an admit."""
+
+    head_sha: str
+    state: object
+    draft: object
+
+
+# The fixed reason a comment trigger's head resolution failed under.
+HEAD_READ_REASON = "head"
+
+
 def handle_delivery(
     method: str,
     path: str,
@@ -357,12 +406,15 @@ def handle_delivery(
     classifier: PushClassifier | None = None,
     telemetry: Telemetry | None = None,
     admission_reader: AdmissionReader | None = None,
+    comment_head_reader: CommentHeadReader | None = None,
     spend: DailySpend | None = None,
     installations: InstallationStore | None = None,
 ) -> HttpResult:
     """One HTTP request. A bad signature is refused. Everything else that
     is not a queued review is acknowledged so GitHub does not keep the
-    delivery open, and nothing is enqueued."""
+    delivery open, and nothing is enqueued -- except the one comment
+    trigger, an admitted `/atlas review` comment, which queues like a
+    ``pull_request`` delivery does."""
     route = path.split("?", 1)[0]
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
@@ -380,10 +432,18 @@ def handle_delivery(
         # the installation's stored state -- credentials, cap and
         # consent -- is deleted here. The delivery was already
         # signature-verified above.
-        payload = parse_delivery(body)
-        if payload is None:
-            return HttpResult(202, b"ignored\n", "ignored:body")
-        return _installation_deleted(payload, installations, telemetry)
+        return _uninstall_delivery(body, installations, telemetry)
+    if event_name == COMMENT_EVENT:
+        return _comment_delivery(
+            body,
+            config,
+            board,
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            head_reader=comment_head_reader,
+            spend=spend,
+        )
     if event_name != "pull_request":
         return HttpResult(202, b"ignored\n", "ignored:event")
     payload = parse_delivery(body)
@@ -441,6 +501,141 @@ def handle_delivery(
             read_started=read_started,
         )
     return HttpResult(202, b"ignored\n", f"ignored:{decision.reason}")
+
+
+def _comment_delivery(
+    body: bytes,
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    head_reader: CommentHeadReader | None,
+    spend: DailySpend | None,
+) -> HttpResult:
+    """The comment trigger's dispatch: parse, then decide. An
+    unparseable body is acknowledged and ignored, like any other."""
+    payload = parse_delivery(body)
+    if payload is None:
+        return HttpResult(202, b"ignored\n", "ignored:body")
+    return _comment_command(
+        payload,
+        config,
+        board,
+        worker=worker,
+        classifier=classifier,
+        telemetry=telemetry,
+        head_reader=head_reader,
+        spend=spend,
+    )
+
+
+def _comment_command(
+    payload: Mapping[str, Any],
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    head_reader: CommentHeadReader | None,
+    spend: DailySpend | None,
+) -> HttpResult:
+    """The comment trigger (D105): one admitted `/atlas review` comment
+    queues the usual review of the pull request's current head.
+
+    The operator's envelope -- the allowlist, the trigger identity, the
+    exact command, an open non-draft PR -- is all admission's, checked
+    before anything is read. The repo's own narrowing is deliberately
+    not applied here: it narrows *event-driven* admission by the
+    delivery's pull-request fields, which an ``issue_comment`` payload
+    does not carry, and a review the repo's owner explicitly asked for
+    is the request itself, not an event to skip. The spend bounds apply
+    as on any delivery, before the read: a repo over its day's budget
+    costs no read and no review.
+
+    The head is resolved with one bounded read -- the payload does not
+    carry it -- and the read's own authoritative answer is what the
+    enqueue is held against: the comment and the read are two moments,
+    and a pull request that closed or turned draft in between, or whose
+    payload carried no draft flag at all, must not queue a paid review.
+    A read that fails, times out, or names no head ignores the comment
+    with the fixed reason and the gap on the telemetry. The queue's own
+    dedupe then decides, exactly as a ``pull_request`` delivery would:
+    a head already settled is a duplicate, a newer head decides
+    keep-or-cancel under the configured policy."""
+    started = telemetry.elapsed() if telemetry is not None else 0.0
+    trigger = admit_comment(payload, config.allowlist, config.review_command_login)
+    if isinstance(trigger, Ignored):
+        return HttpResult(202, b"ignored\n", f"ignored:{trigger.reason}")
+    fields: dict[str, str | int] = {"repo": trigger.repo, "pr": trigger.pr_number}
+    if spend is not None:
+        refusal, gap = spend.refusal(trigger.repo, _delivery_installation(payload))
+        if refusal:
+            _record(
+                telemetry,
+                "review skipped",
+                {**fields, "reason": skip_reason(refusal)},
+                start_s=started,
+                error=f"{refusal} ({gap})" if gap else refusal,
+            )
+            return HttpResult(202, b"ignored\n", f"ignored:{skip_reason(refusal)}")
+    if head_reader is None:
+        gap = (
+            "no head reader is configured; the App credentials are absent"
+            " or malformed, so the pull request's current head cannot be"
+            " resolved"
+        )
+        head: CommentHead | None = None
+        timed_out = False
+    else:
+        head, gap, timed_out = _call_bounded(
+            head_reader,
+            trigger.repo,
+            trigger.pr_number,
+            budget_s=_READ_BUDGET_S,
+            what="head read",
+        )
+    if not isinstance(head, CommentHead) or not head.head_sha:
+        _record(
+            telemetry,
+            "review skipped",
+            {**fields, "reason": HEAD_READ_REASON},
+            start_s=started,
+            error=gap,
+            timed_out=timed_out,
+        )
+        return HttpResult(202, b"ignored\n", f"ignored:{HEAD_READ_REASON}")
+    # The read's answer, not the payload's, is the authority (round-1
+    # review of #954, M1): both checks fail closed, so a state or a
+    # draft flag the read does not carry is a refusal, not an admit.
+    if head.state != "open":
+        return HttpResult(202, b"ignored\n", "ignored:state")
+    if head.draft is not False:
+        return HttpResult(202, b"ignored\n", "ignored:draft")
+    try:
+        event = PrEvent(
+            repo=trigger.repo, pr_number=trigger.pr_number, head_sha=head.head_sha
+        )
+    except InvalidEventError as exc:
+        _record(
+            telemetry,
+            "review skipped",
+            {**fields, "reason": "event"},
+            start_s=started,
+            error=str(exc),
+        )
+        return HttpResult(202, b"ignored\n", "ignored:event")
+    return _admit_to_queue(
+        Admitted(event, trigger.updated_at),
+        config,
+        board,
+        worker=worker,
+        classifier=classifier,
+        telemetry=telemetry,
+        read_started=started,
+    )
 
 
 def _repo_admission(
@@ -508,6 +703,19 @@ def _delivery_installation(payload: Mapping[str, Any]) -> str:
     if isinstance(ident, int) and not isinstance(ident, bool) and ident > 0:
         return str(ident)
     return ""
+
+
+def _uninstall_delivery(
+    body: bytes,
+    installations: InstallationStore | None,
+    telemetry: Telemetry | None,
+) -> HttpResult:
+    """The `installation.deleted` delivery's parse and dispatch: an
+    unparseable body is acknowledged and ignored, like any other."""
+    payload = parse_delivery(body)
+    if payload is None:
+        return HttpResult(202, b"ignored\n", "ignored:body")
+    return _installation_deleted(payload, installations, telemetry)
 
 
 def _installation_deleted(
@@ -1926,6 +2134,7 @@ class _Handler(BaseHTTPRequestHandler):
             classifier=getattr(self.server, "classifier", None),
             telemetry=getattr(self.server, "telemetry", None),
             admission_reader=getattr(self.server, "admission_reader", None),
+            comment_head_reader=getattr(self.server, "comment_head_reader", None),
             spend=getattr(self.server, "spend", None),
             installations=getattr(self.server, "installations", None),
         )
@@ -1989,6 +2198,7 @@ class ReviewServer(ThreadingHTTPServer):
     classifier: PushClassifier | None = None
     telemetry: Telemetry | None = None
     admission_reader: AdmissionReader | None = None
+    comment_head_reader: CommentHeadReader | None = None
     spend: DailySpend | None = None
     installations: InstallationStore | None = None
 
@@ -2052,6 +2262,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         fraction = cancel_fraction(env)
         budget = repo_daily_budget_usd(env)
         retention = retention_days(env)
+        command_login = env.get("ATLAS_REVIEW_COMMAND_LOGIN", "").strip()
         # Validated here so a mistyped per-tenant bound stops the service
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
@@ -2075,6 +2286,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         cancel_fraction=fraction,
         repo_daily_budget_usd=budget,
         installation_retention_days=retention,
+        review_command_login=command_login,
     )
 
 
@@ -2237,6 +2449,8 @@ def serve(
     classifier_reason: str = "",
     admission_reader: AdmissionReader | None = None,
     admission_reason: str = "",
+    comment_head_reader: CommentHeadReader | None = None,
+    comment_head_reason: str = "",
     post_config_fetcher: PostConfigFetcher | None = None,
     post_config_reason: str = "",
     spend: DailySpend | None = None,
@@ -2333,6 +2547,7 @@ def serve(
         server.classifier = classifier
         server.telemetry = telemetry
         server.admission_reader = admission_reader
+        server.comment_head_reader = comment_head_reader
         server.spend = spend
         server.installations = store
         # A pending head stranded by a crash or a failed save (round-1
@@ -2361,6 +2576,16 @@ def serve(
                 "atlas-reviewer: repo admission narrowing is off: the"
                 f" default-branch {REVIEW_MD} will not be read ({admission_reason})"
             )
+        if comment_head_reader is None and comment_head_reason:
+            # The comment trigger (D105) cannot resolve a pull request's
+            # current head without the App credentials; that is a gap
+            # named at boot, and every `/atlas review` comment is then
+            # ignored with the reason recorded, not silently dropped.
+            log(
+                "atlas-reviewer: the comment trigger is off: a"
+                f" `{REVIEW_COMMAND}` comment cannot resolve the pull"
+                f" request's head ({comment_head_reason})"
+            )
         if post_config_fetcher is None and post_config_reason:
             # The repo's own post settings -- the severity floor and the
             # verbosity dial (config slice S3, D84) -- cannot be read
@@ -2381,6 +2606,11 @@ def serve(
             f" repo daily budget ${config.repo_daily_budget_usd}"
             f" head-change policy {config.head_change_policy}"
             f" (cancel fraction {config.cancel_fraction:.0%})"
+            + (
+                f"; comment trigger `{REVIEW_COMMAND}` by {config.review_command_login}"
+                if config.review_command_login
+                else f"; comment trigger `{REVIEW_COMMAND}` by the repo owner"
+            )
             + (
                 f"; pending follow-ups {len(board.pending_heads())}"
                 if board.pending_heads()
@@ -2582,6 +2812,42 @@ def _default_branch_via_api(client: GitHubClient, repo: str) -> str:
     return branch
 
 
+def _comment_head_reader(
+    config: ServiceConfig, env: Mapping[str, str]
+) -> tuple[CommentHeadReader | None, str]:
+    """The pull-request head reader behind the comment trigger (D105),
+    built from the same read-only App client the other parent reads use,
+    and the reason there is none.
+
+    An ``issue_comment`` payload names the issue, never the pull
+    request's head, so the trigger reads the pull request's current
+    state with one call and names the head, the state and the draft
+    flag it carries (round-1 review of #954, M1: the reply is the
+    authoritative answer for all three, because the comment and the
+    read are two moments). A reply without a usable head raises -- the
+    gap the handler records and the comment is ignored for -- and a
+    pull request that is not found raises too: the comment's own
+    payload checks ran first, so a miss here is a drift between the
+    payload and the API, not a shape to admit. A state or draft flag
+    the reply omits is passed through as absent, and the handler's
+    fail-closed checks refuse it."""
+    client, reason = _read_client(config, env)
+    if client is None:
+        return None, reason
+
+    def read(repo: str, number: int) -> CommentHead:
+        pull = client.get_pull(repo, number)
+        head = pull.get("head") if isinstance(pull, dict) else None
+        sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise BoundaryError(
+                f"the pull request {repo}#{number} has no head SHA to review"
+            )
+        return CommentHead(sha, pull.get("state"), pull.get("draft"))
+
+    return read, ""
+
+
 def _post_config_fetcher(
     config: ServiceConfig, env: Mapping[str, str]
 ) -> tuple[PostConfigFetcher | None, str]:
@@ -2723,11 +2989,25 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
         "ATLAS_SPRITES_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         "ATLAS_GITHUB_INSTALLATION_TOKEN",
+        # The OpenInference export's headers value (D105's stack): the
+        # collector credential the child now holds, so the parent's
+        # scrubber covers it wherever the child's stderr or a run record
+        # quotes it. The whole line alone is not enough -- a leak that
+        # quotes one pair, or a token with its scheme split off, would
+        # miss -- so `tracing.header_values` adds what the child's own
+        # exporter extracts: each pair's value and the credential a
+        # `Bearer`/`Basic`/`token` value carries (round-1 review of
+        # #955, M1). `atlas_reviewer.tracing.HEADERS` is the same name;
+        # the literal keeps this list import-free.
+        "ATLAS_OTEL_HEADERS",
     )
     held = [value for name in names if len(value := env.get(name, "")) >= 8]
     for key in funding_key_values(env):
         if key not in held:
             held.append(key)
+    for value in header_values(env):
+        if value not in held:
+            held.append(value)
     return tuple(held)
 
 
@@ -2771,6 +3051,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         return 2
     classifier, classifier_reason = _head_change_classifier(config, env)
     admission_reader, admission_reason = _repo_admission_reader(config, env)
+    comment_head_reader, comment_head_reason = _comment_head_reader(config, env)
     post_config_fetcher, post_config_reason = _post_config_fetcher(config, env)
     try:
         return serve(
@@ -2781,6 +3062,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             classifier_reason=classifier_reason,
             admission_reader=admission_reader,
             admission_reason=admission_reason,
+            comment_head_reader=comment_head_reader,
+            comment_head_reason=comment_head_reason,
             post_config_fetcher=post_config_fetcher,
             post_config_reason=post_config_reason,
             secret_sources=(

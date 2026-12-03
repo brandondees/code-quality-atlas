@@ -184,6 +184,77 @@ def test_exec_failure_still_destroys():
     assert api.live_names() == ()
 
 
+def _sprites_500(method: str, url: str) -> BoundaryError:
+    """A 500 the live adapter raises, with the evidence `_mark` leaves on
+    it: the endpoint, the status, the request id."""
+    exc = BoundaryError(f"Sprites HTTP 500 for {method} {url}; request id 01ABC")
+    exc.endpoint = f"{method} {url}"
+    exc.http_status = 500
+    exc.request_id = "01ABC"
+    return exc
+
+
+def test_an_exec_failure_event_names_the_request_it_failed():
+    """A Sprites 500 on an exec kills the lens today (the Dec 2 incident);
+    whatever the retry policy decides later, the failure event carries
+    the endpoint, status, request id and latency the incident is
+    reconstructed from."""
+    exec_url = f"https://api.sprites.dev/v1/sprites/{NAME}/exec"
+
+    class _Failing(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            self._record("exec", name, argv[-1])
+            raise _sprites_500("POST", exec_url)
+
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        _Failing(rules=OK_RULES),
+        MemoryLedger(),
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=NAME,
+        deadline_s=60.0,
+        clock=FakeClock(),
+        telemetry=telemetry,
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    failures = [
+        e for e in telemetry.events if e.phase == "exec" and e.status == "error"
+    ]
+    assert failures
+    assert failures[0].fields["endpoint"] == f"POST {exec_url}"
+    assert failures[0].fields["http_status"] == 500
+    assert failures[0].fields["request_id"] == "01ABC"
+    assert failures[0].duration_s >= 0.0
+
+
+def test_a_policy_retry_event_carries_the_requests_evidence(monkeypatch):
+    """The retried event names the attempt of the schedule it was on and
+    the request it retried, beside the existing wait."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "set_network_policy",
+        _sprites_500("POST", "https://api.sprites.dev/v1/sprites/x/policy/network"),
+        1,
+    )(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api,
+        MemoryLedger(),
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=NAME,
+        deadline_s=60.0,
+        clock=FakeClock(),
+        telemetry=telemetry,
+    )
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    retried = [e for e in telemetry.events if e.step == "retried"]
+    assert len(retried) == 1
+    assert retried[0].fields["attempt"] == 1
+    assert retried[0].fields["http_status"] == 500
+    assert retried[0].fields["request_id"] == "01ABC"
+    assert retried[0].fields["endpoint"].endswith("/policy/network")
+
+
 # A create that lost its answer is modeled by what the client can know: a
 # success status the server sent before the body stalled (the Sprite is
 # this run's own -- a held name is refused with a 4xx, which completes

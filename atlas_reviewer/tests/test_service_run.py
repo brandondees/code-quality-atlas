@@ -132,6 +132,76 @@ def test_the_child_receives_only_the_allowlist():
     }
 
 
+def test_the_child_env_gains_the_openinference_export_settings():
+    """When the operator sets the OpenInference export settings, the
+    agentic child receives them and exports its spans to Phoenix
+    (D105's stack). Kills dropping the endpoint, the headers or the
+    bodies flag from the allowlist."""
+    parent = {
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.example.invalid/v1/traces",
+        "ATLAS_OTEL_HEADERS": "authorization=Bearer otel-secret-value",
+        "ATLAS_OTEL_EXPORT_BODIES": "1",
+        "PATH": "/usr/bin",
+    }
+    env = child_env(parent)
+    assert env["ATLAS_OTEL_ENDPOINT"] == "https://phoenix.example.invalid/v1/traces"
+    assert env["ATLAS_OTEL_HEADERS"] == "authorization=Bearer otel-secret-value"
+    assert env["ATLAS_OTEL_EXPORT_BODIES"] == "1"
+
+
+def test_the_child_env_carries_no_openinference_names_when_unset():
+    env = child_env({"PATH": "/usr/bin"})
+    assert "ATLAS_OTEL_ENDPOINT" not in env
+    assert "ATLAS_OTEL_HEADERS" not in env
+    assert "ATLAS_OTEL_EXPORT_BODIES" not in env
+
+
+def test_the_export_headers_value_is_a_scrubbed_secret():
+    """The headers value carries the collector's credential: the
+    parent's scrubber covers it, so the child's stderr tail and any run
+    record that quotes it never carry the value. Kills adding the
+    headers to the child allowlist without registering its value — and
+    registering only the whole line, which misses a leak that quotes one
+    pair or a token with its scheme split off (round-1 review of #955,
+    M1)."""
+    from atlas_reviewer.service import _child_secrets
+
+    env = {
+        "ATLAS_OTEL_HEADERS": (
+            "authorization=Bearer otel-secret-value,x-api-key=sk-1234567890,other=y"
+        ),
+        "ATLAS_OTEL_ENDPOINT": "https://phoenix.example.invalid/v1/traces",
+    }
+    held = _child_secrets(env)
+    # The whole line, as a leak that quotes it verbatim.
+    assert (
+        "authorization=Bearer otel-secret-value,x-api-key=sk-1234567890,other=y" in held
+    )
+    # Each pair's value the child's own exporter extracts, long enough
+    # to scrub; the too-short `y` is not a secret-shaped value.
+    assert "Bearer otel-secret-value" in held
+    assert "otel-secret-value" in held
+    assert "sk-1234567890" in held
+    assert "y" not in held
+    # The endpoint is a setting, not a credential: it is not scrubbed,
+    # and a redactor that scrubbed it would shred every run's log.
+    assert "https://phoenix.example.invalid/v1/traces" not in held
+
+
+def test_the_export_headers_basic_scheme_token_is_a_scrubbed_secret():
+    """The same extractor a `Basic` value rides: the pair's whole value
+    and the scheme-stripped credential are both held. Kills a scrubber
+    that only knows the `Bearer` shape."""
+    from atlas_reviewer.service import _child_secrets
+
+    env = {
+        "ATLAS_OTEL_HEADERS": "Authorization=Basic dXNlcjpwYXNzd29yZDEyMw==",
+    }
+    held = _child_secrets(env)
+    assert "Basic dXNlcjpwYXNzd29yZDEyMw==" in held
+    assert "dXNlcjpwYXNzd29yZDEyMw==" in held
+
+
 def test_the_child_process_starts_without_the_app_key(tmp_path):
     seen: dict[str, dict[str, str]] = {}
 

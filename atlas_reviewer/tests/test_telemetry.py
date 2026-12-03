@@ -10,7 +10,13 @@ import pytest
 
 from atlas_reviewer.ports import BoundaryError, NotFoundError, StreamTimeoutError
 from atlas_reviewer.redact import Redactor
-from atlas_reviewer.telemetry import Event, JsonlSink, Telemetry, summary_rows
+from atlas_reviewer.telemetry import (
+    Event,
+    JsonlSink,
+    Telemetry,
+    failure_evidence,
+    summary_rows,
+)
 
 from .helpers import FakeClock, fake_token
 
@@ -39,6 +45,86 @@ def test_a_span_records_its_fields_result_fields_and_duration():
     )
     assert (event.start_s, event.duration_s) == (2.0, 1.5)
     assert event.fields == {"timeout_s": 60, "bytes": 3}
+
+
+def _sprites_shaped_error() -> BoundaryError:
+    """A failure the Sprites adapter raises: the endpoint, the status and
+    the request id are on the error, the way `_mark` leaves them."""
+    exc = BoundaryError(
+        "Sprites HTTP 500 for POST https://api.sprites.dev/v1/sprites/x/exec; "
+        "request id 01ABC"
+    )
+    exc.endpoint = "POST https://api.sprites.dev/v1/sprites/x/exec"
+    exc.http_status = 500
+    exc.request_id = "01ABC"
+    return exc
+
+
+def test_a_span_failure_records_the_requests_evidence(capsys):
+    t = Telemetry(FakeClock())
+    exc = _sprites_shaped_error()
+
+    def fails():
+        raise exc
+
+    with pytest.raises(BoundaryError):
+        t.span("exec", "resolve python", fails)
+    event = t.events[-1]
+    assert event.status == "error"
+    assert event.fields["endpoint"] == (
+        "POST https://api.sprites.dev/v1/sprites/x/exec"
+    )
+    assert event.fields["http_status"] == 500
+    assert event.fields["request_id"] == "01ABC"
+    err = capsys.readouterr().err
+    assert "atlas-sprites: exec / resolve python failed" in err
+    assert "endpoint=POST https://api.sprites.dev/v1/sprites/x/exec" in err
+    assert "http_status=500" in err
+    assert "request_id=01ABC" in err
+    assert "Sprites HTTP 500" in err
+
+
+def test_a_streamed_failure_reports_the_status_the_stall_arrived_under():
+    """A streamed response that stopped arriving carries its own status
+    (`StreamTimeoutError.response_status`); the evidence prefers it when
+    the adapter has not already set `http_status`."""
+    exc = StreamTimeoutError(
+        "no response byte within 30s", b"", first_byte=True, response_status=502
+    )
+    exc.endpoint = "POST https://api.sprites.dev/v1/sprites/x/exec"
+    assert failure_evidence(exc) == {
+        "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+        "http_status": 502,
+    }
+
+
+def test_a_boundary_error_without_request_evidence_records_nothing_new(capsys):
+    """The ordinary model- or GitHub-side boundary error, or a transport
+    failure no adapter annotated: no evidence fields, no stderr line --
+    the mirror is for the Sprites-shaped failures only."""
+    t = Telemetry(FakeClock())
+
+    def fails():
+        raise BoundaryError("The read operation timed out")
+
+    with pytest.raises(BoundaryError):
+        t.span("model", "lens turn", fails)
+    assert t.events[-1].fields == {}
+    assert capsys.readouterr().err == ""
+
+
+def test_a_redactor_scrubs_the_stderr_failure_line(capsys):
+    scrub = lambda text: Redactor(("sprites_secret_token",))(text).text
+    t = Telemetry(FakeClock(), scrub=scrub)
+    exc = _sprites_shaped_error()
+    exc.args = (str(exc) + " sprites_secret_token",)
+
+    def fails():
+        raise exc
+
+    with pytest.raises(BoundaryError):
+        t.span("exec", "resolve python", fails)
+    assert "sprites_secret_token" not in capsys.readouterr().err
 
 
 def test_a_boundary_error_is_relabelled_with_phase_step_and_timing_and_keeps_its_type():

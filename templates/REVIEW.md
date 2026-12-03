@@ -256,6 +256,42 @@ a recommended default for copies.
 # review_ceiling_usd: 25   # example — uncomment and set your repo's own value, or delete to take the deployment's default
 ```
 
+## When the reviewer service runs (the service's admission settings)
+
+The webhook service also reads this file when it decides whether a
+delivery is reviewed at all, from the **default branch** — not the merge
+base: admission decides whether anything runs, so it is read from the
+branch that changes only through reviewed merges, the same source the
+setup spec below uses. A `review_skip_events:` line names the deliveries
+to skip — a comma-separated list of `opened`, `synchronize`,
+`ready_for_review` and `edited` (the retarget). It is a
+**coverage-reducing opt-out**, and the repo owner is the one opting out:
+a skipped event's deliveries produce no review, so the coverage that
+event alone would have provided is lost and can land unreviewed, and
+skipping all four means the repository is never reviewed automatically.
+Every skip is recorded with its reason in the service's telemetry, so
+the decision's effect stays visible rather than silent.
+
+code-quality-atlas's own copy sets all four, deliberately (D105): the
+service has not yet earned the automatic reviews, so they are off and the
+repository is reviewed **on request** — the repository owner's
+`/atlas review` comment queues the usual review of the pull request's
+current head, and that comment trigger does not go through this
+narrowing, because it is the request itself rather than an event to
+skip. Remove the line, or narrow it to the events the service should
+cover again, when the service is reliable enough to review
+automatically. The line is pinned by this repo's own tests, not frozen:
+the template-sync test keeps the root copy and the template in step, so
+removing the line fails CI until the template's example goes with it —
+narrowing it needs no template change, because the sync test compares
+the line's presence, not its value — and the service's
+admission-parser test refuses an entry that is not a skippable event or
+a line it cannot parse.
+
+```text
+# review_skip_events: opened, synchronize, ready_for_review, edited   # example — uncomment to skip those deliveries, or delete to review on every admitted event
+```
+
 ## Setup phase (the execution tools' interpreter)
 
 The execution tools (`run_tests`, `mutate`) need a pytest-capable

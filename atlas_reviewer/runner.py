@@ -18,7 +18,10 @@ cleanup ends at most that plus one call window after it starts:
    setup spec (issue #819, D95) runs the repo's declared setup commands
    first, while egress is still allowed -- still before any PR content
    is uploaded or unpacked -- and proves the flip held with the
-   behavioral egress check after the read-back. A runner given a
+   behavioral egress check after the read-back. A runner given the
+   baked toolchain archive instead (D95's archive stand-in) uploads and
+   extracts it first -- controller scripts over default-branch-derived
+   content, no egress needed -- and proves the flip held the same way;
 4. cap memory; probe which tool binaries exist (tool check); upload the
    head-SHA tarball over exec stdin to a file in `UPLOAD_CHUNK_BYTES`
    chunks, confirming the byte count the runner received after each;
@@ -122,7 +125,12 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
-from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry
+from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
+from atlas_reviewer.toolchain import (
+    TOOLCHAIN_UNPACK,
+    ToolchainArchive,
+    refused_toolchain_archive,
+)
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
@@ -139,6 +147,28 @@ UPLOAD_CHUNK_BYTES = 64_000
 UPLOAD_CHUNK_RETRIES = 3
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
+# The baked toolchain archive's guest paths (issue #819, D95's archive
+# stand-in): the uploaded tarball, and the root the extract lands it at.
+# The extract root is also the staging probe's literal interpreter
+# candidate (`toolchain_python`), so the interpreter the bake installed
+# the repo's dev dependencies into is the one the execution tools run on.
+TOOLCHAIN_ROOT = "/opt/atlas-toolchain"
+TOOLCHAIN_TAG = "atlas-toolchain"
+# One extract of a venv-sized tree; the run's deadline bounds it besides.
+TOOLCHAIN_BUDGET_S = 300.0
+
+
+def toolchain_archive_path(runner_name: str) -> str:
+    """The uploaded toolchain archive's guest path, unique per run: two
+    runners sharing one fixed path would race their chunked uploads and
+    extracts, and even a name-derived path collides when two runs of the
+    same name go at once -- the test suite's own shared name constants
+    across xdist workers, and the nested end-to-end run's inner suite
+    against the outer workers. The nonce ends the class; a live runner's
+    name is already unique per lens."""
+    return f"/tmp/atlas-toolchain-{runner_name}-{secrets.token_hex(4)}.tar.gz"
+
+
 EXIT_MARKER = "__ATLAS_EXIT__="
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
@@ -481,6 +511,13 @@ class _Run:
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
     setup: SetupSpec | None = None
+    # The baked toolchain archive (issue #819, D95): present and matching,
+    # the runner provisions from it and never opens egress at all; None
+    # falls back to the setup spec, today's path.
+    toolchain: ToolchainArchive | None = None
+    # The guest path the extract lands at; a test's local runner points it
+    # somewhere writable, the live default is the fixed root.
+    toolchain_root: str = TOOLCHAIN_ROOT
     # The interpreters the lifecycle's own resolution probes, when the
     # caller names them (the eval run's staged interpreter, D98); None
     # probes the image's trusted shapes.
@@ -849,6 +886,8 @@ def _disposable(
     create_gate: threading.Semaphore | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
 ) -> RunnerReport:
     """Run `body` on a fresh, policy-verified Sprite; always destroy it."""
     deadline = Deadline(clock, deadline_s)
@@ -856,6 +895,7 @@ def _disposable(
         api, name, deadline, telemetry, first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     destroyer = _Destroyer(api, ledger, name, telemetry, run.create, clock)
@@ -945,6 +985,8 @@ def run_session(
     create_gate: threading.Semaphore | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
 ) -> RunnerReport:
     """`body` on a fresh disposable runner with the same lifecycle as a
     review: recorded in the ledger, provisioned deny-all and verified,
@@ -955,13 +997,17 @@ def run_session(
     A `setup` spec (issue #819, D95) runs the repo's declared setup
     commands with egress still allowed, before the deny-all flip and
     before anything of the review -- the body included -- executes; every
-    exec after the flip runs under verified deny-all."""
+    exec after the flip runs under verified deny-all. A `toolchain`
+    archive, when given instead, replaces that phase: the baked toolchain
+    is uploaded and extracted on the fresh runner, which never needs
+    egress at all, and the flip follows the extract."""
     return _disposable(
         api, ledger, lambda run: body(Session(run)), name=name,
         deadline_s=deadline_s, clock=clock,
         telemetry=telemetry or Telemetry(clock), first_frame_s=first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
     )  # fmt: skip
 
 
@@ -1379,7 +1425,12 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
             delay = _wait_s(None, waits[attempt])
         t.record(
             stage, "retried",
-            {"step": step, "attempt": attempt + 1, "wait_s": round(delay, 1)},
+            {
+                "step": step,
+                "attempt": attempt + 1,
+                "wait_s": round(delay, 1),
+                **failure_evidence(error),
+            },
             status=ERROR, error=str(error),
         )  # fmt: skip
         run.deadline.check(f"{step} retry")
@@ -1489,7 +1540,7 @@ def _create_attempts(run: _Run) -> None:
             if waits_done >= len(waits):
                 t.record(
                     "create", "gave up",
-                    {"attempts": waits_done + 1},
+                    {"attempts": waits_done + 1, **failure_evidence(exc)},
                     status=ERROR, error=str(exc),
                 )  # fmt: skip
                 raise
@@ -1502,6 +1553,7 @@ def _create_attempts(run: _Run) -> None:
                     "retry_after_s": (
                         None if exc.retry_after is None else round(exc.retry_after, 1)
                     ),
+                    **failure_evidence(exc),
                 },
             )  # fmt: skip
             run.deadline.check("create retry")
@@ -1528,14 +1580,18 @@ def _create_attempts(run: _Run) -> None:
             if stalls_done >= len(stall_waits):
                 t.record(
                     "create", "gave up",
-                    {"attempts": stalls_done + 1},
+                    {"attempts": stalls_done + 1, **failure_evidence(exc)},
                     status=ERROR, error=str(exc),
                 )  # fmt: skip
                 raise
             delay = _wait_s(None, stall_waits[stalls_done])
             t.record(
                 "create", "stall retry",
-                {"attempt": stalls_done + 1, "wait_s": round(delay, 1)},
+                {
+                    "attempt": stalls_done + 1,
+                    "wait_s": round(delay, 1),
+                    **failure_evidence(exc),
+                },
             )  # fmt: skip
             run.deadline.check("create retry")
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
@@ -1622,7 +1678,16 @@ def _provision(run: _Run) -> None:
         ) from exc
     run.create.outcome = "settled"
     spec = run.setup if run.setup is not None and run.setup.commands else None
-    if spec is not None:
+    if run.toolchain is not None:
+        # The baked toolchain (issue #819, D95's archive stand-in) is
+        # uploaded and extracted before the flip: the upload rides the
+        # exec-stdin path and the extract is a local tar, so the runner
+        # never needs egress at all. The archive is default-branch-derived
+        # content -- the spec's own trust level -- and nothing of the PR
+        # exists yet; the flip below is what ends provisioning, and
+        # nothing of the review runs before it.
+        _toolchain_phase(run)
+    elif spec is not None:
         # The setup phase (issue #819, D95) runs while egress is still
         # whatever the fresh image's default is, so `pip install` can
         # reach its indexes; every setup exec is still before any PR
@@ -1657,8 +1722,176 @@ def _provision(run: _Run) -> None:
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
-    if spec is not None:
+    if run.toolchain is not None or spec is not None:
         _egress_proof(run)
+
+
+def toolchain_python(root: str = TOOLCHAIN_ROOT) -> str:
+    """The interpreter the baked toolchain's extract lands at the root of:
+    the venv the bake created carries its own `bin/python3`, and the
+    staging probe asks about this path as a literal candidate, so the
+    toolchain's pytest is the one the execution tools find."""
+    return f"{root}/bin/python3"
+
+
+def toolchain_extract_script(
+    archive: str,
+    root: str,
+    recorded_base: str,
+    limits: UnpackLimits = TOOLCHAIN_UNPACK,
+) -> str:
+    """The extract the runner runs before the flip (issue #819, D95's
+    archive stand-in): the archive unpacked into the toolchain root within
+    `limits` (`guest_unpack`), then three verdict lines -- the extract tag
+    the controller requires, the guest's own answer for the interpreter
+    the payload's `bin/python3` resolves through, and the guest's
+    resolution of the manifest's recorded base interpreter. The controller
+    cannot resolve the guest's symlinks from the host, so the recorded
+    path is resolved in the guest too: the archive is taken when both
+    resolve to the same executable, which accepts a manifest that named
+    its base by a path that is itself a symlink (`/usr/bin/python3` for a
+    bake whose base is `/usr/bin/python3.12`) without opening the door to
+    a different interpreter. The base answer is the resolved path only
+    when it is an existing executable, `absent` otherwise: GNU `readlink
+    -f` succeeds when only the path's last component is missing, printing
+    the link's own target string, so a guest that lacks the baked base
+    interpreter would otherwise answer with exactly the manifest's record
+    and pass the check vacuously. The verdict lines run only after the
+    unpack and its own echo succeeded, inside the same `&&` chain -- a
+    refused or failed unpack keeps its nonzero exit and the refusal tag
+    `unpack_refusal` reads, instead of the script's last echo making the
+    whole thing exit 0 with `base:absent` and the typed reason lost. An
+    extract that stops short of printing its lines is a failure, never a
+    half-installed review."""
+    python = shlex.quote(toolchain_python(root))
+    recorded = shlex.quote(recorded_base)
+    base_query = (
+        "resolved=$(readlink -f "
+        f"{python} 2>/dev/null); "
+        "recorded_resolved=$(readlink -f "
+        f"{recorded} 2>/dev/null); "
+        'if [ -n "$resolved" ] && [ -x "$resolved" ]; then '
+        f'echo "{TOOLCHAIN_TAG}-base:$resolved"; '
+        f'echo "{TOOLCHAIN_TAG}-recorded:$recorded_resolved"; '
+        f'else echo "{TOOLCHAIN_TAG}-base:absent"; fi'
+    )
+    return (
+        f"{unpack_script(archive, root, '--strip-components=1', limits)}"
+        f" && echo {TOOLCHAIN_TAG}:extracted"
+        f" && {{ {base_query}; }}"
+    )
+
+
+def _toolchain_phase(run: _Run) -> None:
+    """The baked toolchain archive, uploaded and extracted before the
+    deny-all flip (issue #819, D95's archive stand-in). The runner
+    re-holds the archive to the boundary's own standards before anything
+    runs, uploads it over the chunked exec-stdin path, and requires the
+    extract's verdict; any refusal fails the run closed -- a half-installed
+    toolchain is not a review to continue, and a failed run destroys the
+    runner before anything of the review could execute."""
+    toolchain = run.toolchain
+    assert toolchain is not None
+    refused = refused_toolchain_archive(toolchain.data)
+    if refused is not None:
+        raise BoundaryError(refused)
+    run.telemetry.record(
+        "toolchain",
+        "baked archive",
+        {"identity": toolchain.identity, "bytes": len(toolchain.data)},
+    )
+    run.deadline.check("toolchain upload")
+    archive_path = toolchain_archive_path(run.name)
+    _upload(run, toolchain.data, archive_path, "toolchain archive upload")
+    run.deadline.check("toolchain extract")
+    code, text = _exec(
+        run,
+        _Exec(
+            "toolchain",
+            "toolchain extract",
+            toolchain_extract_script(
+                archive_path, run.toolchain_root, toolchain.base_interpreter
+            ),
+            budget_s=TOOLCHAIN_BUDGET_S,
+        ),
+    )  # fmt: skip
+    base = _confirm_toolchain_extract(code, text)
+    if base != toolchain.base_interpreter and base != _recorded_resolution(text):
+        run.telemetry.record(
+            "toolchain",
+            "base interpreter mismatch",
+            {
+                "baked_against": toolchain.base_interpreter,
+                "guest_answered": base or "absent",
+            },
+            status=ERROR,
+            error=(
+                f"the baked toolchain's base interpreter does not match this "
+                f"guest: baked against {toolchain.base_interpreter}, the "
+                f"guest answered {base or 'absent'!r}"
+            ),
+        )  # fmt: skip
+        spec = run.setup
+        if spec is None or not spec.commands:
+            raise BoundaryError(
+                "the baked toolchain's base interpreter does not match this "
+                f"guest (baked against {toolchain.base_interpreter}, the "
+                f"guest answered {base or 'absent'!r}), and the reviewed "
+                "repo declares no setup phase to fall back to"
+            )
+        # The mismatch is a mismatched archive, the same legitimate state a
+        # stale one is: the declared setup phase runs while egress is still
+        # available, and the flip that follows gates the review as always.
+        _setup_phase(run)
+
+
+def _toolchain_base_answer(text: str) -> str | None:
+    """The guest's own answer for what the payload's `bin/python3`
+    resolves to, or None when the extract printed no answer."""
+    found = re.findall(rf"^{TOOLCHAIN_TAG}-base:(.*)$", text, re.MULTILINE)
+    return found[-1] if found else None
+
+
+def _recorded_resolution(text: str) -> str | None:
+    """The guest's resolution of the manifest's recorded base path, or
+    None when the guest could not resolve it -- a missing path, or one
+    whose all-but-last components do not exist. The comparison accepts
+    the archive when the payload's python and the recorded base resolve
+    to the same executable; a resolution the guest cannot produce takes
+    the mismatch path."""
+    found = re.findall(rf"^{TOOLCHAIN_TAG}-recorded:(.*)$", text, re.MULTILINE)
+    return found[-1] if found and found[-1] else None
+
+
+def _confirm_toolchain_extract(code: int | None, text: str) -> str:
+    """The extract's verdict, read the way the source unpack's is: the
+    runner's own refusal tag names a limit, a timeout or an unreadable
+    archive; any other nonzero exit is a failure; and an exit 0 that
+    printed no verdict is one too -- the tag is what says the extract
+    completed. Returns the guest's base-interpreter answer the caller
+    holds against the manifest's record; an extract that names none is
+    itself the failure -- a promised archive whose interpreter contract
+    cannot be read is not one to continue on."""
+    refused = unpack_refusal(text, TOOLCHAIN_UNPACK) if code != 0 else None
+    if refused is not None:
+        raise BoundaryError(f"toolchain extract failed (exit {code}): {refused}")
+    if code != 0:
+        raise BoundaryError(
+            f"toolchain extract failed (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    if f"{TOOLCHAIN_TAG}:extracted" not in text:
+        raise BoundaryError(
+            f"toolchain extract gave no verdict (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    base = _toolchain_base_answer(text)
+    if base is None:
+        raise BoundaryError(
+            f"toolchain extract named no base interpreter (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return base
 
 
 def _require_deny_all(policy: Json) -> None:
