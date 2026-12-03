@@ -6,6 +6,8 @@ block's family routing and named gaps, and the draft's coverage lines.
 The pass's execution half is pinned in test_bridge_runs and
 test_lens_loop."""
 
+import pytest
+
 from atlas_reviewer.grounding import (
     FAMILIES,
     GROUNDING_MAX_COMMANDS,
@@ -13,9 +15,12 @@ from atlas_reviewer.grounding import (
     GroundingOutcome,
     GroundingPlan,
     GroundingResult,
+    Scope,
     grounding_coverage_lines,
     grounding_evidence,
     grounding_plan,
+    scope_commands,
+    scoped_results,
 )
 
 WORKFLOW = {
@@ -79,7 +84,7 @@ def test_the_plan_runs_at_most_its_command_cap_and_names_the_rest():
         f"ruff check f{i}.py" for i in range(GROUNDING_MAX_COMMANDS, 20)
     ]
     outcome = GroundingOutcome(plan, tuple(GroundingResult(c) for c in plan.commands))
-    text = grounding_evidence(outcome, nonce="f00dfeed")
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
     assert (
         f"Commands past the pass's {GROUNDING_MAX_COMMANDS}-command cap, not run: "
         "ruff check f12.py; ruff check f13.py" in text
@@ -163,11 +168,11 @@ def test_the_evidence_block_routes_the_results_by_family():
             GroundingResult(test, note="the grounding pass's wall budget was spent"),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
     assert "<untrusted-data" in text or "tool-evidence" in text
     assert "lint:" in text
     assert "- ruff check . -- exit 1" in text and "F401 unused import" in text
-    assert "- mypy -- exit 0 (clean)" in text
+    assert "- mypy -- exit 0 (clean, ran over the tree)" in text
     assert (
         "test: python3 -m pytest tests/ -q -- not run (the grounding pass's "
         "wall budget was spent)" in text
@@ -205,8 +210,8 @@ def test_a_clean_test_run_carries_the_coverage_summary_it_printed():
             GroundingResult(test, exit=0, tail=CLEAN_COV_TAIL),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)" in text
     assert "Name              Stmts   Miss  Cover   Missing" in text
     assert "TOTAL                10      1    90%" in text
 
@@ -226,8 +231,10 @@ def test_a_clean_run_that_printed_no_coverage_summary_reads_clean_alone():
             GroundingResult(test, exit=0, tail="14 passed in 0.02s\n"),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)\n" in text
+    )
     assert "TOTAL" not in text
 
 
@@ -268,8 +275,10 @@ def test_a_many_row_coverage_table_extracts_its_header_and_total():
     the size the repo's own command prints yields no summary and the
     line falls back to `(clean)` (fix round 1: the first cut searched
     only a few rows back and missed every real table)."""
-    text = grounding_evidence(_cov_outcome(_coverage_table(90)), nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    text = grounding_evidence(
+        _cov_outcome(_coverage_table(90)), changed=set(), nonce="f00dfeed"
+    )
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)" in text
     assert "Name              Stmts   Miss  Cover   Missing" in text
     assert "TOTAL" in text
 
@@ -289,7 +298,7 @@ def test_a_huge_coverage_table_is_bounded_and_the_gaps_stay_named():
             GroundingResult(plan.commands[2], exit=0, tail=_coverage_table(400)),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
     assert "TOTAL" in text
     assert "[... file rows cut ...]" in text
     named = text.index("not run (the wall budget was spent)")
@@ -309,8 +318,10 @@ def test_a_table_whose_header_names_no_cover_column_prints_no_summary():
         "calc.py              10      1\n"
         "TOTAL                10      1\n"
     )
-    text = grounding_evidence(_cov_outcome(tail), nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    text = grounding_evidence(_cov_outcome(tail), changed=set(), nonce="f00dfeed")
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)\n" in text
+    )
     assert "TOTAL" not in text
 
 
@@ -334,7 +345,9 @@ def test_the_summary_is_the_last_table_s_own_not_a_splice_of_two():
         "beta.py              10      1    90%   7\n"
         "TOTAL                10      1    90%\n"
     )
-    text = grounding_evidence(_cov_outcome(first + "\n" + second), nonce="f00dfeed")
+    text = grounding_evidence(
+        _cov_outcome(first + "\n" + second), changed=set(), nonce="f00dfeed"
+    )
     assert "TOTAL                10      1    90%" in text
     assert "alpha.py" not in text
 
@@ -354,19 +367,23 @@ def test_a_total_without_its_own_header_prints_no_summary():
     filler = "\n".join(f"collected {i} files" for i in range(12)) + "\n"
     text = grounding_evidence(
         _cov_outcome(first + filler + "TOTAL                99      0   100%\n"),
+        changed=set(),
         nonce="f00dfeed",
     )
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)\n" in text
+    )
     assert "alpha.py" not in text
 
 
 def test_the_evidence_block_names_an_empty_inventory_and_a_failed_pass():
     text = grounding_evidence(
-        GroundingOutcome(GroundingPlan((), ()), ()), nonce="f00dfeed"
+        GroundingOutcome(GroundingPlan((), ()), ()), changed=set(), nonce="f00dfeed"
     )
     assert "declare no lint, type or test command" in text
     text = grounding_evidence(
         GroundingOutcome(GroundingPlan((), ()), (), failure="the exec died"),
+        changed=set(),
         nonce="f00dfeed",
     )
     assert "The pass itself failed: the exec died" in text
@@ -384,7 +401,9 @@ def test_the_coverage_lines_state_the_four_honest_facts():
     )
     lines = grounding_coverage_lines(outcome, {"calc.py", "README.md"})
     assert len(lines) == 4
-    assert lines[0].startswith("Tools run: lint ruff check . exit 0 -- each in")
+    assert lines[0].startswith(
+        "Tools run: lint ruff check . exit 0 (ran over the tree) -- each in"
+    )
     assert (
         lines[1] == "Not run: python3 -m pytest tests/ -q (the wall budget was spent)."
     )
@@ -433,7 +452,7 @@ def test_an_over_cap_evidence_block_names_its_cut():
         plan,
         tuple(GroundingResult(c, exit=1, tail=tail) for c in plan.commands),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
     assert "[... truncated by atlas_reviewer ...]" in text
 
 
@@ -581,7 +600,9 @@ def test_an_all_unreproducible_block_does_not_contradict_itself():
     }
     plan = grounding_plan(contents)
     assert not plan.configured and plan.unreproducible
-    text = grounding_evidence(GroundingOutcome(plan, ()), nonce="f00dfeed")
+    text = grounding_evidence(
+        GroundingOutcome(plan, ()), changed=set(), nonce="f00dfeed"
+    )
     assert "declare no lint, type or test command" not in text
     assert (
         "Checks the sandbox cannot reproduce" in text and "python3 -m pytest -q" in text
@@ -589,3 +610,664 @@ def test_an_all_unreproducible_block_does_not_contradict_itself():
     lines = grounding_coverage_lines(GroundingOutcome(plan, ()), set())
     assert any("Not run:" in line and "not reproducible here" in line for line in lines)
     assert any("type (no configured command)" in line for line in lines)
+
+
+# -------------------------------------------- scoping to the changed files
+
+
+def test_a_tabled_whole_tree_command_is_rewritten_to_the_changed_files():
+    """The skill's step 2: scope each run to what is under review through
+    the tool's own scope mechanism. A command whose own CLI takes the
+    file list in the whole-tree form (`ruff check .`) is rewritten to the
+    changed files of the types the tool covers; every other command runs
+    exactly as its workflow writes it -- mypy's scope is the repo's own
+    config, pytest's is the directories the workflow names."""
+    plan = grounding_plan(WORKFLOW)
+    scoped = scope_commands(plan.commands, {"calc.py", "README.md"})
+    assert [(s.command.command, s.command.scope) for s in scoped] == [
+        ("ruff check --force-exclude -- calc.py", Scope.CHANGED),
+        ("mypy", Scope.TREE),
+        ("python3 -m pytest tests/ -q", Scope.TREE),
+    ]
+
+
+def test_both_ruff_whole_tree_forms_scope():
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n"
+            b"  gate:\n"
+            b"    steps:\n"
+            b"      - run: ruff check .\n"
+            b"      - run: ruff format --check .\n"
+            b"      - run: ruff format .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py", "b.pyi"})
+    assert [(s.command.command, s.command.scope) for s in scoped] == [
+        ("ruff check --force-exclude -- a.py b.pyi", Scope.CHANGED),
+        ("ruff format --check --force-exclude -- a.py b.pyi", Scope.CHANGED),
+        # A bare `ruff format .` reformats rather than checks; only the
+        # forms the table names scope, and this one runs as written.
+        ("ruff format .", Scope.TREE),
+    ]
+
+
+def test_a_whole_tree_command_with_flags_scopes_and_one_without_the_tree_path_does_not():
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n"
+            b"  gate:\n"
+            b"    steps:\n"
+            b"      - run: ruff check --select E501 .\n"
+            b"      - run: ruff check . --fix\n"
+            b"      - run: ruff check src/\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert [(s.command.command, s.command.scope) for s in scoped] == [
+        ("ruff check --select E501 --force-exclude -- a.py", Scope.CHANGED),
+        # A flag after the tree path, or a scope the workflow named
+        # itself, is the scope the repo chose: it runs as written.
+        ("ruff check . --fix", Scope.TREE),
+        ("ruff check src/", Scope.TREE),
+    ]
+
+
+def test_a_scoped_tool_with_no_changed_file_of_its_types_is_named_not_run():
+    """The skill's step 2 again: a tool with nothing under review to run
+    over is named as not run for lack of a changed file -- never run over
+    nothing and never silently skipped."""
+    plan = grounding_plan(WORKFLOW)
+    scoped = scope_commands(plan.commands, {"README.md"})
+    assert scoped[0].scope is None
+    assert scoped[0].note == "no changed .py, .pyi file to check"
+    # mypy's and pytest's scopes are the workflow's own; they still run.
+    assert [s.command.command for s in scoped[1:]] == [
+        "mypy",
+        "python3 -m pytest tests/ -q",
+    ]
+
+
+def test_the_scoped_commands_run_in_one_batch_and_the_named_one_does_not():
+    """The pass's wall budget and shared memo are unchanged by scoping:
+    the runnable commands go to the runner in one batch in workflow
+    order, and a command with nothing to check comes back as the named
+    not-run result the block and the coverage lines already render."""
+    plan = grounding_plan(WORKFLOW)
+    batches: list[list[str]] = []
+
+    def run(commands):
+        batches.append([command.command for command in commands])
+        return tuple(GroundingResult(command, exit=0) for command in commands)
+
+    results = scoped_results(plan.commands, {"README.md"}, run)
+    assert batches == [["mypy", "python3 -m pytest tests/ -q"]]
+    assert not results[0].ran
+    assert "no changed .py, .pyi file to check" in results[0].note
+    assert results[1].ran and results[2].ran
+
+
+def test_a_scoped_segment_of_a_chain_scopes_and_the_rest_runs_whole():
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n"
+            b"  gate:\n"
+            b"    steps:\n"
+            b"      - run: cd package && ruff check . && python3 -m pytest -q\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands, {"package/a.py", "other/b.py"}
+    )
+    assert scoped[0].command.command == (
+        "cd package && ruff check --force-exclude -- a.py && python3 -m pytest -q"
+    )
+    assert scoped[0].command.scope is Scope.CHANGED
+
+
+def test_the_scoping_tool_is_the_segments_own_not_the_commands_classified_one():
+    """A chain's classified token is its first check tool's; the scoping
+    rewrite keys on the segment it rewrites, so a tsc-led chain still
+    scopes its ruff segment by ruff's file types -- not the classified
+    tool's."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n      - run: tsc --noEmit && ruff check .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py", "b.ts"})
+    assert (
+        scoped[0].command.command
+        == "tsc --noEmit && ruff check --force-exclude -- a.py"
+    )
+
+
+def test_the_module_form_of_a_tabled_tool_scopes():
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n      - run: python3 -m ruff check .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert scoped[0].command.command == "python3 -m ruff check --force-exclude -- a.py"
+
+
+def test_the_block_says_what_each_command_ran_over():
+    """The skill's step 2: 'ran over the tree' is a different fact from
+    'ran over the changed files', and only one of them says anything
+    about the rest of the repo -- each command's line in the block states
+    which it was."""
+    plan = grounding_plan(WORKFLOW)
+
+    def run(commands):
+        return tuple(
+            GroundingResult(
+                command,
+                exit=1 if command.family == "lint" else 0,
+                tail="F401 unused import\n",
+            )
+            for command in commands
+        )
+
+    results = scoped_results(plan.commands, {"calc.py"}, run)
+    text = grounding_evidence(
+        GroundingOutcome(plan, results),
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert (
+        "- ruff check --force-exclude -- calc.py -- exit 1 (ran over the changed files)"
+        in text
+    )
+    assert "- mypy -- exit 0 (clean, ran over the tree)" in text
+
+
+def test_a_tree_runs_output_lines_on_changed_paths_are_marked():
+    """A tree run's hits can sit anywhere in the repo, so each output line
+    shaped `path:line:` whose path the diff touches is marked -- the
+    skill's step 2: filter the output to what the change touches rather
+    than pretending the run was scoped. A run actually scoped to the
+    changed files needs no marking; its every line is already about the
+    diff."""
+    tree = GroundingCommand("lint", "ruff check .", "ruff", "ci.yml")
+    changed_run = GroundingCommand(
+        "lint",
+        "ruff check --force-exclude -- calc.py",
+        "ruff",
+        "ci.yml",
+        scope=Scope.CHANGED,
+    )
+    tail = "calc.py:10:1: F401 unused\nother.py:20:1: E501 too long\n"
+    text = grounding_evidence(
+        GroundingOutcome(
+            GroundingPlan((tree, changed_run)),
+            (
+                GroundingResult(tree, exit=1, tail=tail),
+                GroundingResult(changed_run, exit=1, tail=tail),
+            ),
+        ),
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] calc.py:10:1: F401 unused" in text
+    assert "  [changed] other.py:20:1: E501 too long" not in text
+    assert text.count("  [changed] ") == 1
+    # The legend rides the tree run's tail label only; the changed-files
+    # run's tail is about the diff by construction.
+    assert text.count("(hits on changed paths marked [changed])") == 1
+
+
+def test_the_coverage_lines_carry_each_commands_scope():
+    plan = grounding_plan(WORKFLOW)
+
+    def run(commands):
+        return tuple(
+            GroundingResult(command, exit=0) if command.family != "test"
+            else GroundingResult(command, note="the wall budget was spent")
+            for command in commands
+        )  # fmt: skip
+
+    results = scoped_results(plan.commands, {"calc.py", "README.md"}, run)
+    lines = grounding_coverage_lines(
+        GroundingOutcome(plan, results), {"calc.py", "README.md"}
+    )
+    assert lines[0].startswith(
+        "Tools run: lint ruff check --force-exclude -- calc.py exit 0 "
+        "(ran over the changed files)"
+    )
+
+
+def test_a_changed_path_absent_from_the_head_is_not_handed_to_the_tool():
+    """The rewrite's file arguments run in the head checkout, and the diff's
+    changed paths include deletions (a deletion's path is its old path), so
+    a path absent from the head is dropped from the rewrite: handed to ruff
+    it would be an E902 I/O error for the missing file -- a red run whose
+    hit is the deletion itself, labelled as the change's lint. A diff of
+    only deletions leaves the tool nothing to check, named as such."""
+    plan = grounding_plan(WORKFLOW)
+    present = {"a.py"}
+
+    def exists(path: str) -> bool:
+        return path in present
+
+    scoped = scope_commands(plan.commands, {"a.py", "gone.py"}, exists)
+    assert scoped[0].command.command == "ruff check --force-exclude -- a.py"
+    assert scoped[0].command.scope is Scope.CHANGED
+    only_gone = scope_commands(plan.commands, {"gone.py"}, exists)
+    assert only_gone[0].scope is None
+    assert "no changed .py, .pyi file to check" in only_gone[0].note
+
+
+def test_the_rewritten_ruff_command_keeps_the_repos_exclusions_authoritative():
+    """ruff lints files passed on the command line even when the repo's own
+    exclude config names them, unless `--force-exclude` is set -- so the
+    rewritten command carries it, keeping the repo's exclusions the
+    authority over what the scoped run checks (the skill's step 2: use the
+    repo's config, never your own defaults). A workflow line that already
+    carries the flag is not given it twice."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: ruff check .\n"
+            b"      - run: ruff format --check .\n"
+            b"      - run: ruff check --force-exclude .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert scoped[0].command.command == "ruff check --force-exclude -- a.py"
+    assert scoped[1].command.command == "ruff format --check --force-exclude -- a.py"
+    assert scoped[2].command.command == "ruff check --force-exclude -- a.py"
+
+
+def test_a_working_directory_steps_scoped_paths_are_relative_to_it():
+    """A `working-directory:` step's prefix is `cd <dir> && `, and the tool
+    runs from that directory: the rewrite relativizes the changed files to
+    it and drops the ones outside it -- `cd pkg && ruff check pkg/a.py`
+    asks ruff for `pkg/pkg/a.py`, an E902 for a file that does not exist
+    there. The dropped paths are still the diff's; the tool scoped to the
+    step's own directory cannot check them."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - working-directory: pkg\n"
+            b"        run: ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands,
+        {"pkg/a.py", "pkg/sub/b.py", "other/c.py"},
+        lambda path: True,
+    )
+    assert scoped[0].command.command == (
+        "cd pkg && ruff check --force-exclude -- a.py sub/b.py"
+    )
+    assert scoped[0].command.scope is Scope.CHANGED
+
+
+def test_a_working_directory_step_with_nothing_under_it_is_named_not_run():
+    """Every changed file of the tool's types sitting outside the step's
+    directory leaves it nothing to check from where it runs -- named as
+    the not-run result, never run over a directory that holds none."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - working-directory: pkg\n"
+            b"        run: ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands,
+        {"other/c.py"},
+        lambda path: True,
+    )
+    assert scoped[0].scope is None
+    assert "no changed .py, .pyi file to check" in scoped[0].note
+
+
+def test_a_scoped_list_that_does_not_fit_the_bound_falls_back_to_the_tree():
+    """The rewritten command rides in one `/bin/sh -c` argv string and one
+    exec request's query parameter, so the scoped file list is bounded by
+    length: a list that does not fit falls back to the tree run -- the
+    command exactly as the workflow wrote it -- and the evidence names the
+    fallback, like the command cap names what it never ran. A list under
+    the bound still scopes."""
+    from atlas_reviewer.grounding import SCOPED_LIST_BOUND_CHARS
+
+    plan = grounding_plan(WORKFLOW)
+    long_name = "x" * SCOPED_LIST_BOUND_CHARS + ".py"
+    scoped = scope_commands(plan.commands, {long_name, "a.py"}, lambda path: True)
+    assert scoped[0].command.command == "ruff check ."
+    assert scoped[0].command.scope is Scope.TREE
+    assert scoped[0].note == "the changed-file list did not fit the command bound"
+    under = scope_commands(plan.commands, {"a.py"}, lambda path: True)
+    assert under[0].command.command == "ruff check --force-exclude -- a.py"
+    assert under[0].note == ""
+
+
+def test_the_fallback_gap_is_named_in_the_evidence_and_the_coverage_lines():
+    from atlas_reviewer.grounding import SCOPED_LIST_BOUND_CHARS
+
+    plan = grounding_plan(WORKFLOW)
+    long_name = "x" * SCOPED_LIST_BOUND_CHARS + ".py"
+
+    def run(commands):
+        return tuple(GroundingResult(command, exit=0) for command in commands)
+
+    results = scoped_results(plan.commands, {long_name, "a.py"}, run)
+    outcome = GroundingOutcome(plan, results)
+    text = grounding_evidence(
+        GroundingOutcome(plan, results),
+        changed={long_name, "a.py"},
+        nonce="f00dfeed",
+    )
+    assert (
+        "Commands whose changed-file list did not fit the command bound, "
+        "run over the tree instead: ruff check ." in text
+    )
+    lines = grounding_coverage_lines(outcome, {long_name, "a.py"})
+    assert any(
+        "Run over the tree instead (the changed-file list did not fit the "
+        "command bound): ruff check ." in line
+        for line in lines
+    )
+
+
+def test_a_tree_run_under_a_working_directory_marks_its_cwd_relative_hits():
+    """The `[changed]` marking assumed repo-root-relative output paths, but
+    a tree run under a `working-directory:` step prints paths relative to
+    that directory: `pkg/a.py` changed and `a.py:1:` printed is the same
+    hit. The marking matches both, from the `cd` the command's own text
+    carries."""
+    command = GroundingCommand("lint", "cd pkg && ruff check .", "ruff", "ci.yml")
+    outcome = GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+    )
+    text = grounding_evidence(
+        outcome,
+        changed={"pkg/a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" in text
+
+
+def test_force_exclude_keeps_the_repos_exclusions_authoritative_in_ruff_itself():
+    """The flag's semantics, not just its presence in the rewritten text:
+    ruff lints a file passed on the command line even when the repo's own
+    exclude config names it, and `--force-exclude` restores the config's
+    authority -- run against the real ruff the repo pins."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ruff = shutil.which("ruff")
+    if ruff is None:
+        pytest.skip("no ruff binary on PATH (the pinned venv carries it)")
+    with tempfile.TemporaryDirectory() as root:
+        Path(root, "pyproject.toml").write_text('[tool.ruff]\nexclude = ["vendored"]\n')
+        vendored = Path(root, "vendored")
+        vendored.mkdir()
+        (vendored / "a.py").write_bytes(b"import os\n")
+        plain = subprocess.run(
+            [ruff, "check", "vendored/a.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        forced = subprocess.run(
+            [ruff, "check", "--force-exclude", "vendored/a.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert plain.returncode != 0
+    assert forced.returncode == 0
+
+
+def test_a_segment_that_does_not_tokenize_leaves_its_command_unscoped():
+    """The boundary's fail-open: a command segment the shell's own
+    tokenizer rejects (an unclosed quote the shell would also reject) is
+    never rewritten on a guess -- it runs exactly as the workflow wrote
+    it, a tree run, and the block says so."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b'jobs:\n  gate:\n    steps:\n      - run: ruff check "oops .\n'
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert [(s.command.command, s.command.scope) for s in scoped] == [
+        ('ruff check "oops .', Scope.TREE)
+    ]
+
+
+def test_a_fallback_command_that_never_ran_keeps_its_own_not_run_note():
+    """The bound fallback's note names why the changed files were not
+    handed over; a run the pass never executed has its own reason -- the
+    budget, a lost runner -- and that reason is the one the gap carries:
+    the fallback's would read as the command having run over the tree
+    when it ran nowhere."""
+    from atlas_reviewer.grounding import SCOPED_LIST_BOUND_CHARS
+
+    plan = grounding_plan(WORKFLOW)
+    long_name = "x" * SCOPED_LIST_BOUND_CHARS + ".py"
+
+    def run(commands):
+        return tuple(
+            GroundingResult(command, note="the exec failed: lost runner")
+            for command in commands
+        )
+
+    results = scoped_results(plan.commands, {long_name, "a.py"}, run)
+    not_run = [result for result in results if not result.ran]
+    assert not_run
+    assert all(result.note == "the exec failed: lost runner" for result in not_run)
+    text = grounding_evidence(
+        GroundingOutcome(plan, results),
+        changed={long_name, "a.py"},
+        nonce="f00dfeed",
+    )
+    assert "not run (the exec failed: lost runner)" in text
+    assert "run over the tree instead: ruff check ." not in text
+
+
+def test_accumulated_cd_targets_reach_the_scoping_segment():
+    """`cd pkg && cd sub && ruff check .` runs ruff from `pkg/sub`: the
+    rewrite's paths are relative to the directory accumulated up to the
+    scoping segment, not the last `cd` target alone -- the last-target
+    reading drops every changed file and names a not-run the run would
+    not have had."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: cd pkg && cd sub && ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands, {"pkg/sub/a.py", "other/b.py"}
+    )
+    assert scoped[0].command.command == (
+        "cd pkg && cd sub && ruff check --force-exclude -- a.py"
+    )
+    assert scoped[0].command.scope is Scope.CHANGED
+
+
+def test_a_cd_after_the_check_segment_is_not_the_checks_directory():
+    """`ruff check . && cd docs` changes directory for what follows the
+    check; the check's own output paths stay root-relative, so neither the
+    scoping rewrite nor the `[changed]` marking reads the later `cd` as
+    the check's directory."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: ruff check . && cd docs && make html\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert (
+        scoped[0].command.command
+        == "ruff check --force-exclude -- a.py && cd docs && make html"
+    )
+    command = GroundingCommand("lint", "ruff check . && cd docs", "ruff", "ci.yml")
+    outcome = GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+    )
+    text = grounding_evidence(
+        outcome,
+        changed={"docs/a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" not in text
+    root = grounding_evidence(
+        GroundingOutcome(
+            GroundingPlan((command,)),
+            (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+        ),
+        changed={"a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" in root
+
+
+def test_a_tree_run_under_accumulated_directories_marks_its_hits():
+    """A tree run under `cd pkg && cd sub` prints paths relative to
+    `pkg/sub`, and the marking reads the accumulated directory -- the same
+    walk the scoping rewrite uses -- so the hit is marked."""
+    command = GroundingCommand(
+        "lint", "cd pkg && cd sub && ruff check .", "ruff", "ci.yml"
+    )
+    outcome = GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+    )
+    text = grounding_evidence(
+        outcome,
+        changed={"pkg/sub/a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" in text
+
+
+def test_an_unresolvable_working_directory_runs_the_command_as_written():
+    """A `cd` the pass cannot resolve to a repo-relative prefix -- an
+    unexpanded shell variable, a parent walk, an absolute path (where the
+    checkout sits on the runner's disk is unknown) -- leaves the directory
+    unknown: the honest answer is that the scoping cannot say, so the
+    command runs exactly as its workflow wrote it, a tree run, and never
+    as a rewrite against a guessed directory and never as a not-run named
+    for changed files that exist. Each shape previously came back as the
+    false `no changed .py file to check` not-run. (A `cd` whose target is
+    an uninterpolated workflow expression never reaches the scoping at
+    all: the pass names the whole command unreproducible, never run.)"""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b'      - run: cd "$MATRIX_DIR" && ruff check .\n'
+            b"      - run: cd pkg && cd .. && ruff check .\n"
+            b"      - run: cd /home/runner/work/x && ruff check .\n"
+            b"      - run: cd '${{ matrix.dir }}' && ruff check .\n"
+        )
+    }
+    plan = grounding_plan(contents)
+    assert [c.command for c in plan.unreproducible] == [
+        "cd '${{ matrix.dir }}' && ruff check ."
+    ]
+    scoped = scope_commands(plan.commands, {"pkg/a.py", "b.py"})
+    assert [(s.command.command, s.command.scope, s.note) for s in scoped] == [
+        ('cd "$MATRIX_DIR" && ruff check .', Scope.TREE, ""),
+        ("cd pkg && cd .. && ruff check .", Scope.TREE, ""),
+        ("cd /home/runner/work/x && ruff check .", Scope.TREE, ""),
+    ]
+
+
+def test_the_rewritten_command_ends_its_options_before_the_file_list():
+    """The changed files ride after an end-of-options separator: a path the
+    pull request controls may be named like an option (`--config=x.py`),
+    and ruff parses an option-shaped token as the option it names -- the
+    scoped run would die as a CLI error instead of linting the file."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n      - run: ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands,
+        {"--config=x.py", "a.py"},
+        lambda path: True,
+    )
+    assert scoped[0].command.command == (
+        "ruff check --force-exclude -- --config=x.py a.py"
+    )
+
+
+def test_the_separator_holds_against_ruff_itself():
+    """The separator's semantics against the real ruff the repo pins: an
+    option-shaped path is read as the path it is when it rides behind the
+    end-of-options separator, and as the option it names without it (the
+    exclude semantics are the earlier test's own subject)."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ruff = shutil.which("ruff")
+    if ruff is None:
+        pytest.skip("no ruff binary on PATH (the pinned venv carries it)")
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root, "--config=x.py")).write_bytes(b"import sys\n")
+        separated = subprocess.run(
+            [ruff, "check", "--force-exclude", "--", "--config=x.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        unseparated = subprocess.run(
+            [ruff, "check", "--force-exclude", "--config=x.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert unseparated.returncode != 0
+    assert separated.returncode != 0
+    assert "--config=x.py" in separated.stdout
+
+
+def test_a_workflow_that_already_writes_the_separator_keeps_one_and_the_flag_leads():
+    """A workflow whose own whole-tree form already carries the end-of-
+    options separator (`ruff check -- .`) must not grow a second one
+    behind the flag: `ruff check -- --force-exclude a.py` makes ruff read
+    the flag as a path -- an E902 reported as the change's lint, with the
+    repo's exclusions unenforced. The rewritten command carries the flag
+    first and exactly one separator before the files."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: ruff check -- .\n"
+            b"      - run: ruff check --force-exclude -- .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert scoped[0].command.command == "ruff check --force-exclude -- a.py"
+    assert scoped[1].command.command == "ruff check --force-exclude -- a.py"
+
+
+def test_a_home_relative_working_directory_runs_the_command_as_written():
+    """A home-relative `cd` target (`cd ~/w`) names a directory the pass
+    cannot place relative to the repository root -- the same
+    unresolvable shape as an absolute path, and previously the same false
+    not-run about changed files that exist. The command runs exactly as
+    its workflow wrote it."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n      - run: cd ~/w && ruff check .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert [(s.command.command, s.command.scope, s.note) for s in scoped] == [
+        ("cd ~/w && ruff check .", Scope.TREE, "")
+    ]

@@ -2,7 +2,9 @@
 """The grounding pre-pass (the protocol's step 4.3, the harness gap
 audit's blocker 4): before any lens judges, the controller runs the
 deterministic tools the reviewed repository already gates its merges on
-and hands every lens the hits as evidence.
+and hands every lens the hits as evidence, each command scoped to what
+is under review where the tool's own CLI takes the file list and its
+line in the block saying which it was.
 
 The command list is parsed from the target repo's CI workflows (Brandon's
 Nov 26 decision): the `.github/workflows/*.yml`/`*.yaml` files' `run:`
@@ -25,10 +27,11 @@ coverage lines, never a silent pass."""
 
 from __future__ import annotations
 
+import enum
 import re
 import shlex
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 
 import yaml
 
@@ -39,6 +42,17 @@ from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 # routed to the lens that owns the family, and a family no command covers
 # is named as having no deterministic coverage.
 FAMILIES = ("lint", "type", "test")
+
+
+class Scope(enum.Enum):
+    """What a command's run covered, the skill's step-2 distinction the
+    block must state: the changed files the tool's own CLI took, or the
+    whole tree the workflow's line names -- a different fact about the
+    rest of the repo, and only one of them says anything about it."""
+
+    CHANGED = "ran over the changed files"
+    TREE = "ran over the tree"
+
 
 # The run steps the pass executes, at most: each command stages its own
 # disposable copy before it runs, so an unbounded list would spend its
@@ -86,6 +100,35 @@ _TOOL_TYPES: Mapping[str, frozenset[str]] = {
     "cargo": frozenset({".rs"}),
 }
 
+# The tools whose own CLI takes a file list in the whole-tree form the
+# workflows write (`ruff check .`, `ruff format --check .`), so the pass
+# can hand each the changed files of the types the tool covers instead
+# (skill step 2: scope each run through the tool's own scope mechanism).
+# Each entry's tuples are the subcommand forms that take the trailing
+# tree path. A command whose scope the repo's own config or workflow
+# sets otherwise (mypy's configured `files`, pytest's directory
+# arguments) is never rewritten: the line as written is the scope the
+# repo chose.
+_SCOPING_FORMS: Mapping[str, frozenset[tuple[str, ...]]] = {
+    "ruff": frozenset({("check",), ("format", "--check")}),
+}
+
+# The rewritten command's flag that keeps the repo's own exclude config the
+# authority when the tool checks command-line files over its exclusions:
+# ruff lints a file passed on the command line even when the repo's
+# `exclude`/`extend-exclude` names it, unless `--force-exclude` is set, so a
+# rewritten `ruff check` without the flag would surface the exact noise the
+# repo deliberately silenced.
+_FORCE_EXCLUDE_TOOLS = frozenset({"ruff"})
+
+# The rewritten command rides in one `/bin/sh -c` argv string and one exec
+# request's query parameter, so the scoped file list is bounded by length:
+# a list that does not fit falls back to the tree run, named in the evidence
+# like the command cap -- an over-long list would otherwise fail the whole
+# pre-pass's exec and cost every lens its grounding.
+SCOPED_LIST_BOUND_CHARS = 2048
+_LIST_BOUND_NOTE = "the changed-file list did not fit the command bound"
+
 # Lines that install, fetch or otherwise change state instead of checking:
 # the pass reproduces what CI checks, not what it provisions, and the
 # sandbox's deny-all egress would fail them anyway. `python -m pytest`
@@ -131,7 +174,9 @@ _FAMILY_OF: Mapping[str, str] = {
 class GroundingCommand:
     """One declared check the pass runs: the family its tool belongs to,
     the shell line exactly as the workflow writes it (the step's own
-    `working-directory` and `env` prefixed), the tool token that
+    `working-directory` and `env` prefixed) -- or that line with its
+    trailing tree path replaced by the changed files when the pass
+    scoped it, the `scope` field saying which -- the tool token that
     classified it, the workflow file it came from, and whether the chain
     it sits in provisions before it checks -- a chain the sandbox's
     deny-all egress cannot reproduce, so the pass names it instead of
@@ -142,6 +187,7 @@ class GroundingCommand:
     tool: str
     workflow: str
     unreproducible: bool = False
+    scope: Scope = Scope.TREE
 
 
 @dataclass(frozen=True)
@@ -482,16 +528,308 @@ def _joined_lines(run: str) -> list[str]:
     return out
 
 
-def grounding_evidence(outcome: GroundingOutcome, *, nonce: str) -> str:
-    """The pass's results as one tool-evidence block for the lenses: the
-    commands grouped by family, each with its exit and, for a command
-    that failed, its captured output tail -- the hits the owning lens
-    confirms, contextualizes or dismisses; for a command that ran clean,
-    the coverage summary its own coverage config printed, when it printed
-    one (the test family's evidence is the repo's own test runner plus
-    its coverage config). A gap is named, never silent:
-    an unparseable workflow, a command the budget never reached, a failed
+# ---------------------------------------- scoping to what is under review
+
+
+@dataclass(frozen=True)
+class ScopedCommand:
+    """One declared check as the pass will run it: the command -- rewritten
+    to the changed files when its tool's own CLI takes them in the
+    whole-tree form -- and the scope that gives. `scope` is None when no
+    changed file is of the types the tool covers, with the `note` that
+    says so: the command is named as not run instead of run over
+    nothing. A TREE scope with a `note` is the bound fallback: the
+    command runs over the tree as written and the note names why the
+    changed files were not handed to it."""
+
+    command: GroundingCommand
+    scope: Scope | None
+    note: str = ""
+
+
+def scope_commands(
+    commands: Sequence[GroundingCommand],
+    changed: frozenset[str] | set[str],
+    exists: Callable[[str], bool] = lambda path: True,
+) -> tuple[ScopedCommand, ...]:
+    """Each declared command scoped to what is under review where the
+    tool's own CLI takes the file list (skill step 2: scope each run
+    through the tool's own scope mechanism, and record which it was), in
+    workflow order: a tabled whole-tree form is rewritten to the changed
+    files of the types the tool covers, a tabled tool with no changed
+    file of those types is named as not run, and every other command runs
+    exactly as its workflow writes it. `exists` says which changed paths
+    exist where the commands run -- the head checkout -- and a path it
+    rejects is dropped from the rewrite, since the diff's changed paths
+    include deletions (a deletion's path is its old path) and a deleted
+    path handed to the tool is an I/O error, not the change's lint."""
+    return tuple(_scoped(command, changed, exists) for command in commands)
+
+
+def scoped_results(
+    commands: Sequence[GroundingCommand],
+    changed: frozenset[str] | set[str],
+    run: Callable[[Sequence[GroundingCommand]], tuple[GroundingResult, ...]],
+    exists: Callable[[str], bool] = lambda path: True,
+) -> tuple[GroundingResult, ...]:
+    """The declared commands scoped to the changed files and run through
+    `run` in one batch -- the pass's wall budget and shared memo are the
+    runner's business and unchanged by scoping -- every result carried
+    back in workflow order, a command with nothing to check as the named
+    not-run result the block and the coverage lines render. `exists` says
+    which changed paths exist where the commands run; see
+    `scope_commands`."""
+    scoped = scope_commands(commands, changed, exists)
+    runnable = [
+        scoped_command.command
+        for scoped_command in scoped
+        if scoped_command.scope is not None
+    ]
+    executed = iter(run(runnable)) if runnable else iter(())
+    results: list[GroundingResult] = []
+    for scoped_command in scoped:
+        if scoped_command.scope is None:
+            results.append(
+                GroundingResult(scoped_command.command, note=scoped_command.note)
+            )
+        elif scoped_command.note:
+            executed_result = next(executed)
+            # The fallback's note names why the changed files were not
+            # handed over; a run the pass never executed has its own
+            # reason -- the budget, a lost runner -- and that reason is
+            # the one the gap carries, the fallback's reading as the
+            # command having run over the tree when it ran nowhere.
+            results.append(
+                replace(executed_result, note=scoped_command.note)
+                if executed_result.ran
+                else executed_result
+            )
+        else:
+            results.append(next(executed))
+    return tuple(results)
+
+
+def _scoped(
+    command: GroundingCommand,
+    changed: frozenset[str] | set[str],
+    exists: Callable[[str], bool],
+) -> ScopedCommand:
+    """One command's scoping: the segment a scoping table names is
+    rewritten to the changed files of the types that segment's tool
+    covers -- only the files that exist where the commands run,
+    relativized to the directory the segment runs from (a
+    `working-directory:` step's `cd` prefix) and dropped when they sit
+    outside it -- and, for a tool whose CLI checks command-line files
+    over its own exclude config, carrying the flag that keeps the repo's
+    exclusions the authority. The whole command runs as written when no
+    segment is one; a tabled tool with no changed file of its types to
+    check is named as not run; and a file list too long for the exec
+    request falls back to the tree run, named. A segment that does not
+    tokenize (unbalanced quoting the shell would also reject) leaves the
+    whole command unscoped."""
+    parts = _SEGMENT_PARTS.split(command.command)
+    found = _scoping_segment(parts)
+    if found is None:
+        return ScopedCommand(command, Scope.TREE)
+    index, tool, cwd = found
+    files = sorted(
+        path[len(cwd) :]
+        for path in changed
+        if exists(path)
+        and (not cwd or path.startswith(cwd))
+        and _suffix(path) in _TOOL_TYPES.get(tool, frozenset())
+    )
+    if not files:
+        types = ", ".join(sorted(_TOOL_TYPES.get(tool, frozenset())))
+        return ScopedCommand(command, None, note=f"no changed {types} file to check")
+    if len(shlex.join(files)) > SCOPED_LIST_BOUND_CHARS:
+        return ScopedCommand(command, Scope.TREE, note=_LIST_BOUND_NOTE)
+    tokens = _tokens(parts[index])
+    assert tokens is not None
+    # A workflow that already writes the end-of-options separator keeps one:
+    # the separator is stripped from the pre-file tokens and re-placed once,
+    # ahead of the file list -- a second separator behind the flag would
+    # make ruff read the flag itself as a path (an E902 reported as the
+    # change's lint, with the repo's exclusions unenforced).
+    rewritten = [token for token in tokens[:-1] if token != "--"]
+    if tool in _FORCE_EXCLUDE_TOOLS and "--force-exclude" not in tokens:
+        rewritten.append("--force-exclude")
+    rewritten.append("--")
+    rewritten.extend(files)
+    segment = parts[index]
+    lead = segment[: len(segment) - len(segment.lstrip())]
+    trail = segment[len(segment.rstrip()) :]
+    parts[index] = f"{lead}{shlex.join(rewritten)}{trail}"
+    return ScopedCommand(
+        replace(command, command="".join(parts), scope=Scope.CHANGED),
+        Scope.CHANGED,
+    )
+
+
+def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
+    """The segment of a captured segment split whose tokens are a tabled
+    tool's whole-tree form, with the tool and the repo-relative directory
+    prefix the segment runs under -- its own `cd` segments', the step's
+    `working-directory` among them -- or None when no segment is one. The
+    tool is the segment's own, not the command's classified token: a chain
+    can carry a scoping segment the command's first check tool does not
+    name."""
+    cwd = ""
+    for index in range(0, len(parts), 2):
+        tokens = _tokens(parts[index])
+        if tokens is None:
+            continue
+        if len(tokens) == 2 and tokens[0] == "cd":
+            joined = _join_cwd(cwd, tokens[1])
+            if joined is None:
+                return None
+            cwd = joined
+            continue
+        tool = _scoped_form(tokens)
+        if tool is not None:
+            return index, tool, cwd
+    return None
+
+
+def _join_cwd(cwd: str, target: str) -> str | None:
+    """A `cd` target applied to the directory accumulated so far, so `cd
+    pkg && cd sub` runs the later segments from `pkg/sub` -- not from
+    `sub`, the last-target reading that drops every changed file the
+    walk's directories hold. None when the target cannot be resolved to a
+    repo-relative prefix at all: absolute (where the checkout sits on the
+    runner's disk is unknown), a parent walk (`..`), or an unexpanded
+    workflow expression or shell variable (`$`) -- the directory is
+    unknown, not any prefix this pass could name."""
+    if _unresolvable(target):
+        return None
+    return _dir_prefix(cwd + target) if cwd else _dir_prefix(target)
+
+
+def _unresolvable(target: str) -> bool:
+    """Whether a `cd` target names a directory the pass cannot resolve to
+    a repo-relative prefix: an absolute path, a home-relative path (`~`),
+    a parent walk, or an unexpanded workflow expression or shell variable.
+    For these the honest answer is that the directory is unknown -- the
+    command runs exactly as its workflow wrote it rather than being
+    rewritten against a guessed directory, and no changed file is
+    reported as missing from a directory nobody named."""
+    return target.startswith(("/", "~")) or ".." in target.split("/") or "$" in target
+
+
+def _cwd_of(line: str) -> str:
+    """The repo-relative directory prefix the command's check segment runs
+    under: the `cd` targets accumulated up to it -- the first segment the
+    pass classifies as a check -- and never the `cd`s that come after it,
+    which change the directory for what follows the check, not for the
+    check's own output paths. A `cd` the pass cannot resolve leaves the
+    directory unknown, and the marking falls back to root-relative paths
+    alone. The tree-run marking reads it, because a tool run from a
+    `working-directory:` step prints its hit paths relative to that
+    directory."""
+    cwd = ""
+    for segment in _SEGMENT_PARTS.split(line)[::2]:
+        tokens = _tokens(segment)
+        if tokens is None:
+            continue
+        if len(tokens) == 2 and tokens[0] == "cd":
+            joined = _join_cwd(cwd, tokens[1])
+            if joined is None:
+                return ""
+            cwd = joined
+            continue
+        if _classify(segment) is not None:
+            return cwd
+    return cwd
+
+
+def _dir_prefix(directory: str) -> str:
+    """A `cd` target as a repo-relative prefix the changed paths are
+    matched against: `.` is the root, `./pkg` and `pkg` are `pkg/`, and an
+    absolute target is returned as it stands -- it prefix-matches none of
+    the repo-relative changed paths, which is the honest answer, since the
+    pass cannot know where the checkout sits on the runner's disk."""
+    trimmed = directory
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    if trimmed in ("", "."):
+        return ""
+    return trimmed.rstrip("/") + "/"
+
+
+def _tokens(segment: str) -> list[str] | None:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return None
+
+
+def _scoped_form(tokens: list[str]) -> str | None:
+    """The tool whose tabled whole-tree form the tokens are -- the tool
+    head, behind an optional `python -m`, one of its tabled subcommand
+    forms after it, and the tree path as the trailing argument -- or
+    None. Any other shape (`ruff check . --fix`, a scope the workflow
+    named itself) is the scope the repo chose and runs as written."""
+    offset = 0
+    if len(tokens) >= 3 and tokens[0] in ("python", "python3") and tokens[1] == "-m":
+        offset = 2
+    head = tokens[offset] if offset < len(tokens) else ""
+    forms = _SCOPING_FORMS.get(head)
+    if forms is None:
+        return None
+    rest = tokens[offset + 1 :]
+    for form in forms:
+        if (
+            len(rest) > len(form)
+            and tuple(rest[: len(form)]) == form
+            and rest[-1] == "."
+        ):
+            return head
+    return None
+
+
+# The chain operators kept through a scoping rewrite: a capturing split,
+# so `cd package && ruff check .` rejoins with its `&&`.
+_SEGMENT_PARTS = re.compile(r"(&&|\|\||;)")
+
+# An output line shaped `path:line:` -- the linters' hit lists and the
+# type checkers' diagnostics.
+_CHANGED_HIT = re.compile(r"^(?P<path>\S+?):\d+:")
+
+
+def _mark_changed(tail: str, changed: frozenset[str] | set[str], cwd: str) -> str:
+    """A tree run's output lines shaped `path:line:` whose path the diff
+    touches are marked, so a lens reading the tail can tell a hit on the
+    change from the tree's pre-existing noise (skill step 2: filter the
+    output to what the change touches rather than pretending the run was
+    scoped). A run from a `working-directory:` step prints its paths
+    relative to that directory, so the `cd` the command's own text
+    carries is matched against too."""
+    marked = []
+    for line in tail.split("\n"):
+        match = _CHANGED_HIT.match(line)
+        hit = match and (
+            match["path"] in changed or (cwd and cwd + match["path"] in changed)
+        )
+        marked.append(f"[changed] {line}" if hit else line)
+    return "\n".join(marked)
+
+
+def grounding_evidence(
+    outcome: GroundingOutcome,
+    *,
+    changed: frozenset[str] | set[str],
+    nonce: str,
+) -> str:
+    """The pass's results as one tool-evidence block: the commands grouped
+    by family, each with its exit and the scope it ran over, and, for a
+    command that failed, its captured output tail -- the hits the owning
+    lens confirms, contextualizes or dismisses; for a command that ran
+    clean, the coverage summary its own coverage config printed, when it
+    printed one (the test family's evidence is the repo's own test runner
+    plus its coverage config). A gap is named, never silent: an
+    unparseable workflow, a command the budget never reached, a failed
     pass, and an empty inventory all say so."""
+
     lines = [
         "The controller ran the reviewed repo's declared CI tooling before",
         "this lens started: the lint, type and test commands the repo's own",
@@ -517,13 +855,20 @@ def grounding_evidence(outcome: GroundingOutcome, *, nonce: str) -> str:
         ran = [r for r in outcome.results if r.command.family == family and r.ran]
         if ran:
             lines.append(f"{family}:")
-            lines.extend(_result_line(result) for result in ran)
+            lines.extend(_result_line(result, changed) for result in ran)
     for result in outcome.results:
         if not result.ran:
             lines.append(
                 f"{result.command.family}: {result.command.command} -- "
                 f"not run ({result.note})"
             )
+    fallback = [r for r in outcome.results if r.ran and r.note]
+    if fallback:
+        lines.append(
+            "Commands whose changed-file list did not fit the command bound, "
+            "run over the tree instead: "
+            + "; ".join(result.command.command for result in fallback)
+        )
     if outcome.plan.dropped:
         lines.append(
             f"Commands past the pass's {GROUNDING_MAX_COMMANDS}-command cap, "
@@ -545,24 +890,30 @@ def grounding_evidence(outcome: GroundingOutcome, *, nonce: str) -> str:
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), nonce)
 
 
-def _result_line(result: GroundingResult) -> str:
+def _result_line(result: GroundingResult, changed: frozenset[str] | set[str]) -> str:
     assert result.exit is not None
-    line = f"- {result.command.command} -- exit {result.exit}"
+    state = "clean, " if result.exit == 0 else ""
+    line = (
+        f"- {result.command.command} -- exit {result.exit} "
+        f"({state}{result.command.scope.value})"
+    )
     if result.exit == 0:
         summary = _coverage_summary(result.tail)
         if not summary:
-            return line + " (clean)"
+            return line
         return (
             line
-            + " (clean), the coverage summary it printed:\n"
+            + ", the coverage summary it printed:\n"
             + "\n".join(f"  {row}" for row in summary.split("\n"))
         )
     tail = _tail(result.tail, result.stderr_tail)
-    if tail:
-        line += ", output tail:\n" + "\n".join(f"  {item}" for item in tail.split("\n"))
-    else:
-        line += " (no output captured)"
-    return line
+    if not tail:
+        return line + " (no output captured)"
+    label = "output tail"
+    if result.command.scope is Scope.TREE:
+        tail = _mark_changed(tail, changed, _cwd_of(result.command.command))
+        label = "output tail (hits on changed paths marked [changed])"
+    return line + f", {label}:\n" + "\n".join(f"  {item}" for item in tail.split("\n"))
 
 
 _COVERAGE_HEADER = re.compile(r"^Name\s+.*\bStmts\b.*\bCover\b")
@@ -661,20 +1012,21 @@ def grounding_coverage_lines(
     quote: Callable[[str], str] = lambda text: text,
 ) -> tuple[str, ...]:
     """The draft's tool-coverage lines, the skill's five facts reduced to
-    the four this pass can state honestly: what ran (and that it ran in
-    the sandbox over the head tree, not scoped to the diff), what the
-    budget never reached, which families carry no configured command, and
-    which changed file types no configured tool covers. The Pending in CI
-    line is the CI evidence's own to state and is not produced here.
-    `quote` renders the repo-derived values (the commands, the workflow
-    names, the file types) as quoted data for the report; the family
-    names and exit codes around them are the controller's own words."""
+    the four this pass can state honestly: what ran (and, per command,
+    the scope it ran over -- the changed files its tool's own CLI took,
+    or the tree), what the budget never reached, which families carry no
+    configured command, and which changed file types no configured tool
+    covers. The Pending in CI line is the CI evidence's own to state and
+    is not produced here. `quote` renders the repo-derived values (the
+    commands, the workflow names, the file types) as quoted data for the
+    report; the family names, exit codes and scopes around them are the
+    controller's own words."""
     lines: list[str] = []
     ran = [result for result in outcome.results if result.ran]
     if ran:
         shown = "; ".join(
             f"{result.command.family} {quote(result.command.command)} "
-            f"exit {result.exit}"
+            f"exit {result.exit} ({result.command.scope.value})"
             for result in ran
         )
         lines.append(
@@ -697,6 +1049,14 @@ def grounding_coverage_lines(
             + "; ".join(
                 f"{quote(command.command)} ({quote(note)})" for command, note in notes
             )
+            + "."
+        )
+    fallback = [result for result in outcome.results if result.ran and result.note]
+    if fallback:
+        lines.append(
+            "Run over the tree instead (the changed-file list did not fit "
+            "the command bound): "
+            + "; ".join(quote(result.command.command) for result in fallback)
             + "."
         )
     if outcome.failure:

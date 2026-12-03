@@ -171,6 +171,7 @@ from atlas_reviewer.grounding import (
     GroundingOutcome,
     GroundingPlan,
     grounding_evidence,
+    scoped_results,
 )
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
@@ -2307,11 +2308,13 @@ def _grounding_evidence(
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
-    tool-evidence block appended to the first turn. `run_attempt` calls
-    this before its wall clock starts, so the pass's bounded run never
-    comes out of the lens's own wall; the review's shared memo makes it
-    one pass per review, and a failed pass is named in the block rather
-    than vanishing -- evidence gathering never aborts the lens it
+    tool-evidence block appended to the first turn, each command scoped
+    to the pull request's changed files where the tool's own CLI takes
+    them and its line in the block saying which it ran over. `run_attempt`
+    calls this before its wall clock starts, so the pass's bounded run
+    never comes out of the lens's own wall; the review's shared memo
+    makes it one pass per review, and a failed pass is named in the block
+    rather than vanishing -- evidence gathering never aborts the lens it
     serves. A repo whose workflows declare nothing to run, whose files
     all parsed and whose pass did not fail sends no block: there is no
     evidence to hand the lens, and the draft's coverage section states
@@ -2321,7 +2324,14 @@ def _grounding_evidence(
         try:
             plan = bridge.grounding_plan()
             results = (
-                bridge.grounding(plan.commands, clock=clock) if plan.configured else ()
+                scoped_results(
+                    plan.commands,
+                    job.changed,
+                    lambda commands: bridge.grounding(commands, clock=clock),
+                    exists=lambda path: path in bridge.head_files(),
+                )
+                if plan.configured
+                else ()
             )
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
@@ -2341,7 +2351,7 @@ def _grounding_evidence(
         and not outcome.failure
     ):
         return ""
-    return grounding_evidence(outcome, nonce=job.nonce)
+    return grounding_evidence(outcome, changed=job.changed, nonce=job.nonce)
 
 
 def sweep_lenses(env: Mapping[str, str]) -> frozenset[str]:

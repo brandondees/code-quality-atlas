@@ -1156,6 +1156,27 @@ setup-provisioned tools' own bin directory on PATH, so a repo whose
 setup spec installs its linters resolves them the way CI's environment
 does.
 
+Each command is scoped to what is under review where the tool's own CLI
+takes the file list: a command whose whole-tree form ends in the tree
+path (`ruff check .`, `ruff format --check .`) is rewritten to the pull
+request's changed files of the types the tool covers — the files that
+exist in the head checkout (a deletion's path is a changed path, and a
+deleted path handed to the tool is an I/O error for a file that is not
+there), relativized to the directory the step runs from (a
+`working-directory:` step's `cd` prefix, files outside it dropped), and
+carrying `--force-exclude` so the repo's own `exclude` config stays the
+authority over command-line files; a tool with no changed file of those
+types left to check is named as not run for lack of one, and a
+changed-file list too long for the exec request falls back to the tree
+run, named in the evidence like the command cap. Every other command —
+its scope set by the repo's config or by the directories the workflow
+names — runs exactly as written. Each command's line in the evidence
+block and the coverage lines says which it was, and a tree run's output
+lines shaped `path:line:` whose path the diff touches are marked —
+relative to the root or, for a run under a `working-directory:` step, to
+that directory — so a hit on the change reads differently from the
+tree's pre-existing noise.
+
 The pass runs once per review: the first lens to reach it runs it on its
 own runner and the others read the same outcome. Every lens gets the
 results as one fenced `tool-evidence` block grouped by family — each

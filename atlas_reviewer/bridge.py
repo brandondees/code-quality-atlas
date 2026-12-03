@@ -2666,6 +2666,14 @@ class Bridge:
         the plan, never silently skipped."""
         return grounding_plan(self._contents.get(Rev.BASE, {}))
 
+    def head_files(self) -> Mapping[str, bytes]:
+        """The head tree's files, the revision the grounding pre-pass's
+        commands run in: the scoping rewrite passes it only the changed
+        paths that exist here, so a deleted path -- a changed path whose
+        `diff --git` names its old side -- is never handed to a tool as a
+        file argument."""
+        return self._contents.get(Rev.HEAD, {})
+
     def grounding(
         self,
         commands: Sequence[GroundingCommand],
