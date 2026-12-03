@@ -2708,6 +2708,10 @@ D41 records the 2026-11-12 probe that did.
   `mutate`, a read tool -- holds that lens partial on `COMMAND_TIMEOUT`
   with the command named, and the review-wide gate covers the lens only
   when another lens ran clean and every changed file was read. The
+  per-lens wall clock's partial (`LENS_CLOCK`) sits in the same
+  lens-scoped class and gets the same carve-out -- the lens stops where
+  its own clock stopped, and the gate covers it beside a clean sibling
+  the same way. The
   runner lifecycle's timeouts (setup, create, unpack) are not
   lens-scoped at all: they fail the run.
 - **Limits.** `lens_loop.AgenticLimits` has a $5 per-review reservation,
