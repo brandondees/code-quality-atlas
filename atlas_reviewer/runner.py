@@ -125,7 +125,7 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
-from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry
+from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
 from atlas_reviewer.toolchain import (
     TOOLCHAIN_UNPACK,
     ToolchainArchive,
@@ -1425,7 +1425,12 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
             delay = _wait_s(None, waits[attempt])
         t.record(
             stage, "retried",
-            {"step": step, "attempt": attempt + 1, "wait_s": round(delay, 1)},
+            {
+                "step": step,
+                "attempt": attempt + 1,
+                "wait_s": round(delay, 1),
+                **failure_evidence(error),
+            },
             status=ERROR, error=str(error),
         )  # fmt: skip
         run.deadline.check(f"{step} retry")
@@ -1535,7 +1540,7 @@ def _create_attempts(run: _Run) -> None:
             if waits_done >= len(waits):
                 t.record(
                     "create", "gave up",
-                    {"attempts": waits_done + 1},
+                    {"attempts": waits_done + 1, **failure_evidence(exc)},
                     status=ERROR, error=str(exc),
                 )  # fmt: skip
                 raise
@@ -1548,6 +1553,7 @@ def _create_attempts(run: _Run) -> None:
                     "retry_after_s": (
                         None if exc.retry_after is None else round(exc.retry_after, 1)
                     ),
+                    **failure_evidence(exc),
                 },
             )  # fmt: skip
             run.deadline.check("create retry")
@@ -1574,14 +1580,18 @@ def _create_attempts(run: _Run) -> None:
             if stalls_done >= len(stall_waits):
                 t.record(
                     "create", "gave up",
-                    {"attempts": stalls_done + 1},
+                    {"attempts": stalls_done + 1, **failure_evidence(exc)},
                     status=ERROR, error=str(exc),
                 )  # fmt: skip
                 raise
             delay = _wait_s(None, stall_waits[stalls_done])
             t.record(
                 "create", "stall retry",
-                {"attempt": stalls_done + 1, "wait_s": round(delay, 1)},
+                {
+                    "attempt": stalls_done + 1,
+                    "wait_s": round(delay, 1),
+                    **failure_evidence(exc),
+                },
             )  # fmt: skip
             run.deadline.check("create retry")
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))

@@ -7499,3 +7499,35 @@ The mechanical work was the template contract: `templates/REVIEW.md` carries the
 ## 2026-12-02 — the own-repo skip pin guards the parse, not the policy (#956, fix round 1)
 
 The round-1 reviewer's Minor: the dogfood pin on this repo's own `review_skip_events:` line asserted the exact full set, which contradicts the restore path the same slice documented — the line is the owner's policy, and "narrow it to the events the service should cover again" is a legitimate move that the pin would have turned into CI red. The design (S4, D105) treats the skip set as a decision the owner may change, so the pin now holds the parse's guarantee instead of the policy's value: every entry the line carries is a skippable event and no line was present but unusable — a garbled line still fails, a narrowed one does not. The restore path in both `REVIEW.md` copies now documents the tripwire that remains: the template-sync test compares the line's presence between the copies, so removing the line outright fails CI until the template's example goes with it, while narrowing needs no template change.
+
+## 2026-12-02 — Sprites failures carry their own evidence (D106, the incident's diagnosability slice)
+
+The 2026-12-02 incident (every lens losing its first exec on a freshly
+created Sprite, each an HTTP 500 after about 5 seconds) could not be
+reconstructed afterwards: the error message named the method and URL but
+dropped the response's request-id header, the run's events carried no
+status or attempt field, and `service.jsonl` rotated at one megabyte —
+smaller than one review's events — while the Fly logs held only about a
+minute. The Sprites adapter now attaches the evidence to every error it
+raises (endpoint with the query string stripped, HTTP status when a
+response arrived, request id from the `fly-request-id`/`x-request-id`/
+`request-id` headers, also appended to the message; a transport failure
+gets the endpoint alone, no status invented), `Telemetry.span` merges it
+into the failure event it already records with the step's duration, and
+every endpoint-carrying failure is mirrored to stderr as one scrubbed
+line. The retry schedules' own records carry the evidence beside their
+attempt counts, and the service log's cap moves to 64 MiB a file, one
+current plus one rotated. The exec retry itself and the service-side
+relay of the child's failures are the following slices.
+
+## 2026-12-03 — the evidence slice's fix round
+
+The protocol review's advisory on the evidence slice: the request-id
+header's value reached error text, events and stderr whole, so a hostile
+or misbehaving proxy's oversized header landed verbatim in user-facing
+text. `_request_id` now caps the value at the adapter before anything
+sees it, pinned by a test that sends a oversized header and asserts the
+capped value on the error and its absence from the message. The D106
+entry also records the not-found wording change this slice made
+(`Sprites 404 for …` to `Sprites HTTP 404 for …; request id …`) —
+nothing in the tree matched on the old string, and the entry now says so.
