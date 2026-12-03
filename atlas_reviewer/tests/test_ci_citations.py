@@ -209,6 +209,75 @@ def test_a_run_id_after_a_colon_is_still_cited():
     )
 
 
+def test_a_backticked_run_id_is_cited_as_a_run():
+    """ "run `43429340358`" -- the id inside a code span, the shape the
+    module's own claim example shows -- is a run citation, never a SHA
+    (the mutant that only reads the bare form reports the id as a
+    non-lineage commit and fails here)."""
+    text = _section(f"run `{STALE_RUN}` failed.")
+    assert (
+        f"`{STALE_RUN}`, cited in the PR body: no run with that id in the "
+        "evidence." in text
+    )
+    assert "not a commit of this PR's lineage" not in text
+
+
+def test_a_backticked_run_id_in_a_run_claim_keeps_both_verdicts():
+    """The "`<tool>` on `<sha>` (run `<id>`)" shape with the id backticked:
+    the SHA keeps its verdict and the id is judged as a run, not read as a
+    second SHA citation (the mutant that drops the backticked form from the
+    run-id patterns fails here)."""
+    text = _section(
+        f"`gate` on `{STALE_SHA}` (run `{STALE_RUN}`).",
+        commits=_commits((HEAD_SHA, "Pass the round log through the trace wrapper")),
+        held=(HELD_RUN,),
+    )
+    assert (
+        f"`{STALE_SHA}`, cited in the PR body: not a commit of this PR's "
+        "lineage." in text
+    )
+    assert (
+        f"`{STALE_RUN}`, cited in the PR body: no run with that id in the "
+        "evidence." in text
+    )
+
+
+def test_a_held_backticked_run_id_lists_nothing():
+    """A backticked run id the evidence holds is backed like a bare one
+    (the mutant that drops the backticked form lists it and fails
+    here)."""
+    text = _section(f"`gate` passed (run `{HELD_RUN}`).", held=(HELD_RUN,))
+    assert text.endswith("None.")
+
+
+def test_a_decimal_number_that_is_not_a_run_citation_is_not_a_sha():
+    """An ordinary decimal number -- a date, a byte count -- is never a
+    commit SHA: the block's lines must be trustworthy, and a 7-plus-digit
+    number is a run id's shape, not a SHA's (the mutant that reads
+    all-digit tokens as SHAs lists both and fails here)."""
+    text = _section("Updated on 20261203; the cap is 1048576 bytes.")
+    assert text.endswith("None.")
+
+
+def test_a_job_id_in_a_runs_url_is_not_a_sha():
+    """The job id in an Actions run URL is a job, not a run and not a
+    commit: only the run id is cited (the mutant that reads all-digit
+    tokens as SHAs lists the job id and fails here)."""
+    text = _section(f"o/r/actions/runs/{STALE_RUN}/job/123456789")
+    assert f"`{STALE_RUN}`, cited in the PR body" in text
+    assert "123456789" not in text
+
+
+def test_an_uppercase_sha_citation_is_matched():
+    """SHAs are matched case-insensitively, as the identifiers are
+    case-insensitive: an uppercase citation of the head lists nothing, and
+    an uppercase citation of nothing known is listed as written (the
+    mutant that matches lowercase only silently misses both)."""
+    assert _section(f"`gate` passed on `{HEAD_SHA[:8].upper()}`.").endswith("None.")
+    text = _section(f"`gate` on `{STALE_SHA.upper()}` failed.")
+    assert f"`{STALE_SHA.upper()}`, cited in the PR body" in text
+
+
 def test_a_gather_failure_says_the_evidence_is_incomplete():
     """Incomplete evidence is not absence: when the gather had a fetch
     failure or an omission, an unbacked citation reads as unsettled, not

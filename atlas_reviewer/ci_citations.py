@@ -22,14 +22,17 @@ block. It is not a finding and not a verdict; the lens decides.
 
 What counts as cited, and what is never listed:
 
-- A run id is cited by the word ("run 43429340358") or by a
+- A run id is cited by digits after the word "run" -- bare, after a colon,
+  behind a hash, or inside a code span ("run `43429340358`") -- or by a
   `/actions/runs/<id>` URL. A run id the evidence holds lists nothing.
-- A commit SHA is cited by 7 to 40 hex characters, matched by prefix
-  against the full SHAs the snapshot knows. Nothing is listed for the
-  reviewed head itself, for the base, or for a lineage commit cited as a
-  commit -- citing this PR's own history is not a stale citation. The
-  digits a run citation already carries are that run's id, not a second
-  SHA citation of the same figures.
+- A commit SHA is cited by 7 to 40 hex characters in either case, matched
+  by prefix against the full SHAs the snapshot knows. Nothing is listed
+  for the reviewed head itself, for the base, or for a lineage commit
+  cited as a commit -- citing this PR's own history is not a stale
+  citation. An all-digit token is never read as a SHA: a run id is
+  decimal, and so is every ordinary number a body carries -- a date, a
+  byte count, a job id -- and a false "not a commit of this PR's lineage"
+  line would cost the section the trustworthiness it exists for.
 - A lineage commit cited as where a run ran -- the "`<tool>` on `<sha>`
   (run `<id>`)" shape -- is listed: it claims CI state at a commit that is
   not the reviewed head, which is exactly the stale shape the stale
@@ -55,13 +58,16 @@ HEADING = "## Cited in the PR body or commit subjects, not in this evidence"
 BODY_WHERE = "the PR body"
 SUBJECT_WHERE = "a commit subject"
 
-# Digits after the word "run" ("run 43429340358", "run: 43429340358",
-# "run #123"), and the id in an Actions run URL.
-_RUN_ID = re.compile(r"(?i)\brun\b[:\s]*#?(\d+)")
+# Digits after the word "run" -- bare ("run 43429340358"), after a colon
+# ("run: 43429340358"), behind a hash ("run #123") or inside a code span
+# ("run `43429340358`") -- and the id in an Actions run URL.
+_RUN_ID = re.compile(r"(?i)\brun\b[:\s]*`?(\d+)`?")
 _RUN_URL = re.compile(r"/actions/runs/(\d+)")
-# A 7-to-40-hex token, delimited by non-hex on both sides, so a longer hex
-# run (a 64-character digest) matches nowhere inside itself.
-_SHA = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{7,40}(?![0-9a-fA-F])")
+# A 7-to-40-hex token in either case, delimited by non-hex on both sides,
+# so a longer hex run (a 64-character digest) matches nowhere inside
+# itself; matches are normalized to lower case before they are matched
+# against the snapshot's SHAs.
+_SHA = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
 # A SHA cited as where a run ran: the "`<sha>` (run `<id>`)" shape, the
 # citation paired with the run id it claims.
 _RUN_CLAIM_SHA = re.compile(r"`?([0-9a-f]{7,40})`?\s*\(\s*run\s+`?#?\d+", re.IGNORECASE)
@@ -142,23 +148,23 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
 
     texts: list[tuple[str, str]] = [(body, BODY_WHERE)]
     texts.extend((c.subject, SUBJECT_WHERE) for c in commits)
-    claimed = {sha for text, _ in texts for sha in _RUN_CLAIM_SHA.findall(text)}
-    # The digits the run-id patterns already cite: a run id is decimal, so
-    # those same digits read again as a commit SHA would be the same
-    # citation twice, not a second one.
-    runs_cited = {
-        match.group(1)
-        for text, _ in texts
-        for match in (*_RUN_ID.finditer(text), *_RUN_URL.finditer(text))
-    }
     for text, where in texts:
+        # The run-claim SHAs of THIS text only: a SHA another text pairs
+        # with a run is that text's claim, not this occurrence's.
+        claimed = set(_RUN_CLAIM_SHA.findall(text))
         for match in _RUN_ID.finditer(text):
             add_run(int(match.group(1)), where)
         for match in _RUN_URL.finditer(text):
             add_run(int(match.group(1)), where)
         for match in _SHA.finditer(text):
             sha = match.group(0)
-            if sha.isdigit() and sha in runs_cited:
+            # An all-digit token is never read as a SHA: a run id is
+            # decimal, and so is every ordinary number a body carries --
+            # a date, a byte count, a job id -- and a false "not a commit
+            # of this PR's lineage" line would cost the section the
+            # trustworthiness it exists for. The run-id patterns cite the
+            # digits that are run ids; the rest are not read as ids here.
+            if sha.isdigit():
                 continue
             add_sha(sha, sha in claimed, where)
     return tuple(shas[key] if kind == "sha" else runs[int(key)] for kind, key in order)
@@ -210,7 +216,11 @@ def unbacked_citations(
             verdict = _absence_verdict(evidence_complete, Unbacked.RUN_NOT_IN_EVIDENCE)
             name = str(cited.run_id)
         else:
-            matched = next((full for full in known if full.startswith(cited.sha)), None)
+            # SHAs are case-insensitive identifiers: the citation is
+            # matched against the snapshot's lower-case SHAs lowered, and
+            # reported as the text wrote it.
+            sha = cited.sha.lower()
+            matched = next((full for full in known if full.startswith(sha)), None)
             if matched is None:
                 verdict = _absence_verdict(evidence_complete, Unbacked.NOT_IN_LINEAGE)
                 name = cited.sha
