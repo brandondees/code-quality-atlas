@@ -25,9 +25,9 @@ from atlas_reviewer.bridge import (
     DEFAULT_LIMITS,
     EXEC_SLACK_S,
     GROUNDING_RUN_BOUND_S,
-    KILL_AFTER_S,
     MUTATE_STAGE_SLACK_S,
     MUTATION_SCRIPT,
+    SWEEP_BASELINE_CHUNK_BUDGET_S,
     SWEEP_BUDGET_S,
     SWEEP_RUN_BOUND_S,
     MutantOutcome,
@@ -51,14 +51,16 @@ from atlas_reviewer.bridge import (
     parse_mutation,
     parse_run_blocks,
     parse_summary,
-    parse_sweep,
+    parse_sweep_baseline,
+    parse_sweep_spec,
     render,
     run_bridge,
     run_probe_script,
     run_test_script,
     run_tool_limits,
+    sweep_baseline_script,
     sweep_groups,
-    sweep_script,
+    sweep_spec_script,
     sweep_specs,
 )
 from atlas_reviewer.bridge_args import MAX_BASH_CHARS, Rev, validate
@@ -3161,58 +3163,48 @@ def test_sweep_groups_group_by_module_and_require_an_importer():
     assert groups == ()  # the test file that imports it is not staged
 
 
-def test_parse_sweep_maps_the_verdicts():
-    group = SweepGroup(
-        "clamp.py",
-        ("test_clamp.py",),
-        (
-            SweepSpec("clamp.py", 2, "drop-operand", 1),
-            SweepSpec("clamp.py", 2, "drop-operand", 2),
-            SweepSpec("clamp.py", 3, "negate-condition"),
-            SweepSpec("clamp.py", 3, "flip-compare"),
-        ),
-    )
-    text = (
-        "atlas-baseline:clamp.py:0:\n"
-        "atlas-sweep:0:0:\n"
-        "atlas-sweep:1:1:\n"
-        "atlas-sweep:2:124:\n"
-        "atlas-sweep:3:5:\n"
-    )
-    survived, killed, timed, empty = parse_sweep(text, group)
+def test_parse_sweep_spec_maps_the_verdicts():
+    spec = SweepSpec("clamp.py", 2, "negate-condition")
+    survived = parse_sweep_spec("atlas-sweep:0:0:\n", spec)
     assert survived.outcome == "survived" and survived.exit == 0
+    killed = parse_sweep_spec("atlas-sweep:0:1:\n", spec)
     assert killed.outcome == "killed" and killed.exit == 1
+    timed = parse_sweep_spec("atlas-sweep:0:124:\n", spec)
     assert timed.outcome == "inconclusive" and "wall clock" in timed.note
+    empty = parse_sweep_spec("atlas-sweep:0:5:\n", spec)
     assert empty.outcome == "inconclusive" and "no test" in empty.note
+    silent = parse_sweep_spec("atlas-baseline:clamp.py:0:\n", spec)
+    assert silent is None
 
 
-def test_parse_sweep_reports_the_baseline_and_the_refusal():
+def test_parse_sweep_baseline_reads_the_group_s_own_tag():
     group = SweepGroup(
         "clamp.py", ("test_clamp.py",), (SweepSpec("clamp.py", 2, "negate-condition"),)
     )
-    text = (
-        "atlas-baseline:clamp.py:1:"
-        + base64.b64encode(b"1 failed").decode()
-        + "\natlas-sweep:0:R:-:"
-        + base64.b64encode(b"the operator does not apply").decode()
-        + "\n"
+    assert parse_sweep_baseline("atlas-baseline:clamp.py:0:\n", group) == 0
+    failed = parse_sweep_baseline(
+        "atlas-baseline:clamp.py:1:" + base64.b64encode(b"1 failed").decode() + "\n",
+        group,
     )
-    (verdict,) = parse_sweep(text, group)
+    assert failed == 1
+    # Another module's baseline tag is not this group's answer.
+    assert parse_sweep_baseline("atlas-baseline:other.py:0:\n", group) is None
+    assert parse_sweep_baseline("atlas-sweep:0:0:\n", group) is None
+
+
+def test_a_refused_edit_is_the_refusal_verdict():
+    spec = SweepSpec("clamp.py", 2, "negate-condition")
+    verdict = parse_sweep_spec(
+        "atlas-sweep:0:R:-:"
+        + base64.b64encode(b"the operator does not apply").decode()
+        + "\n",
+        spec,
+    )
     assert verdict.outcome == "refused"
     assert "the operator does not apply" in verdict.note
-    no_baseline = parse_sweep("atlas-sweep:0:0:\n", group)
-    assert no_baseline[0].outcome == "inconclusive"
-    failed_baseline = parse_sweep(
-        "atlas-baseline:clamp.py:1:\natlas-sweep:0:2:\n", group
-    )
-    assert failed_baseline[0].outcome == "inconclusive"
-    assert "baseline" in failed_baseline[0].note
-    missing = parse_sweep("atlas-baseline:clamp.py:0:\n", group)
-    assert missing[0].outcome == "inconclusive"
-    assert "no verdict" in missing[0].note
 
 
-def test_the_sweep_script_stages_copy_edit_run_and_cleans_up(tmp_path):
+def test_the_sweep_chunk_scripts_stage_copy_edit_run_and_clean_up(tmp_path):
     staged = Staged(
         str(tmp_path / "root"),
         "/usr/bin/git",
@@ -3224,22 +3216,29 @@ def test_the_sweep_script_stages_copy_edit_run_and_cleans_up(tmp_path):
         "clamp.py", ("test_clamp.py",),
         (SweepSpec("clamp.py", 2, "negate-condition"), SweepSpec("clamp.py", 2, "drop-operand", 2)),
     )  # fmt: skip
-    script = sweep_script(staged, group, ToolLimits(16 * 1024, 60))
-    assert "atlas-baseline:clamp.py:" in script
-    assert "atlas-sweep:0:" in script and "atlas-sweep:1:" in script
-    assert script.count("timeout -k 2 60") == 3  # baseline plus two runs
-    assert script.count("atlas-privilege-drop failed") == 3  # every run is guarded
-    assert script.count(MUTATION_SCRIPT[:40]) == 2  # one edit per spec
-    assert "drop-operand 2" in script  # the operand rides the edit argv
-    assert script.count("rm -rf") >= 3  # the copies die after their runs
+    baseline = sweep_baseline_script(staged, group, ToolLimits(16 * 1024, 60))
+    assert "atlas-baseline:clamp.py:" in baseline
+    assert "atlas-sweep" not in baseline  # the mutants live in their own chunks
+    assert baseline.count("timeout -k 2 60") == 1  # the baseline run alone
+    assert baseline.count("atlas-privilege-drop failed") == 1  # the run is guarded
+    assert baseline.count("gitdir:") == 1  # one copy build, one work tree
+    assert "rm -rf" in baseline  # the copy dies after its run
 
-    # The sweep's copies are work trees of the staged repository (the
-    # validation run's blocker: the anchor's repository test shelled
-    # `git archive` in a copy without a `.git` and every mutant read
-    # "baseline did not pass"): every copy build echoes the gitdir file
-    # into the copy, one per copy build -- the baseline's and each
-    # mutant's.
-    assert script.count("gitdir:") == 3
+    spec = sweep_spec_script(
+        staged,
+        group,
+        SweepSpec("clamp.py", 2, "drop-operand", 2),
+        ToolLimits(16 * 1024, 60),
+    )
+    assert "atlas-sweep:0:" in spec
+    assert "atlas-baseline" not in spec  # the baseline is its own chunk
+    assert spec.count("timeout -k 2 60") == 1  # the mutated run alone
+    assert spec.count("timeout -k 2 30") == 1  # the edit's own clock
+    assert spec.count("atlas-privilege-drop failed") == 1  # the run is guarded
+    assert spec.count(MUTATION_SCRIPT[:40]) == 1  # one edit, this spec's
+    assert "drop-operand 2" in spec  # the operand rides the edit argv
+    assert spec.count("gitdir:") == 1  # one copy build, one work tree
+    assert "rm -rf" in spec  # the copy dies after its run
 
 
 def test_added_lines_counts_a_line_whose_content_starts_with_plus():
@@ -3267,6 +3266,30 @@ CALC_SWEEP_DIFF = """diff --git a/calc.py b/calc.py
 +++ b/calc.py
 @@ -1,2 +1,4 @@
  def total(xs):
++    if not xs:
++        return 0
+     return sum(xs)
+"""
+
+# Two added guards, so the plan carries a multi-spec group: the chunked
+# sweep's pins need more than one mutant per group to tell a lost chunk
+# from a lost group. The staged head tree carries both guards, so the
+# plan's mutations aim at real lines.
+TWO_GUARD_CALC = (
+    b"def total(xs):\n"
+    b"    if xs is None:\n"
+    b"        return 0\n"
+    b"    if not xs:\n"
+    b"        return 0\n"
+    b"    return sum(xs)\n"
+)
+CALC_TWO_GUARD_DIFF = """diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,6 @@
+ def total(xs):
++    if xs is None:
++        return 0
 +    if not xs:
 +        return 0
      return sum(xs)
@@ -3667,7 +3690,7 @@ def test_the_sweep_without_a_staged_pytest_is_inconclusive_by_name(tmp_path):
     assert run_tests.status is Status.UNAVAILABLE
 
 
-def _sweep_sprites(answer):
+def _sweep_sprites(baseline_answer, spec_answer=None, spec_rule=None):
     return FakeSprites(
         rules=(
             ReplyRule(
@@ -3685,34 +3708,29 @@ def _sweep_sprites(answer):
                 ),
             ),
             ReplyRule("atlas-collect", lambda _script: "atlas-collect:0:\n"),
-            # Before __ATLAS_RUN__: the sweep script frames runs too, and
-            # its own baseline/sweep tags identify it.
-            ReplyRule("atlas-baseline", lambda _script: answer),
-            ReplyRule(
-                "__ATLAS_RUN__",
-                lambda _script: staged() + framed(0, b"1 passed in 0.01s\n"),
-            ),
+            # The sweep runs one exec per chunk: the baseline chunk's
+            # script carries the atlas-baseline tag, a mutant chunk's
+            # carries the atlas-sweep tag; each answers its own tag line.
+            ReplyRule("atlas-baseline", lambda _script: baseline_answer),
+            spec_rule or ReplyRule("atlas-sweep", lambda _script: spec_answer),
         )
     )
 
 
 def test_the_sweep_group_budget_is_clamped_to_what_is_left(tmp_path):
-    """The between-groups check bounded the whole pass but not one group's
-    own exec: a 24-spec group's budget could run ~40 minutes against a
-    300-second sweep. Each group's exec budget is now clamped to the wall
-    the pass has left, and a group the remainder cannot even start is
-    reported inconclusive -- named -- instead of exec'd into its own
-    clock."""
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\natlas-sweep:0:0:\n")
+    """The between-groups check bounded the whole pass but not one chunk's
+    own exec: a chunk's budget is bounded at its own floor, and a chunk
+    the remainder cannot even start is reported inconclusive -- named --
+    instead of exec'd into its own clock."""
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
     results = []
 
     def body(bridge):
-        floor = SWEEP_RUN_BOUND_S + KILL_AFTER_S + EXEC_SLACK_S
         results.append(
             bridge.sweep(
                 bridge.sweep_plan(CALC_SWEEP_DIFF),
                 clock=FakeClock(),
-                budget_s=floor - 1,
+                budget_s=SWEEP_BASELINE_CHUNK_BUDGET_S - 1,
             )
         )
         return "done"
@@ -3733,15 +3751,16 @@ def test_the_sweep_group_budget_is_clamped_to_what_is_left(tmp_path):
     (verdicts,) = results
     assert verdicts
     assert all(v.outcome == "inconclusive" for v in verdicts)
-    assert all("could not fit this group's runs" in v.note for v in verdicts)
+    assert all("could not fit this group's baseline run" in v.note for v in verdicts)
     assert not any(c[0] == "exec" and "atlas-sweep" in c[2] for c in sprites.calls)
 
 
 def test_the_sweep_runs_when_the_budget_fits_and_is_memoized(tmp_path):
-    """A group the budget fits runs and reports its verdict; a second
-    sweep of the same specs -- the retry attempt's -- reads the cached
-    verdicts and dispatches no new exec."""
-    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\natlas-sweep:0:0:\n")
+    """A group the budget fits runs -- one baseline chunk, one chunk per
+    mutant -- and reports its verdicts; a second sweep of the same specs
+    -- the retry attempt's -- reads the cached verdicts and dispatches no
+    new exec."""
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
     results = []
 
     def body(bridge):
@@ -3769,29 +3788,157 @@ def test_the_sweep_runs_when_the_budget_fits_and_is_memoized(tmp_path):
     first, second = results
     assert first[0].outcome == "survived"
     assert second == first
-    sweep_execs = [
+    baseline_execs = [
         c for c in sprites.calls if c[0] == "exec" and "atlas-baseline" in c[2]
     ]
-    assert len(sweep_execs) == 1
+    spec_execs = [c for c in sprites.calls if c[0] == "exec" and "atlas-sweep" in c[2]]
+    assert len(baseline_execs) == 1
+    assert len(spec_execs) == 1
+
+
+class SilentFirstAttemptRule:
+    """A mutant chunk's exec whose stream ends without its exit marker on
+    the first attempt -- the error text the #958 live runs recorded --
+    and answers the tag when the chunk is retried."""
+
+    match = "atlas-sweep"
+    calls = 0
+
+    def handler(self, script, _stdin):
+        self.calls += 1
+        if self.calls == 1:
+            raise StreamTimeoutError(
+                "exec / mutant sweep: output stopped before the exit "
+                "marker after 308 byte(s) (frames 0x01:2) ... "
+                "(response incomplete after 308 byte(s))",
+                received=b"atlas-baseline:calc.py:0:",
+                first_byte=False,
+            )
+        return "atlas-sweep:0:0:\n", 0
+
+
+def test_a_silent_sweep_chunk_is_retried_once_and_the_other_mutants_still_run(
+    tmp_path,
+):
+    """The #958 shape, reproduced with a fake exec that goes silent after
+    the baseline output: the chunk's exec stream ends without its exit
+    marker -- the error the live runs recorded -- and the one-exec sweep
+    lost the whole group and every later group with it. The chunked
+    sweep retries the silent chunk once (the issue's own suggestion),
+    the retry answers, and the mutant's verdict comes from that retry
+    while the group's other mutants' chunks still run and still deliver
+    their verdicts."""
+    rule = SilentFirstAttemptRule()
+    sprites = _sweep_sprites(
+        "atlas-baseline:calc.py:0:\n",
+        spec_rule=rule,
+    )
+    results = []
+
+    def body(bridge):
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-retry",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (verdicts,) = results
+    assert len(verdicts) == 3
+    assert all(v.outcome == "survived" for v in verdicts)
+    assert rule.calls == 4  # the silent chunk ran twice; its peers once each
+
+
+class AlwaysSilentForOneSpecRule:
+    """A mutant chunk whose exec goes silent on every attempt -- the
+    command hangs, the marker never comes -- identified by the edit argv
+    its script carries; every other chunk answers."""
+
+    match = "atlas-sweep"
+    silent_calls = 0
+
+    def handler(self, script, _stdin):
+        if "calc.py 4 negate-condition" in script:
+            self.silent_calls += 1
+            raise StreamTimeoutError(
+                "exec / mutant sweep: output stopped before the exit "
+                "marker after 308 byte(s) (frames 0x01:2) ...",
+                received=b"atlas-baseline:calc.py:0:",
+                first_byte=False,
+            )
+        return "atlas-sweep:0:0:\n", 0
+
+
+def test_a_chunk_that_fails_twice_names_its_mutant_and_the_rest_still_run(tmp_path):
+    """A chunk whose exec goes silent on both attempts costs its mutant
+    one named inconclusive verdict, and the group's other mutants' chunks
+    still run and still deliver their verdicts -- the one-exec sweep's
+    failure lost every verdict in the plan (the #958 live shape), the
+    chunks lose one."""
+    silent = AlwaysSilentForOneSpecRule()
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
+    results = []
+
+    def body(bridge):
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-named-loss",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (verdicts,) = results
+    assert len(verdicts) == 3
+    lost = next(v for v in verdicts if v.spec.line == 4)
+    assert lost.outcome == "inconclusive"
+    assert "gave no verdict" in lost.note
+    assert all(v.outcome == "survived" for v in verdicts if v.spec.line != 4)
+    assert silent.silent_calls == 2  # the silent chunk was retried once
 
 
 def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
-    """PR code runs during the sweep's exec, whatever the exec's outcome:
-    the suspect flag is set before the exec, so an exec that raises -- a
-    lost connection mid-exec -- still leaves the bridge suspect, and the
-    next runner-side read re-stages from the controller-held tarballs
-    instead of serving what the failed exec's mutants left behind. Before
-    this fix the flag was set only after the exec returned, and the
-    lens-loop's degradation then carried the lens on a possibly rewritten
-    tree."""
+    """PR code runs during the sweep's execs, whatever their outcome:
+    the suspect flag is set before the first exec, so an exec that
+    raises -- a lost connection mid-chunk -- still leaves the bridge
+    suspect, and the next runner-side read re-stages from the
+    controller-held tarballs instead of serving what the failed chunk's
+    mutants left behind. The failed chunk is retried once -- both
+    attempts die here -- and the group is then inconclusive, named,
+    instead of the raise the one-exec sweep used to propagate (the
+    retry's second attempt is pinned by the rule's own call count)."""
     import atlas_reviewer.bridge as bridge_module
 
     class ExplodingRule:
         match = "atlas-baseline"
+        calls = 0
 
         def handler(self, script, _stdin):
+            self.calls += 1
             raise bridge_module.BoundaryError("the sweep's exec died mid-run")
 
+    exploding = ExplodingRule()
     sprites = FakeSprites(
         rules=(
             ReplyRule(
@@ -3809,7 +3956,7 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
                 ),
             ),
             ReplyRule("atlas-collect", lambda _script: "atlas-collect:0:\n"),
-            ExplodingRule(),
+            exploding,
             ExecRule(
                 "__ATLAS_BRIDGE__",
                 "__ATLAS_BRIDGE__ 0 0 9 0 0\n",
@@ -3825,11 +3972,18 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
     results = []
 
     def body(bridge):
-        try:
+        results.append(
             bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=FakeClock())
-        except BoundaryError:
-            pass
+        )
         assert bridge._suspect is True
+        baseline_launches = [
+            c
+            for c in sprites.calls
+            if c[0] == "exec"
+            and "atlas-detach-launch" in c[2]
+            and "atlas-baseline" in c[2]
+        ]
+        assert len(baseline_launches) == 2  # the failed chunk was retried once
         # The count starts at the read: the bridge may legitimately have
         # re-staged before the exec too, since the staging's collection
         # probe runs PR code and starts the bridge suspect.
@@ -3853,7 +4007,10 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
         pytest_candidates=(PYENV_PYTHON,),
     )
     assert report.status is RunnerStatus.COMPLETED, report.note
-    assert results[0].status is Status.OK
+    (verdicts,) = results[:1]
+    assert all(v.outcome == "inconclusive" for v in verdicts)
+    assert all("gave no verdict" in v.note for v in verdicts)
+    assert results[1].status is Status.OK
 
 
 def test_a_failed_run_exec_still_marks_the_bridge_suspect(tmp_path):
@@ -4730,13 +4887,23 @@ def test_every_guarded_script_declares_the_copy_a_safe_directory():
             "h" * 40,
             TrustedPython(SYSTEM_PYTHON, "3.12.3"),
         ),
-        "sweep": sweep_script(
+        "sweep baseline": sweep_baseline_script(
             staged,
             SweepGroup(
                 "calc.py",
                 ("test_calc.py",),
                 (SweepSpec("calc.py", 2, "negate-condition"),),
             ),
+            ToolLimits(16 * 1024, 60),
+        ),
+        "sweep spec": sweep_spec_script(
+            staged,
+            SweepGroup(
+                "calc.py",
+                ("test_calc.py",),
+                (SweepSpec("calc.py", 2, "negate-condition"),),
+            ),
+            SweepSpec("calc.py", 2, "negate-condition"),
             ToolLimits(16 * 1024, 60),
         ),
     }
@@ -4806,18 +4973,21 @@ def test_the_sweep_spends_its_wall_on_the_best_ranked_groups_first(tmp_path):
     a later module, came back inconclusive named. The groups now run in
     the plan's own rank order -- a group's place is its best spec's
     place -- so a slow low-ranked module cannot starve the spec the plan
-    put first. The clock the first group's exec advances is the fake
-    clock the loop reads between groups."""
+    put first. The clock the low-ranked group's baseline chunk advances is
+    the fake clock the loop reads between chunks."""
     clock = FakeClock()
     budget = SWEEP_BUDGET_S
 
-    def answer(script):
+    def baseline_answer(script):
         module = "aa_slow" if "aa_slow.py" in script else "zz_auth"
-        if "aa_slow" in module:
-            # The low-ranked module's scoped runs are slow: its group's
-            # exec consumes more than the pass's whole wall.
+        if module == "aa_slow":
+            # The low-ranked module's baseline chunk is slow: its exec
+            # consumes more than the pass's whole wall.
             clock.advance(budget + 1.0)
-        return f"atlas-baseline:{module}.py:0:\natlas-sweep:0:0:\n"
+        return f"atlas-baseline:{module}.py:0:\n"
+
+    def spec_answer(script):
+        return "atlas-sweep:0:0:\n"
 
     sprites = FakeSprites(
         rules=(
@@ -4836,11 +5006,8 @@ def test_the_sweep_spends_its_wall_on_the_best_ranked_groups_first(tmp_path):
                 ),
             ),
             ReplyRule("atlas-collect", lambda _script: "atlas-collect:0:\n"),
-            ReplyRule("atlas-baseline", answer),
-            ReplyRule(
-                "__ATLAS_RUN__",
-                lambda _script: staged() + framed(0, b"1 passed in 0.01s\n"),
-            ),
+            ReplyRule("atlas-baseline", baseline_answer),
+            ReplyRule("atlas-sweep", spec_answer),
         )
     )
     results = []
