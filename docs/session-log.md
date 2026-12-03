@@ -705,9 +705,6 @@ The grounding block's own text said a hit is evidence for the lens that owns its
 
 ## 2026-12-03 — the scoping rewrite stops handing the tool deleted paths, and keeps the repo's exclusions authoritative (D111, fix round 1)
 
-## 2026-12-03 — the scoping rewrite stops handing the tool deleted paths, and keeps the repo's exclusions authoritative (D111, fix round 1)
-
-
 The round-1 review's two Majors, both in the rewrite. The diff's changed paths include deletions — a deletion's `diff --git` names its old side — so a PR deleting any `.py` file turned the scoped `ruff check` red with an E902 I/O error for the missing file: a hit that is the deletion itself, labelled as the change's lint. The rewrite now takes an `exists` predicate (the bridge's `head_files`, the head tree the commands run in) and drops a path it rejects; a diff of only deletions leaves the tool nothing to check, named as such. And ruff lints a file passed on the command line even when the repo's own `exclude` names it, unless `--force-exclude` is set, so touching a vendored or generated path the repo deliberately excludes would have surfaced exactly the noise the repo silenced — the rewritten command now carries `--force-exclude`, not doubled when the workflow already has it. Each fix's mutant run and killed.
 
 ## 2026-12-03 — the scoped run relativizes to the step's working directory, bounds its file list, and marks cwd-relative hits (D111, fix round 2)
@@ -729,7 +726,6 @@ The reviewer's round-4 advisories on the rebased head. A workflow whose own whol
 ## 2026-12-03 — the routed block's clean run ends at its exit line, and the owners sentence names a delivery that happened (D112, fix round 1)
 
 The round-1 review's Major: the per-lens rendering refactor dropped the old renderer's clean-run early return, so a family's clean run appended its passing output — pytest's pass summary — or a "(no output captured)" note to the exit line, spending the block's evidence budget on output that says nothing and contradicting the README's "each clean run's exit". The early return is restored. The review's Minor: the owners sentence was keyed on the families the lens owns, not on the families whose tails exist to hand anyone, so over an all-clean run it claimed a delivery that did not happen; it now appears exactly when some family the lens does not own failed with output. The skill's pass-along-to-the-nearest-lens clause stays unported (the issue gives non-owners exit lines only) and is the PR's suggestion. Each fix's mutant run and killed.
-
 
 ## 2026-12-03 — an orphan family's tail is passed along to the lens nearest it, and the owners sentence's delivery is checked against the review's selection (D112, fix round 2)
 
