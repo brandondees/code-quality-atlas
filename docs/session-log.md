@@ -7519,3 +7519,15 @@ line. The retry schedules' own records carry the evidence beside their
 attempt counts, and the service log's cap moves to 64 MiB a file, one
 current plus one rotated. The exec retry itself and the service-side
 relay of the child's failures are the following slices.
+
+## 2026-12-03 — the evidence slice's fix round
+
+The protocol review's advisory on the evidence slice: the request-id
+header's value reached error text, events and stderr whole, so a hostile
+or misbehaving proxy's oversized header landed verbatim in user-facing
+text. `_request_id` now caps the value at the adapter before anything
+sees it, pinned by a test that sends a oversized header and asserts the
+capped value on the error and its absence from the message. The D106
+entry also records the not-found wording change this slice made
+(`Sprites 404 for …` to `Sprites HTTP 404 for …; request id …`) —
+nothing in the tree matched on the old string, and the entry now says so.

@@ -66,6 +66,11 @@ EXEC_STDIN_MAX_BYTES = 10 * 1024 * 1024
 # goes on the error and into the failure telemetry, so an incident can be
 # found in the provider's logs without guessing which response it was.
 REQUEST_ID_HEADERS = ("fly-request-id", "x-request-id", "request-id")
+# A hostile or misbehaving proxy can send an oversized header; the id is
+# capped at this length before it lands in an error's text, an event, or
+# a stderr line. Generous against any real request id, bounded against a
+# hostile one.
+REQUEST_ID_MAX_CHARS = 128
 
 
 @dataclass(frozen=True)
@@ -129,11 +134,13 @@ def parse_retry_after(value: str | None) -> float | None:
 
 def _request_id(resp: HttpResponse) -> str:
     """The first request-id header the response carries, or the empty
-    string when it names none."""
+    string when it names none, capped at `REQUEST_ID_MAX_CHARS` -- a
+    hostile proxy's oversized header does not reach an error's text, an
+    event, or a stderr line whole."""
     for name in REQUEST_ID_HEADERS:
         found = resp.header(name)
         if found:
-            return found
+            return found[:REQUEST_ID_MAX_CHARS]
     return ""
 
 

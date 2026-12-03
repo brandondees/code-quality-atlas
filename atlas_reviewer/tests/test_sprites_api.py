@@ -18,7 +18,12 @@ from atlas_reviewer.ports import (
     RefusedError,
 )
 from atlas_reviewer.runner import DENY_ALL
-from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES, SpritesClient, exec_request
+from atlas_reviewer.sprites_api import (
+    EXEC_STDIN_MAX_BYTES,
+    REQUEST_ID_MAX_CHARS,
+    SpritesClient,
+    exec_request,
+)
 
 from .helpers import SOURCE_TARBALL, Recorder, fake_token, ok
 
@@ -124,6 +129,19 @@ def test_a_response_without_a_request_id_header_leaves_it_empty():
     assert caught.value.request_id == ""
     assert caught.value.http_status == 503
     assert caught.value.endpoint == f"POST {API_S}/v1/sprites"
+
+
+def test_an_oversized_request_id_header_is_capped_not_echoed_whole():
+    """A hostile proxy's oversized header does not land verbatim in the
+    error's text, an event, or a stderr line."""
+    hostile = "x" * 500
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(
+            Recorder(ok(status=503, headers={"fly-request-id": hostile})), "t"
+        ).create(NAME)
+    assert caught.value.request_id == "x" * REQUEST_ID_MAX_CHARS
+    assert hostile not in str(caught.value)
+    assert hostile not in caught.value.request_id
 
 
 def test_a_refusal_and_a_missing_resource_carry_the_evidence_too():
