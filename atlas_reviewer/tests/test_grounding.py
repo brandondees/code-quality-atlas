@@ -1116,6 +1116,7 @@ def test_a_fallback_command_that_never_ran_keeps_its_own_not_run_note():
     assert all(result.note == "the exec failed: lost runner" for result in not_run)
     text = grounding_evidence(
         GroundingOutcome(plan, results),
+        lens="checking-idioms-and-consistency",
         changed={long_name, "a.py"},
         nonce="f00dfeed",
     )
@@ -1167,6 +1168,7 @@ def test_a_cd_after_the_check_segment_is_not_the_checks_directory():
     )
     text = grounding_evidence(
         outcome,
+        lens="checking-idioms-and-consistency",
         changed={"docs/a.py"},
         nonce="f00dfeed",
     )
@@ -1176,6 +1178,7 @@ def test_a_cd_after_the_check_segment_is_not_the_checks_directory():
             GroundingPlan((command,)),
             (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
         ),
+        lens="checking-idioms-and-consistency",
         changed={"a.py"},
         nonce="f00dfeed",
     )
@@ -1195,6 +1198,7 @@ def test_a_tree_run_under_accumulated_directories_marks_its_hits():
     )
     text = grounding_evidence(
         outcome,
+        lens="checking-idioms-and-consistency",
         changed={"pkg/sub/a.py"},
         nonce="f00dfeed",
     )
