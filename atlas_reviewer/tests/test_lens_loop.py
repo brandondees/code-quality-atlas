@@ -2916,7 +2916,14 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
             "has been exercised"
         ),
         "a gap, and the reply is where the gap is named",
-        "name each unexercised construct in the reply's findings",
+        (
+            "A gap finding's class is fixed, not the model's to guess: the "
+            "unpinned-guard shape, valence defect, attribution introduced, "
+            "severity minor"
+        ),
+        "ground the claim by reading the change's test files at head",
+        "one finding per unexercised construct",
+        "then one finding names all of them",
         "the evidence needed to decide",
         "a construct you exercised and found correct is no finding",
     ):
