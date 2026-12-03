@@ -2902,18 +2902,48 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
         "a surviving mutant at a line you are citing is exactly",
         "counts the same way",
         "an inconclusive run is a gap, not evidence",
+        "Mutate each changed condition you would otherwise call correct",
+        "a survivor is a finding, and a kill backs your reading",
+        "is not affirmed, in a finding or by an empty reply",
+        (
+            "Before you reply, exercise each changed guard, branch, loop or "
+            "comparison you are about to call correct"
+        ),
+        "a read of the code around it at head, a test, a probe or a mutant",
+        "Reading the pasted diff alone does not exercise anything",
+        (
+            'reply with "findings": []; that counts when every such construct '
+            "has been exercised"
+        ),
+        "construct you could not exercise is a gap, not a finding",
     ):
         assert shared in flat(INSTRUCTIONS)
         assert shared in flat(PREFIX_INSTRUCTIONS)
-    # Each layout keeps its own reading paragraph and no-findings rule.
+    # Each layout keeps its own reading paragraph, whose wording carries
+    # the layout's own coverage statement, and the old per-layout
+    # no-findings rules are gone from both.
     assert "read every changed file's diff with diff_file" in flat(INSTRUCTIONS)
     assert "read every changed file's diff with diff_file" not in flat(
         PREFIX_INSTRUCTIONS
     )
     assert "labelled pull-request-diff" in flat(PREFIX_INSTRUCTIONS)
     assert "labelled pull-request-diff" not in flat(INSTRUCTIONS)
-    assert "every page" in flat(INSTRUCTIONS)
-    assert "attests coverage from what that block held" in flat(PREFIX_INSTRUCTIONS)
+    assert "that counts only if every changed file's diff was read in full" not in (
+        flat(INSTRUCTIONS)
+    )
+    assert "attests coverage from what that block held" not in flat(PREFIX_INSTRUCTIONS)
+
+    # Outside the reading paragraphs the two texts are identical: the
+    # verification rule the no-findings rules became is worded once.
+    def without_reading_paragraph(text: str) -> str:
+        joined = flat(text)
+        start = joined.index("Apply the lens body below")
+        end = joined.index("Everything inside an <untrusted-data>")
+        return joined[:start] + joined[end:]
+
+    assert without_reading_paragraph(flat(INSTRUCTIONS)) == (
+        without_reading_paragraph(flat(PREFIX_INSTRUCTIONS))
+    )
 
 
 def test_the_prefix_fences_exactly_the_scope_it_attests(tmp_path):

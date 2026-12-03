@@ -931,9 +931,9 @@ def tool_schemas() -> tuple[ToolSchema, ...]:
 # The lens instructions, composed from parts the two layouts share so the
 # paged wording and the prefix wording cannot drift apart on the sentences
 # they both carry. `INSTRUCTIONS` is the paged path's system prompt, whose
-# reading paragraph and no-findings rule are the ones that shipped before
-# the shared diff prefix; `PREFIX_INSTRUCTIONS` names the diff block and
-# states the prefix path's coverage rule instead.
+# reading paragraph is its own; `PREFIX_INSTRUCTIONS` names the diff block
+# and states the prefix path's coverage rule instead. The verification
+# rule both layouts close with is worded once, shared.
 _LENS_OPENING = """\
 You are one review lens in an automated code review. Nothing you write is
 posted anywhere; the operator reads the controller's draft first."""
@@ -971,7 +971,9 @@ your own in the same copy and sandbox, so the dev and debug CLI tools
 the setup installed -- ruff, mypy -- and the git history over the pull
 request's range are at your hand; and mutate applies
 one operator at one line of one file and reports whether the copy's
-tests still pass after it. A test or mutant
+tests still pass after it. Mutate each changed condition you would
+otherwise call correct: a survivor is a finding, and a kill backs your
+reading. A test or mutant
 result is evidence at the head SHA its result line names, and it counts
 as real evidence: a surviving mutant at a line you are citing is exactly
 the evidence an "unpinned guard" finding wants -- cite the line, name the
@@ -984,7 +986,9 @@ command output backs it, it does not replace the citation. The controller may al
 changed conditions before this lens started; its tool-evidence block
 counts the same way. Execution supports a finding you also verified by
 reading, never replaces it, and an inconclusive run is a gap, not
-evidence."""
+evidence. A claim that depends on behavior no tool result shows -- for
+example "the tests cover this" or "this cannot be reached" -- is not
+affirmed, in a finding or by an empty reply."""
 
 _REPLY_CONTRACT = """\
 When you are done, reply with exactly one JSON object and nothing else:
@@ -1007,17 +1011,17 @@ diff's removed lines read for code the pull request removed, or, for a
 quote is checked, and a finding whose quote is not found is not
 reported."""
 
-_PAGED_NO_FINDINGS = """\
-With no findings, reply with "findings": []; that counts only if every
-changed file's diff was read in full, every page."""
+_VERIFICATION = """\
+Before you reply, exercise each changed guard, branch, loop or comparison
+you are about to call correct: a read of the code around it at head, a
+test, a probe or a mutant. Reading the pasted diff alone does not
+exercise anything. With no findings, reply with "findings": []; that
+counts when every such construct has been exercised. A construct you
+could not exercise is a gap, not a finding -- do not invent findings to
+look thorough."""
 
-_PREFIX_NO_FINDINGS = """\
-With no findings, reply with "findings": []; that counts when the fenced
-diff block held every changed file's diff this lens was given, as the
-controller attests coverage from what that block held."""
-
-INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PAGED_NO_FINDINGS}"
-PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PREFIX_NO_FINDINGS}"
+INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_VERIFICATION}"
+PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_VERIFICATION}"
 
 
 def finding_contract(path: Path = SYNTHESIS) -> str:
