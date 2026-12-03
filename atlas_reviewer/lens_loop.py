@@ -932,8 +932,11 @@ def tool_schemas() -> tuple[ToolSchema, ...]:
 # paged wording and the prefix wording cannot drift apart on the sentences
 # they both carry. `INSTRUCTIONS` is the paged path's system prompt, whose
 # reading paragraph is its own; `PREFIX_INSTRUCTIONS` names the diff block
-# and states the prefix path's coverage rule instead. The verification
-# rule both layouts close with is worded once, shared.
+# and states the prefix path's coverage rule instead. Each layout closes
+# with its own no-findings sentence, and neither grants a clean exit for
+# having read the diff: the Claude Code procedure the service is at parity
+# with has no stop rule, so the loop's coverage machinery, not the prompt,
+# decides when an empty reply is clean.
 _LENS_OPENING = """\
 You are one review lens in an automated code review. Nothing you write is
 posted anywhere; the operator reads the controller's draft first."""
@@ -971,9 +974,7 @@ your own in the same copy and sandbox, so the dev and debug CLI tools
 the setup installed -- ruff, mypy -- and the git history over the pull
 request's range are at your hand; and mutate applies
 one operator at one line of one file and reports whether the copy's
-tests still pass after it. Mutate each changed condition you would
-otherwise call correct: a survivor is a finding, and a kill backs your
-reading. A test or mutant
+tests still pass after it. A test or mutant
 result is evidence at the head SHA its result line names, and it counts
 as real evidence: a surviving mutant at a line you are citing is exactly
 the evidence an "unpinned guard" finding wants -- cite the line, name the
@@ -986,9 +987,28 @@ command output backs it, it does not replace the citation. The controller may al
 changed conditions before this lens started; its tool-evidence block
 counts the same way. Execution supports a finding you also verified by
 reading, never replaces it, and an inconclusive run is a gap, not
-evidence. A claim that depends on behavior no tool result shows -- for
-example "the tests cover this" or "this cannot be reached" -- is not
-affirmed, in a finding or by an empty reply."""
+evidence. Hold a falsifiable claim you could not execute as provisional,
+not affirmed. Some claims a review can rest on are about behavior no
+static read of the diff can observe: deploy-time behavior (a migration
+"auto-applies, no drift"), a numeric bound holding at real scale (a
+concurrency cap sized by a formula, a cache bounded by a per-item byte
+estimate), or a tool result ("type-checks clean, 0 errors", "confirmed
+dead code"). When such a claim is load-bearing -- the change is only
+safe if it is true -- and this lens did not itself run, reproduce or
+measure it, do not state it as fact, in a finding or by an empty reply.
+Sweep a confirmed defect's shape before closing it. When you confirm a
+defect with a nameable, reusable shape -- a specific construct, not
+merely "this line is wrong" (a rate-limit record call reachable only on
+one branch, an auth header re-sent across a redirect, a shell pipeline
+without pipefail, a response path missing a header its siblings set) --
+search the repository for that same construct before you report the
+finding: a targeted grep over the whole tree, not only the files the
+diff touches; bash is the tool for it. List every other hit under the
+finding's siblings, each held to the quote-the-line gate, and state the
+pattern and the scope the sweep covered, so a sweep that ran over only
+part of the tree reads as partial rather than complete. Siblings
+outside the diff are pre-existing, and a shape that cannot be searched
+for reliably is not presented as swept clean."""
 
 _REPLY_CONTRACT = """\
 When you are done, reply with exactly one JSON object and nothing else:
@@ -1011,26 +1031,14 @@ diff's removed lines read for code the pull request removed, or, for a
 quote is checked, and a finding whose quote is not found is not
 reported."""
 
-_VERIFICATION = """\
-Before you reply, exercise each changed guard, branch, loop or comparison
-you are about to call correct: a read of the code around it at head, a
-test, a probe or a mutant. Reading the diff alone does not exercise
-anything. With no findings, reply with "findings": []; that counts when
-every such construct has been exercised. A construct you could not
-exercise is a gap, and the reply is where the gap is named. A gap
-finding's class is fixed, not the model's to guess: the unpinned-guard
-shape, valence defect, attribution introduced, severity minor. Cite the
-construct's line, and ground the claim by reading the change's test
-files at head to say what they fail to pin; put the test, the probe or
-the mutant that would settle it in the finding's fix, which the
-contract reads as the evidence needed to decide. Name one finding per
-unexercised construct, except when nothing could be exercised -- a
-refused tool, for example: then one finding names all of them. Do not
-invent findings to look thorough: a construct you exercised and found
-correct is no finding."""
+_PAGED_NO_FINDINGS = """\
+With no findings, reply with "findings": []."""
 
-INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_VERIFICATION}"
-PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_VERIFICATION}"
+_PREFIX_NO_FINDINGS = """\
+With no findings, reply with "findings": []."""
+
+INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PAGED_NO_FINDINGS}"
+PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PREFIX_NO_FINDINGS}"
 
 
 def finding_contract(path: Path = SYNTHESIS) -> str:
