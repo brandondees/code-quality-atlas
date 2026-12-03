@@ -9,6 +9,7 @@ import ast
 import io
 import json
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ import pytest
 from atlas_reviewer.cli import UsageError
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.repo_config import parse_setup_commands
+from atlas_reviewer.runner import SETUP_FILE_MAX_BYTES
 from atlas_reviewer.toolchain import (
     TOOLCHAIN_DIR,
     SubprocessBake,
@@ -145,7 +147,7 @@ def test_the_venv_is_created_before_the_commands(tmp_path):
     _bake(tmp_path, runner)
     creators = [argv for argv, _cwd in runner.runs if "venv" in argv]
     assert len(creators) == 1
-    assert runner.runs.index((creators[0], runner.runs[0][1])) == 0
+    assert runner.runs[0][0] == creators[0]
 
 
 def test_a_failing_command_fails_the_bake_and_leaves_no_archive(tmp_path):
@@ -361,13 +363,19 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
     """A hung pip build backend must not outlive its bound: the bound
     kills the command's whole process group, the grandchild included."""
     marker = tmp_path / "bake" / "grandchild.pid"
+    grandchild_src = (
+        "import os, pathlib, time\n"
+        "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
+        ".write_text(str(os.getpid()))\n"
+        "while not pathlib.Path(os.environ['BAKE_GRANDCHILD']).exists():\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(120)"
+    )
     spawn_src = (
         "import os, pathlib, subprocess, sys, time\n"
+        f"grandchild_src = {grandchild_src!r}\n"
         "child = subprocess.Popen(\n"
-        "    [sys.executable, '-c',\n"
-        '     "import os, pathlib, time; '
-        "pathlib.Path(os.environ['BAKE_GRANDCHILD'])"
-        '.write_text(str(os.getpid())); time.sleep(120)"],\n'
+        "    [sys.executable, '-c', grandchild_src],\n"
         # The grandchild inherits the command's pipes unless they are
         # redirected: holding them, a direct-child-only kill leaves the
         # runner's reaper blocked on the pipes until the grandchild's own
@@ -376,20 +384,36 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         "    stdout=subprocess.DEVNULL,\n"
         "    stderr=subprocess.DEVNULL,\n"
         ")\n"
+        # The child waits for the descendant's pid marker before its
+        # own long sleep, so the pid is on disk before the child
+        # settles; against startup delays slower than that wait, the
+        # raised bound -- not this ordering -- is the protection.
+        "for _ in range(160):\n"
+        "    if pathlib.Path(os.environ['BAKE_GRANDCHILD']).exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
         "pathlib.Path('child.pid').write_text(str(child.pid))\n"
         "child.wait()\n"
     )
-    commands = (("{python}", "-c", spawn_src),)
-    # The bound must be the spec command's, not the venv scaffolding's:
-    # a plain `python -m venv` (with ensurepip) can take seconds, so the
-    # bound here outlives that and catches the hung command instead.
+    # The command runs the test host's own interpreter directly: the
+    # fake venv step below scaffolds no python, and the pipes whose
+    # inheritance matters here are the command's own.
+    commands = ((sys.executable, "-c", spawn_src),)
+    # The bound is the spec command's alone: the venv scaffolding runs
+    # through a caller-chosen fast command, so real venv-creation timing
+    # on a loaded CI runner cannot fire the bound before the hung command
+    # even exists.
     with pytest.raises(BoundaryError, match="did not finish"):
         bake_toolchain(
             commands,
             FILES,
             tmp_path / "bake",
             sys.executable,
-            SubprocessBake(bound_s=15, env_extra={"BAKE_GRANDCHILD": str(marker)}),
+            SubprocessBake(
+                bound_s=10,
+                env_extra={"BAKE_GRANDCHILD": str(marker)},
+            ),
+            venv_command=(shutil.which("true") or "/usr/bin/true",),
         )
     assert marker.exists(), "the grandchild ran"
     grandchild = int(marker.read_text())
@@ -401,9 +425,6 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
         time.sleep(0.1)
     else:
         pytest.fail("the grandchild outlived the bake's bound")
-
-
-# ------------------------------------------------------------- the command
 
 
 def test_the_bake_command_refuses_a_repeated_declared_file(tmp_path):
@@ -496,3 +517,112 @@ def test_a_relative_workspace_is_resolved_into_the_manifest(tmp_path, monkeypatc
     )
     assert archive.venv_path == str((tmp_path / "bake" / TOOLCHAIN_DIR).resolve())
     assert archive.venv_path.startswith("/")
+
+
+def test_the_declared_files_land_before_the_first_command(tmp_path):
+    """The ordering claim the bake's contract makes: the declared files
+    are in the workspace under their own names before the first command
+    runs, so a relative `-r requirements.txt` resolves there. The fake
+    runner asserts it at command time, not after the bake returns."""
+    _bake(tmp_path, FakeBake(expect_file_at_command="requirements.txt"))
+
+
+def test_an_oversize_declared_file_is_refused(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"\0" * (SETUP_FILE_MAX_BYTES + 1))
+    with pytest.raises(UsageError, match="over the"):
+        _cmd_bake_toolchain(
+            _bake_args(tmp_path, file=[f"requirements.txt={big}"]), _bake_run()
+        )
+
+
+def test_a_malformed_file_spec_is_refused(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    for given in ("noequals", "=path"):
+        with pytest.raises(UsageError, match="NAME=PATH"):
+            _cmd_bake_toolchain(_bake_args(tmp_path, file=[given]), _bake_run())
+
+
+def test_a_malformed_env_spec_is_refused(tmp_path):
+    from atlas_reviewer.cli import _cmd_bake_toolchain
+
+    with pytest.raises(UsageError, match="NAME=VALUE"):
+        _cmd_bake_toolchain(_bake_args(tmp_path, env=["NOEQ"]), _bake_run())
+
+
+def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
+    """The group kill reaches the command's own session; a descendant
+    that called setsid survives it and, holding the inherited pipes,
+    would keep the runner's reaper blocked until it exited -- the bake
+    hanging past its own bound, the property the bounded reaping exists
+    to prevent. The bake must fail closed within its bound, and the test
+    kills its own survivor however its assertions go."""
+    import signal
+
+    marker = tmp_path / "bake" / "survivor.pid"
+    grandchild_src = (
+        "import os, pathlib, time\n"
+        "os.setsid()\n"
+        "pathlib.Path(os.environ['BAKE_SURVIVOR'])"
+        ".write_text(str(os.getpid()))\n"
+        "while not pathlib.Path(os.environ['BAKE_SURVIVOR']).exists():\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(600)"
+    )
+    spawn_src = (
+        "import os, pathlib, subprocess, sys, time\n"
+        f"grandchild_src = {grandchild_src!r}\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', grandchild_src],\n"
+        ")\n"
+        # The child waits for the descendant's pid marker before its
+        # own long sleep, so the pid is on disk before the child
+        # settles; against startup delays slower than that wait, the
+        # raised bound -- not this ordering -- is the protection.
+        "for _ in range(160):\n"
+        "    if pathlib.Path(os.environ['BAKE_SURVIVOR']).exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "pathlib.Path('child.pid').write_text(str(child.pid))\n"
+        "child.wait()\n"
+    )
+    # The command runs the test host's own interpreter directly: the
+    # fake venv step scaffolds no python, and the pipes whose inheritance
+    # matters here are the command's own.
+    commands = ((sys.executable, "-c", spawn_src),)
+    started = time.monotonic()
+    try:
+        with pytest.raises(BoundaryError, match="did not finish"):
+            bake_toolchain(
+                commands,
+                FILES,
+                tmp_path / "bake",
+                sys.executable,
+                SubprocessBake(
+                    bound_s=10,
+                    env_extra={"BAKE_SURVIVOR": str(marker)},
+                ),
+                # The fake venv step keeps the bound a property of the
+                # spec command, not of real venv-creation timing.
+                venv_command=(shutil.which("true") or "/usr/bin/true",),
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 60, f"the bake hung {elapsed:.0f}s past its bound"
+    finally:
+        # The survivor is beyond the group kill's reach; the test kills
+        # it whether the assertions passed or failed. The pid file is
+        # read with a bounded retry -- a mid-write empty read must not
+        # mask the original failure with a ValueError.
+        pid = None
+        for _ in range(40):
+            if marker.exists():
+                text = marker.read_text().strip()
+                if text.isdigit():
+                    pid = int(text)
+                    break
+            time.sleep(0.05)
+        if pid is not None:
+            os.kill(pid, signal.SIGKILL)

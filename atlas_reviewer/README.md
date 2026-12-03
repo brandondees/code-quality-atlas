@@ -1013,11 +1013,15 @@ against the manifest's record: a match continues on the archive; a
 mismatch — a bake from a host whose interpreter lives elsewhere — is a
 mismatched archive, named, which falls back to the per-lens setup phase
 above while egress is still available, or fails the run closed when the
-repo declares none. Anything else — no archive configured, an unreadable
-or over-cap one, an identity that does not match — falls back to the
-per-lens setup phase above, with the reason named; an extract that
-fails, or finishes without its verdicts, fails the run closed and
-destroys the runner, so no half-installed guest carries a review. The
+repo declares none. Anything else splits the way the decision does: no
+archive configured runs today's per-lens setup phase above exactly as
+before, silently; an archive configured against a repo that declares no
+setup spec runs no setup phase at all, and the note names why; and an
+unreadable or over-cap archive, or one whose identity does not match,
+falls back to the per-lens setup phase above with the reason named. An
+extract that fails, or finishes without its verdicts, fails the run
+closed and destroys the runner, so no half-installed guest carries a
+review. The
 archive holds installed dependencies and nothing else: it is
 default-branch-derived content, nothing of any PR reaches the bake, and
 sharing setup across lenses by checkpoint restore stays retired until
