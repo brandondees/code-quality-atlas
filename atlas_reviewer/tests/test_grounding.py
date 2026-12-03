@@ -1520,15 +1520,16 @@ def test_an_orphan_familys_tail_is_passed_to_the_nearest_selected_lens():
 
 def test_an_orphan_tail_reaches_every_selected_lens_when_none_owns_a_family():
     """With no selected lens owning any family there is no near family to be
-    near, so the pass-along goes to the review's lenses -- the tail is still
-    not dropped, and the block says what happened to it."""
+    near, so the pass-along goes to every lens the review selected -- the
+    tail is still not dropped, and the block says so in the degenerate
+    case's own words, not the nearest lens's."""
     outcome = _routed_outcome()
     text = grounding_evidence(
         outcome,
         lens="auditing-documentation-health",
         changed={"calc.py"},
         nonce="f00dfeed",
-        selected=frozenset({"auditing-documentation-health"}),
+        selected=frozenset({"auditing-documentation-health", "made-up-lens"}),
     )
     for tail in (
         "F401 unused import",
@@ -1540,6 +1541,8 @@ def test_an_orphan_tail_reaches_every_selected_lens_when_none_owns_a_family():
         "The lint, test and type families have no owning lens in this "
         "review's selection" in text
     )
+    assert "passed along to every lens selected for this review" in text
+    assert "the lens nearest it" not in text
     assert "never becomes a finding on its own authority" in text
 
 

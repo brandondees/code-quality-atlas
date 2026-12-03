@@ -831,6 +831,35 @@ def _mark_changed(tail: str, changed: frozenset[str] | set[str], cwd: str) -> st
     return "\n".join(marked)
 
 
+def _orphan_sentence(mine: set[str], degenerate: bool) -> str:
+    """The block's sentence for the orphan families this lens carries: the
+    nearest-lens pass-along's wording, or -- when no selected lens owns any
+    family and the tail goes to every lens the review selected -- the
+    degenerate case's own words for that, so each block says what actually
+    happened to the tail it carries."""
+    one = len(mine) == 1
+    names = sorted(mine)
+    listing = names[0] if one else ", ".join(names[:-1]) + " and " + names[-1]
+    if degenerate:
+        return (
+            f"The {listing} famil{'y has' if one else 'ies have'} no "
+            "owning lens in this review's selection, and no selected lens "
+            f"owns any family, so {'its' if one else 'their'} output tail"
+            f"{' is' if one else 's are'} passed along to every lens "
+            "selected for this review -- you -- and a hit in a family no "
+            "selected lens owns never becomes a finding on its own "
+            "authority."
+        )
+    return (
+        f"The {listing} famil{'y has' if one else 'ies have'} no owning "
+        "lens in this review's selection, so "
+        f"{'its' if one else 'their'} output tail"
+        f"{' is' if one else 's are'} passed along to the lens nearest "
+        "it -- you -- and a hit in a family no selected lens owns never "
+        "becomes a finding on its own authority."
+    )
+
+
 def grounding_evidence(
     outcome: GroundingOutcome,
     *,
@@ -896,17 +925,8 @@ def grounding_evidence(
         if lens in takers
     }
     if mine:
-        one = len(mine) == 1
-        names = sorted(mine)
-        listing = names[0] if one else ", ".join(names[:-1]) + " and " + names[-1]
-        lines.append(
-            f"The {listing} famil{'y has' if one else 'ies have'} no owning "
-            "lens in this review's selection, so "
-            f"{'its' if one else 'their'} output tail"
-            f"{' is' if one else 's are'} passed along to the lens nearest "
-            "it -- you -- and a hit in a family no selected lens owns never "
-            "becomes a finding on its own authority."
-        )
+        degenerate = not any(owners & selected for owners in FAMILY_LENSES.values())
+        lines.append(_orphan_sentence(mine, degenerate))
         lines.append("")
     if outcome.failure:
         lines.append(f"The pass itself failed: {outcome.failure}")
