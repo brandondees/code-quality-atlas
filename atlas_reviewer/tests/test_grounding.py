@@ -1203,10 +1203,11 @@ def test_the_rewritten_command_ends_its_options_before_the_file_list():
     )
 
 
-def test_force_exclude_and_the_separator_hold_against_ruff_itself():
-    """The two rewrite guards' semantics against the real ruff the repo
-    pins: the repo's exclude config stays the authority over command-line
-    files, and an option-shaped path is read as the path it is."""
+def test_the_separator_holds_against_ruff_itself():
+    """The separator's semantics against the real ruff the repo pins: an
+    option-shaped path is read as the path it is when it rides behind the
+    end-of-options separator, and as the option it names without it (the
+    exclude semantics are the earlier test's own subject)."""
     import shutil
     import subprocess
     import tempfile
@@ -1216,10 +1217,6 @@ def test_force_exclude_and_the_separator_hold_against_ruff_itself():
     if ruff is None:
         pytest.skip("no ruff binary on PATH (the pinned venv carries it)")
     with tempfile.TemporaryDirectory() as root:
-        Path(root, "pyproject.toml").write_text('[tool.ruff]\nexclude = ["vendored"]\n')
-        vendored = Path(root, "vendored")
-        vendored.mkdir()
-        (vendored / "a.py").write_bytes(b"import os\n")
         (Path(root, "--config=x.py")).write_bytes(b"import sys\n")
         separated = subprocess.run(
             [ruff, "check", "--force-exclude", "--", "--config=x.py"],
@@ -1238,3 +1235,39 @@ def test_force_exclude_and_the_separator_hold_against_ruff_itself():
     assert unseparated.returncode != 0
     assert separated.returncode != 0
     assert "--config=x.py" in separated.stdout
+
+
+def test_a_workflow_that_already_writes_the_separator_keeps_one_and_the_flag_leads():
+    """A workflow whose own whole-tree form already carries the end-of-
+    options separator (`ruff check -- .`) must not grow a second one
+    behind the flag: `ruff check -- --force-exclude a.py` makes ruff read
+    the flag as a path -- an E902 reported as the change's lint, with the
+    repo's exclusions unenforced. The rewritten command carries the flag
+    first and exactly one separator before the files."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - run: ruff check -- .\n"
+            b"      - run: ruff check --force-exclude -- .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert scoped[0].command.command == "ruff check --force-exclude -- a.py"
+    assert scoped[1].command.command == "ruff check --force-exclude -- a.py"
+
+
+def test_a_home_relative_working_directory_runs_the_command_as_written():
+    """A home-relative `cd` target (`cd ~/w`) names a directory the pass
+    cannot place relative to the repository root -- the same
+    unresolvable shape as an absolute path, and previously the same false
+    not-run about changed files that exist. The command runs exactly as
+    its workflow wrote it."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n      - run: cd ~/w && ruff check .\n"
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert [(s.command.command, s.command.scope, s.note) for s in scoped] == [
+        ("cd ~/w && ruff check .", Scope.TREE, "")
+    ]

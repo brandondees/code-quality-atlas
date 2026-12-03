@@ -646,11 +646,15 @@ def _scoped(
         return ScopedCommand(command, Scope.TREE, note=_LIST_BOUND_NOTE)
     tokens = _tokens(parts[index])
     assert tokens is not None
-    rewritten = list(tokens[:-1])
+    # A workflow that already writes the end-of-options separator keeps one:
+    # the separator is stripped from the pre-file tokens and re-placed once,
+    # ahead of the file list -- a second separator behind the flag would
+    # make ruff read the flag itself as a path (an E902 reported as the
+    # change's lint, with the repo's exclusions unenforced).
+    rewritten = [token for token in tokens[:-1] if token != "--"]
     if tool in _FORCE_EXCLUDE_TOOLS and "--force-exclude" not in tokens:
         rewritten.append("--force-exclude")
-    if "--" not in rewritten:
-        rewritten.append("--")
+    rewritten.append("--")
     rewritten.extend(files)
     segment = parts[index]
     lead = segment[: len(segment) - len(segment.lstrip())]
@@ -703,13 +707,13 @@ def _join_cwd(cwd: str, target: str) -> str | None:
 
 def _unresolvable(target: str) -> bool:
     """Whether a `cd` target names a directory the pass cannot resolve to
-    a repo-relative prefix: an absolute path, a parent walk, or an
-    unexpanded workflow expression or shell variable. For these the
-    honest answer is that the directory is unknown -- the command runs
-    exactly as its workflow wrote it rather than being rewritten against
-    a guessed directory, and no changed file is reported as missing from
-    a directory nobody named."""
-    return target.startswith("/") or ".." in target.split("/") or "$" in target
+    a repo-relative prefix: an absolute path, a home-relative path (`~`),
+    a parent walk, or an unexpanded workflow expression or shell variable.
+    For these the honest answer is that the directory is unknown -- the
+    command runs exactly as its workflow wrote it rather than being
+    rewritten against a guessed directory, and no changed file is
+    reported as missing from a directory nobody named."""
+    return target.startswith(("/", "~")) or ".." in target.split("/") or "$" in target
 
 
 def _cwd_of(line: str) -> str:
