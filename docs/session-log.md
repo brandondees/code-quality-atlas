@@ -7616,8 +7616,8 @@ Recorded as D109.
 **Correction (2026-12-03, the PR's fix round).** The paragraph above overclaims
 in its last sentence: a red mode-0 baseline does not mean the drop was not in
 effect. With the drop in effect, a red baseline is also what an ancestor or an
-interpreter uid 65534 cannot reach produces — the search-permission gap issue
-#875 names is one of those ancestors — so both causes stay open, and the live
-run's red baseline alone does not tell which held. It is the live check's to
-distinguish them: the uid the run's own output names where a test prints it,
+interpreter uid 65534 cannot reach produces — the search-permission gap that
+issue #875 names is one of those ancestors — so both causes stay open, and the
+live run's red baseline alone does not tell which held. It is the live check's
+to distinguish them: the uid the run's own output names where a test prints it,
 the widened ancestor chain, and the interpreter's reachability by uid 65534.
