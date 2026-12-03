@@ -4069,6 +4069,133 @@ def test_eval_run_usage_log_names_the_hint_when_a_hint_was_sent(tmp_path, monkey
     assert all(line["reasoning_effort"] is None for line in lines)
 
 
+def test_eval_run_never_writes_the_replayed_reasoning(tmp_path, monkeypatch):
+    """Parity slice 2 (#970): the model's reasoning rides only in memory.
+    A sentinel placed in a response's `reasoning_details` appears in no
+    file the run writes -- the telemetry events, the tool log, the usage
+    log, the draft, the run file and the state directory's ledgers -- and
+    in no line the command prints. The blocks travel only through the
+    next request's assistant message, which goes to the model. Offline:
+    the transport, GitHub and Sprites are fakes; no model key is real and
+    no network call is made."""
+    from contextlib import ExitStack
+
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import MODEL_ID, OpenRouterFake, reply
+
+    sentinel = "atlas-reasoning-sentinel-3f9c"
+    details = [{"id": "rs_1", "format": "unknown", "text": sentinel}]
+
+    def tool_turn(prompt):
+        return reply(
+            {
+                "model": MODEL_ID,
+                "provider": "Google",
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "reasoning_details": details,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "diff_file",
+                                        "arguments": json.dumps(
+                                            {"path": "calc.py", "offset": 0}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt,
+                    "completion_tokens": 5,
+                    "cost": 0.01,
+                    "is_byok": False,
+                },
+            }
+        )
+
+    fake = OpenRouterFake(tool_turn(2_000), tool_turn(4_001))
+    state = tmp_path / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    events = tmp_path / "events.jsonl"
+    tool_log = tmp_path / "tools.jsonl"
+    usage_log = tmp_path / "usage" / "calls.jsonl"
+    run_file = tmp_path / "runs" / "sample-1.json"
+    with ExitStack() as claims:
+        tasks = claims.enter_context(LocalTasks(state / "tasks.sock"))
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "--state-dir",
+                str(state),
+                "eval-run",
+                "--fixture",
+                str(FIXTURE),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--max-calls",
+                "8",
+                "--max-turns",
+                "2",
+                "--reservation-usd",
+                "5.00",
+                "--provider",
+                "openrouter",
+                "--allow-live-inference",
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(run_file),
+                "--events",
+                str(events),
+                "--tool-log",
+                str(tool_log),
+                "--usage-log",
+                str(usage_log),
+            ],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+            out=out,
+            err=err,
+            sprites_factory=lambda _env: LocalSprites(),
+            openrouter_factory=lambda key, limits: OpenRouterProvider(
+                fake, key, limits=limits
+            ),
+        )  # fmt: skip
+    assert code == cli.EXIT_INCOMPLETE, err.getvalue()
+    # The run replayed the reasoning: the second request's assistant
+    # message carried it back to the model.
+    second = json.loads(fake.chat_requests()[1][3])
+    replayed = [
+        m
+        for m in second["messages"]
+        if m["role"] == "assistant" and "reasoning_details" in m
+    ]
+    assert replayed and replayed[0]["reasoning_details"] == details
+    # And it reached nothing written or printed.
+    written = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert (tmp_path / "draft.md") in written
+    assert events.exists() and tool_log.exists() and usage_log.exists()
+    for path in written:
+        assert sentinel not in path.read_text("utf-8", errors="replace"), path
+    assert sentinel not in out.getvalue()
+    assert sentinel not in err.getvalue()
+
+
 def test_eval_run_names_a_response_off_the_route_and_exits_its_code(
     tmp_path, monkeypatch
 ):

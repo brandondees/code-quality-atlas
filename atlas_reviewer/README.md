@@ -1940,8 +1940,14 @@ reasoning effort (`reasoning.effort`, default `medium`), and an explicit
 hint instead -- the unified `reasoning` parameter accepts either `effort`
 or `max_tokens` but not both, per the reasoning-tokens guide cited in
 `openrouter.py` (fetched 2026-12-03) -- and the reservation depends on
-neither. The one-shot path keeps its token hint.
-`cache_control` is sent on every Anthropic-family
+neither. The one-shot path keeps its token hint. The agentic path sends
+no `exclude`, so the response carries the turn's `reasoning_details`
+back, and the tool loop replays them unmodified and in order on that
+turn's assistant message in the next request (the same document's
+"Preserving Reasoning" instruction) -- the reasoning stays in memory
+only, reaching no file, draft, trace or log, and a response without
+`reasoning_details` produces the assistant message the service always
+sent. `cache_control` is sent on every Anthropic-family
 route (`anthropic/...`) even when no row lists it. OpenRouter does not
 advertise the parameter, and a ZDR Bedrock endpoint still honors it.
 Other models keep the intersection. Turning ZDR off does not change
