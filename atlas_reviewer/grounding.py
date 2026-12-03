@@ -799,7 +799,6 @@ def grounding_evidence(
     unparseable workflow, a command the budget never reached, a failed
     pass, and an empty inventory all say so."""
 
-
     lines = [
         "The controller ran the reviewed repo's declared CI tooling before",
         "this lens started: the lint, type and test commands the repo's own",

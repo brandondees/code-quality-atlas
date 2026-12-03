@@ -210,8 +210,8 @@ def test_a_clean_test_run_carries_the_coverage_summary_it_printed():
             GroundingResult(test, exit=0, tail=CLEAN_COV_TAIL),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)" in text
     assert "Name              Stmts   Miss  Cover   Missing" in text
     assert "TOTAL                10      1    90%" in text
 
@@ -231,8 +231,10 @@ def test_a_clean_run_that_printed_no_coverage_summary_reads_clean_alone():
             GroundingResult(test, exit=0, tail="14 passed in 0.02s\n"),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)\n" in text
+    )
     assert "TOTAL" not in text
 
 
@@ -273,8 +275,10 @@ def test_a_many_row_coverage_table_extracts_its_header_and_total():
     the size the repo's own command prints yields no summary and the
     line falls back to `(clean)` (fix round 1: the first cut searched
     only a few rows back and missed every real table)."""
-    text = grounding_evidence(_cov_outcome(_coverage_table(90)), nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    text = grounding_evidence(
+        _cov_outcome(_coverage_table(90)), changed=set(), nonce="f00dfeed"
+    )
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)" in text
     assert "Name              Stmts   Miss  Cover   Missing" in text
     assert "TOTAL" in text
 
@@ -294,7 +298,7 @@ def test_a_huge_coverage_table_is_bounded_and_the_gaps_stay_named():
             GroundingResult(plan.commands[2], exit=0, tail=_coverage_table(400)),
         ),
     )
-    text = grounding_evidence(outcome, nonce="f00dfeed")
+    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
     assert "TOTAL" in text
     assert "[... file rows cut ...]" in text
     named = text.index("not run (the wall budget was spent)")
@@ -314,8 +318,10 @@ def test_a_table_whose_header_names_no_cover_column_prints_no_summary():
         "calc.py              10      1\n"
         "TOTAL                10      1\n"
     )
-    text = grounding_evidence(_cov_outcome(tail), nonce="f00dfeed")
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    text = grounding_evidence(_cov_outcome(tail), changed=set(), nonce="f00dfeed")
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)\n" in text
+    )
     assert "TOTAL" not in text
 
 
@@ -339,7 +345,9 @@ def test_the_summary_is_the_last_table_s_own_not_a_splice_of_two():
         "beta.py              10      1    90%   7\n"
         "TOTAL                10      1    90%\n"
     )
-    text = grounding_evidence(_cov_outcome(first + "\n" + second), nonce="f00dfeed")
+    text = grounding_evidence(
+        _cov_outcome(first + "\n" + second), changed=set(), nonce="f00dfeed"
+    )
     assert "TOTAL                10      1    90%" in text
     assert "alpha.py" not in text
 
@@ -359,9 +367,12 @@ def test_a_total_without_its_own_header_prints_no_summary():
     filler = "\n".join(f"collected {i} files" for i in range(12)) + "\n"
     text = grounding_evidence(
         _cov_outcome(first + filler + "TOTAL                99      0   100%\n"),
+        changed=set(),
         nonce="f00dfeed",
     )
-    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree)\n" in text
+    )
     assert "alpha.py" not in text
 
 
