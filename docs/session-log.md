@@ -7545,3 +7545,20 @@ capped value on the error and its absence from the message. The D106
 entry also records the not-found wording change this slice made
 (`Sprites 404 for …` to `Sprites HTTP 404 for …; request id …`) —
 nothing in the tree matched on the old string, and the entry now says so.
+
+## 2026-12-03 — the relay slice's fix round
+
+The relay read each events file's newest window and anchored on the last
+restarting-`seq` line — and the review's round-1 found the two shapes
+that breaks: a failure-heavy run can push its own span start out of the
+window (its evidence lost silently, exactly when it matters) or leave an
+earlier run's anchor inside it (an earlier attempt's failures relayed a
+second time). The anchor is now the byte offset each events file stood
+at when the child launched — recorded by the parent before the child
+starts, and the relay reads from there, streaming, so the span cannot be
+missed at any run length and nothing before the offset is re-relayed.
+The private `seq`-start helper the window needed is gone with it. The
+round's two unpinned guards — the endpoint-filled filter that keeps
+model- and GitHub-side errors out of the relay, and the newest-events
+cap — are pinned now, and the README says a relayed failure is per-call
+evidence recorded even when a later retry succeeded.
