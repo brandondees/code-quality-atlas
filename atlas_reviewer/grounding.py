@@ -861,7 +861,12 @@ def grounding_evidence(
         "contextualize or dismiss it; a clean run clears nothing.",
         "",
     ]
-    if owned != set(FAMILIES):
+    handed = {
+        result.command.family
+        for result in outcome.results
+        if result.ran and result.exit != 0 and _tail(result.tail, result.stderr_tail)
+    }
+    if handed - owned:
         lines.append(
             "The output tails of the families you do not own went to the "
             "lenses that own them."

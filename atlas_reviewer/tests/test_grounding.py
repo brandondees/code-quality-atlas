@@ -1394,12 +1394,13 @@ def test_a_non_owner_sees_exit_lines_and_the_owners_sentence():
 
 
 def test_the_cap_holds_per_lens_with_a_cut_named():
-    """The per-lens block is capped at the same evidence size, cut from
-    the tail with the repo's own truncation marker, so a lens never reads
-    an uncapped dump however many families it owns."""
+    """Each lens's block is capped at the same evidence size, cut from the
+    tail with the repo's own truncation marker -- owner and non-owner
+    alike -- so no lens reads an uncapped dump however many families it
+    owns."""
     plan = GroundingPlan(
         tuple(
-            GroundingCommand("lint", f"ruff check f{i}.py", "ruff", "ci.yml")
+            GroundingCommand("lint", f"ruff check {'x' * 700}{i}.py", "ruff", "ci.yml")
             for i in range(12)
         )
     )
@@ -1407,10 +1408,70 @@ def test_the_cap_holds_per_lens_with_a_cut_named():
     outcome = GroundingOutcome(
         plan, tuple(GroundingResult(c, exit=1, tail=tail) for c in plan.commands)
     )
+    for lens in ("checking-idioms-and-consistency", "auditing-documentation-health"):
+        text = grounding_evidence(outcome, lens=lens, changed=set(), nonce="f00dfeed")
+        assert "[... truncated by atlas_reviewer ...]" in text
+
+
+def test_an_owned_clean_run_shows_its_exit_only():
+    """A clean run's silence is not evidence: the owning lens's block ends
+    the command at its exit line, whatever passing output the tool printed
+    -- pytest's pass summary would otherwise spend the block's evidence
+    budget on output that says nothing."""
+    plan = grounding_plan(WORKFLOW)
+
+    def run(commands):
+        return tuple(
+            GroundingResult(command, exit=0, tail="All checks passed!\n")
+            for command in commands
+        )
+
+    results = scoped_results(plan.commands, {"calc.py"}, run)
     text = grounding_evidence(
-        outcome,
+        GroundingOutcome(plan, results),
         lens="checking-idioms-and-consistency",
-        changed=set(),
+        changed={"calc.py"},
         nonce="f00dfeed",
     )
-    assert "[... truncated by atlas_reviewer ...]" in text
+    assert (
+        "- ruff check --force-exclude calc.py -- exit 0 "
+        "(clean, ran over the changed files)\n" in text
+    )
+    assert "All checks passed!" not in text
+    assert "no output captured" not in text
+
+
+def test_the_owners_sentence_names_a_delivery_that_happened():
+    """The sentence says the output tails went to the lenses that own them,
+    so it appears exactly when some family the lens does not own actually
+    failed with output -- not over a run where no family's tail exists to
+    hand anyone."""
+    plan = grounding_plan(WORKFLOW)
+
+    def run(commands):
+        return tuple(GroundingResult(command, exit=0) for command in commands)
+
+    results = scoped_results(plan.commands, {"calc.py"}, run)
+    outcome = GroundingOutcome(plan, results)
+    text = grounding_evidence(
+        outcome,
+        lens="auditing-documentation-health",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "went to the lenses that own them" not in text
+    # With a failing family the lens does not own, the sentence is true.
+    failing = GroundingOutcome(
+        plan,
+        tuple(
+            GroundingResult(command, exit=1, tail="x.py:1: oops\n")
+            for command in plan.commands
+        ),
+    )
+    text = grounding_evidence(
+        failing,
+        lens="auditing-documentation-health",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "went to the lenses that own them" in text
