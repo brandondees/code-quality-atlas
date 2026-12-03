@@ -112,7 +112,8 @@ def ci_block(
     together with the gather's own lineage commits and run ids they decide
     the block's citations section, the PR-written citations the evidence
     does not back. None and empty -- a pull whose fields did not parse --
-    cite nothing, and the section says so."""
+    cite nothing from the body, and the section says so; a commit subject
+    can still cite, and is read either way."""
     if config is None:
         config = IngestConfig()
     if collected is None:

@@ -1908,12 +1908,15 @@ that id in the evidence. A lineage commit cited as a commit, the reviewed
 head, the base and a run id the evidence holds are never listed, and with
 nothing to list the section says "None.". An incomplete gather -- a fetch
 failure or an omission -- says the evidence is incomplete instead of
-claiming absence. The section ports the Claude Code routine's
-stale-citation catch (`commands/atlas-review-pr.md`;
-`skills/grounding-review-in-tool-output/SKILL.md`'s "a reported run is a
-claim, not evidence"; the hygiene lens's "Claims vs. evidence" check),
-which the service realizes as a computation over the snapshot it already
-holds, because it cannot look a cited run or commit up live. It is data
+claiming absence. The section ports the Claude Code procedure's reads that
+make a stale citation visible there -- `commands/atlas-review-pr.md`'s
+data rule (the PR's description, its commit messages and its CI state are
+review data the routine can look up live),
+`skills/grounding-review-in-tool-output/SKILL.md`'s reported-runs rule ("a
+reported run is a claim, not evidence"), and the hygiene lens's "Claims
+vs. evidence" check -- which the service realizes as a computation over
+the snapshot it already holds, because it cannot look a cited run or
+commit up live. It is data
 inside the same fenced, redacted, room-budgeted block -- never a finding;
 the lens decides.
 

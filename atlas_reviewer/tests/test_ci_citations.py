@@ -638,6 +638,36 @@ def test_the_pr661_block_leaves_the_head_and_the_base_unlisted():
     assert "d10fc746" not in section
 
 
+def test_an_incomplete_gather_says_so_instead_of_claiming_absence(tmp_path):
+    """A gather with a failed listing does not let the section claim
+    absence: the incomplete wording replaces the run and lineage verdicts,
+    since what the failed listing would have held is unknown (the mutant
+    that hardcodes the gather complete claims absence anyway and fails
+    here)."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "check-runs.json").unlink()
+    pull = json.loads((fixtures / "pull.json").read_text())
+    pull["body"] = f"`gate` on `{STALE_SHA}` (run {STALE_RUN})."
+    (fixtures / "pull.json").write_text(json.dumps(pull))
+    pull_info = parse_pull(pull, Redactor())
+    event = json.loads((fixtures / "event.json").read_text())
+    block, _omissions = ci_block(
+        PrEvent(event["repo"], event["pr_number"], event["head_sha"]),
+        pull["head"]["ref"],
+        FixtureGitHub(fixtures),
+        Redactor(),
+        SystemClock(),
+        None,
+        body=pull_info.body,
+    )
+    assert block is not None
+    text = block.content.text
+    assert "the evidence is incomplete" in text
+    assert "no run with that id in the evidence" not in text
+    assert "not a commit of this PR's lineage" not in text
+
+
 def test_a_citations_section_that_does_not_fit_is_cut_and_named(tmp_path):
     """The section is covered by the same cap as the rest of the block: a
     body citing more than the room holds truncates the block's end -- where
