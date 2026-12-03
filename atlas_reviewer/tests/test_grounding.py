@@ -1401,7 +1401,7 @@ def test_a_non_owner_sees_exit_lines_and_the_owners_sentence():
         nonce="f00dfeed",
     )
     assert (
-        "- ruff check --force-exclude calc.py -- exit 1 (ran over the changed files)"
+        "- ruff check --force-exclude -- calc.py -- exit 1 (ran over the changed files)"
         in text
     )
     assert "- mypy -- exit 1 (ran over the tree)" in text
@@ -1458,7 +1458,7 @@ def test_an_owned_clean_run_shows_its_exit_only():
         nonce="f00dfeed",
     )
     assert (
-        "- ruff check --force-exclude calc.py -- exit 0 "
+        "- ruff check --force-exclude -- calc.py -- exit 0 "
         "(clean, ran over the changed files)\n" in text
     )
     assert "All checks passed!" not in text
