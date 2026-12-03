@@ -1187,7 +1187,12 @@ command's captured output tail (where pytest's summary and the linters'
 hit lists sit), the other families show the command and its exit only
 with a line saying the owning lenses received the output, and a lens the
 table does not name — the hygiene lens, or any lens an `eval-run
---lenses` list forces — owns none. Every gap is named in every lens's
+--lenses` list forces — owns none. The routing reads the review's own
+lens selection, which the shared memo carries: a failing family no
+selected lens owns is the skill table's trailing note's case, and its
+tail is passed along to the selected lens nearest it — the nearest
+family in the pass's own family order a selected lens owns — named in
+the block, never dropped. Every gap is named in every lens's
 block: a workflow file that did not parse, a command the budget never
 reached, a pass that failed outright. The hits are evidence for the
 owning lens to confirm, contextualize or dismiss — input, never a

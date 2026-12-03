@@ -1477,3 +1477,88 @@ def test_the_owners_sentence_names_a_delivery_that_happened():
         nonce="f00dfeed",
     )
     assert "went to the lenses that own them" in text
+
+
+def test_an_orphan_familys_tail_is_passed_to_the_nearest_selected_lens():
+    """The skill's trailing note: a hit in a family no selected lens owns is
+    still worth passing along to the lens nearest it -- not dropped when the
+    review's selection names no owner for the family. The service reads
+    `nearest` as the nearest family in the pass's own family order that a
+    selected lens owns: the type owner sits next to lint, the test owner
+    does not."""
+    outcome = _routed_outcome()
+    selected = frozenset(
+        {"tracing-correctness-and-invariants", "reviewing-test-quality"}
+    )
+    tracing = grounding_evidence(
+        outcome,
+        lens="tracing-correctness-and-invariants",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+        selected=selected,
+    )
+    assert "F401 unused import" in tracing
+    assert "unused type ignore" in tracing
+    assert "FAILED tests/test_calc.py" not in tracing
+    assert "The lint family has no owning lens in this review's selection" in tracing
+    assert "never becomes a finding on its own authority" in tracing
+    test_quality = grounding_evidence(
+        outcome,
+        lens="reviewing-test-quality",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+        selected=selected,
+    )
+    assert "FAILED tests/test_calc.py" in test_quality
+    assert "F401 unused import" not in test_quality
+    assert "has no owning lens in this review's selection" not in test_quality
+
+
+def test_an_orphan_tail_reaches_every_selected_lens_when_none_owns_a_family():
+    """With no selected lens owning any family there is no near family to be
+    near, so the pass-along goes to the review's lenses -- the tail is still
+    not dropped, and the block says what happened to it."""
+    outcome = _routed_outcome()
+    text = grounding_evidence(
+        outcome,
+        lens="auditing-documentation-health",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+        selected=frozenset({"auditing-documentation-health"}),
+    )
+    for tail in (
+        "F401 unused import",
+        "unused type ignore",
+        "FAILED tests/test_calc.py",
+    ):
+        assert tail in text
+    assert (
+        "The lint, test and type families have no owning lens in this "
+        "review's selection" in text
+    )
+    assert "never becomes a finding on its own authority" in text
+
+
+def test_the_selection_known_the_owners_sentence_is_true_by_construction():
+    """With the review's selection in hand, the owners sentence appears only
+    when a family the lens does not own actually failed with output AND that
+    family's owner is selected -- the delivery the sentence names is the one
+    that happened."""
+    outcome = _routed_outcome()
+    text = grounding_evidence(
+        outcome,
+        lens="reviewing-test-quality",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+        selected=frozenset({"reviewing-test-quality"}),
+    )
+    # lint and type both failed; neither's owner is selected, so both are
+    # orphans passed along to this lens -- the nearest family owner here --
+    # and no owners sentence claims a delivery to anyone else.
+    assert "F401 unused import" in text
+    assert "unused type ignore" in text
+    assert "went to the lenses that own them" not in text
+    assert (
+        "The lint and type families have no owning lens in this review's "
+        "selection" in text
+    )

@@ -2248,13 +2248,18 @@ class SharedGrounding:
     runs once, on the first lens's runner, and every lens reads the same
     outcome -- its own evidence block rendered from it, each family's
     output tail routed to the lens that owns the family, and one coverage
-    section in the draft. The waiter's wait is bounded by the review's
-    remaining wall; a waiter whose wait expires runs its own pass, and a
-    failed pass is shared as the review's outcome, named in the evidence
-    block, because every lens would fail it the same way."""
+    section in the draft. `lenses` is the review's selected lens names,
+    which the render reads to tell a family's owner is selected from an
+    orphan family the selection names none for; empty means the render
+    falls back to the routing table's own lenses. The waiter's wait is
+    bounded by the review's remaining wall; a waiter whose wait expires
+    runs its own pass, and a failed pass is shared as the review's
+    outcome, named in the evidence block, because every lens would fail
+    it the same way."""
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entry: _GroundingEntry | None = None
+    lenses: frozenset[str] = frozenset()
 
     def outcome(
         self,
@@ -2358,8 +2363,15 @@ def _grounding_evidence(
         and not outcome.failure
     ):
         return ""
+    selected = None
+    if shared is not None and shared.lenses:
+        selected = shared.lenses
     return grounding_evidence(
-        outcome, lens=job.lens, changed=job.changed, nonce=job.nonce
+        outcome,
+        lens=job.lens,
+        changed=job.changed,
+        nonce=job.nonce,
+        selected=selected,
     )
 
 

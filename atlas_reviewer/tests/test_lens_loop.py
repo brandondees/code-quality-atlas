@@ -4331,3 +4331,25 @@ def test_a_shared_grounding_failure_reaches_the_waiters():
     assert runs == [1]
     assert "The pass itself failed: the runner died" in first
     assert first == second
+
+
+def test_the_shared_memos_selection_routes_an_orphan_familys_tail():
+    """The coordinator hands the shared grounding memo the review's selected
+    lens names, and the per-lens block reads them: a failing family the
+    selection names no owner for is passed along to the selected lens
+    nearest it -- here the type-owning lens, lint's neighbor in the pass's
+    family order -- and a lens the selection does not make the nearest
+    reads the exit line only."""
+    selected = frozenset(
+        {"tracing-correctness-and-invariants", "reviewing-test-quality"}
+    )
+    share = SharedGrounding(lenses=selected)
+    nearest = _grounding_evidence(_grounding_bridge([]), job(), FakeClock(), share, 60)
+    assert "F401 unused" in nearest
+    assert "has no owning lens in this review's selection" in nearest
+    other = SharedGrounding(lenses=frozenset({"reviewing-test-quality"}))
+    not_nearest = _grounding_evidence(
+        _grounding_bridge([]), job(), FakeClock(), other, 60
+    )
+    assert "F401 unused" not in not_nearest
+    assert "has no owning lens in this review's selection" not in not_nearest
