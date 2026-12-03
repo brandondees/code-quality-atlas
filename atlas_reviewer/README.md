@@ -448,7 +448,12 @@ events are also scanned for Sprites failure events — every failed
 Sprites call, with the endpoint, HTTP status, request id, attempt and
 latency that names it — and each is relayed into `service.jsonl` and the
 operator log, so an incident is reconstructible from the volume alone
-even when the review itself posted.
+even when the review itself posted. The scan is anchored on the byte
+offset each events file stood at when the child launched, so a retry
+attempt's own failures are relayed and an earlier attempt's are not,
+whatever the run wrote in between; a relayed failure is per-call
+evidence and is recorded even when a later retry of the same call
+succeeded.
 
 The follow-up review of a kept head is a **delta review** (`delta.py`).
 Its subject is still the whole pull request at the new head — the

@@ -70,7 +70,6 @@ from atlas_reviewer.funding import (
     FundingChoice,
     active_choice,
 )
-from atlas_reviewer.head_change import _is_run_start
 from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.lens_contract import Severity
@@ -609,6 +608,13 @@ def make_runner(
         make_private_dirs(directory)
         _write_event(directory / "event.json", event)
         stderr_path = directory / "stderr.txt"
+        events = directory / "events.jsonl"
+        event_files = (events.with_name(events.name + ".1"), events)
+        # The relay's anchor, recorded before the child starts: the byte
+        # size each events file already stood at. An append-only file's
+        # failures after this offset are this run's own; everything
+        # before it belongs to an earlier attempt of the same head.
+        offsets = launch_offsets(*event_files)
         argv = review_argv(config, directory, event, tenant=tenant)
         token, mint_error = mint(env, event)
         if mint_error:
@@ -629,7 +635,8 @@ def make_runner(
             clock=clock,
         )
         events = directory / "events.jsonl"
-        failures = sprites_failures(events.with_name(events.name + ".1"), events)
+        event_files = (events.with_name(events.name + ".1"), events)
+        failures = sprites_failures(*event_files, start_offsets=offsets)
         if code == _DEADLINE_EXIT:
             return ReviewRun(False, error="review deadline", sprites_failures=failures)
         if code is None or cancel.is_set():
@@ -1316,63 +1323,76 @@ def _tail(path: Path, limit: int = 500) -> str:
     return text[-limit:]
 
 
-# How much of one child's events file the failure relay reads per file,
-# bounded: the events file is append-only across a head's runs, and the
-# relay only ever wants the last run's failures, which the file's end
-# holds.
-_SPRITES_SCAN_BYTES = 2 * 1024 * 1024
 # How many of one run's Sprites failure events the relay carries into the
 # service log at most, newest last: enough for an incident's worth of
 # failed attempts, bounded so a pathology cannot balloon the service log.
 _SPRITES_FAILURES_KEPT = 20
 
 
-def sprites_failures(*paths: Path) -> tuple[dict[str, Any], ...]:
-    """The **last run's** Sprites failure events from a review child's
-    events files, oldest first, each trimmed to what names the failure:
-    the step, the endpoint, the HTTP status, the request id, the retry
-    attempt when the event carries one, the latency, and the scrubbed
-    error.
+def sprites_failures(
+    *paths: Path, start_offsets: Sequence[int] | None = None
+) -> tuple[dict[str, Any], ...]:
+    """The **launch-anchored run's** Sprites failure events from a review
+    child's events files, oldest first, each trimmed to what names the
+    failure: the step, the endpoint, the HTTP status, the request id, the
+    retry attempt when the event carries one, the latency, and the
+    scrubbed error.
 
-    The events file is append-only across a head's runs and the sink's
-    `seq` restarts per run, so the last `seq: 1` line delimits this run's
-    span -- an earlier attempt's failures are inside an earlier span and
-    are not relayed a second time. A file that cannot be read, or a line
-    that does not parse, contributes nothing: the relay is evidence, not
-    a gate. A failure event is one whose `endpoint` field is filled --
-    the marker the Sprites adapter leaves on every error it raises --
-    with an error status, which covers exec, control-plane and cleanup
-    calls alike."""
-    lines: list[str] = []
-    for path in paths:
+    The events file is append-only across a head's runs, so the byte
+    offset each file stood at when the child launched (the caller records
+    them with `launch_offsets`) delimits this run's span exactly: an
+    earlier attempt's failures sit before the offset and are not relayed
+    a second time, and a failure-heavy run cannot push its own span out
+    of any fixed read window -- the anchor is where this run began, not
+    the file's tail. `start_offsets` not given, every file is read whole
+    (the caller that knows the offsets always passes them). Lines are
+    streamed, so a long span costs no more memory than the failures it
+    keeps. A file that cannot be read, or a line that does not parse,
+    contributes nothing: the relay is evidence, not a gate. A failure
+    event is one whose `endpoint` field is filled -- the marker the
+    Sprites adapter leaves on every error it raises -- with an error
+    status, which covers exec, control-plane and cleanup calls alike."""
+    failures: list[dict[str, Any]] = []
+    offsets = (0,) * len(paths) if start_offsets is None else tuple(start_offsets)
+    for path, offset in zip(paths, offsets, strict=True):
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            with path.open(encoding="utf-8", errors="replace") as handle:
+                handle.seek(min(max(offset, 0), path.stat().st_size))
+                for line in handle:
+                    try:
+                        data = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                        continue
+                    if not isinstance(data, dict) or data.get("status") != "error":
+                        continue
+                    endpoint = data.get("endpoint")
+                    if not isinstance(endpoint, str) or not endpoint:
+                        continue
+                    failure: dict[str, Any] = {"sprites_step": data.get("step", "")}
+                    for key in ("http_status", "request_id", "attempt"):
+                        if key in data:
+                            failure[key] = data[key]
+                    if "duration_s" in data:
+                        failure["latency_s"] = data["duration_s"]
+                    failure["error"] = data.get("error", "")
+                    failures.append(failure)
         except OSError:
             continue
-        lines.extend(text[-_SPRITES_SCAN_BYTES:].splitlines())
-    starts = [i for i, line in enumerate(lines) if _is_run_start(line)]
-    if not starts:
-        return ()
-    failures: list[dict[str, Any]] = []
-    for line in lines[starts[-1] :]:
-        try:
-            data = json.loads(line)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(data, dict) or data.get("status") != "error":
-            continue
-        endpoint = data.get("endpoint")
-        if not isinstance(endpoint, str) or not endpoint:
-            continue
-        failure: dict[str, Any] = {"sprites_step": data.get("step", "")}
-        for key in ("http_status", "request_id", "attempt"):
-            if key in data:
-                failure[key] = data[key]
-        if "duration_s" in data:
-            failure["latency_s"] = data["duration_s"]
-        failure["error"] = data.get("error", "")
-        failures.append(failure)
     return tuple(failures[-_SPRITES_FAILURES_KEPT:])
+
+
+def launch_offsets(*paths: Path) -> tuple[int, ...]:
+    """The byte size of each events file before a child launches -- the
+    anchors `sprites_failures` scopes the run's own span by. A file that
+    does not exist yet anchors at zero: the run's span is then the whole
+    file, which is exactly this run's."""
+    sizes: list[int] = []
+    for path in paths:
+        try:
+            sizes.append(path.stat().st_size)
+        except OSError:
+            sizes.append(0)
+    return tuple(sizes)
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:

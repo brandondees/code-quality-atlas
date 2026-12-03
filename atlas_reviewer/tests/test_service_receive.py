@@ -887,11 +887,12 @@ def _sprites_failure_line(
     return json.dumps(event)
 
 
-def test_the_failure_relay_reads_the_last_runs_sprites_failures(tmp_path):
-    """The child's events file is append-only across a head's runs and
-    `seq` restarts per run, so an earlier attempt's failures -- inside an
-    earlier span -- are not relayed a second time, and the fields are
-    trimmed to what names the failure."""
+def test_the_failure_relay_reads_the_launch_anchored_runs_failures(tmp_path):
+    """The events file is append-only across a head's runs; the byte
+    offset it stood at when the child launched delimits this run's span,
+    so an earlier attempt's failures -- before the offset -- are not
+    relayed a second time, and the fields are trimmed to what names the
+    failure."""
     from atlas_reviewer.service_run import sprites_failures
 
     earlier = _sprites_failure_line(1, request_id="old")
@@ -910,7 +911,7 @@ def test_the_failure_relay_reads_the_last_runs_sprites_failures(tmp_path):
         }
     )
     path = tmp_path / "events.jsonl"
-    path.write_text(
+    content = (
         earlier
         + "\n"
         + '{"seq": 1, "phase": "run", "step": "start"}\n'
@@ -921,10 +922,15 @@ def test_the_failure_relay_reads_the_last_runs_sprites_failures(tmp_path):
         + _sprites_failure_line(4, request_id="01DEF")
         + "\n"
         + retried
-        + "\n",
-        encoding="utf-8",
+        + "\n"
     )
-    failures = sprites_failures(path.with_name(path.name + ".1"), path)
+    path.write_text(content, encoding="utf-8")
+    # The anchor is the offset the file stood at when this run launched:
+    # after the earlier attempt's own failure, before this run's first.
+    anchor = content.index('{"seq": 1, "phase": "run"')
+    failures = sprites_failures(
+        path.with_name(path.name + ".1"), path, start_offsets=(0, anchor)
+    )
     assert [f.get("request_id", "") for f in failures] == [
         "",
         "01ABC",
@@ -941,6 +947,74 @@ def test_the_failure_relay_reads_the_last_runs_sprites_failures(tmp_path):
     assert failures[-1]["error"] == "Sprites HTTP 500 for POST"
     # A transport failure carries no HTTP status and none is invented.
     assert "http_status" not in failures[1]
+
+
+def test_the_failure_relay_needs_no_seq_anchor_and_no_tail_window(tmp_path):
+    """The old read cut each file to its newest window and anchored on the
+    last `seq: 1` line -- a failure-heavy run could push its own span out
+    of the window (evidence silently lost) or leave an earlier run's
+    anchor in it (a double relay). The launch offset removes both: a
+    failure at the very start of a long span and one at its end are both
+    relayed, and nothing before the offset is."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    first = _sprites_failure_line(1, request_id="early")
+    filler = "\n".join(
+        json.dumps({"seq": n, "phase": "tool", "step": f"tool {n}", "status": "ok"})
+        for n in range(2, 20000)
+    )
+    last = _sprites_failure_line(20001, request_id="late")
+    path.write_text(first + "\n" + filler + "\n" + last + "\n", encoding="utf-8")
+    failures = sprites_failures(path, start_offsets=(len(first) + 1,))
+    assert [f["request_id"] for f in failures] == ["late"]
+
+
+def test_the_failure_relay_relays_only_sprites_shaped_errors(tmp_path):
+    """A failure event is one whose `endpoint` field is filled -- the
+    marker the Sprites adapter leaves on every error it raises. A model
+    call's or a GitHub read's error event in the same span is not a
+    Sprites failure and is not relayed."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    model_error = json.dumps(
+        {
+            "seq": 1,
+            "phase": "model",
+            "step": "lens turn",
+            "status": "error",
+            "error": "model refused",
+        }
+    )
+    github_error = json.dumps(
+        {"seq": 2, "phase": "fetch", "step": "checks", "status": "error"}
+    )
+    sprites_error = _sprites_failure_line(3, request_id="01ABC")
+    path.write_text(
+        model_error + "\n" + github_error + "\n" + sprites_error + "\n",
+        encoding="utf-8",
+    )
+    failures = sprites_failures(path, start_offsets=(0,))
+    assert [f["request_id"] for f in failures] == ["01ABC"]
+
+
+def test_the_failure_relay_is_capped_at_the_newest_events(tmp_path):
+    """The relay carries at most the newest events of one run into the
+    service log, so a pathology cannot balloon it."""
+    from atlas_reviewer.service_run import _SPRITES_FAILURES_KEPT, sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    lines = [
+        _sprites_failure_line(n, request_id=f"id{n:03d}")
+        for n in range(1, _SPRITES_FAILURES_KEPT + 5)
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    failures = sprites_failures(path, start_offsets=(0,))
+    assert len(failures) == _SPRITES_FAILURES_KEPT
+    assert [f["request_id"] for f in failures] == [
+        f"id{n:03d}" for n in range(5, _SPRITES_FAILURES_KEPT + 5)
+    ]
 
 
 def test_the_failure_relay_reads_nothing_from_a_file_it_cannot_parse(tmp_path):
