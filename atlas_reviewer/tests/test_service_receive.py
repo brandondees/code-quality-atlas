@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from http.client import HTTPConnection
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
@@ -854,6 +855,314 @@ def test_the_service_log_cap_holds_days_of_events_not_one_megabyte():
     from atlas_reviewer import service
 
     assert service._SERVICE_LOG_BYTES >= 32 * 1024 * 1024
+
+
+def _sprites_failure_line(
+    seq: int,
+    *,
+    step: str = "resolve python",
+    http_status: int | None = 500,
+    request_id: str = "",
+    attempt: int | None = None,
+    duration_s: float = 5.1,
+) -> str:
+    """One child event line as `Event.as_json` writes it, with the
+    evidence fields the Sprites adapter's errors carry. The event's own
+    `status` is ok/error and the field `http_status` is the HTTP one."""
+    event: dict[str, Any] = {
+        "seq": seq,
+        "phase": "exec",
+        "step": step,
+        "status": "error",
+        "start_s": 1.0,
+        "duration_s": duration_s,
+        "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+    }
+    if http_status is not None:
+        event["http_status"] = http_status
+    if request_id:
+        event["request_id"] = request_id
+    if attempt is not None:
+        event["attempt"] = attempt
+    return json.dumps(event)
+
+
+def test_the_failure_relay_reads_the_launch_anchored_runs_failures(tmp_path):
+    """The events file is append-only across a head's runs; the byte
+    offset it stood at when the child launched delimits this run's span,
+    so an earlier attempt's failures -- before the offset -- are not
+    relayed a second time, and the fields are trimmed to what names the
+    failure."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    earlier = _sprites_failure_line(1, request_id="old")
+    retried = json.dumps(
+        {
+            "seq": 9,
+            "phase": "exec",
+            "step": "retried",
+            "status": "error",
+            "attempt": 2,
+            "wait_s": 1.0,
+            "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+            "http_status": 500,
+            "request_id": "01ABC",
+            "error": "Sprites HTTP 500 for POST",
+        }
+    )
+    path = tmp_path / "events.jsonl"
+    content = (
+        earlier
+        + "\n"
+        + '{"seq": 1, "phase": "run", "step": "start"}\n'
+        + _sprites_failure_line(2)
+        + "\n"
+        + _sprites_failure_line(3, http_status=None, request_id="01ABC")
+        + "\n"
+        + _sprites_failure_line(4, request_id="01DEF")
+        + "\n"
+        + retried
+        + "\n"
+    )
+    path.write_text(content, encoding="utf-8")
+    # The anchor is the offset the file stood at when this run launched:
+    # after the earlier attempt's own failure, before this run's first.
+    anchor = content.index('{"seq": 1, "phase": "run"')
+    failures = sprites_failures(
+        path.with_name(path.name + ".1"), path, start_offsets=(0, anchor)
+    )
+    assert [f.get("request_id", "") for f in failures] == [
+        "",
+        "01ABC",
+        "01DEF",
+        "01ABC",
+    ]
+    assert failures[0] == {
+        "sprites_step": "resolve python",
+        "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+        "http_status": 500,
+        "latency_s": 5.1,
+        "error": "",
+    }
+    assert failures[-1]["attempt"] == 2
+    assert failures[-1]["error"] == "Sprites HTTP 500 for POST"
+    # A transport failure carries no HTTP status and none is invented.
+    assert "http_status" not in failures[1]
+
+
+def test_the_failure_relay_carries_the_endpoint_a_transport_failure_hides(tmp_path):
+    """A transport failure's error text never names the endpoint -- the
+    reset connection or the cut SSL read raised before any response, and
+    the boundary error's text is about the transport. The relayed record
+    carries the `endpoint` field the adapter's marker put on the event,
+    so the service log names what was being called regardless."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    transport = json.dumps(
+        {
+            "seq": 1,
+            "phase": "exec",
+            "step": "resolve python",
+            "status": "error",
+            "start_s": 1.0,
+            "duration_s": 90.2,
+            "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+            "error": "the connection was reset while the request ran",
+        }
+    )
+    path.write_text(transport + "\n", encoding="utf-8")
+    (failures,) = sprites_failures(path, start_offsets=(0,))
+    assert "http_status" not in failures
+    assert failures["endpoint"] == "POST https://api.sprites.dev/v1/sprites/x/exec"
+    assert failures["error"] == "the connection was reset while the request ran"
+
+
+def test_the_failure_relay_bounds_its_memory_while_scanning(tmp_path):
+    """The kept failures are bounded while the file is scanned, not
+    accumulated and trimmed at the end: a span with tens of thousands of
+    failures costs the cap's memory, not every failure it saw."""
+    import tracemalloc
+
+    from atlas_reviewer.service_run import _SPRITES_FAILURES_KEPT, sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    count = 30_000
+    line = _sprites_failure_line(0) + "\n"
+    with path.open("w", encoding="utf-8") as handle:
+        for n in range(count):
+            handle.write(line)
+    tracemalloc.start()
+    try:
+        failures = sprites_failures(path, start_offsets=(0,))
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(failures) == _SPRITES_FAILURES_KEPT
+    # Twenty kept dicts cost kilobytes; the accumulate-then-trim shape
+    # this replaces holds all `count` of them, megabytes.
+    assert peak < 1_000_000, peak
+
+
+def test_the_failure_relay_needs_no_seq_anchor_and_no_tail_window(tmp_path):
+    """The old read cut each file to its newest window and anchored on the
+    last `seq: 1` line -- a failure-heavy run could push its own span out
+    of the window (evidence silently lost) or leave an earlier run's
+    anchor in it (a double relay). The launch offset removes both: a
+    failure at the very start of a long span and one at its end are both
+    relayed, and nothing before the offset is."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    first = _sprites_failure_line(1, request_id="early")
+    filler = "\n".join(
+        json.dumps({"seq": n, "phase": "tool", "step": f"tool {n}", "status": "ok"})
+        for n in range(2, 20000)
+    )
+    last = _sprites_failure_line(20001, request_id="late")
+    path.write_text(first + "\n" + filler + "\n" + last + "\n", encoding="utf-8")
+    failures = sprites_failures(path, start_offsets=(len(first) + 1,))
+    assert [f["request_id"] for f in failures] == ["late"]
+
+
+def test_the_failure_relay_relays_only_sprites_shaped_errors(tmp_path):
+    """A failure event is one whose `endpoint` field is filled -- the
+    marker the Sprites adapter leaves on every error it raises. A model
+    call's or a GitHub read's error event in the same span is not a
+    Sprites failure and is not relayed."""
+    from atlas_reviewer.service_run import sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    model_error = json.dumps(
+        {
+            "seq": 1,
+            "phase": "model",
+            "step": "lens turn",
+            "status": "error",
+            "error": "model refused",
+        }
+    )
+    github_error = json.dumps(
+        {"seq": 2, "phase": "fetch", "step": "checks", "status": "error"}
+    )
+    sprites_error = _sprites_failure_line(3, request_id="01ABC")
+    path.write_text(
+        model_error + "\n" + github_error + "\n" + sprites_error + "\n",
+        encoding="utf-8",
+    )
+    failures = sprites_failures(path, start_offsets=(0,))
+    assert [f["request_id"] for f in failures] == ["01ABC"]
+
+
+def test_the_failure_relay_is_capped_at_the_newest_events(tmp_path):
+    """The relay carries at most the newest events of one run into the
+    service log, so a pathology cannot balloon it."""
+    from atlas_reviewer.service_run import _SPRITES_FAILURES_KEPT, sprites_failures
+
+    path = tmp_path / "events.jsonl"
+    lines = [
+        _sprites_failure_line(n, request_id=f"id{n:03d}")
+        for n in range(1, _SPRITES_FAILURES_KEPT + 5)
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    failures = sprites_failures(path, start_offsets=(0,))
+    assert len(failures) == _SPRITES_FAILURES_KEPT
+    assert [f["request_id"] for f in failures] == [
+        f"id{n:03d}" for n in range(5, _SPRITES_FAILURES_KEPT + 5)
+    ]
+
+
+def test_the_failure_relay_reads_nothing_from_a_file_it_cannot_parse(tmp_path):
+    from atlas_reviewer.service_run import sprites_failures
+
+    (tmp_path / "events.jsonl").write_text("not json\n\xfe\n", encoding="utf-8")
+    assert sprites_failures(tmp_path / "events.jsonl") == ()
+    assert sprites_failures(tmp_path / "absent.jsonl") == ()
+
+
+def test_the_worker_relays_the_childs_sprites_failures_to_the_service_log(tmp_path):
+    """A review whose Sprites calls failed -- whether or not the review
+    itself posted -- leaves every failed call on the service JSONL and
+    stderr, where the operator looks first."""
+    from atlas_reviewer.service_run import ReviewRun
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("kept until the job ends\n", encoding="utf-8")
+    failure = {
+        "sprites_step": "resolve python",
+        "http_status": 500,
+        "request_id": "01ABC",
+        "latency_s": 5.1,
+        "error": "Sprites HTTP 500 for POST https://api.sprites.dev/v1/sprites/x/exec",
+    }
+    lines: list[str] = []
+
+    from atlas_reviewer.service import _LoggingSink
+
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        telemetry = Telemetry(
+            SystemClock(),
+            sink=_LoggingSink(sink, lines.append),
+            scrub=lambda text: text,
+        )
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(
+                False, error="no", sprites_failures=(failure,)
+            ),
+            telemetry,
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    logged = (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+    assert '"step": "sprites failure"' in logged
+    assert '"request_id": "01ABC"' in logged
+    assert '"http_status": 500' in logged
+    assert '"sprites_step": "resolve python"' in logged
+    assert any("sprites failure" in line and "01ABC" in line for line in lines), lines
+
+
+def test_a_failing_relay_record_does_not_cost_the_review_its_settling(tmp_path):
+    """The relay is evidence, not a gate. `Telemetry.record` propagates
+    sink errors, so a service-log write that fails while a relayed
+    Sprites failure is being recorded must not skip the settle, cost or
+    outcome handling of the review that already finished: the log itself
+    failed; the decision stands."""
+    from atlas_reviewer.service_run import ReviewRun
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    failure = {
+        "sprites_step": "resolve python",
+        "http_status": 500,
+        "request_id": "01ABC",
+        "latency_s": 5.1,
+        "error": "Sprites HTTP 500 for POST https://api.sprites.dev/v1/sprites/x/exec",
+    }
+    emitted: list[str] = []
+
+    class _FailingOnRelay:
+        def emit(self, event):
+            if event.step == "sprites failure":
+                raise RuntimeError("the log disk is full")
+            emitted.append(event.step)
+
+    worker = Worker(
+        board,
+        lambda event, cancel: ReviewRun(False, error="no", sprites_failures=(failure,)),
+        Telemetry(SystemClock(), sink=_FailingOnRelay(), scrub=lambda text: text),
+        state_root=tmp_path,
+    )
+    board.enqueue(event)
+    assert worker.run_one() is True
+    # The relay's record was lost to the failing sink, and everything
+    # the review's outcome owes still happened after it.
+    assert "sprites failure" not in emitted
+    assert "review failed" in emitted
 
 
 def test_the_module_refuses_a_port_other_than_8080(tmp_path):

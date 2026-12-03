@@ -443,7 +443,19 @@ draft's cost lines when the review finished, from the last progress
 record when it was cancelled, `measured: unknown` when neither exists),
 and the queued follow-up is a `follow-up queued` event — all in
 `service.jsonl`, tagged with the heads, so the numbers the threshold is
-tuned on can be read against each decision.
+tuned on can be read against each decision. A finished review's child
+events are also scanned for Sprites failure events — every failed
+Sprites call, with the endpoint, HTTP status, request id, attempt and
+latency that names it — and each is relayed into `service.jsonl` and the
+operator log, so an incident is reconstructible from the volume alone
+even when the review itself posted; at most the newest
+`service_run._SPRITES_FAILURES_KEPT` failures of one run are relayed, so
+a pathology cannot balloon the log. The scan is anchored on the byte
+offset each events file stood at when the child launched, so a retry
+attempt's own failures are relayed and an earlier attempt's are not,
+whatever the run wrote in between; a relayed failure is per-call
+evidence and is recorded even when a later retry of the same call
+succeeded.
 
 The follow-up review of a kept head is a **delta review** (`delta.py`).
 Its subject is still the whole pull request at the new head — the

@@ -7520,6 +7520,20 @@ attempt counts, and the service log's cap moves to 64 MiB a file, one
 current plus one rotated. The exec retry itself and the service-side
 relay of the child's failures are the following slices.
 
+## 2026-12-02 — the review child's Sprites failures are relayed into the service log (D106 update)
+
+The evidence slice put the endpoint, status, request id and latency on
+every failed Sprites call in the child's own events file; this slice
+closes the gap between that file and where the operator looks. When a
+run finishes — whatever its exit — the parent reads the child's events
+scoped to the run's own span (the sink's `seq` restarts per run, so an
+earlier attempt's failures are not relayed twice), and the worker
+records each Sprites failure into the service telemetry: `service.jsonl`
+and stderr now carry every failed call from every review, bounded at the
+newest events of one run. The child's step rides as `sprites_step`,
+because an event's `step` is the service's own and the event's fields
+overwrite its head in the JSON line.
+
 ## 2026-12-03 — the evidence slice's fix round
 
 The protocol review's advisory on the evidence slice: the request-id
@@ -7622,3 +7636,34 @@ issue #875 names is one of those ancestors — so both causes stay open, and the
 live run's red baseline alone does not tell which held. It is the live check's
 to distinguish them: the uid the run's own output names where a test prints it,
 the widened ancestor chain, and the interpreter's reachability by uid 65534.
+
+## 2026-12-03 — the relay slice's fix round
+
+The relay read each events file's newest window and anchored on the last
+restarting-`seq` line — and the review's round-1 found the two shapes
+that breaks: a failure-heavy run can push its own span start out of the
+window (its evidence lost silently, exactly when it matters) or leave an
+earlier run's anchor inside it (an earlier attempt's failures relayed a
+second time). The anchor is now the byte offset each events file stood
+at when the child launched — recorded by the parent before the child
+starts, and the relay reads from there, streaming, so the span cannot be
+missed at any run length and nothing before the offset is re-relayed.
+The private `seq`-start helper the window needed is gone with it. The
+round's two unpinned guards — the endpoint-filled filter that keeps
+model- and GitHub-side errors out of the relay, and the newest-events
+cap — are pinned now, and the README says a relayed failure is per-call
+evidence recorded even when a later retry succeeded.
+
+## 2026-12-03 — the relay slice's second fix round
+
+Two review nits and one pin. The pin is the wiring the unit tests could
+not see: every relay test called `sprites_failures` with its offsets
+handed in, so a runner that anchored at zero — the exact double-relay
+the launch-offset redesign exists to prevent — passed the whole suite.
+A runner-level test now seeds an earlier attempt's Sprites failure into
+the events files, has the stub child append this run's own failure after
+launch, and asserts only this run's is relayed; it fails against the
+anchoring mutant. The events paths the runner computes for the anchor
+are computed once instead of twice, and this slice's D106 update is
+labelled apart from the evidence slice's same-day fix round so the two
+are told apart.

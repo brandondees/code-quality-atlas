@@ -1501,6 +1501,28 @@ class Worker:
         finally:
             if token is not None:
                 active_choice.reset(token)
+        # The child's own Sprites failures, relayed into the service log
+        # before anything else reads the outcome: a review that never
+        # posted still leaves its failed Sprites calls on the service
+        # JSONL and stderr, where the operator looks first. The error
+        # text rides in the event's error, not its fields, and every
+        # value is scrubbed again on the way in. The relay is evidence,
+        # not a gate: a sink that cannot take the record must not cost
+        # the finished review its settle, cost or outcome handling.
+        try:
+            for failure in run.sprites_failures:
+                self._telemetry.record(
+                    "service",
+                    "sprites failure",
+                    {
+                        **fields,
+                        **{k: v for k, v in failure.items() if k != "error"},
+                    },
+                    status=ERROR,
+                    error=str(failure.get("error", "")),
+                )
+        except Exception:  # noqa: BLE001, S110 -- the log itself failed; the decision stands
+            pass
         source_name = choice.name if choice is not None else ""
         if job.superseded:
             self._cost_event(job, None, source=source_name)
@@ -2424,7 +2446,26 @@ class _LoggingSink:
         attempts = event.fields.get("attempts", "")
         retry = event.fields.get("retry_s", "")
         reason = event.fields.get("reason", "")
+        # A relayed Sprites failure's own evidence fields, when the event
+        # carries them: the failed request, what it answered, and the
+        # attempt of the schedule it was on -- the line an operator
+        # greps an incident by.
+        endpoint = event.fields.get("endpoint", "")
+        http_status = event.fields.get("http_status", "")
+        request_id = event.fields.get("request_id", "")
+        attempt = event.fields.get("attempt", "")
+        latency = event.fields.get("latency_s", "")
         line = f"atlas-reviewer: {event.step} status={event.status} pr={pr} sha={sha}"
+        if endpoint != "":
+            line += f" endpoint={endpoint}"
+        if http_status != "":
+            line += f" http_status={http_status}"
+        if request_id != "":
+            line += f" request_id={request_id}"
+        if attempt != "":
+            line += f" attempt={attempt}"
+        if latency != "":
+            line += f" latency_s={latency}"
         if attempts != "":
             line += f" attempts={attempts}"
         if retry != "":
