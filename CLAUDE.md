@@ -58,13 +58,26 @@ reports success. The mirror image is a tracking ref left stale when a merged bra
 is deleted server-side, which makes tooling report phantom unpushed commits —
 `git merge-base --is-ancestor HEAD origin/main` distinguishes the two.
 
-**Wakes.** A session gets a notification for GitHub activity on its PRs and branches. Act on a failed check on the current head, a requested change, a review finding, or a merge or conflict event. The current head is the newest SHA the session pushed, or the SHA its latest follow-up names. These notifications confirm work already done and need no reply: no tool calls, no commits, and a final message of one word.
+**Wakes.** A session gets a notification for GitHub activity on its PRs and
+branches. Act on a failed check on the current head, a requested change, a
+review finding, or a merge or conflict event. The current head is the newest
+SHA the session pushed, or the SHA its latest follow-up names. "Already
+answered" means a success on this SHA that was already acknowledged. Every
+other notification only echoes work already done and needs no reply: no tool
+calls, no commits, and a final message of one word ("Noted").
 
-- A `synchronize` event on a PR, sent by `cursor[bot]`, that echoes the session's own push, including each layer it pushes with `gh stack push` after a restack.
-- A `github:ci:branch` success on a head that was already answered, on a head that is not the current head, or while the session is stopped for review. A failure on a head that is not the current head also needs no reply.
-- A bot comment or status that reports no failure, no requested change, and no finding: the reviewer's start-of-review ACK, CodeRabbit setup or skip-review notices, preview-ready and coverage bots, Copilot summaries.
+- A `synchronize` event on a PR, sent by `cursor[bot]`, that echoes the
+  session's own push, including each layer it pushes with `gh stack push`
+  after a restack.
+- A `github:ci:branch` success on a head that was already answered, on a head
+  that is not the current head, or while the session is stopped for review. A
+  failure on a head that is not the current head also needs no reply.
+- A bot comment or status that reports no failure, no requested change, and no
+  finding: the reviewer's start-of-review ACK, CodeRabbit setup or skip-review
+  notices, preview-ready and coverage bots, Copilot summaries.
 
-The first green on the current head after a failure that was already reported is a recovery and gets one short reply.
+Except: the first green on the current head after a reported failure, even
+during a review stop, gets one short reply.
 
 **Stacked PRs.** Reviewer PRs here are linked as native GitHub stacks. Check a
 PR's stack with `gh api repos/brandondees/code-quality-atlas/pulls/<n> --jq
