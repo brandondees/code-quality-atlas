@@ -6,6 +6,8 @@ block's family routing and named gaps, and the draft's coverage lines.
 The pass's execution half is pinned in test_bridge_runs and
 test_lens_loop."""
 
+import pytest
+
 from atlas_reviewer.grounding import (
     FAMILIES,
     GROUNDING_MAX_COMMANDS,
@@ -703,7 +705,9 @@ def test_a_scoped_segment_of_a_chain_scopes_and_the_rest_runs_whole():
             b"      - run: cd package && ruff check . && python3 -m pytest -q\n"
         )
     }
-    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    scoped = scope_commands(
+        grounding_plan(contents).commands, {"package/a.py", "other/b.py"}
+    )
     assert scoped[0].command.command == (
         "cd package && ruff check --force-exclude a.py && python3 -m pytest -q"
     )
@@ -861,3 +865,167 @@ def test_the_rewritten_ruff_command_keeps_the_repos_exclusions_authoritative():
     assert scoped[0].command.command == "ruff check --force-exclude a.py"
     assert scoped[1].command.command == "ruff format --check --force-exclude a.py"
     assert scoped[2].command.command == "ruff check --force-exclude a.py"
+
+
+def test_a_working_directory_steps_scoped_paths_are_relative_to_it():
+    """A `working-directory:` step's prefix is `cd <dir> && `, and the tool
+    runs from that directory: the rewrite relativizes the changed files to
+    it and drops the ones outside it -- `cd pkg && ruff check pkg/a.py`
+    asks ruff for `pkg/pkg/a.py`, an E902 for a file that does not exist
+    there. The dropped paths are still the diff's; the tool scoped to the
+    step's own directory cannot check them."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - working-directory: pkg\n"
+            b"        run: ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands,
+        {"pkg/a.py", "pkg/sub/b.py", "other/c.py"},
+        lambda path: True,
+    )
+    assert scoped[0].command.command == (
+        "cd pkg && ruff check --force-exclude a.py sub/b.py"
+    )
+    assert scoped[0].command.scope is Scope.CHANGED
+
+
+def test_a_working_directory_step_with_nothing_under_it_is_named_not_run():
+    """Every changed file of the tool's types sitting outside the step's
+    directory leaves it nothing to check from where it runs -- named as
+    the not-run result, never run over a directory that holds none."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b"jobs:\n  gate:\n    steps:\n"
+            b"      - working-directory: pkg\n"
+            b"        run: ruff check .\n"
+        )
+    }
+    scoped = scope_commands(
+        grounding_plan(contents).commands,
+        {"other/c.py"},
+        lambda path: True,
+    )
+    assert scoped[0].scope is None
+    assert "no changed .py, .pyi file to check" in scoped[0].note
+
+
+def test_a_scoped_list_that_does_not_fit_the_bound_falls_back_to_the_tree():
+    """The rewritten command rides in one `/bin/sh -c` argv string and one
+    exec request's query parameter, so the scoped file list is bounded by
+    length: a list that does not fit falls back to the tree run -- the
+    command exactly as the workflow wrote it -- and the evidence names the
+    fallback, like the command cap names what it never ran. A list under
+    the bound still scopes."""
+    from atlas_reviewer.grounding import SCOPED_LIST_BOUND_CHARS
+
+    plan = grounding_plan(WORKFLOW)
+    long_name = "x" * SCOPED_LIST_BOUND_CHARS + ".py"
+    scoped = scope_commands(plan.commands, {long_name, "a.py"}, lambda path: True)
+    assert scoped[0].command.command == "ruff check ."
+    assert scoped[0].command.scope is Scope.TREE
+    assert scoped[0].note == "the changed-file list did not fit the command bound"
+    under = scope_commands(plan.commands, {"a.py"}, lambda path: True)
+    assert under[0].command.command == "ruff check --force-exclude a.py"
+    assert under[0].note == ""
+
+
+def test_the_fallback_gap_is_named_in_the_evidence_and_the_coverage_lines():
+    from atlas_reviewer.grounding import SCOPED_LIST_BOUND_CHARS
+
+    plan = grounding_plan(WORKFLOW)
+    long_name = "x" * SCOPED_LIST_BOUND_CHARS + ".py"
+
+    def run(commands):
+        return tuple(GroundingResult(command, exit=0) for command in commands)
+
+    results = scoped_results(plan.commands, {long_name, "a.py"}, run)
+    outcome = GroundingOutcome(plan, results)
+    text = grounding_evidence(
+        GroundingOutcome(plan, results),
+        changed={long_name, "a.py"},
+        nonce="f00dfeed",
+    )
+    assert (
+        "Commands whose changed-file list did not fit the command bound, "
+        "run over the tree instead: ruff check ." in text
+    )
+    lines = grounding_coverage_lines(outcome, {long_name, "a.py"})
+    assert any(
+        "Run over the tree instead (the changed-file list did not fit the "
+        "command bound): ruff check ." in line
+        for line in lines
+    )
+
+
+def test_a_tree_run_under_a_working_directory_marks_its_cwd_relative_hits():
+    """The `[changed]` marking assumed repo-root-relative output paths, but
+    a tree run under a `working-directory:` step prints paths relative to
+    that directory: `pkg/a.py` changed and `a.py:1:` printed is the same
+    hit. The marking matches both, from the `cd` the command's own text
+    carries."""
+    command = GroundingCommand("lint", "cd pkg && ruff check .", "ruff", "ci.yml")
+    outcome = GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="a.py:1:1: F401 unused\n"),),
+    )
+    text = grounding_evidence(
+        outcome,
+        changed={"pkg/a.py"},
+        nonce="f00dfeed",
+    )
+    assert "  [changed] a.py:1:1: F401 unused" in text
+
+
+def test_force_exclude_keeps_the_repos_exclusions_authoritative_in_ruff_itself():
+    """The flag's semantics, not just its presence in the rewritten text:
+    ruff lints a file passed on the command line even when the repo's own
+    exclude config names it, and `--force-exclude` restores the config's
+    authority -- run against the real ruff the repo pins."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ruff = shutil.which("ruff")
+    if ruff is None:
+        pytest.skip("no ruff binary on PATH (the pinned venv carries it)")
+    with tempfile.TemporaryDirectory() as root:
+        Path(root, "pyproject.toml").write_text('[tool.ruff]\nexclude = ["vendored"]\n')
+        vendored = Path(root, "vendored")
+        vendored.mkdir()
+        (vendored / "a.py").write_bytes(b"import os\n")
+        plain = subprocess.run(
+            [ruff, "check", "vendored/a.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        forced = subprocess.run(
+            [ruff, "check", "--force-exclude", "vendored/a.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert plain.returncode != 0
+    assert forced.returncode == 0
+
+
+def test_a_segment_that_does_not_tokenize_leaves_its_command_unscoped():
+    """The boundary's fail-open: a command segment the shell's own
+    tokenizer rejects (an unclosed quote the shell would also reject) is
+    never rewritten on a guess -- it runs exactly as the workflow wrote
+    it, a tree run, and the block says so."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b'jobs:\n  gate:\n    steps:\n      - run: ruff check "oops .\n'
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert [(s.command.command, s.command.scope) for s in scoped] == [
+        ('ruff check "oops .', Scope.TREE)
+    ]

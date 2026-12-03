@@ -121,6 +121,14 @@ _SCOPING_FORMS: Mapping[str, frozenset[tuple[str, ...]]] = {
 # repo deliberately silenced.
 _FORCE_EXCLUDE_TOOLS = frozenset({"ruff"})
 
+# The rewritten command rides in one `/bin/sh -c` argv string and one exec
+# request's query parameter, so the scoped file list is bounded by length:
+# a list that does not fit falls back to the tree run, named in the evidence
+# like the command cap -- an over-long list would otherwise fail the whole
+# pre-pass's exec and cost every lens its grounding.
+SCOPED_LIST_BOUND_CHARS = 2048
+_LIST_BOUND_NOTE = "the changed-file list did not fit the command bound"
+
 # Lines that install, fetch or otherwise change state instead of checking:
 # the pass reproduces what CI checks, not what it provisions, and the
 # sandbox's deny-all egress would fail them anyway. `python -m pytest`
@@ -530,7 +538,9 @@ class ScopedCommand:
     whole-tree form -- and the scope that gives. `scope` is None when no
     changed file is of the types the tool covers, with the `note` that
     says so: the command is named as not run instead of run over
-    nothing."""
+    nothing. A TREE scope with a `note` is the bound fallback: the
+    command runs over the tree as written and the note names why the
+    changed files were not handed to it."""
 
     command: GroundingCommand
     scope: Scope | None
@@ -582,6 +592,8 @@ def scoped_results(
             results.append(
                 GroundingResult(scoped_command.command, note=scoped_command.note)
             )
+        elif scoped_command.note:
+            results.append(replace(next(executed), note=scoped_command.note))
         else:
             results.append(next(executed))
     return tuple(results)
@@ -594,26 +606,34 @@ def _scoped(
 ) -> ScopedCommand:
     """One command's scoping: the segment a scoping table names is
     rewritten to the changed files of the types that segment's tool
-    covers -- only the files that exist where the commands run, and, for
-    a tool whose CLI checks command-line files over its own exclude
-    config, carrying the flag that keeps the repo's exclusions the
-    authority -- the whole command runs as written when no segment is
-    one, and a tabled tool with no changed file of its types is named as
-    not run. A segment that does not tokenize (unbalanced quoting the
-    shell would also reject) leaves the whole command unscoped."""
+    covers -- only the files that exist where the commands run,
+    relativized to the directory the segment runs from (a
+    `working-directory:` step's `cd` prefix) and dropped when they sit
+    outside it -- and, for a tool whose CLI checks command-line files
+    over its own exclude config, carrying the flag that keeps the repo's
+    exclusions the authority. The whole command runs as written when no
+    segment is one; a tabled tool with no changed file of its types to
+    check is named as not run; and a file list too long for the exec
+    request falls back to the tree run, named. A segment that does not
+    tokenize (unbalanced quoting the shell would also reject) leaves the
+    whole command unscoped."""
     parts = _SEGMENT_PARTS.split(command.command)
     found = _scoping_segment(parts)
     if found is None:
         return ScopedCommand(command, Scope.TREE)
-    index, tool = found
+    index, tool, cwd = found
     files = sorted(
-        path
+        path[len(cwd) :]
         for path in changed
-        if exists(path) and _suffix(path) in _TOOL_TYPES.get(tool, frozenset())
+        if exists(path)
+        and (not cwd or path.startswith(cwd))
+        and _suffix(path) in _TOOL_TYPES.get(tool, frozenset())
     )
     if not files:
         types = ", ".join(sorted(_TOOL_TYPES.get(tool, frozenset())))
         return ScopedCommand(command, None, note=f"no changed {types} file to check")
+    if len(shlex.join(files)) > SCOPED_LIST_BOUND_CHARS:
+        return ScopedCommand(command, Scope.TREE, note=_LIST_BOUND_NOTE)
     tokens = _tokens(parts[index])
     assert tokens is not None
     rewritten = list(tokens[:-1])
@@ -630,20 +650,53 @@ def _scoped(
     )
 
 
-def _scoping_segment(parts: list[str]) -> tuple[int, str] | None:
+def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
     """The segment of a captured segment split whose tokens are a tabled
-    tool's whole-tree form, with the tool -- or None when no segment is
-    one. The tool is the segment's own, not the command's classified
-    token: a chain can carry a scoping segment the command's first check
-    tool does not name."""
+    tool's whole-tree form, with the tool and the repo-relative directory
+    prefix the segment runs under -- its own `cd` segments', the step's
+    `working-directory` among them -- or None when no segment is one. The
+    tool is the segment's own, not the command's classified token: a chain
+    can carry a scoping segment the command's first check tool does not
+    name."""
+    cwd = ""
     for index in range(0, len(parts), 2):
         tokens = _tokens(parts[index])
         if tokens is None:
             continue
+        if len(tokens) == 2 and tokens[0] == "cd":
+            cwd = _dir_prefix(tokens[1])
+            continue
         tool = _scoped_form(tokens)
         if tool is not None:
-            return index, tool
+            return index, tool, cwd
     return None
+
+
+def _cwd_of(line: str) -> str:
+    """The repo-relative directory prefix a command's later segments run
+    under: its own `cd` segments' last target, or the root. The tree-run
+    marking reads it, because a tool run from a `working-directory:` step
+    prints its hit paths relative to that directory."""
+    cwd = ""
+    for segment in _SEGMENT_PARTS.split(line)[::2]:
+        tokens = _tokens(segment)
+        if tokens and len(tokens) == 2 and tokens[0] == "cd":
+            cwd = _dir_prefix(tokens[1])
+    return cwd
+
+
+def _dir_prefix(directory: str) -> str:
+    """A `cd` target as a repo-relative prefix the changed paths are
+    matched against: `.` is the root, `./pkg` and `pkg` are `pkg/`, and an
+    absolute target is returned as it stands -- it prefix-matches none of
+    the repo-relative changed paths, which is the honest answer, since the
+    pass cannot know where the checkout sits on the runner's disk."""
+    trimmed = directory
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    if trimmed in ("", "."):
+        return ""
+    return trimmed.rstrip("/") + "/"
 
 
 def _tokens(segment: str) -> list[str] | None:
@@ -686,18 +739,21 @@ _SEGMENT_PARTS = re.compile(r"(&&|\|\||;)")
 _CHANGED_HIT = re.compile(r"^(?P<path>\S+?):\d+:")
 
 
-def _mark_changed(tail: str, changed: frozenset[str] | set[str]) -> str:
+def _mark_changed(tail: str, changed: frozenset[str] | set[str], cwd: str) -> str:
     """A tree run's output lines shaped `path:line:` whose path the diff
     touches are marked, so a lens reading the tail can tell a hit on the
     change from the tree's pre-existing noise (skill step 2: filter the
     output to what the change touches rather than pretending the run was
-    scoped)."""
+    scoped). A run from a `working-directory:` step prints its paths
+    relative to that directory, so the `cd` the command's own text
+    carries is matched against too."""
     marked = []
     for line in tail.split("\n"):
         match = _CHANGED_HIT.match(line)
-        marked.append(
-            f"[changed] {line}" if match and match["path"] in changed else line
+        hit = match and (
+            match["path"] in changed or (cwd and cwd + match["path"] in changed)
         )
+        marked.append(f"[changed] {line}" if hit else line)
     return "\n".join(marked)
 
 
@@ -750,6 +806,13 @@ def grounding_evidence(
                 f"{result.command.family}: {result.command.command} -- "
                 f"not run ({result.note})"
             )
+    fallback = [r for r in outcome.results if r.ran and r.note]
+    if fallback:
+        lines.append(
+            "Commands whose changed-file list did not fit the command bound, "
+            "run over the tree instead: "
+            + "; ".join(result.command.command for result in fallback)
+        )
     if outcome.plan.dropped:
         lines.append(
             f"Commands past the pass's {GROUNDING_MAX_COMMANDS}-command cap, "
@@ -792,7 +855,7 @@ def _result_line(result: GroundingResult, changed: frozenset[str] | set[str]) ->
         return line + " (no output captured)"
     label = "output tail"
     if result.command.scope is Scope.TREE:
-        tail = _mark_changed(tail, changed)
+        tail = _mark_changed(tail, changed, _cwd_of(result.command.command))
         label = "output tail (hits on changed paths marked [changed])"
     return line + f", {label}:\n" + "\n".join(f"  {item}" for item in tail.split("\n"))
 
@@ -930,6 +993,14 @@ def grounding_coverage_lines(
             + "; ".join(
                 f"{quote(command.command)} ({quote(note)})" for command, note in notes
             )
+            + "."
+        )
+    fallback = [result for result in outcome.results if result.ran and result.note]
+    if fallback:
+        lines.append(
+            "Run over the tree instead (the changed-file list did not fit "
+            "the command bound): "
+            + "; ".join(quote(result.command.command) for result in fallback)
             + "."
         )
     if outcome.failure:
