@@ -649,6 +649,8 @@ def _scoped(
     rewritten = list(tokens[:-1])
     if tool in _FORCE_EXCLUDE_TOOLS and "--force-exclude" not in tokens:
         rewritten.append("--force-exclude")
+    if "--" not in rewritten:
+        rewritten.append("--")
     rewritten.extend(files)
     segment = parts[index]
     lead = segment[: len(segment) - len(segment.lstrip())]
@@ -674,7 +676,10 @@ def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
         if tokens is None:
             continue
         if len(tokens) == 2 and tokens[0] == "cd":
-            cwd = _join_cwd(cwd, tokens[1])
+            joined = _join_cwd(cwd, tokens[1])
+            if joined is None:
+                return None
+            cwd = joined
             continue
         tool = _scoped_form(tokens)
         if tool is not None:
@@ -682,12 +687,29 @@ def _scoping_segment(parts: list[str]) -> tuple[int, str, str] | None:
     return None
 
 
-def _join_cwd(cwd: str, target: str) -> str:
+def _join_cwd(cwd: str, target: str) -> str | None:
     """A `cd` target applied to the directory accumulated so far, so `cd
     pkg && cd sub` runs the later segments from `pkg/sub` -- not from
     `sub`, the last-target reading that drops every changed file the
-    walk's directories hold."""
+    walk's directories hold. None when the target cannot be resolved to a
+    repo-relative prefix at all: absolute (where the checkout sits on the
+    runner's disk is unknown), a parent walk (`..`), or an unexpanded
+    workflow expression or shell variable (`$`) -- the directory is
+    unknown, not any prefix this pass could name."""
+    if _unresolvable(target):
+        return None
     return _dir_prefix(cwd + target) if cwd else _dir_prefix(target)
+
+
+def _unresolvable(target: str) -> bool:
+    """Whether a `cd` target names a directory the pass cannot resolve to
+    a repo-relative prefix: an absolute path, a parent walk, or an
+    unexpanded workflow expression or shell variable. For these the
+    honest answer is that the directory is unknown -- the command runs
+    exactly as its workflow wrote it rather than being rewritten against
+    a guessed directory, and no changed file is reported as missing from
+    a directory nobody named."""
+    return target.startswith("/") or ".." in target.split("/") or "$" in target
 
 
 def _cwd_of(line: str) -> str:
@@ -695,16 +717,21 @@ def _cwd_of(line: str) -> str:
     under: the `cd` targets accumulated up to it -- the first segment the
     pass classifies as a check -- and never the `cd`s that come after it,
     which change the directory for what follows the check, not for the
-    check's own output paths. The tree-run marking reads it, because a
-    tool run from a `working-directory:` step prints its hit paths
-    relative to that directory."""
+    check's own output paths. A `cd` the pass cannot resolve leaves the
+    directory unknown, and the marking falls back to root-relative paths
+    alone. The tree-run marking reads it, because a tool run from a
+    `working-directory:` step prints its hit paths relative to that
+    directory."""
     cwd = ""
     for segment in _SEGMENT_PARTS.split(line)[::2]:
         tokens = _tokens(segment)
         if tokens is None:
             continue
         if len(tokens) == 2 and tokens[0] == "cd":
-            cwd = _join_cwd(cwd, tokens[1])
+            joined = _join_cwd(cwd, tokens[1])
+            if joined is None:
+                return ""
+            cwd = joined
             continue
         if _classify(segment) is not None:
             return cwd
