@@ -136,7 +136,7 @@ def test_a_lineage_commit_cited_as_where_a_run_ran_is_named():
     the commit is this PR's own (the mutant that treats every lineage
     citation as a plain commit mention fails here)."""
     text = _section(
-        f"`gate` on `{OTHER_SHA[:8]}` (run 1234567).",
+        f"`gate` on `{OTHER_SHA[:8]}` (run {STALE_RUN}).",
         commits=_commits(
             (OTHER_SHA, "Keep the round log on both paths"),
             (HEAD_SHA, "Pass the round log through the trace wrapper"),
@@ -304,6 +304,18 @@ def test_a_run_claim_does_not_span_lines():
     assert text.endswith("None.")
 
 
+def test_a_count_in_a_run_claim_shape_is_not_a_claim():
+    """The figure inside the claim shape answers the run id's own shape: a
+    count in parentheses after a SHA -- "retried (run 3 times)" -- is not a
+    claim about where a run ran (the mutant that reads any figure in the
+    claim shape names the lineage commit and fails here)."""
+    text = _section(
+        f"The rebase commit `{OTHER_SHA[:8]}` was retried (run 3 times).",
+        commits=_commits((OTHER_SHA, "Keep the round log")),
+    )
+    assert text.endswith("None.")
+
+
 def test_a_gather_failure_says_the_evidence_is_incomplete():
     """Incomplete evidence is not absence: when the gather had a fetch
     failure or an omission, an unbacked citation reads as unsettled, not
@@ -322,7 +334,7 @@ def test_incomplete_evidence_keeps_the_known_lineage_commit():
     itself, so the incomplete gather does not unsettle it (the mutant that
     blanks every line under an incomplete gather fails here)."""
     text = _section(
-        f"`gate` on `{OTHER_SHA[:8]}` (run 1234567).",
+        f"`gate` on `{OTHER_SHA[:8]}` (run {STALE_RUN}).",
         commits=_commits((OTHER_SHA, "Keep the round log")),
         complete=False,
     )
@@ -351,10 +363,12 @@ def test_a_job_id_in_the_evidence_does_not_back_a_run_citation():
     only as a job's id is not backed -- jobs are not runs (the mutant that
     drops the kind filter silences the citation and fails here)."""
     text = _section(
-        "run 9 reported green.",
-        held=run_ids_held((helpers.item(name="9", kind=SourceKind.JOB),)),
+        "run 90000000 reported green.",
+        held=run_ids_held((helpers.item(name="90000000", kind=SourceKind.JOB),)),
     )
-    assert "`9`, cited in the PR body: no run with that id in the evidence." in text
+    assert (
+        "`90000000`, cited in the PR body: no run with that id in the evidence." in text
+    )
 
 
 def test_a_run_cited_as_run_id_is_a_run_citation():
@@ -398,6 +412,74 @@ def test_a_run_citation_does_not_span_lines():
     assert text.endswith("None.")
 
 
+def test_a_verb_run_with_a_count_is_not_a_citation():
+    """ "runs 4 shards", "runs 3 times", "run 4 workers", "runs 2x" -- the
+    run words used as a verb with a count are prose, and the section's
+    lines must all be true; a run id is a long figure, so a short number
+    after the run words is never a citation (the mutant that reads any
+    digit run after the run words cites the counts and fails here)."""
+    for body in (
+        "CI runs 4 shards.",
+        "the job runs 3 times.",
+        "we run 4 workers.",
+        "it runs 2x faster.",
+        "run 1234567 was tried.",
+    ):
+        text = _section(body)
+        assert text.endswith("None."), body
+
+
+def test_a_sha_looking_token_after_run_is_not_half_a_run_id():
+    """ "run 61273b4f" cites the SHA, not the digits before its first hex
+    letter: the run id's digits end at a non-alphanumeric character (the
+    mutant that drops the trailing boundary reports run 61273 and fails
+    here)."""
+    text = _section(f"we run `{STALE_SHA}` in the traces.")
+    assert f"`{STALE_SHA}`, cited in the PR body" in text
+    assert "`61273`, cited in the PR body" not in text
+
+
+def test_an_eight_digit_figure_after_the_run_words_is_a_citation():
+    """The minimum is the shape line: eight digits or more after the run
+    words is a run citation (the mutant that raises the minimum above the
+    shape a real run id takes silences it and fails here)."""
+    text = _section("run 12345678 was green.")
+    assert (
+        "`12345678`, cited in the PR body: no run with that id in the evidence." in text
+    )
+
+
+def test_run_digits_that_run_into_letters_are_not_a_citation():
+    """The run id's digits end at a non-alphanumeric character: digits that
+    run straight into letters are not a run id's ending, so the digit run
+    is not cited (the mutant that drops the trailing boundary cites the
+    digit run and fails here)."""
+    text = _section("run 12345678abc happened.")
+    assert "`12345678`, cited in the PR body: no run with that id" not in text
+
+
+def test_the_citations_keep_first_seen_order_across_the_run_words():
+    """The section's lines follow the text's own order across every run
+    word shape: a "runs N" cited before a "run M" lists N first (the
+    mutant that collects one pattern at a time lists M first and fails
+    here)."""
+    text = _section(f"runs {STALE_RUN} happened before run {HELD_RUN}.")
+    first = text.splitlines()[-2]
+    assert first.startswith(f"- `{STALE_RUN}`"), text
+
+
+def test_a_run_id_citation_tolerates_gaps_within_its_line():
+    """ "run  id N" and "run\tid N" are the "run id N" shape with ordinary
+    spacing (the mutant that allows exactly one space misses both and
+    fails here)."""
+    for body in (f"run  id {STALE_RUN} failed.", f"run\tid {STALE_RUN} failed."):
+        text = _section(body)
+        assert (
+            f"`{STALE_RUN}`, cited in the PR body: no run with that id in "
+            "the evidence." in text
+        ), body
+
+
 def test_a_prefix_shared_by_the_head_and_a_lineage_commit_resolves_to_the_head():
     """A cited prefix both the head and a lineage commit share resolves to
     the head first, then the base, then the lineage's history order -- a
@@ -423,7 +505,7 @@ def test_a_sha_cited_plainly_and_as_a_run_claim_is_one_run_claim_line():
     text = _section(
         f"commit `{OTHER_SHA[:8]}` moved the file.",
         commits=_commits(
-            (OTHER_SHA, f"Gate on `{OTHER_SHA[:8]}` (run 1234567)"),
+            (OTHER_SHA, f"Gate on `{OTHER_SHA[:8]}` (run {STALE_RUN})"),
             (HEAD_SHA, "At the head"),
         ),
     )

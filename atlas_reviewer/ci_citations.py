@@ -23,11 +23,17 @@ block. It is not a finding and not a verdict; the lens decides.
 What counts as cited, and what is never listed:
 
 - A run id is cited by digits after the run words -- "run 43429340358",
-  "run: 43429340358", "run #123", "run `43429340358`", "run id 43429340358",
-  "runs 43429340358" -- or by a `/actions/runs/<id>` URL. The gap between
-  the words and the digits stays on their own line; a paragraph ending in
-  "run" and a decimal number opening the next is prose, not a citation. A
-  run id the evidence holds lists nothing.
+  "run: 43429340358", "run #43429340358", "run `43429340358`",
+  "run id 43429340358", "runs 43429340358" -- or by a `/actions/runs/<id>`
+  URL. A run id is a long figure (an Actions run id carries at least eight
+  digits today), so a shorter number after the run words is a count, not a
+  citation -- "runs 4 shards" and "run 3 times" are prose -- and the
+  digits end at a non-alphanumeric character, so a SHA's digits are never
+  half a run id. The gap between the words and the digits stays on their
+  own line; a paragraph ending in "run" and a decimal number opening the
+  next is prose, not a citation. The citations keep the text's own
+  first-seen order across every shape. A run id the evidence holds lists
+  nothing.
 - A commit SHA is cited by 7 to 40 hex characters in either case, matched
   by prefix against the full SHAs the snapshot knows -- head first, then
   the base, then the lineage in history order, so a prefix several of them
@@ -41,7 +47,9 @@ What counts as cited, and what is never listed:
 - A lineage commit cited as where a run ran -- the "`<tool>` on `<sha>`
   (run `<id>`)" shape -- is listed: it claims CI state at a commit that is
   not the reviewed head, which is exactly the stale shape the stale
-  evidence table already labels.
+  evidence table already labels. The paired figure answers the run id's
+  own shape, so a count in the parentheses -- "retried (run 3 times)" --
+  is not a claim.
 
 An incomplete gather is not absence: when the gather had a fetch failure
 or an omission, an unbacked citation reads as unsettled ("the evidence is
@@ -64,14 +72,19 @@ BODY_WHERE = "the PR body"
 SUBJECT_WHERE = "a commit subject"
 
 # Digits after the run words -- bare ("run 43429340358"), after a colon
-# ("run: 43429340358"), behind a hash ("run #123"), inside a code span
-# ("run `43429340358`"), or after "run id" or the plural "runs" -- and the
-# id in an Actions run URL. The gap stays on the citation's own line: a
-# paragraph ending in "run" and a decimal number opening the next is prose,
-# not a citation.
-_RUN_ID = re.compile(r"(?i)\brun\b[ \t]*(?:[:#][ \t]*)*`?(\d+)`?")
-_RUN_ID_WORDS = re.compile(r"(?i)\brun ids?\b[ \t]*(?:[:#][ \t]*)*`?(\d+)`?")
-_RUNS = re.compile(r"(?i)\bruns\b[ \t]*(?:[:#][ \t]*)*`?(\d+)`?")
+# ("run: 43429340358"), behind a hash ("run #43429340358"), inside a code
+# span ("run `43429340358`"), or after "run id" or the plural "runs" -- and
+# the id in an Actions run URL. A run id is a long figure (an Actions run
+# id carries at least eight digits today), so a shorter number after the
+# run words is a count, not a citation; the digits end at a
+# non-alphanumeric character, so a SHA's digits are never half a run id;
+# and the gap stays on the citation's own line, so a paragraph ending in
+# "run" and a number opening the next is prose.
+_RUN_ID = re.compile(r"(?i)\brun\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])")
+_RUN_ID_WORDS = re.compile(
+    r"(?i)\brun[ \t]+ids?\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])"
+)
+_RUNS = re.compile(r"(?i)\bruns\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])")
 _RUN_URL = re.compile(r"/actions/runs/(\d+)")
 # A 7-to-40-hex token in either case, delimited by non-hex on both sides,
 # so a longer hex run (a 64-character digest) matches nowhere inside
@@ -80,9 +93,11 @@ _RUN_URL = re.compile(r"/actions/runs/(\d+)")
 _SHA = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
 # A SHA cited as where a run ran: the "`<sha>` (run `<id>`)" shape, the
 # citation paired with the run id it claims. The gaps stay on the claim's
-# own line, like the run-word gap.
+# own line, like the run-word gap, and the paired figure answers the run
+# id's own shape.
 _RUN_CLAIM_SHA = re.compile(
-    r"`?([0-9a-f]{7,40})`?[ \t]*\([ \t]*run[ \t]+`?#?\d+", re.IGNORECASE
+    r"`?([0-9a-f]{7,40})`?[ \t]*\([ \t]*run[ \t]+`?#?\d{8,}`?(?![0-9A-Za-z])",
+    re.IGNORECASE,
 )
 
 
@@ -169,12 +184,15 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
         # The run-claim SHAs of THIS text only: a SHA another text pairs
         # with a run is that text's claim, not this occurrence's.
         claimed = set(_RUN_CLAIM_SHA.findall(text))
-        for match in (
-            *_RUN_ID.finditer(text),
-            *_RUN_ID_WORDS.finditer(text),
-            *_RUNS.finditer(text),
-        ):
-            add_run(int(match.group(1)), where)
+        # Every run-word shape in one pass, in the text's own order: the
+        # section's lines follow first-seen order, not pattern order.
+        figures = sorted(
+            (match.start(), match.group(1))
+            for pattern in (_RUN_ID, _RUN_ID_WORDS, _RUNS)
+            for match in pattern.finditer(text)
+        )
+        for _, digits in figures:
+            add_run(int(digits), where)
         for match in _RUN_URL.finditer(text):
             add_run(int(match.group(1)), where)
         for match in _SHA.finditer(text):
