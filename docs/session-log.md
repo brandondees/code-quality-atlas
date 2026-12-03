@@ -7815,7 +7815,9 @@ explicit `--reasoning-max-tokens` keeps the token-hint form and wins,
 the unified `reasoning` parameter accepting either but not both
 (OpenRouter's reasoning-tokens guide, fetched 2026-12-03). The usage-log
 line and the completion span name what the request actually sent — the
-effort or the hint, never both. The reservation depends on neither.
+effort or the hint, never both, and neither when the request carries no
+`reasoning` parameter at all (an endpoint that does not list it). The
+reservation depends on neither.
 
 The replay: each tool-call response's `reasoning_details` are kept on
 the turn's `ToolCalls` and on the `AssistantCalls` the loop appends, and

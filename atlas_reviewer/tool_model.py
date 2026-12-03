@@ -600,11 +600,10 @@ def _payload(
             selected.supported,
             reasoning,
             model_id=provider.model_id,
-            # Layer 2 of this stack (#976) replays every response's
-            # reasoning_details onto the next turn's assistant message,
-            # and `exclude: true` removes them from the response, so this
-            # layer's requests already never send it. The reasoning
-            # tokens are billed either way.
+            # The adapter replays every response's reasoning_details onto
+            # the next turn's assistant message, and `exclude: true`
+            # removes them from the response, so the service's requests
+            # never send it. The reasoning tokens are billed either way.
             exclude=False,
         )
     )
