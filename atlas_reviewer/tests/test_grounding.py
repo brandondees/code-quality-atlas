@@ -174,6 +174,192 @@ def test_the_evidence_block_routes_the_results_by_family():
     )
 
 
+CLEAN_COV_TAIL = (
+    "14 passed in 0.02s\n"
+    "\n"
+    "---------- coverage: platform linux, python 3.12 ----------\n"
+    "Name              Stmts   Miss  Cover   Missing\n"
+    "------------------------------------------------------\n"
+    "calc.py              10      1    90%   7\n"
+    "TOTAL                10      1    90%\n"
+)
+
+
+def test_a_clean_test_run_carries_the_coverage_summary_it_printed():
+    """The test family's evidence is the repo's own test runner plus its
+    coverage config (`grounding-review-in-tool-output`, Tests & coverage):
+    a declared test command that runs its coverage config prints the
+    summary table at the output's end, and a clean run's line in the
+    evidence block used to read `(clean)` with none of it -- so the
+    summary reached the lenses only when the run failed, the one case
+    where it matters least. The block now carries the table beside the
+    clean line, when the command printed one: the summary is the
+    command's own output, not a second run or a new tool."""
+    plan = grounding_plan(WORKFLOW)
+    lint, mypy_type, test = plan.commands
+    outcome = GroundingOutcome(
+        plan,
+        (
+            GroundingResult(lint, exit=0),
+            GroundingResult(mypy_type, exit=0),
+            GroundingResult(test, exit=0, tail=CLEAN_COV_TAIL),
+        ),
+    )
+    text = grounding_evidence(outcome, nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    assert "Name              Stmts   Miss  Cover   Missing" in text
+    assert "TOTAL                10      1    90%" in text
+
+
+def test_a_clean_run_that_printed_no_coverage_summary_reads_clean_alone():
+    """A clean run whose output carries no coverage table -- a runner
+    without a coverage config, a lint or type command -- reads `(clean)`
+    and nothing more: the block carries what the command printed, never
+    an invented summary."""
+    plan = grounding_plan(WORKFLOW)
+    lint, mypy_type, test = plan.commands
+    outcome = GroundingOutcome(
+        plan,
+        (
+            GroundingResult(lint, exit=0),
+            GroundingResult(mypy_type, exit=0),
+            GroundingResult(test, exit=0, tail="14 passed in 0.02s\n"),
+        ),
+    )
+    text = grounding_evidence(outcome, nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    assert "TOTAL" not in text
+
+
+def _coverage_table(rows: int) -> str:
+    """A coverage.py-shaped summary table with `rows` file rows: the
+    header and separator the tool prints, one row per file, and the
+    `TOTAL` row at the end -- the shape the repo's own `--cov` run
+    prints."""
+    lines = [
+        "14 passed in 0.02s",
+        "",
+        "---------- coverage: platform linux, python 3.12 ----------",
+        "Name              Stmts   Miss  Cover   Missing",
+        "------------------------------------------------------",
+    ]
+    lines.extend(f"module_{i:03d}.py        10      1    90%   7" for i in range(rows))
+    lines.append(f"TOTAL              {10 * rows:6}    {rows}    90%")
+    return "\n".join(lines) + "\n"
+
+
+def _cov_outcome(test_tail: str, ran=(0, 0)):
+    plan = grounding_plan(WORKFLOW)
+    lint, mypy_type, test = plan.commands
+    return GroundingOutcome(
+        plan,
+        (
+            GroundingResult(lint, exit=ran[0]),
+            GroundingResult(mypy_type, exit=ran[1]),
+            GroundingResult(test, exit=0, tail=test_tail),
+        ),
+    )
+
+
+def test_a_many_row_coverage_table_extracts_its_header_and_total():
+    """A realistic table -- the gate's own `--cov` summary, one row per
+    module -- sits far more than a screen above its `TOTAL` row: the
+    header search must reach it with no arbitrary window, or a table of
+    the size the repo's own command prints yields no summary and the
+    line falls back to `(clean)` (fix round 1: the first cut searched
+    only a few rows back and missed every real table)."""
+    text = grounding_evidence(_cov_outcome(_coverage_table(90)), nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    assert "Name              Stmts   Miss  Cover   Missing" in text
+    assert "TOTAL" in text
+
+
+def test_a_huge_coverage_table_is_bounded_and_the_gaps_stay_named():
+    """A table longer than the block's own cap must not push the trailing
+    gap lines -- the not-run notes, the unparseable-workflow names --
+    past the block's cap, where the block's truncation would cut them
+    silently: a gap is named, never cut. The table keeps its header and
+    its total row with the cut named between them, and whatever the
+    block's budget would have cut is still on the page."""
+    plan = grounding_plan(WORKFLOW)
+    outcome = GroundingOutcome(
+        plan,
+        (
+            GroundingResult(plan.commands[0], note="the wall budget was spent"),
+            GroundingResult(plan.commands[2], exit=0, tail=_coverage_table(400)),
+        ),
+    )
+    text = grounding_evidence(outcome, nonce="f00dfeed")
+    assert "TOTAL" in text
+    assert "[... file rows cut ...]" in text
+    named = text.index("not run (the wall budget was spent)")
+    assert named > text.index("TOTAL"), text[named - 200 : named + 80]
+
+
+def test_a_table_whose_header_names_no_cover_column_prints_no_summary():
+    """The header must name the columns coverage.py's report carries:
+    a table whose header carries `Name` and `Stmts` but no `Cover` is
+    some other tool's table, and presenting it as the coverage summary
+    would be output the command did not print (the recognition's
+    no-Cover mutant dies here)."""
+    tail = (
+        "14 passed in 0.02s\n"
+        "Name              Stmts   Miss\n"
+        "--------------------------------------\n"
+        "calc.py              10      1\n"
+        "TOTAL                10      1\n"
+    )
+    text = grounding_evidence(_cov_outcome(tail), nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    assert "TOTAL" not in text
+
+
+def test_the_summary_is_the_last_table_s_own_not_a_splice_of_two():
+    """Two coverage tables in one captured tail -- a rerun, a retry, a
+    spliced capture -- must not read as one table spanning both: the
+    header pairs with the last table's own `TOTAL` row, so the summary
+    is the run's final table and never a hybrid (the first-`TOTAL`
+    mutant and the across-tables pairing die here)."""
+    first = (
+        "---------- coverage: the first run ----------\n"
+        "Name              Stmts   Miss  Cover   Missing\n"
+        "------------------------------------------------------\n"
+        "alpha.py             10      5    50%   1-5\n"
+        "TOTAL                10      5    50%\n"
+    )
+    second = (
+        "---------- coverage: the rerun ----------\n"
+        "Name              Stmts   Miss  Cover   Missing\n"
+        "------------------------------------------------------\n"
+        "beta.py              10      1    90%   7\n"
+        "TOTAL                10      1    90%\n"
+    )
+    text = grounding_evidence(_cov_outcome(first + "\n" + second), nonce="f00dfeed")
+    assert "TOTAL                10      1    90%" in text
+    assert "alpha.py" not in text
+
+
+def test_a_total_without_its_own_header_prints_no_summary():
+    """A stray `TOTAL` row with no header above it -- the last table's
+    header scrolled out of the capture, say -- prints no summary even
+    when an earlier table's header sits higher in the tail: the scan
+    stops at the previous `TOTAL` row, so the earlier table's header is
+    never paired across the boundary with a total it did not close."""
+    first = (
+        "Name              Stmts   Miss  Cover   Missing\n"
+        "------------------------------------------------------\n"
+        "alpha.py             10      5    50%   1-5\n"
+        "TOTAL                10      5    50%\n"
+    )
+    filler = "\n".join(f"collected {i} files" for i in range(12)) + "\n"
+    text = grounding_evidence(
+        _cov_outcome(first + filler + "TOTAL                99      0   100%\n"),
+        nonce="f00dfeed",
+    )
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    assert "alpha.py" not in text
+
+
 def test_the_evidence_block_names_an_empty_inventory_and_a_failed_pass():
     text = grounding_evidence(
         GroundingOutcome(GroundingPlan((), ()), ()), nonce="f00dfeed"

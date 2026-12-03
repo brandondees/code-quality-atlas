@@ -7539,3 +7539,43 @@ The third slice of the reviewer-parity plan, cut back by Brandon's scope call to
 The change is prompt wording only; the reply JSON, the loop's acceptance logic and the verdict are untouched. Both no-findings rules lose the license and keep the bare allowance — 'With no findings, reply with "findings": []' — with no sentence saying what makes an empty reply count: the loop's coverage machinery (the paged page bookkeeping, the D58 unread nudge, D65's prefix-path attestation) decides that mechanically, as it always has. And `_EXECUTION` ports two rules the CC procedure reviews under but that lived only in the merge-side synthesizer skill, close to their source wording in `skills/synthesizing-review-findings/SKILL.md` (vendored at `.claude/skills/synthesizing-review-findings/SKILL.md`): the provisional-claim rule (a falsifiable claim the lens did not itself run, reproduce or measure — deploy-time behavior, a numeric bound holding at real scale, a tool result such as "type-checks clean, 0 errors" — is not stated as fact, in a finding or by an empty reply), and the shape-sweep rule (a confirmed defect with a nameable, reusable shape is swept for over the whole tree with a targeted grep before the finding is reported; the other hits go under the finding's `siblings`, each held to the quote-the-line gate, the pattern and scope stated so a partial sweep reads as partial, and an unsearchable shape is never presented as swept clean). The source's verdict logic stays merge-side; the "mark it unverified" reporting half stays out, since it would need a new reply field.
 
 An earlier draft of this slice went further — a per-construct verification rule, a mutate-each-changed-condition sentence, and, after two review rounds on the PR, a pinned gap-finding class — and Brandon cut it back to parity only; those left with their tests. The pin `test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share` asserts the two ported rules' sentences and the bare no-findings allowance in both layouts, the absence of both license sentences and of the cut rules' text, and that outside the reading paragraphs the two flattened texts are identical; the byte-identity and scripted-clean pins pass unchanged. Offline only: no live model call was made, and no offline test can show the prompt changes model behavior — that is the owner's post-merge live check on the #961 fixture against the frozen key (issue #971's acceptance; baseline 5 of 7 key items at $1.04). Recorded as D107, renumbered after #962's merged Sprites-failure entry took D106.
+
+## 2026-12-03 — the coverage summary a clean test run printed reaches the tool-evidence block (parity slice 1's evidence piece)
+
+The grounding block's clean-run line used to read `(clean)` and stop, so the
+coverage summary the repo's own test command printed — the table its coverage
+config puts at the output's end — reached the test-family lenses only when the
+run failed. The block now carries the table beside the clean line when the
+command printed one: found in the already-captured tail from the coverage.py
+header (`Name` … `Stmts` … `Cover`) through the `TOTAL` row. Nothing else
+moves — no second run, no new tool, and the draft's coverage lines are
+untouched; output with no such table reads `(clean)` exactly as before, since
+the block carries what the command printed and never a summary inferred from
+absence. A `TOTAL` row with no header above it prints no summary either; a
+coverage tool whose summary is shaped differently (a `jest`-style table whose
+totals row is not `TOTAL`) prints none — that would be a second summary shape
+to recognize, and it is named in the PR body as a suggestion rather than
+guessed at. Recorded as D110.
+
+## 2026-12-03 — the coverage summary's fix round (the header window, the table's bound, the per-table pairing)
+
+The review round on the coverage-summary slice found three defects in the first
+cut. The header search reached only a fixed few rows above the last `TOTAL`
+row, so a table of the size the gate's own `--cov` summary prints — one row per
+module — produced no summary at all and the line fell back to `(clean)`: the
+recognition worked only on toy tables. The search now runs back to the header
+with no window. The extracted table was also unbounded: a table longer than the
+block's cap would have pushed the trailing gap lines — the not-run notes, the
+unparseable-workflow names — past the block's own truncation, cut silently, so
+the table is now bounded to the same bound a failing run's output tail gets and
+keeps its header and total with the cut named between them. And nothing stopped
+the header scan at a table boundary: two coverage tables in one captured tail
+(a rerun, a spliced capture) could have been paired into one table spanning
+both, so the scan now stops at the previous `TOTAL` row and the header pairs
+with the last table's own total only.
+
+Each defect has its pin, and each recognition mutant was run and died on it:
+the many-row table and the bounded-table-with-named-gaps tests failed on the
+first cut; the no-`Cover`-column header, the last-table-not-a-splice, and the
+stray-`TOTAL`-with-no-header-of-its-own pins hold the regex and the pairing
+against their mutants. The D110 entry carries the update.
