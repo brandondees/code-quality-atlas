@@ -703,7 +703,7 @@ The grounding block's own text said a hit is evidence for the lens that owns its
 
 `_EXECUTION` gains one sentence in the same paragraph slice 3 edited, worded from the skill's step-4 table and its check-every-hit-against-the-diff discipline bullet: a tool hit in the block is input, never a finding on its own authority; report it only when you independently agree the flagged code is wrong, and cite the tool and rule id as evidence; and check every hit against the diff before reporting it. The issue's stricter clause — do not report a hit on a path the diff does not touch — is not ported: the skill's wording supports checking each hit against the diff, not a categorical prohibition, so the clause went to the PR's suggestions list instead of the diff. Offline only, with the routing mutants run and killed; the prompt's effect on model behavior is the owner's post-merge live check on the #961 fixture.
 
-## 2026-12-03 — the scoping rewrite stops handing the tool deleted paths, and keeps the repo's exclusions authoritative (D109, fix round 1)
+## 2026-12-03 — the scoping rewrite stops handing the tool deleted paths, and keeps the repo's exclusions authoritative (D111, fix round 1)
 
 ## 2026-12-03 — the scoping rewrite stops handing the tool deleted paths, and keeps the repo's exclusions authoritative (D111, fix round 1)
 

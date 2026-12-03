@@ -997,6 +997,7 @@ def test_the_fallback_gap_is_named_in_the_evidence_and_the_coverage_lines():
     outcome = GroundingOutcome(plan, results)
     text = grounding_evidence(
         GroundingOutcome(plan, results),
+        lens="checking-idioms-and-consistency",
         changed={long_name, "a.py"},
         nonce="f00dfeed",
     )
@@ -1025,6 +1026,7 @@ def test_a_tree_run_under_a_working_directory_marks_its_cwd_relative_hits():
     )
     text = grounding_evidence(
         outcome,
+        lens="checking-idioms-and-consistency",
         changed={"pkg/a.py"},
         nonce="f00dfeed",
     )
