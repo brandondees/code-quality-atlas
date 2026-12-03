@@ -190,13 +190,21 @@ class OpenRouterLensModel:
         bounds = resolve_per_call(self.per_call, terms)
         return bounds.max_input_tokens
 
-    def _reasoning(self, bounds: ResolvedCall) -> ReasoningSetting:
-        """What the requests ask the model to think with. An explicit
-        `reasoning_max_tokens` keeps the token-hint form -- the tightened
-        hint the bounds carry, so a smaller output cap still leaves the
-        reply room -- and wins over the effort, the two being alternatives
-        on OpenRouter's `reasoning` parameter; unset, the configured
-        effort goes out with no token hint."""
+    def _reasoning(
+        self, bounds: ResolvedCall, selected: SelectedEndpoints
+    ) -> ReasoningSetting | None:
+        """What the requests ask the model to think with, or None when
+        the request sends no `reasoning` parameter at all. The selected
+        endpoints must all list `reasoning` -- the same gate
+        `optional_parameters` applies to the body it builds, taken here
+        so the facts the response records name only what actually went
+        out. Set, an explicit `reasoning_max_tokens` keeps the token-hint
+        form -- the tightened hint the bounds carry, so a smaller output
+        cap still leaves the reply room -- and wins over the effort, the
+        two being alternatives on OpenRouter's `reasoning` parameter;
+        unset, the configured effort goes out with no token hint."""
+        if "reasoning" not in selected.supported:
+            return None
         if self.per_call.reasoning_max_tokens is not None:
             return ReasoningSetting(
                 self.per_call.reasoning_effort, bounds.reasoning_max_tokens
@@ -211,7 +219,12 @@ class OpenRouterLensModel:
         self._ready_for_turn = (terms, counts_byok, selected)
         bounds = _bounds(self.per_call, terms, request)
         payload = _payload(
-            self.provider, request, terms, bounds, selected, self._reasoning(bounds)
+            self.provider,
+            request,
+            terms,
+            bounds,
+            selected,
+            self._reasoning(bounds, selected),
         )
         if request.system != self._last_system:
             # A different system prompt is a different conversation (a
@@ -237,7 +250,7 @@ class OpenRouterLensModel:
                         terms,
                         bounds,
                         selected,
-                        self._reasoning(bounds),
+                        self._reasoning(bounds, selected),
                     )
                 )
             ),
@@ -298,7 +311,12 @@ class OpenRouterLensModel:
         uncapped = replace(request, max_output_tokens=None)
         bounds = _bounds(self.per_call, terms, uncapped)
         payload = _payload(
-            self.provider, uncapped, terms, bounds, selected, self._reasoning(bounds)
+            self.provider,
+            uncapped,
+            terms,
+            bounds,
+            selected,
+            self._reasoning(bounds, selected),
         )
         fixed = input_token_bound(json.dumps(payload)) * terms.input_rate
         left = budget_usd - fixed - terms.request_fee
@@ -365,7 +383,7 @@ class OpenRouterLensModel:
             terms,
             capped_bounds,
             selected,
-            self._reasoning(capped_bounds),
+            self._reasoning(capped_bounds, selected),
         )
         input_tokens = input_token_bound(json.dumps(payload))
         price = (
@@ -388,7 +406,12 @@ class OpenRouterLensModel:
         terms, counts_byok, selected = self._ready() if cached is None else cached
         bounds = _bounds(self.per_call, terms, request)
         payload = _payload(
-            self.provider, request, terms, bounds, selected, self._reasoning(bounds)
+            self.provider,
+            request,
+            terms,
+            bounds,
+            selected,
+            self._reasoning(bounds, selected),
         )
         url = f"{self.provider._api_url}/chat/completions"
         body = json.dumps(payload).encode()
@@ -449,7 +472,7 @@ class OpenRouterLensModel:
             counts_byok,
             self.provider.model_id,
             bounds.max_output_tokens,
-            self._reasoning(bounds),
+            self._reasoning(bounds, selected),
         )
 
     def _send(
@@ -548,7 +571,7 @@ def _payload(
     terms: ModelTerms,
     limits: ResolvedCall,
     selected: SelectedEndpoints,
-    reasoning: ReasoningSetting,
+    reasoning: ReasoningSetting | None,
 ) -> dict[str, Any]:
     if not request.tools and _carries_tool_work(request.messages):
         raise BoundaryError(
@@ -576,10 +599,11 @@ def _payload(
             selected.supported,
             reasoning,
             model_id=provider.model_id,
-            # The adapter replays every response's reasoning_details onto
-            # the next turn's assistant message, and `exclude: true`
-            # removes them from the response, so the service's requests
-            # never send it. The reasoning tokens are billed either way.
+            # Layer 2 of this stack (#976) replays every response's
+            # reasoning_details onto the next turn's assistant message,
+            # and `exclude: true` removes them from the response, so this
+            # layer's requests already never send it. The reasoning
+            # tokens are billed either way.
             exclude=False,
         )
     )
@@ -718,7 +742,7 @@ def _turn(
     counts_byok: bool,
     model_id: str,
     output_cap: int,
-    reasoning: ReasoningSetting,
+    reasoning: ReasoningSetting | None,
 ) -> ModelTurn:
     usage = data.get("usage")
     usage_obj = usage if isinstance(usage, dict) else {}
@@ -801,7 +825,8 @@ def _remember(
     reasoning the request actually sent -- the hint when the token-hint
     form went out, the effort when the effort form did, neither when the
     request carries no `reasoning` parameter (the tenant endpoint's path
-    sends none) -- never both."""
+    sends none, and an agentic route whose endpoints do not all list
+    `reasoning` gets none either) -- never both."""
     details = usage.get("completion_tokens_details")
     prompt_details = usage.get("prompt_tokens_details")
     finish_reason = finish if isinstance(finish, str) else None

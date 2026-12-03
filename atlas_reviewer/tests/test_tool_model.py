@@ -218,6 +218,25 @@ def test_the_tool_request_omits_parameters_the_endpoint_does_not_list():
     assert sent_body["reasoning"] == {"effort": "medium"}
 
 
+def test_an_endpoint_without_reasoning_records_no_effort_and_no_hint():
+    """The facts record the reasoning the request actually sent, taken at
+    the same supported gate that builds the body. An endpoint that does
+    not list `reasoning` gets no reasoning parameter at all -- the body
+    carries none -- so neither an effort nor a hint is stamped on the
+    facts the span and the usage log read."""
+    bare, _fake = model(
+        reply(completion("done", usage={"cost": "0.01", "is_byok": False})),
+        zdr=reply(zdr_payload(parameters=["max_tokens", "tools"])),
+    )
+    bare.turn(request())
+    body = sent(_fake)
+    assert "reasoning" not in body
+    facts = take_call()
+    assert facts is not None
+    assert facts.reasoning_effort is None
+    assert facts.reasoning_hint is None
+
+
 def test_a_finalize_turn_keeps_the_tools_alongside_the_tool_history():
     """The repeated-refusal stop's finalize turn (issue #693) rides on a
     conversation that already holds assistant tool calls and tool
@@ -608,7 +627,12 @@ def _payload_of(lens: OpenRouterLensModel, ask: TurnRequest) -> dict:
     terms, _counts, selected = lens._ready()
     bounds = resolve_per_call(lens.per_call, terms)
     return _payload(
-        lens.provider, ask, terms, bounds, selected, lens._reasoning(bounds)
+        lens.provider,
+        ask,
+        terms,
+        bounds,
+        selected,
+        lens._reasoning(bounds, selected),
     )
 
 

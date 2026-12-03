@@ -835,7 +835,7 @@ def sends_cache_control(model_id: str, supported: frozenset[str]) -> bool:
 
 def optional_parameters(
     supported: frozenset[str],
-    reasoning: ReasoningSetting,
+    reasoning: ReasoningSetting | None,
     *,
     model_id: str,
     exclude: bool = True,
@@ -848,13 +848,15 @@ def optional_parameters(
     hint -- the unified `reasoning` parameter accepts either `effort` or
     `max_tokens`, not both
     (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens,
-    fetched 2026-12-03). `exclude` is sent only when true: with it false
+    fetched 2026-12-03). A None setting sends no `reasoning` parameter at
+    all: the adapter's own supported gate has already decided, and the
+    two must agree. `exclude` is sent only when true: with it false
     the response carries the model's reasoning back, which the tool loop
     replays, and the tokens are billed either way. `cache_control`
     follows `sends_cache_control`.
     """
     extra: dict[str, Any] = {}
-    if "reasoning" in supported:
+    if reasoning is not None and "reasoning" in supported:
         asked: dict[str, Any] = (
             {"max_tokens": reasoning.max_tokens}
             if reasoning.max_tokens is not None
