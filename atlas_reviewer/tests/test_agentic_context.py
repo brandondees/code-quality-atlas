@@ -33,6 +33,7 @@ from atlas_reviewer.ci_block import (
     SOURCE as CI_SOURCE,
 )
 from atlas_reviewer.ci_block import ci_block
+from atlas_reviewer.ci_citations import HEADING as HEADING_989
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.conversation import (
     GUIDELINE_CHARS,
@@ -1001,6 +1002,52 @@ def test_the_whole_branchs_ci_reaches_the_first_turn(tmp_path):
         assert "| failure | check_run | integration |" in fenced.group(1)
 
 
+def test_the_body_citations_reach_the_first_turns_fenced_block(tmp_path):
+    """The wiring carries the PR body and the base SHA into the block's
+    citations section through the CLI path: a body citing a SHA outside
+    the PR's lineage and a run the evidence does not hold is named in the
+    fenced block every lens sees, and its citation of the commit the pull
+    targets is not listed -- what `parse_pull` itself accepts is pinned by
+    the boundary test in `test_ci_citations.py` (the mutant that drops the
+    `body=`/`base_sha=` arguments at the call site leaves the section
+    empty and fails here)."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    pull = json.loads((fixtures / "pull.json").read_text())
+    base_sha = "d10fc746" + "0" * 32
+    pull["base"]["sha"] = base_sha
+    pull["body"] = (
+        f"This pull request targets `main` at `{base_sha[:8]}`.\n\n"
+        f"`gate` on `61273b4f` (run 43429340358)."
+    )
+    (fixtures / "pull.json").write_text(json.dumps(pull))
+    Recording.room = None
+    try:
+        code, _draft, err = _run(
+            tmp_path,
+            "--depth", "review",
+            "--fixtures", str(fixtures),
+            "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+        )  # fmt: skip
+    finally:
+        Recording.room = None
+    assert code == cli.EXIT_OK, err
+    assert Recording.first_turns
+    for turn in Recording.first_turns:
+        fenced = _ci_fence(turn)
+        assert fenced is not None
+        section = fenced.group(1).split(HEADING_989, 1)[1]
+        assert (
+            "`61273b4f`, cited in the PR body: not a commit of this PR's "
+            "lineage." in section
+        )
+        assert (
+            "`43429340358`, cited in the PR body: no run with that id in "
+            "the evidence." in section
+        )
+        assert base_sha[:8] not in section
+
+
 def _ci_block_at(fixtures: Path, fit: int | None):
     return ci_block(
         EVENT_OBJ,
@@ -1206,11 +1253,27 @@ def test_the_ci_block_takes_the_room_the_conversation_leaves(
         return seen["fit"]
 
     def ci_spy(
-        event, head_ref, github, redactor, clock, room, config=None, collected=None
+        event,
+        head_ref,
+        github,
+        redactor,
+        clock,
+        room,
+        config=None,
+        collected=None,
+        **kwargs,
     ):
         seen["room"] = room
         return real_ci(
-            event, head_ref, github, redactor, clock, room, config, collected
+            event,
+            head_ref,
+            github,
+            redactor,
+            clock,
+            room,
+            config,
+            collected,
+            **kwargs,
         )
 
     monkeypatch.setattr(cli, "_input_room_chars", fit_spy)

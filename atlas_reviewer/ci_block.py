@@ -49,6 +49,7 @@ about the block goes through the finding contract's quote verification.
 
 from __future__ import annotations
 
+from atlas_reviewer.ci_citations import run_ids_held, section_text, unbacked_citations
 from atlas_reviewer.classify import classify
 from atlas_reviewer.domain import Omission, PrEvent
 from atlas_reviewer.draft import render_evidence
@@ -75,6 +76,9 @@ def ci_block(
     room: int | None,
     config: IngestConfig | None = None,
     collected: Collected | None = None,
+    *,
+    body: RedactedText | None = None,
+    base_sha: str = "",
 ) -> tuple[UntrustedBlock | None, tuple[Omission, ...]]:
     """The branch's CI evidence block and every omission, for an agentic
     first turn.
@@ -100,7 +104,16 @@ def ci_block(
     `collected`, when given, is the caller-owned `Collected` the gather
     fills (D73): the caller keeps the gathered items, failures and notes
     so the review's evidence-snapshot digest can be taken over them; None
-    gathers into a private one and drops them, as before this parameter."""
+    gathers into a private one and drops them, as before this parameter.
+
+    `body` is the pull request's own description text (`PullInfo.body`,
+    redacted) and `base_sha` the SHA the PR targets, the two inputs the
+    citations check needs beside what the gather already collected (D113):
+    together with the gather's own lineage commits and run ids they decide
+    the block's citations section, the PR-written citations the evidence
+    does not back. None and empty -- a pull whose fields did not parse --
+    cite nothing from the body, and the section says so; a commit subject
+    can still cite, and is read either way."""
     if config is None:
         config = IngestConfig()
     if collected is None:
@@ -121,6 +134,26 @@ def ci_block(
     evidence = classify(event.head_sha, collected.items, (), collected.failures)
     text = render_evidence(
         evidence, tuple(collected.omissions), tuple(collected.links), ()
+    )
+    # The citations section (issue #972, D113): what the PR body and the
+    # commit subjects cite that this evidence does not back, computed from
+    # the snapshot the gather already built -- the body's redacted text,
+    # the lineage commits' subjects, the head and base, the run ids the
+    # items hold, and the gather's own completeness. Data inside the same
+    # fenced block, under the same cap; never a finding, never a verdict.
+    text = (
+        text
+        + "\n\n"
+        + section_text(
+            unbacked_citations(
+                body.text if body is not None else "",
+                collected.commits,
+                event.head_sha,
+                base_sha,
+                run_ids_held(collected.items),
+                evidence_complete=not (collected.failures or collected.omissions),
+            )
+        )
     )
     # The one controller-written line in the block: which head SHA this
     # evidence was gathered at (D25's tag), so the block cannot be read
