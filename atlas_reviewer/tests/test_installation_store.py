@@ -270,6 +270,10 @@ def test_a_record_under_the_wrong_key_fails_closed(tmp_path):
     assert TENANT_KEY not in str(exc.value)
 
 
+@pytest.mark.skipif(
+    hasattr(os, "getuid") and os.getuid() == 0,
+    reason="a chmod-based refusal is a no-op for uid 0",
+)
 def test_an_unreadable_record_fails_closed_with_the_reason_named(tmp_path):
     store = _store(tmp_path)
     _credentials_record(store)
