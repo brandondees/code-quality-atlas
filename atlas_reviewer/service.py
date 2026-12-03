@@ -1506,18 +1506,23 @@ class Worker:
         # posted still leaves its failed Sprites calls on the service
         # JSONL and stderr, where the operator looks first. The error
         # text rides in the event's error, not its fields, and every
-        # value is scrubbed again on the way in.
-        for failure in run.sprites_failures:
-            self._telemetry.record(
-                "service",
-                "sprites failure",
-                {
-                    **fields,
-                    **{k: v for k, v in failure.items() if k != "error"},
-                },
-                status=ERROR,
-                error=str(failure.get("error", "")),
-            )
+        # value is scrubbed again on the way in. The relay is evidence,
+        # not a gate: a sink that cannot take the record must not cost
+        # the finished review its settle, cost or outcome handling.
+        try:
+            for failure in run.sprites_failures:
+                self._telemetry.record(
+                    "service",
+                    "sprites failure",
+                    {
+                        **fields,
+                        **{k: v for k, v in failure.items() if k != "error"},
+                    },
+                    status=ERROR,
+                    error=str(failure.get("error", "")),
+                )
+        except Exception:  # noqa: BLE001, S110 -- the log itself failed; the decision stands
+            pass
         source_name = choice.name if choice is not None else ""
         if job.superseded:
             self._cost_event(job, None, source=source_name)

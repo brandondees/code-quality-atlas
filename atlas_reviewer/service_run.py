@@ -51,6 +51,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -634,8 +635,6 @@ def make_runner(
             deadline_s=deadline_s,
             clock=clock,
         )
-        events = directory / "events.jsonl"
-        event_files = (events.with_name(events.name + ".1"), events)
         failures = sprites_failures(*event_files, start_offsets=offsets)
         if code == _DEADLINE_EXIT:
             return ReviewRun(False, error="review deadline", sprites_failures=failures)
@@ -1346,13 +1345,15 @@ def sprites_failures(
     of any fixed read window -- the anchor is where this run began, not
     the file's tail. `start_offsets` not given, every file is read whole
     (the caller that knows the offsets always passes them). Lines are
-    streamed, so a long span costs no more memory than the failures it
-    keeps. A file that cannot be read, or a line that does not parse,
+    streamed and the kept failures are bounded while scanning -- a deque
+    of at most `_SPRITES_FAILURES_KEPT` -- so a long span costs no more
+    memory than the cap, not the failures it saw. A file that cannot be
+    read, or a line that does not parse,
     contributes nothing: the relay is evidence, not a gate. A failure
     event is one whose `endpoint` field is filled -- the marker the
     Sprites adapter leaves on every error it raises -- with an error
     status, which covers exec, control-plane and cleanup calls alike."""
-    failures: list[dict[str, Any]] = []
+    failures: deque[dict[str, Any]] = deque(maxlen=_SPRITES_FAILURES_KEPT)
     offsets = (0,) * len(paths) if start_offsets is None else tuple(start_offsets)
     for path, offset in zip(paths, offsets, strict=True):
         try:
@@ -1369,6 +1370,7 @@ def sprites_failures(
                     if not isinstance(endpoint, str) or not endpoint:
                         continue
                     failure: dict[str, Any] = {"sprites_step": data.get("step", "")}
+                    failure["endpoint"] = endpoint
                     for key in ("http_status", "request_id", "attempt"):
                         if key in data:
                             failure[key] = data[key]
@@ -1378,7 +1380,7 @@ def sprites_failures(
                     failures.append(failure)
         except OSError:
             continue
-    return tuple(failures[-_SPRITES_FAILURES_KEPT:])
+    return tuple(failures)
 
 
 def launch_offsets(*paths: Path) -> tuple[int, ...]:

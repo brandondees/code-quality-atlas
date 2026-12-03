@@ -665,6 +665,52 @@ def test_an_unreadable_draft_fails_with_a_label(tmp_path):
     assert "draft parse failed" in result.error
 
 
+def test_the_relay_anchors_on_the_offset_the_runner_recorded(tmp_path):
+    """Runner-level pin for the relay's anchor: the parent records the
+    byte offset each events file stood at before the child starts, and
+    the relay reads from there. An earlier attempt's failure stands in
+    the file at launch time; the child appends this run's own; only this
+    run's is relayed. A runner that anchors at zero relays the earlier
+    attempt a second time, so the mutant dies here too -- not only in
+    the unit tests, which hand the offsets in themselves."""
+    config = RunConfig("offline", False, tmp_path, MODE_AGENTIC)
+    event = PrEvent(REPO, 7, SHA)
+
+    def failure_line(seq: int, request_id: str) -> str:
+        return json.dumps(
+            {
+                "seq": seq,
+                "phase": "exec",
+                "step": "resolve python",
+                "status": "error",
+                "start_s": 1.0,
+                "duration_s": 5.1,
+                "endpoint": "POST https://api.sprites.dev/v1/sprites/x/exec",
+                "http_status": 500,
+                "request_id": request_id,
+                "error": "Sprites HTTP 500 for POST",
+            }
+        )
+
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    # The earlier attempt's failure sits in the file before the parent
+    # records its launch offsets.
+    (directory / "events.jsonl").write_text(
+        failure_line(1, "old") + "\n", encoding="utf-8"
+    )
+
+    def popen(argv, env, stdout, stderr):
+        # The child appends this run's own failure once it is running.
+        events = Path(argv[argv.index("--out") + 1]).parent / "events.jsonl"
+        with events.open("a", encoding="utf-8") as handle:
+            handle.write(failure_line(9, "new") + "\n")
+        return _Proc(0)
+
+    result = make_runner(config, {}, popen=popen)(event, threading.Event())
+    assert [f.get("request_id", "") for f in result.sprites_failures] == ["new"]
+
+
 def _renderer_draft(runner: object | None = None):
     """A draft from the real `coordinator.render_draft`, in the state the
     review flags: one selected lens that never ran, so coverage is

@@ -448,7 +448,9 @@ events are also scanned for Sprites failure events — every failed
 Sprites call, with the endpoint, HTTP status, request id, attempt and
 latency that names it — and each is relayed into `service.jsonl` and the
 operator log, so an incident is reconstructible from the volume alone
-even when the review itself posted. The scan is anchored on the byte
+even when the review itself posted; at most the newest
+`service_run._SPRITES_FAILURES_KEPT` failures of one run are relayed, so
+a pathology cannot balloon the log. The scan is anchored on the byte
 offset each events file stood at when the child launched, so a retry
 attempt's own failures are relayed and an earlier attempt's are not,
 whatever the run wrote in between; a relayed failure is per-call

@@ -7653,3 +7653,17 @@ round's two unpinned guards — the endpoint-filled filter that keeps
 model- and GitHub-side errors out of the relay, and the newest-events
 cap — are pinned now, and the README says a relayed failure is per-call
 evidence recorded even when a later retry succeeded.
+
+## 2026-12-03 — the relay slice's second fix round
+
+Two review nits and one pin. The pin is the wiring the unit tests could
+not see: every relay test called `sprites_failures` with its offsets
+handed in, so a runner that anchored at zero — the exact double-relay
+the launch-offset redesign exists to prevent — passed the whole suite.
+A runner-level test now seeds an earlier attempt's Sprites failure into
+the events files, has the stub child append this run's own failure after
+launch, and asserts only this run's is relayed; it fails against the
+anchoring mutant. The events paths the runner computes for the anchor
+are computed once instead of twice, and this slice's D106 update is
+labelled apart from the evidence slice's same-day fix round so the two
+are told apart.
