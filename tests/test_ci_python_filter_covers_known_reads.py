@@ -45,7 +45,8 @@ _KNOWN_EXTERNAL_READS = (
     "docs/map/AGENTS.md",
     "docs/map/routing.md",
     "docs/map/_templates/process.md",
-    "docs/session-log.md",  # test_session_log_currency.py
+    "docs/session-log*.md",  # test_no_private_repo_names_in_runner_docs.py's
+    # whole-tree scan: the live log and every dated archive
     "docs/runbooks/pr-review-automation.md",  # test_ack_round_identity_binding.py,
     # test_pr_review_automation_runbook_accuracy.py,
     # test_review_protocol_markers_sync.py,

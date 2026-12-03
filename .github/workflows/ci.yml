@@ -125,11 +125,11 @@ jobs:
     # downstream step: on the weekly scheduled audit dorny/paths-filter has
     # no `before` SHA to diff against and falls back to the single last
     # commit, so if that commit happens to touch neither `python` nor
-    # `requirements`, the Python pipeline -- including
-    # tests/test_session_log_currency.py -- would silently skip on that
-    # week's scheduled run, defeating the point of a periodic, diff-
-    # independent currency check (CodeRabbit finding on PR #522). Forcing
-    # those three outputs true on the weekly cron keeps every audit step
+    # `requirements`, the Python pipeline -- the dependency vulnerability
+    # audit among it (#379) -- would silently skip on that week's scheduled
+    # run, defeating the point of a periodic, diff-independent audit
+    # (CodeRabbit finding on PR #522). Forcing the `python`-family outputs
+    # true on the weekly cron keeps every audit step
     # running; the `shell`/`markdown`/`workflows` outputs stay
     # filter-faithful because markdownlint, shellcheck and actionlint never
     # had a schedule override in the single-job shape either.
@@ -152,7 +152,6 @@ jobs:
     outputs:
       python: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
       requirements: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
-      session_log_substantive: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.session_log_substantive == 'true' }}
       shell: ${{ steps.filter.outputs.shell == 'true' }}
       markdown: ${{ steps.filter.outputs.markdown == 'true' }}
       workflows: ${{ steps.filter.outputs.workflows == 'true' }}
@@ -209,12 +208,12 @@ jobs:
               - "docs/collapsed-entrypoints-and-depth-modes.md"
               - "docs/review-depth-modes.md"
               - "docs/open-questions.md"
-              # tests/test_session_log_currency.py reads this file's own
-              # newest header date -- a session-log-only backfill PR (the
-              # exact remediation that test asks for) must still run the
-              # `tests` step so the fix is actually verified, not silently
-              # reported as `skipped` (#513/#516).
-              - "docs/session-log.md"
+              # tests/test_no_private_repo_names_in_runner_docs.py scans
+              # every tracked file, the live log and its dated archives
+              # included -- a session-log-only PR must still run the
+              # `tests` step so that scan re-runs over the text it just
+              # changed.
+              - "docs/session-log*.md"
               # Read by 4 tests (test_ack_round_identity_binding.py,
               # test_pr_review_automation_runbook_accuracy.py,
               # test_review_protocol_markers_sync.py,
@@ -243,50 +242,6 @@ jobs:
             requirements:
               - "requirements.in"
               - "requirements.txt"
-            # tests/test_session_log_currency.py's pull_request gate (#548)
-            # reads this to decide whether a PR's own diff could plausibly
-            # need a session-log entry. Deliberately NARROWER than `python`
-            # above: `python` also answers "does the tests/lint/mypy job need
-            # to run at all" and so includes purely mechanical/meta paths
-            # (`.github/workflows/ci.yml`, `pyproject.toml`, `.python-version`,
-            # `.pre-commit-config.yaml`) that a Dependabot `github-actions`
-            # pin bump touches on its own -- reusing `python` verbatim here
-            # left exactly that case still failing the gate (atlas review
-            # round 1 on #550: a weekly actions-pin bump edits `ci.yml`,
-            # which is in `python`, so it still tripped the calendar check).
-            # Same list as `python` minus those four mechanical paths.
-            session_log_substantive:
-              - "skills/**"
-              - "collapsed/**"
-              - "tooling/**"
-              - "atlas_reviewer/**"
-              - "atlas_settings/**"
-              - "tests/**"
-              - "docs/research/**"
-              - "commands/**"
-              - "templates/**"
-              - "docs/map/**"
-              - "hooks/**"
-              - ".claude/skills/**"
-              - "AGENTS.md"
-              - "CLAUDE.md"
-              - "README.md"
-              - "REVIEW.md"
-              - "LICENSE*"
-              - ".claude-plugin/plugin.json"
-              - ".claude-plugin/marketplace.json"
-              - "docs/distribution.md"
-              - "docs/install.md"
-              - "docs/collapsed-entrypoints-and-depth-modes.md"
-              - "docs/review-depth-modes.md"
-              - "docs/open-questions.md"
-              - "docs/session-log.md"
-              - "docs/runbooks/pr-review-automation.md"
-              - "Dockerfile"
-              - "fly.toml"
-              - ".dockerignore"
-              - ".gitignore"
-              - "*.py"
             shell:
               - "tooling/**/*.sh"
               - "hooks/**"
@@ -896,33 +851,7 @@ jobs:
         # Coverage settings (branch mode, the fail-under floor) live in
         # pyproject.toml's [tool.coverage] tables so a contributor running
         # `pytest --cov=tooling` locally gets the same gate CI enforces.
-        #
-        # The schedule special case that used to be spelled on this step
-        # (a scheduled run must exercise the session-log currency check even
-        # when the newest commit touches no filtered path) now lives in the
-        # `changes` job's outputs -- see that job's comment.
-        #
-        # The two CI_* vars are read only by
-        # tests/test_session_log_currency.py's pull_request gate (#548): a
-        # PR whose own diff doesn't touch a `session_log_substantive`-filtered
-        # path (a dependency bump -- Python *or* a `github-actions` pin --, a
-        # shell-only change, ...) can't be the cause of calendar staleness, so
-        # that one test skips the assertion instead of failing an unrelated
-        # PR. A PR that DOES touch a substantive path still enforces even if
-        # it also edits docs/session-log.md in the same diff -- touching the
-        # file proves nothing about whether the edit added a *current* entry,
-        # only the existing `last <= today`/`not stale` assertions can tell
-        # (atlas + Copilot review round 1 on #550). Both vars are unset for
-        # `push` and for a contributor's local `pytest` run -- there's no
-        # single PR diff to reason about there, which is exactly the "many
-        # small innocent merges left the log stale" case the calendar check
-        # still needs to catch; on the weekly scheduled audit CI_EVENT_NAME
-        # is `schedule`, which enforces unconditionally regardless of the
-        # filter var (which the `changes` job forces true there anyway).
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
-        env:
-          CI_EVENT_NAME: ${{ github.event_name }}
-          CI_FILTER_SESSION_LOG_SUBSTANTIVE: ${{ needs.changes.outputs.session_log_substantive }}
         run: python -m pytest tests/ -q --cov=tooling
       - name: settings page tests (atlas_settings)
         # The BYOK settings page (config slice S10, part B1) is its own
