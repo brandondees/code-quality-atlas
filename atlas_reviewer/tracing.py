@@ -648,6 +648,8 @@ def _tokens(note: _Note, facts: Any) -> None:
         note.set("llm.token_count.completion_details.reasoning", facts.reasoning_tokens)
     if getattr(facts, "reasoning_hint", None) is not None:
         note.set("atlas.reasoning_hint", facts.reasoning_hint)
+    if getattr(facts, "reasoning_effort", None) is not None:
+        note.set("atlas.reasoning_effort", facts.reasoning_effort)
     if facts.cache_read_tokens is not None:
         note.set("llm.token_count.prompt_details.cache_read", facts.cache_read_tokens)
     if facts.cache_write_tokens is not None:

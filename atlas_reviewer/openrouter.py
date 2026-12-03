@@ -73,7 +73,14 @@
   in that review. The catalog confirms the model id. Prices, context
   and the completion limit come from the selected rows (D57).
 - `reasoning` is sent only when every eligible row lists `reasoning` in
-  `supported_parameters`. `cache_control` is sent on every
+  `supported_parameters`. On the agentic path it carries the configured
+  reasoning effort (`reasoning.effort`, `ATLAS_REASONING_EFFORT` or
+  `--reasoning-effort`, default `medium`) and no token hint; an explicit
+  `ATLAS_REASONING_MAX_TOKENS` sends that hint instead, the unified
+  `reasoning` parameter accepting either `effort` or `max_tokens` but not
+  both (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens,
+  fetched 2026-12-03), and the reservation depends on neither. The
+  one-shot path keeps its token hint. `cache_control` is sent on every
   Anthropic-family route (`anthropic/...`) even when no row lists it:
   OpenRouter does not advertise the parameter, and a ZDR Bedrock
   endpoint still honors it (D57, amending D51). Other models keep the
@@ -155,6 +162,7 @@ from atlas_reviewer.budget import (
     worst_case_usd,
 )
 from atlas_reviewer.http import HttpResponse, Transport, safe_url
+from atlas_reviewer.lens_loop import ReasoningSetting
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
@@ -826,17 +834,35 @@ def sends_cache_control(model_id: str, supported: frozenset[str]) -> bool:
 
 
 def optional_parameters(
-    supported: frozenset[str], reasoning_max_tokens: int, *, model_id: str
+    supported: frozenset[str],
+    reasoning: ReasoningSetting,
+    *,
+    model_id: str,
+    exclude: bool = True,
 ) -> dict[str, Any]:
     """Parameters `require_parameters` would otherwise refuse.
 
     `reasoning` is included only when every selected endpoint lists it.
-    The reasoning object, when sent, still carries the configured token
-    hint and `exclude`. `cache_control` follows `sends_cache_control`.
+    The reasoning object, when sent, carries what the operator asked for:
+    the configured effort, or, when an explicit token hint was set, that
+    hint -- the unified `reasoning` parameter accepts either `effort` or
+    `max_tokens`, not both
+    (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens,
+    fetched 2026-12-03). `exclude` is sent only when true: with it false
+    the response carries the model's reasoning back, which the tool loop
+    replays, and the tokens are billed either way. `cache_control`
+    follows `sends_cache_control`.
     """
     extra: dict[str, Any] = {}
     if "reasoning" in supported:
-        extra["reasoning"] = {"max_tokens": reasoning_max_tokens, "exclude": True}
+        asked: dict[str, Any] = (
+            {"max_tokens": reasoning.max_tokens}
+            if reasoning.max_tokens is not None
+            else {"effort": reasoning.effort}
+        )
+        if exclude:
+            asked["exclude"] = True
+        extra["reasoning"] = asked
     if sends_cache_control(model_id, supported):
         extra["cache_control"] = {"type": "ephemeral"}
     return extra
@@ -1128,7 +1154,10 @@ class OpenRouterProvider:
         payload.update(
             optional_parameters(
                 selected.supported,
-                limits.reasoning_max_tokens,
+                # The one-shot's `CallLimits` always carry the token hint,
+                # so the one-shot request keeps its `max_tokens` form and
+                # its `exclude`: no tool loop runs here to replay anything.
+                ReasoningSetting(max_tokens=limits.reasoning_max_tokens),
                 model_id=self.model_id,
             )
         )

@@ -2729,7 +2729,12 @@ def _agentic_limit_args(parser: argparse.ArgumentParser) -> None:
         (
             "--reasoning-max-tokens",
             "reasoning_max_tokens",
-            "reasoning hint sent on the request; the reservation does not depend on it",
+            "reasoning hint sent on the request; the reservation does not depend on it; set, it replaces the reasoning effort",
+        ),
+        (
+            "--reasoning-effort",
+            "reasoning_effort",
+            "reasoning effort sent on the request, low, medium or high (default medium); set only when --reasoning-max-tokens is not; the reservation does not depend on it",
         ),
         (
             "--diff-prefix-share",
@@ -3102,6 +3107,8 @@ def _usage_log_sink(
             "prompt_tokens": None,
             "completion_tokens": None,
             "reasoning_tokens": None,
+            "reasoning_hint": None,
+            "reasoning_effort": None,
             "cache_read_tokens": None,
             "cache_write_tokens": None,
             "model": None,
@@ -3113,6 +3120,8 @@ def _usage_log_sink(
             entry["prompt_tokens"] = facts.prompt_tokens
             entry["completion_tokens"] = facts.completion_tokens
             entry["reasoning_tokens"] = facts.reasoning_tokens
+            entry["reasoning_hint"] = facts.reasoning_hint
+            entry["reasoning_effort"] = facts.reasoning_effort
             entry["cache_read_tokens"] = facts.cache_read_tokens
             entry["cache_write_tokens"] = facts.cache_write_tokens
             entry["model"] = facts.model

@@ -3950,11 +3950,122 @@ def test_eval_run_usage_log_writes_one_line_per_model_call(tmp_path, monkeypatch
     assert [line["provider"] for line in lines] == ["Google", "Google"]
     assert all(line["held_usd"] is None for line in lines)
     assert all("off_route" not in line for line in lines)
+    # The line names the reasoning the request sent (parity slice 2,
+    # #970): the configured effort by default, no hint -- nothing went
+    # out as one.
+    assert [line["reasoning_effort"] for line in lines] == ["medium", "medium"]
+    assert all(line["reasoning_hint"] is None for line in lines)
     # The log's settled costs are the run's own accounting: the run file
     # committed the two responses' reported cost, and nothing else.
     runs = load_runs(run_file.parent)
     (record,) = runs
     assert record.cost_usd == sum(line["cost_usd"] for line in lines)
+
+
+def test_eval_run_usage_log_names_the_hint_when_a_hint_was_sent(tmp_path, monkeypatch):
+    """`--reasoning-max-tokens` keeps the token-hint form, so the usage
+    log's lines name the hint sent and no effort -- the two are
+    alternatives on the request's `reasoning` object (parity slice 2,
+    #970). Offline: the transport, GitHub and Sprites are fakes; no model
+    key is real and no network call is made."""
+    from contextlib import ExitStack
+
+    from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    from .test_openrouter import MODEL_ID, OpenRouterFake, reply
+
+    def tool_turn(prompt, cached, written):
+        return reply(
+            {
+                "model": MODEL_ID,
+                "provider": "Google",
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "diff_file",
+                                        "arguments": json.dumps(
+                                            {"path": "calc.py", "offset": 0}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt,
+                    "completion_tokens": 5,
+                    "cost": 0.01,
+                    "is_byok": False,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached,
+                        "cache_write_tokens": written,
+                    },
+                },
+            }
+        )
+
+    fake = OpenRouterFake(tool_turn(2_000, 0, 2_000), tool_turn(4_001, 2_000, 0))
+    state = tmp_path / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    usage_log = tmp_path / "usage" / "calls.jsonl"
+    run_file = tmp_path / "runs" / "sample-1.json"
+    with ExitStack() as claims:
+        tasks = claims.enter_context(LocalTasks(state / "tasks.sock"))
+        monkeypatch.setattr(cli, "SOCKET_PATH", str(tasks.path))
+        monkeypatch.setattr(cli, "BRIDGE_ROOT", str(tmp_path / "bridge"))
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "--state-dir",
+                str(state),
+                "eval-run",
+                "--fixture",
+                str(FIXTURE),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--max-calls",
+                "8",
+                "--max-turns",
+                "2",
+                "--reservation-usd",
+                "5.00",
+                "--reasoning-max-tokens",
+                "1000",
+                "--provider",
+                "openrouter",
+                "--allow-live-inference",
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(run_file),
+                "--usage-log",
+                str(usage_log),
+            ],
+            env={**APP_ENV, cli.ENV_OPENROUTER_KEY: "sk-or-v1-x"},
+            out=out,
+            err=err,
+            sprites_factory=lambda _env: LocalSprites(),
+            openrouter_factory=lambda key, limits: OpenRouterProvider(
+                fake, key, limits=limits
+            ),
+        )  # fmt: skip
+    assert code == cli.EXIT_INCOMPLETE, err.getvalue()
+    lines = [json.loads(line) for line in usage_log.read_text("utf-8").splitlines()]
+    assert [line["reasoning_hint"] for line in lines] == [1000, 1000]
+    assert all(line["reasoning_effort"] is None for line in lines)
 
 
 def test_eval_run_names_a_response_off_the_route_and_exits_its_code(

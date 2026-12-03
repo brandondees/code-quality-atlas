@@ -9,7 +9,10 @@ not name them; `resolve_per_call` then takes them from the model.
 shared diff prefix may take; 0 turns the shared prefix off. The
 quote-repair bound and the quote-checker window (D64) are bounded here
 too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
-`ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8. D68 adds the
+`ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8. The reasoning
+the request asks for is parsed here too: `ATLAS_REASONING_EFFORT` is
+`low`, `medium` or `high` (default `medium`), and an explicit
+`ATLAS_REASONING_MAX_TOKENS` sends the token hint instead. D68 adds the
 three review-wide derivation knobs: `ATLAS_PER_LENS_CALLS` and
 `ATLAS_PER_LENS_USD` are the per-lens call and dollar budgets a
 multi-lens review's review-wide limits derive from, and
@@ -24,7 +27,21 @@ from collections.abc import Mapping
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
-from atlas_reviewer.lens_loop import MAX_CALL_RETRIES, AgenticLimits
+from atlas_reviewer.lens_loop import (
+    MAX_CALL_RETRIES,
+    AgenticLimits,
+    ReasoningEffort,
+)
+
+# The closed set the effort's parse accepts, keyed by the exact strings
+# the flag and the variable take. A mapping keeps the parse's return a
+# `ReasoningEffort` for the type checker without a second membership
+# test downstream.
+_EFFORT_LEVELS: Mapping[str, ReasoningEffort] = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
 
 ENV = {
     "reservation_usd": "ATLAS_RESERVATION_USD",
@@ -39,6 +56,7 @@ ENV = {
     "max_input_tokens": "ATLAS_MAX_INPUT_TOKENS",
     "max_output_tokens": "ATLAS_MAX_OUTPUT_TOKENS",
     "reasoning_max_tokens": "ATLAS_REASONING_MAX_TOKENS",
+    "reasoning_effort": "ATLAS_REASONING_EFFORT",
     "pool_size": "ATLAS_POOL_SIZE",
     "diff_prefix_share": "ATLAS_DIFF_PREFIX_SHARE",
     "create_retries": "ATLAS_CREATE_RETRIES",
@@ -112,6 +130,8 @@ def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
         return replace(limits, quote_repairs=_bounded_int(name, raw, 3))
     if name == "quote_tolerance":
         return replace(limits, quote_tolerance=_bounded_int(name, raw, 8))
+    if name == "reasoning_effort":
+        return replace(limits, reasoning_effort=_reasoning_effort(name, raw))
     if name == "create_retries":
         return replace(limits, create_retries=_int_in_range(name, raw, 0, 24))
     if name == "create_concurrency":
@@ -119,6 +139,19 @@ def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
     if name == "diff_prefix_share":
         return replace(limits, diff_prefix_share=_share(raw))
     raise ValueError(f"unknown agentic limit {name}")  # pragma: no cover
+
+
+def _reasoning_effort(name: str, raw: str) -> ReasoningEffort:
+    """The closed set of effort levels the request may name. An unknown
+    value is refused with the flag and the variable that set it, like the
+    other limits' refusals name their setting."""
+    value = _EFFORT_LEVELS.get(raw)
+    if value is None:
+        raise ValueError(
+            f"{name} must be one of low, medium, high, not {raw!r} "
+            f"(set it with --{name.replace('_', '-')} or {ENV[name]})"
+        )
+    return value
 
 
 def _apply_positive_int(

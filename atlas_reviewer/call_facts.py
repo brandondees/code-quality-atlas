@@ -60,6 +60,7 @@ class CallFacts:
     provider: str = ""
     provider_endpoint: str = ""
     reasoning_hint: int | None = None
+    reasoning_effort: str | None = None
 
 
 @dataclass(frozen=True)

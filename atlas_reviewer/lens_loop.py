@@ -125,7 +125,7 @@ from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from atlas_reviewer.attestation import (
     RETRIES,
@@ -273,6 +273,35 @@ _DERIVED = frozenset({"max_input_tokens", "max_output_tokens", "reasoning_max_to
 _DEFAULTED = frozenset({"per_lens_calls", "per_lens_usd", "review_ceiling_usd"})
 
 
+# The reasoning effort sent when no token hint was configured (parity
+# slice 2, #970): the Claude Code routine the service is brought level
+# with runs Sonnet 5.5 at medium thinking, and OpenRouter's reasoning
+# parameter takes either `effort` or `max_tokens`, never both
+# (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens,
+# fetched 2026-12-03). Only the three levels the routine's session moves
+# between are offered; the document also lists `max`, `xhigh`, `minimal`
+# and `none` for the models that take them, which this setting does not
+# expose.
+ReasoningEffort = Literal["low", "medium", "high"]
+REASONING_EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
+DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium"
+
+
+@dataclass(frozen=True)
+class ReasoningSetting:
+    """What a request asks the model to think with. OpenRouter's
+    `reasoning` parameter accepts either `effort` or `max_tokens`, not
+    both (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens,
+    fetched 2026-12-03), so exactly one of the two is sent: the configured
+    effort, or, when the operator overrode the token hint
+    (`reasoning_max_tokens`), that hint -- and in the hint's case the
+    tightened value the bounds carry, since a smaller output cap must
+    still leave the reply room."""
+
+    effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
+    max_tokens: int | None = None
+
+
 @dataclass(frozen=True)
 class Limits:
     reservation_usd: Decimal
@@ -294,6 +323,7 @@ class Limits:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     reasoning_max_tokens: int | None = None
+    reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
     # The D68 knobs as configured: None keeps that knob's default, which
     # `review_wide.derive_review_wide` substitutes.
     per_lens_calls: int | None = None
@@ -340,7 +370,11 @@ class AgenticLimits:
     which is what `explicit` records: the review-wide limit names the
     operator set through a flag or an `ATLAS_*` variable, which the
     derivation leaves alone. The per-call token fields are None until
-    `resolve_per_call` fills them from the model, and an int tightens."""
+    `resolve_per_call` fills them from the model, and an int tightens.
+    `reasoning_effort` is the effort sent on the request when no token
+    hint was configured (parity slice 2, #970); an explicit
+    `reasoning_max_tokens` sends the hint instead, the two being
+    alternatives on OpenRouter's `reasoning` parameter."""
 
     reservation_usd: Decimal | None = DEFAULT_RESERVATION_USD
     max_calls: int | None = DEFAULT_MAX_CALLS
@@ -364,6 +398,7 @@ class AgenticLimits:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     reasoning_max_tokens: int | None = None
+    reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
     # The review-wide limit names the operator set through a flag or an
     # `ATLAS_*` variable (D68), which the review-wide derivation leaves
     # alone. Empty when the limits were built directly, so every
@@ -480,6 +515,8 @@ def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
         and limits.reasoning_max_tokens >= limits.max_output_tokens
     ):
         raise ValueError("reasoning_max_tokens must be less than max_output_tokens")
+    if limits.reasoning_effort not in REASONING_EFFORTS:
+        raise ValueError("reasoning_effort must be one of low, medium, high")
     _check_quote_limits(limits)
     _check_review_wide(limits)
 

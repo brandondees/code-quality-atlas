@@ -212,7 +212,10 @@ def test_the_tool_request_omits_parameters_the_endpoint_does_not_list():
     cached.turn(request())
     sent_body = sent(cached_fake)
     assert sent_body["cache_control"] == {"type": "ephemeral"}
-    assert sent_body["reasoning"]["exclude"] is True
+    # The default asks for the configured reasoning effort, with no token
+    # hint and no `exclude`: the response carries the model's reasoning
+    # back and the tool loop replays it.
+    assert sent_body["reasoning"] == {"effort": "medium"}
 
 
 def test_a_finalize_turn_keeps_the_tools_alongside_the_tool_history():
@@ -604,7 +607,9 @@ def test_the_first_turn_keeps_the_byte_bound():
 def _payload_of(lens: OpenRouterLensModel, ask: TurnRequest) -> dict:
     terms, _counts, selected = lens._ready()
     bounds = resolve_per_call(lens.per_call, terms)
-    return _payload(lens.provider, ask, terms, bounds, selected)
+    return _payload(
+        lens.provider, ask, terms, bounds, selected, lens._reasoning(bounds)
+    )
 
 
 def _terms_and_bounds(lens: OpenRouterLensModel):
@@ -843,14 +848,30 @@ def test_the_timeout_retry_is_skipped_when_no_clock_room_remains(tmp_path):
     assert len(fake.chat_requests()) == 1
 
 
-def test_the_reasoning_hint_is_recorded_for_the_trace():
+def test_the_reasoning_effort_is_recorded_for_the_trace():
+    """The default records the effort the request sent, not the derived
+    hint that went nowhere; an explicit token hint records the hint and
+    no effort."""
     lens, _fake = model(
         reply(completion("done", usage={"cost": "0.01", "is_byok": False}))
     )
     lens.turn(request())
     facts = take_call()
     assert facts is not None
-    assert facts.reasoning_hint == 32_000
+    assert facts.reasoning_effort == "medium"
+    assert facts.reasoning_hint is None
+
+    hinted, _hinted_fake = model(
+        reply(completion("done", usage={"cost": "0.01", "is_byok": False}))
+    )
+    hinted.per_call = replace(
+        AgenticLimits().resolve(), max_output_tokens=64_000, reasoning_max_tokens=100
+    )
+    hinted.turn(request())
+    hint_facts = take_call()
+    assert hint_facts is not None
+    assert hint_facts.reasoning_hint == 100
+    assert hint_facts.reasoning_effort is None
 
 
 def test_a_reported_cost_settles_and_an_invalid_one_stays_at_the_worst_case():

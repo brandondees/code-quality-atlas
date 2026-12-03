@@ -97,6 +97,37 @@ def test_an_empty_flag_is_refused_and_an_empty_variable_stays_unset():
     assert limits.max_calls == AgenticLimits().max_calls
 
 
+def test_the_reasoning_effort_defaults_to_medium_and_flows_to_the_request():
+    limits = load_agentic_limits({})
+    assert limits.resolve().reasoning_effort == "medium"
+    lens, fake = model(reply(completion("ok")))
+    lens.per_call = limits.resolve()
+    lens.turn(request())
+    assert sent(fake)["reasoning"] == {"effort": "medium"}
+
+
+@pytest.mark.parametrize("level", ["low", "high"])
+def test_a_configured_reasoning_effort_is_what_the_request_names(level):
+    lens, fake = model(reply(completion("ok")))
+    lens.per_call = load_agentic_limits({}, reasoning_effort=level).resolve()
+    lens.turn(request())
+    assert sent(fake)["reasoning"] == {"effort": level}
+
+
+def test_an_unknown_reasoning_effort_is_refused_with_the_setting_names():
+    with pytest.raises(ValueError, match="reasoning_effort") as raised:
+        load_agentic_limits({"ATLAS_REASONING_EFFORT": "maximum"})
+    message = str(raised.value)
+    assert "--reasoning-effort" in message
+    assert "ATLAS_REASONING_EFFORT" in message
+    # The same refusal comes from the flag, and a resolve of a directly
+    # built limits object refuses the level too.
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        load_agentic_limits({}, reasoning_effort="maximum")
+    with pytest.raises(ValueError, match="reasoning_effort must be one of"):
+        AgenticLimits(reasoning_effort="maximum").resolve()
+
+
 def test_an_unparseable_limit_is_refused():
     with pytest.raises(ValueError, match="max_turns"):
         load_agentic_limits({"ATLAS_MAX_TURNS": "nope"})
@@ -117,12 +148,18 @@ def test_the_output_default_is_the_models_and_an_override_cannot_exceed_it():
     assert raised.value.hit.setting == "--max-output-tokens or ATLAS_MAX_OUTPUT_TOKENS"
 
 
-def test_the_adapter_sends_the_model_caps_and_ignores_the_reasoning_hint():
+def test_the_adapter_sends_the_effort_by_default_and_the_hint_when_overridden():
+    """The default request names the configured reasoning effort and no
+    token hint; an explicit `reasoning_max_tokens` keeps the token-hint
+    form and wins, the two being alternatives on OpenRouter's `reasoning`
+    parameter. The hint is inside the request body, so a longer number
+    costs a few input tokens -- it must not be priced as extra reasoning
+    tokens."""
     lens, fake = model(reply(completion("ok")))
     lens.turn(request())
     body = sent(fake)
     assert body["max_tokens"] == 64_000
-    assert body["reasoning"]["max_tokens"] == 32_000
+    assert body["reasoning"] == {"effort": "medium"}
 
     priced = reply(catalog(internal_reasoning="0.00002"))
     low, low_fake = model(reply(completion("ok")), catalog_reply=priced)
@@ -133,14 +170,12 @@ def test_the_adapter_sends_the_model_caps_and_ignores_the_reasoning_hint():
     high.per_call = replace(
         AgenticLimits().resolve(), max_output_tokens=4_000, reasoning_max_tokens=3_000
     )
-    # The hint is inside the request body, so a longer number costs a few
-    # input tokens. It must not be priced as 2,900 extra reasoning tokens.
     delta = abs(low.worst_case_usd(request()) - high.worst_case_usd(request()))
     assert delta < Decimal("0.01")
     low.turn(request())
     high.turn(request())
-    assert sent(low_fake)["reasoning"]["max_tokens"] == 100
-    assert sent(high_fake)["reasoning"]["max_tokens"] == 3_000
+    assert sent(low_fake)["reasoning"] == {"max_tokens": 100}
+    assert sent(high_fake)["reasoning"] == {"max_tokens": 3_000}
 
 
 def test_a_prompt_over_the_input_cap_names_the_limit_and_is_not_sent():

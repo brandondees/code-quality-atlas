@@ -1794,7 +1794,8 @@ Environment variables (names only; never commit values):
 | `ATLAS_QUOTE_TOLERANCE` | agentic lens entry | Lines either side of a citation's first line that the quote checker searches, 0 to 8 (D64; default 3) |
 | `ATLAS_MAX_INPUT_TOKENS` | agentic lens entry | Per-call input cap. Unset uses the model's context minus the output reserve |
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise. It may be set higher, up to that completion limit |
-| `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning hint sent on the request when the selected endpoints list `reasoning`. Unset is half the output cap, so the reply has the other half. It is not a price |
+| `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
+| `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
 | `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 4 on that command. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 4) |
@@ -1818,7 +1819,7 @@ Environment variables (names only; never commit values):
 
 The credential and state variables above the limit rows never reach a
 Sprite, a prompt, or the draft. Each one goes only to the adapter that
-uses it. The nineteen `ATLAS_*` limit variables are not credentials.
+uses it. The twenty `ATLAS_*` limit variables are not credentials.
 `limits_for_lens` reads them. The one-shot `review` command does not
 accept the matching flags and does not read the variables. `ATLAS_MODEL`,
 `ATLAS_PROVIDERS`, `ATLAS_ALLOW_SAFETY_RETENTION`, and
@@ -1921,7 +1922,14 @@ names child tags when the list has them: `deepinfra` is not a tag,
 `deepinfra/fp8` is. Safety Retention (for example Gemini on Vertex)
 needs `ATLAS_ALLOW_SAFETY_RETENTION=true` or `--allow-safety-retention`.
 `reasoning` is sent only when every eligible row lists it in
-`supported_parameters`. `cache_control` is sent on every Anthropic-family
+`supported_parameters`. On the agentic path it carries the configured
+reasoning effort (`reasoning.effort`, default `medium`), and an explicit
+`ATLAS_REASONING_MAX_TOKENS` or `--reasoning-max-tokens` sends that token
+hint instead -- the unified `reasoning` parameter accepts either `effort`
+or `max_tokens` but not both, per the reasoning-tokens guide cited in
+`openrouter.py` (fetched 2026-12-03) -- and the reservation depends on
+neither. The one-shot path keeps its token hint.
+`cache_control` is sent on every Anthropic-family
 route (`anthropic/...`) even when no row lists it. OpenRouter does not
 advertise the parameter, and a ZDR Bedrock endpoint still honors it.
 Other models keep the intersection. Turning ZDR off does not change
