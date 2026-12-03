@@ -7556,3 +7556,26 @@ coverage tool whose summary is shaped differently (a `jest`-style table whose
 totals row is not `TOTAL`) prints none — that would be a second summary shape
 to recognize, and it is named in the PR body as a suggestion rather than
 guessed at. Recorded as D110.
+
+## 2026-12-03 — the coverage summary's fix round (the header window, the table's bound, the per-table pairing)
+
+The review round on the coverage-summary slice found three defects in the first
+cut. The header search reached only a fixed few rows above the last `TOTAL`
+row, so a table of the size the gate's own `--cov` summary prints — one row per
+module — produced no summary at all and the line fell back to `(clean)`: the
+recognition worked only on toy tables. The search now runs back to the header
+with no window. The extracted table was also unbounded: a table longer than the
+block's cap would have pushed the trailing gap lines — the not-run notes, the
+unparseable-workflow names — past the block's own truncation, cut silently, so
+the table is now bounded to the same bound a failing run's output tail gets and
+keeps its header and total with the cut named between them. And nothing stopped
+the header scan at a table boundary: two coverage tables in one captured tail
+(a rerun, a spliced capture) could have been paired into one table spanning
+both, so the scan now stops at the previous `TOTAL` row and the header pairs
+with the last table's own total only.
+
+Each defect has its pin, and each recognition mutant was run and died on it:
+the many-row table and the bounded-table-with-named-gaps tests failed on the
+first cut; the no-`Cover`-column header, the last-table-not-a-splice, and the
+stray-`TOTAL`-with-no-header-of-its-own pins hold the regex and the pairing
+against their mutants. The D110 entry carries the update.

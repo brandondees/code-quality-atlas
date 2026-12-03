@@ -568,6 +568,33 @@ def _result_line(result: GroundingResult) -> str:
 _COVERAGE_HEADER = re.compile(r"^Name\s+.*\bStmts\b.*\bCover\b")
 _COVERAGE_TOTAL = re.compile(r"^TOTAL\b")
 
+# The cut row a table longer than the tail bound carries between its
+# header and its total: the block's own cap would otherwise swallow the
+# trailing gap lines whole, and a gap is named, never silently cut.
+_TABLE_CUT = "[... file rows cut ...]"
+
+
+def _bounded_table(rows: list[str]) -> str:
+    """The table as the block carries it: whole while it fits the same
+    bound a failing run's output tail gets, else the header, the total
+    row, and as many file rows as fit above the cap, with the cut named
+    between header and total -- a table that reached the block unbounded
+    would push everything after it past the block's cap, where the
+    block's truncation cuts silently and the later families' gap lines
+    vanish."""
+    if sum(len(row) + 1 for row in rows) <= _TAIL_CHARS:
+        return "\n".join(rows)
+    header, total = rows[0], rows[-1]
+    budget = _TAIL_CHARS - len(header) - len(_TABLE_CUT) - len(total) - 3
+    kept: list[str] = []
+    for row in reversed(rows[1:-1]):
+        if budget - (len(row) + 1) < 0:
+            break
+        kept.append(row)
+        budget -= len(row) + 1
+    kept.reverse()
+    return "\n".join((header, _TABLE_CUT, *kept, total))
+
 
 def _coverage_summary(tail: str) -> str:
     """The coverage summary table the command's own coverage config
@@ -577,10 +604,15 @@ def _coverage_summary(tail: str) -> str:
     the summary shape the repo's own test runner prints for the test
     family's coverage config (`.coveragerc`, pyproject's
     `[tool.coverage]`). The table is found from the last `TOTAL` row back
-    to its nearest header row; a `TOTAL` row with no header above it, a
-    header with no `TOTAL` below, and output with neither print no
-    summary -- the block carries what the command printed, nothing
-    inferred."""
+    to its own header row with no arbitrary window between them; the
+    scan stops at the previous `TOTAL` row, so the header pairs with the
+    last table's own total and two tables in one tail never splice into
+    one. A `TOTAL` row with no header of its own above it, a header with
+    no `TOTAL` below, and output with neither print no summary -- the
+    block carries what the command printed, nothing inferred. A table
+    longer than the tail bound keeps its header and its total with the
+    cut named between them (`_bounded_table`), so the block's cap keeps
+    cutting evidence, never the gap lines named after it."""
     lines = tail.split("\n")
     total = next(
         (
@@ -592,17 +624,25 @@ def _coverage_summary(tail: str) -> str:
     )
     if total is None:
         return ""
+    previous = next(
+        (
+            index
+            for index in range(total - 1, -1, -1)
+            if _COVERAGE_TOTAL.match(lines[index])
+        ),
+        -1,
+    )
     header = next(
         (
             index
-            for index in range(total - 1, max(total - 10, -1), -1)
+            for index in range(total - 1, previous, -1)
             if _COVERAGE_HEADER.match(lines[index])
         ),
         None,
     )
     if header is None:
         return ""
-    return "\n".join(lines[header : total + 1])
+    return _bounded_table(lines[header : total + 1])
 
 
 def _tail(stdout: str, stderr: str) -> str:
