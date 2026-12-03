@@ -261,12 +261,44 @@ def quote(value: str) -> str:
     return shlex.quote(value)
 
 
+def ancestor_search_steps(root: str) -> str:
+    """One shell fragment: search permission for others on the bridge root
+    itself and on every directory above it, up to but not including `/`
+    (issue #875). Resolving an absolute path needs search (`x`) on every
+    ancestor directory whatever the process's working directory is, and
+    the no-root guard's user is not the user that built the session tree:
+    a root caller's bridge root can sit under a directory only that root
+    caller can search -- in the tests, pytest's own 0700 `tmp_path` --
+    and once the guard has dropped to `nobody`, pytest's own config
+    discovery, which walks up from the working directory with absolute
+    candidate paths, fails there with a `PermissionError` that names the
+    leaf. The chmod is additive (`o+x`) and runs before any PR content is
+    in the runner; a directory this exec's user cannot widen keeps the
+    modes it had, and a refused chmod is not staged as a failure -- the
+    exec's exit is the probe's, not the chmods'. The widening is never
+    reverted: what it widens stays wider for the runner's lifetime, and
+    in a local root run it can climb past the test's own tree, widening
+    directories outside it (additive search bits only, never a write
+    permission). The climb's guard is the shape of the path it walks,
+    not just `/`: `dirname` of a relative path converges on `.`, so the
+    loop stops there too instead of spinning forever."""
+    quoted = quote(root)
+    return (
+        f"chmod o+x {quoted} 2>/dev/null; "
+        f'd="$(dirname {quoted})"; until [ "$d" = / ] || [ "$d" = . ]; do '
+        'chmod o+x "$d" 2>/dev/null; d="$(dirname "$d")"; done'
+    )
+
+
 def git_resolve_script(
     root: str, pytest_candidates: Sequence[str] = PYTEST_CANDIDATES
 ) -> str:
     """Finds git at one of `GIT_PATHS` without consulting PATH, before any
-    PR content is in the runner, creates the bridge root, and probes each
-    candidate interpreter twice, each bounded on its own so one hung
+    PR content is in the runner, creates the bridge root (widening search
+    for others on it and its ancestors, `ancestor_search_steps` -- the
+    guard's user must be able to resolve absolute paths from inside the
+    copies), and probes each candidate interpreter twice, each bounded on
+    its own so one hung
     interpreter cannot stop the rest being found: once for a pytest it can
     run isolated (D80), and once for running at all -- the no-root guard
     (`as_nobody`) runs through an interpreter, and the execution tools'
@@ -286,7 +318,8 @@ def git_resolve_script(
         "fi; done"
     )
     return (
-        f"mkdir -p {quote(root)}/trees && g=''; for p in {candidates}; do "
+        f"mkdir -p {quote(root)}/trees && {ancestor_search_steps(root)}; "
+        f"g=''; for p in {candidates}; do "
         'if [ -z "$g" ] && [ -f "$p" ] && [ -x "$p" ]; then g=$p; fi; done; '
         f'if [ -n "$g" ]; then echo "{GIT_TAG}:$g"; "$g" --version; '
         f"else echo {GIT_TAG}:none; fi; "
@@ -366,6 +399,15 @@ def _newest(candidate: tuple[str, tuple[int, int, int]]) -> tuple[int, ...]:
 # keeps its shlex-quoting, and no untrusted text is ever embedded in
 # Python source. A drop that cannot happen despite a root caller exits
 # 126 with the reason on stderr: a named failure, never a root run.
+# The drop also changes what absolute paths the test processes can resolve
+# (issue #875): a path is resolved through every ancestor's search
+# permission, and the guard's user is not the user that built the session
+# tree, so `ancestor_search_steps` widens the bridge root's ancestors for
+# others in the same exec that creates the root -- pytest's own config
+# discovery walks up from the working directory with absolute candidate
+# paths, and an unsearchable ancestor surfaces there as a
+# `PermissionError` naming the leaf, a broken-environment verdict that is
+# really a permission gap.
 NOBODY_UID = 65534
 DROP_SHIM = (
     "import os, sys\n"

@@ -7579,3 +7579,46 @@ the many-row table and the bounded-table-with-named-gaps tests failed on the
 first cut; the no-`Cover`-column header, the last-table-not-a-splice, and the
 stray-`TOTAL`-with-no-header-of-its-own pins hold the regex and the pairing
 against their mutants. The D110 entry carries the update.
+
+## 2026-12-03 — the guard's user resolves absolute paths from the copies (#875, parity slice 1's privilege piece)
+
+Issue #875's mechanism, reproduced under `sudo` on main before the fix: the
+bridge's no-root guard drops a root caller to `nobody`, and a path is resolved
+through every ancestor's search permission whatever the working directory is —
+so when the caller itself runs as root, pytest's own 0700 `tmp_path` sits above
+the bridge root and the dropped subprocess's absolute-path lookups fail with a
+`PermissionError` that names the leaf. The issue's two named tests failed in
+exactly its shapes (the parser-resource preflight gap read as the named
+broken-environment verdict; a surviving mutant came back empty), and both pass
+after the fix. The fix is the issue's first suggested shape: the resolve exec —
+the first one, before any PR content is in the runner — adds an additive
+`chmod o+x` over the bridge root and every directory above it short of `/`
+(`ancestor_search_steps`), chosen over the issue's pin-pytest's-config-discovery
+alternative because it fixes every absolute-path lookup the dropped subprocess
+makes, not only pytest's config walk, and needs no knowledge of which config
+file the reviewed repo uses.
+
+The same session established where the sandbox's test-family runs execute, for
+the live run's red mode-0 baseline (the parity brief's piece 2): every one of
+them — the collection probe, the grounding pre-pass's declared commands (through
+the bash tool's script), `run_tests`, `mutate`, and the sweep's baseline and
+mutant runs — is wrapped in the no-root guard (`as_nobody`), which drops a root
+exec user to uid 65534. Verified on this machine with `setpriv`: the #661
+anchor's mode-0 test passes for uid 65534 and for an ordinary user and fails
+only for root, and the grounding pass over a tree carrying that test shape is
+green when the controller is root (pinned by
+`test_the_grounding_baseline_is_green_with_a_mode_0_test_in_the_tree`). So a red
+mode-0 baseline in the live run means the drop was not in effect on that path;
+which guest-side fact defeated it — the exec user's identity, a `setuid` that
+did not take, an ancestor or interpreter uid 65534 cannot reach — is not
+checkable offline, and the owner's post-merge live run is where to look.
+Recorded as D109.
+
+**Correction (2026-12-03, the PR's fix round).** The paragraph above overclaims
+in its last sentence: a red mode-0 baseline does not mean the drop was not in
+effect. With the drop in effect, a red baseline is also what an ancestor or an
+interpreter uid 65534 cannot reach produces — the search-permission gap that
+issue #875 names is one of those ancestors — so both causes stay open, and the
+live run's red baseline alone does not tell which held. It is the live check's
+to distinguish them: the uid the run's own output names where a test prints it,
+the widened ancestor chain, and the interpreter's reachability by uid 65534.
