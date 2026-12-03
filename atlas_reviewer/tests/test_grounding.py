@@ -1505,6 +1505,7 @@ def test_an_orphan_familys_tail_is_passed_to_the_nearest_selected_lens():
     assert "unused type ignore" in tracing
     assert "FAILED tests/test_calc.py" not in tracing
     assert "The lint family has no owning lens in this review's selection" in tracing
+    assert "passed along to the lens nearest it" in tracing
     assert "never becomes a finding on its own authority" in tracing
     test_quality = grounding_evidence(
         outcome,
@@ -1569,3 +1570,25 @@ def test_the_selection_known_the_owners_sentence_is_true_by_construction():
         "The lint and type families have no owning lens in this review's "
         "selection" in text
     )
+
+
+def test_a_mixed_selections_non_owner_block_carries_no_degenerate_sentence():
+    """A selection where some lens owns a family is not the degenerate case,
+    even for the selected lens that owns none: the orphan tail goes to the
+    nearest family owner, and the non-owner's block says neither the
+    degenerate sentence nor the nearest-lens one -- it carries no orphan
+    sentence at all, and no orphan tail."""
+    outcome = _routed_outcome()
+    text = grounding_evidence(
+        outcome,
+        lens="auditing-documentation-health",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+        selected=frozenset(
+            {"tracing-correctness-and-invariants", "auditing-documentation-health"}
+        ),
+    )
+    assert "no selected lens owns any family" not in text
+    assert "passed along to every lens selected for this review" not in text
+    assert "passed along to the lens nearest it" not in text
+    assert "F401 unused import" not in text
