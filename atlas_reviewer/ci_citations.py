@@ -22,14 +22,19 @@ block. It is not a finding and not a verdict; the lens decides.
 
 What counts as cited, and what is never listed:
 
-- A run id is cited by digits after the word "run" -- bare, after a colon,
-  behind a hash, or inside a code span ("run `43429340358`") -- or by a
-  `/actions/runs/<id>` URL. A run id the evidence holds lists nothing.
+- A run id is cited by digits after the run words -- "run 43429340358",
+  "run: 43429340358", "run #123", "run `43429340358`", "run id 43429340358",
+  "runs 43429340358" -- or by a `/actions/runs/<id>` URL. The gap between
+  the words and the digits stays on their own line; a paragraph ending in
+  "run" and a decimal number opening the next is prose, not a citation. A
+  run id the evidence holds lists nothing.
 - A commit SHA is cited by 7 to 40 hex characters in either case, matched
-  by prefix against the full SHAs the snapshot knows. Nothing is listed
-  for the reviewed head itself, for the base, or for a lineage commit
-  cited as a commit -- citing this PR's own history is not a stale
-  citation. An all-digit token is never read as a SHA: a run id is
+  by prefix against the full SHAs the snapshot knows -- head first, then
+  the base, then the lineage in history order, so a prefix several of them
+  share resolves to the reviewed head. Nothing is listed for the reviewed
+  head itself, for the base, or for a lineage commit cited as a commit --
+  citing this PR's own history is not a stale citation. An all-digit
+  token is never read as a SHA: a run id is
   decimal, and so is every ordinary number a body carries -- a date, a
   byte count, a job id -- and a false "not a commit of this PR's lineage"
   line would cost the section the trustworthiness it exists for.
@@ -58,10 +63,15 @@ HEADING = "## Cited in the PR body or commit subjects, not in this evidence"
 BODY_WHERE = "the PR body"
 SUBJECT_WHERE = "a commit subject"
 
-# Digits after the word "run" -- bare ("run 43429340358"), after a colon
-# ("run: 43429340358"), behind a hash ("run #123") or inside a code span
-# ("run `43429340358`") -- and the id in an Actions run URL.
-_RUN_ID = re.compile(r"(?i)\brun\b[:\s]*`?(\d+)`?")
+# Digits after the run words -- bare ("run 43429340358"), after a colon
+# ("run: 43429340358"), behind a hash ("run #123"), inside a code span
+# ("run `43429340358`"), or after "run id" or the plural "runs" -- and the
+# id in an Actions run URL. The gap stays on the citation's own line: a
+# paragraph ending in "run" and a decimal number opening the next is prose,
+# not a citation.
+_RUN_ID = re.compile(r"(?i)\brun\b[ \t]*(?:[:#][ \t]*)*`?(\d+)`?")
+_RUN_ID_WORDS = re.compile(r"(?i)\brun ids?\b[ \t]*(?:[:#][ \t]*)*`?(\d+)`?")
+_RUNS = re.compile(r"(?i)\bruns\b[ \t]*(?:[:#][ \t]*)*`?(\d+)`?")
 _RUN_URL = re.compile(r"/actions/runs/(\d+)")
 # A 7-to-40-hex token in either case, delimited by non-hex on both sides,
 # so a longer hex run (a 64-character digest) matches nowhere inside
@@ -152,7 +162,11 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
         # The run-claim SHAs of THIS text only: a SHA another text pairs
         # with a run is that text's claim, not this occurrence's.
         claimed = set(_RUN_CLAIM_SHA.findall(text))
-        for match in _RUN_ID.finditer(text):
+        for match in (
+            *_RUN_ID.finditer(text),
+            *_RUN_ID_WORDS.finditer(text),
+            *_RUNS.finditer(text),
+        ):
             add_run(int(match.group(1)), where)
         for match in _RUN_URL.finditer(text):
             add_run(int(match.group(1)), where)

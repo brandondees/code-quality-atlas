@@ -26,10 +26,13 @@ from __future__ import annotations
 
 from atlas_reviewer.ci_citations import (
     HEADING,
+    run_ids_held,
     section_text,
     unbacked_citations,
 )
+from atlas_reviewer.domain import SourceKind
 from atlas_reviewer.evidence import PrCommit
+from atlas_reviewer.tests import helpers
 
 STALE_SHA = "61273b4f"
 STALE_RUN = "43429340358"
@@ -301,3 +304,107 @@ def test_incomplete_evidence_keeps_the_known_lineage_commit():
         complete=False,
     )
     assert "a lineage commit that is not the reviewed head" in text
+
+
+def test_run_ids_held_holds_only_check_and_workflow_run_ids():
+    """`run_ids_held` holds the check runs' and workflow runs' own ids and
+    nothing else: a job's or a log's id is not a run's, and a source id
+    that carries no digits holds nothing (the mutant that drops the kind
+    filter counts a job's id as a held run; the mutant that drops the
+    digit guard crashes on the digitless id; the mutant that splits the
+    source id at the wrong place holds the wrong figures)."""
+    items = (
+        helpers.item(name=str(HELD_RUN), kind=SourceKind.WORKFLOW_RUN),
+        helpers.item(name="7002", kind=SourceKind.CHECK_RUN),
+        helpers.item(name="9", kind=SourceKind.JOB),
+        helpers.item(name="3", kind=SourceKind.WORKFLOW_LOG),
+        helpers.item(name="", kind=SourceKind.CHECK_RUN),
+    )
+    assert run_ids_held(items) == frozenset({HELD_RUN, 7002})
+
+
+def test_a_job_id_in_the_evidence_does_not_back_a_run_citation():
+    """Through the check itself: a body citing a figure the evidence holds
+    only as a job's id is not backed -- jobs are not runs (the mutant that
+    drops the kind filter silences the citation and fails here)."""
+    text = _section(
+        "run 9 reported green.",
+        held=run_ids_held((helpers.item(name="9", kind=SourceKind.JOB),)),
+    )
+    assert "`9`, cited in the PR body: no run with that id in the evidence." in text
+
+
+def test_a_run_cited_as_run_id_is_a_run_citation():
+    """ "run id 43429340358" is digits after the run words, not a commit
+    SHA (the mutant that drops the "run id" shape reports the id as a
+    non-lineage commit and fails here)."""
+    text = _section(f"run id {STALE_RUN} failed.")
+    assert (
+        f"`{STALE_RUN}`, cited in the PR body: no run with that id in the "
+        "evidence." in text
+    )
+    assert "not a commit of this PR's lineage" not in text
+
+
+def test_runs_plural_cites_a_run():
+    """ "runs 43429340358" is a run citation the same as the singular (the
+    mutant that drops the plural shape reports the id as a commit and
+    fails here)."""
+    text = _section(f"runs {STALE_RUN} and {HELD_RUN} were tried.")
+    assert (
+        f"`{STALE_RUN}`, cited in the PR body: no run with that id in the "
+        "evidence." in text
+    )
+    assert "not a commit of this PR's lineage" not in text
+
+
+def test_a_held_run_cited_as_run_id_lists_nothing():
+    """A held run cited as "run id N" or "runs N" is backed like the bare
+    form (the mutant that drops either shape lists it and fails here)."""
+    for body in (f"run id {HELD_RUN} passed.", f"runs {HELD_RUN} passed."):
+        text = _section(body, held=(HELD_RUN,))
+        assert text.endswith("None."), body
+
+
+def test_a_run_citation_does_not_span_lines():
+    """The gap between the word "run" and the digits stays on one line:
+    "run" ending a paragraph and a decimal number opening the next is
+    prose, not a citation (the mutant that lets the gap span newlines
+    cites the number and fails here)."""
+    text = _section("The gate run\n\n43429340358 was noted earlier.")
+    assert text.endswith("None.")
+
+
+def test_a_prefix_shared_by_the_head_and_a_lineage_commit_resolves_to_the_head():
+    """A cited prefix both the head and a lineage commit share resolves to
+    the head first, then the base, then the lineage's history order -- a
+    run claim on the shared prefix is a claim about the reviewed head, not
+    about the earlier commit (the mutant that reorders the known SHAs
+    names the lineage commit and fails here)."""
+    twin = HEAD_SHA[:7] + "0" * 33
+    text = _section(
+        f"`gate` on `{HEAD_SHA[:7]}` (run {HELD_RUN}).",
+        commits=_commits((twin, "Keep the round log"), (HEAD_SHA, "At the head")),
+        held=(HELD_RUN,),
+    )
+    assert text.endswith("None.")
+
+
+def test_a_sha_cited_plainly_and_as_a_run_claim_is_one_run_claim_line():
+    """The same SHA cited plainly in the body and as where a run ran in a
+    subject is one line naming both places, judged by the strictest of its
+    citations -- the run claim merges across the places, it is not the
+    first or the last occurrence's alone (the mutant that keeps only the
+    first citation's verdict, or drops a place from the where list, fails
+    here)."""
+    text = _section(
+        f"commit `{OTHER_SHA[:8]}` moved the file.",
+        commits=_commits(
+            (OTHER_SHA, f"Gate on `{OTHER_SHA[:8]}` (run 1234567)"),
+            (HEAD_SHA, "At the head"),
+        ),
+    )
+    assert (
+        f"`{OTHER_SHA[:8]}`, cited in the PR body and a commit subject: a "
+        "lineage commit that is not the reviewed head." in text
+    )
