@@ -2454,6 +2454,36 @@ Exec events also carry their `stage` and `first_frame_s`, and the tool
 check's event records where each binary resolved (`path_python3`, for
 example `/usr/bin/python3 -> /usr/bin/python3.13`).
 
+A failed Sprites call carries its own evidence. Every error the Sprites
+adapter raises names the endpoint (method and URL, query string stripped),
+the HTTP status when a response arrived, and the request id the response's
+headers named (`fly-request-id`, `x-request-id` or `request-id`, also
+appended to the message); a transport failure names the endpoint alone, no
+status invented. The failure's telemetry event records them beside the
+step's duration, and the failure is mirrored to stderr as one scrubbed
+line. The service relays its review child's Sprites failure events into
+`service.jsonl` and the operator log after every run, and the service
+log's rotation cap holds days of events rather than one review's.
+
+Transient Sprites failures are retried where a re-send is safe. The
+control-plane calls retry a lost request — a 5xx, a reset connection, an
+SSL read cut short, a stalled response — on a short doubling schedule; the
+idempotent execs (the probes, the interpreter resolution, the tool version
+checks) and the upload's chunk execs retry the same losses, each chunk
+retry re-syncing the file to the last confirmed byte count from the file's
+own bytes before it re-appends. A 4xx refusal, an oversized response, or a
+stream that stopped arriving is never replayed; a tool run or a setup
+command is never re-sent.
+
+No exec request outlives the gateway's window. An exec budgeted past it
+(the setup commands, the tool runs, the unpack, the bridge's long calls)
+is launched detached — one short exec starts the command in the Sprite's
+background with its output and exit status in files — and short polls read
+the exit marker and then the output. The launcher is guarded by a
+started-marker, so a re-sent launch cannot start a second copy, and the
+exec lock is free between polls, so the keepalive keeps refreshing while
+the command runs.
+
 ## One exec shape
 
 Every exec goes through one builder on each side. `sprites_api.exec_request`

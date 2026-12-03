@@ -80,6 +80,8 @@ from an in-band marker each script prints.
 from __future__ import annotations
 
 import hashlib
+import itertools
+import os
 import random
 import re
 import secrets
@@ -87,7 +89,7 @@ import shlex
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
@@ -263,6 +265,44 @@ CONTROL_RETRY_MAX_S = 8.0
 # could not wait out; the coordinator passes a gate of this size
 # (`ATLAS_CREATE_CONCURRENCY`), so the burst is spread instead.
 DEFAULT_CREATE_CONCURRENCY = 4
+# The Sprites gateway answered a long exec's POST with a 502 at about 120
+# seconds (2026-12-02: a tool run and a setup-phase exec each lost at
+# about that mark, and an earlier probe saw the same shape on a tree
+# re-upload), so no single exec request may be asked to outlive the
+# window it sits under. An exec budgeted above `GATEWAY_SAFE_S` -- the
+# setup commands and the tool runs are -- does not run in-band: it is
+# launched detached (the launcher is guarded by a started-marker, so a
+# re-sent launch cannot start a second copy), and short polls wait for
+# its exit marker and read its output, each request well inside the
+# window. An exec that carries stdin never detaches: the background copy
+# could not be fed.
+GATEWAY_SAFE_S = 90.0
+DETACHED_POLL_S = 5.0
+DETACHED_POLL_BUDGET_S = 30.0
+
+
+def _poll_wait(polls: int) -> float:
+    """The wait before the next poll of a still-running detached command:
+    tens of milliseconds at first -- a command that finishes quickly is
+    read on the very next poll, with no long tail -- then out to
+    `DETACHED_POLL_S`, so a long command is not read every instant."""
+    return min(0.05 * 6.0 ** max(polls - 1, 0), DETACHED_POLL_S)
+
+
+# How often a detached launch may be re-sent after a poll reported the
+# command never started -- the launcher writes its started-marker before
+# it spawns, so a poll that reports not-started means the launch never
+# reached the Sprite; past the bound it is a failure, not a loop.
+DETACHED_RELAUNCH_MAX = 3
+DETACHED_DIR_FMT = "/tmp/atlas-detach-{}"
+DETACHED_LAUNCH_TAG = "atlas-detach-launch"
+DETACHED_POLL_TAG = "atlas-detach-poll"
+DETACHED_STARTED_TAG = "atlas-detach-started"
+DETACHED_WAIT_TAG = "__ATLAS_DETACHED_WAIT__"
+DETACHED_NOT_STARTED_TAG = "__ATLAS_DETACHED_NOT_STARTED__"
+DETACHED_RC_TAG = "__ATLAS_DETACHED_RC__="
+DETACHED_PAYLOAD_BEGIN = "# atlas-payload-begin"
+DETACHED_PAYLOAD_END = "# atlas-payload-end"
 
 
 class DeadlineExceededError(RuntimeError):
@@ -526,6 +566,13 @@ class _Run:
     # caller names them (the eval run's staged interpreter, D98); None
     # probes the image's trusted shapes.
     python_candidates: Sequence[str] | None = None
+    # Counter for the detached execs' own directories, so two detached
+    # steps of one run cannot share a started-marker. A counting
+    # iterator, because `_Run` is frozen. The nonce keeps one run's
+    # directories apart from any a previous run on the same machine --
+    # the local runner's host, whose `/tmp` outlives it -- left behind.
+    detached_seq: Iterator[int] = field(default_factory=itertools.count)
+    detached_nonce: str = field(default_factory=lambda: os.urandom(4).hex())
     # The run's own neutral directory. A live Sprite's filesystem is its
     # own, so the shared default is private there; the local runner's
     # concurrent runners share the host's, where a shared directory races
@@ -551,6 +598,7 @@ class _Exec:
     budget_s: float | None = None
     sprite_env: bool = False
     idempotent: bool = False
+    quiet: bool = False
 
 
 def runner_name(
@@ -2112,10 +2160,13 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
             "env": "sprite default" if step.sprite_env else "minimal",
         }
         try:
+            send = partial(_send, run, step, timeout, first)
+            if step.quiet:
+                return run.telemetry.span_quiet("exec", step.purpose, send, fields)
             return run.telemetry.span(
                 "exec",
                 step.purpose,
-                partial(_send, run, step, timeout, first),
+                send,
                 fields,
                 _exec_fields,
             )
@@ -2177,9 +2228,205 @@ def _exec_fields(raw: bytes) -> Fields:
     }
 
 
+def _is_detached(step: _Exec) -> bool:
+    """Whether this exec must not hold one HTTP request open for its
+    whole run: budgeted past the gateway window and carrying no stdin
+    (a background copy could not be fed). An exec with no budget of its
+    own stays in-band -- its window is whatever the deadline has left,
+    and nothing here knows how long it means to run."""
+    return (
+        step.budget_s is not None and step.budget_s > GATEWAY_SAFE_S and not step.stdin
+    )
+
+
+def _detached_launch_script(step: _Exec, directory: str) -> str:
+    """The script that starts `step.script` in the Sprite's background
+    and returns at once: its output to one file, its exit status to
+    another, both under a directory this run chose. The launch is
+    guarded by the started-marker it writes before it spawns, so a
+    re-sent launch -- the launch exec is idempotent, and a 500 that
+    answered after the server ran it is indistinguishable from one that
+    answered before -- cannot start a second copy of the command. The
+    background group's own streams are closed off, so nothing of it
+    holds the exec channel open past the launcher's exit.
+
+    The exit status is written by an EXIT trap inside the background
+    shell, not by a command after the payload: a payload whose top level
+    executes a bare `exit` would otherwise leave the background shell
+    before the write and never name its status -- the polls would wait
+    out the budget on a command that finished. A `SIGKILL` still skips
+    the trap; that is the never-marker case, which fails closed."""
+    return (
+        f"# {DETACHED_LAUNCH_TAG} {directory}\n"
+        f"mkdir -p {shlex.quote(directory)}\n"
+        f"if [ -f {directory}/started ]; then :\n"
+        "else\n"
+        f"  echo started > {directory}/started\n"
+        f'  {{ trap \'s=$?; printf "%s\\n" "$s" > '
+        f"{directory}/rc' EXIT\n"
+        f"  {{ {DETACHED_PAYLOAD_BEGIN}\n{step.script}\n"
+        f"{DETACHED_PAYLOAD_END}\n"
+        f"}} > {directory}/out 2>&1; }} "
+        "</dev/null >/dev/null 2>&1 &\n"
+        "fi\n"
+    )
+
+
+def _detached_poll_script(directory: str) -> str:
+    """One short read of the detached run's state: its exit status and
+    output when the marker file exists, `WAIT` while the started-marker
+    says the command is in flight, `NOT_STARTED` when not even the
+    launcher's marker landed -- the poll answer that authorizes one
+    re-sent launch."""
+    return (
+        f"# {DETACHED_POLL_TAG} {directory}\n"
+        f"if [ -f {directory}/rc ]; then\n"
+        f'  echo "{DETACHED_RC_TAG}$(cat {directory}/rc)"\n'
+        f"  cat {directory}/out\n"
+        f'elif [ -f {directory}/started ]; then echo "{DETACHED_WAIT_TAG}"\n'
+        f'else echo "{DETACHED_NOT_STARTED_TAG}"\n'
+        "fi\n"
+    )
+
+
+def _detached_result(text: str) -> tuple[int, str] | None:
+    """The exit status and output of a finished detached run, read from
+    the completing poll's answer; None while it is still waiting. The
+    poll's own wrapper exit is not the command's -- the command wrote
+    its own to the rc file, and that is the one returned.
+
+    The poll's own rc line is the **first** `DETACHED_RC_TAG` in its
+    output -- the poll echoes it before `cat` reads the output file, so
+    nothing of the command's own output can precede it, and a forged
+    marker in that output (the untrusted guest's text) arrives after the
+    real one and is ignored. A marker with no digits -- an rc file the
+    read caught half-written -- is not a result either: the poll's state
+    falls through to the caller's tag checks and fails closed there."""
+    hits = list(re.finditer(re.escape(DETACHED_RC_TAG) + r"(\d+)", text))
+    if not hits:
+        return None
+    code = int(hits[0].group(1))
+    _, body = parse_exit(text[hits[0].end() :])
+    return code, body.strip("\n")
+
+
+def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
+    """A long exec, run so that no single HTTP request outlives the
+    gateway window: the command is launched into the Sprite's background
+    by one short exec, and short polls wait for the exit marker it
+    writes, read its output back when it lands, and re-send the launch
+    -- guarded, so no second copy -- when a poll proves it never
+    started. The exec lock is taken per request and released between
+    polls, so the keepalive can refresh while the command runs.
+
+    The wait is bounded by the exec's own budget, measured from the
+    launch, and by the run's deadline, checked around every poll. The
+    failure the launcher's started-marker cannot settle is a command
+    killed before it could write its marker: no rc ever appears, the
+    polls run out the budget, and the failure is the labeled one -- the
+    command's fate is the live check's to answer, and a run that loses
+    its reviewer process is a run that did not review."""
+    directory = DETACHED_DIR_FMT.format(
+        f"{run.name}-{run.detached_nonce}-{next(run.detached_seq)}"
+    )
+    launch = _Exec(
+        step.stage,
+        f"{step.purpose} (launch)",
+        _detached_launch_script(step, directory),
+        budget_s=DETACHED_POLL_BUDGET_S,
+        idempotent=True,
+    )
+    _exec(run, launch)
+    started = run.deadline.clock.monotonic()
+    relaunches = 0
+    unknown_noted = False
+    polls = 0
+    while True:
+        run.deadline.check(f"{step.purpose} (wait)")
+        budget_left = (
+            None
+            if step.budget_s is None
+            else step.budget_s - (run.deadline.clock.monotonic() - started)
+        )
+        if budget_left is not None and budget_left <= 0:
+            raise BoundaryError(
+                f"{step.stage} stage, {step.purpose}: the detached command "
+                f"never wrote its exit marker within its "
+                f"{step.budget_s:g}s budget"
+            )
+        window = DETACHED_POLL_BUDGET_S
+        if budget_left is not None:
+            window = min(window, budget_left)
+        poll = _Exec(
+            step.stage,
+            f"{step.purpose} (poll)",
+            _detached_poll_script(directory),
+            budget_s=window,
+            idempotent=True,
+            quiet=True,
+        )
+        _code, text = _exec(run, poll)
+        # The state decision is ordered against a forged marker: the rc
+        # result (the poll's own first tag, before any of the command's
+        # output) decides first, and only a poll that reported no rc at
+        # all is compared against the wait/not-started tags -- which its
+        # script prints alone, with the output file unread. A guest's
+        # forged tag inside its own output therefore cannot reclassify a
+        # finished run, and a poll whose answer is none of the three
+        # shapes fails closed rather than looping.
+        result = _detached_result(text)
+        if result is None:
+            state = text.strip()
+            if state == DETACHED_NOT_STARTED_TAG:
+                relaunches += 1
+                if relaunches > DETACHED_RELAUNCH_MAX:
+                    raise BoundaryError(
+                        f"{step.stage} stage, {step.purpose}: the detached "
+                        "launch never started; re-sends exhausted"
+                    )
+                _exec(run, launch)
+                continue
+            if state != DETACHED_WAIT_TAG and not unknown_noted:
+                # A poll that answers nothing usable -- an rc file caught
+                # half-written, say -- is recorded once and waited out:
+                # the budget is the bound on a writer that never names
+                # its status, and the record is the diagnosis.
+                unknown_noted = True
+                run.telemetry.record(
+                    "exec",
+                    f"{step.purpose} (poll unreadable)",
+                    {},
+                    status=ERROR,
+                    error=f"the poll answered neither a wait nor a "
+                    f"not-started state: {guest_text(text, GUEST_TAIL_CHARS)!r}",
+                )  # fmt: skip
+            polls += 1
+            # Still running: wait out this poll's interval -- short at
+            # first, so a command that finishes quickly is read on the
+            # next poll without a long tail -- inside the deadline,
+            # before the next short read.
+            _sleep(min(_poll_wait(polls), max(run.deadline.remaining(), 0.1)))
+            continue
+        exit_code, output = result
+        run.telemetry.record(
+            "exec",
+            f"{step.purpose} (detached)",
+            {
+                "waited_s": round(run.deadline.clock.monotonic() - started, 1),
+                "polls": polls,
+                "exit_status": exit_code,
+            },
+        )  # fmt: skip
+        return exit_code, output
+
+
 def _exec(run: _Run, step: _Exec) -> tuple[int | None, str]:
     """One exec at a time on this runner. The lens keepalive refreshes from
-    its own thread, and a tool call must not share the stream with it."""
+    its own thread, and a tool call must not share the stream with it. An
+    exec budgeted past the gateway window (`_is_detached`) runs launched-
+    and-polled instead, and takes the lock per request only."""
+    if _is_detached(step):
+        return _exec_detached(run, step)
     with run.exec_lock:
         return parse_exit(strip_start(decode_exec_output(_raw_exec(run, step))))
 

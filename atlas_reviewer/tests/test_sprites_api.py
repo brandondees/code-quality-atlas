@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
+from atlas_reviewer.fakes import PAYLOAD_RE
 from atlas_reviewer.http import StreamWindow, UrllibStreamingTransport
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -17,7 +18,13 @@ from atlas_reviewer.ports import (
     RateLimitedError,
     RefusedError,
 )
-from atlas_reviewer.runner import DENY_ALL
+from atlas_reviewer.runner import (
+    DENY_ALL,
+    DETACHED_LAUNCH_TAG,
+    DETACHED_POLL_BUDGET_S,
+    DETACHED_POLL_TAG,
+    DETACHED_RC_TAG,
+)
 from atlas_reviewer.sprites_api import (
     EXEC_STDIN_MAX_BYTES,
     REQUEST_ID_MAX_CHARS,
@@ -365,6 +372,7 @@ class _SpritesServer:
         self.streams = []
         self.deleted = False
         self.base = f"{API_S}/v1/sprites/{NAME}"
+        self.detached_answer = ""
 
     def _control(self, method, path, window, body, headers=None):
         self.requests.append((method, path, window, body))
@@ -384,14 +392,29 @@ class _SpritesServer:
             return self._control(method, path, window, body, headers)
         self.streams.append((method, url, dict(headers), body, window))
         script = [v for k, v in parse_qsl(urlsplit(url).query) if k == "cmd"][-1]
-        out = (
-            "atlas-probe:present:python3:/usr/bin/python3:/usr/bin/python3.13\n"
-            "atlas-probe:present:sh:/usr/bin/sh:/usr/bin/dash"
-            if "atlas-probe" in script
-            else "atlas-python:/usr/bin/python3:3.12.3"
-            if "atlas-python" in script
-            else str(len(body))
-        )
+        if DETACHED_LAUNCH_TAG in script:
+            payload = PAYLOAD_RE.search(script)
+            inner = payload.group(1) if payload else ""
+            self.detached_answer = (
+                "atlas-probe:present:python3:/usr/bin/python3:/usr/bin/python3.13\n"
+                "atlas-probe:present:sh:/usr/bin/sh:/usr/bin/dash"
+                if "atlas-probe" in inner
+                else "atlas-python:/usr/bin/python3:3.12.3"
+                if "atlas-python" in inner
+                else str(len(body))
+            )
+            out = ""
+        elif DETACHED_POLL_TAG in script:
+            out = f"{DETACHED_RC_TAG}0\n{self.detached_answer}"
+        else:
+            out = (
+                "atlas-probe:present:python3:/usr/bin/python3:/usr/bin/python3.13\n"
+                "atlas-probe:present:sh:/usr/bin/sh:/usr/bin/dash"
+                if "atlas-probe" in script
+                else "atlas-python:/usr/bin/python3:3.12.3"
+                if "atlas-python" in script
+                else str(len(body))
+            )
         return ok(
             body=f"\x01__ATLAS_START__\n{out}\n__ATLAS_EXIT__=0\n\x03\x00".encode()
         )
@@ -429,7 +452,9 @@ def test_every_exec_in_a_review_is_built_the_same_way():
 
     server, outcome = _review_over_http((*DEFAULT_TOOLS, TRIVIAL_TOOL))
     assert outcome.report.status.value == "completed"
-    assert len(server.streams) == 8
+    # The compileall tool's execs are budgeted past the gateway window, so
+    # each is a launch and a poll; the trivial tool's are in-band.
+    assert len(server.streams) == 11
     for method, url, headers, body, window in server.streams:
         query = parse_qsl(urlsplit(url).query)
         argv = [v for k, v in query if k == "cmd"]
@@ -446,7 +471,9 @@ def test_every_exec_in_a_review_is_built_the_same_way():
         assert argv[7].endswith("; echo __ATLAS_EXIT__=$?")
         feed = f"head -c {len(body)} | {{ " if body else "{ "
         assert argv[7].startswith(f"echo {START_MARKER}; {feed}")
-        assert argv[7].count("</dev/null") == (0 if body else 1)
+        # A detached launcher closes its background group's stdin too,
+        # so its wrapper carries a second `</dev/null`.
+        assert argv[7].count("</dev/null") >= (0 if body else 1)
         assert (window.first_byte_s is None) == bool(body)
 
 
@@ -470,7 +497,6 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     from atlas_reviewer.runner import (
         FIRST_FRAME_BUDGET_S,
         PROBE_BUDGET_S,
-        UNPACK_BUDGET_S,
         UPLOAD_BUDGET_S,
         ToolSpec,
     )
@@ -481,13 +507,19 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     server, outcome = _review_over_http((tool,))
     assert outcome.report.cleanup.value == "destroyed (verified absent)"
     windows = [s[4] for s in server.streams]
+    # The tool's execs are budgeted past the gateway window, so each
+    # request is a launch or a poll at the detached budget; the tool's
+    # own budget is the detached wait's bound, never a request's.
     assert windows == [
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(UPLOAD_BUDGET_S, None),
-        StreamWindow(UNPACK_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(135.0, FIRST_FRAME_BUDGET_S),
-        StreamWindow(135.0, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
     ]
     assert [s[3] for s in server.streams][:3] == [b"", b"", SOURCE_TARBALL]
     assert {r[2] for r in server.requests} == {StreamWindow(30.0)}

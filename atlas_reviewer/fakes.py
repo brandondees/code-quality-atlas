@@ -26,6 +26,9 @@ from atlas_reviewer.lens_loop import FinalReply, ModelTurn, TurnRequest, UserTex
 from atlas_reviewer.ports import BoundaryError, Json, NotFoundError, RefusedError
 from atlas_reviewer.runner import (
     DENY_ALL,
+    DETACHED_NOT_STARTED_TAG,
+    DETACHED_RC_TAG,
+    DETACHED_WAIT_TAG,
     EXIT_MARKER,
     EXIT_NOT_FOUND,
     PROBE_TAG,
@@ -58,6 +61,15 @@ _WC_READ_RE = re.compile(r"wc -c < (\S+)\n\}")
 # The settle gate's guarded read-back (`_received_total`): the
 # script maps an absent file to zero itself.
 _RECEIVED_RE = re.compile(r"if \[ -e (\S+) \]; then wc -c < \1; else echo 0; fi\n\}")
+# A detached run's launcher (`_detached_launch_script`): the tag comment
+# names the run's directory; the payload between the markers is the
+# script the background copy will run, answered by the same `_answer`
+# the in-band execs get. The poll's tag names the same directory. These
+# are public because the local runner parses the same scripts the fake
+# answers.
+DETACH_LAUNCH_RE = re.compile(rf"# {re.escape('atlas-detach-launch')} (\S+)")
+DETACH_POLL_RE = re.compile(rf"# {re.escape('atlas-detach-poll')} (\S+)")
+PAYLOAD_RE = re.compile(r"# atlas-payload-begin\n(.*)\n# atlas-payload-end", re.DOTALL)
 PYENV_PYTHON = f"{PYENV_VERSIONS}/3.13.7/bin/python3"
 
 
@@ -115,6 +127,9 @@ class _Sprite:
     memory_mb: int | None = None
     destroyed: threading.Event = field(default_factory=threading.Event)
     files: dict[str, bytes] = field(default_factory=dict)
+    # A detached run per directory: the payload script it will run and
+    # the polls that must pass before it answers done.
+    detached: dict[str, tuple[str, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -133,6 +148,9 @@ class FakeSprites:
     # keepalive failure; the default is a hold that succeeds.
     hold_exit: int = 0
     delete_takes_effect: bool = True
+    # How many polls of a detached run pass before it answers done; the
+    # default answers on the first poll.
+    detached_polls: int = 0
     calls: list[tuple[str, ...]] = field(default_factory=list)
     stdin_seen: list[bytes] = field(default_factory=list)
     timeouts_seen: list[float] = field(default_factory=list)
@@ -233,7 +251,32 @@ class FakeSprites:
         upload = _UPLOAD_RE.search(script)
         received_check = _RECEIVED_RE.search(script)
         read_back = _WC_READ_RE.search(script)
-        if resync is not None:
+        launch = DETACH_LAUNCH_RE.search(script)
+        poll = DETACH_POLL_RE.search(script)
+        if launch is not None:
+            # The launcher is guarded by its started-marker, modeled by
+            # the directory's presence: a re-sent launch never resets a
+            # run that is in flight or done.
+            directory = launch.group(1)
+            if directory not in sprite.detached:
+                payload = PAYLOAD_RE.search(script)
+                sprite.detached[directory] = (
+                    payload.group(1) if payload is not None else "",
+                    self.detached_polls,
+                )
+            stdout, code = "", 0
+        elif poll is not None:
+            state = sprite.detached.get(poll.group(1))
+            if state is None:
+                stdout, code = DETACHED_NOT_STARTED_TAG, 0
+            elif state[1] > 0:
+                sprite.detached[poll.group(1)] = (state[0], state[1] - 1)
+                stdout, code = DETACHED_WAIT_TAG, 0
+            else:
+                payload_out, payload_code = self._answer(state[0], b"")
+                stdout = f"{DETACHED_RC_TAG}{payload_code}\n{payload_out}"
+                code = 0
+        elif resync is not None:
             stdout, code = _resync_answer(
                 sprite, int(resync.group(1)), resync.group(2), resync.group(4), stdin
             )

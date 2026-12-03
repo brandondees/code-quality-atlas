@@ -309,6 +309,42 @@ class Telemetry:
     def _clean(self, value: FieldValue) -> FieldValue:
         return self._scrub(value) if isinstance(value, str) else value
 
+    def span_quiet[T](
+        self,
+        phase: str,
+        step: str,
+        fn: Callable[[], T],
+        fields: Fields | None = None,
+    ) -> T:
+        """Like `span`, but a success is not recorded: a detached run's
+        steady-state poll is not an event, or a long command's polls
+        would drown the summary the draft prints. A failure is recorded
+        exactly as `span` records one, evidence and stderr line
+        included."""
+        start, opened = self.elapsed(), next(_SPAN_SEQUENCE)
+        try:
+            return fn()
+        except BoundaryError as exc:
+            _label(exc, phase, step, start, self.elapsed(), opened)
+            evidence = failure_evidence(exc)
+            self.record(
+                phase,
+                step,
+                {**(fields or {}), **evidence},
+                status=ERROR,
+                start_s=start,
+                error=str(exc),
+            )
+            if evidence:
+                _stderr_failure_line(self._scrub, phase, step, exc)
+            raise
+        except Exception as exc:
+            self.record(
+                phase, step, fields, status=ERROR, start_s=start,
+                error=f"{type(exc).__name__}: {exc}",
+            )  # fmt: skip
+            raise
+
 
 def _label(
     exc: BoundaryError, phase: str, step: str, start: float, now: float, opened: int

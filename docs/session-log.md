@@ -7570,6 +7570,26 @@ refusal, a stall or a socket timeout is still attempted once; the
 short-write retry keeps its own shape, now labeled beside the transport
 retry's reason.
 
+## 2026-12-02 — long execs run launched-and-polled under the gateway window (D106 update)
+
+The ~123-second 502s were the gateway cutting an exec POST whose command
+ran past its window — a tool run on one PR, a setup-phase exec on
+another — and no retry can recover a command whose every attempt dies at
+the same mark. An exec budgeted above 90 seconds and carrying no stdin
+now runs detached: one short exec launches it into the Sprite's
+background with its output and exit status in files, short polls read
+the exit marker and then the output, and every request sits well inside
+the window. The launcher is guarded by a started-marker it writes before
+it spawns, so a re-sent launch — the launch exec is idempotent, and a
+500 after the server ran it is indistinguishable from one before —
+cannot start a second copy; a poll proving the launch never landed
+re-sends it, bounded. The exec lock is taken per request, so the
+keepalive keeps refreshing during the wait; the polls are quiet in the
+telemetry, the completing state is one record, and a command that never
+writes its marker fails closed with that label when its budget runs out.
+The setup commands, tool runs, unpack and the bridge's long calls all
+ride this path; stdin-carrying execs never do.
+
 ## 2026-12-03 — the evidence slice's fix round
 
 The protocol review's advisory on the evidence slice: the request-id
@@ -7749,3 +7769,24 @@ and then removed: the shape it modeled self-repairs (the retry's count
 check catches the wrong total and the resync rewrites the file from its
 own confirmed prefix), coverage the count-check and resync tests already
 carry, so the test would have duplicated them.
+
+## 2026-12-03 — #966's fix round: the detached run's state is parsed against a hostile guest
+
+The routine's three Minors on the detached-command markers, confirmed on
+this head: the completing poll's text is the poll's own rc line followed
+by `cat` of the command's output — the untrusted guest's text — so a
+forged `__ATLAS_DETACHED_RC__=0` at its end flipped a failing tool run
+to exit 0, and a forged not-started tag reclassified a finished run as
+never-started until relaunch exhaustion discarded its result. The poll's
+own rc line is the FIRST marker in its text (the poll echoes it before
+it reads the output file), so the parse takes the first and ignores the
+rest, and the wait and not-started states are compared only when no rc
+was reported — a forged tag can no longer reclassify anything, and a
+poll answering neither shape is recorded once and waited out under the
+budget. The launcher writes the exit status from the background shell's
+EXIT trap, so a payload whose top level executes a bare `exit` — which
+would previously have left the shell before any rc write and waited out
+the budget on a finished command — still names its status. The pin the
+fakes could not carry now exists: the real launcher script, executed
+twice by a real shell, runs the payload once (the started-marker guard,
+now also carried by `LocalSprites`) and names a bare exit's status.

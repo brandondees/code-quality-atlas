@@ -112,25 +112,40 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.COMPLETED, report.note
-    # One upload exec and one extract exec before the flip; everything
-    # after it denied.
-    assert api.policy_deny_at_exec[:2] == [False, False]
-    assert all(api.policy_deny_at_exec[2:])
+    # The upload and the detached extract's execs -- its launch and its
+    # completion poll -- run before the flip; everything after it denied.
+    exec_order = [i for i, c in enumerate(api.calls) if c[0] == "exec"]
+    flip_call = next(i for i, c in enumerate(api.calls) if c[0] == "set_network_policy")
+    before = [
+        api.policy_deny_at_exec[n] for n, i in enumerate(exec_order) if i < flip_call
+    ]
+    after = [
+        api.policy_deny_at_exec[n] for n, i in enumerate(exec_order) if i > flip_call
+    ]
+    assert before and all(flag is False for flag in before)
+    assert after and all(after)
     scripts = _scripts(api)
     # The archive's guest path is the runner's own -- concurrent runners
     # do not race one fixed upload path.
     assert "cat > /tmp/atlas-toolchain-" in scripts[0]
     assert ".tar.gz" in scripts[0]
-    assert "atlas-toolchain:extracted" in scripts[1]
+    extract = next(
+        script for script in scripts if "atlas-toolchain:extracted" in script
+    )
+    assert ".tar.gz" in extract
     # The extract carries the guest's own answer for the interpreter the
     # payload's python resolves through, matched against the manifest's
     # recorded base interpreter.
-    assert "readlink" in scripts[1]
+    assert "readlink" in extract
     # The behavioral egress proof is D95's contract on every provisioning
     # that ever had the image-default policy in force -- the archive path
     # included: the first exec after the flip is the proof, and a mutation
     # that drops it for this path fails here.
-    assert "atlas-egress" in scripts[2]
+    assert "atlas-egress" in next(
+        script
+        for script in scripts[scripts.index(extract) :]
+        if "atlas-egress" in script
+    )
     sequence = ops(api)
     flip = sequence.index("set_network_policy")
     assert sequence[flip : flip + 3] == [
@@ -138,8 +153,6 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
         "get_network_policy",
         "set_memory_limit",
     ]
-    execs_before = [i for i, c in enumerate(sequence) if c == "exec" and i < flip]
-    assert len(execs_before) == 2
 
 
 def test_the_archive_path_never_runs_the_setup_phase(tmp_path):
@@ -407,13 +420,18 @@ def test_the_archive_chain_stages_pytest_and_run_tests_returns_a_real_run(tmp_pa
     extract_index = next(
         i for i, script in enumerate(scripts) if "atlas-toolchain:extracted" in script
     )
+    poll_index = next(
+        i for i, script in enumerate(scripts) if "atlas-detach-poll" in script
+    )
     probe_index = next(i for i, script in enumerate(scripts) if "atlas-git" in script)
     run_index = next(i for i, script in enumerate(scripts) if "__ATLAS_RUN__" in script)
     assert extract_index < probe_index < run_index
     denied = [flagged for _name, flagged in sprites.policy_deny_named]
-    assert denied[extract_index] is False
+    # The detached extract's launch and its completion poll both ran
+    # before the flip.
+    assert denied[extract_index] is False and denied[poll_index] is False
     assert denied[probe_index] and denied[run_index]
-    assert all(flagged for flagged in denied[extract_index + 1 :])
+    assert all(flagged for flagged in denied[poll_index + 1 :])
     assert [op for op, *_rest in sprites.calls].count("create") == 1
 
 
@@ -437,10 +455,16 @@ def test_the_coordinator_carries_the_toolchain_into_the_lens_runner(tmp_path):
     )
     assert sprites is api
     denies = api.policy_deny_at_exec
-    # The upload and extract execs ran before the flip; every exec from
-    # the egress proof on ran under verified deny-all.
-    assert denies[:2] == [False, False]
-    assert denies[2:] and all(denies[2:])
+    exec_order = [i for i, c in enumerate(api.calls) if c[0] == "exec"]
+    flip_call = next(i for i, c in enumerate(api.calls) if c[0] == "set_network_policy")
+    # The upload and the detached extract's execs -- launch and polls --
+    # ran before the flip; every exec from the egress proof on ran under
+    # verified deny-all. The poll count depends on when the extract
+    # finishes, so the split is read off the flip, not counted.
+    before = [denies[n] for n, i in enumerate(exec_order) if i < flip_call]
+    after = [denies[n] for n, i in enumerate(exec_order) if i > flip_call]
+    assert before and all(flag is False for flag in before)
+    assert after and all(after)
     (lens,) = result.lenses
     assert lens.index == 1
 
