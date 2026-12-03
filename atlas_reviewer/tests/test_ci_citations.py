@@ -293,15 +293,20 @@ def test_the_same_sha_in_two_cases_is_one_citation():
 def test_a_run_claim_does_not_span_lines():
     """The claim shape -- a SHA immediately followed by its run figure --
     stays on one line: a paragraph carrying the SHA and the next opening
-    with "(run ...)" is a plain citation of the commit, not a claim about
-    where a run ran (the mutant that lets the claim's gap span newlines
-    names the lineage commit and fails here)."""
-    text = _section(
-        f"The rebase commit is `{OTHER_SHA[:8]}`\n\n(run 42)",
+    with a run figure is a plain citation of the commit, not a claim about
+    where a run ran, while the same claim on one line is one (the mutant
+    that lets the claim's gap span newlines names the lineage commit for
+    the split shape and fails here)."""
+    split = _section(
+        f"`gate` on `{OTHER_SHA[:8]}`\n\n(run {STALE_RUN})",
         commits=_commits((OTHER_SHA, "Keep the round log")),
-        held=(42,),
     )
-    assert text.endswith("None.")
+    assert "a lineage commit that is not the reviewed head" not in split
+    whole = _section(
+        f"`gate` on `{OTHER_SHA[:8]}` (run {STALE_RUN})",
+        commits=_commits((OTHER_SHA, "Keep the round log")),
+    )
+    assert "a lineage commit that is not the reviewed head" in whole
 
 
 def test_a_count_in_a_run_claim_shape_is_not_a_claim():
@@ -314,6 +319,24 @@ def test_a_count_in_a_run_claim_shape_is_not_a_claim():
         commits=_commits((OTHER_SHA, "Keep the round log")),
     )
     assert text.endswith("None.")
+
+
+def test_a_short_figure_directly_in_the_claim_shape_is_not_a_claim():
+    """A short figure directly in the claim shape -- "`<sha>` (run 42)" --
+    is not a claim either: the paired figure answers the run id's own
+    shape there too, while an eight-plus-digit figure in the same shape is
+    one (the mutant that loosens the claim figure's minimum names the
+    lineage commit for the short figure and fails here)."""
+    plain = _section(
+        f"`gate` on `{OTHER_SHA[:8]}` (run 42).",
+        commits=_commits((OTHER_SHA, "Keep the round log")),
+    )
+    assert plain.endswith("None.")
+    claimed = _section(
+        f"`gate` on `{OTHER_SHA[:8]}` (run {STALE_RUN}).",
+        commits=_commits((OTHER_SHA, "Keep the round log")),
+    )
+    assert "a lineage commit that is not the reviewed head" in claimed
 
 
 def test_a_gather_failure_says_the_evidence_is_incomplete():
