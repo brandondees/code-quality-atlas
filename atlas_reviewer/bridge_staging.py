@@ -275,12 +275,18 @@ def ancestor_search_steps(root: str) -> str:
     leaf. The chmod is additive (`o+x`) and runs before any PR content is
     in the runner; a directory this exec's user cannot widen keeps the
     modes it had, and a refused chmod is not staged as a failure -- the
-    exec's exit is the probe's, not the chmods'."""
+    exec's exit is the probe's, not the chmods'. The widening is never
+    reverted: what it widens stays wider for the runner's lifetime, and
+    in a local root run it can climb past the test's own tree, widening
+    directories outside it (additive search bits only, never a write
+    permission). The climb's guard is the shape of the path it walks,
+    not just `/`: `dirname` of a relative path converges on `.`, so the
+    loop stops there too instead of spinning forever."""
     quoted = quote(root)
     return (
         f"chmod o+x {quoted} 2>/dev/null; "
-        f'd=$(dirname {quoted}); until [ "$d" = / ]; do '
-        'chmod o+x "$d" 2>/dev/null; d=$(dirname "$d"); done'
+        f'd="$(dirname {quoted})"; until [ "$d" = / ] || [ "$d" = . ]; do '
+        'chmod o+x "$d" 2>/dev/null; d="$(dirname "$d")"; done'
     )
 
 

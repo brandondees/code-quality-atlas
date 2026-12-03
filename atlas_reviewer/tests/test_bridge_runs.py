@@ -12,6 +12,7 @@ staged copy."""
 import base64
 import os
 import shlex
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -67,8 +68,10 @@ from atlas_reviewer.bridge_staging import (
     SYSTEM_PYTHON,
     SourceTrees,
     Staged,
+    ancestor_search_steps,
     choose_pytest,
     collection_script,
+    git_resolve_script,
     guarded_env_exports,
     parse_collection,
     parse_history,
@@ -2276,6 +2279,55 @@ def test_the_copy_s_absolute_paths_resolve_for_the_guard_s_user(tmp_path):
     expected = NOBODY_UID if os.geteuid() == 0 else os.geteuid()
     assert f"uid {expected}" in result.content.text
     assert "opened from calc import total" in result.content.text, result.content.text
+
+
+def test_the_resolve_exec_widens_the_ancestor_chain_it_creates_the_root_under(
+    tmp_path,
+):
+    """The widening is a filesystem fact, not a script shape: the resolve
+    exec runs for real over a 0700 ancestor chain -- the shape a root
+    caller's own tmp_path has, and one any uid can build -- and the
+    ancestors below `/` are read back through the filesystem afterwards,
+    each carrying search-for-others. This pin does not depend on the
+    runner's uid: a non-root CI runner fails it when the widening is
+    deleted, where the exec-backed pins above pass vacuously (the
+    dropped subprocess is the caller's own uid there and needs no
+    widening)."""
+    deep = tmp_path / "private" / "chain"
+    deep.mkdir(parents=True)
+    for directory in (tmp_path / "private", deep):
+        os.chmod(directory, 0o700)
+    root = str(deep / "bridge")
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(root, (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "atlas-git:" in done.stdout
+    climbed = (tmp_path, tmp_path / "private", deep)
+    for directory in climbed:
+        assert os.stat(directory).st_mode & stat.S_IXOTH, directory
+
+
+def test_the_ancestor_climb_terminates_for_a_relative_root():
+    """The climb's guard is the shape of the path it walks, not just `/`:
+    `dirname` of a relative path converges on `.`, which never equals
+    `/`, so an unguarded climb spins forever -- the root is absolute at
+    every caller today, and the guard is what keeps a relative one from
+    hanging the exec instead of failing it (revert-check: the fragment
+    below never returns)."""
+    fragment = ancestor_search_steps("bridge-root")
+    done = subprocess.run(
+        ["/bin/sh", "-c", fragment],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_the_collection_probe_parses_its_verdicts():
