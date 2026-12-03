@@ -29,15 +29,22 @@ import threading
 from pathlib import Path
 from typing import Self
 
-from atlas_reviewer.fakes import FakeSprites
+from atlas_reviewer.fakes import _DETACH_LAUNCH_RE, _PAYLOAD_RE, FakeSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.runner import (
     DENY_ALL,
     EGRESS_TAG,
     EXIT_MARKER,
+    MINIMAL_ENV,
+    START_MARKER,
 )
 
 REAP_TIMEOUT_S = 5.0
+# A detached payload the local runner executes synchronously: the launch
+# exec models the API's fire-and-forget, and the payload runs to its own
+# completion under this bound, so the polls that follow read a finished
+# run instead of sleeping out real intervals on this machine.
+LOCAL_DETACHED_BUDGET_S = 900.0
 
 
 class LocalSprites(FakeSprites):
@@ -46,7 +53,15 @@ class LocalSprites(FakeSprites):
     budget is honored as the subprocess's own timeout, in its own process
     group so no grandchild outlives it; a command that outlives the budget
     raises `StreamTimeoutError`, the same failure a live runner reports,
-    not a crash."""
+    not a crash.
+
+    A detached launcher (the runner's long-exec path) is answered the way
+    the live API's would be -- at once, with nothing -- but its payload is
+    run to completion here, synchronously, its output and exit status in
+    the files the polls read. Nothing is left running in the background:
+    the local runner has no exec channel to hold open, and a test or dry
+    run must not wait out the poll intervals a live Sprite's asynchrony
+    needs."""
 
     def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
         script = argv[-1]
@@ -64,6 +79,9 @@ class LocalSprites(FakeSprites):
         self._note_policy(name)
         self.argv_seen.append(tuple(argv))
         self.timeouts_seen.append(timeout_s)
+        launch = _DETACH_LAUNCH_RE.search(script)
+        if launch is not None:
+            return self._run_detached_launch(launch.group(1), script)
         try:
             proc = subprocess.Popen(
                 list(argv),
@@ -85,6 +103,38 @@ class LocalSprites(FakeSprites):
                 first_byte=False,
             ) from exc
         return b"\x01" + stdout
+
+    def _run_detached_launch(self, directory: str, script: str) -> bytes:
+        """The launch answered as the live API's is: at once, with
+        nothing. The payload it carries is run here to its own
+        completion -- output to the directory's `out`, exit status to
+        `rc` -- so the polls that follow read a finished run."""
+        payload = _PAYLOAD_RE.search(script)
+        command = payload.group(1) if payload is not None else ":"
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(f"{directory}/started", "w") as marker:
+                marker.write("started\n")
+            with open(f"{directory}/out", "wb") as handle:
+                result = subprocess.run(
+                    ["/bin/sh", "-c", command],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    env=dict(item.split("=", 1) for item in MINIMAL_ENV),
+                    timeout=LOCAL_DETACHED_BUDGET_S,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise StreamTimeoutError(
+                f"local detached payload did not finish within its "
+                f"{LOCAL_DETACHED_BUDGET_S:g}s bound",
+                received=exc.stdout or b"",
+                first_byte=False,
+            ) from exc
+        with open(f"{directory}/rc", "w") as status:
+            status.write(f"{result.returncode}\n")
+        return b"\x01" + f"{START_MARKER}\n{EXIT_MARKER}0\n".encode()
 
     def _note_policy(self, name: str) -> None:
         """Records whether this exec ran under deny-all (issue #819, D95):

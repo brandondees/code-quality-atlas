@@ -11,7 +11,13 @@ import time
 import pytest
 
 from atlas_reviewer.domain import CleanupStatus, RunnerStatus
-from atlas_reviewer.fakes import PYENV_PYTHON, ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.fakes import (
+    _PAYLOAD_RE,
+    PYENV_PYTHON,
+    ExecRule,
+    FakeSprites,
+    MemoryLedger,
+)
 from atlas_reviewer.interpreter import (
     CANDIDATE_BOUND_S,
     NEUTRAL_DIR,
@@ -189,8 +195,15 @@ def test_python_tools_run_the_absolute_interpreter_isolated_never_a_shim():
     (result,) = outcome.results
     assert isinstance(result, ToolRan)
     assert result.version == "Python 3.13.7"
-    tool_scripts = [s for s in scripts(api) if s.startswith("cd /work &&")]
-    assert tool_scripts == [
+    # The tool's execs are budgeted past the gateway window, so each runs
+    # detached: the command the launcher carries is the tool's script.
+    payloads = [
+        m.group(1)
+        for script in scripts(api)
+        if (m := _PAYLOAD_RE.search(script)) is not None
+        and m.group(1).startswith("cd /work &&")
+    ]
+    assert payloads == [
         f"cd /work && {PYENV_PYTHON} -I --version",
         f"cd /work && timeout --kill-after=5 120 {PYENV_PYTHON} -I -m compileall -q .",
     ]
@@ -202,7 +215,11 @@ def test_every_exec_of_a_review_runs_under_the_minimal_environment():
     prefix = ("/usr/bin/env", "-i", *MINIMAL_ENV, "/bin/sh", "-c")
     assert all(argv[:7] == prefix for argv in api.argv_seen)
     assert "/.sprite" not in " ".join(MINIMAL_ENV)
-    assert {e.fields["env"] for e in events if e.phase == "exec"} == {"minimal"}
+    # The detached completion record is not an exec request; every exec
+    # event carries the environment its wrapper set.
+    assert {
+        e.fields["env"] for e in events if e.phase == "exec" and "env" in e.fields
+    } == {"minimal"}
 
 
 def test_a_python_tool_is_not_run_without_a_trusted_interpreter():

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,9 @@ from atlas_reviewer.runner import (
     CONTROL_RETRY_MAX_S,
     CREATE_RETRY_AFTER_CAP_S,
     DEFAULT_CREATE_RETRIES,
+    DETACHED_POLL_BUDGET_S,
+    DETACHED_POLL_TAG,
+    DETACHED_RELAUNCH_MAX,
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_SETTLE_S,
     FIRST_FRAME_BUDGET_S,
@@ -42,7 +46,6 @@ from atlas_reviewer.runner import (
     START_MARKER,
     STDIN_CHECK_BYTES,
     TRIVIAL_TOOL,
-    UNPACK_BUDGET_S,
     UPLOAD_BUDGET_S,
     UPLOAD_CHECK_BYTES,
     UPLOAD_CHUNK_BYTES,
@@ -859,22 +862,38 @@ def test_a_stalled_rate_limit_on_an_exec_is_not_retried(monkeypatch):
 
 
 def test_a_non_idempotent_exec_is_never_retried():
-    """The tool run's exec carries PR code's effects; a 5xx on it is one
+    """A session exec the body chose not to mark idempotent -- the
+    bridge's write-shaped calls are -- is one attempt: a 5xx on it is a
     failure, not a schedule. Killing the mutant that retries every exec
-    would double-run the tool."""
+    would double-run the command."""
 
-    class _RunFails(FakeSprites):
+    class _SessionFails(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
-            if "ruff check" in argv[-1]:
+            if "marker-session-call" in argv[-1]:
                 self._record("exec", name, argv[-1])
                 raise _exec_500()
             return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
 
-    api = _RunFails(rules=OK_RULES)
-    outcome = run(api)
-    assert outcome.report.status is RunnerStatus.FAILED
-    run_scripts = [c[2] for c in api.calls if c[0] == "exec" and "ruff check" in c[2]]
-    assert run_scripts == [run_scripts[0]] and len(run_scripts) == 1
+    attempts: list[int] = []
+
+    def body(session):
+        attempts.append(1)
+        try:
+            session.exec("session call", "echo marker-session-call", budget_s=30.0)
+        except BoundaryError:
+            return "failed"
+        return "ran"
+
+    api = _SessionFails(rules=OK_RULES)
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED
+    session_calls = [
+        c for c in api.calls if c[0] == "exec" and "marker-session-call" in c[2]
+    ]
+    assert len(session_calls) == 1
+    assert attempts == [1]
 
 
 def test_a_losing_create_cannot_delete_the_winners_sprite():
@@ -1397,12 +1416,14 @@ def test_deadline_before_create_creates_nothing():
 
 def test_watchdog_destroys_a_hung_exec_at_the_deadline():
     """The fake's hung exec ends only when the Sprite is destroyed (or at
-    its own hang limit, with a different error), so the note tells which
-    one ended it without timing anything."""
+    its own hang limit, with a different error), so the watchdog is what
+    ends it; the lost connection the destroy produces is retried by the
+    launcher's own schedule, and the deadline the retry then finds is
+    the note the run carries."""
     api = FakeSprites(rules=OK_RULES, hang_on="ruff check")
     outcome, events = run_traced(api, deadline_s=0.05)
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
-    assert "exec connection closed" in outcome.report.note
+    assert "deadline" in outcome.report.note
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
     steps = [(e.phase, e.step, e.status) for e in events]
@@ -1769,23 +1790,31 @@ def test_an_upload_without_exit_marker_is_a_failed_run():
     assert "exit None" in outcome.report.note
 
 
-def test_a_tool_run_without_exit_marker_reports_no_exit_code():
-    """Only the tool's run exec loses its marker, so a missing marker
-    cannot be read as exit 0."""
+def test_a_detached_run_whose_exit_marker_never_arrives_fails_closed(monkeypatch):
+    """Only the tool's run can lose its exit status: the rc file the
+    background copy writes is the code the polls read, and when no poll
+    ever sees one the wait runs out the exec's budget and the failure is
+    the labeled one -- a missing marker cannot be read as exit 0."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
 
     class RunLosesMarker(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             raw = super().exec(name, argv, stdin, timeout_s, first_byte_s)
-            if "ruff check" in argv[-1]:
-                return raw.split(b"__ATLAS_EXIT__=")[0]
+            if DETACHED_POLL_TAG in argv[-1]:
+                return re.sub(rb"__ATLAS_DETACHED_RC__=\d+\n", b"", raw)
             return raw
 
-    outcome = run(RunLosesMarker(rules=OK_RULES), tools=TOOLS[:1])
-    assert outcome.report.status is RunnerStatus.COMPLETED
-    (ruff,) = outcome.results
-    assert isinstance(ruff, ToolRan)
-    assert ruff.exit_code is None
-    assert ruff.output.strip() == "a.py:1:1: F401 unused import"
+    outcome = run_disposable(
+        RunLosesMarker(rules=OK_RULES),
+        MemoryLedger(),
+        RunnerJob(SOURCE_TARBALL, TOOLS[:1]),
+        name=NAME,
+        deadline_s=600.0,
+        clock=clock,
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "never wrote its exit marker" in outcome.report.note
 
 
 def test_empty_version_output_is_unknown_version():
@@ -2531,12 +2560,16 @@ def test_every_lifecycle_phase_is_recorded_in_order():
         ("tool check", "availability"),
         ("exec", "source upload"),
         ("upload", f"{len(SOURCE_TARBALL)}-byte tarball"),
-        ("exec", "source unpack"),
+        ("exec", "source unpack (launch)"),
+        ("exec", "source unpack (detached)"),
         ("unpack", "tar -xzf"),
-        ("exec", "ruff version"),
-        ("exec", "ruff run"),
+        ("exec", "ruff version (launch)"),
+        ("exec", "ruff version (detached)"),
+        ("exec", "ruff run (launch)"),
+        ("exec", "ruff run (detached)"),
         ("tool", "ruff"),
-        ("exec", "shellcheck version"),
+        ("exec", "shellcheck version (launch)"),
+        ("exec", "shellcheck version (detached)"),
         ("tool", "shellcheck"),
         ("destroy", "delete attempt 1"),
         ("verify", "existence check"),
@@ -2571,9 +2604,161 @@ def test_each_exec_records_purpose_timeouts_bytes_frames_and_exit():
     assert upload["frames_seen"] == "0x01:1"
     assert upload["exit_status"] == 0
     assert execs["tool check"]["timeout_s"] == PROBE_BUDGET_S
-    assert execs["source unpack"]["timeout_s"] == UNPACK_BUDGET_S
-    assert execs["source unpack"]["bytes_sent"] == 0
-    assert execs["ruff run"]["exit_status"] == 1
+    launch = execs["source unpack (launch)"]
+    assert launch["timeout_s"] == DETACHED_POLL_BUDGET_S
+    assert launch["bytes_sent"] == 0
+    assert execs["ruff run (detached)"]["exit_status"] == 1
+
+
+def test_a_long_tool_run_is_launched_and_polled_not_held_in_band(monkeypatch):
+    """The exec whose budget sits past the gateway window never holds one
+    request open for its whole run: the launcher returns at once, the
+    polls read the exit marker, and the completion record carries the
+    wait and the exit status."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = FakeSprites(rules=OK_RULES, detached_polls=2)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    launches = [
+        s
+        for s in (c[2] for c in api.calls if c[0] == "exec")
+        if "atlas-detach-launch" in s
+    ]
+    polls = [
+        s
+        for s in (c[2] for c in api.calls if c[0] == "exec")
+        if "atlas-detach-poll" in s
+    ]
+    # The unpack and each of ruff's two execs are past the window; the
+    # shellcheck version exec is too. Each waits out two polls before
+    # its third reads the exit marker.
+    assert len(launches) == 4 and len(polls) == 12
+    detached = [e for e in events if e.step.endswith("(detached)")]
+    assert len(detached) == 4
+    assert all(e.fields["polls"] == 2 for e in detached)
+    assert detached[-1].fields["exit_status"] == 127
+    # Every detached request stays inside the window: the launches and
+    # the polls carry the detached budget, never the tool's own.
+    timeouts = {
+        c[2]: t
+        for c, t in zip([c for c in api.calls if c[0] == "exec"], api.timeouts_seen)
+    }
+    assert all(
+        timeouts[c[2]] <= DETACHED_POLL_BUDGET_S
+        for c in api.calls
+        if c[0] == "exec"
+        and ("atlas-detach-launch" in c[2] or "atlas-detach-poll" in c[2])
+    )
+
+
+def test_a_detached_launch_that_ran_before_its_500_is_not_duplicated(monkeypatch):
+    """The launcher is guarded by its started-marker: a 500 that answered
+    after the server ran it is indistinguishable from one that answered
+    before, and the re-sent launch must find the marker and do nothing --
+    one background copy, one answer."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class LostLaunch(FakeSprites):
+        left = 1
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "atlas-detach-launch" in argv[-1] and LostLaunch.left > 0:
+                LostLaunch.left -= 1
+                # The server ran the launcher before the failure: the
+                # started-marker exists when the re-sent launch arrives.
+                # (FakeSprites.exec records the call itself.)
+                FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = LostLaunch(rules=OK_RULES)
+    outcome, _ = run_traced(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    # The first detached step's launch went out twice -- the lost one and
+    # its re-send -- and the second step's once.
+    launch_counts = Counter(
+        c[2].split("atlas-detach-launch ")[1].split()[0].rsplit("-", 1)[-1]
+        for c in api.calls
+        if c[0] == "exec" and "atlas-detach-launch" in c[2]
+    )
+    assert sorted(launch_counts.values()) == [1, 1, 1, 2]
+
+
+def test_a_detached_launch_that_never_landed_is_re_sent_bounded(monkeypatch):
+    """A poll that proves not even the started-marker landed authorizes a
+    re-sent launch; past the bound it is a failure, not a loop."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class VanishingLaunch(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "atlas-detach-launch" in argv[-1]:
+                raw = FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+                for sprite in self._sprites.values():
+                    sprite.detached.clear()
+                return raw
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = VanishingLaunch(rules=OK_RULES)
+    outcome, _ = run_traced(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "never started" in outcome.report.note
+    launches = [
+        c for c in api.calls if c[0] == "exec" and "atlas-detach-launch" in c[2]
+    ]
+    assert len(launches) == DETACHED_RELAUNCH_MAX + 1
+
+
+def test_an_exec_that_carries_stdin_never_detaches():
+    """The background copy could not be fed: the upload's chunk execs,
+    stdin included however long their budget, run in-band."""
+    api = FakeSprites(rules=OK_RULES)
+    run(api)
+    uploads = [c[2] for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert uploads and all("atlas-detach-launch" not in s for s in uploads)
+
+
+def test_a_detached_wait_does_not_hold_the_exec_lock():
+    """The keepalive refreshes from its own thread; a detached command's
+    polls must not starve it: the lock is taken per request and released
+    between polls."""
+    api = FakeSprites(
+        rules=(*OK_RULES, ExecRule("echo done", "done", 0)), detached_polls=3
+    )
+    completed: list[str] = []
+    errors: list[BoundaryError] = []
+    stop = threading.Event()
+
+    def refresh(session):
+        while not stop.is_set():
+            try:
+                session.exec(
+                    "hold", "echo atlas-task-hold", stage="keepalive", budget_s=15.0
+                )
+                completed.append("hold")
+            except BoundaryError as exc:
+                errors.append(exc)
+                return
+            stop.wait(0.01)
+
+    def body(session):
+        thread = threading.Thread(target=refresh, args=(session,), daemon=True)
+        thread.start()
+        try:
+            # A budget past the gateway window: launched and polled, with
+            # the lock free between the polls.
+            code, _text = session.exec("long call", "echo done", budget_s=200.0)
+            assert code == 0
+        finally:
+            stop.set()
+            thread.join(5)
+        return "done"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert not errors, errors
+    assert len(completed) >= 2
 
 
 def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout(
@@ -3165,7 +3350,8 @@ def test_the_trivial_tool_runs_through_the_review_sequence():
     assert isinstance(result, ToolRan)
     assert (result.version, result.exit_code, result.output) == ("posix-sh", 0, "12")
     assert [e.step for e in events if e.phase == "exec"] == [
-        "tool check", "source upload", "source unpack",
+        "tool check", "source upload",
+        "source unpack (launch)", "source unpack (detached)",
         "source-file-count version", "source-file-count run",
     ]  # fmt: skip
 
@@ -3227,7 +3413,9 @@ def test_every_exec_of_a_review_uses_the_one_wrapper():
     )
     outcome = run(api, tools=(COMPILEALL, TRIVIAL_TOOL))
     assert outcome.report.status is RunnerStatus.COMPLETED
-    assert len(api.argv_seen) == 8
+    # The compileall tool's execs are budgeted past the gateway window,
+    # so each is a launch and a poll; the trivial tool's are in-band.
+    assert len(api.argv_seen) == 11
     for argv, stdin in zip(api.argv_seen, api.stdin_seen, strict=True):
         assert argv == exec_argv(_inner(argv[-1]), len(stdin))
 
@@ -3243,7 +3431,7 @@ def test_only_commands_without_input_get_the_first_frame_window():
         api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, (COMPILEALL,)), name=NAME,
         deadline_s=600.0, clock=FakeClock(), first_frame_s=5.0,
     )  # fmt: skip
-    assert api.first_bytes_seen == [5.0, 5.0, None, 5.0, 5.0, 5.0]
+    assert api.first_bytes_seen == [5.0, 5.0, None, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
     run(api := FakeSprites(rules=PY_RULES), tools=(COMPILEALL,), deadline_s=600.0)
     assert set(api.first_bytes_seen) - {None} == {FIRST_FRAME_BUDGET_S}
 
@@ -3280,17 +3468,21 @@ def test_a_silent_tool_exec_fails_fast_with_a_stage_aware_label():
     )
     assert outcome.report.status is RunnerStatus.FAILED
     assert outcome.report.note == (
-        "exec / python-compileall version failed after 30.0s (30.0s into the run): "
-        "tool python-compileall stage, python-compileall version: silent -- no "
+        "exec / python-compileall version (launch) failed after 30.0s "
+        "(30.0s into the run): "
+        "tool python-compileall stage, python-compileall version (launch): silent -- no "
         "output frame for a command that sends no input, not even the start marker "
         f"(POST https://api.sprites.dev/v1/sprites/{NAME}/exec: no response byte "
         "within 30s)"
     )
     failed = next(e for e in events if e.status == "error")
-    assert (failed.phase, failed.step) == ("exec", "python-compileall version")
+    assert (failed.phase, failed.step) == (
+        "exec",
+        "python-compileall version (launch)",
+    )
     assert failed.fields["stage"] == "tool python-compileall"
     assert failed.fields["first_frame_s"] == FIRST_FRAME_BUDGET_S
-    assert failed.fields["timeout_s"] == 135.0
+    assert failed.fields["timeout_s"] == DETACHED_POLL_BUDGET_S
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
 
@@ -3306,8 +3498,9 @@ def test_a_stalled_exec_reports_the_bytes_and_frames_that_did_arrive():
 
     outcome = run(Stalls(rules=PY_RULES), tools=(COMPILEALL,))
     assert outcome.report.note.startswith(
-        "exec / source unpack failed after 0.0s (0.0s into the run): unpack stage, "
-        "source unpack: output stopped before the exit marker after 22 byte(s) "
+        "exec / source unpack (launch) failed after 0.0s (0.0s into the run): "
+        "unpack stage, "
+        "source unpack (launch): output stopped before the exit marker after 22 byte(s) "
         "(frames 0x01:1), last output '__ATLAS_START__ tar:' (POST x: "
     )
 

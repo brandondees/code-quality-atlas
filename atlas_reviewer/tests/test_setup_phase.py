@@ -253,10 +253,11 @@ def test_setup_commands_run_while_egress_is_allowed_then_everything_runs_denied(
     api = FakeSprites(rules=DENY_EGRESS)
     report = run_setup(api, SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.COMPLETED, report.note
-    # Execs in order: the interpreter resolution, the setup command --
-    # both while egress is still allowed -- then the egress proof and
-    # the body's exec, both under the verified deny-all.
-    assert api.policy_deny_at_exec == [False, False, True, True]
+    # Execs in order: the interpreter resolution, the setup command's
+    # launch and its completion poll -- all while egress is still
+    # allowed -- then the egress proof and the body's exec, both under
+    # the verified deny-all.
+    assert api.policy_deny_at_exec == [False, False, False, True, True]
     sequence = ops(api)
     flip = sequence.index("set_network_policy")
     assert sequence[flip : flip + 3] == [
@@ -264,7 +265,7 @@ def test_setup_commands_run_while_egress_is_allowed_then_everything_runs_denied(
         "get_network_policy",
         "set_memory_limit",
     ]
-    assert [i for i, c in enumerate(sequence) if c == "exec" and i < flip] == [1, 2]
+    assert [i for i, c in enumerate(sequence) if c == "exec" and i < flip] == [1, 2, 3]
 
 
 def test_a_failing_setup_command_fails_the_run_and_still_destroys():
@@ -391,7 +392,7 @@ def test_a_hung_setup_command_ends_at_the_deadline_and_destroys():
     api = FakeSprites(rules=DENY_EGRESS, hang_on="atlas-setup-ran")
     report = run_setup(api, SetupSpec((SETUP_ECHO,)), deadline_s=0.05)
     assert report.status is RunnerStatus.DEADLINE_EXCEEDED
-    assert "exec connection closed" in report.note
+    assert "deadline" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 
@@ -439,14 +440,20 @@ def test_run_bridge_runs_the_setup_phase_before_the_flip_and_the_staging(tmp_pat
     report = _bridge_report(api, _trees(), tmp_path)
     assert report.status is RunnerStatus.COMPLETED, report.note
     denies = api.policy_deny_at_exec
-    # The interpreter resolution and the setup command ran with egress
-    # still allowed; every exec from the egress proof on ran denied.
-    assert denies[:2] == [False, False]
-    assert denies[2:] and all(denies[2:])
+    exec_order = [i for i, c in enumerate(api.calls) if c[0] == "exec"]
+    flip_call = next(i for i, c in enumerate(api.calls) if c[0] == "set_network_policy")
+    # The setup phase's execs -- the resolution and the detached
+    # command's launch and its polls -- ran with egress still allowed;
+    # every exec from the egress proof on ran denied. The poll count
+    # depends on when the background command finishes, so the split is
+    # read off the flip, not counted.
+    before = [denies[n] for n, i in enumerate(exec_order) if i < flip_call]
+    after = [denies[n] for n, i in enumerate(exec_order) if i > flip_call]
+    assert before and all(flag is False for flag in before)
+    assert after and all(after)
     sequence = ops(api)
     flip = sequence.index("set_network_policy")
     assert sequence[flip : flip + 2] == ["set_network_policy", "get_network_policy"]
-    assert flip == 3  # the create, then the two setup execs, then the flip
 
 
 def test_run_bridge_uploads_nothing_before_the_flip(tmp_path):
@@ -487,11 +494,18 @@ def test_the_coordinator_carries_the_setup_spec_into_the_lens_runner(tmp_path):
     )
     assert sprites is api
     denies = api.policy_deny_at_exec
-    # The setup phase's two execs ran before the flip; every exec from
-    # the egress proof on -- staging, the lens hold, the model session's
-    # bridge calls -- ran under verified deny-all.
-    assert denies[:2] == [False, False]
-    assert denies[2:] and all(denies[2:])
+    exec_order = [i for i, c in enumerate(api.calls) if c[0] == "exec"]
+    flip_call = next(i for i, c in enumerate(api.calls) if c[0] == "set_network_policy")
+    # The setup phase's execs -- the resolution and the detached
+    # command's launch and its polls -- ran before the flip; every exec
+    # from the egress proof on -- staging, the lens hold, the model
+    # session's bridge calls -- ran under verified deny-all. The poll
+    # count depends on when the background command finishes, so the
+    # split is read off the flip, not counted.
+    before = [denies[n] for n, i in enumerate(exec_order) if i < flip_call]
+    after = [denies[n] for n, i in enumerate(exec_order) if i > flip_call]
+    assert before and all(flag is False for flag in before)
+    assert after and all(after)
     (lens,) = result.lenses
     assert lens.index == 1
 
@@ -581,13 +595,18 @@ def test_the_per_lens_chain_setup_then_probe_then_a_real_run(tmp_path):
     # chain, in this order.
     scripts = _scripts(sprites)
     setup_index = next(i for i, script in enumerate(scripts) if "pip install" in script)
+    poll_index = next(
+        i for i, script in enumerate(scripts) if "atlas-detach-poll" in script
+    )
     probe_index = next(i for i, script in enumerate(scripts) if "atlas-git" in script)
     run_index = next(i for i, script in enumerate(scripts) if "__ATLAS_RUN__" in script)
     assert setup_index < probe_index < run_index
     denied = [flagged for _name, flagged in sprites.policy_deny_named]
-    assert denied[setup_index] is False
+    # The detached setup command's launch and its completion poll both
+    # ran with egress still allowed.
+    assert denied[setup_index] is False and denied[poll_index] is False
     assert denied[probe_index] and denied[run_index]
-    assert all(flagged for flagged in denied[setup_index + 1 :])
+    assert all(flagged for flagged in denied[poll_index + 1 :])
     assert [op for op, *_rest in sprites.calls].count("create") == 1
 
 
@@ -733,8 +752,10 @@ def test_the_setup_phase_uploads_the_declared_files_before_the_commands():
     assert api.calls.index(uploads[0]) < api.calls.index(command_execs[0])
     sequence = ops(api)
     flip = sequence.index("set_network_policy")
+    # The resolution, the file upload, and the detached setup command's
+    # launch and completion poll, all before the flip.
     execs_before = [i for i, c in enumerate(sequence) if c == "exec" and i < flip]
-    assert len(execs_before) == 3
+    assert len(execs_before) == 4
 
 
 def test_a_nested_setup_file_gets_its_parent_directory_created():
