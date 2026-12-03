@@ -486,7 +486,10 @@ def grounding_evidence(outcome: GroundingOutcome, *, nonce: str) -> str:
     """The pass's results as one tool-evidence block for the lenses: the
     commands grouped by family, each with its exit and, for a command
     that failed, its captured output tail -- the hits the owning lens
-    confirms, contextualizes or dismisses. A gap is named, never silent:
+    confirms, contextualizes or dismisses; for a command that ran clean,
+    the coverage summary its own coverage config printed, when it printed
+    one (the test family's evidence is the repo's own test runner plus
+    its coverage config). A gap is named, never silent:
     an unparseable workflow, a command the budget never reached, a failed
     pass, and an empty inventory all say so."""
     lines = [
@@ -546,13 +549,60 @@ def _result_line(result: GroundingResult) -> str:
     assert result.exit is not None
     line = f"- {result.command.command} -- exit {result.exit}"
     if result.exit == 0:
-        return line + " (clean)"
+        summary = _coverage_summary(result.tail)
+        if not summary:
+            return line + " (clean)"
+        return (
+            line
+            + " (clean), the coverage summary it printed:\n"
+            + "\n".join(f"  {row}" for row in summary.split("\n"))
+        )
     tail = _tail(result.tail, result.stderr_tail)
     if tail:
         line += ", output tail:\n" + "\n".join(f"  {item}" for item in tail.split("\n"))
     else:
         line += " (no output captured)"
     return line
+
+
+_COVERAGE_HEADER = re.compile(r"^Name\s+.*\bStmts\b.*\bCover\b")
+_COVERAGE_TOTAL = re.compile(r"^TOTAL\b")
+
+
+def _coverage_summary(tail: str) -> str:
+    """The coverage summary table the command's own coverage config
+    printed, from the captured output tail, when it printed one: the
+    table whose header row names the columns coverage.py's report carries
+    (`Name`, `Stmts`, `Cover`) and whose last row is the `TOTAL` row --
+    the summary shape the repo's own test runner prints for the test
+    family's coverage config (`.coveragerc`, pyproject's
+    `[tool.coverage]`). The table is found from the last `TOTAL` row back
+    to its nearest header row; a `TOTAL` row with no header above it, a
+    header with no `TOTAL` below, and output with neither print no
+    summary -- the block carries what the command printed, nothing
+    inferred."""
+    lines = tail.split("\n")
+    total = next(
+        (
+            index
+            for index in range(len(lines) - 1, -1, -1)
+            if _COVERAGE_TOTAL.match(lines[index])
+        ),
+        None,
+    )
+    if total is None:
+        return ""
+    header = next(
+        (
+            index
+            for index in range(total - 1, max(total - 10, -1), -1)
+            if _COVERAGE_HEADER.match(lines[index])
+        ),
+        None,
+    )
+    if header is None:
+        return ""
+    return "\n".join(lines[header : total + 1])
 
 
 def _tail(stdout: str, stderr: str) -> str:

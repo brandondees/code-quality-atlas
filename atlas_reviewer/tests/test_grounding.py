@@ -174,6 +174,63 @@ def test_the_evidence_block_routes_the_results_by_family():
     )
 
 
+CLEAN_COV_TAIL = (
+    "14 passed in 0.02s\n"
+    "\n"
+    "---------- coverage: platform linux, python 3.12 ----------\n"
+    "Name              Stmts   Miss  Cover   Missing\n"
+    "------------------------------------------------------\n"
+    "calc.py              10      1    90%   7\n"
+    "TOTAL                10      1    90%\n"
+)
+
+
+def test_a_clean_test_run_carries_the_coverage_summary_it_printed():
+    """The test family's evidence is the repo's own test runner plus its
+    coverage config (`grounding-review-in-tool-output`, Tests & coverage):
+    a declared test command that runs its coverage config prints the
+    summary table at the output's end, and a clean run's line in the
+    evidence block used to read `(clean)` with none of it -- so the
+    summary reached the lenses only when the run failed, the one case
+    where it matters least. The block now carries the table beside the
+    clean line, when the command printed one: the summary is the
+    command's own output, not a second run or a new tool."""
+    plan = grounding_plan(WORKFLOW)
+    lint, mypy_type, test = plan.commands
+    outcome = GroundingOutcome(
+        plan,
+        (
+            GroundingResult(lint, exit=0),
+            GroundingResult(mypy_type, exit=0),
+            GroundingResult(test, exit=0, tail=CLEAN_COV_TAIL),
+        ),
+    )
+    text = grounding_evidence(outcome, nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)" in text
+    assert "Name              Stmts   Miss  Cover   Missing" in text
+    assert "TOTAL                10      1    90%" in text
+
+
+def test_a_clean_run_that_printed_no_coverage_summary_reads_clean_alone():
+    """A clean run whose output carries no coverage table -- a runner
+    without a coverage config, a lint or type command -- reads `(clean)`
+    and nothing more: the block carries what the command printed, never
+    an invented summary."""
+    plan = grounding_plan(WORKFLOW)
+    lint, mypy_type, test = plan.commands
+    outcome = GroundingOutcome(
+        plan,
+        (
+            GroundingResult(lint, exit=0),
+            GroundingResult(mypy_type, exit=0),
+            GroundingResult(test, exit=0, tail="14 passed in 0.02s\n"),
+        ),
+    )
+    text = grounding_evidence(outcome, nonce="f00dfeed")
+    assert "- python3 -m pytest tests/ -q -- exit 0 (clean)\n" in text
+    assert "TOTAL" not in text
+
+
 def test_the_evidence_block_names_an_empty_inventory_and_a_failed_pass():
     text = grounding_evidence(
         GroundingOutcome(GroundingPlan((), ()), ()), nonce="f00dfeed"
