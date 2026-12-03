@@ -934,7 +934,10 @@ def test_probe_runner_reports_tool_availability_and_destroys(tmp_path):
     assert "tool python3: present" in text
     assert "raw exec response sample:" in text
     assert f"stdin round-trip: ok: sent {3 * 1024 * 1024} bytes" in text
-    assert "upload round-trip: ok: uploaded 75200 and 200000 bytes" in text
+    assert (
+        "upload round-trip: ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+        in text
+    )
     assert "outbound connection: UNVERIFIED" in text
     assert api.live_names() == ()
 
@@ -951,8 +954,22 @@ def test_probe_runner_runs_concurrent_probes_and_destroys_every_sprite(tmp_path)
     assert text.count("== probe ") == 3
     assert text.count("status: completed") == 3
     assert text.count("cleanup: destroyed (verified absent)") == 3
-    assert text.count("upload round-trip: ok: uploaded 75200 and 200000 bytes") == 3
+    assert (
+        text.count(
+            "upload round-trip: ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+        )
+        == 3
+    )
     assert api.live_names() == ()
+
+
+def test_the_probe_deadline_default_fits_its_payloads():
+    """The parser's own default is what a bare `probe-runner` runs under:
+    the 8 MiB upload goes out as one chunked exec after another at the
+    runner's chunk size, and the 120s default the flag carried before the
+    payloads grew could not hold the probe's own round-trips."""
+    args = cli.build_parser().parse_args(["probe-runner"])
+    assert args.deadline_seconds == 600.0
 
 
 def test_probe_runner_refuses_a_concurrency_outside_its_bounds(tmp_path):
@@ -1227,10 +1244,12 @@ def test_a_live_review_that_loses_the_create_race_stops_and_deletes_nothing(
 def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_lost_create(
     tmp_path, monkeypatch
 ):
-    """This review's create times out and never lands, so its name stays in
-    the ledger. A review of the same commit on another machine then creates
-    that name. A plain sweep here must not delete the other review's Sprite."""
+    """This review's create times out and its cleanup cannot verify the
+    delete, so its name stays in the ledger. A review of the same commit
+    on another machine then creates that name. A plain sweep here must not
+    delete the other review's Sprite."""
     api = scripted_sprites({})
+    api.fail_on["delete"] = BoundaryError("Sprites HTTP 503 for DELETE")
 
     def create_times_out(name):
         api.calls.append(("create", name))
@@ -1251,7 +1270,6 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     assert code == cli.EXIT_USAGE
     assert "add --force-live" in err.getvalue()
     assert api.live_names() == (EVENT_RUNNER,)
-    assert "delete" not in [c[0] for c in api.calls]
 
 
 def test_a_plain_sweep_of_an_empty_ledger_needs_no_force_live(tmp_path):

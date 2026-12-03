@@ -4,11 +4,13 @@ lines, the narrowing of an already-admitted delivery, and the retarget
 (``edited`` with ``changes.base``) re-admission."""
 
 import json
+from pathlib import Path
 
 from atlas_reviewer.service_admit import (
     BASE_BRANCH_REASON,
     NO_NARROWING,
     SKIP_EVENT_REASON,
+    SKIPPABLE_EVENTS,
     Admitted,
     Ignored,
     admit,
@@ -330,3 +332,19 @@ def test_a_retarget_of_a_closed_pr_is_ignored():
     closed = _delivery("edited", changes={"base": {"ref": {"from": "old"}}})
     closed["pull_request"]["state"] = "closed"
     assert admit(closed, frozenset({"o/r"})) == Ignored("state")
+
+
+def test_this_repos_own_review_md_parses_to_skippable_events_only():
+    """D105's own-repo setting, pinned where the parser is tested — and
+    pinned at the parse's sanity, not at the policy's current value
+    (round-1 review of #956, M1): the line is this repo's own decision
+    and the documented restore path narrows it, so an exact-set pin
+    would turn every legitimate narrowing into CI red. What must hold
+    is what the parser guarantees: every entry the line carries is a
+    skippable event, and no line was present but unusable. A garbled
+    line — an unknown event name, an unusable value — fails here; a
+    narrowed one does not."""
+    root = Path(__file__).resolve().parents[2]
+    admission = parse_repo_admission((root / "REVIEW.md").read_text(encoding="utf-8"))
+    assert admission.skip_events <= SKIPPABLE_EVENTS
+    assert admission.notes == ()

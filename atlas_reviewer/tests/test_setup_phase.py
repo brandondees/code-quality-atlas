@@ -355,7 +355,13 @@ def test_an_open_flip_that_settles_shut_lets_the_review_run(monkeypatch):
     assert all(api.policy_deny_at_exec[-2:])
 
 
-def test_the_egress_proof_runs_only_when_a_setup_phase_ran():
+def test_the_egress_proof_runs_when_provisioning_ran():
+    """The behavioral proof exists for the runners that ever had egress
+    to protect: a setup phase opened it deliberately (D95), and the baked
+    toolchain's fresh image starts with the default policy's state
+    unverified -- so both run the proof; the plain runner, deny-all from
+    the start, keeps today's lifecycle exactly: deny-all before any exec
+    at all, and no proof."""
     api = FakeSprites(rules=DENY_EGRESS)
     run_setup(api, SetupSpec((SETUP_ECHO,)))
     assert sum(1 for s in _scripts(api) if "atlas-egress" in s) >= 1

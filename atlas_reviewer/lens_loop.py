@@ -931,9 +931,12 @@ def tool_schemas() -> tuple[ToolSchema, ...]:
 # The lens instructions, composed from parts the two layouts share so the
 # paged wording and the prefix wording cannot drift apart on the sentences
 # they both carry. `INSTRUCTIONS` is the paged path's system prompt, whose
-# reading paragraph and no-findings rule are the ones that shipped before
-# the shared diff prefix; `PREFIX_INSTRUCTIONS` names the diff block and
-# states the prefix path's coverage rule instead.
+# reading paragraph is its own; `PREFIX_INSTRUCTIONS` names the diff block
+# and states the prefix path's coverage rule instead. Each layout closes
+# with its own no-findings sentence, and neither grants a clean exit for
+# having read the diff: the Claude Code procedure the service is at parity
+# with has no stop rule, so the loop's coverage machinery, not the prompt,
+# decides when an empty reply is clean.
 _LENS_OPENING = """\
 You are one review lens in an automated code review. Nothing you write is
 posted anywhere; the operator reads the controller's draft first."""
@@ -984,7 +987,28 @@ command output backs it, it does not replace the citation. The controller may al
 changed conditions before this lens started; its tool-evidence block
 counts the same way. Execution supports a finding you also verified by
 reading, never replaces it, and an inconclusive run is a gap, not
-evidence."""
+evidence. Hold a falsifiable claim you could not execute as provisional,
+not affirmed. Some claims a review can rest on are about behavior no
+static read of the diff can observe: deploy-time behavior (a migration
+"auto-applies, no drift"), a numeric bound holding at real scale (a
+concurrency cap sized by a formula, a cache bounded by a per-item byte
+estimate), or a tool result ("type-checks clean, 0 errors", "confirmed
+dead code"). When such a claim is load-bearing -- the change is only
+safe if it is true -- and this lens did not itself run, reproduce or
+measure it, do not state it as fact, in a finding or by an empty reply.
+Sweep a confirmed defect's shape before closing it. When you confirm a
+defect with a nameable, reusable shape -- a specific construct, not
+merely "this line is wrong" (a rate-limit record call reachable only on
+one branch, an auth header re-sent across a redirect, a shell pipeline
+without pipefail, a response path missing a header its siblings set) --
+search the repository for that same construct before you report the
+finding: a targeted grep over the whole tree, not only the files the
+diff touches; bash is the tool for it. List every other hit under the
+finding's siblings, each held to the quote-the-line gate, and state the
+pattern and the scope the sweep covered, so a sweep that ran over only
+part of the tree reads as partial rather than complete. Siblings
+outside the diff are pre-existing, and a shape that cannot be searched
+for reliably is not presented as swept clean."""
 
 _REPLY_CONTRACT = """\
 When you are done, reply with exactly one JSON object and nothing else:
@@ -1008,13 +1032,10 @@ quote is checked, and a finding whose quote is not found is not
 reported."""
 
 _PAGED_NO_FINDINGS = """\
-With no findings, reply with "findings": []; that counts only if every
-changed file's diff was read in full, every page."""
+With no findings, reply with "findings": []."""
 
 _PREFIX_NO_FINDINGS = """\
-With no findings, reply with "findings": []; that counts when the fenced
-diff block held every changed file's diff this lens was given, as the
-controller attests coverage from what that block held."""
+With no findings, reply with "findings": []."""
 
 INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PAGED_NO_FINDINGS}"
 PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PREFIX_NO_FINDINGS}"

@@ -102,14 +102,17 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     FIRST_FRAME_BUDGET_S,
     GUEST_TAIL_CHARS,
+    TOOLCHAIN_ROOT,
     UNPACK_BUDGET_S,
     Session,
     SetupSpec,
     guest_text,
     run_session,
+    toolchain_python,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.telemetry import ERROR, Telemetry
+from atlas_reviewer.toolchain import ToolchainArchive
 
 HEADER = "__ATLAS_BRIDGE__"
 UNKNOWN_TOOL = "(unknown tool)"
@@ -3513,6 +3516,12 @@ def run_bridge(
     python_candidates: Sequence[str] | None = None,
     approvals: RunApprovals | None = None,
     setup: SetupSpec | None = None,
+    # The baked toolchain archive (issue #819, D95's archive stand-in),
+    # uploaded and extracted on this runner before the deny-all flip; its
+    # interpreter joins the staging probe's pytest candidates, so the
+    # toolchain's pytest is the one the execution tools find.
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
     env: Mapping[str, str] | None = None,
     history_bundle: bytes | None = None,
     history_base: str = "",
@@ -3531,7 +3540,11 @@ def run_bridge(
     nothing, and every `command` a call then names is refused. `setup`
     (issue #819, D95) is the repo's declared setup phase: it runs with
     egress still allowed, before the deny-all flip and before staging
-    uploads anything, so its installs can reach their indexes."""
+    uploads anything, so its installs can reach their indexes. A
+    `toolchain` archive, when given instead, replaces that phase: it is
+    uploaded and extracted on the runner before the flip, which never
+    needs egress, and its interpreter joins the staging probe's pytest
+    candidates."""
     telemetry = telemetry or Telemetry(clock)
     try:
         limits = run_tool_limits(env if env is not None else os.environ, limits)
@@ -3549,12 +3562,20 @@ def run_bridge(
         )
 
     def session_body(session: Session) -> str:
+        probe_candidates: Sequence[str] = (
+            pytest_candidates if python_candidates is None else python_candidates
+        )
+        if toolchain is not None:
+            probe_candidates = (*probe_candidates, toolchain_python(toolchain_root))
         staged = stage(
             session,
             trees,
             root,
             unpack,
-            pytest_candidates if python_candidates is None else python_candidates,
+            probe_candidates,
+            pytest_preferred=(
+                toolchain_python(toolchain_root) if toolchain is not None else None
+            ),
             history_bundle=history_bundle,
             history_base=history_base,
         )
@@ -3595,6 +3616,7 @@ def run_bridge(
         telemetry=telemetry, first_frame_s=first_frame_s,
         create_retries=create_retries, create_gate=create_gate, setup=setup,
         python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
     )  # fmt: skip
 
 

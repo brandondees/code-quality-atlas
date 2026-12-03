@@ -20,13 +20,17 @@ from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.interpreter import PYTHON_TAG
 from atlas_reviewer.ports import (
     BoundaryError,
+    NotFoundError,
     RateLimitedError,
     RefusedError,
+    ResponseTooLargeError,
     StreamTimeoutError,
 )
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
     CLEANUP_BUDGET_S,
+    CONTROL_RETRIES,
+    CONTROL_RETRY_MAX_S,
     CREATE_RETRY_AFTER_CAP_S,
     DEFAULT_CREATE_RETRIES,
     EGRESS_SETTLE_ATTEMPTS,
@@ -40,6 +44,7 @@ from atlas_reviewer.runner import (
     TRIVIAL_TOOL,
     UNPACK_BUDGET_S,
     UPLOAD_BUDGET_S,
+    UPLOAD_CHECK_BYTES,
     UPLOAD_CHUNK_BYTES,
     UPLOAD_CHUNK_RETRIES,
     CreateRefusedError,
@@ -179,16 +184,522 @@ def test_exec_failure_still_destroys():
     assert api.live_names() == ()
 
 
-def test_a_create_of_unknown_outcome_is_not_deleted_and_stays_for_a_sweep():
-    """A 503 does not show the server never made the Sprite, nor that a
-    Sprite by that name is this run's, so nothing is deleted."""
-    api = FakeSprites(fail_on={"create": BoundaryError("create 503")})
+def _sprites_500(method: str, url: str) -> BoundaryError:
+    """A 500 the live adapter raises, with the evidence `_mark` leaves on
+    it: the endpoint, the status, the request id."""
+    exc = BoundaryError(f"Sprites HTTP 500 for {method} {url}; request id 01ABC")
+    exc.endpoint = f"{method} {url}"
+    exc.http_status = 500
+    exc.request_id = "01ABC"
+    return exc
+
+
+def test_an_exec_failure_event_names_the_request_it_failed():
+    """A Sprites 500 on an exec kills the lens today (the Dec 2 incident);
+    whatever the retry policy decides later, the failure event carries
+    the endpoint, status, request id and latency the incident is
+    reconstructed from."""
+    exec_url = f"https://api.sprites.dev/v1/sprites/{NAME}/exec"
+
+    class _Failing(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            self._record("exec", name, argv[-1])
+            raise _sprites_500("POST", exec_url)
+
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        _Failing(rules=OK_RULES),
+        MemoryLedger(),
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=NAME,
+        deadline_s=60.0,
+        clock=FakeClock(),
+        telemetry=telemetry,
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    failures = [
+        e for e in telemetry.events if e.phase == "exec" and e.status == "error"
+    ]
+    assert failures
+    assert failures[0].fields["endpoint"] == f"POST {exec_url}"
+    assert failures[0].fields["http_status"] == 500
+    assert failures[0].fields["request_id"] == "01ABC"
+    assert failures[0].duration_s >= 0.0
+
+
+def test_a_policy_retry_event_carries_the_requests_evidence(monkeypatch):
+    """The retried event names the attempt of the schedule it was on and
+    the request it retried, beside the existing wait."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "set_network_policy",
+        _sprites_500("POST", "https://api.sprites.dev/v1/sprites/x/policy/network"),
+        1,
+    )(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api,
+        MemoryLedger(),
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=NAME,
+        deadline_s=60.0,
+        clock=FakeClock(),
+        telemetry=telemetry,
+    )
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    retried = [e for e in telemetry.events if e.step == "retried"]
+    assert len(retried) == 1
+    assert retried[0].fields["attempt"] == 1
+    assert retried[0].fields["http_status"] == 500
+    assert retried[0].fields["request_id"] == "01ABC"
+    assert retried[0].fields["endpoint"].endswith("/policy/network")
+
+
+# A create that lost its answer is modeled by what the client can know: a
+# success status the server sent before the body stalled (the Sprite is
+# this run's own -- a held name is refused with a 4xx, which completes
+# rather than stalling), a first-byte stall (the server said nothing), a
+# 5xx or a dead connection (nothing says the server acted), and a 404 (a
+# definitive no-act answer).
+
+
+def _acting_create(failure, times):
+    """A fake whose first `times` creates make the Sprite and then raise
+    `failure` -- the server acted, the client never learned it."""
+
+    class _Acting(FakeSprites):
+        left = times
+
+        def create(self, name):
+            if _Acting.left > 0:
+                _Acting.left -= 1
+                FakeSprites.create(self, name)
+                raise failure
+            FakeSprites.create(self, name)
+
+    return _Acting
+
+
+def _silent_create(failure, times):
+    class _Silent(FakeSprites):
+        left = times
+
+        def create(self, name):
+            if _Silent.left > 0:
+                _Silent.left -= 1
+                self._record("create", name)
+                raise failure
+            FakeSprites.create(self, name)
+
+    return _Silent
+
+
+_SUCCESS_STALL = StreamTimeoutError(
+    "create: response incomplete after 0 byte(s) within 30s",
+    b"",
+    first_byte=False,
+    response_status=201,
+)
+_SILENT_STALL = StreamTimeoutError(
+    "create: no response byte within 30s", b"", first_byte=True
+)
+_REFUSED_STALL = StreamTimeoutError(
+    "create: response incomplete after 0 byte(s) within 30s",
+    b"",
+    first_byte=False,
+    response_status=409,
+)
+_503 = BoundaryError("Sprites HTTP 503 for POST https://api.sprites.dev/v1/sprites")
+_DEAD = BoundaryError(
+    "POST https://api.sprites.dev/v1/sprites failed: "
+    "[Errno 104] Connection reset by peer"
+)
+_NOT_FOUND = NotFoundError("Sprites 404 for POST https://api.sprites.dev/v1/sprites")
+
+
+def test_a_create_the_server_answered_then_stalled_is_deleted_before_the_retry(
+    monkeypatch,
+):
+    """A create whose success status arrived and whose body then stalled
+    made the Sprite -- the 2026-12-01 probe's `cqa-rev-*` leak -- and the
+    status is this run's own answer, so the name is deleted and verified
+    absent before the create is retried."""
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _acting_create(_SUCCESS_STALL, 1)(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api)[:4] == ["create", "delete", "exists", "create"]
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+    assert len(slept) == 1
+
+
+def test_a_success_stall_that_never_settles_gives_up_with_nothing_left(monkeypatch):
+    """Every success-stall retry cleans the name first, so exhausting the
+    schedule leaves no Sprite and a verified-empty ledger; the give-up
+    note is the create's own error."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _acting_create(_SUCCESS_STALL, 10**9)(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "create" in outcome.report.note
+    sequence = ops(api)
+    assert sequence.count("create") == 1 + CONTROL_RETRIES
+    for index, op in enumerate(sequence):
+        if op == "create" and index + 3 <= len(sequence):
+            assert sequence[index + 1 : index + 3] == ["delete", "exists"]
+    assert api.live_names() == ()
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+
+
+@pytest.mark.parametrize(
+    "create_failure",
+    [
+        _acting_create(_503, 10**9),
+        _silent_create(_503, 10**9),
+        _acting_create(_SILENT_STALL, 10**9),
+        _acting_create(_DEAD, 10**9),
+    ],
+    ids=[
+        "5xx-after-acting",
+        "5xx-without-acting",
+        "first-byte-stall",
+        "dead-connection",
+    ],
+)
+def test_a_verdict_loss_without_a_success_answer_stays_unknown_for_the_sweep(
+    create_failure,
+):
+    """A 5xx, a server that never sent a byte, or a dead connection does
+    not say the server acted on this create -- and the name may be a
+    sibling review's -- so nothing is deleted, no retry starts, and the
+    ledger entry stands for `sweep --force-live`."""
+    api = create_failure(rules=OK_RULES)
     ledger = MemoryLedger()
     outcome = run(api, ledger)
     assert outcome.report.status is RunnerStatus.FAILED
     assert ops(api) == ["create"]
+    assert "delete" not in ops(api)
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
+
+
+@pytest.mark.parametrize(
+    "create_failure",
+    [_silent_create(_503, 10**9), _silent_create(_REFUSED_STALL, 10**9)],
+    ids=["5xx", "stalled-refusal"],
+)
+def test_a_sibling_holding_the_name_survives_this_runs_verdict_loss(create_failure):
+    """A sibling review's live Sprite holds the shared name when this
+    create loses its answer. Nothing in a 5xx or in a stalled refusal says
+    this create made anything, so nothing is deleted and the sibling
+    survives; the outcome stays unknown for the sweep."""
+    api = create_failure(rules=OK_RULES)
+    FakeSprites.create(api, NAME)
+    api.calls.clear()
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create"]
+    assert api.live_names() == (NAME,)
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+
+
+def test_a_create_404_is_a_definitive_refusal():
+    """A 404 answer to the create is the server's definitive no-act: the
+    create fails at once as refused, with no delete and no retry."""
+    api = _silent_create(_NOT_FOUND, 10**9)(rules=OK_RULES)
+    ledger = MemoryLedger()
+    with pytest.raises(CreateRefusedError, match="refused to create runner"):
+        run(api, ledger)
+    assert ops(api) == ["create"]
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+
+
+def test_a_delete_that_leaves_the_name_stops_the_retry():
+    """The cleanup's existence check is what makes `cleaned` honest: a
+    delete that reports success but leaves the name present is not a
+    cleanup, so the outcome stays unknown, no retry starts, and the ledger
+    entry stands for the sweep."""
+    api = _acting_create(_SUCCESS_STALL, 10**9)(
+        rules=OK_RULES, delete_takes_effect=False
+    )
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create", "delete", "exists"]
+    assert api.live_names() == (NAME,)
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+
+
+def test_a_sprite_landing_after_the_cleanup_is_not_deleted_at_the_final_destroy(
+    monkeypatch,
+):
+    """After a `cleaned` outcome the final destroy verifies only: the
+    stalled create had already completed server-side when the cleanup
+    deleted it, so a name present at the end did not come from this run --
+    a sibling review's landing between the cleanup and the give-up is the
+    sweep's call, not this run's delete."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _acting_create(_SUCCESS_STALL, 10**9)(rules=OK_RULES)
+    ledger = MemoryLedger()
+    checked = api.exists
+    checks = {"n": 0}
+
+    def sibling_lands_before_the_final_check(name):
+        checks["n"] += 1
+        # One existence check per cleanup, then the final destroy's own:
+        # the last one is where the sibling's Sprite has appeared.
+        if checks["n"] == 1 + CONTROL_RETRIES + 1:
+            FakeSprites.create(api, NAME)
+        return checked(name)
+
+    api.exists = sibling_lands_before_the_final_check
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("delete") == 1 + CONTROL_RETRIES
+    assert api.live_names() == (NAME,)
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+
+
+def test_a_create_whose_cleanup_fails_stays_in_the_ledger_for_a_sweep():
+    """When the delete or its verification itself fails, the name cannot
+    be known absent, so no retry starts over it and the ledger entry
+    stands for `sweep --force-live`."""
+    api = _acting_create(_SUCCESS_STALL, 10**9)(rules=OK_RULES)
+
+    def failing_delete(name):
+        api._record("delete", name)
+        raise BoundaryError("Sprites HTTP 503 for DELETE")
+
+    api.delete = failing_delete
+    ledger = MemoryLedger()
+    outcome = run(api, ledger)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create", "delete"]
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+
+
+def test_a_stall_retry_that_runs_out_of_deadline_starts_no_second_create(monkeypatch):
+    """The cleanup runs before the wait, so a deadline that expires during
+    a stall wait finds a name already deleted and verified absent."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
+    api = _acting_create(_SUCCESS_STALL, 1)(rules=OK_RULES)
+    outcome = run(api, MemoryLedger(), clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert ops(api).count("create") == 1
+    assert api.live_names() == ()
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+# The policy calls of `_provision` retry the same verdict losses the
+# create does (#934), on the same short schedule, and stay fail-closed
+# whatever the retries saw: no exec runs unless the read-back is deny-all.
+
+
+def _flaky(method_name, failure, times):
+    """A FakeSprites whose first `times` calls of `method_name` raise
+    `failure`, with the rest running the fake's own answer."""
+    original = getattr(FakeSprites, method_name)
+
+    class _Flaky(FakeSprites):
+        left = times
+
+        def _flaky_call(self, *args, _original=original, _name=method_name):
+            if _Flaky.left > 0:
+                _Flaky.left -= 1
+                self._record(_name, *args)
+                raise failure
+            return _original(self, *args)
+
+    setattr(_Flaky, method_name, _Flaky._flaky_call)
+    return _Flaky
+
+
+@pytest.mark.parametrize("stage", ["set_network_policy", "get_network_policy"])
+def test_a_verdict_loss_on_a_policy_call_is_retried_and_the_run_completes(
+    monkeypatch, stage
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(stage, BoundaryError("Sprites HTTP 503 for POST"), 1)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count(stage) == 2
+    assert api.live_names() == ()
+    # fail-closed held: every exec ran under deny-all
+    assert all(api.policy_deny_at_exec)
+
+
+def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
+    """Exhausting the schedule still refuses to run the lens: the flip or
+    its read-back never confirmed, so the run fails with no exec at all,
+    and the runner is destroyed."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "set_network_policy", StreamTimeoutError("no response within 30s"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "exec" not in ops(api)
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ops(api).count("set_network_policy") == 1 + CONTROL_RETRIES
+    assert ops(api).count("get_network_policy") == 0
+
+
+def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "get_network_policy", BoundaryError("Sprites HTTP 503 for GET"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "exec" not in ops(api)
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ops(api).count("get_network_policy") == 1 + CONTROL_RETRIES
+
+
+def test_a_read_back_404_is_a_definitive_answer_not_a_retry():
+    """A 404 on a policy call is the server's definitive answer too -- the
+    create path's rule, applied to its siblings: no retry, the run fails."""
+    api = _flaky("get_network_policy", NotFoundError("Sprites 404 for GET"), 10**9)(
+        rules=OK_RULES
+    )
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("get_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_read_back_that_is_not_deny_all_is_not_retried():
+    """A read-back that answered with the wrong content is a verdict, not
+    a lost one: the schedule does not retry what the control plane said."""
+    api = FakeSprites(
+        rules=OK_RULES, policy_read_back={"rules": [{"include": "defaults"}]}
+    )
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("get_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_rate_limited_policy_call_is_retried_on_the_short_schedule(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "set_network_policy",
+        RateLimitedError("Sprites HTTP 429 for POST", retry_after=0.0),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("set_network_policy") == 2
+    assert len(slept) == 1 and slept[0] <= CONTROL_RETRY_MAX_S
+
+
+def test_a_policy_retry_that_runs_out_of_deadline_starts_no_second_call(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
+    api = _flaky(
+        "set_network_policy", StreamTimeoutError("no response within 30s"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert ops(api).count("set_network_policy") == 1
+    assert "exec" not in ops(api)
+    assert api.live_names() == ()
+
+
+def test_a_policy_refusal_is_attempted_exactly_once():
+    """A 4xx refusal from a policy call is final: one attempt, no retry;
+    the run fails and the runner is destroyed. Killing the mutant that
+    drops the definitive branch, which would spend the schedule's waits
+    replaying a refusal."""
+    api = _flaky(
+        "set_network_policy", RefusedError("Sprites HTTP 403 for POST"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("set_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_policy_answer_that_is_not_a_verdict_loss_is_never_retried():
+    """An oversized response is an answer, not a lost one: the schedule
+    does not spend its waits replaying it."""
+    api = _flaky(
+        "get_network_policy",
+        ResponseTooLargeError(
+            "response from https://api.sprites.dev exceeded 100 bytes"
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("get_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_stalled_refusal_is_attempted_exactly_once(monkeypatch):
+    """A stall whose status line already refused the request delivered its
+    verdict in that status -- only the body was lost -- so the schedule
+    does not spend its waits replaying a 403."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "set_network_policy",
+        StreamTimeoutError(
+            "set deny-all: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=403,
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("set_network_policy") == 1
+    assert "exec" not in ops(api)
+
+
+def test_a_stalled_rate_limit_is_still_retried(monkeypatch):
+    """A 429 is the one 4xx whose answer asks for a retry: its Retry-After
+    rides in the headers the stall did deliver, and the status is the rate
+    refusal the schedule exists to wait out."""
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "set_network_policy",
+        StreamTimeoutError(
+            "set deny-all: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=429,
+        ),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("set_network_policy") == 2
+    assert len(slept) == 1
+
+
+def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("set_memory_limit", BoundaryError("Sprites HTTP 503 for POST"), 1)(
+        rules=OK_RULES
+    )
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("set_memory_limit") == 2
 
 
 def test_a_losing_create_cannot_delete_the_winners_sprite():
@@ -641,23 +1152,34 @@ def test_a_run_stopped_before_create_deletes_nothing_and_leaves_no_entry():
 
 class _CreateLandsLater(FakeSprites):
     """The client gives up on `create` (its window ran out) while the
-    server goes on to finish it; `land` is that server-side completion."""
+    server goes on to finish it; `land` is that server-side completion.
+    The stall carries no status line -- the server never sent a byte --
+    the shape where the client cannot tell whose create the name would
+    belong to."""
 
     def create(self, name):
         self._record("create", name)
-        raise StreamTimeoutError("create: no response within 30s")
+        raise StreamTimeoutError(
+            "create: no response byte within 30s", b"", first_byte=True
+        )
 
     def land(self, name):
         FakeSprites.create(self, name)
 
 
 def test_a_create_whose_outcome_is_unknown_stays_in_the_ledger_for_a_sweep():
+    """A landing the client never sees -- the stalled create that completes
+    server-side after every look the client took -- is the one Sprite no
+    client-side cleanup can catch: the run deletes nothing, reports
+    cleanup not verified, and the by-name sweep stays the backstop."""
     api = _CreateLandsLater(rules=OK_RULES)
     ledger = MemoryLedger()
     outcome = run(api, ledger)
     assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create"]
     assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
     assert ledger.pending() == (NAME,)
+    assert api.live_names() == ()
 
     api.land(NAME)
     assert sweep(api, ledger) == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, True)}
@@ -1703,6 +2225,15 @@ def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
     assert sum("cat >> " in s for s in uploads) == len(uploads) - len(sizes)
 
 
+def test_the_probe_uploads_cover_the_short_chunk_class():
+    """#929's short chunk died at 1,372,696 of 1,408,000 bytes -- chunk 22
+    of a 64,000-byte-chunked upload -- which the 75 KB and 200 KB payloads
+    could never reach. The 3 MiB and 8 MiB payloads put that class in the
+    probe, on the fake, instead of in a live or paid review."""
+    assert UPLOAD_CHECK_BYTES == (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
+    assert max(UPLOAD_CHECK_BYTES) // UPLOAD_CHUNK_BYTES > 22
+
+
 def test_the_probe_uploads_the_truncation_window_payloads_whole():
     """The protocol probe carries the payload sizes the live exec truncated
     through `_upload` itself, so this class fails in the probe and not in
@@ -1712,7 +2243,9 @@ def test_the_probe_uploads_the_truncation_window_payloads_whole():
     outcome = probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
     )
-    assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
+    assert outcome.upload_check == (
+        "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+    )
     assert outcome.report.status is RunnerStatus.COMPLETED
     execs = [c for c in api.calls if c[0] == "exec"]
     bodies = [
@@ -1720,7 +2253,8 @@ def test_the_probe_uploads_the_truncation_window_payloads_whole():
         for (_, _, script), stdin in zip(execs, api.stdin_seen, strict=True)
         if "cat >" in script
     ]
-    assert len(bodies) == 6
+    expected_chunks = sum(-(-size // UPLOAD_CHUNK_BYTES) for size in UPLOAD_CHECK_BYTES)
+    assert len(bodies) == expected_chunks
     assert all(len(b) <= UPLOAD_CHUNK_BYTES for b in bodies)
 
 
@@ -2026,7 +2560,9 @@ def test_the_probe_recovers_a_truncated_upload_payload():
     outcome = probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
     )
-    assert outcome.upload_check == "ok: uploaded 75200 and 200000 bytes"
+    assert outcome.upload_check == (
+        "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
+    )
     assert outcome.report.status is RunnerStatus.COMPLETED
 
 

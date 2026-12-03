@@ -92,6 +92,9 @@ from atlas_reviewer.tenant_provider import (
     ENV_TENANT_MODEL_KEY,
     TenantCredentials,
 )
+from atlas_reviewer.tracing import BODIES as OTEL_BODIES_ENV
+from atlas_reviewer.tracing import ENDPOINT as OTEL_ENDPOINT_ENV
+from atlas_reviewer.tracing import HEADERS as OTEL_HEADERS_ENV
 from atlas_reviewer.verdict import parse_status
 
 WEBHOOK_SECRET_ENV = "ATLAS_GITHUB_WEBHOOK_SECRET"
@@ -154,6 +157,15 @@ _CHILD_ALLOWED = frozenset(
         # Which lenses the controller's mutant pre-pass runs for (D80's
         # 2026-11-26 sweep): a setting, not a credential; empty disables.
         "ATLAS_SWEEP_LENSES",
+        # The OpenInference export settings (D105's stack): when the
+        # operator sets them, an agentic review exports its spans to the
+        # Phoenix endpoint. The endpoint and the bodies flag are
+        # settings; the headers value carries the collector's
+        # credential, which is why it is registered with the parent's
+        # scrubber (`_child_secrets`) and never logged.
+        OTEL_ENDPOINT_ENV,
+        OTEL_HEADERS_ENV,
+        OTEL_BODIES_ENV,
     }
     # The agentic limits (D68's per-lens knobs and the per-review dollar
     # ceiling included) ride along in both modes: the agentic child reads

@@ -179,6 +179,7 @@ class UrllibStreamingTransport(UrllibTransport):
         before_body = window.wait_s(0.0, got_any=False)
         conn = _connection(parts, before_body)
         cutoff = _Cutoff(lambda: conn.sock, before_body)
+        resp: http.client.HTTPResponse | None = None
         try:
             with cutoff:
                 conn.connect()
@@ -186,7 +187,7 @@ class UrllibStreamingTransport(UrllibTransport):
                 conn.request(method, _target(parts), body=body, headers=dict(headers))
                 resp = conn.getresponse()
             if cutoff.fired.is_set():
-                raise stream.stalled(b"")
+                raise stream.stalled(b"", resp.status)
             # getresponse() drops conn.sock when the response will close the
             # connection, so the body cutoffs hold the socket captured above.
             with (
@@ -198,10 +199,14 @@ class UrllibStreamingTransport(UrllibTransport):
         except StreamTimeoutError:
             raise
         except TimeoutError as exc:
-            raise stream.stalled(b"") from exc
+            raise stream.stalled(
+                b"", resp.status if resp is not None else None
+            ) from exc
         except (OSError, http.client.HTTPException) as exc:
             if cutoff.fired.is_set():
-                raise stream.stalled(b"") from exc
+                raise stream.stalled(
+                    b"", resp.status if resp is not None else None
+                ) from exc
             raise BoundaryError(f"{method} {safe_url(url)} failed: {exc}") from exc
         finally:
             conn.close()
@@ -263,7 +268,7 @@ class _Stream:
     def wait_s(self, got_any: bool) -> float:
         return self.window.wait_s(time.monotonic() - self.started, got_any)
 
-    def stalled(self, received: bytes) -> StreamTimeoutError:
+    def stalled(self, received: bytes, status: int | None = None) -> StreamTimeoutError:
         first = self.window.first_byte_s is not None and not received
         limit = self.window.first_byte_s if first else self.window.total_s
         what = (
@@ -275,6 +280,7 @@ class _Stream:
             f"{self.method} {safe_url(self.url)}: {what} within {limit:g}s",
             received,
             first_byte=first,
+            response_status=status,
         )
 
 
@@ -295,29 +301,40 @@ def _drain(
     def cut() -> bool:
         return first.fired.is_set() or total.fired.is_set()
 
-    while len(received) <= cap:
+    while True:
         wait = stream.wait_s(got_any=bool(received))
         if wait <= 0:
-            raise stream.stalled(bytes(received))
+            raise stream.stalled(bytes(received), resp.status)
         sock.settimeout(wait)
         try:
             chunk = resp.read1(64 * 1024)
         except TimeoutError as exc:
-            raise stream.stalled(bytes(received)) from exc
+            raise stream.stalled(bytes(received), resp.status) from exc
         except (OSError, http.client.HTTPException) as exc:
             if cut():
-                raise stream.stalled(bytes(received)) from exc
+                raise stream.stalled(bytes(received), resp.status) from exc
             raise
         if chunk:
             first.cancel()
         if cut():
-            raise stream.stalled(bytes(received + chunk))
+            raise stream.stalled(bytes(received + chunk), resp.status)
         if not chunk:
             return bytes(received)
         received += chunk
-    raise ResponseTooLargeError(
-        f"response from {safe_url(stream.url)} exceeded {cap} bytes"
-    )
+        # The cap applies after every accumulation, including the read
+        # that completes a `Connection: close` body.
+        if len(received) > cap:
+            raise ResponseTooLargeError(
+                f"response from {safe_url(stream.url)} exceeded {cap} bytes"
+            )
+        # `read1` closes the response in the same call that returns its
+        # last byte (`HTTPResponse.read1` closes it once `Content-Length`
+        # is spent), so the response is over here even though the chunk
+        # was not empty; looping again would call `settimeout` on the
+        # socket the response has already closed, and raise
+        # `[Errno 9] Bad file descriptor`.
+        if resp.isclosed():
+            return bytes(received)
 
 
 def _read(stream: object, cap: int, url: str) -> bytes:

@@ -846,6 +846,16 @@ def test_the_service_log_rotates_and_names_the_head(tmp_path):
     assert [event.step for event in bounded.events] == ["step-2", "step-3"]
 
 
+def test_the_service_log_cap_holds_days_of_events_not_one_megabyte():
+    """The cap sits on a 1 GB-class volume beside the run directories;
+    Fly's own log retention is about a minute, so the operator log is
+    where an incident's evidence has to live. A one-megabyte cap rotated
+    it away mid-incident."""
+    from atlas_reviewer import service
+
+    assert service._SERVICE_LOG_BYTES >= 32 * 1024 * 1024
+
+
 def test_the_module_refuses_a_port_other_than_8080(tmp_path):
     with pytest.raises(ServiceError, match="8080"):
         config_from_env(

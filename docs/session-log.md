@@ -7290,3 +7290,252 @@ landed, or an internal error; and the reason-class list names
 directly rather than through `reason_class`'s patterns. The module
 docstrings that carried the same conclusions claim were corrected with
 the code.
+
+## 2026-12-01 — a create that lost its verdict deletes its name and retries short (#934)
+
+The Dec 1 protocol probe on main `1c5c0eda` stopped the parity Stage 1 run
+with four findings; this entry records the first slice's fix. A create
+whose 30s window ran out had its request fully sent and processed — the
+Sprites `cqa-rev-*` were made — while the runner, holding the outcome
+`unknown`, deleted nothing: the old rule kept every unknown-outcome name
+for `sweep --force-live` because the name might be another review of the
+same commit's. The probe's evidence carried the other reading (a create
+racing a sibling's gets 409 at once, not a 30s stall), so D103 reverses
+the rule for the verdict-loss case the probe caught: a create whose
+success answer the server sent before the response stalled deletes the
+name, verifies it absent, and retries on a short schedule (0.5s doubling,
+three waits) before it gives up; the `cleaned` outcome's final destroy
+verifies the name only, deleting nothing. Every other verdict loss keeps
+the old shape — outcome `unknown`, the ledger entry standing for the
+sweep — and a 4xx refusal still deletes nothing, so the losing-create
+race is untouched. (The two dated entries below record how this rule
+narrowed from its first cut, which deleted on every verdict loss.) The probe's other three
+findings (the deny-all and read-back retries, the exec transport's
+`[Errno 9]`, the 3 MiB and 8 MiB probe uploads) are the slices stacked
+above this one.
+
+## 2026-12-01 — the deny-all flip, its read-back and the memory limit retry their lost verdicts (#934)
+
+The probe's set deny-all hang (`response incomplete after 0 byte(s)`
+within the 30s window, at every concurrency tried) and the read-back 503
+each cost a lens outright: nothing on those calls was retried. They are
+the same verdict-loss class D103 gave the create, so `_control_retries`
+now wraps all three of `_provision`'s remaining control-plane calls --
+the flip, the read-back, and the memory limit, which is the same class
+even though the probe never saw it fail. A 429 joins the retry (a rate
+refusal, not a verdict), honoring Retry-After; a 4xx refusal stays
+final; a wrong-content read-back is a verdict and is attempted exactly
+once; and the fail-closed rule is unchanged and now pinned by tests --
+exhaustion re-raises, the run fails, no exec runs, the runner is
+destroyed. The create loop keeps its own inline shape because its retry
+must delete the name between attempts, which a generic helper would have
+to grow a hook for.
+
+## 2026-12-01 — the #934 create cleanup narrowed to the success-stall (fix round 1)
+
+The live atlas review of the create slice read the same hazard five
+lenses deep: the first cut deleted the shared runner name after every
+create that lost its answer, and a sibling review of the same commit --
+deterministic name, real path once review concurrency passes one -- could
+lose its live Sprite to that delete. The rule now: the delete-and-retry
+path runs only when the stalled create response carried the server's own
+success status line, which the streaming transport now records on
+`StreamTimeoutError.response_status`; a 2xx on this run's own connection
+is this run's Sprite made (a held name is refused with a 4xx, which
+completes rather than stalls), so the delete is provably this run's own.
+A bare 5xx, a first-byte stall, a dead connection and a stalled 4xx keep
+the old unknown-outcome shape -- ledger entry standing, sweep the
+backstop -- and a create 404 is a definitive refusal again, failing at
+once with nothing deleted. D103 carries the assumption (Sprites refuses
+an existing name with 4xx) and its revisit trigger, and D41 now points at
+the exception.
+
+## 2026-12-01 — the final destroy after a `cleaned` create verifies only (fix round 2)
+
+The routine review's Minor on the create slice held even after the
+success-stall narrowing: the final destroy still sent a delete after
+`cleaned`, and the retry loop that follows the cleanup had re-opened a
+window for a *sibling's* create to land on the freed name before the run
+ended — that delete could not tell a sibling's landing from anything of
+this run's. The final destroy after `cleaned` now runs the existence
+check alone: absent is `DESTROYED_VERIFIED` with the ledger cleared,
+present is `DESTROY_UNVERIFIED` with the entry standing, and nothing is
+deleted. Nothing is lost — the cleaned create had already completed
+server-side when the cleanup deleted it, so this run's own Sprite cannot
+land later; the check the old delete was performing is the cleanup's own.
+
+## 2026-12-01 — the exec POST's `[Errno 9] Bad file descriptor`, found and fixed (#934)
+
+The probe's third client-side failure is a use-after-close in the
+streaming transport, not a server behavior: the exec request always
+sends `Connection: close`, an HTTP/1.1 server answers in kind with a
+`Content-Length` body, and CPython closes the connection in the same
+`read1` that returns the body's final byte — `getresponse()` had already
+closed it up front for a will-close response, deferred only while the
+response's file object lived. `_drain` then went around its loop once
+more and set a socket timeout on the closed fd: `[Errno 9]`, surfaced as
+`BoundaryError: POST .../exec failed: [Errno 9] Bad file descriptor`,
+past every cutoff's check. The drain now ends when the response reports
+itself closed, returning the bytes it holds — for a fully read
+Content-Length body, the whole body — so the live shape (three probes
+losing one exec POST each at about 29s) is gone at the source rather
+than absorbed by a retry. The regression test stands a local HTTP/1.1
+`Connection: close` + Content-Length server in front of the real
+transport and failed with the live error before the fix.
+
+## 2026-12-01 — the probe uploads at the sizes the short-chunk class lives at (#934)
+
+The probe's upload round-trip carried 75 KB and 200 KB — a few chunks
+each at `UPLOAD_CHUNK_BYTES` — so it could never reproduce #929's short
+chunk 22 (1,372,696 of 1,408,000 bytes, a chunked upload dying 36 KB
+short of its end): that class only appeared at the 3–8 MB tree and
+history-bundle sizes, and only in a live or paid review. The protocol
+probe now uploads 3 MiB and 8 MiB through the same `_upload` path with
+its per-chunk confirmations and bounded retries, so the class fails on
+the fake or in the probe, not in a paid run. The probe-runner's
+`--deadline-seconds` default moves to 600s, because the payloads the
+probe now carries — one chunked exec after another at the runner's chunk
+size — cannot fit the 120s default the flag predated, and a probe that
+dies at its own deadline reads as a defect. The README's probe section
+and flag list carry the same shapes.
+
+## 2026-12-01 — the #934 stack's fix round 2
+
+Four small closures from the routine reviews. The transport's drain now
+applies its byte cap on every path, including the read that completes a
+`Connection: close` response — the `isclosed` end had handed back the
+final accumulation before the cap was consulted, and an oversized
+close-length echo came back whole instead of raising; a regression test
+sends exactly that shape. After a `cleaned` create the final destroy
+verifies only — the retry loop had re-opened a window for a sibling's
+create to land on the freed name, and the delete could not tell it from
+anything of this run's, while the cleaned create itself had already
+completed server-side before its cleanup deleted it. The policy-call
+retry retries verdict losses only (`_is_verdict_loss`): a streamed
+response that stopped arriving, a socket timeout, or the plain boundary
+error a 5xx, a dead connection or an unreadable body arrives as — an
+oversized response or another delivered answer raises at once, pinned by
+tests, beside the pin that a 403 refusal is attempted exactly once. And
+the chunk-count arithmetic the reviews caught in the probe's prose is
+gone: the comments, help text and README name `UPLOAD_CHUNK_BYTES` and
+the 64,000-byte exec instead of per-payload chunk tallies, and the
+deadline test asserts the parser's own default rather than a constant.
+
+## 2026-12-02 — the per-repo toolchain archive: the baked stand-in for the per-repo image (#819)
+
+The Sprites API still has no custom base-image parameter and no
+create-from-checkpoint (OpenAPI 0.1.12, re-checked Dec 1), so Brandon's
+per-repo image direction (Dec 1) ships as the archive stand-in his Dec 2
+2:41 AM CT approval described. `atlas_reviewer/toolchain.py` holds the
+model: the setup spec's **identity** — a sha256 over the
+`review_setup_commands:` commands and the `review_setup_files:` files'
+exact bytes — the gzip tar packer and manifest, the boundary parse that
+refuses anything unreadable, over cap, outside its single top-level
+directory, or carrying a stale or malformed manifest, and the typed
+decision (baked / fallback / none). `bake-toolchain` is the trusted
+host's offline entrypoint: it scaffolds a venv named `atlas-toolchain`,
+writes the declared files beside it, runs the spec's commands with
+`{python}` bound to the venv's own interpreter so the installs land
+inside the payload, and packs the tree under the identity-hashed name.
+The runner's provisioning gains the archive path: a matching archive is
+uploaded over the chunked exec-stdin path and extracted into the toolchain
+root **before** the deny-all flip — the review runner never needs egress
+at all — then the flip, its read-back, the memory cap and the behavioral
+egress proof run exactly as the setup path's do, and the extracted venv's
+interpreter joins the staging probe's pytest candidates as a literal
+controller-named path, so `run_tests`, `mutate` and the sweep find the
+toolchain's pytest. The fallbacks split by what they have to fall back
+to: no archive configured runs the per-lens setup-then-deny path exactly
+as before, silently; an archive whose identity does not match this
+review's default-branch spec, or one that is unreadable or over its cap,
+runs it with the reason named and no archive content echoed; an archive
+configured against a repo that declares no spec runs no setup phase at
+all, named. The extract's verdict also carries the guest's own
+`readlink -f` answer for the payload's interpreter, held against the
+manifest's recorded base interpreter — the identity hash covers the
+spec, not the host the bake ran on, and this check covers the host: a
+mismatch falls back to the declared setup phase while egress is still
+available, named, and fails closed with no declared setup. An extract
+that fails or finishes without its verdicts fails the run closed and
+destroys the runner. The checkpoint sharing design stays retired; it
+returns as a new decision when the API can clone a Sprite, not as a
+revert. All slices are offline (fakes, the local runner, a real venv
+bake on the test host); the live checks — a fresh review of this repo
+whose `run_tests`/`mutate` return real results from the archive with
+egress denied throughout — are the parent's, run after merge.
+
+## 2026-12-02 — the reviewer service reviews on request: the `/atlas review` comment trigger (#954)
+
+The live service (`atlas_reviewer.service`, Fly app `atlas-reviewer-service`) had exactly one admission surface: `pull_request` deliveries of the four accepted shapes. This slice adds the one review-on-request trigger (D105): a `created` comment on an open, non-draft pull request in an allowlisted repository, posted by the repository's owner (`author_association` `OWNER`, or the one login `ATLAS_REVIEW_COMMAND_LOGIN` names — set, it replaces the owner association rather than widening the trigger), whose body trims to exactly `/atlas review`, queues the usual review of the pull request's **current head**. Everything else on `issue_comment` stays ignored with a fixed reason, and labels play no part — the PR author controls them, the same author-controlled input the S4 narrowing refuses to key on.
+
+The shape of the work followed the module's own seam: `service_admit.py` gained the pure `admit_comment` (the checks in a fixed order, first hit wins, every reason a fixed label), and `service.py` gained only the dispatch (`_comment_delivery`, `_comment_command`) and the head reader behind the trigger — the comment payload names the issue but never the head, so the handler resolves the current head with one bounded read on the same read-only App client the other parent reads use, under the handler's shared read budget, with the daily spend bounds checked **before** the read so an over-budget repo costs nothing. The admitted comment then enters `_admit_to_queue` unchanged, so the queue's dedupe and the head-change policy decide exactly as a `pull_request` delivery's would. The repo's own `REVIEW.md` narrowing deliberately does not apply to the trigger: it narrows event-driven admission by the delivery's pull-request fields, which a comment payload does not carry, and a review the owner explicitly asked for is the request itself. A deployment without App credentials gets the trigger named off at boot, and a read that fails, runs past the budget or names no head ignores the comment with the gap on the telemetry.
+
+The complexity budget surfaced one mechanical extraction: `handle_delivery` had grown past its cap, so the `installation.deleted` delivery's parse moved into `_uninstall_delivery` beside the comment path's `_comment_delivery` — behavior unchanged, both pinned by the tests that already covered them. Offline only: the trigger's tests run a fake head reader against the real `Board`, and the full reviewer suite stayed green with the coverage gate.
+
+## 2026-12-02 — the comment trigger's read is the authority for state and draft (#954, fix round 1)
+
+The round-1 reviewer's Major, agreeing with Brandon's routine findings: the trigger's admission trusted the webhook payload's state and draft flag, but the comment and the `get_pull` head read are two moments — a pull request that closed or turned draft in between, or a payload whose draft flag was absent (the payload's own documented fail-open), queued a paid review of a pull request that was no longer reviewable. The head reader now returns the reply's head, state and draft flag together (`CommentHead`, its loose-typed fields keeping an omitted flag visible instead of defaulted), and the handler holds the enqueue against the read's answer, failing closed on both: a state that is not exactly `open` and a draft flag that is not exactly `false` are refusals. Tests pin closed-after-comment, drafted-after-comment, and a state or draft flag the reply omits. The spend-refusal record now carries its `start_s` like every other record, and the docs carry the association boundary they had missed: `OWNER` is GitHub's computation for a user-owned repository's owner, an org-owned repository's owner role reads `MEMBER`, so an org-owned deployment names its triggering account with `ATLAS_REVIEW_COMMAND_LOGIN`. D105 carries the update.
+
+## 2026-12-02 — the reader's raw passthrough is pinned against the defaults (#954, fix round 2)
+
+The round-2 reviewer's Minor, on an approved round: the fail-closed checks lived in the handler, but the reader layer's passthrough was unguarded — no test drove `_comment_head_reader`'s `read` against a `get_pull` reply that omits `state` or `draft`, so a regression that defaulted the absent fields into `open`/`not-draft` (reintroducing the round-1 fail-open through the back door) would have left every test green. The pin now fakes the client, asserts the absent fields arrive absent at the reader's return value, and shows the handler refusing on each; the mutant — `pull.get("state", "open")` / `pull.get("draft", False)` in the reader — fails the test.
+
+## 2026-12-02 — the review child receives the OpenInference export settings (#955)
+
+The service parent's child-env allowlist is a closed list, so the operator's `ATLAS_OTEL_ENDPOINT` / `ATLAS_OTEL_HEADERS` / `ATLAS_OTEL_EXPORT_BODIES` stopped at the parent: an agentic review child never received them, and the spans the README's OpenTelemetry section describes were the CLI controller's, not the service's. This slice passes the three through `_CHILD_ALLOWED`, named from `tracing`'s own constants so the parent's allowlist and the child's reader cannot drift apart — unset, nothing changes, and no OpenInference name rides a child env.
+
+The headers value carries the collector's credential, so it is handled like the other child-held secrets: `_child_secrets` registers it with the parent's scrubber before the child starts, covering the child's stderr tail (which lands in the run's error string and the `review failed` telemetry record). The endpoint is deliberately not scrubbed — it is a setting, and a redactor that scrubbed it would shred every run's log. The README's "read only on the controller" claim is corrected, and the deploy-service runbook names the three settings with the headers value's place in the secret file. Offline only: the passthrough and the scrubbing are pinned by tests against `child_env` and `_child_secrets` directly.
+
+## 2026-12-02 — the scrubber holds the export headers' values, not just the whole line (#955, fix round 1)
+
+The round-1 reviewer's Major: registering the raw `ATLAS_OTEL_HEADERS` line only catches a leak that quotes the whole string — with `x-api-key=sk-1234567890,other=y`, neither the bare token nor the pair's value was held, so the child's stderr could carry the credential in any other shape. `_child_secrets` now extends its held set with `tracing.header_values(env)`, the extractor the child's own exporter already runs: each pair's value long enough to scrub, plus the scheme-stripped token a `Bearer`, `Basic` or `token` value carries, deduplicated. The whole-line registration stays, so a verbatim quote is still caught. The tests pin a bare token among multiple pairs (with the too-short `other=y` value correctly not held), a `Basic` scheme's token, and the endpoint's not-scrubbed negative; the README's and the runbook's "never carries it" wording is corrected to name the shapes the scrubber actually holds, since a log that quoted one pair verbatim was exactly the miss.
+
+## 2026-12-02 — this repo's own REVIEW.md keeps the automatic reviews off (#956)
+
+The third slice of D105's stack closes the loop the allowlist left: automatic reviews were off only operationally (`ATLAS_REVIEW_REPOS` carried this repository alone, and removing it would have turned every `pull_request` delivery back into a queued review). This repository's own default-branch `REVIEW.md` now carries `review_skip_events: opened, synchronize, ready_for_review, edited` — the S4 admission key the code already parses, so the design chose the file's line over a new service setting — and every skipped delivery is recorded with the `repo-skip-event` reason rather than silently dropped. The comment trigger does not go through the narrowing, so the repository stays reviewable on request while the automatic reviews are off; removing the line restores them.
+
+The mechanical work was the template contract: `templates/REVIEW.md` carries the same section with the line commented out inside its own fenced example (inert for the parser and the unsupported scan, the same shape the ceiling and setup lines use), and `tests/test_review_template_sync.py` extends from three allowed differences to four, pinning the new line's presence exactly once in each copy. A dogfood pin in the admission-parser tests reads this repo's own root `REVIEW.md` and asserts every skippable event is skipped with no unusable-line note, so a copy that drops or garbles the line fails a test rather than a review. Offline only; `drift` clean.
+
+## 2026-12-02 — the own-repo skip pin guards the parse, not the policy (#956, fix round 1)
+
+The round-1 reviewer's Minor: the dogfood pin on this repo's own `review_skip_events:` line asserted the exact full set, which contradicts the restore path the same slice documented — the line is the owner's policy, and "narrow it to the events the service should cover again" is a legitimate move that the pin would have turned into CI red. The design (S4, D105) treats the skip set as a decision the owner may change, so the pin now holds the parse's guarantee instead of the policy's value: every entry the line carries is a skippable event and no line was present but unusable — a garbled line still fails, a narrowed one does not. The restore path in both `REVIEW.md` copies now documents the tripwire that remains: the template-sync test compares the line's presence between the copies, so removing the line outright fails CI until the template's example goes with it, while narrowing needs no template change.
+
+## 2026-12-02 — Sprites failures carry their own evidence (D106, the incident's diagnosability slice)
+
+The 2026-12-02 incident (every lens losing its first exec on a freshly
+created Sprite, each an HTTP 500 after about 5 seconds) could not be
+reconstructed afterwards: the error message named the method and URL but
+dropped the response's request-id header, the run's events carried no
+status or attempt field, and `service.jsonl` rotated at one megabyte —
+smaller than one review's events — while the Fly logs held only about a
+minute. The Sprites adapter now attaches the evidence to every error it
+raises (endpoint with the query string stripped, HTTP status when a
+response arrived, request id from the `fly-request-id`/`x-request-id`/
+`request-id` headers, also appended to the message; a transport failure
+gets the endpoint alone, no status invented), `Telemetry.span` merges it
+into the failure event it already records with the step's duration, and
+every endpoint-carrying failure is mirrored to stderr as one scrubbed
+line. The retry schedules' own records carry the evidence beside their
+attempt counts, and the service log's cap moves to 64 MiB a file, one
+current plus one rotated. The exec retry itself and the service-side
+relay of the child's failures are the following slices.
+
+## 2026-12-03 — the evidence slice's fix round
+
+The protocol review's advisory on the evidence slice: the request-id
+header's value reached error text, events and stderr whole, so a hostile
+or misbehaving proxy's oversized header landed verbatim in user-facing
+text. `_request_id` now caps the value at the adapter before anything
+sees it, pinned by a test that sends a oversized header and asserts the
+capped value on the error and its absence from the message. The D106
+entry also records the not-found wording change this slice made
+(`Sprites 404 for …` to `Sprites HTTP 404 for …; request id …`) —
+nothing in the tree matched on the old string, and the entry now says so.
+
+## 2026-12-03 — the lens prompt loses the read-the-diff clean exit and gains the synthesizer's two rules (#971, parity slice 3, cut back to parity only)
+
+The third slice of the reviewer-parity plan, cut back by Brandon's scope call to parity with the Claude Code procedure only. Issue #971's record of the #661 live run (the operator's report, not a log in this repo) says the service ran all five key lenses and found none of the four key Minors the CC protocol review found: the hygiene lens made one `grep` and answered `[]`, the tracing lens one `run_tests` and one `bash` call and answered `[]`, and no lens called `mutate`. The prompt had made that the cheap path: its per-layout no-findings rules granted the clean exit reading alone — the paged layout's "that counts only if every changed file's diff was read in full, every page", the prefix layout's "that counts when the fenced diff block held every changed file's diff" — where the CC procedure has no stop rule at all: its agent works until it judges the review done.
+
+The change is prompt wording only; the reply JSON, the loop's acceptance logic and the verdict are untouched. Both no-findings rules lose the license and keep the bare allowance — 'With no findings, reply with "findings": []' — with no sentence saying what makes an empty reply count: the loop's coverage machinery (the paged page bookkeeping, the D58 unread nudge, D65's prefix-path attestation) decides that mechanically, as it always has. And `_EXECUTION` ports two rules the CC procedure reviews under but that lived only in the merge-side synthesizer skill, close to their source wording in `skills/synthesizing-review-findings/SKILL.md` (vendored at `.claude/skills/synthesizing-review-findings/SKILL.md`): the provisional-claim rule (a falsifiable claim the lens did not itself run, reproduce or measure — deploy-time behavior, a numeric bound holding at real scale, a tool result such as "type-checks clean, 0 errors" — is not stated as fact, in a finding or by an empty reply), and the shape-sweep rule (a confirmed defect with a nameable, reusable shape is swept for over the whole tree with a targeted grep before the finding is reported; the other hits go under the finding's `siblings`, each held to the quote-the-line gate, the pattern and scope stated so a partial sweep reads as partial, and an unsearchable shape is never presented as swept clean). The source's verdict logic stays merge-side; the "mark it unverified" reporting half stays out, since it would need a new reply field.
+
+An earlier draft of this slice went further — a per-construct verification rule, a mutate-each-changed-condition sentence, and, after two review rounds on the PR, a pinned gap-finding class — and Brandon cut it back to parity only; those left with their tests. The pin `test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share` asserts the two ported rules' sentences and the bare no-findings allowance in both layouts, the absence of both license sentences and of the cut rules' text, and that outside the reading paragraphs the two flattened texts are identical; the byte-identity and scripted-clean pins pass unchanged. Offline only: no live model call was made, and no offline test can show the prompt changes model behavior — that is the owner's post-merge live check on the #961 fixture against the frozen key (issue #971's acceptance; baseline 5 of 7 key items at $1.04). Recorded as D107, renumbered after #962's merged Sprites-failure entry took D106.

@@ -18,7 +18,10 @@ cleanup ends at most that plus one call window after it starts:
    setup spec (issue #819, D95) runs the repo's declared setup commands
    first, while egress is still allowed -- still before any PR content
    is uploaded or unpacked -- and proves the flip held with the
-   behavioral egress check after the read-back. A runner given a
+   behavioral egress check after the read-back. A runner given the
+   baked toolchain archive instead (D95's archive stand-in) uploads and
+   extracts it first -- controller scripts over default-branch-derived
+   content, no egress needed -- and proves the flip held the same way;
 4. cap memory; probe which tool binaries exist (tool check); upload the
    head-SHA tarball over exec stdin to a file in `UPLOAD_CHUNK_BYTES`
    chunks, confirming the byte count the runner received after each;
@@ -29,7 +32,16 @@ cleanup ends at most that plus one call window after it starts:
    watchdog's, which can run while `create` is still in flight, and not
    after a create whose outcome is unknown or once the cleanup budget is
    spent: those report DESTROY_UNVERIFIED and leave the entry for
-   `sweep --force-live`.
+   `sweep --force-live`. A create whose success answer the server sent
+   and whose response then stalled is different: the stalled response's
+   own status line names this run's Sprite, so the name is deleted and
+   verified absent before the create is retried or given up (#934), and
+   the outcome `cleaned` makes the final destroy a verification only: the
+   stalled create had already completed server-side when the cleanup
+   deleted it, so a name present at the end is not this run's and is left
+   for the sweep. Every other verdict loss -- a 5xx, a
+   server that never sent a byte, a dead connection -- stays unknown: the
+   sweep owns it.
 
 Upload and unpack are separate execs so a transport stall and a slow or
 stuck extraction fail with different labels. Every exec error names its
@@ -108,11 +120,17 @@ from atlas_reviewer.ports import (
     RunnerLedger,
     SpritesApi,
     StreamTimeoutError,
+    TransportTimeoutError,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
-from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry
+from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
+from atlas_reviewer.toolchain import (
+    TOOLCHAIN_UNPACK,
+    ToolchainArchive,
+    refused_toolchain_archive,
+)
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
@@ -129,6 +147,28 @@ UPLOAD_CHUNK_BYTES = 64_000
 UPLOAD_CHUNK_RETRIES = 3
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
+# The baked toolchain archive's guest paths (issue #819, D95's archive
+# stand-in): the uploaded tarball, and the root the extract lands it at.
+# The extract root is also the staging probe's literal interpreter
+# candidate (`toolchain_python`), so the interpreter the bake installed
+# the repo's dev dependencies into is the one the execution tools run on.
+TOOLCHAIN_ROOT = "/opt/atlas-toolchain"
+TOOLCHAIN_TAG = "atlas-toolchain"
+# One extract of a venv-sized tree; the run's deadline bounds it besides.
+TOOLCHAIN_BUDGET_S = 300.0
+
+
+def toolchain_archive_path(runner_name: str) -> str:
+    """The uploaded toolchain archive's guest path, unique per run: two
+    runners sharing one fixed path would race their chunked uploads and
+    extracts, and even a name-derived path collides when two runs of the
+    same name go at once -- the test suite's own shared name constants
+    across xdist workers, and the nested end-to-end run's inner suite
+    against the outer workers. The nonce ends the class; a live runner's
+    name is already unique per lens."""
+    return f"/tmp/atlas-toolchain-{runner_name}-{secrets.token_hex(4)}.tar.gz"
+
+
 EXIT_MARKER = "__ATLAS_EXIT__="
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
@@ -202,6 +242,17 @@ CREATE_BACKOFF_BASE_S = 2.0
 CREATE_BACKOFF_MAX_S = 60.0
 CREATE_RETRY_AFTER_CAP_S = 120.0
 DEFAULT_CREATE_RETRIES = 6
+# How a create the server answered with success but whose response then
+# stalled is retried (#934): the name is deleted and verified absent
+# before every retry -- the success status is this run's own answer, so
+# the name is this run's Sprite -- and the waits are short -- 0.5s, 1s,
+# 2s -- because a stalled control plane costs a lens seconds of waiting,
+# not the 429 schedule's minutes. The same schedule serves
+# `_create_attempts` and `_control_retries`, which wraps `_provision`'s
+# deny-all flip, policy read-back and memory limit.
+CONTROL_RETRIES = 3
+CONTROL_RETRY_BASE_S = 0.5
+CONTROL_RETRY_MAX_S = 8.0
 # How many creates one review may have in flight at once. The 2026-11-14
 # trials saw about 12 Sprites starting together draw 429s the short backoff
 # could not wait out; the coordinator passes a gate of this size
@@ -426,19 +477,24 @@ class Deadline:
         return left
 
 
-CreateOutcome = Literal["not started", "unknown", "refused", "settled"]
+CreateOutcome = Literal["not started", "unknown", "refused", "settled", "cleaned"]
 
 
 @dataclass
 class _Create:
-    """Whether this process's `create` made the runner. Only `settled`
-    shows it did, so only then may cleanup delete the name: another
-    review of the same commit uses the same name. `refused` is a 4xx
-    answer (nothing was made, or the name is someone else's). `unknown`
-    while it is in flight and after it raised otherwise: a client-side
-    failure (a timeout, a 5xx a proxy sent after forwarding) does not show
-    the server never made the Sprite, nor that the Sprite is this
-    process's."""
+    """Whether this process's `create` made the runner. `settled` shows it
+    did and the Sprite answers, so `settled` and `cleaned` may delete the
+    name: `cleaned` is a create whose success status the server sent and
+    whose response then stalled -- the status is this run's own answer, so
+    the name it names is this run's Sprite -- and this process deleted and
+    verified it absent before retrying; the final destroy then verifies
+    the name only, deleting nothing, because nothing of this run's can
+    land after a create the server had already finished (#934). Another review of
+    the same commit uses the same name, which is why a bare `unknown`
+    never deletes: a 5xx, a server that never sent a byte, or a dead
+    connection does not show the server ever made the Sprite, nor that the
+    Sprite is this process's. `refused` is a 4xx answer (nothing was made,
+    or the name is someone else's)."""
 
     outcome: CreateOutcome = "not started"
 
@@ -455,6 +511,13 @@ class _Run:
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
     setup: SetupSpec | None = None
+    # The baked toolchain archive (issue #819, D95): present and matching,
+    # the runner provisions from it and never opens egress at all; None
+    # falls back to the setup spec, today's path.
+    toolchain: ToolchainArchive | None = None
+    # The guest path the extract lands at; a test's local runner points it
+    # somewhere writable, the live default is the fixed root.
+    toolchain_root: str = TOOLCHAIN_ROOT
     # The interpreters the lifecycle's own resolution probes, when the
     # caller names them (the eval run's staged interpreter, D98); None
     # probes the image's trusted shapes.
@@ -637,12 +700,13 @@ class _Destroyer:
         Any other trigger destroys again even after the watchdog did,
         because a create in flight when the watchdog fired can settle
         after it; for the same reason the watchdog never clears the ledger
-        entry. No trigger deletes unless this process's create settled:
-        with the create refused or never started nothing was made here, so
-        the result is NOT_CREATED; with its outcome unknown the Sprite may
-        be another review's, so the entry stays for a `sweep --force-live`
-        the operator runs and the result is DESTROY_UNVERIFIED. A telemetry write
-        failure must not stop cleanup, so cleanup is redone untraced and
+        entry. No trigger deletes unless this process's create settled or
+        was cleaned: with the create refused or never started nothing was
+        made here, so the result is NOT_CREATED; with its outcome unknown
+        the Sprite may be another review's, so the entry stays for a
+        `sweep --force-live` the operator runs and the result is
+        DESTROY_UNVERIFIED. A telemetry write failure must not stop
+        cleanup, so cleanup is redone untraced and
         the error re-raised, carrying the cleanup result as a note.
 
         Cleanup has `CLEANUP_BUDGET_S` from the first destroy: a destroy
@@ -679,7 +743,22 @@ class _Destroyer:
     def _destroy(self, telemetry: Telemetry, trigger: Trigger) -> CleanupStatus:
         if trigger == "watchdog":
             telemetry.record("watchdog", "fired", {"runner": self._name})
-        if self._create.outcome != "settled":
+        outcome = self._create.outcome
+        if outcome == "cleaned":
+            # The success-stall create had already completed server-side
+            # when its cleanup deleted it, so nothing of this run's can
+            # land later: the final check is verification only. A name
+            # present now did not come from this run -- a sibling review's
+            # landing between the cleanup and this check is the sweep's
+            # call to delete, not this run's (#934 fix round 2).
+            if self._budget_left() <= 0:
+                return self._budget_spent(
+                    telemetry, trigger, "before the existence check"
+                )
+            return self._outcome(
+                telemetry, trigger, self._verified_status(telemetry, trigger)
+            )
+        if outcome != "settled":
             return self._without_delete(telemetry, trigger)
         for n in (1, 2):
             if self._budget_left() <= 0:
@@ -807,6 +886,8 @@ def _disposable(
     create_gate: threading.Semaphore | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
 ) -> RunnerReport:
     """Run `body` on a fresh, policy-verified Sprite; always destroy it."""
     deadline = Deadline(clock, deadline_s)
@@ -814,6 +895,7 @@ def _disposable(
         api, name, deadline, telemetry, first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     destroyer = _Destroyer(api, ledger, name, telemetry, run.create, clock)
@@ -903,6 +985,8 @@ def run_session(
     create_gate: threading.Semaphore | None = None,
     setup: SetupSpec | None = None,
     python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
 ) -> RunnerReport:
     """`body` on a fresh disposable runner with the same lifecycle as a
     review: recorded in the ledger, provisioned deny-all and verified,
@@ -913,13 +997,17 @@ def run_session(
     A `setup` spec (issue #819, D95) runs the repo's declared setup
     commands with egress still allowed, before the deny-all flip and
     before anything of the review -- the body included -- executes; every
-    exec after the flip runs under verified deny-all."""
+    exec after the flip runs under verified deny-all. A `toolchain`
+    archive, when given instead, replaces that phase: the baked toolchain
+    is uploaded and extracted on the fresh runner, which never needs
+    egress at all, and the flip follows the extract."""
     return _disposable(
         api, ledger, lambda run: body(Session(run)), name=name,
         deadline_s=deadline_s, clock=clock,
         telemetry=telemetry or Telemetry(clock), first_frame_s=first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
     )  # fmt: skip
 
 
@@ -1258,8 +1346,11 @@ def _stdin_roundtrip(run: _Run) -> str:
 # 68.2 KB of anything between about 67,000 and 400,000 bytes; the
 # 2026-11-30 Stage 1 parity run's setup upload): one payload inside that
 # window and one well above it, so this class fails in the probe and not
-# in a paid run.
-UPLOAD_CHECK_BYTES = (75_200, 200_000)
+# in a paid run -- and, since #929 saw a persistent short chunk 22
+# (1,372,696 of 1,408,000 bytes) on the 3-8 MB tree and history-bundle
+# sizes the earlier probe never sent, payloads at those sizes too. The
+# chunking is `_upload`'s, at `UPLOAD_CHUNK_BYTES` per exec.
+UPLOAD_CHECK_BYTES = (75_200, 200_000, 3 * 1024 * 1024, 8 * 1024 * 1024)
 UPLOAD_CHECK_PATH = "/tmp/atlas-upload-check"
 
 
@@ -1283,8 +1374,85 @@ def _upload_check(run: _Run) -> str:
             )
         except BoundaryError as exc:
             return f"FAILED uploading {size} bytes: {exc}"
-    sizes = " and ".join(str(size) for size in UPLOAD_CHECK_BYTES)
+    names = [str(size) for size in UPLOAD_CHECK_BYTES]
+    sizes = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     return f"ok: uploaded {sizes} bytes"
+
+
+def _control_waits(retries: int) -> tuple[float, ...]:
+    """`retries` short waits, doubling from `CONTROL_RETRY_BASE_S` and
+    capped at `CONTROL_RETRY_MAX_S`: the schedule shared by
+    `_create_attempts` (a create whose success answer stalled, #934) and
+    `_control_retries` (`_provision`'s deny-all flip, policy read-back and
+    memory limit) -- with the default three, at most 3.5s of waiting
+    between attempts, against the 429 schedule's minutes."""
+    return tuple(
+        min(CONTROL_RETRY_BASE_S * 2**i, CONTROL_RETRY_MAX_S)
+        for i in range(max(retries, 0))
+    )
+
+
+def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T]) -> T:
+    """One control-plane call with the verdict-loss schedule (#934): a
+    stalled response, a 5xx, a dead connection -- and a 429, which is a
+    rate refusal, not a verdict on the request -- is retried on
+    `_control_waits`, honoring the server's Retry-After; a 4xx refusal or
+    a 404 is final, the same definitive answers the create path never
+    retries, and so is every other `BoundaryError` that delivered an
+    answer (`_is_verdict_loss`) -- including a stall whose status line
+    already refused the request. The runner's deadline bounds the loop,
+    checked before and after every wait. Exhaustion re-raises the last error, and the
+    caller's own check after this returns is what stays fail-closed: an
+    egress flip whose read-back never confirmed deny-all raises, and no
+    lens runs."""
+    t = run.telemetry
+    waits = _control_waits(CONTROL_RETRIES)
+    attempt = 0
+    while True:
+        try:
+            return call()
+        except RateLimitedError as exc:
+            if attempt >= len(waits):
+                raise
+            error: BoundaryError = exc
+            delay = _wait_s(exc.retry_after, waits[attempt])
+        except (RefusedError, NotFoundError):
+            raise
+        except BoundaryError as exc:
+            if attempt >= len(waits) or not _is_verdict_loss(exc):
+                raise
+            error = exc
+            delay = _wait_s(None, waits[attempt])
+        t.record(
+            stage, "retried",
+            {
+                "step": step,
+                "attempt": attempt + 1,
+                "wait_s": round(delay, 1),
+                **failure_evidence(error),
+            },
+            status=ERROR, error=str(error),
+        )  # fmt: skip
+        run.deadline.check(f"{step} retry")
+        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{step} retry")
+        attempt += 1
+
+
+def _is_verdict_loss(exc: BoundaryError) -> bool:
+    """Whether this failure lost the call's answer rather than delivering
+    one: a streamed response that stopped arriving, a socket timeout, or
+    the plain boundary error a 5xx, a dead connection or an unreadable
+    body arrives as -- the shapes worth a retry. A stall whose status line
+    already refused the request -- a 4xx other than a 429, whose Retry-After
+    rides in the headers the stall did deliver -- delivered its verdict in
+    that status, and retrying would only replay the refusal. Every other
+    `BoundaryError` subclass -- an oversized response, a refused key --
+    is an answer of its own too."""
+    if isinstance(exc, StreamTimeoutError):
+        status = exc.response_status
+        return not (status is not None and 400 <= status < 500 and status != 429)
+    return isinstance(exc, TransportTimeoutError) or type(exc) is BoundaryError
 
 
 def _create_waits(retries: int) -> tuple[float, ...]:
@@ -1341,14 +1509,25 @@ def _create_with_backoff(run: _Run) -> None:
 
 
 def _create_attempts(run: _Run) -> None:
-    """The create itself, with the 429 waits. `unknown` is set only while a
+    """The create itself, with the 429 waits and, since #934, the
+    success-stall's own short schedule. `unknown` is set only while a
     create call is actually in flight or its outcome is genuinely unclear:
     the call's own 429 says nothing was made, so the outcome goes back to
     `not started` for the wait, and a deadline that fires during it leaves
-    cleanup nothing to guess about."""
+    cleanup nothing to guess about. The one verdict loss the loop cleans
+    up after is a response that stopped arriving after the server had
+    already answered success: that status line is this run's own answer,
+    so the name it names is this run's Sprite, and it is deleted and
+    verified absent before the retry or the give-up. Every other ending --
+    a 5xx, a server that never sent a byte, a connection that died
+    mid-exchange -- keeps the outcome `unknown` and stops: nothing in it
+    says the server acted on this create, and a sibling review of the same
+    commit may hold the name."""
     api, name, t = run.api, run.name, run.telemetry
     waits = _create_waits(run.create_retries)
+    stall_waits = _control_waits(CONTROL_RETRIES)
     waits_done = 0
+    stalls_done = 0
     while True:
         try:
             run.create.outcome = "unknown"
@@ -1361,7 +1540,7 @@ def _create_attempts(run: _Run) -> None:
             if waits_done >= len(waits):
                 t.record(
                     "create", "gave up",
-                    {"attempts": waits_done + 1},
+                    {"attempts": waits_done + 1, **failure_evidence(exc)},
                     status=ERROR, error=str(exc),
                 )  # fmt: skip
                 raise
@@ -1374,12 +1553,115 @@ def _create_attempts(run: _Run) -> None:
                     "retry_after_s": (
                         None if exc.retry_after is None else round(exc.retry_after, 1)
                     ),
+                    **failure_evidence(exc),
                 },
             )  # fmt: skip
             run.deadline.check("create retry")
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
             run.deadline.check("create retry")
             waits_done += 1
+        except (RefusedError, NotFoundError):
+            # A 4xx answer -- a refusal or a 404 -- is definitive in the
+            # other direction: the server answered and did not act, so
+            # there is nothing of this create to clean up and nothing to
+            # wait out. The winner of a shared name is exactly the 409
+            # case, and the loser must never touch its Sprite.
+            raise
+        except StreamTimeoutError as exc:
+            # The one verdict loss that carries the server's own answer:
+            # the status line arrived and the body never did. A success
+            # status names this create's own Sprite -- a name another
+            # review of the commit holds is refused with a 4xx, which
+            # completes instead of stalling -- so only that shape is
+            # cleaned and retried; every other stall keeps the outcome
+            # `unknown` for the sweep.
+            if not _answered_success(exc) or not _delete_unsettled_create(run):
+                raise
+            if stalls_done >= len(stall_waits):
+                t.record(
+                    "create", "gave up",
+                    {"attempts": stalls_done + 1, **failure_evidence(exc)},
+                    status=ERROR, error=str(exc),
+                )  # fmt: skip
+                raise
+            delay = _wait_s(None, stall_waits[stalls_done])
+            t.record(
+                "create", "stall retry",
+                {
+                    "attempt": stalls_done + 1,
+                    "wait_s": round(delay, 1),
+                    **failure_evidence(exc),
+                },
+            )  # fmt: skip
+            run.deadline.check("create retry")
+            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+            run.deadline.check("create retry")
+            stalls_done += 1
+        except BoundaryError:
+            # A 5xx, a dead connection, an unreadable answer: nothing here
+            # says the server acted on this create, and a sibling review
+            # of the same commit may hold the name live, so the delete
+            # stays with the sweep (#934 fix round 1).
+            raise
+
+
+def _answered_success(exc: StreamTimeoutError) -> bool:
+    """Whether the stalled response's own status line says the server
+    answered this create with success. The status travels on this run's
+    connection, so a 2xx there is this run's Sprite made; a name a sibling
+    review holds is refused with a 4xx, which completes instead of
+    stalling, and a server that sent no status at all shows nothing about
+    whose create the name would belong to."""
+    status = exc.response_status
+    return status is not None and 200 <= status < 300
+
+
+def _delete_unsettled_create(run: _Run) -> bool:
+    """Delete the runner name after a create whose success answer the
+    server sent and whose response then stalled: the Sprite was made -- the
+    2026-12-01 probe leaked exactly that (`cqa-rev-*` sitting until a
+    `sweep --force-live`) -- and the success status is this run's own
+    answer, so the delete is this run's own. The delete is sent whatever
+    the name's current state -- a 404 is the answer where nothing was made
+    -- and the existence check after it is the verdict: True, and the
+    create's outcome `cleaned`, only when the name is verified absent, so
+    a retry starts from an empty name and a give-up leaves nothing behind.
+    False leaves the outcome `unknown`, and the caller stops: retrying a
+    create over a name nothing verified can only end in the refusal that
+    reads like another review's Sprite, and the ledger entry stays for the
+    sweep."""
+    api, name, t = run.api, run.name, run.telemetry
+    try:
+        t.span(
+            "create", "failed-create cleanup",
+            lambda: _delete_tolerating_absent(api, name),
+            after=lambda result: {"result": result},
+        )  # fmt: skip
+        present = t.span("create", "cleanup verify", lambda: api.exists(name))
+    except BoundaryError as cleanup_exc:
+        t.record(
+            "create", "failed-create cleanup failed",
+            status=ERROR, error=str(cleanup_exc),
+        )  # fmt: skip
+        return False
+    if present:
+        t.record(
+            "create", "failed-create cleanup failed",
+            status=ERROR, error="the name is still present after its delete",
+        )  # fmt: skip
+        return False
+    run.create.outcome = "cleaned"
+    return True
+
+
+def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
+    """The delete a cleanup wants on an absent name is the 404: it says
+    nothing was there to leak."""
+    try:
+        api.delete(name)
+    except NotFoundError:
+        return "already absent"
+    return "deleted"
 
 
 def _provision(run: _Run) -> None:
@@ -1396,7 +1678,16 @@ def _provision(run: _Run) -> None:
         ) from exc
     run.create.outcome = "settled"
     spec = run.setup if run.setup is not None and run.setup.commands else None
-    if spec is not None:
+    if run.toolchain is not None:
+        # The baked toolchain (issue #819, D95's archive stand-in) is
+        # uploaded and extracted before the flip: the upload rides the
+        # exec-stdin path and the extract is a local tar, so the runner
+        # never needs egress at all. The archive is default-branch-derived
+        # content -- the spec's own trust level -- and nothing of the PR
+        # exists yet; the flip below is what ends provisioning, and
+        # nothing of the review runs before it.
+        _toolchain_phase(run)
+    elif spec is not None:
         # The setup phase (issue #819, D95) runs while egress is still
         # whatever the fresh image's default is, so `pip install` can
         # reach its indexes; every setup exec is still before any PR
@@ -1406,21 +1697,201 @@ def _provision(run: _Run) -> None:
     run.deadline.check("network policy")
     t.span(
         "egress", "set deny-all",
-        lambda: api.set_network_policy(name, DENY_ALL), {"rules": len(DENY_ALL)},
+        lambda: _control_retries(
+            run, "egress", "set deny-all",
+            lambda: api.set_network_policy(name, DENY_ALL),
+        ),
+        {"rules": len(DENY_ALL)},
     )  # fmt: skip
     t.span(
         "egress", "read back",
-        lambda: _require_deny_all(api.get_network_policy(name)),
+        lambda: _require_deny_all(
+            _control_retries(
+                run, "egress", "read back",
+                lambda: api.get_network_policy(name),
+            )
+        ),
         after=lambda _: {"deny_all": True},
     )  # fmt: skip
     run.deadline.check("resource policy")
     t.span(
         "resources", "memory limit",
-        lambda: api.set_memory_limit(name, MEMORY_LIMIT_MB),
+        lambda: _control_retries(
+            run, "resources", "memory limit",
+            lambda: api.set_memory_limit(name, MEMORY_LIMIT_MB),
+        ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
-    if spec is not None:
+    if run.toolchain is not None or spec is not None:
         _egress_proof(run)
+
+
+def toolchain_python(root: str = TOOLCHAIN_ROOT) -> str:
+    """The interpreter the baked toolchain's extract lands at the root of:
+    the venv the bake created carries its own `bin/python3`, and the
+    staging probe asks about this path as a literal candidate, so the
+    toolchain's pytest is the one the execution tools find."""
+    return f"{root}/bin/python3"
+
+
+def toolchain_extract_script(
+    archive: str,
+    root: str,
+    recorded_base: str,
+    limits: UnpackLimits = TOOLCHAIN_UNPACK,
+) -> str:
+    """The extract the runner runs before the flip (issue #819, D95's
+    archive stand-in): the archive unpacked into the toolchain root within
+    `limits` (`guest_unpack`), then three verdict lines -- the extract tag
+    the controller requires, the guest's own answer for the interpreter
+    the payload's `bin/python3` resolves through, and the guest's
+    resolution of the manifest's recorded base interpreter. The controller
+    cannot resolve the guest's symlinks from the host, so the recorded
+    path is resolved in the guest too: the archive is taken when both
+    resolve to the same executable, which accepts a manifest that named
+    its base by a path that is itself a symlink (`/usr/bin/python3` for a
+    bake whose base is `/usr/bin/python3.12`) without opening the door to
+    a different interpreter. The base answer is the resolved path only
+    when it is an existing executable, `absent` otherwise: GNU `readlink
+    -f` succeeds when only the path's last component is missing, printing
+    the link's own target string, so a guest that lacks the baked base
+    interpreter would otherwise answer with exactly the manifest's record
+    and pass the check vacuously. The verdict lines run only after the
+    unpack and its own echo succeeded, inside the same `&&` chain -- a
+    refused or failed unpack keeps its nonzero exit and the refusal tag
+    `unpack_refusal` reads, instead of the script's last echo making the
+    whole thing exit 0 with `base:absent` and the typed reason lost. An
+    extract that stops short of printing its lines is a failure, never a
+    half-installed review."""
+    python = shlex.quote(toolchain_python(root))
+    recorded = shlex.quote(recorded_base)
+    base_query = (
+        "resolved=$(readlink -f "
+        f"{python} 2>/dev/null); "
+        "recorded_resolved=$(readlink -f "
+        f"{recorded} 2>/dev/null); "
+        'if [ -n "$resolved" ] && [ -x "$resolved" ]; then '
+        f'echo "{TOOLCHAIN_TAG}-base:$resolved"; '
+        f'echo "{TOOLCHAIN_TAG}-recorded:$recorded_resolved"; '
+        f'else echo "{TOOLCHAIN_TAG}-base:absent"; fi'
+    )
+    return (
+        f"{unpack_script(archive, root, '--strip-components=1', limits)}"
+        f" && echo {TOOLCHAIN_TAG}:extracted"
+        f" && {{ {base_query}; }}"
+    )
+
+
+def _toolchain_phase(run: _Run) -> None:
+    """The baked toolchain archive, uploaded and extracted before the
+    deny-all flip (issue #819, D95's archive stand-in). The runner
+    re-holds the archive to the boundary's own standards before anything
+    runs, uploads it over the chunked exec-stdin path, and requires the
+    extract's verdict; any refusal fails the run closed -- a half-installed
+    toolchain is not a review to continue, and a failed run destroys the
+    runner before anything of the review could execute."""
+    toolchain = run.toolchain
+    assert toolchain is not None
+    refused = refused_toolchain_archive(toolchain.data)
+    if refused is not None:
+        raise BoundaryError(refused)
+    run.telemetry.record(
+        "toolchain",
+        "baked archive",
+        {"identity": toolchain.identity, "bytes": len(toolchain.data)},
+    )
+    run.deadline.check("toolchain upload")
+    archive_path = toolchain_archive_path(run.name)
+    _upload(run, toolchain.data, archive_path, "toolchain archive upload")
+    run.deadline.check("toolchain extract")
+    code, text = _exec(
+        run,
+        _Exec(
+            "toolchain",
+            "toolchain extract",
+            toolchain_extract_script(
+                archive_path, run.toolchain_root, toolchain.base_interpreter
+            ),
+            budget_s=TOOLCHAIN_BUDGET_S,
+        ),
+    )  # fmt: skip
+    base = _confirm_toolchain_extract(code, text)
+    if base != toolchain.base_interpreter and base != _recorded_resolution(text):
+        run.telemetry.record(
+            "toolchain",
+            "base interpreter mismatch",
+            {
+                "baked_against": toolchain.base_interpreter,
+                "guest_answered": base or "absent",
+            },
+            status=ERROR,
+            error=(
+                f"the baked toolchain's base interpreter does not match this "
+                f"guest: baked against {toolchain.base_interpreter}, the "
+                f"guest answered {base or 'absent'!r}"
+            ),
+        )  # fmt: skip
+        spec = run.setup
+        if spec is None or not spec.commands:
+            raise BoundaryError(
+                "the baked toolchain's base interpreter does not match this "
+                f"guest (baked against {toolchain.base_interpreter}, the "
+                f"guest answered {base or 'absent'!r}), and the reviewed "
+                "repo declares no setup phase to fall back to"
+            )
+        # The mismatch is a mismatched archive, the same legitimate state a
+        # stale one is: the declared setup phase runs while egress is still
+        # available, and the flip that follows gates the review as always.
+        _setup_phase(run)
+
+
+def _toolchain_base_answer(text: str) -> str | None:
+    """The guest's own answer for what the payload's `bin/python3`
+    resolves to, or None when the extract printed no answer."""
+    found = re.findall(rf"^{TOOLCHAIN_TAG}-base:(.*)$", text, re.MULTILINE)
+    return found[-1] if found else None
+
+
+def _recorded_resolution(text: str) -> str | None:
+    """The guest's resolution of the manifest's recorded base path, or
+    None when the guest could not resolve it -- a missing path, or one
+    whose all-but-last components do not exist. The comparison accepts
+    the archive when the payload's python and the recorded base resolve
+    to the same executable; a resolution the guest cannot produce takes
+    the mismatch path."""
+    found = re.findall(rf"^{TOOLCHAIN_TAG}-recorded:(.*)$", text, re.MULTILINE)
+    return found[-1] if found and found[-1] else None
+
+
+def _confirm_toolchain_extract(code: int | None, text: str) -> str:
+    """The extract's verdict, read the way the source unpack's is: the
+    runner's own refusal tag names a limit, a timeout or an unreadable
+    archive; any other nonzero exit is a failure; and an exit 0 that
+    printed no verdict is one too -- the tag is what says the extract
+    completed. Returns the guest's base-interpreter answer the caller
+    holds against the manifest's record; an extract that names none is
+    itself the failure -- a promised archive whose interpreter contract
+    cannot be read is not one to continue on."""
+    refused = unpack_refusal(text, TOOLCHAIN_UNPACK) if code != 0 else None
+    if refused is not None:
+        raise BoundaryError(f"toolchain extract failed (exit {code}): {refused}")
+    if code != 0:
+        raise BoundaryError(
+            f"toolchain extract failed (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    if f"{TOOLCHAIN_TAG}:extracted" not in text:
+        raise BoundaryError(
+            f"toolchain extract gave no verdict (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    base = _toolchain_base_answer(text)
+    if base is None:
+        raise BoundaryError(
+            f"toolchain extract named no base interpreter (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return base
 
 
 def _require_deny_all(policy: Json) -> None:

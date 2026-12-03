@@ -2,15 +2,16 @@
 # tests/test_review_template_sync.py
 """REVIEW.md at the repo root is this repo's own dogfood copy of
 templates/REVIEW.md (the template the suite ships for consumers). The two
-are held equal except for the three machine-setting lines (#778, round-1
-review M1; issue #819, D95 and its setup-spec update): the template ships each line commented out
+are held equal except for the machine-setting lines (#778, round-1
+review M1; issue #819, D95 and its setup-spec update; D105's
+review_skip_events line): the template ships each line commented out
 inside a fenced code block — inert for its parser and the unsupported scan
 (both anchor the key at the line start, and a `#`-prefixed line matches
 neither; the fence is safe only because the line inside it carries that
 comment), and kept out of markdownlint's single-H1 rule's sight by the
 fence — while the root copy carries the live values this repo decided on
-(D91's `review_ceiling_usd: 25`, and D95's `review_setup_commands:`
-and its `review_setup_files:` companion).
+(D91's `review_ceiling_usd: 25`, D95's `review_setup_commands:`
+and its `review_setup_files:` companion, and D105's `review_skip_events:`).
 Everything else is still compared byte-for-byte, so the dogfood-drift
 protection that motivated this test (issue #134, Improvements) survives the
 relaxation."""
@@ -56,6 +57,13 @@ _SETUP_LINES_RUN = re.compile(
     r"(?:^[ \t]*#?[ \t]*review_setup_(?:commands|files):.*$\n?)+",
     re.MULTILINE,
 )
+# The fourth allowed difference (D105): the service's admission skip
+# line, live in the root copy, commented out inside its own fenced
+# example in the template — the same shape as the other three.
+_SKIP_EVENTS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_skip_events:.*$", re.MULTILINE)
+_SKIP_EVENTS_EXAMPLE_BLOCK = re.compile(
+    r"^```[^\n]*\n#[^\n]*review_skip_events:[^\n]*\n```$", re.MULTILINE
+)
 _NORMALIZED = "<configured line>"
 
 
@@ -66,6 +74,8 @@ def _read(rel: str) -> str:
 def _normalized(text: str) -> str:
     text = _CEILING_LINE.sub(_NORMALIZED, _CEILING_EXAMPLE_BLOCK.sub(_NORMALIZED, text))
     text = _SETUP_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
+    text = _SKIP_EVENTS_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
+    text = _SKIP_EVENTS_LINE.sub(_NORMALIZED, text)
     return _SETUP_LINES_RUN.sub(_NORMALIZED, text)
 
 
@@ -73,11 +83,13 @@ def test_review_md_matches_template():
     assert _normalized(_read("REVIEW.md")) == _normalized(
         _read("templates/REVIEW.md")
     ), (
-        "REVIEW.md has drifted from templates/REVIEW.md outside the three "
+        "REVIEW.md has drifted from templates/REVIEW.md outside the four "
         "allowed differences (the per-review ceiling line, the "
-        "setup-commands line and the setup-files line: live in the root "
+        "setup-commands line, the setup-files line and the "
+        "review-skip-events line: live in the root "
         "copy, commented out in the template — round-1 review of #778, "
-        "M1; issue #819, D95 and its setup-spec update). "
+        "M1; issue #819, D95 and its setup-spec update; D105's skip "
+        "line). "
         "Re-sync the two."
     )
 
@@ -104,3 +116,12 @@ def test_each_copy_carries_exactly_one_setup_files_line():
     both copies."""
     for rel in ("REVIEW.md", "templates/REVIEW.md"):
         assert len(_FILES_LINE.findall(_read(rel))) == 1, rel
+
+
+def test_each_copy_carries_exactly_one_skip_events_line():
+    """The same pin for the service's admission skip line (D105): a
+    dropped or duplicated line in either copy fails here, so the live
+    root setting — this repo's own automatic-reviews-off decision — and
+    the template's inert example both stay pinned."""
+    for rel in ("REVIEW.md", "templates/REVIEW.md"):
+        assert len(_SKIP_EVENTS_LINE.findall(_read(rel))) == 1, rel
