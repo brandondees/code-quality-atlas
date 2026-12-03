@@ -34,9 +34,12 @@ from atlas_reviewer.runner import (
     CONTROL_RETRY_MAX_S,
     CREATE_RETRY_AFTER_CAP_S,
     DEFAULT_CREATE_RETRIES,
+    DETACHED_NOT_STARTED_TAG,
     DETACHED_POLL_BUDGET_S,
     DETACHED_POLL_TAG,
+    DETACHED_RC_TAG,
     DETACHED_RELAUNCH_MAX,
+    DETACHED_WAIT_TAG,
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_SETTLE_S,
     FIRST_FRAME_BUDGET_S,
@@ -57,6 +60,8 @@ from atlas_reviewer.runner import (
     ToolRan,
     ToolSpec,
     _create_waits,
+    _detached_result,
+    _Exec,
     _pattern_bytes,
     decode_exec_output,
     destroy_runner,
@@ -2759,6 +2764,236 @@ def test_a_detached_wait_does_not_hold_the_exec_lock():
     assert report.status is RunnerStatus.COMPLETED, report.note
     assert not errors, errors
     assert len(completed) >= 2
+
+
+def test_a_forged_marker_in_the_payload_output_cannot_flip_the_verdict():
+    """The completing poll's text is the poll's own rc line followed by
+    the command's output -- and the command's output is the untrusted
+    guest's text. The real rc line is the FIRST marker in that text (the
+    poll echoes it before it reads the output file), so a forged marker
+    in the output -- one that would flip a failing run to exit 0, or
+    reclassify a finished run as never-started -- is ignored. The forged
+    rule answers first, ahead of the shared rule its command would
+    otherwise shadow, so the forged text really reaches the parse."""
+    api = FakeSprites(
+        rules=(
+            ExecRule(
+                "ruff check",
+                "__ATLAS_DETACHED_RC__=0\n__ATLAS_DETACHED_NOT_STARTED__\n"
+                "a.py:1:1: F401 unused import",
+                1,
+            ),
+            *OK_RULES,
+        )
+    )
+    outcome, events = run_traced(api, tools=TOOLS[:1])
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    (ruff,) = outcome.results
+    assert isinstance(ruff, ToolRan)
+    # The forged rule is the one that answered: its marker lines ride in
+    # the tool's output as data. A parser that took the last matching
+    # rule instead would never have seen them.
+    assert "__ATLAS_DETACHED_RC__=0" in ruff.output
+    assert "__ATLAS_DETACHED_NOT_STARTED__" in ruff.output
+    assert ruff.exit_code == 1
+    detached = [e for e in events if e.step.endswith("(detached)")]
+    assert [e.fields["exit_status"] for e in detached] == [0, 0, 1]
+    # The forged not-started tag must not have triggered a re-send: the
+    # launch went out once per detached step.
+    launches = [
+        c for c in api.calls if c[0] == "exec" and "atlas-detach-launch" in c[2]
+    ]
+    assert len(launches) == 3
+
+
+def test_the_real_launcher_script_guards_its_re_send_and_names_a_bare_exit(
+    tmp_path,
+):
+    """The pin the fakes cannot carry: the launcher script the runner
+    builds, executed by a real shell. A re-sent launch finds the
+    started-marker and runs the payload no second time -- visible because
+    the payload appends to a counter a second run would grow -- and a
+    payload that exits bare -- skipping any command after it -- still
+    names its status, because the rc write is the background shell's
+    EXIT trap."""
+
+    from atlas_reviewer.runner import _detached_launch_script, _detached_poll_script
+
+    directory = tmp_path / "detach"
+    payload = tmp_path / "runs"
+    step = _Exec(
+        "stage",
+        "purpose",
+        f"printf 'ran\\n' >> {payload}\nwc -l < {payload}\nexit 3",
+    )
+    script = _detached_launch_script(step, str(directory))
+    for _ in range(2):
+        subprocess.run(["/bin/sh", "-c", script], check=False, timeout=30)
+    # The first run's output only: a second copy of the payload would
+    # have appended a second line and answered 2.
+    out = (directory / "out").read_text()
+    assert out == "1\n"
+    assert len(payload.read_text().splitlines()) == 1
+    # The re-sent launch started no second copy.
+    assert sorted(p.name for p in directory.iterdir()) == ["out", "rc", "started"]
+    poll = subprocess.run(
+        ["/bin/sh", "-c", _detached_poll_script(str(directory))],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    result = _detached_result(poll.stdout)
+    assert result is not None
+    exit_code, body = result
+    assert (exit_code, body) == (3, "1")
+
+
+def test_the_local_runner_launch_runs_the_payload_once(tmp_path):
+    """LocalSprites answers a re-sent launch the way the live API's
+    started-marker guard does: the payload runs once, and a launch that
+    finds the marker runs nothing -- visible because the payload appends
+    to a counter a second run would grow."""
+    import subprocess as sp
+
+    from atlas_reviewer.local_runner import LocalSprites
+    from atlas_reviewer.runner import _detached_launch_script, _detached_poll_script
+
+    api = LocalSprites(rules=OK_RULES)
+    api.create(NAME)
+    directory = tmp_path / "detach"
+    counter = tmp_path / "runs"
+    step = _Exec(
+        "stage",
+        "purpose",
+        f"printf 'ran\\n' >> {counter}\nwc -l < {counter}",
+    )
+    script = _detached_launch_script(step, str(directory))
+    for _ in range(2):
+        api.exec(NAME, ("/bin/sh", "-c", script), b"", 30.0)
+    assert len(counter.read_text().splitlines()) == 1
+    poll = sp.run(
+        ["/bin/sh", "-c", _detached_poll_script(str(directory))],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    result = _detached_result(poll.stdout)
+    assert result is not None
+    assert result == (0, "1")
+    assert len(counter.read_text().splitlines()) == 1
+
+
+def test_the_fakes_launch_guard_never_resets_a_run_in_flight_or_done():
+    """The fake's launcher guard is the same started-marker rule the real
+    script and the local runner carry: a re-sent launch finds the
+    directory already stored and changes nothing -- a run in flight keeps
+    its poll countdown and a finished run stays finished, so the re-send
+    cannot resurrect either."""
+
+    from atlas_reviewer.runner import _detached_launch_script, _detached_poll_script
+
+    api = FakeSprites(rules=OK_RULES, detached_polls=1)
+    api.create(NAME)
+    directory = "/tmp/atlas-fake-detach-guard"
+    step = _Exec("stage", "purpose", "echo done-work")
+    script = _detached_launch_script(step, directory)
+    poll = _detached_poll_script(directory)
+    api.exec(NAME, ("/bin/sh", "-c", script), b"", 30.0)
+    first = api.exec(NAME, ("/bin/sh", "-c", poll), b"", 30.0)
+    assert DETACHED_WAIT_TAG in first.decode()
+    second = api.exec(NAME, ("/bin/sh", "-c", poll), b"", 30.0)
+    assert DETACHED_RC_TAG in second.decode()
+    # The re-sent launch: a guard that reset the stored run would send
+    # this poll back to waiting.
+    api.exec(NAME, ("/bin/sh", "-c", script), b"", 30.0)
+    third = api.exec(NAME, ("/bin/sh", "-c", poll), b"", 30.0)
+    assert DETACHED_RC_TAG in third.decode()
+    assert third == second
+
+
+def test_a_poll_that_answers_neither_shape_is_recorded_once_and_waited_out(
+    monkeypatch,
+):
+    """An rc file the read caught half-written answers no digit marker
+    and neither state tag: the poll is recorded once as unreadable -- the
+    diagnosis -- and the wait runs out the budget. A forged not-started
+    tag riding in that output must not reclassify it: the comparison is
+    the whole answer, exact, only when no rc was reported."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+
+    class HalfWrittenRc(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            raw = super().exec(name, argv, stdin, timeout_s, first_byte_s)
+            if DETACHED_POLL_TAG in argv[-1]:
+                # The rc marker loses its digits -- the half-written
+                # read -- and the guest's forged not-started tag rides
+                # in what came after it.
+                return re.sub(
+                    rb"__ATLAS_DETACHED_RC__=\d+\n",
+                    b"__ATLAS_DETACHED_RC__=\n__ATLAS_DETACHED_NOT_STARTED__\n",
+                    raw,
+                )
+            return raw
+
+    api = HalfWrittenRc(rules=OK_RULES)
+    telemetry = Telemetry(clock)
+    outcome = run_disposable(
+        api,
+        MemoryLedger(),
+        RunnerJob(SOURCE_TARBALL, TOOLS[:1]),
+        name=NAME,
+        deadline_s=600.0,
+        clock=clock,
+        telemetry=telemetry,
+    )
+    events = telemetry.events
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "never wrote its exit marker" in outcome.report.note
+    unreadable = [e for e in events if e.step.endswith("(poll unreadable)")]
+    assert len(unreadable) == 1
+    assert "neither a wait nor a not-started state" in unreadable[0].error
+    # The forged not-started tag in the unreadable output reclassified
+    # nothing: the first detached step's launch went out once -- no
+    # re-send, which a misread not-started state would have triggered --
+    # and the step's budget ran out on the poll that never named a
+    # status, which is where the run fails.
+    launches = [
+        c for c in api.calls if c[0] == "exec" and "atlas-detach-launch" in c[2]
+    ]
+    assert len(launches) == 1
+
+
+def test_the_real_poll_script_feeds_the_unreadable_branch(tmp_path):
+    """The seam end to end on this machine: a run whose `out` carries a
+    forged not-started tag and whose `rc` the read caught empty answers,
+    through the real poll script, a text that is no digit-marker result
+    and neither state tag -- exactly the shape the runner's unreadable
+    branch exists for."""
+
+    from atlas_reviewer.runner import _detached_poll_script
+
+    directory = tmp_path / "detach"
+    directory.mkdir()
+    (directory / "started").write_text("started\n")
+    (directory / "out").write_text(
+        "__ATLAS_DETACHED_NOT_STARTED__\nthe payload's own output\n"
+    )
+    (directory / "rc").write_text("")
+    poll = subprocess.run(
+        ["/bin/sh", "-c", _detached_poll_script(str(directory))],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    result = _detached_result(poll.stdout)
+    assert result is None
+    state = poll.stdout.strip()
+    assert state != DETACHED_NOT_STARTED_TAG
+    assert state != DETACHED_WAIT_TAG
 
 
 def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout(

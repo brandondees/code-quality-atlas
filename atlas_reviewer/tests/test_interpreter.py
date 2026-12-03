@@ -12,7 +12,7 @@ import pytest
 
 from atlas_reviewer.domain import CleanupStatus, RunnerStatus
 from atlas_reviewer.fakes import (
-    _PAYLOAD_RE,
+    PAYLOAD_RE,
     PYENV_PYTHON,
     ExecRule,
     FakeSprites,
@@ -200,7 +200,7 @@ def test_python_tools_run_the_absolute_interpreter_isolated_never_a_shim():
     payloads = [
         m.group(1)
         for script in scripts(api)
-        if (m := _PAYLOAD_RE.search(script)) is not None
+        if (m := PAYLOAD_RE.search(script)) is not None
         and m.group(1).startswith("cd /work &&")
     ]
     assert payloads == [

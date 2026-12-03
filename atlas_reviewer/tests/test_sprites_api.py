@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
-from atlas_reviewer.fakes import _PAYLOAD_RE
+from atlas_reviewer.fakes import PAYLOAD_RE
 from atlas_reviewer.http import StreamWindow, UrllibStreamingTransport
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -393,7 +393,7 @@ class _SpritesServer:
         self.streams.append((method, url, dict(headers), body, window))
         script = [v for k, v in parse_qsl(urlsplit(url).query) if k == "cmd"][-1]
         if DETACHED_LAUNCH_TAG in script:
-            payload = _PAYLOAD_RE.search(script)
+            payload = PAYLOAD_RE.search(script)
             inner = payload.group(1) if payload else ""
             self.detached_answer = (
                 "atlas-probe:present:python3:/usr/bin/python3:/usr/bin/python3.13\n"

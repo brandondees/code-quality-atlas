@@ -29,7 +29,7 @@ import threading
 from pathlib import Path
 from typing import Self
 
-from atlas_reviewer.fakes import _DETACH_LAUNCH_RE, _PAYLOAD_RE, FakeSprites
+from atlas_reviewer.fakes import DETACH_LAUNCH_RE, PAYLOAD_RE, FakeSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.runner import (
     DENY_ALL,
@@ -79,7 +79,7 @@ class LocalSprites(FakeSprites):
         self._note_policy(name)
         self.argv_seen.append(tuple(argv))
         self.timeouts_seen.append(timeout_s)
-        launch = _DETACH_LAUNCH_RE.search(script)
+        launch = DETACH_LAUNCH_RE.search(script)
         if launch is not None:
             return self._run_detached_launch(launch.group(1), script)
         try:
@@ -108,8 +108,13 @@ class LocalSprites(FakeSprites):
         """The launch answered as the live API's is: at once, with
         nothing. The payload it carries is run here to its own
         completion -- output to the directory's `out`, exit status to
-        `rc` -- so the polls that follow read a finished run."""
-        payload = _PAYLOAD_RE.search(script)
+        `rc` -- so the polls that follow read a finished run. The
+        started-marker is the guard the real script carries: a re-sent
+        launch finds the marker and runs nothing, so a second copy of
+        the payload cannot start here either."""
+        if (Path(directory) / "started").exists():
+            return b"\x01" + f"{START_MARKER}\n{EXIT_MARKER}0\n".encode()
+        payload = PAYLOAD_RE.search(script)
         command = payload.group(1) if payload is not None else ":"
         try:
             os.makedirs(directory, exist_ok=True)

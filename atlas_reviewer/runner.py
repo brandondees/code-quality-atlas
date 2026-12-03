@@ -2248,16 +2248,25 @@ def _detached_launch_script(step: _Exec, directory: str) -> str:
     answered after the server ran it is indistinguishable from one that
     answered before -- cannot start a second copy of the command. The
     background group's own streams are closed off, so nothing of it
-    holds the exec channel open past the launcher's exit."""
+    holds the exec channel open past the launcher's exit.
+
+    The exit status is written by an EXIT trap inside the background
+    shell, not by a command after the payload: a payload whose top level
+    executes a bare `exit` would otherwise leave the background shell
+    before the write and never name its status -- the polls would wait
+    out the budget on a command that finished. A `SIGKILL` still skips
+    the trap; that is the never-marker case, which fails closed."""
     return (
         f"# {DETACHED_LAUNCH_TAG} {directory}\n"
         f"mkdir -p {shlex.quote(directory)}\n"
         f"if [ -f {directory}/started ]; then :\n"
         "else\n"
         f"  echo started > {directory}/started\n"
-        f"  {{ {{ {DETACHED_PAYLOAD_BEGIN}\n{step.script}\n"
+        f'  {{ trap \'s=$?; printf "%s\\n" "$s" > '
+        f"{directory}/rc' EXIT\n"
+        f"  {{ {DETACHED_PAYLOAD_BEGIN}\n{step.script}\n"
         f"{DETACHED_PAYLOAD_END}\n"
-        f"}} > {directory}/out 2>&1; echo $? > {directory}/rc; }} "
+        f"}} > {directory}/out 2>&1; }} "
         "</dev/null >/dev/null 2>&1 &\n"
         "fi\n"
     )
@@ -2284,12 +2293,20 @@ def _detached_result(text: str) -> tuple[int, str] | None:
     """The exit status and output of a finished detached run, read from
     the completing poll's answer; None while it is still waiting. The
     poll's own wrapper exit is not the command's -- the command wrote
-    its own to the rc file, and that is the one returned."""
+    its own to the rc file, and that is the one returned.
+
+    The poll's own rc line is the **first** `DETACHED_RC_TAG` in its
+    output -- the poll echoes it before `cat` reads the output file, so
+    nothing of the command's own output can precede it, and a forged
+    marker in that output (the untrusted guest's text) arrives after the
+    real one and is ignored. A marker with no digits -- an rc file the
+    read caught half-written -- is not a result either: the poll's state
+    falls through to the caller's tag checks and fails closed there."""
     hits = list(re.finditer(re.escape(DETACHED_RC_TAG) + r"(\d+)", text))
     if not hits:
         return None
-    code = int(hits[-1].group(1))
-    _, body = parse_exit(text[hits[-1].end() :])
+    code = int(hits[0].group(1))
+    _, body = parse_exit(text[hits[0].end() :])
     return code, body.strip("\n")
 
 
@@ -2322,6 +2339,7 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
     _exec(run, launch)
     started = run.deadline.clock.monotonic()
     relaunches = 0
+    unknown_noted = False
     polls = 0
     while True:
         run.deadline.check(f"{step.purpose} (wait)")
@@ -2348,17 +2366,40 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
             quiet=True,
         )
         _code, text = _exec(run, poll)
-        if DETACHED_NOT_STARTED_TAG in text:
-            relaunches += 1
-            if relaunches > DETACHED_RELAUNCH_MAX:
-                raise BoundaryError(
-                    f"{step.stage} stage, {step.purpose}: the detached "
-                    "launch never started; re-sends exhausted"
-                )
-            _exec(run, launch)
-            continue
+        # The state decision is ordered against a forged marker: the rc
+        # result (the poll's own first tag, before any of the command's
+        # output) decides first, and only a poll that reported no rc at
+        # all is compared against the wait/not-started tags -- which its
+        # script prints alone, with the output file unread. A guest's
+        # forged tag inside its own output therefore cannot reclassify a
+        # finished run, and a poll whose answer is none of the three
+        # shapes fails closed rather than looping.
         result = _detached_result(text)
         if result is None:
+            state = text.strip()
+            if state == DETACHED_NOT_STARTED_TAG:
+                relaunches += 1
+                if relaunches > DETACHED_RELAUNCH_MAX:
+                    raise BoundaryError(
+                        f"{step.stage} stage, {step.purpose}: the detached "
+                        "launch never started; re-sends exhausted"
+                    )
+                _exec(run, launch)
+                continue
+            if state != DETACHED_WAIT_TAG and not unknown_noted:
+                # A poll that answers nothing usable -- an rc file caught
+                # half-written, say -- is recorded once and waited out:
+                # the budget is the bound on a writer that never names
+                # its status, and the record is the diagnosis.
+                unknown_noted = True
+                run.telemetry.record(
+                    "exec",
+                    f"{step.purpose} (poll unreadable)",
+                    {},
+                    status=ERROR,
+                    error=f"the poll answered neither a wait nor a "
+                    f"not-started state: {guest_text(text, GUEST_TAIL_CHARS)!r}",
+                )  # fmt: skip
             polls += 1
             # Still running: wait out this poll's interval -- short at
             # first, so a command that finishes quickly is read on the

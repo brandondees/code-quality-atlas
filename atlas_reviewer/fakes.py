@@ -64,10 +64,12 @@ _RECEIVED_RE = re.compile(r"if \[ -e (\S+) \]; then wc -c < \1; else echo 0; fi\
 # A detached run's launcher (`_detached_launch_script`): the tag comment
 # names the run's directory; the payload between the markers is the
 # script the background copy will run, answered by the same `_answer`
-# the in-band execs get. The poll's tag names the same directory.
-_DETACH_LAUNCH_RE = re.compile(rf"# {re.escape('atlas-detach-launch')} (\S+)")
-_DETACH_POLL_RE = re.compile(rf"# {re.escape('atlas-detach-poll')} (\S+)")
-_PAYLOAD_RE = re.compile(r"# atlas-payload-begin\n(.*)\n# atlas-payload-end", re.DOTALL)
+# the in-band execs get. The poll's tag names the same directory. These
+# are public because the local runner parses the same scripts the fake
+# answers.
+DETACH_LAUNCH_RE = re.compile(rf"# {re.escape('atlas-detach-launch')} (\S+)")
+DETACH_POLL_RE = re.compile(rf"# {re.escape('atlas-detach-poll')} (\S+)")
+PAYLOAD_RE = re.compile(r"# atlas-payload-begin\n(.*)\n# atlas-payload-end", re.DOTALL)
 PYENV_PYTHON = f"{PYENV_VERSIONS}/3.13.7/bin/python3"
 
 
@@ -249,15 +251,15 @@ class FakeSprites:
         upload = _UPLOAD_RE.search(script)
         received_check = _RECEIVED_RE.search(script)
         read_back = _WC_READ_RE.search(script)
-        launch = _DETACH_LAUNCH_RE.search(script)
-        poll = _DETACH_POLL_RE.search(script)
+        launch = DETACH_LAUNCH_RE.search(script)
+        poll = DETACH_POLL_RE.search(script)
         if launch is not None:
             # The launcher is guarded by its started-marker, modeled by
             # the directory's presence: a re-sent launch never resets a
             # run that is in flight or done.
             directory = launch.group(1)
             if directory not in sprite.detached:
-                payload = _PAYLOAD_RE.search(script)
+                payload = PAYLOAD_RE.search(script)
                 sprite.detached[directory] = (
                     payload.group(1) if payload is not None else "",
                     self.detached_polls,
