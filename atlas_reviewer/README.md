@@ -1156,6 +1156,18 @@ setup-provisioned tools' own bin directory on PATH, so a repo whose
 setup spec installs its linters resolves them the way CI's environment
 does.
 
+Each command is scoped to what is under review where the tool's own CLI
+takes the file list: a command whose whole-tree form ends in the tree
+path (`ruff check .`, `ruff format --check .`) is rewritten to the pull
+request's changed files of the types the tool covers, a tool with no
+changed file of those types is named as not run for lack of one, and
+every other command — its scope set by the repo's config or by the
+directories the workflow names — runs exactly as written. Each command's
+line in the evidence block and the coverage lines says which it was, and
+a tree run's output lines shaped `path:line:` whose path the diff
+touches are marked, so a hit on the change reads differently from the
+tree's pre-existing noise.
+
 The pass runs once per review: the first lens to reach it runs it on its
 own runner and the others read the same outcome. Every lens gets the
 results as one fenced `tool-evidence` block grouped by family — each

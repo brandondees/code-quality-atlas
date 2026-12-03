@@ -3948,7 +3948,8 @@ def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     text = _grounding_evidence(bridge, job(), FakeClock())
     assert "tool-evidence" in text
     assert "lint:" in text
-    assert "ruff check . -- exit 1" in text
+    assert "ruff check calc.py config/keys.py -- exit 1" in text
+    assert "(ran over the changed files)" in text
     assert "F401 unused" in text
 
 
@@ -3970,7 +3971,7 @@ def test_the_grounding_pass_runs_once_per_review():
     second = _grounding_evidence(_grounding_bridge([]), job(), FakeClock(), share, 60)
     assert runs == [1]
     assert first == second
-    assert "ruff check . -- exit 1" in second
+    assert "ruff check calc.py config/keys.py -- exit 1" in second
 
 
 def test_the_grounding_pre_pass_reaches_a_non_sweep_lens_first_turn(tmp_path):
@@ -3986,7 +3987,10 @@ def test_the_grounding_pre_pass_reaches_a_non_sweep_lens_first_turn(tmp_path):
             review_deadline=600, review_started=0,
         )  # fmt: skip
     assert runs == [1]
-    assert "ruff check . -- exit 1" in model.requests[0].messages[0].text
+    assert (
+        "ruff check calc.py config/keys.py -- exit 1"
+        in model.requests[0].messages[0].text
+    )
 
 
 def test_a_pull_request_body_finding_verifies_and_reaches_the_draft(tmp_path):
