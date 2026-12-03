@@ -633,7 +633,9 @@ def parse_collection(code: int | None, text: str) -> tuple[bool, str]:
     return False, guest_text(base64.b64decode(tail).decode("utf-8", "replace"), 512)
 
 
-def stage_copy_steps(root: str, git: str, scratch: str, head: str) -> tuple[str, ...]:
+def stage_copy_steps(
+    root: str, git: str, scratch: str, head: str, slot: str = ""
+) -> tuple[str, ...]:
     """Builds one fresh disposable copy of the HEAD tree from the bare
     repository's own objects (D80 round 1): `read-tree <head-commit>`
     rebuilds a scratch index from the recorded HEAD commit and
@@ -647,17 +649,24 @@ def stage_copy_steps(root: str, git: str, scratch: str, head: str) -> tuple[str,
     removes any index file a previous call left behind, so `read-tree`
     always builds the index anew; the commit is named by its recorded id,
     not by the `HEAD` symref the staging repository leaves at its unborn
-    default branch."""
+    default branch. The scratch root and the index file live under
+    `slot`-suffixed names (`/scratch<slot>`, `index-stage<slot>`): two
+    copies built at once -- a retry started while the attempt it retries
+    still runs in the guest -- must not share paths, or one attempt's
+    staging can race the other's and a half-written copy reads as a
+    verdict. The default slot is the one shared shape every single-exec
+    caller has always used."""
     g = _git_cmd(git, root)
-    index = f"GIT_INDEX_FILE={quote(root)}/index-stage"
+    scratch_root = f"{root}/{SCRATCH_DIR}{slot}"
+    index = f"GIT_INDEX_FILE={quote(root)}/index-stage{slot}"
     # The bare repository refuses index operations; naming the bridge root
     # as the invocation's work tree satisfies the check, and nothing is
     # written there -- `read-tree` touches only the index, and
     # `checkout-index` writes to the `--prefix` directory.
     work_tree = f"--work-tree={quote(root)}"
     return (
-        f"rm -rf {quote(f'{root}/{SCRATCH_DIR}')} {quote(root)}/index-stage",
-        f"mkdir -p {quote(f'{root}/{SCRATCH_DIR}')}",
+        f"rm -rf {quote(scratch_root)} {quote(root)}/index-stage{slot}",
+        f"mkdir -p {quote(scratch_root)}",
         f"{index} {g} {work_tree} read-tree {quote(head)}",
         f"{index} {g} {work_tree} checkout-index -a -f --prefix={quote(scratch)}/",
         # The copy is the PR's own writable space: its tests and the

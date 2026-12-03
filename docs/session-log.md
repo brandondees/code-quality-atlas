@@ -635,3 +635,58 @@ The change is one appended section and no new verdict. A pure module (`ci_citati
 Under Brandon's parity rule the issue's item 4 (a hygiene-checklist item beside "Claims vs. evidence" in the cluster-6 research, with the regenerate and vendor refresh and its example and eval cases) stays out: the CC hygiene lens has no such checklist item today, it would change a shared lens for every consumer, and CC catches the citation by looking it up live, which the section reproduces. The slice touches no lens source, no generated file and no mirror, and drift passes unchanged. Offline only, on the committed fixtures: the acceptance test builds the block from `atlas_reviewer/fixtures/pr661` and finds `61273b4f` and run 43429340358 named and the head and base citations unlisted; the unit cases pin the empty, skip, held-run, incomplete and cut-named behaviors, each naming the mutant that kills it. The live effect is the owner's post-merge measurement (the #961 re-run against the frozen key and the #661 re-run watched for 661-m1). Recorded as D113, renumbered after the queue's open PRs took D108-D112.
 
 The stack's round-1 review found the extraction reading a backticked run id ("run `43429340358`") as a commit and listing ordinary decimal numbers -- a date, a byte count, a job id inside a runs URL -- as non-lineage commits, and an advisory on the SHA pattern's case handling. The fix reads the backticked form as a run, never reads an all-digit token as a SHA, and matches SHAs case-insensitively (normalized for the matching, reported as written); each reproduction was pinned as a failing test before the fix.
+
+## 2026-12-03 — the mutant sweep runs one exec per chunk (#958, unblocked by the Sprites stack)
+
+With the Sprites stack merged, the sweep's exec runs launched-and-polled: no
+request carries the sweep anymore, so the transport stall the live runs
+recorded — the exec's stream ending without its exit marker while the
+controller waited out its whole budget — cannot recur, and a fake whose exec
+goes silent after the baseline bytes confirms the new shape. What remained of
+the issue was the loss shape, reproduced on main before this change: the
+one-exec sweep's exception propagated out of `bridge.sweep`, so one group's
+silent exec lost every verdict in the plan and the plan's whole wall with it.
+
+The fix is the issue's chunking alternative: the sweep now runs the group's
+baseline as one exec and each mutant as its own, each bounded at its own floor
+(the scoped run's `timeout`, the copy's staging slack, the edit's clock, the
+exec's framing), so a dead or hanging exec costs its mutant one named
+inconclusive verdict — never the group's other mutants, never the rest of the
+plan. A failed chunk is retried once (the issue's retry): the chunk scripts are
+stateless, so the retry re-stages its own fresh copy and re-applies the
+mutation deterministically; a second failure names the mutant, and the other
+mutants' chunks still run. The inactivity-timeout shape was not taken: these
+scripts are quiet by design (a run's tag prints only when the run ends), so an
+output-growth window short enough to bound a hang would have to exceed one
+run's own wall to avoid killing healthy sweeps — a bound the chunk budget
+delivers without teaching the new poll machinery to watch the command's output
+file. A failed baseline chunk is retried once too, and after a second failure
+the group is inconclusive named, with the wall left for the groups that can
+still produce evidence. The per-chunk floors sum a little above the old
+per-group formula — each exec carries its own framing slack — still bounded by
+the pass's wall budget. The chunked scripts and parsers are pinned in
+`test_bridge_runs.py`, each #958 pin failing on the reverted shape; recorded as
+D114.
+
+## 2026-12-03 — the sweep chunks' fix round (the attempts cannot collide; the endings are named apart)
+
+The review round on the chunked sweep found the retry able to start while the
+attempt it retries still runs in the guest — the budget's expiry raises to the
+controller, it does not stop the detached command — with both attempts staging
+one shared scratch root and index, where a half-written copy could read as the
+retry's verdict. Each attempt now builds its copy under its own
+attempt-suffixed scratch root and index (`stage_copy_steps`' `slot`), each
+attempt's verdict is read only from that attempt's own exec answer, and the
+residue is named in D114: the hung attempt keeps consuming the guest until its
+own `timeout -k` bounds end it — no guest-side kill, and no inactivity timeout,
+is added here.
+
+The chunk endings are also named apart, on the grounding pass's own failure-note
+convention: an exec that raised twice carries the last error's text, a reply
+that named no tag says so, and a retry the remaining wall could not fit says
+that — with a pin for the wall re-check (a first attempt that fails with too
+little wall left starts no second exec) and the failed-baseline gate's
+bridge-level pin restored (a failing baseline runs no mutant's chunk at all).
+Each new guard's mutant was run and died on its pin: the shared-path shape, the
+disabled wall re-check, the removed baseline gate, and the dropped error text
+each fail their own test. Recorded as D114's update.

@@ -63,6 +63,7 @@ from atlas_reviewer.bridge_staging import (
     GIT_OPTIONS,
     PYTEST_CANDIDATES,
     SCRATCH_DIR,
+    SCRATCH_WORK,
     SourceTrees,
     Staged,
     as_nobody,
@@ -2217,6 +2218,18 @@ SWEEP_RUN_BOUND_S = 180
 SWEEP_BUDGET_S = 5.0 * SWEEP_RUN_BOUND_S
 SWEEP_TAG = "atlas-sweep"
 _BASELINE_TAG = "atlas-baseline"
+# One sweep chunk's wall (the #958 slice): the sweep runs one exec per
+# chunk -- the group's baseline, then one per mutant -- so an exec whose
+# stream dies or whose command hangs costs its chunk, never the group's
+# other mutants and never the rest of the plan, and each chunk's budget
+# is bounded at its own floor instead of the whole group's. The run
+# slack is the copy build a chunk stages before its run; the exec slack
+# is the chunk's own framing; a mutant's chunk adds the edit's clock.
+SWEEP_CHUNK_SLACK_S = 30
+SWEEP_BASELINE_CHUNK_BUDGET_S = (
+    SWEEP_RUN_BOUND_S + KILL_AFTER_S + SWEEP_CHUNK_SLACK_S + EXEC_SLACK_S
+)
+SWEEP_SPEC_CHUNK_BUDGET_S = SWEEP_BASELINE_CHUNK_BUDGET_S + MUTATE_EDIT_TIMEOUT_S
 # The plan's operator ranking: the mutation classes the parity key's
 # mutants are -- a dropped BoolOp operand, a break that should be a
 # continue -- sweep before the comparison flips and the guard negations,
@@ -2373,11 +2386,14 @@ class Bridge:
         not aim a run at them, and a lens must not read their absence as
         "swept clean". Groups whose baseline does not pass report
         inconclusive (the named broken-environment shape), the wall
-        budget bounds the whole pass, and each group's exec budget is
-        clamped to what is left of it: a group the remaining budget
-        cannot even start is inconclusive, named, never an unbounded
-        exec. Every exec runs PR code, so the bridge stays suspect
-        between groups and the next read re-stages."""
+        budget bounds the whole pass, and the pass runs one exec per
+        chunk -- the group's baseline, then one per mutant -- each
+        bounded at its own floor and retried once when its exec fails: an
+        exec whose stream dies or whose command hangs costs its chunk,
+        never the group's other mutants and never the rest of the plan
+        (the #958 stall cost a whole group and the whole plan). Every
+        exec runs PR code, so the bridge stays suspect between chunks and
+        the next read re-stages."""
         key = tuple(specs)
         cached = self._sweep_cache.get(key)
         if cached is not None:
@@ -2418,7 +2434,6 @@ class Bridge:
         budget_s = SWEEP_BUDGET_S if budget_s is None else budget_s
         started = clock.monotonic()
         limits = ToolLimits(16 * 1024, SWEEP_RUN_BOUND_S)
-        floor = SWEEP_RUN_BOUND_S + KILL_AFTER_S + EXEC_SLACK_S
         for group in groups:
             remaining = budget_s - (clock.monotonic() - started)
             if remaining <= 0:
@@ -2433,41 +2448,215 @@ class Bridge:
                 continue
             if self._suspect:
                 self._restage()
-            # PR code runs during the exec, whatever its outcome: the
-            # bridge is suspect from the moment the exec starts, so an
-            # exec that raises -- a lost connection, a timed-out group --
-            # still leaves every later read re-staging instead of serving
-            # what the failed exec's mutants left behind.
+            # PR code runs during every chunk's exec, whatever its
+            # outcome: the bridge is suspect from the moment the first
+            # exec starts, so an exec that raises -- a lost connection, a
+            # spent chunk budget -- still leaves every later read
+            # re-staging instead of serving what the failed chunk's
+            # mutants left behind.
             self._suspect = True
-            budget = min(
-                (1 + len(group.specs)) * (SWEEP_RUN_BOUND_S + KILL_AFTER_S + 30)
-                + len(group.specs) * MUTATE_EDIT_TIMEOUT_S
-                + EXEC_SLACK_S,
-                remaining,
-            )
-            if budget < floor:
+            remaining = budget_s - (clock.monotonic() - started)
+            if remaining < SWEEP_BASELINE_CHUNK_BUDGET_S:
                 out.extend(
                     SweepVerdict(
                         spec,
                         "inconclusive",
                         note=(
                             "the sweep's remaining wall budget could not "
-                            "fit this group's runs"
+                            "fit this group's baseline run"
                         ),
                     )
                     for spec in group.specs
                 )
                 continue
-            _code, text = self.session.exec(
-                "mutant sweep",
-                sweep_script(self.staged, group, limits),
-                stage="bridge",
-                budget_s=budget,
+            baseline, baseline_note = self._sweep_baseline(
+                group, limits, budget_s, started, clock
             )
-            out.extend(parse_sweep(text, group))
+            if baseline is None:
+                out.extend(
+                    SweepVerdict(
+                        spec,
+                        "inconclusive",
+                        note=baseline_note,
+                    )
+                    for spec in group.specs
+                )
+                continue
+            if baseline not in (0, 5):
+                out.extend(
+                    SweepVerdict(
+                        spec,
+                        "inconclusive",
+                        exit=baseline,
+                        note=f"the baseline run did not pass (exit {baseline})",
+                    )
+                    for spec in group.specs
+                )
+                continue
+            for spec in group.specs:
+                remaining = budget_s - (clock.monotonic() - started)
+                if remaining < SWEEP_SPEC_CHUNK_BUDGET_S:
+                    out.append(
+                        SweepVerdict(
+                            spec,
+                            "inconclusive",
+                            note=(
+                                "the sweep's remaining wall budget could not "
+                                "fit this mutant's run"
+                            ),
+                        )
+                    )
+                    continue
+                out.append(
+                    self._sweep_spec(group, spec, limits, budget_s, started, clock)
+                )
         verdicts = tuple(out)
         self._sweep_cache[key] = verdicts
         return verdicts
+
+    def _sweep_baseline(
+        self,
+        group: SweepGroup,
+        limits: ToolLimits,
+        budget_s: float,
+        started: float,
+        clock: Clock,
+    ) -> tuple[int | None, str]:
+        """The group's baseline chunk: one exec, retried once when it
+        fails -- a lost connection or a spent chunk budget is one short
+        retry (the #958 stall's loss shape, bounded to the chunk), never
+        a lost group. The second element names the failure when the exit
+        could not be read: an exec that raised twice carries the last
+        error (the convention the grounding pass's own failure note
+        uses), a reply that named no tag says so, and a retry the wall
+        could not fit says that -- three named shapes, never one silent
+        None. The caller then reports the group inconclusive and runs no
+        mutant against an unknown baseline. The caller has already fitted
+        the first attempt's budget; the retry re-checks the wall before
+        it starts. Each attempt builds its copy under its own
+        attempt-suffixed scratch root and index (`slot`), because the
+        first attempt's detached command can still be running in the
+        guest when the retry starts -- the budget's expiry raises to the
+        controller, it does not stop the command -- and two attempts
+        staging one shared copy can race a half-written tree into a
+        false verdict. The residue is named in D114: the hung attempt
+        keeps consuming the guest until its own `timeout -k` bounds end
+        it; no guest-side kill is added here."""
+        failures: list[str] = []
+        for attempt in (1, 2):
+            if attempt > 1:
+                remaining = budget_s - (clock.monotonic() - started)
+                if remaining < SWEEP_BASELINE_CHUNK_BUDGET_S:
+                    note = "the sweep's remaining wall could not fit this baseline chunk's retry"
+                    if failures:
+                        note = f"{note}: {failures[-1]}"
+                    return None, note
+            try:
+                _code, text = self.session.exec(
+                    "mutant sweep baseline",
+                    sweep_baseline_script(self.staged, group, limits, f"-a{attempt}"),
+                    stage="bridge",
+                    budget_s=SWEEP_BASELINE_CHUNK_BUDGET_S,
+                )
+            except (BoundaryError, StreamTimeoutError) as exc:
+                self._suspect = True
+                failures.append(str(exc))
+                continue
+            baseline = parse_sweep_baseline(text, group)
+            if baseline is not None:
+                return baseline, ""
+            # The exec answered and named no tag: not a failure to retry
+            # on blindly -- but the retry is cheap and the answer may have
+            # been a one-off framing loss, so the second attempt runs.
+            if not failures:
+                failures.append("")
+        note = "the sweep's baseline chunk gave no verdict, so no mutant could be read against it"
+        if any(failures):
+            if all(failures):
+                note = f"the sweep's baseline chunk's exec failed twice: {failures[-1]}"
+            else:
+                note = f"{note} (an attempt also failed: {failures[-1]})"
+        return None, note
+
+    def _sweep_spec(
+        self,
+        group: SweepGroup,
+        spec: SweepSpec,
+        limits: ToolLimits,
+        budget_s: float,
+        started: float,
+        clock: Clock,
+    ) -> SweepVerdict:
+        """One mutant's chunk: one exec, retried once when it fails -- a
+        lost connection or a spent chunk budget is one short retry, and
+        the chunk's own budget is the shorter bound the #958 stall's
+        acceptance asks for -- before the mutant is named inconclusive.
+        A chunk that fails twice costs its mutant, never the group's
+        other mutants: their chunks still run and their verdicts still
+        reach the lenses. The ending is one of three named shapes, never
+        a silent None: an exec that raised twice carries the last error
+        (the convention the grounding pass's own failure note uses), a
+        reply that named no tag says so, and a retry the wall could not
+        fit says that. The caller has already fitted the first attempt's
+        budget; the retry re-checks the wall before it starts. Each
+        attempt builds its copy under its own attempt-suffixed scratch
+        root and index (`slot`), because the first attempt's detached
+        command can still be running in the guest when the retry starts
+        -- the budget's expiry raises to the controller, it does not stop
+        the command -- and two attempts staging one shared copy can race
+        a half-written tree into a false verdict. The residue is named in
+        D114: the hung attempt keeps consuming the guest until its own
+        `timeout -k` bounds end it; no guest-side kill is added here."""
+        failures: list[str] = []
+        for attempt in (1, 2):
+            if attempt > 1:
+                remaining = budget_s - (clock.monotonic() - started)
+                if remaining < SWEEP_SPEC_CHUNK_BUDGET_S:
+                    note = (
+                        "the sweep's remaining wall could not fit this mutant's retry"
+                    )
+                    if failures:
+                        note = f"{note}: {failures[-1]}"
+                    return SweepVerdict(spec, "inconclusive", note=note)
+            try:
+                _code, text = self.session.exec(
+                    "mutant sweep",
+                    sweep_spec_script(self.staged, group, spec, limits, f"-a{attempt}"),
+                    stage="bridge",
+                    budget_s=SWEEP_SPEC_CHUNK_BUDGET_S,
+                )
+            except (BoundaryError, StreamTimeoutError) as exc:
+                self._suspect = True
+                failures.append(str(exc))
+                continue
+            verdict = parse_sweep_spec(text, spec)
+            if verdict is not None:
+                return verdict
+            # The exec answered and named no tag: the retry is cheap and
+            # the answer may have been a one-off framing loss, so the
+            # second attempt runs.
+            if not failures:
+                failures.append("")
+        if any(failures):
+            if all(failures):
+                return SweepVerdict(
+                    spec,
+                    "inconclusive",
+                    note=f"the sweep exec failed twice for this mutant: {failures[-1]}",
+                )
+            return SweepVerdict(
+                spec,
+                "inconclusive",
+                note=(
+                    "the sweep exec gave no verdict for this mutant "
+                    f"(an attempt also failed: {failures[-1]})"
+                ),
+            )
+        return SweepVerdict(
+            spec,
+            "inconclusive",
+            note="the sweep exec gave no verdict for this mutant",
+        )
 
     def grounding_plan(self) -> GroundingPlan:
         """The reviewed repo's declared lint/type/test commands (the
@@ -3993,98 +4182,150 @@ def sweep_groups(
     return tuple(group for _best, group in built)
 
 
-def sweep_script(
+def _sweep_run_line(
     staged: Staged,
     group: SweepGroup,
+    scratch_work: str,
     run_limit: ToolLimits,
+    name: str,
 ) -> str:
-    """One sweep exec (D80's 2026-11-26 update): for the group's module,
-    one baseline run of its importing test files on a fresh copy, then --
-    per mutant spec -- a fresh copy, the fixed mutation script applied in
-    place, and the same scoped run on the mutated tree. Every copy is
-    built from the repository's objects and thrown away after its run, so
-    nothing a mutant's tests write reaches the next mutant or any later
-    call; each run is bounded on its own and each reply is one
-    `atlas-baseline` or `atlas-sweep` tag line, so the controller reads
-    verdicts, never test output it would have to trust."""
-    root = quote(staged.root)
-    scratch = quote(staged.scratch)
+    """The guarded scoped run one sweep chunk executes: the group's
+    importing test files, under the no-root guard, the copy's own file
+    limits and safe-directory environment, the chunk's `timeout` --
+    shared by the baseline and a mutant's chunk, which build the same
+    run around different copies. The callers refuse a staged runner
+    without both interpreters before they build a chunk, and name the
+    copy's own work path (slotted for a retry), which is both the run's
+    working directory and the safe-directory value the copy declares."""
     assert staged.pytest is not None
     assert staged.shim_python is not None
+    scratch = quote(scratch_work)
     flags = " ".join(PYTEST_FLAGS)
     selectors = " ".join(quote(s) for s in group.selectors)
     argv = f"{staged.pytest.quoted} -I -B -m pytest {flags} {selectors}"
     guarded = as_nobody(staged.shim_python, argv)
+    return (
+        f"  ( cd {scratch}; {FILE_LIMIT_CMDS}; "
+        f"{guarded_env_exports(scratch_work)}"
+        "export PYTHONDONTWRITEBYTECODE=1; "
+        f"exec timeout -k {KILL_AFTER_S} {run_limit.timeout_s} {guarded} ) "
+        f"> {name}_out 2> {name}_err"
+    )
 
-    def run_line(name: str) -> str:
-        return (
-            f"  ( cd {scratch}; {FILE_LIMIT_CMDS}; "
-            f"{guarded_env_exports(staged.scratch)}"
-            "export PYTHONDONTWRITEBYTECODE=1; "
-            f"exec timeout -k {KILL_AFTER_S} {run_limit.timeout_s} {guarded} ) "
-            f"> {name}_out 2> {name}_err"
-        )
 
-    def tag(name: str, tag_name: str, index: str) -> str:
-        return (
-            f'  echo "{tag_name}:{index}:$?:'
-            f"$(cat {name}_out {name}_err 2>/dev/null "
-            '| tail -c 200 | base64 -w0)"'
-        )
-
-    lines = [
-        f"cd {root}",
-        f"export {' '.join(GIT_ENV)} PYTHONDONTWRITEBYTECODE=1",
-        *stage_copy_steps(
-            staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
-        ),
-        "stage=$?",
-        'if [ "$stage" = 0 ]; then',
-        run_line("base"),
-        tag("base", _BASELINE_TAG, group.module.replace("/", "%")),
-        "fi",
-        f"rm -rf {root}/{SCRATCH_DIR} base_out base_err",
-    ]
-    for index, spec in enumerate(group.specs):
-        operand = "" if spec.operand is None else f" {spec.operand}"
-        edit = (
-            f"( cd {scratch}; exec timeout -k {KILL_AFTER_S} "
-            f"{MUTATE_EDIT_TIMEOUT_S} "
-            f"{staged.pytest.quoted} -I -c {quote(MUTATION_SCRIPT)} "
-            f"{quote(spec.path)} {spec.line} "
-            f"{quote(spec.operator)}{operand} ) > mut_out 2> mut_err"
-        )
-        lines += [
+def sweep_baseline_script(
+    staged: Staged,
+    group: SweepGroup,
+    run_limit: ToolLimits,
+    slot: str = "",
+) -> str:
+    """One sweep chunk exec: a fresh disposable copy of the head tree and
+    one baseline run of the group's importing test files on it, one
+    `atlas-baseline` tag line, the copy removed again. The mutants'
+    chunks (one exec each, `sweep_spec_script`) read their verdicts
+    against this exit; the chunk is bounded on its own -- the run's
+    `timeout`, the exec's budget -- so an exec whose stream dies or whose
+    command hangs costs its chunk, never the group's other mutants (the
+    #958 loss shape). The copy is built from the repository's objects and
+    thrown away after its run, so nothing the tests write reaches the
+    next chunk or any later call. `slot` suffixes the copy's scratch root
+    and index (`stage_copy_steps`): a retried chunk whose first attempt
+    still runs in the guest builds its copy under its own paths, so the
+    two attempts cannot race one staging against another and read a
+    half-written copy as a verdict; each attempt's answer is its own
+    exec's, read from that attempt's own detached directory."""
+    root = quote(staged.root)
+    scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
+    assert staged.pytest is not None
+    assert staged.shim_python is not None
+    return "\n".join(
+        (
+            f"cd {root}",
+            f"export {' '.join(GIT_ENV)} PYTHONDONTWRITEBYTECODE=1",
             *stage_copy_steps(
-                staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
+                staged.root, staged.git, scratch_work, staged.commits[Rev.HEAD], slot
+            ),
+            "stage=$?",
+            'if [ "$stage" = 0 ]; then',
+            _sweep_run_line(staged, group, scratch_work, run_limit, "base"),
+            (
+                f'  echo "{_BASELINE_TAG}:{group.module.replace("/", "%")}:$?:'
+                "$(cat base_out base_err 2>/dev/null "
+                '| tail -c 200 | base64 -w0)"'
+            ),
+            "fi",
+            f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} base_out base_err",
+        )
+    )
+
+
+def sweep_spec_script(
+    staged: Staged,
+    group: SweepGroup,
+    spec: SweepSpec,
+    run_limit: ToolLimits,
+    slot: str = "",
+) -> str:
+    """One mutant's sweep chunk exec: a fresh disposable copy of the head
+    tree, the fixed mutation script applied to the copy in place, then
+    the scoped run of the group's importing test files on the mutated
+    tree -- one `atlas-sweep:0` tag line, or the edit's own refusal --
+    and the copy removed again. One mutant per exec: a chunk whose exec
+    dies or whose command hangs costs that mutant its bounded wall, never
+    the group's other mutants and never the rest of the plan (the #958
+    stall cost a whole group), and the bridge retries a failed chunk once
+    before it names the mutant inconclusive. Every copy is built from the
+    repository's objects and thrown away after its run, so nothing a
+    mutant's tests write reaches the next chunk or any later call.
+    `slot` suffixes the copy's scratch root and index, for the same
+    attempt-isolation the baseline chunk's docstring names."""
+    root = quote(staged.root)
+    scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
+    scratch = quote(scratch_work)
+    assert staged.pytest is not None
+    assert staged.shim_python is not None
+    operand = "" if spec.operand is None else f" {spec.operand}"
+    edit = (
+        f"( cd {scratch}; exec timeout -k {KILL_AFTER_S} "
+        f"{MUTATE_EDIT_TIMEOUT_S} "
+        f"{staged.pytest.quoted} -I -c {quote(MUTATION_SCRIPT)} "
+        f"{quote(spec.path)} {spec.line} "
+        f"{quote(spec.operator)}{operand} ) > mut_out 2> mut_err"
+    )
+    return "\n".join(
+        (
+            f"cd {root}",
+            f"export {' '.join(GIT_ENV)} PYTHONDONTWRITEBYTECODE=1",
+            *stage_copy_steps(
+                staged.root, staged.git, scratch_work, staged.commits[Rev.HEAD], slot
             ),
             "stage=$?",
             'if [ "$stage" = 0 ]; then',
             f"  {edit}",
             "  case $(head -n 1 mut_out) in",
             '  "no "*)',
-            '    echo "'
-            + SWEEP_TAG
-            + f':{index}:R:-:$(tail -c 200 mut_out | base64 -w0)";;',
+            f'    echo "{SWEEP_TAG}:0:R:-:$(tail -c 200 mut_out | base64 -w0)";;',
             "  esac",
             '  if [ $(head -n 1 mut_out | cut -d" " -f1) = "ok" ]; then',
-            run_line("mut"),
-            tag("mut", SWEEP_TAG, str(index)),
+            _sweep_run_line(staged, group, scratch_work, run_limit, "mut"),
+            (
+                f'  echo "{SWEEP_TAG}:0:$?:'
+                "$(cat mut_out mut_err 2>/dev/null "
+                '| tail -c 200 | base64 -w0)"'
+            ),
             "  fi",
             "fi",
-            f"rm -rf {root}/{SCRATCH_DIR} mut_out mut_err",
-        ]
-    lines.append(f"rm -rf {root}/out err 2>/dev/null")
-    return "\n".join(lines)
+            f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} mut_out mut_err",
+        )
+    )
 
 
-def parse_sweep(text: str, group: SweepGroup) -> tuple[SweepVerdict, ...]:
-    """One sweep exec's reply as verdicts: the group's baseline exit rules
-    the mutants' readings (a baseline that did not pass makes every
-    mutant inconclusive -- the environment or the tests are broken, which
-    is the named gap, not evidence either way), and each mutant's exit
-    maps to survived (0), inconclusive (the wall clock, or no test
-    collected), killed (any other exit), or the edit's own refusal."""
+def parse_sweep_baseline(text: str, group: SweepGroup) -> int | None:
+    """The baseline chunk's exit for its module, from its
+    `atlas-baseline` tag line; None when the exec's answer named no
+    verdict -- the caller retries the chunk, and a second silence leaves
+    the group inconclusive, named, never a mutant read against an
+    unknown baseline."""
     baseline_re = re.compile(
         re.escape(_BASELINE_TAG) + r":([^:]*):(\d+):([A-Za-z0-9+/=]*)$", re.MULTILINE
     )
@@ -4092,81 +4333,64 @@ def parse_sweep(text: str, group: SweepGroup) -> tuple[SweepVerdict, ...]:
         name.replace("%", "/"): int(exit)
         for name, exit, _tail in baseline_re.findall(text)
     }
-    # The run tags carry the exit (the verdict maps from it, against the
-    # group's baseline); the edit's own refusal carries `R:-` instead.
+    return baselines.get(group.module)
+
+
+def parse_sweep_spec(text: str, spec: SweepSpec) -> SweepVerdict | None:
+    """One mutant chunk's reply as its verdict: the mutated run's exit
+    maps to survived (0), inconclusive (the wall clock, or no test
+    collected), killed (any other exit), or the edit's own refusal. None
+    when the exec's answer named no verdict -- the caller retries the
+    chunk, and a second silence is the named inconclusive."""
+    # The run tag carries the exit (the verdict maps from it, against the
+    # baseline exit the group's own chunk reported); the edit's own
+    # refusal carries `R:-` instead.
     sweep_re = re.compile(
         re.escape(SWEEP_TAG) + r":(\d+):(\d+):([A-Za-z0-9+/=]*)$", re.MULTILINE
     )
     refused_re = re.compile(
         re.escape(SWEEP_TAG) + r":(\d+):R:-:([A-Za-z0-9+/=]*)$", re.MULTILINE
     )
-    tagged = {
-        int(index): ("X", exit, tail) for index, exit, tail in sweep_re.findall(text)
-    }
-    for index, tail in refused_re.findall(text):
-        tagged[int(index)] = ("R", "-", tail)
-    verdicts: list[SweepVerdict] = []
-    for index, spec in enumerate(group.specs):
-        found = tagged.get(index)
-        if found is None:
-            verdicts.append(
-                SweepVerdict(
-                    spec,
-                    "inconclusive",
-                    note="the sweep exec gave no verdict for this mutant",
-                )
-            )
-            continue
-        kind, exit, tail = found
-        if kind == "R":
-            reason = "refused"
-            try:
-                reason = (
-                    base64.b64decode(tail).decode("utf-8", errors="replace").strip()
-                )
-            except ValueError:
-                pass
-            verdicts.append(SweepVerdict(spec, "refused", note=reason))
-            continue
-        exit_value = int(exit)
-        baseline = baselines.get(group.module)
-        if baseline is None:
-            verdicts.append(
-                SweepVerdict(
-                    spec, "inconclusive", note="no baseline ran for this group"
-                )
-            )
-            continue
-        if baseline not in (0, 5):
-            verdicts.append(
-                SweepVerdict(
-                    spec,
-                    "inconclusive",
-                    exit=baseline,
-                    note=f"the baseline run did not pass (exit {baseline})",
-                )
-            )
-            continue
-        if exit_value in (_TIMED_OUT, _KILLED):
-            verdicts.append(
-                SweepVerdict(
-                    spec,
-                    "inconclusive",
-                    exit=exit_value,
-                    note="the scoped run hit its wall clock",
-                )
-            )
-        elif exit_value == 5:
-            verdicts.append(
-                SweepVerdict(
-                    spec,
-                    "inconclusive",
-                    exit=exit_value,
-                    note="no test was collected (exit 5)",
-                )
-            )
-        elif exit_value == 0:
-            verdicts.append(SweepVerdict(spec, "survived", exit=exit_value))
-        else:
-            verdicts.append(SweepVerdict(spec, "killed", exit=exit_value))
-    return tuple(verdicts)
+    found = next(
+        (
+            ("R", "-", tail)
+            for index, tail in refused_re.findall(text)
+            if int(index) == 0
+        ),
+        next(
+            (
+                ("X", exit, tail)
+                for index, exit, tail in sweep_re.findall(text)
+                if int(index) == 0
+            ),
+            None,
+        ),
+    )
+    if found is None:
+        return None
+    kind, exit, tail = found
+    if kind == "R":
+        reason = "refused"
+        try:
+            reason = base64.b64decode(tail).decode("utf-8", errors="replace").strip()
+        except ValueError:
+            pass
+        return SweepVerdict(spec, "refused", note=reason)
+    exit_value = int(exit)
+    if exit_value in (_TIMED_OUT, _KILLED):
+        return SweepVerdict(
+            spec,
+            "inconclusive",
+            exit=exit_value,
+            note="the scoped run hit its wall clock",
+        )
+    if exit_value == 5:
+        return SweepVerdict(
+            spec,
+            "inconclusive",
+            exit=exit_value,
+            note="no test was collected (exit 5)",
+        )
+    if exit_value == 0:
+        return SweepVerdict(spec, "survived", exit=exit_value)
+    return SweepVerdict(spec, "killed", exit=exit_value)
