@@ -2912,6 +2912,13 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
         "List every other hit under the finding's siblings",
         "a sweep that ran over only part of the tree reads as partial",
         "not presented as swept clean",
+        # The tool-hit disposition, ported for parity with the grounding
+        # skill's step-4 table and its "check every hit against the diff"
+        # discipline bullet (slice 5).
+        "never a finding on its own authority",
+        "independently agree the flagged code is wrong",
+        "cite the tool and rule id as evidence",
+        "check every hit against the diff before reporting it",
     ):
         assert shared in flat(INSTRUCTIONS)
         assert shared in flat(PREFIX_INSTRUCTIONS)
@@ -3945,9 +3952,11 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
 
 def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     """The grounding pre-pass is the protocol's step 4.3: the repo's own
-    declared tooling runs before any lens, and the hits reach EVERY lens
+    declared tooling runs before any lens, and the hits reach every lens
     as one fenced tool-evidence block -- not only the sweep's two lenses,
-    and not dependent on a lens choosing to call bash."""
+    and not dependent on a lens choosing to call bash. The block is
+    routed: the family's output tail goes to the lens that owns the
+    family, the other lenses read the command and exit only."""
     runs: list[int] = []
     bridge = _grounding_bridge(runs)
     text = _grounding_evidence(bridge, job(), FakeClock())
@@ -3955,7 +3964,12 @@ def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     assert "lint:" in text
     assert "ruff check --force-exclude -- calc.py -- exit 1" in text
     assert "(ran over the changed files)" in text
-    assert "F401 unused" in text
+    # The default job's lens owns types, not lint: exit line, no tail.
+    assert "F401 unused" not in text
+    owner = _grounding_evidence(
+        bridge, replace(job(), lens="checking-idioms-and-consistency"), FakeClock()
+    )
+    assert "F401 unused" in owner
 
 
 def test_the_grounding_evidence_names_a_failed_pass():
@@ -3969,7 +3983,7 @@ def test_the_grounding_evidence_names_a_failed_pass():
 def test_the_grounding_pass_runs_once_per_review():
     """Like the mutant sweep, the grounding pass runs the repo's tooling
     once per review: the first lens's runner executes it and the others
-    read the same evidence block."""
+    read the same outcome, each lens's block rendered from it."""
     runs: list[int] = []
     share = SharedGrounding()
     first = _grounding_evidence(_grounding_bridge(runs), job(), FakeClock(), share, 60)

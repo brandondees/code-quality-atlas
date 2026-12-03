@@ -2,9 +2,9 @@
 """The grounding pre-pass (the protocol's step 4.3, the harness gap
 audit's blocker 4): before any lens judges, the controller runs the
 deterministic tools the reviewed repository already gates its merges on
-and hands every lens the hits as evidence, each command scoped to what
-is under review where the tool's own CLI takes the file list and its
-line in the block saying which it was.
+and hands each lens the hits in the families it owns as evidence, each
+command scoped to what is under review where the tool's own CLI takes
+the file list and its line in the block saying which it was.
 
 The command list is parsed from the target repo's CI workflows (Brandon's
 Nov 26 decision): the `.github/workflows/*.yml`/`*.yaml` files' `run:`
@@ -52,6 +52,23 @@ class Scope(enum.Enum):
 
     CHANGED = "ran over the changed files"
     TREE = "ran over the tree"
+
+
+# The skill's routing table (step 3), reduced to the families this pass
+# runs: each family grounds the lenses whose checklist its hits feed, and
+# a lens the table does not name -- the hygiene lens, or any lens an
+# `eval-run --lenses` list forces -- owns none. Copied from the skill's
+# table; a family or lens mapping the skill does not carry is not added
+# here.
+FAMILY_LENSES: Mapping[str, frozenset[str]] = {
+    "lint": frozenset(
+        {"checking-idioms-and-consistency", "reviewing-naming-and-readability"}
+    ),
+    "type": frozenset(
+        {"tracing-correctness-and-invariants", "hunting-silent-failures"}
+    ),
+    "test": frozenset({"reviewing-test-quality"}),
+}
 
 
 # The run steps the pass executes, at most: each command stages its own
@@ -817,18 +834,22 @@ def _mark_changed(tail: str, changed: frozenset[str] | set[str], cwd: str) -> st
 def grounding_evidence(
     outcome: GroundingOutcome,
     *,
+    lens: str,
     changed: frozenset[str] | set[str],
     nonce: str,
 ) -> str:
-    """The pass's results as one tool-evidence block: the commands grouped
-    by family, each with its exit and the scope it ran over, and, for a
-    command that failed, its captured output tail -- the hits the owning
-    lens confirms, contextualizes or dismisses; for a command that ran
-    clean, the coverage summary its own coverage config printed, when it
-    printed one (the test family's evidence is the repo's own test runner
-    plus its coverage config). A gap is named, never silent: an
-    unparseable workflow, a command the budget never reached, a failed
-    pass, and an empty inventory all say so."""
+    """The pass's results as one tool-evidence block for ONE lens: the
+    lens that owns a family gets that family's output tails -- the
+    skill's per-lens evidence bundle, the hits routed to the lens that
+    owns them (step 3) -- and every other family's results show the
+    command and exit only, with one sentence saying the owners received
+    the output; for a command that ran clean, the coverage summary its
+    own coverage config printed, when it printed one (the test family's
+    evidence is the repo's own test runner plus its coverage config). A
+    gap is named, never silent: an unparseable workflow, a command the
+    budget never reached, a failed pass, and an empty inventory all say
+    so."""
+    owned = {family for family, lenses in FAMILY_LENSES.items() if lens in lenses}
 
     lines = [
         "The controller ran the reviewed repo's declared CI tooling before",
@@ -840,6 +861,12 @@ def grounding_evidence(
         "contextualize or dismiss it; a clean run clears nothing.",
         "",
     ]
+    if owned != set(FAMILIES):
+        lines.append(
+            "The output tails of the families you do not own went to the "
+            "lenses that own them."
+        )
+        lines.append("")
     if outcome.failure:
         lines.append(f"The pass itself failed: {outcome.failure}")
     if (
@@ -855,7 +882,10 @@ def grounding_evidence(
         ran = [r for r in outcome.results if r.command.family == family and r.ran]
         if ran:
             lines.append(f"{family}:")
-            lines.extend(_result_line(result, changed) for result in ran)
+            lines.extend(
+                _result_line(result, changed) if family in owned else _exit_line(result)
+                for result in ran
+            )
     for result in outcome.results:
         if not result.ran:
             lines.append(
@@ -892,11 +922,7 @@ def grounding_evidence(
 
 def _result_line(result: GroundingResult, changed: frozenset[str] | set[str]) -> str:
     assert result.exit is not None
-    state = "clean, " if result.exit == 0 else ""
-    line = (
-        f"- {result.command.command} -- exit {result.exit} "
-        f"({state}{result.command.scope.value})"
-    )
+    line = _exit_line(result)
     if result.exit == 0:
         summary = _coverage_summary(result.tail)
         if not summary:
@@ -994,6 +1020,18 @@ def _coverage_summary(tail: str) -> str:
     if header is None:
         return ""
     return _bounded_table(lines[header : total + 1])
+
+
+def _exit_line(result: GroundingResult) -> str:
+    """The command, its exit and its scope, no output tail: the family's
+    hits go to the lenses that own it (skill step 3), and what another
+    lens sees of the run is the fact it ran and how it ended."""
+    assert result.exit is not None
+    state = "clean, " if result.exit == 0 else ""
+    return (
+        f"- {result.command.command} -- exit {result.exit} "
+        f"({state}{result.command.scope.value})"
+    )
 
 
 def _tail(stdout: str, stderr: str) -> str:

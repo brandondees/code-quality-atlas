@@ -1040,8 +1040,12 @@ or mypy diagnostic, a git log line -- for the finding it supports. A
 finding still cites a line-numbered quote from the file it concerns;
 command output backs it, it does not replace the citation. The controller may also have swept the
 changed conditions before this lens started; its tool-evidence block
-counts the same way. Execution supports a finding you also verified by
-reading, never replaces it, and an inconclusive run is a gap, not
+counts the same way. A tool hit in that block is input, never a finding
+on its own authority: report it only when you independently agree the
+flagged code is wrong, and cite the tool and rule id as evidence -- and
+check every hit against the diff before reporting it. Execution supports
+a finding you also verified by reading, never replaces it, and an
+inconclusive run is a gap, not
 evidence. Hold a falsifiable claim you could not execute as provisional,
 not affirmed. Some claims a review can rest on are about behavior no
 static read of the diff can observe: deploy-time behavior (a migration
@@ -2242,11 +2246,12 @@ class SharedSweep:
 class SharedGrounding:
     """One review's shared grounding pre-pass: the declared CI tooling
     runs once, on the first lens's runner, and every lens reads the same
-    outcome -- the same evidence block appended to each first turn, and
-    one coverage section in the draft. The waiter's wait is bounded by
-    the review's remaining wall; a waiter whose wait expires runs its own
-    pass, and a failed pass is shared as the review's outcome, named in
-    the evidence block, because every lens would fail it the same way."""
+    outcome -- its own evidence block rendered from it, each family's
+    output tail routed to the lens that owns the family, and one coverage
+    section in the draft. The waiter's wait is bounded by the review's
+    remaining wall; a waiter whose wait expires runs its own pass, and a
+    failed pass is shared as the review's outcome, named in the evidence
+    block, because every lens would fail it the same way."""
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entry: _GroundingEntry | None = None
@@ -2308,9 +2313,11 @@ def _grounding_evidence(
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
-    tool-evidence block appended to the first turn, each command scoped
+    tool-evidence block appended to the first turn -- each command scoped
     to the pull request's changed files where the tool's own CLI takes
-    them and its line in the block saying which it ran over. `run_attempt`
+    them and its line in the block saying which it ran over, each
+    family's output tail routed to the lens that owns the family, the
+    other lenses reading the command and exit only. `run_attempt`
     calls this before its wall clock starts, so the pass's bounded run
     never comes out of the lens's own wall; the review's shared memo
     makes it one pass per review, and a failed pass is named in the block
@@ -2351,7 +2358,9 @@ def _grounding_evidence(
         and not outcome.failure
     ):
         return ""
-    return grounding_evidence(outcome, changed=job.changed, nonce=job.nonce)
+    return grounding_evidence(
+        outcome, lens=job.lens, changed=job.changed, nonce=job.nonce
+    )
 
 
 def sweep_lenses(env: Mapping[str, str]) -> frozenset[str]:

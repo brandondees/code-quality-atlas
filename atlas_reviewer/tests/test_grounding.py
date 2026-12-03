@@ -84,7 +84,12 @@ def test_the_plan_runs_at_most_its_command_cap_and_names_the_rest():
         f"ruff check f{i}.py" for i in range(GROUNDING_MAX_COMMANDS, 20)
     ]
     outcome = GroundingOutcome(plan, tuple(GroundingResult(c) for c in plan.commands))
-    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    text = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
+    )
     assert (
         f"Commands past the pass's {GROUNDING_MAX_COMMANDS}-command cap, not run: "
         "ruff check f12.py; ruff check f13.py" in text
@@ -168,7 +173,12 @@ def test_the_evidence_block_routes_the_results_by_family():
             GroundingResult(test, note="the grounding pass's wall budget was spent"),
         ),
     )
-    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    text = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
+    )
     assert "<untrusted-data" in text or "tool-evidence" in text
     assert "lint:" in text
     assert "- ruff check . -- exit 1" in text and "F401 unused import" in text
@@ -378,11 +388,15 @@ def test_a_total_without_its_own_header_prints_no_summary():
 
 def test_the_evidence_block_names_an_empty_inventory_and_a_failed_pass():
     text = grounding_evidence(
-        GroundingOutcome(GroundingPlan((), ()), ()), changed=set(), nonce="f00dfeed"
+        GroundingOutcome(GroundingPlan((), ()), ()),
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
     )
     assert "declare no lint, type or test command" in text
     text = grounding_evidence(
         GroundingOutcome(GroundingPlan((), ()), (), failure="the exec died"),
+        lens="checking-idioms-and-consistency",
         changed=set(),
         nonce="f00dfeed",
     )
@@ -452,7 +466,12 @@ def test_an_over_cap_evidence_block_names_its_cut():
         plan,
         tuple(GroundingResult(c, exit=1, tail=tail) for c in plan.commands),
     )
-    text = grounding_evidence(outcome, changed=set(), nonce="f00dfeed")
+    text = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
+    )
     assert "[... truncated by atlas_reviewer ...]" in text
 
 
@@ -601,7 +620,10 @@ def test_an_all_unreproducible_block_does_not_contradict_itself():
     plan = grounding_plan(contents)
     assert not plan.configured and plan.unreproducible
     text = grounding_evidence(
-        GroundingOutcome(plan, ()), changed=set(), nonce="f00dfeed"
+        GroundingOutcome(plan, ()),
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
     )
     assert "declare no lint, type or test command" not in text
     assert (
@@ -752,6 +774,22 @@ def test_the_module_form_of_a_tabled_tool_scopes():
     assert scoped[0].command.command == "python3 -m ruff check --force-exclude -- a.py"
 
 
+def test_a_segment_that_does_not_tokenize_leaves_its_command_unscoped():
+    """The boundary's fail-open: a command segment the shell's own
+    tokenizer rejects (an unclosed quote the shell would also reject) is
+    never rewritten on a guess -- it runs exactly as the workflow wrote
+    it, a tree run, and the block says so."""
+    contents = {
+        ".github/workflows/ci.yml": (
+            b'jobs:\n  gate:\n    steps:\n      - run: ruff check "oops .\n'
+        )
+    }
+    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
+    assert [(s.command.command, s.command.scope) for s in scoped] == [
+        ('ruff check "oops .', Scope.TREE)
+    ]
+
+
 def test_the_block_says_what_each_command_ran_over():
     """The skill's step 2: 'ran over the tree' is a different fact from
     'ran over the changed files', and only one of them says anything
@@ -772,6 +810,7 @@ def test_the_block_says_what_each_command_ran_over():
     results = scoped_results(plan.commands, {"calc.py"}, run)
     text = grounding_evidence(
         GroundingOutcome(plan, results),
+        lens="checking-idioms-and-consistency",
         changed={"calc.py"},
         nonce="f00dfeed",
     )
@@ -806,6 +845,7 @@ def test_a_tree_runs_output_lines_on_changed_paths_are_marked():
                 GroundingResult(changed_run, exit=1, tail=tail),
             ),
         ),
+        lens="checking-idioms-and-consistency",
         changed={"calc.py"},
         nonce="f00dfeed",
     )
@@ -1027,20 +1067,28 @@ def test_force_exclude_keeps_the_repos_exclusions_authoritative_in_ruff_itself()
     assert forced.returncode == 0
 
 
-def test_a_segment_that_does_not_tokenize_leaves_its_command_unscoped():
-    """The boundary's fail-open: a command segment the shell's own
-    tokenizer rejects (an unclosed quote the shell would also reject) is
-    never rewritten on a guess -- it runs exactly as the workflow wrote
-    it, a tree run, and the block says so."""
-    contents = {
-        ".github/workflows/ci.yml": (
-            b'jobs:\n  gate:\n    steps:\n      - run: ruff check "oops .\n'
-        )
+# ------------------------------------------------- routing to the owners
+
+
+def _routed_outcome():
+    """One outcome whose three families all failed with tails, so every
+    lens's block either carries a family's tail or shows the exit only."""
+    plan = grounding_plan(WORKFLOW)
+
+    tails = {
+        "lint": "calc.py:10:1: F401 unused import\n",
+        "type": "calc.py:20: error: unused type ignore\n",
+        "test": "FAILED tests/test_calc.py::test_total - assert 5 == 4\n",
     }
-    scoped = scope_commands(grounding_plan(contents).commands, {"a.py"})
-    assert [(s.command.command, s.command.scope) for s in scoped] == [
-        ('ruff check "oops .', Scope.TREE)
-    ]
+
+    def run(commands):
+        return tuple(
+            GroundingResult(command, exit=1, tail=tails[command.family])
+            for command in commands
+        )
+
+    results = scoped_results(plan.commands, {"calc.py"}, run)
+    return GroundingOutcome(plan, results)
 
 
 def test_a_fallback_command_that_never_ran_keeps_its_own_not_run_note():
@@ -1271,3 +1319,98 @@ def test_a_home_relative_working_directory_runs_the_command_as_written():
     assert [(s.command.command, s.command.scope, s.note) for s in scoped] == [
         ("cd ~/w && ruff check .", Scope.TREE, "")
     ]
+
+
+def test_the_block_hands_each_family_to_the_lenses_that_own_it():
+    """The skill's step 3: each family's hits go to the lenses that own
+    the family -- the lint family to checking-idioms-and-consistency and
+    reviewing-naming-and-readability, types to
+    tracing-correctness-and-invariants and hunting-silent-failures, tests
+    and coverage to reviewing-test-quality -- and every other lens sees
+    the command and exit only."""
+    outcome = _routed_outcome()
+    lint_owner = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "F401 unused import" in lint_owner
+    assert "unused type ignore" not in lint_owner
+    assert "FAILED tests/test_calc.py" not in lint_owner
+    assert "- mypy -- exit 1 (ran over the tree)" in lint_owner
+    second_lint_owner = grounding_evidence(
+        outcome,
+        lens="reviewing-naming-and-readability",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "F401 unused import" in second_lint_owner
+    type_owner = grounding_evidence(
+        outcome,
+        lens="tracing-correctness-and-invariants",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "unused type ignore" in type_owner
+    assert "F401 unused import" not in type_owner
+    test_owner = grounding_evidence(
+        outcome,
+        lens="reviewing-test-quality",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert "FAILED tests/test_calc.py" in test_owner
+    assert "F401 unused import" not in test_owner
+
+
+def test_a_non_owner_sees_exit_lines_and_the_owners_sentence():
+    """A lens the table does not name -- the hygiene lens, or any lens an
+    `eval-run --lenses` list forces -- is a non-owner: every family's
+    command and exit line, no output tail, and one sentence saying the
+    owners received the output."""
+    outcome = _routed_outcome()
+    text = grounding_evidence(
+        outcome,
+        lens="auditing-documentation-health",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert (
+        "- ruff check --force-exclude calc.py -- exit 1 (ran over the changed files)"
+        in text
+    )
+    assert "- mypy -- exit 1 (ran over the tree)" in text
+    assert "- python3 -m pytest tests/ -q -- exit 1 (ran over the tree)" in text
+    for tail in ("F401 unused import", "unused type ignore", "FAILED tests/"):
+        assert tail not in text
+    assert "went to the lenses that own them" in text
+    # A lens name the table does not carry at all is a non-owner too.
+    forced = grounding_evidence(
+        outcome, lens="made-up-lens", changed={"calc.py"}, nonce="f00dfeed"
+    )
+    assert "went to the lenses that own them" in forced
+    assert "F401 unused import" not in forced
+
+
+def test_the_cap_holds_per_lens_with_a_cut_named():
+    """The per-lens block is capped at the same evidence size, cut from
+    the tail with the repo's own truncation marker, so a lens never reads
+    an uncapped dump however many families it owns."""
+    plan = GroundingPlan(
+        tuple(
+            GroundingCommand("lint", f"ruff check f{i}.py", "ruff", "ci.yml")
+            for i in range(12)
+        )
+    )
+    tail = "E501 line too long " * 60
+    outcome = GroundingOutcome(
+        plan, tuple(GroundingResult(c, exit=1, tail=tail) for c in plan.commands)
+    )
+    text = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
+    )
+    assert "[... truncated by atlas_reviewer ...]" in text
