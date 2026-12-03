@@ -30,6 +30,7 @@ from atlas_reviewer.bridge import (
     SWEEP_BASELINE_CHUNK_BUDGET_S,
     SWEEP_BUDGET_S,
     SWEEP_RUN_BOUND_S,
+    SWEEP_SPEC_CHUNK_BUDGET_S,
     MutantOutcome,
     SessionLimits,
     Status,
@@ -3752,7 +3753,10 @@ def test_the_sweep_group_budget_is_clamped_to_what_is_left(tmp_path):
     assert verdicts
     assert all(v.outcome == "inconclusive" for v in verdicts)
     assert all("could not fit this group's baseline run" in v.note for v in verdicts)
-    assert not any(c[0] == "exec" and "atlas-sweep" in c[2] for c in sprites.calls)
+    assert not any(
+        c[0] == "exec" and ("atlas-sweep" in c[2] or "atlas-baseline" in c[2])
+        for c in sprites.calls
+    )
 
 
 def test_the_sweep_runs_when_the_budget_fits_and_is_memoized(tmp_path):
@@ -3913,9 +3917,161 @@ def test_a_chunk_that_fails_twice_names_its_mutant_and_the_rest_still_run(tmp_pa
     assert len(verdicts) == 3
     lost = next(v for v in verdicts if v.spec.line == 4)
     assert lost.outcome == "inconclusive"
-    assert "gave no verdict" in lost.note
+    assert "failed twice" in lost.note
+    assert "output stopped before the exit marker" in lost.note
     assert all(v.outcome == "survived" for v in verdicts if v.spec.line != 4)
     assert silent.silent_calls == 2  # the silent chunk was retried once
+
+
+def test_the_two_attempts_of_a_chunk_build_under_distinct_paths(tmp_path):
+    """A retry can start while the attempt it retries still runs in the
+    guest -- the budget's expiry raises to the controller, it does not
+    stop the detached command -- so the two attempts must not stage one
+    shared copy: the first attempt's half-written scratch would read as
+    the retry's verdict (a false `killed`). Each attempt's chunk script
+    names its own attempt-suffixed scratch root and index; this pin reads
+    the two attempts' recorded launch scripts and asserts the paths
+    differ -- on the shared-path shape both attempts staged the same
+    paths and this fails."""
+    silent = AlwaysSilentForOneSpecRule()
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
+    results = []
+
+    def body(bridge):
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-attempts",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    launches = [
+        c[2]
+        for c in sprites.calls
+        if c[0] == "exec"
+        and "atlas-detach-launch" in c[2]
+        and "atlas-sweep" in c[2]
+        and "calc.py 4 negate-condition" in c[2]
+    ]
+    assert len(launches) == 2  # both attempts of the failing chunk ran
+    assert "scratch-a1" in launches[0] and "scratch-a2" not in launches[0]
+    assert "scratch-a2" in launches[1] and "scratch-a1" not in launches[1]
+    assert "index-stage-a1" in launches[0] and "index-stage-a2" in launches[1]
+
+
+def test_a_retry_the_wall_cannot_fit_starts_no_second_exec(tmp_path):
+    """The retry re-checks the wall before it starts: a first attempt
+    that fails with too little wall left for another chunk runs no
+    second exec, and the mutant's verdict names that shape -- not a
+    failure attributed to an attempt that never ran."""
+    clock = FakeClock()
+
+    class FailingOnceRule:
+        match = "atlas-sweep"
+        calls = 0
+
+        def handler(self, script, _stdin):
+            self.calls += 1
+            # The failed attempt's wall is gone by the time the controller
+            # regains control: the retry's own re-check must see it.
+            clock.advance(150.0)
+            raise StreamTimeoutError(
+                "exec / mutant sweep: output stopped before the exit marker",
+                received=b"atlas-baseline:calc.py:0:",
+                first_byte=False,
+            )
+
+    rule = FailingOnceRule()
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=rule)
+    results = []
+
+    def body(bridge):
+        results.append(
+            bridge.sweep(
+                bridge.sweep_plan(CALC_SWEEP_DIFF),
+                clock=clock,
+                budget_s=SWEEP_SPEC_CHUNK_BUDGET_S + 100.0,
+            )
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees(SUITE),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-retry-wall",
+        deadline_s=60,
+        clock=clock,
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (verdicts,) = results
+    assert len(verdicts) == 1
+    assert verdicts[0].outcome == "inconclusive"
+    assert "could not fit this mutant's retry" in verdicts[0].note
+    assert "output stopped before the exit marker" in verdicts[0].note
+    spec_launches = [
+        c
+        for c in sprites.calls
+        if c[0] == "exec" and "atlas-detach-launch" in c[2] and "atlas-sweep" in c[2]
+    ]
+    assert len(spec_launches) == 1  # the retry never started
+
+
+def test_a_failed_baseline_runs_no_mutant_and_names_the_group(tmp_path):
+    """The baseline chunk's exit gates the group: a baseline that did not
+    pass makes every mutant inconclusive with that named reason, and no
+    mutant's chunk runs at all -- the one-exec sweep spent its wall
+    running mutants a failed baseline had already doomed."""
+    sprites = _sweep_sprites("atlas-baseline:calc.py:1:\n", "atlas-sweep:0:0:\n")
+    results = []
+
+    def body(bridge):
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-baseline",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (verdicts,) = results
+    assert len(verdicts) == 3
+    assert all(v.outcome == "inconclusive" for v in verdicts)
+    assert all("the baseline run did not pass (exit 1)" in v.note for v in verdicts)
+    launches = [
+        c[2]
+        for c in sprites.calls
+        if c[0] == "exec"
+        and "atlas-detach-launch" in c[2]
+        and ("atlas-baseline" in c[2] or "atlas-sweep" in c[2])
+    ]
+    assert len(launches) == 1  # the baseline chunk alone; no mutant's chunk ran
+    assert "atlas-baseline" in launches[0] and "atlas-sweep" not in launches[0]
 
 
 def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
@@ -4009,7 +4165,7 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
     assert report.status is RunnerStatus.COMPLETED, report.note
     (verdicts,) = results[:1]
     assert all(v.outcome == "inconclusive" for v in verdicts)
-    assert all("gave no verdict" in v.note for v in verdicts)
+    assert all("failed twice" in v.note for v in verdicts)
     assert results[1].status is Status.OK
 
 

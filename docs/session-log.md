@@ -7882,3 +7882,26 @@ per-group formula — each exec carries its own framing slack — still bounded 
 the pass's wall budget. The chunked scripts and parsers are pinned in
 `test_bridge_runs.py`, each #958 pin failing on the reverted shape; recorded as
 D114.
+
+## 2026-12-03 — the sweep chunks' fix round (the attempts cannot collide; the endings are named apart)
+
+The review round on the chunked sweep found the retry able to start while the
+attempt it retries still runs in the guest — the budget's expiry raises to the
+controller, it does not stop the detached command — with both attempts staging
+one shared scratch root and index, where a half-written copy could read as the
+retry's verdict. Each attempt now builds its copy under its own
+attempt-suffixed scratch root and index (`stage_copy_steps`' `slot`), each
+attempt's verdict is read only from that attempt's own exec answer, and the
+residue is named in D114: the hung attempt keeps consuming the guest until its
+own `timeout -k` bounds end it — no guest-side kill, and no inactivity timeout,
+is added here.
+
+The chunk endings are also named apart, on the grounding pass's own failure-note
+convention: an exec that raised twice carries the last error's text, a reply
+that named no tag says so, and a retry the remaining wall could not fit says
+that — with a pin for the wall re-check (a first attempt that fails with too
+little wall left starts no second exec) and the failed-baseline gate's
+bridge-level pin restored (a failing baseline runs no mutant's chunk at all).
+Each new guard's mutant was run and died on its pin: the shared-path shape, the
+disabled wall re-check, the removed baseline gate, and the dropped error text
+each fail their own test. Recorded as D114's update.
