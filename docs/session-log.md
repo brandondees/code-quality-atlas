@@ -7828,8 +7828,9 @@ they stay in memory only, reaching no file the run writes, no draft, no
 trace and no log — a sentinel placed in `reasoning_details` is pinned
 absent from all of them while the replayed request carries it. A
 response without usable `reasoning_details` — a scripted model, or a
-route that returned none — produces exactly the assistant message the
-service always sent. What the offline tests cannot settle is whether
+route that returned none, or one whose array carries non-object
+entries — produces exactly the assistant message the service always
+sent. What the offline tests cannot settle is whether
 every route that accepts `effort` also returns `reasoning_details` when
 `exclude` is not sent; the owner's live re-run of the #961 fixture
 against the frozen key, after merge and outside this repo, is the check

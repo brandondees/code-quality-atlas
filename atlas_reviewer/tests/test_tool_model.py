@@ -276,14 +276,23 @@ def test_a_tool_turns_reasoning_details_are_replayed_on_its_assistant_turn():
 
 @pytest.mark.parametrize(
     "reasoning",
-    [None, [], "a reasoning string", {"text": "not an array"}],
+    [
+        None,
+        [],
+        "a reasoning string",
+        {"text": "not an array"},
+        ["not", "reasoning", "objects"],
+        [{"id": "rs_1"}, "not a dict"],
+    ],
 )
 def test_a_response_without_usable_reasoning_details_replays_todays_message(
     reasoning,
 ):
     """A response without `reasoning_details` -- a scripted model, or a
     route that returned none -- produces exactly today's assistant
-    message: `content` plus `tool_calls`, nothing added."""
+    message: `content` plus `tool_calls`, nothing added. An array that
+    carries anything other than reasoning-detail objects is treated the
+    same way: nothing is replayed."""
     lens, fake = model(tool_response(reasoning=reasoning), reply(completion("done")))
     first = lens.turn(request())
     assert isinstance(first, ToolCalls)

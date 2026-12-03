@@ -83,6 +83,7 @@ from atlas_reviewer.lens_loop import (
     Limits,
     Message,
     ModelTurn,
+    ReasoningDetails,
     ReasoningSetting,
     ResolvedCall,
     ToolCalls,
@@ -740,15 +741,20 @@ def _echo(call_id: str, call: ToolRequest) -> dict[str, Any]:
     }
 
 
-def _replayable(details: object) -> Any:
+def _replayable(details: object) -> ReasoningDetails | None:
     """The response's reasoning as the replay carries it: the raw value,
     unmodified, when the response named a non-empty `reasoning_details`
-    array -- the guide asks tool-loop clients to pass the previous turn's
-    blocks back unmodified and in order -- and None, today's message,
-    when it named none, an empty one, or something else. A reasoning
-    value is billed and returned only when the request did not exclude
-    it; the service's requests never do."""
-    return details if isinstance(details, list) and details else None
+    array of reasoning-detail objects -- the guide asks tool-loop clients
+    to pass the previous turn's blocks back unmodified and in order -- and
+    None, today's message, when it named none, an empty one, a non-array,
+    or an array carrying anything that is not one of those objects. A
+    reasoning value is billed and returned only when the request did not
+    exclude it; the service's requests never do."""
+    if not isinstance(details, list) or not details:
+        return None
+    if not all(isinstance(item, dict) for item in details):
+        return None
+    return details
 
 
 def _turn(
