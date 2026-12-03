@@ -702,6 +702,181 @@ def test_a_memory_limit_loss_is_retried_like_the_other_policy_calls(monkeypatch)
     assert ops(api).count("set_memory_limit") == 2
 
 
+# The idempotent execs -- the availability probe, the interpreter
+# resolution, the egress check, the stdin round-trip, the framing check
+# and the tool version checks -- retry a verdict loss on the same
+# control schedule the policy calls use; a non-idempotent exec (a tool
+# run, a setup command, an unpack, an upload chunk) is attempted once.
+
+
+def _exec_500() -> BoundaryError:
+    return _sprites_500("POST", f"https://api.sprites.dev/v1/sprites/{NAME}/exec")
+
+
+def _exec_count(tools=TOOLS):
+    """The execs one clean run of `tools` makes, so a retry test asserts
+    the delta rather than a count that drifts with the job."""
+    api = FakeSprites(rules=OK_RULES)
+    run(api, tools=tools)
+    return ops(api).count("exec")
+
+
+def test_a_verdict_loss_on_an_idempotent_exec_is_retried_and_the_run_completes(
+    monkeypatch,
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("exec", _exec_500(), 1)(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=60.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("exec") == _exec_count() + 1
+    assert api.live_names() == ()
+    retried = [e for e in telemetry.events if e.step == "retried"]
+    assert len(retried) == 1
+    assert retried[0].phase == "exec"
+    assert retried[0].fields["attempt"] == 1
+    assert retried[0].fields["http_status"] == 500
+    assert retried[0].fields["request_id"] == "01ABC"
+    assert retried[0].fields["endpoint"].endswith("/exec")
+
+
+def test_an_idempotent_exec_that_never_answers_fails_the_run(monkeypatch):
+    """Exhausting the schedule fails the run closed: the probe never
+    answered, so nothing past it runs, and the runner is destroyed."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("exec", _exec_500(), 10**9)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == CONTROL_RETRIES + 1
+    assert api.live_names() == ()
+
+
+def test_a_refusal_on_an_idempotent_exec_is_attempted_exactly_once():
+    """A 4xx refusal is an answer: one attempt, no retry."""
+    api = _flaky(
+        "exec", RefusedError("Sprites HTTP 403 for POST https://api.sprites.dev"), 10**9
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_an_exec_answer_that_is_not_a_verdict_loss_is_never_retried():
+    flaky = _flaky(
+        "exec",
+        ResponseTooLargeError("response from https://api.sprites.dev exceeded 100 bytes"),
+        10**9,
+    )  # fmt: skip
+    api = flaky(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_an_exec_retry_that_runs_out_of_deadline_starts_no_second_exec(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
+    api = _flaky("exec", _exec_500(), 10**9)(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    assert ops(api).count("exec") == 1
+    assert api.live_names() == ()
+
+
+def test_a_rate_limited_exec_is_retried_on_the_short_schedule(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "exec",
+        RateLimitedError("Sprites HTTP 429 for POST", retry_after=0.0),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("exec") == _exec_count() + 1
+    assert len(slept) == 1 and slept[0] <= CONTROL_RETRY_MAX_S
+
+
+def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
+    """A 429 whose Retry-After asks for more than the schedule's first wait
+    is waited out for exactly the asked-for seconds (clamped only at the
+    response cap) -- the honored value, not the schedule's, is what the
+    retry sleeps."""
+    slept: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    api = _flaky(
+        "exec",
+        RateLimitedError("Sprites HTTP 429 for POST", retry_after=30.0),
+        1,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert ops(api).count("exec") == _exec_count() + 1
+    assert len(slept) == 1
+    assert slept[0] == min(30.0, CREATE_RETRY_AFTER_CAP_S)
+
+
+def test_a_stalled_refusal_on_an_exec_is_attempted_exactly_once(monkeypatch):
+    """A stall whose status line already refused the request delivered
+    its verdict; the schedule does not replay a 403."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "exec",
+        StreamTimeoutError(
+            "exec: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=403,
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_a_stalled_rate_limit_on_an_exec_is_not_retried(monkeypatch):
+    """The exec schedule retries lost requests, not stalled responses:
+    even a 429 whose status line arrived is an answer the exec path does
+    not replay -- the command may already be running server-side."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky(
+        "exec",
+        StreamTimeoutError(
+            "exec: response incomplete after 0 byte(s) within 30s",
+            b"",
+            first_byte=False,
+            response_status=429,
+        ),
+        10**9,
+    )(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_a_non_idempotent_exec_is_never_retried():
+    """The tool run's exec carries PR code's effects; a 5xx on it is one
+    failure, not a schedule. Killing the mutant that retries every exec
+    would double-run the tool."""
+
+    class _RunFails(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "ruff check" in argv[-1]:
+                self._record("exec", name, argv[-1])
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _RunFails(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    run_scripts = [c[2] for c in api.calls if c[0] == "exec" and "ruff check" in c[2]]
+    assert run_scripts == [run_scripts[0]] and len(run_scripts) == 1
+
+
 def test_a_losing_create_cannot_delete_the_winners_sprite():
     """Two reviews of one commit share a runner name. The loser's create
     is refused; it deletes nothing, leaves no ledger entry, and stops."""
@@ -1291,6 +1466,10 @@ def test_a_diagnostic_that_swallows_the_deadline_does_not_make_the_run_complete(
 
 
 def test_a_stdin_check_that_swallows_the_deadline_does_not_make_the_probe_complete():
+    """The stdin round-trip is idempotent, so a connection closed
+    mid-transfer is retried -- but the deadline the overrun burned is
+    checked before the second attempt, and the deadline's own error is
+    the report: the probe never reads complete."""
     clock = FakeClock()
 
     class StdinOverruns(FakeSprites):
@@ -1304,7 +1483,7 @@ def test_a_stdin_check_that_swallows_the_deadline_does_not_make_the_probe_comple
         StdinOverruns(), MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=clock
     )
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
-    assert outcome.stdin_check.startswith("FAILED sending")
+    assert outcome.stdin_check == "not run"
 
 
 def _overrun(clock, fails):
@@ -2397,8 +2576,13 @@ def test_each_exec_records_purpose_timeouts_bytes_frames_and_exit():
     assert execs["ruff run"]["exit_status"] == 1
 
 
-def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout():
-    """The second pilot's unwrapped 'The read operation timed out'."""
+def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout(
+    monkeypatch,
+):
+    """The second pilot's unwrapped 'The read operation timed out'. The
+    tool check is idempotent, so the lost read is retried on the control
+    schedule first; the label the exhaustion raises with is still the
+    step's, never a bare timeout."""
     clock = FakeClock()
 
     class ProbeTimesOut(FakeSprites):
@@ -2411,18 +2595,19 @@ def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout():
                 )
             return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     outcome, events = run_traced(ProbeTimesOut(rules=OK_RULES), clock=clock)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert outcome.report.note.startswith(
-        "exec / tool check failed after 60.0s (60.0s into the run): POST "
-    )
-    (failed,) = [e for e in events if e.status == "error"]
-    assert (failed.phase, failed.step, failed.duration_s) == (
+    assert outcome.report.note.startswith("exec / tool check failed after 60.0s (")
+    (first_failure, *rest) = [e for e in events if e.status == "error"]
+    assert (first_failure.phase, first_failure.step, first_failure.duration_s) == (
         "exec",
         "tool check",
         60.0,
     )
-    assert failed.fields["timeout_s"] == PROBE_BUDGET_S
+    assert first_failure.fields["timeout_s"] == PROBE_BUDGET_S
+    retried = [e for e in rest if e.step == "retried"]
+    assert [e.fields["attempt"] for e in retried] == [1, 2, 3]
     assert "upload" not in {e.phase for e in events}
     assert events[-1].fields["cleanup"] == "destroyed (verified absent)"
 
@@ -2437,7 +2622,306 @@ def test_every_error_event_carries_its_label_and_elapsed_time():
     )
 
 
-def test_a_short_upload_is_a_labelled_failure_naming_the_byte_counts():
+# A transport failure on an upload chunk exec -- a 5xx, a reset, an SSL
+# read cut short -- is retried on the control schedule, and every retry
+# re-syncs the file to the last confirmed total from the file's own
+# bytes before it re-appends: the retry checks what the Sprite already
+# received first. A refusal, a stall or a socket timeout is not retried.
+
+
+def _chunk_failure(times: int, land_first: bool = False):
+    """A fake whose first `times` upload-chunk execs fail as the live
+    transport does. With `land_first`, the failed attempt's append lands
+    whole before the failure -- a response lost after the write, the
+    shape a gateway timeout produces -- so the retry must undo it."""
+
+    class _LostChunk(FakeSprites):
+        left = times
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if ("cat >" in script or "cat >>" in script) and _LostChunk.left > 0:
+                _LostChunk.left -= 1
+                # FakeSprites.exec records the call itself; with
+                # `land_first` it also appends the whole chunk before the
+                # failure -- the response lost after the write.
+                if land_first:
+                    FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    return _LostChunk
+
+
+def test_a_lost_chunk_exec_is_retried_and_the_file_lands_whole(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    outcome, events = run_traced(_Capture(rules=OK_RULES))
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
+    retried = [e for e in events if (e.phase, e.step) == ("upload", "chunk retried")]
+    assert len(retried) == 1
+    assert retried[0].fields["reason"] == "transport"
+    assert retried[0].fields["attempt"] == 1
+    assert retried[0].fields["http_status"] == 500
+    assert retried[0].fields["request_id"] == "01ABC"
+
+
+def test_a_chunk_whose_append_landed_before_the_response_was_lost_lands_whole(
+    monkeypatch,
+):
+    """The gateway-timeout shape: the append completed server-side and
+    the response never arrived. The settle reads find the file holding
+    exactly the whole chunk's total -- a `cat >>` that wrote every byte
+    has finished -- so the file is already correct and nothing is sent
+    again over it."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1, land_first=True)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    api = _Capture(rules=OK_RULES)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
+    # The received-whole verdict is on the record, and the chunk was
+    # sent exactly once -- no re-append over a finished writer.
+    received = [e for e in events if e.step == "chunk received whole"]
+    assert len(received) == 1
+    assert received[0].fields["runner_wrote"] == len(SOURCE_TARBALL)
+    chunk_sends = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_sends) == 1
+
+
+def _partial_chunk(fraction: float):
+    """A fake whose first chunk exec appends only `fraction` of the chunk
+    and then raises -- the writer the settle gate exists to catch."""
+
+    class _Partial(FakeSprites):
+        failed = False
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if ("cat >" in script or "cat >>" in script) and not _Partial.failed:
+                _Partial.failed = True
+                sprite = self._get(name)
+                target = script.split("cat ", 2)[1].split(" ", 1)[1].split(" &&")[0]
+                landed = (
+                    sprite.files.get(target, b"") + stdin[: int(len(stdin) * fraction)]
+                )
+                sprite.files[target] = landed
+                self._record("exec", name, script)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    return _Partial
+
+
+def test_a_chunk_whose_append_may_still_be_running_is_not_retried(monkeypatch):
+    """A gateway 5xx is the gateway giving up on an origin that may still
+    be executing the append: nothing in the Sprites API documents that a
+    5xx means the command has stopped. When the settle's single read
+    finds a size that is neither the confirmed prefix nor the whole
+    chunk's total, the upload fails closed with that named -- no re-send races
+    the writer, and no retry trusts a total a live writer may still be
+    changing."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_partial_chunk(0.5)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    api = _Capture(rules=OK_RULES)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "may still be running" in outcome.report.note
+    retried = [e for e in events if e.step == "chunk retried"]
+    assert retried == []
+    chunk_sends = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_sends) == 1
+    # The partial write is left exactly as the failed attempt left it.
+    assert captured[SOURCE_ARCHIVE] != SOURCE_TARBALL
+
+
+def test_a_lost_first_chunk_on_a_fresh_sprite_recovers(monkeypatch):
+    """The incident's own shape at its start: the fresh Sprite's chunk-0
+    POST is lost before `cat >` ever ran, so the file does not exist.
+    The settle's read-back maps an absent file to zero -- the guarded
+    script, not a bare `wc -c <` whose absent-file exit would be a
+    failure -- the read names the confirmed total, and the re-append
+    lands the chunk."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    outcome, events = run_traced(_Capture(rules=OK_RULES))
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
+    checks = [e for e in events if "(received check)" in e.step]
+    assert checks and checks[0].status == "ok"
+
+
+def test_an_absent_file_with_a_confirmed_total_fails_closed(monkeypatch):
+    """With bytes already confirmed, an absent file is not the fresh
+    Sprite's shape -- appends never delete -- so the zero the guarded
+    read-back reports for it fails the upload closed instead of being
+    read as nothing landed."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class _Vanishing(FakeSprites):
+        first_failed = False
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if "cat >" in script or "cat >>" in script:
+                sprite = self._get(name)
+                target = script.split("cat ", 2)[1].split(" ", 1)[1].split(" &&")[0]
+                if not _Vanishing.first_failed:
+                    _Vanishing.first_failed = True
+                    sprite.files[target] = stdin
+                    return FakeSprites.exec(
+                        self, name, argv, stdin, timeout_s, first_byte_s
+                    )
+                # The second chunk's exec is lost -- and the file is gone
+                # with it, whatever took it.
+                sprite.files.pop(target, None)
+                self._record("exec", name, script)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    # Two chunks: the first confirms its total, so the vanished file's
+    # zero is not the fresh-Sprite shape.
+    # Incompressible bytes: gzip must leave the tarball over the
+    # chunk size, so the upload really has a second chunk.
+    big = source_tarball({"big.bin": os.urandom(UPLOAD_CHUNK_BYTES + 6000)})
+    api = _Vanishing(rules=OK_RULES)
+    job_outcome = run_disposable(
+        api,
+        MemoryLedger(),
+        RunnerJob(big, ()),
+        name=NAME,
+        deadline_s=600.0,
+        clock=FakeClock(),
+    )
+    assert job_outcome.report.status is RunnerStatus.FAILED
+    assert "may still be running" in job_outcome.report.note
+
+
+def test_a_lost_chunk_exec_that_never_recovers_fails_the_upload(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _chunk_failure(10**9)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "upload" in outcome.report.note
+    assert api.live_names() == ()
+
+
+def test_a_refusal_on_a_chunk_exec_is_attempted_once():
+    class _RefusedChunk(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if "cat >" in script or "cat >>" in script:
+                self._record("exec", name, script)
+                raise RefusedError("Sprites HTTP 403 for POST")
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _RefusedChunk(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+
+def test_a_stall_on_a_chunk_exec_is_not_retried(monkeypatch):
+    """The exec may still be running server-side; re-sending over it
+    could double the append."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class _StalledChunk(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if "cat >" in script or "cat >>" in script:
+                self._record("exec", name, script)
+                raise StreamTimeoutError(
+                    "exec: response incomplete after 0 byte(s) within 30s",
+                    b"",
+                    first_byte=False,
+                )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _StalledChunk(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+
+def test_a_lost_chunk_retry_that_runs_out_of_deadline_starts_no_resend():
+    clock = FakeClock()
+
+    class _LostChunk(_chunk_failure(10**9)):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if ("cat >" in argv[-1] or "cat >>" in argv[-1]) and self.left > 0:
+                self.left -= 1
+                self._record("exec", name, argv[-1])
+                clock.advance(timeout_s)
+                raise _exec_500()
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = _LostChunk(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=30.0)
+    assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+
+def test_a_lost_setup_file_upload_is_retried_and_the_file_lands_whole(monkeypatch):
+    """The incident's own shape: the requirements upload's exec answers
+    500 on a fresh Sprite, the retry re-syncs and lands the file, and the
+    setup command that reads it runs."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    from atlas_reviewer.runner import NEUTRAL_DIR, SetupSpec, run_session
+
+    captured: dict[str, bytes] = {}
+
+    class _Capture(_chunk_failure(1)):
+        def delete(self, name):
+            captured.update(self._get(name).files)
+            super().delete(name)
+
+    spec = SetupSpec(
+        commands=(("cat", "requirements.txt"),),
+        files={"requirements.txt": b"ruff==0.17.6\n"},
+    )
+    rules = (*OK_RULES, ExecRule("cat requirements.txt", "ruff==0.17.6\n", 0))
+    report = run_session(
+        _Capture(rules=rules),
+        MemoryLedger(),
+        lambda session: "setup ran",
+        name=NAME,
+        deadline_s=60.0,
+        clock=FakeClock(),
+        setup=spec,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert captured[f"{NEUTRAL_DIR}-{NAME}/requirements.txt"] == b"ruff==0.17.6\n"
+
     class ShortWrite(FakeSprites):
         """The transport delivers less than the script asked `head -c` for,
         so the file the runner wrote is short however the script counts."""
@@ -2493,6 +2977,7 @@ def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
         "chunk": 1,
         "of": 1,
         "attempt": 1,
+        "reason": "short write",
         "runner_wrote": 5,
         "expected": len(SOURCE_TARBALL),
     }

@@ -7534,6 +7534,42 @@ newest events of one run. The child's step rides as `sprites_step`,
 because an event's `step` is the service's own and the event's fields
 overwrite its head in the JSON line.
 
+## 2026-12-02 — idempotent execs retry a lost request on the control schedule (D106 update)
+
+The incident's first exec failures — "resolve python", "setup file
+requirements.txt" — killed their lenses because `exec` never retried a
+5xx while every control-plane call did. The idempotent execs (the
+availability probe, the interpreter resolution, the egress check, the
+stdin round-trip, the framing check, the tool version checks) now retry
+the plain boundary error a 5xx, a reset connection or an SSL read cut
+short arrives as, and a 429 with its Retry-After, on the same
+`_control_waits` schedule, bounded, deadline-checked before and after
+every wait, with each attempt's labeled failure and each retry's attempt
+number in the run's events. Deliberately outside the schedule: a stream
+that stopped arriving or a socket timeout (the command may still be
+running server-side, and D28's first-frame fail-fast is a label the
+probes produce), any 4xx refusal, an oversized response. Tool runs,
+setup commands, the unpack and upload chunks are attempted once — the
+chunked upload's own retry, re-synced to what the Sprite already
+received, is the next slice.
+
+## 2026-12-02 — upload chunks retry a lost exec, re-synced to what the Sprite already received (D106 update)
+
+The incident's other half: an exec POST 502 on a tree upload killed the
+lens because a chunk whose exec raised was explicitly not retried. The
+chunk exec now retries the plain boundary error a 5xx, a reset or an SSL
+read cut short arrives as, on the control schedule, deadline-checked —
+and every retry re-syncs first: the file is rewritten back down to the
+last confirmed cumulative total from the file's own bytes, then the
+whole chunk is re-appended and re-counted. That resync is what makes the
+retry safe against every shape the failed attempt can leave — nothing
+sent, a partial append, or a whole append whose response was lost (the
+gateway-timeout shape) — because appends only add at the end, so the
+file's own first confirmed bytes are always the received state. A 4xx
+refusal, a stall or a socket timeout is still attempted once; the
+short-write retry keeps its own shape, now labeled beside the transport
+retry's reason.
+
 ## 2026-12-03 — the evidence slice's fix round
 
 The protocol review's advisory on the evidence slice: the request-id
@@ -7667,3 +7703,49 @@ anchoring mutant. The events paths the runner computes for the anchor
 are computed once instead of twice, and this slice's D106 update is
 labelled apart from the evidence slice's same-day fix round so the two
 are told apart.
+
+## 2026-12-03 — the exec-retry slice's fix round
+
+The round's one unpinned claim: the body said a 429's Retry-After is
+honored, and the only 429 test asked for zero seconds — whose honored
+wait and the ignore-mutant's scheduled wait are indistinguishable inside
+the test's bound, so the mutant that drops the honoring survived the
+suite. A test now asks for a long Retry-After and asserts the honored,
+capped value is what the retry sleeps. The two retry classifiers share
+their plain-boundary clause (one predicate, both schedules), and the
+exec-retry loop's comment records the margin its lock-held waits spend
+against the keepalive's refresh and hold-expiry numbers.
+
+## 2026-12-03 — the upload-chunk slice's fix round: the settle gate
+
+The round-1 review confirmed the slice's Major: a gateway 5xx is the
+gateway giving up on an origin that may still be executing the append,
+nothing in the Sprites API documents that a 5xx means the command has
+stopped, and the resync-then-re-append could race a writer that is still
+running — a race the per-chunk count cannot always catch, because an
+interleaving that preserves the total looks like a correct file. The
+retry is gated now on what the Sprite already received, read back after
+a settle: the file's size is read twice around a wait, and the chunk is
+re-sent only when the reads agree on exactly the confirmed total
+(nothing landed; a plain re-append) or exactly the whole chunk's total
+(the append finished and the file is already correct — nothing is sent
+again, and the received-whole verdict is recorded). Growth between the
+reads, or any other size, fails the upload closed with the writer named.
+The dead post-loop raise the review found is gone — the transport give-up
+raises at its own gate now — and the schedule-vs-retry-count invariant is
+asserted where the wait is indexed.
+
+## 2026-12-03 — the upload-chunk slice's second fix round
+
+The settle's size read is once, not twice: the paragraphs the slice
+shipped said the size is read around a wait and the reads must agree,
+and the code reads once after the settle — the docs now say so, by
+correction. The read-back also maps an absent file to zero by its own
+guard (`if [ -e … ]; then wc -c …; else echo 0`), because the
+fresh-Sprite chunk-0 POST can be lost before `cat >` ever ran — the
+incident's own starting shape — and with bytes already confirmed, a zero
+still fails the upload closed. The review's growth test was refocused
+and then removed: the shape it modeled self-repairs (the retry's count
+check catches the wrong total and the resync rewrites the file from its
+own confirmed prefix), coverage the count-check and resync tests already
+carry, so the test would have duplicated them.

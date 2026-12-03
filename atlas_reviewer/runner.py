@@ -89,6 +89,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Literal
 
@@ -145,6 +146,10 @@ UPLOAD_CHUNK_BYTES = 64_000
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
 UPLOAD_CHUNK_RETRIES = 3
+# The settle a lost chunk exec's retry waits out before its one
+# received-size read: long enough that an append still in flight has
+# finished or shows in the read, short enough to burn no deadline.
+UPLOAD_SETTLE_S = 1.0
 WORKDIR = "/work"
 SOURCE_ARCHIVE = "/tmp/atlas-source.tar.gz"
 # The baked toolchain archive's guest paths (issue #819, D95's archive
@@ -343,7 +348,6 @@ class SetupSpec:
 
 SETUP_FILE_MAX_BYTES = 8 * 1024 * 1024
 
-
 DEFAULT_TOOLS = (
     ToolSpec(
         "python-compileall",
@@ -533,7 +537,12 @@ class _Run:
 @dataclass(frozen=True)
 class _Exec:
     """One exec: the lifecycle stage it belongs to, what it is for (its
-    telemetry step), the script, the stdin bytes, and its own budget."""
+    telemetry step), the script, the stdin bytes, and its own budget.
+    `idempotent` marks the execs whose re-run cannot corrupt anything --
+    the read-only probes and the version checks -- which is what makes a
+    verdict loss on them retryable; a non-idempotent exec (a tool run, a
+    setup command, an unpack, an upload chunk) raises on its first
+    failure and its own owner decides what a retry may re-send."""
 
     stage: str
     purpose: str
@@ -541,6 +550,7 @@ class _Exec:
     stdin: bytes = b""
     budget_s: float | None = None
     sprite_env: bool = False
+    idempotent: bool = False
 
 
 def runner_name(
@@ -1105,7 +1115,15 @@ def probe_runner(
     def body(run: _Run) -> str:
         probed = _probe(run, tools)
         sample.append(
-            _raw_exec(run, _Exec("probe", "framing check", f"echo {FRAMING_CHECK}"))
+            _raw_exec(
+                run,
+                _Exec(
+                    "probe",
+                    "framing check",
+                    f"echo {FRAMING_CHECK}",
+                    idempotent=True,
+                ),
+            )
         )
         stdin_check.append(_stdin_roundtrip(run))
         upload_check.append(_upload_check(run))
@@ -1317,7 +1335,13 @@ def _egress_once(run: _Run) -> str:
     try:
         code, text = _exec(
             run,
-            _Exec("probe", "egress check", egress_script(), budget_s=PROBE_BUDGET_S),
+            _Exec(
+                "probe",
+                "egress check",
+                egress_script(),
+                budget_s=PROBE_BUDGET_S,
+                idempotent=True,
+            ),
         )
     except BoundaryError as exc:
         return f"UNVERIFIED: the egress check failed: {exc}"
@@ -1331,7 +1355,14 @@ def _stdin_roundtrip(run: _Run) -> str:
     try:
         code, text = _exec(
             run,
-            _Exec("probe", "stdin round-trip", "wc -c", bytes(sent), UPLOAD_BUDGET_S),
+            _Exec(
+                "probe",
+                "stdin round-trip",
+                "wc -c",
+                bytes(sent),
+                UPLOAD_BUDGET_S,
+                idempotent=True,
+            ),
         )
     except BoundaryError as exc:
         return f"FAILED sending {sent} bytes: {exc}"
@@ -1439,6 +1470,24 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         attempt += 1
 
 
+def _is_plain_boundary_error(exc: BoundaryError) -> bool:
+    """Whether this failure is the plain boundary error a 5xx, a dead
+    connection or an unreadable body arrives as -- not a typed answer of
+    its own. The clause both retry schedules share."""
+    return type(exc) is BoundaryError
+
+
+def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
+    """Whether a failed exec's request may be re-sent: the plain boundary
+    error a 5xx, a reset connection or an SSL read cut short arrives as.
+    Not a stream that stopped arriving and not a socket timeout: the
+    command may still be running server-side, and the first-frame
+    fail-fast (D28) is a label the probes exist to produce, not a retry
+    signal. A 4xx refusal and an oversized response are answers, and the
+    429 rate refusal is retried on its own branch."""
+    return _is_plain_boundary_error(exc)
+
+
 def _is_verdict_loss(exc: BoundaryError) -> bool:
     """Whether this failure lost the call's answer rather than delivering
     one: a streamed response that stopped arriving, a socket timeout, or
@@ -1452,7 +1501,7 @@ def _is_verdict_loss(exc: BoundaryError) -> bool:
     if isinstance(exc, StreamTimeoutError):
         status = exc.response_status
         return not (status is not None and 400 <= status < 500 and status != 429)
-    return isinstance(exc, TransportTimeoutError) or type(exc) is BoundaryError
+    return isinstance(exc, TransportTimeoutError) or _is_plain_boundary_error(exc)
 
 
 def _create_waits(retries: int) -> tuple[float, ...]:
@@ -2033,24 +2082,67 @@ def _egress_proof(run: _Run) -> None:
 
 
 def _raw_exec(run: _Run, step: _Exec) -> bytes:
-    left = run.deadline.check(step.purpose)
-    timeout = left if step.budget_s is None else min(left, step.budget_s)
-    first = None if step.stdin else min(run.first_frame_s, timeout)
-    fields: Fields = {
-        "stage": step.stage,
-        "purpose": step.purpose,
-        "timeout_s": round(timeout, 1),
-        "first_frame_s": None if first is None else round(first, 1),
-        "bytes_sent": len(step.stdin),
-        "env": "sprite default" if step.sprite_env else "minimal",
-    }
-    return run.telemetry.span(
-        "exec",
-        step.purpose,
-        lambda: _send(run, step, timeout, first),
-        fields,
-        _exec_fields,
-    )
+    """One exec's send, with the verdict-loss schedule behind it when the
+    exec is idempotent: a 5xx, a reset connection, an SSL read cut short
+    (`_is_exec_verdict_loss`) and a 429, whose Retry-After is honored,
+    are retried on the control schedule (`_control_waits`), each failed
+    attempt and each retry recorded in the run's events with its attempt
+    and the request's evidence. A 4xx refusal, an oversized response, a
+    stalled response or a socket timeout is an answer, not a lost one,
+    and raises at once; a non-idempotent exec never retries here. The
+    deadline bounds the loop, checked before and after every wait, and
+    each attempt gets its own window from what is left."""
+    # The schedule's own waits are a few seconds, spent while holding the
+    # exec lock the keepalive refreshes through: the refresh runs every
+    # 60s against a 5-minute hold expiry and a stuck refresh holds the
+    # lock at most its own 15s budget, so a schedule that grows past that
+    # margin must re-check the keepalive's numbers before it lands here.
+    waits = _control_waits(CONTROL_RETRIES) if step.idempotent else ()
+    attempt = 0
+    while True:
+        left = run.deadline.check(step.purpose)
+        timeout = left if step.budget_s is None else min(left, step.budget_s)
+        first = None if step.stdin else min(run.first_frame_s, timeout)
+        fields: Fields = {
+            "stage": step.stage,
+            "purpose": step.purpose,
+            "timeout_s": round(timeout, 1),
+            "first_frame_s": None if first is None else round(first, 1),
+            "bytes_sent": len(step.stdin),
+            "env": "sprite default" if step.sprite_env else "minimal",
+        }
+        try:
+            return run.telemetry.span(
+                "exec",
+                step.purpose,
+                partial(_send, run, step, timeout, first),
+                fields,
+                _exec_fields,
+            )
+        except RateLimitedError as exc:
+            if attempt >= len(waits):
+                raise
+            error: BoundaryError = exc
+            delay = _wait_s(exc.retry_after, waits[attempt])
+        except BoundaryError as exc:
+            if attempt >= len(waits) or not _is_exec_verdict_loss(exc):
+                raise
+            error = exc
+            delay = _wait_s(None, waits[attempt])
+        run.telemetry.record(
+            "exec", "retried",
+            {
+                "purpose": step.purpose,
+                "attempt": attempt + 1,
+                "wait_s": round(delay, 1),
+                **failure_evidence(error),
+            },
+            status=ERROR, error=str(error),
+        )  # fmt: skip
+        run.deadline.check(f"{step.purpose} retry")
+        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{step.purpose} retry")
+        attempt += 1
 
 
 def _send(run: _Run, step: _Exec, timeout: float, first: float | None) -> bytes:
@@ -2103,7 +2195,11 @@ def _probe(run: _Run, tools: tuple[ToolSpec, ...]) -> Availability:
     code, text = _exec(
         run,
         _Exec(
-            "tool check", "tool check", probe_script(binaries), budget_s=PROBE_BUDGET_S
+            "tool check",
+            "tool check",
+            probe_script(binaries),
+            budget_s=PROBE_BUDGET_S,
+            idempotent=True,
         ),
     )
     if code != 0:
@@ -2160,6 +2256,7 @@ def _resolve_python(run: _Run) -> Resolved:
                 candidates=candidates_glob(run.python_candidates),
             ),
             budget_s=PROBE_BUDGET_S,
+            idempotent=True,
         ),
     )
     if code != 0:
@@ -2291,32 +2388,125 @@ def _carry_chunk(
     chunks: int,
     prefix: str,
 ) -> int:
-    """Append one chunk and confirm the cumulative total, retrying a short
-    or unreadable count with bounded attempts (`UPLOAD_CHUNK_RETRIES`).
+    """Append one chunk and confirm the cumulative total, retrying a
+    short or unreadable count, and -- under the settle gate -- a lost
+    exec, with bounded attempts (`UPLOAD_CHUNK_RETRIES`).
 
     `written` is the total the previous chunks confirmed (0 before the
     first), so the file is known to hold exactly that many bytes whenever
     this chunk's append is the only writer since. The first attempt
-    appends plainly; a retry first rewrites the file back down to
-    `written` bytes (`head -c` into a scratch file, then `cat` over the
-    target, so no `truncate` binary is needed) and re-appends the whole
-    chunk, which makes every attempt start from a known state whatever
-    the failed one left behind. A transport failure -- the exec raised,
-    so nothing about the file is known and the deadline is already
-    burning -- is not retried here; it fails the upload as before."""
+    appends plainly. A short or unreadable count is an answer the exec
+    delivered, so the command has finished writing: the retry rewrites
+    the file back down to `written` bytes from the file's own bytes
+    (`_resync_to`) and re-appends the whole chunk, which makes every
+    attempt start from a known state.
+
+    A transport failure -- the exec raised with a 5xx, a reset connection
+    or an SSL read cut short (`_is_exec_verdict_loss`) -- is different:
+    nothing in the Sprites API documents that a 5xx means the command has
+    stopped, and a gateway timeout is the gateway giving up on an origin
+    that may still be executing the append. So the retry is gated on what
+    the Sprite already received, read back after a settle: the file's
+    size is read once after the waits, and the chunk is re-sent only when
+    that size names one of the two shapes a finished writer can leave --
+    exactly `written` (nothing of this chunk landed; the re-append is
+    plain) or exactly `expected` (the whole chunk landed and its writer
+    is done: a `cat >>` that wrote every byte has finished, so the file
+    is already correct and nothing is sent again). Exactly `written` is
+    also what a live writer with zero progress leaves -- the read cannot
+    tell that writer from an absent one, and the two checks downstream of
+    the read catch it: the re-append's own count confirms the total, and
+    the unpack's gzip CRC and tar checksums confirm the bytes. Any other
+    size -- a partial append, a total past the chunk's own -- is a writer
+    this controller cannot reason about, and the upload fails closed with
+    that named: no re-send races it, and the per-chunk count the retry
+    would trust is never taken from a file in a state like that. The waits are the control
+    schedule's, deadline-checked, each retry recorded with its attempt,
+    a `reason`, and the request's evidence. A 4xx refusal, a stall or a
+    socket timeout is not retried at all."""
+    assert len(_control_waits(CONTROL_RETRIES)) >= UPLOAD_CHUNK_RETRIES, (
+        "the chunk retry indexes the control schedule by attempt; the "
+        "schedule must have a wait for every retry the chunk budget allows"
+    )
     append = f"cat {'>' if n == 0 else '>>'} {path}"
     script = f"{prefix}{append} && wc -c < {path}"
     expected = written + len(chunk)
     attempt = 0
-    code: int | None = None
-    text = ""
-    got: int | None = None
+    waits = _control_waits(CONTROL_RETRIES)
     while True:
-        result = _exec(run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S))
-        code, text = result
-        got = _last_int(text)
-        if code == 0 and got == expected:
+        error: BoundaryError | None = None
+        code: int | None = None
+        text = ""
+        got: int | None = None
+        try:
+            code, text = _exec(
+                run, _Exec("upload", purpose, script, chunk, UPLOAD_BUDGET_S)
+            )
+            got = _last_int(text)
+        except BoundaryError as exc:
+            if attempt >= UPLOAD_CHUNK_RETRIES or not _is_exec_verdict_loss(exc):
+                raise
+            error, code, text, got = exc, None, "", None
+        if error is None and code == 0 and got == expected:
             return got
+        if error is not None:
+            # The exec's answer is lost, and the append it carried may or
+            # may not have run: wait the schedule's wait, wait out the
+            # settle, and read once what the Sprite received.
+            delay = _wait_s(None, waits[attempt])
+            run.deadline.check(f"{purpose} retry")
+            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+            run.deadline.check(f"{purpose} retry")
+            _sleep(min(UPLOAD_SETTLE_S, max(run.deadline.remaining(), 0.0)))
+            run.deadline.check(f"{purpose} retry")
+            settled = _received_total(run, path, purpose)
+            if settled == expected:
+                # The whole chunk landed and its writer is done -- a
+                # `cat >>` that wrote every byte has finished. The file is
+                # already what this chunk should leave; nothing is sent
+                # again over it.
+                run.telemetry.record(
+                    "upload",
+                    "chunk received whole",
+                    {
+                        "chunk": n + 1,
+                        "of": chunks,
+                        "runner_wrote": settled,
+                        "expected": expected,
+                        **failure_evidence(error),
+                    },
+                    status=ERROR,
+                    error=f"the exec failed, but the chunk had already landed whole: {error}",
+                )  # fmt: skip
+                return settled
+            if settled != written:
+                raise BoundaryError(
+                    f"{purpose}: the failed exec's append may still be "
+                    f"running -- after the settle the file holds {settled} "
+                    f"bytes, neither the confirmed {written} nor the whole "
+                    f"chunk's {expected} -- so it is not re-sent over: "
+                    f"{error}"
+                )
+            # Nothing of this chunk landed: the re-append is plain, and
+            # starts from the confirmed prefix by definition.
+            attempt += 1
+            run.telemetry.record(
+                "upload",
+                "chunk retried",
+                {
+                    "chunk": n + 1,
+                    "of": chunks,
+                    "attempt": attempt,
+                    "reason": "transport",
+                    "runner_wrote": settled,
+                    "expected": expected,
+                    **failure_evidence(error),
+                },
+                status=ERROR,
+                error=f"the exec failed: {error}",
+            )  # fmt: skip
+            script = f"{prefix}{append} && wc -c < {path}"
+            continue
         if attempt >= UPLOAD_CHUNK_RETRIES:
             break
         attempt += 1
@@ -2327,6 +2517,7 @@ def _carry_chunk(
                 "chunk": n + 1,
                 "of": chunks,
                 "attempt": attempt,
+                "reason": "short write",
                 "runner_wrote": got,
                 "expected": expected,
             },
@@ -2342,6 +2533,32 @@ def _carry_chunk(
         f"(chunk {n + 1} of {chunks}, exit {code}): "
         f"{guest_text(text, GUEST_TAIL_CHARS)}"
     )
+
+
+def _received_total(run: _Run, path: str, purpose: str) -> int:
+    """The file's current size, read back with one bounded, idempotent
+    exec -- the read the settle gate trusts the file's state to. A file
+    that does not exist is size zero -- the fresh-Sprite first chunk's
+    POST can be lost before `cat >` ever ran -- and a read-back that
+    fails some other way (a real `wc` failure, not an absent file) leaves
+    the file's state unknown, and the caller fails closed on it."""
+    code, text = _exec(
+        run,
+        _Exec(
+            "upload",
+            f"{purpose} (received check)",
+            f"if [ -e {path} ]; then wc -c < {path}; else echo 0; fi",
+            budget_s=PROBE_BUDGET_S,
+            idempotent=True,
+        ),
+    )
+    got = _last_int(text)
+    if code != 0 or got is None:
+        raise BoundaryError(
+            f"{purpose}: the received-size read-back failed (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return got
 
 
 def _resync_to(path: str, written: int) -> str:
@@ -2444,6 +2661,7 @@ def _run_tool(run: _Run, tool: ToolSpec, python: TrustedPython | None) -> ToolRe
             f"{tool.name} version",
             f"cd {WORKDIR} && {version_cmd}",
             budget_s=budget,
+            idempotent=True,
         ),
     )
     if v_code != 0:

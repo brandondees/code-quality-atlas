@@ -55,6 +55,9 @@ _RESYNC_EMPTY_RE = re.compile(r"rm -f (\S+) && cat (>{1,2}) \1 && wc -c < \1\n\}
 # A bare read-back exec (`wc -c < path` last before the closing brace),
 # answered from the same file model.
 _WC_READ_RE = re.compile(r"wc -c < (\S+)\n\}")
+# The settle gate's guarded read-back (`_received_total`): the
+# script maps an absent file to zero itself.
+_RECEIVED_RE = re.compile(r"if \[ -e (\S+) \]; then wc -c < \1; else echo 0; fi\n\}")
 PYENV_PYTHON = f"{PYENV_VERSIONS}/3.13.7/bin/python3"
 
 
@@ -228,6 +231,7 @@ class FakeSprites:
         resync = _RESYNC_RE.search(script)
         resync_empty = _RESYNC_EMPTY_RE.search(script)
         upload = _UPLOAD_RE.search(script)
+        received_check = _RECEIVED_RE.search(script)
         read_back = _WC_READ_RE.search(script)
         if resync is not None:
             stdout, code = _resync_answer(
@@ -237,8 +241,22 @@ class FakeSprites:
             stdout, code = _resync_empty_answer(sprite, resync_empty.group(1), stdin)
         elif upload is not None:
             stdout, code = _upload_answer(sprite, upload, stdin)
+        elif received_check is not None:
+            # The settle gate's guarded read-back: the script maps an
+            # absent file to zero itself, so the fake models the script.
+            target = received_check.group(1)
+            if target in sprite.files:
+                stdout, code = str(len(sprite.files[target])), 0
+            else:
+                stdout, code = "0", 0
         elif read_back is not None:
-            stdout, code = str(len(sprite.files.get(read_back.group(1), b""))), 0
+            # A bare `wc -c <` of an absent path exits 1 with nothing on
+            # stdout, the way the shell does.
+            target = read_back.group(1)
+            if target in sprite.files:
+                stdout, code = str(len(sprite.files[target])), 0
+            else:
+                stdout, code = "", 1
         else:
             stdout, code = self._answer(script, _fed(script, stdin))
         start = f"{START_MARKER}\n" if START_MARKER in script else ""
