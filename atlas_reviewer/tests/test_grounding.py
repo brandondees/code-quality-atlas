@@ -531,8 +531,10 @@ def test_the_provisioning_verbs_are_the_ones_egress_fails():
 
 
 def test_an_expression_in_the_steps_env_prefix_is_named_not_run():
-    """The anchors' `tests/` step exports its filter variables from
-    workflow expressions -- this repository's own ci.yml shape:
+    """The parity anchors' `tests/` step -- the pinned commits this repo is
+    reviewed at, whose ci.yml still carries the env the old session-log
+    currency gate needed -- exports its filter variables from
+    workflow expressions:
     `env: CI_EVENT_NAME: ${{ github.event_name }}` over
     `run: python -m pytest tests/ ...`. The expression is filled in by
     the Actions runner, and it lives in the step's env prefix, not the

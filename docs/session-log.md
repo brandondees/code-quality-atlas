@@ -2,6 +2,17 @@
 
 Chronological record of how the research evolved. Newest at the bottom.
 
+**Scope (D115, 2026-12-03):** this log keeps only research findings and real
+turning points in the project — a discovery narrative, a reversal, a
+measured outcome the PR body and the decision record don't already tell.
+Routine code PRs and their fix rounds get **no** entry: the PR body, its
+commits and the `D<n>` entry in [`open-questions.md`](open-questions.md)
+already record them. The old per-PR practice is what made this file a
+conflict magnet — every PR appending to the end of this one file made all
+open PRs conflict after each merge — and its entries largely duplicated the
+PR bodies; the currency gate that enforced per-PR entries (#548/#550) went
+with the practice.
+
 **Rotation policy (#467, 2026-09-08; half-month rule added 2026-09-25, #520):**
 once this live file's entries exceed roughly 1,500 lines, move the oldest
 completed calendar month(s) verbatim into a new

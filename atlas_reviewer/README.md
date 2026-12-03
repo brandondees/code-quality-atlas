@@ -2263,11 +2263,13 @@ tool runs its bare binary name under the minimal `PATH=/usr/bin:/bin`.
 The grounding pre-pass runs only what the image carries: a repo test that
 needs another program — the zips tests' `zip`, for example — fails in the
 runner unless the repo's setup spec provides it, and that failure is
-expected, not a harness fault. This repository's own `tests/` step is not
-run by the grounding pass at all: its `env:` carries workflow expressions
-(`CI_EVENT_NAME='${{ github.event_name }}'`), so the pass names the command
-unreproducible instead of running the literal text, and the step's
-rule-count and zips tests are outside what a grounding run can speak to.
+expected, not a harness fault. This repository's own `tests/` step reads
+plain now — the `CI_*` workflow-expression exports the old session-log
+currency gate needed went with that gate (D115) — so the grounding pass
+runs its `python -m pytest tests/ -q --cov=tooling` like any other
+reproducible declared command; a step whose env or run line still carries
+a workflow expression is named unreproducible instead, never run as
+literal brace text.
 
 ## Diff coverage
 
