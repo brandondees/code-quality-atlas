@@ -1007,9 +1007,10 @@ def test_the_body_citations_reach_the_first_turns_fenced_block(tmp_path):
     citations section through the CLI path: a body citing a SHA outside
     the PR's lineage and a run the evidence does not hold is named in the
     fenced block every lens sees, and its citation of the commit the pull
-    targets -- parsed by `parse_pull`, not read from the raw payload -- is
-    not listed (the mutant that drops the `body=`/`base_sha=` arguments at
-    the call site leaves the section empty and fails here)."""
+    targets is not listed -- what `parse_pull` itself accepts is pinned by
+    the boundary test in `test_ci_citations.py` (the mutant that drops the
+    `body=`/`base_sha=` arguments at the call site leaves the section
+    empty and fails here)."""
     fixtures = tmp_path / "fixtures"
     shutil.copytree(FIXTURE, fixtures)
     pull = json.loads((fixtures / "pull.json").read_text())
