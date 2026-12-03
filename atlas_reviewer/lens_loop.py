@@ -817,9 +817,21 @@ class UserText:
     text: str
 
 
+# The model's own reasoning for one tool-call turn, as the response
+# carried it (OpenRouter's `message.reasoning_details`). The entries are
+# opaque -- they may be encrypted or signed -- and the value is kept in
+# memory only: it rides back unmodified on the turn's replayed assistant
+# message in the next request and reaches no file, draft, trace or log.
+ReasoningDetails = list[dict[str, Any]]
+
+
 @dataclass(frozen=True)
 class AssistantCalls:
     calls: tuple[ToolRequest, ...]
+    # This turn's reasoning, replayed unmodified and in order on the
+    # assistant message the next request sends (see `ReasoningDetails`);
+    # None replays today's message.
+    reasoning_details: ReasoningDetails | None = None
 
 
 @dataclass(frozen=True)
@@ -858,6 +870,11 @@ class TurnRequest:
 class ToolCalls:
     calls: tuple[ToolRequest, ...]
     cost_usd: Decimal
+    # The reasoning the response carried for this turn (see
+    # `ReasoningDetails`). None when the response named none -- a scripted
+    # model, or a route that returned none -- and the replayed turn is
+    # exactly today's message.
+    reasoning_details: ReasoningDetails | None = None
 
 
 @dataclass(frozen=True)
@@ -2546,7 +2563,10 @@ def run_attempt(
         )
         if isinstance(turn_tools, AttemptOutcome):
             return _with_session_stop(turn_tools, p)
-        messages += [AssistantCalls(reply.calls), ToolResults(turn_tools)]
+        messages += [
+            AssistantCalls(reply.calls, reply.reasoning_details),
+            ToolResults(turn_tools),
+        ]
         _after_tool_turn(job, attempt, bridge, p, messages, limits)
 
 

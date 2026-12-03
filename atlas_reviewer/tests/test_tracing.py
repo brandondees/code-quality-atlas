@@ -266,6 +266,40 @@ def test_the_span_names_the_effort_the_request_sent():
     assert "atlas.reasoning_hint" not in attrs
 
 
+def test_the_spans_never_carry_the_replayed_reasoning():
+    """Parity slice 2 (#970): the model's reasoning rides only in memory
+    -- the next request's assistant message -- and a trace carries no
+    attribute, name or value with it, on the completion span or any
+    other."""
+    sentinel = "atlas-reasoning-sentinel-3f9c"
+    details = [{"id": "rs_1", "format": "unknown", "text": sentinel}]
+    trace, exporter = memory_trace(scrub)
+    model = _Model(ToolCalls((ToolRequest("diff_stat", {}),), Decimal("0.01"), details))
+    try:
+        with trace.lens(LENS):
+            wrapper = trace.wrap_model(model)
+            ask = TurnRequest("system", (), ())
+            wrapper.worst_case_usd(ask)
+            wrapper.turn(ask)
+    finally:
+        trace.shutdown()
+    spans = exporter.get_finished_spans()
+    assert spans
+    for span in spans:
+        rendered = json.dumps(
+            {
+                "name": span.name,
+                "attributes": dict(span.attributes or {}),
+                "events": [
+                    (event.name, dict(event.attributes or {}))
+                    for event in (span.events or [])
+                ],
+            },
+            default=str,
+        )
+        assert sentinel not in rendered, span.name
+
+
 def test_the_span_names_a_timeout_retry():
     """Review M2: the completion that follows a timed-out request's one
     retry names the retry on its span."""

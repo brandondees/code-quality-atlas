@@ -80,7 +80,13 @@
   `reasoning` parameter accepting either `effort` or `max_tokens` but not
   both (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens,
   fetched 2026-12-03), and the reservation depends on neither. The
-  one-shot path keeps its token hint. `cache_control` is sent on every
+  one-shot path keeps its token hint. The agentic path sends no
+  `exclude`, so the response carries the turn's `reasoning_details`
+  back, and the tool loop replays them unmodified and in order on that
+  turn's assistant message in the next request (the same document's
+  "Preserving Reasoning"); the blocks stay in memory only and reach no
+  file, draft, trace or log, and a response without them produces the
+  message the service always sent. `cache_control` is sent on every
   Anthropic-family route (`anthropic/...`) even when no row lists it:
   OpenRouter does not advertise the parameter, and a ZDR Bedrock
   endpoint still honors it (D57, amending D51). Other models keep the

@@ -83,6 +83,7 @@ from atlas_reviewer.lens_loop import (
     Limits,
     Message,
     ModelTurn,
+    ReasoningDetails,
     ReasoningSetting,
     ResolvedCall,
     ToolCalls,
@@ -599,11 +600,10 @@ def _payload(
             selected.supported,
             reasoning,
             model_id=provider.model_id,
-            # Layer 2 of this stack (#976) replays every response's
-            # reasoning_details onto the next turn's assistant message,
-            # and `exclude: true` removes them from the response, so this
-            # layer's requests already never send it. The reasoning
-            # tokens are billed either way.
+            # The adapter replays every response's reasoning_details onto
+            # the next turn's assistant message, and `exclude: true`
+            # removes them from the response, so the service's requests
+            # never send it. The reasoning tokens are billed either way.
             exclude=False,
         )
     )
@@ -706,16 +706,20 @@ def _one_message(
         if pending is not None:
             raise BoundaryError("a tool result is missing")
         ids = tuple(f"call-{len(out)}-{n}" for n in range(len(message.calls)))
-        out.append(
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    _echo(call_id, call)
-                    for call_id, call in zip(ids, message.calls, strict=True)
-                ],
-            }
-        )
+        turn: dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _echo(call_id, call)
+                for call_id, call in zip(ids, message.calls, strict=True)
+            ],
+        }
+        if message.reasoning_details is not None:
+            # OpenRouter's preserving-reasoning guide: the previous
+            # turn's reasoning_details go back unmodified and in order,
+            # on the assistant turn that produced them.
+            turn["reasoning_details"] = message.reasoning_details
+        out.append(turn)
         return ids
     if pending is None or len(message.results) != len(pending):
         raise BoundaryError("tool results do not match the tool calls")
@@ -734,6 +738,22 @@ def _echo(call_id: str, call: ToolRequest) -> dict[str, Any]:
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
+
+
+def _replayable(details: object) -> ReasoningDetails | None:
+    """The response's reasoning as the replay carries it: the raw value,
+    unmodified, when the response named a non-empty `reasoning_details`
+    array of reasoning-detail objects -- the guide asks tool-loop clients
+    to pass the previous turn's blocks back unmodified and in order -- and
+    None, today's message, when it named none, an empty one, a non-array,
+    or an array carrying anything that is not one of those objects. A
+    reasoning value is billed and returned only when the request did not
+    exclude it; the service's requests never do."""
+    if not isinstance(details, list) or not details:
+        return None
+    if not all(isinstance(item, dict) for item in details):
+        return None
+    return details
 
 
 def _turn(
@@ -789,7 +809,11 @@ def _turn(
                 ),
                 cost,
             )
-        return ToolCalls(tuple(_one_call(call) for call in calls), cost)
+        return ToolCalls(
+            tuple(_one_call(call) for call in calls),
+            cost,
+            reasoning_details=_replayable(message.get("reasoning_details")),
+        )
     if finish != "stop":
         raise _priced(
             BoundaryError(f"model turn did not finish (finish_reason={finish})"), cost

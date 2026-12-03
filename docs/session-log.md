@@ -7790,3 +7790,53 @@ the budget on a finished command — still names its status. The pin the
 fakes could not carry now exists: the real launcher script, executed
 twice by a real shell, runs the payload once (the started-marker guard,
 now also carried by `LocalSprites`) and names a bare exit's status.
+
+## 2026-12-03 — the reviewer asks for reasoning the way the routine does, and replays it across tool turns (#970)
+
+Parity slice 2. On #661 the service, with all five key lenses running,
+found none of the four key Minors the Claude Code protocol review found,
+and the offline procedure diff traced part of that to how the model is
+asked to think. Two defects shipped until now: the request sent
+`reasoning` as a `max_tokens` hint derived from the output cap — for a
+model that takes an effort natively, OpenRouter derives the level from
+that budget, and the effective level was never verified against the
+medium the routine's session runs at — and the replayed assistant
+tool-call turn was `content` plus `tool_calls` only, so with `exclude:
+true` stripping the reasoning from every response, each turn re-reasoned
+from scratch (on the live #661 run the first turn of a lens thought the
+most and later turns thought far less, and two lenses answered clean
+after two turns).
+
+The agentic requests now carry the configured reasoning effort
+(`--reasoning-effort` / `ATLAS_REASONING_EFFORT`, `low`, `medium` or
+`high`, default `medium`, parsed once into a closed Literal and refused
+by name with the flag and the variable named) and no token hint; an
+explicit `--reasoning-max-tokens` keeps the token-hint form and wins,
+the unified `reasoning` parameter accepting either but not both
+(OpenRouter's reasoning-tokens guide, fetched 2026-12-03). The usage-log
+line and the completion span name what the request actually sent — the
+effort or the hint, never both, and neither when the request carries no
+`reasoning` parameter at all (an endpoint that does not list it). The
+reservation depends on neither.
+
+The replay: each tool-call response's `reasoning_details` are kept on
+the turn's `ToolCalls` and on the `AssistantCalls` the loop appends, and
+go back unmodified and in order on that turn's assistant message in the
+next request — the guide's "Preserving Reasoning" instruction, the
+behavior Claude Code's own tool loop has. The service's requests no
+longer send `exclude: true` (it removes the reasoning from the response;
+the tokens are billed either way), and the blocks are treated as opaque:
+they stay in memory only, reaching no file the run writes, no draft, no
+trace and no log — a sentinel placed in `reasoning_details` is pinned
+absent from all of them while the replayed request carries it. A
+response without usable `reasoning_details` — a scripted model, or a
+route that returned none, or one whose array carries non-object
+entries — produces exactly the assistant message the service always
+sent. What the offline tests cannot settle is whether
+every route that accepts `effort` also returns `reasoning_details` when
+`exclude` is not sent; the owner's live re-run of the #961 fixture
+against the frozen key, after merge and outside this repo, is the check
+(baseline main `6eb345ef`: 5 of 7 key items at $1.04; pass at least 5
+found, none of the five lost). The one-shot `review` path keeps its
+token hint and `exclude: true` — no tool loop runs there to replay
+anything. D108 carries the decision.

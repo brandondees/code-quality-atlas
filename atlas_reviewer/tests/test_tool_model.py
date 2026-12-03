@@ -26,6 +26,7 @@ from atlas_reviewer.lens_loop import (
     AssistantCalls,
     SharedPrefix,
     Spend,
+    ToolCalls,
     ToolRequest,
     ToolResults,
     TurnRequest,
@@ -112,7 +113,13 @@ def sent(fake: OpenRouterFake) -> dict:
     return json.loads(body)
 
 
-def tool_response(name="diff_stat", arguments="{}", usage=None, finish="tool_calls"):
+def tool_response(
+    name="diff_stat", arguments="{}", usage=None, finish="tool_calls", reasoning=None
+):
+    if reasoning is None:
+        message = {"content": None}
+    else:
+        message = {"content": None, "reasoning_details": reasoning}
     return reply(
         completion(
             text="",
@@ -122,8 +129,8 @@ def tool_response(name="diff_stat", arguments="{}", usage=None, finish="tool_cal
         | {
             "choices": [
                 {
-                    "message": {
-                        "content": None,
+                    "message": message
+                    | {
                         "tool_calls": [
                             {
                                 "id": "call_1",
@@ -235,6 +242,76 @@ def test_an_endpoint_without_reasoning_records_no_effort_and_no_hint():
     assert facts is not None
     assert facts.reasoning_effort is None
     assert facts.reasoning_hint is None
+
+
+def test_a_tool_turns_reasoning_details_are_replayed_on_its_assistant_turn():
+    """OpenRouter's preserving-reasoning guide (fetched 2026-12-03): the
+    previous turn's `reasoning_details` go back unmodified and in order,
+    on the assistant turn that produced them, so the model continues its
+    reasoning from where it left off instead of re-reasoning from
+    scratch. The blocks stay in memory only: they ride the next request's
+    assistant message and reach no file, draft, trace or log (the
+    sentinel run pins that in test_cli)."""
+    details = [
+        {"id": "rs_1", "format": "unknown", "text": "reading the diff first"},
+        {"id": "rs_2", "format": "openai-responses-v1", "summary": "second block"},
+    ]
+    lens, fake = model(tool_response(reasoning=details), reply(completion("done")))
+    first = lens.turn(request())
+    assert isinstance(first, ToolCalls)
+    assert first.reasoning_details == details
+    lens.turn(
+        request(
+            AssistantCalls(first.calls, first.reasoning_details),
+            ToolResults(("fenced result",)),
+        )
+    )
+    ((_m, _u, _h, replayed),) = fake.chat_requests()[1:]
+    body = json.loads(replayed)
+    assistant = [m for m in body["messages"] if m["role"] == "assistant"]
+    assert len(assistant) == 1
+    # Unmodified and in order: the sent value equals the response's own.
+    assert assistant[0]["reasoning_details"] == details
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        None,
+        [],
+        "a reasoning string",
+        {"text": "not an array"},
+        ["not", "reasoning", "objects"],
+        [{"id": "rs_1"}, "not a dict"],
+    ],
+)
+def test_a_response_without_usable_reasoning_details_replays_todays_message(
+    reasoning,
+):
+    """A response without `reasoning_details` -- a scripted model, or a
+    route that returned none -- produces exactly today's assistant
+    message: `content` plus `tool_calls`, nothing added. An array that
+    carries anything other than reasoning-detail objects is treated the
+    same way: nothing is replayed."""
+    lens, fake = model(tool_response(reasoning=reasoning), reply(completion("done")))
+    first = lens.turn(request())
+    assert isinstance(first, ToolCalls)
+    assert first.reasoning_details is None
+    lens.turn(request(AssistantCalls(first.calls), ToolResults(("fenced result",))))
+    ((_m, _u, _h, replayed),) = fake.chat_requests()[1:]
+    body = json.loads(replayed)
+    turn = body["messages"][1]
+    assert turn == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": turn["tool_calls"][0]["id"],
+                "type": "function",
+                "function": {"name": "diff_stat", "arguments": "{}"},
+            }
+        ],
+    }
 
 
 def test_a_finalize_turn_keeps_the_tools_alongside_the_tool_history():
