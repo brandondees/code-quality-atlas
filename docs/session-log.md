@@ -25,9 +25,12 @@ completed first half (days 1–15) instead, named
 `session-log-<YYYY-MM>-01-to-15.md`; the second half follows once the month
 closes. Archives so far:
 [`session-log-2026-06-to-08.md`](session-log-2026-06-to-08.md) (June–August,
-the first rotation) and
-[`session-log-2026-09-01-to-15.md`](session-log-2026-09-01-to-15.md) (the first
-half-month rotation). This file carries 2026-09-16 onward.
+the first rotation),
+[`session-log-2026-09-01-to-15.md`](session-log-2026-09-01-to-15.md) (the
+first half-month rotation), and
+[`session-log-2026-09-16-to-11-30.md`](session-log-2026-09-16-to-11-30.md)
+(September 16 through November 30, the rotation D115's scope change carried
+out). This file carries 2026-12-01 onward.
 
 ---
 

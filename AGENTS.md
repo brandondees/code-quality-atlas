@@ -19,7 +19,7 @@ issues/PRs — check these before reporting nothing's queued:
   turning points in the project only (D115, 2026-12-03): routine code PRs
   and their fix rounds get no entry — the PR body, its commits and the
   `D<n>` entry in `open-questions.md` already record them. Carries
-  2026-09-16 onward; older entries rotate out into dated
+  2026-12-01 onward; older entries rotate out into dated
   `docs/session-log-<range>.md` archives once this file grows past ~1,500
   lines (#467), by whole month or, when one month alone overruns, by
   half-month (#520). See its own header for the current scope and rotation

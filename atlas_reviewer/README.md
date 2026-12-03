@@ -2264,11 +2264,13 @@ The grounding pre-pass runs only what the image carries: a repo test that
 needs another program — the zips tests' `zip`, for example — fails in the
 runner unless the repo's setup spec provides it, and that failure is
 expected, not a harness fault. This repository's own `tests/` step reads
-plain now — the `CI_*` workflow-expression exports the old session-log
-currency gate needed went with that gate (D115) — so the grounding pass
-runs its `python -m pytest tests/ -q --cov=tooling` like any other
-reproducible declared command; a step whose env or run line still carries
-a workflow expression is named unreproducible instead, never run as
+plain since D115 removed the `CI_*` workflow-expression exports the old
+session-log currency gate needed — and grounding parses the review's
+merge-base tree, so this holds for a review whose base includes that
+change: the pass runs the step's `python -m pytest tests/ -q
+--cov=tooling` like any other reproducible declared command, while a
+review of an older base sees the expression-carrying `env:` the step
+still had and names the command unreproducible instead, never run as
 literal brace text.
 
 ## Diff coverage
