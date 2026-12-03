@@ -7579,6 +7579,7 @@ the many-row table and the bounded-table-with-named-gaps tests failed on the
 first cut; the no-`Cover`-column header, the last-table-not-a-splice, and the
 stray-`TOTAL`-with-no-header-of-its-own pins hold the regex and the pairing
 against their mutants. The D110 entry carries the update.
+
 ## 2026-12-03 — the guard's user resolves absolute paths from the copies (#875, parity slice 1's privilege piece)
 
 Issue #875's mechanism, reproduced under `sudo` on main before the fix: the
