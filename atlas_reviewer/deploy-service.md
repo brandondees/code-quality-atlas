@@ -64,6 +64,7 @@ ATLAS_ALLOW_LIVE_INFERENCE=1
 ATLAS_SERVICE_PROVIDER=openrouter
 ATLAS_HEAD_CHANGE_POLICY=keep
 ATLAS_HEAD_CHANGE_CANCEL_FRACTION=0.5
+ATLAS_REVIEW_COMMAND_LOGIN=
 ```
 
 `ATLAS_GITHUB_WEBHOOK_SECRET` is new. It is the App webhook secret, at
@@ -72,6 +73,17 @@ private key may be one line with literal `\n` sequences. The service
 refuses to listen without the webhook secret, the three `ATLAS_GITHUB_APP_*`
 values and `ATLAS_GITHUB_INSTALLATION_ID`, and, for the default `openrouter`
 provider, `ATLAS_ALLOW_LIVE_INFERENCE=1`.
+
+`ATLAS_REVIEW_COMMAND_LOGIN` is a setting, not a secret: it names the one
+login whose `/atlas review` comment queues a review, compared without
+case. Unset, the trigger stays with the repository's owner as GitHub
+computes it — the comment's `author_association` must be `OWNER` — and
+the setting exists for a deployment whose review commands come from an
+account that is not the owner. One boundary: `OWNER` is the association
+GitHub computes for the owner of a user-owned repository; on a
+repository owned by an **organization**, the org's owner role comes
+through as `MEMBER`, so an org-owned deployment names its triggering
+account here rather than relying on the association.
 
 The child also receives the model settings when they are set on the
 Machine. They are not secrets, and they do not belong in `service.env`.
@@ -267,7 +279,10 @@ and pass `--app "$APP"` on every command in this runbook, which the fences
 already do. The payload URL is then `https://<that-name>.fly.dev/webhook`.
 Set the webhook secret to the same value as
 `ATLAS_GITHUB_WEBHOOK_SECRET`. Content type JSON. Subscribe to
-**Pull requests** and nothing else. The installation must include
+**Pull requests** and **Issue comments**, and nothing else. The Issue
+comments subscription feeds the `/atlas review` comment trigger (D105):
+without it, a comment that should queue a review never reaches the
+service at all. The installation must include
 `brandondees/code-quality-atlas`, and the App itself must grant read on
 contents, checks, actions, pull requests and issues: the parent's
 read-token mint requests all five, so an installation whose App is
@@ -334,6 +349,29 @@ run. A delta review's post adds the per-lens decisions (D83): which
 lenses the follow-up re-ran and which it reused, each with the
 coordinator's reason. A reused lens the round re-assessed under D73
 (round-1 review of #760) shows that on its line, with the note.
+
+One `issue_comment` delivery queues too, on the comment trigger (D105): a
+`created` comment on an open, non-draft pull request in an allowlisted
+repository, posted by the repository's owner (or the one login
+`ATLAS_REVIEW_COMMAND_LOGIN` names), whose trimmed body is exactly
+`/atlas review`, queues the usual review of the pull request's current
+head — the queue's dedupe and the head-change policy decide from there
+exactly as a `pull_request` delivery's would. The comment payload names
+the issue but not the head, so the service reads the current head with
+one bounded call, and the read's own reply is the authoritative answer
+for the head, the state and the draft flag — a pull request that closed
+or turned draft between the comment and the read, or a payload that
+omitted the draft flag, is refused by the read's fail-closed checks, not
+queued. A read that fails, runs past the handler's shared read
+budget, or names no head ignores the comment with the gap recorded on the
+telemetry. Everything else on `issue_comment` is ignored with its fixed
+reason — another action, an issue that is not a pull request, a closed or
+draft pull request, a repository off the allowlist, a commenter who is
+not the owner, and any body that trims to something else. The repo's own
+`REVIEW.md` narrowing does not apply to the trigger: it narrows
+event-driven admission by the delivery's pull-request fields, which a
+comment payload does not carry, and a review the owner explicitly asked
+for is the request itself. The daily spend bounds apply before that read.
 
 ## The status on the pull request (issue #910)
 
