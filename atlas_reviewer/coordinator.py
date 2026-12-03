@@ -512,7 +512,13 @@ class AgenticReview:
         or no pull request, are not that gap. A lens is held to its own
         entries only (#692): one clean run of that lens covers it, however
         its other entries -- an earlier NOT RUN, a later NOT RUN -- ended;
-        the failures stay in the draft, marked recovered."""
+        the failures stay in the draft, marked recovered. A lens held
+        partial only by a lens-scoped timeout -- a timed-out lens command
+        or the lens's own wall clock (#940, Brandon's Dec 1 decision) --
+        is covered when another lens ran clean, the unread-file gate
+        having already held every changed file read; with no clean lens
+        anywhere it blocks, its partial verdict being the only coverage
+        the review has."""
         if _lens_gap(self):
             return False
         if self.merge is not None and not self.merge.applied:
@@ -4251,6 +4257,38 @@ def _headline(review: AgenticReview, scrub: Callable[[str], str]) -> str:
                 f"the earlier review's settled result "
                 f"({len(review.reused_lenses)} reused)."
             )
+        clean = _clean_runs(review.lenses)
+        timeouts = sorted(
+            {
+                r.lens
+                for r in review.lenses
+                if r.state is LensState.PARTIAL
+                and r.outcome is not None
+                and r.outcome.timeout_partial
+                and r.lens not in clean
+            }
+        )
+        if timeouts:
+            # The timeout policy's lens-scoped half (issue #940): the
+            # headline cannot claim every lens ran whole when one ended
+            # partial on a timed-out command or its own wall clock -- the
+            # lens lines name what timed out, and the coverage stands on
+            # the clean lenses' reads. The sentence replaces the
+            # ran-whole claim instead of appending to it, so the two
+            # cannot contradict each other; and a lens a later clean run
+            # recovered (#692) is not named -- its clean run is the
+            # coverage, as it is for any superseded failure.
+            named = " and ".join(timeouts)
+            ran = (
+                f"{named} ended partial on a timeout (named in the lens "
+                "lines); the clean lenses' reads cover the change."
+            )
+            if review.reused_lenses:
+                ran += (
+                    " Every other planned lens ran attested or was reused "
+                    "from the earlier review's settled result "
+                    f"({len(review.reused_lenses)} reused)."
+                )
         return (
             f"**Review event: {review.event.value}.** Verdict: {review.verdict.value}. "
             + ran
@@ -4365,17 +4403,43 @@ def _entries_by_lens(lenses: Sequence[LensResult]) -> dict[str, list[LensResult]
 
 
 def _uncovered_lens(lenses: Sequence[LensResult]) -> bool:
-    """Whether any lens lacks a clean run of its own (#692, D76): a lens
+    """Whether any lens lacks coverage of its own (#692, D76): a lens
     blocks coverage unless at least one of its entries is clean, however
-    its other entries ended. Supersession is by presence, not position --
-    a later clean run supersedes an earlier NOT RUN, and a later NOT RUN
-    does not undo an earlier clean run -- and per lens, so one lens's
-    clean run never covers another lens's failure. The one "is this lens
-    covered" predicate: the headline and the draft's recovered notes read
-    `_clean_runs`, the same rule from the clean side."""
+    its other entries ended -- with one carve-out (issue #940, Brandon's
+    Dec 1 decision): a lens held partial only by a lens-scoped timeout (a
+    timed-out lens command, or the lens's own wall clock) does not block
+    when at least one other lens ran clean. The timeout invalidates only
+    what it impacted -- that lens's own verdict -- so the review stands on
+    the sibling's clean read, the unread-file gate having already held
+    every changed file read. With no clean lens anywhere there is no
+    sibling to stand on, so every non-clean lens blocks exactly as
+    before. The carve-out reaches a lens with no clean entry only when
+    every entry it has is a timeout-partial: one real-gap entry keeps
+    its lens uncovered whatever timeout-partial entries sit beside it --
+    a FAILED entry, a NOT RUN entry, or any cause beside the timeouts --
+    because the timeout invalidates only its own attempt's impact, never
+    the lens's other gap; and a clean run of the same lens supersedes
+    everything, as the clean rule (#692) already does. Supersession is
+    by presence, not position -- a later clean run supersedes an earlier
+    NOT RUN, and a later NOT RUN does not undo an earlier clean run --
+    and per lens, so one lens's clean run never covers another lens's
+    failure. The one "is this lens covered" predicate: the headline and
+    the draft's recovered notes read `_clean_runs`, the same rule from
+    the clean side."""
+    entries = _entries_by_lens(lenses)
+    if not any(
+        entry.state is LensState.CLEAN for group in entries.values() for entry in group
+    ):
+        # No lens ran clean anywhere (#940): a timeout-partial lens is
+        # then the only coverage the review has, so it blocks.
+        return bool(entries)
     return any(
-        all(entry.state is not LensState.CLEAN for entry in entries)
-        for entries in _entries_by_lens(lenses).values()
+        all(entry.state is not LensState.CLEAN for entry in group)
+        and any(
+            entry.outcome is None or not entry.outcome.timeout_partial
+            for entry in group
+        )
+        for group in entries.values()
     )
 
 
@@ -4388,7 +4452,9 @@ def _lens_gap(review: AgenticReview) -> str:
     both the scoped and the no-scope paths -- an unread-only partial is
     not a clean run, so it never excuses a sibling that failed for a real
     cause; the files it left unread gate separately through
-    `_unread_paths`. A reused lens (D83) is no entry here at all: its
+    `_unread_paths`. The one carve-out is #940's: a lens held partial
+    only by a lens-scoped timeout does not block beside a clean sibling.
+    A reused lens (D83) is no entry here at all: its
     reuse is its coverage for the files its settled result read at the
     delta base -- but a file the delta touched only a lens that ran this
     round can have read, so `_delta_uncovered`'s paths gate first, and
@@ -4794,6 +4860,14 @@ def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
         parts.append(
             f"{names} exploration call(s) timed out (noted; the tool stayed available)"
         )
+    if o.timed_out_tools:
+        # The timeout policy's lens-scoped half (issue #940, Brandon's
+        # Dec 1 decision): the lens command that ran past its own clock
+        # is named here, and the lens's own state stays partial -- its
+        # verdict does not stand. The attestation's tuple is the one
+        # source of truth, as with `noted_tools`.
+        names = " and ".join(sorted(set(o.timed_out_tools)))
+        parts.append(f"{names} timed out (the lens stayed partial)")
     repairs = o.nudges.count("quote-repair")
     if repairs:
         parts.append(f"{repairs} quote-repair turn(s)")

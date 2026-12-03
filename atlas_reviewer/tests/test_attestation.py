@@ -124,6 +124,48 @@ def test_an_attempt_is_clean_only_when_attested_with_nothing_cut_short(
     assert outcome.retryable is retryable
 
 
+@pytest.mark.parametrize(
+    ("attestation", "causes", "covered"),
+    [
+        (Attestation.ATTESTED, {Cause.COMMAND_TIMEOUT}, True),
+        (Attestation.ATTESTED, {Cause.LENS_CLOCK}, True),
+        (Attestation.ATTESTED, {Cause.COMMAND_TIMEOUT, Cause.LENS_CLOCK}, True),
+        (Attestation.UNACKNOWLEDGED, {Cause.LENS_CLOCK}, True),
+        (Attestation.ATTESTED, {Cause.TOOL_GAP}, False),
+        (Attestation.ATTESTED, {Cause.COMMAND_TIMEOUT, Cause.TOOL_GAP}, False),
+        (Attestation.ATTESTED, {Cause.COMMAND_TIMEOUT, Cause.FILES_UNREAD}, False),
+        (Attestation.MISACKNOWLEDGED, {Cause.COMMAND_TIMEOUT}, False),
+        (Attestation.ATTESTED, set(), False),
+        (Attestation.UNACKNOWLEDGED, set(), False),
+    ],
+    ids=[
+        "command-timeout",
+        "lens-clock",
+        "both-timeouts",
+        "clock-cut-no-reply",
+        "tool-gap",
+        "timeout-and-gap",
+        "timeout-and-unread",
+        "failed-attestation",
+        "clean-is-not-a-partial",
+        "partial-with-no-cause",
+    ],
+)
+def test_the_timeout_partial_reads_only_lens_scoped_timeouts(
+    attestation, causes, covered
+):
+    """The typed model behind #940's carve-out: an attempt is a
+    timeout-partial exactly when its state is PARTIAL and every cause is
+    a lens-scoped timeout -- a timed-out lens command or the lens's own
+    wall clock. Anything else (an unavailable tool, unread files, a
+    failed attestation, a clean run) is not; and a partial with an empty
+    cause set -- the resume path's shape, cut short by nothing in
+    particular -- is not a timeout partial either, whatever the subset
+    check reads on the empty set."""
+    outcome = AttemptOutcome(attestation, frozenset(causes))
+    assert outcome.timeout_partial is covered
+
+
 def test_a_checked_finding_is_verified_or_unverified_never_both():
     f = finding()
     assert CheckedFinding(f, QuoteSource.HEAD).verified
@@ -202,6 +244,34 @@ def test_a_finished_attempt_reads_back_exactly(tmp_path):
     book.finish(KEY, 1, outcome(causes=frozenset({Cause.TOOL_GAP})), scrub=str)
     (attempt,) = ledger(tmp_path).attempts(KEY)
     assert attempt == Attempt(1, outcome(causes=frozenset({Cause.TOOL_GAP})))
+
+
+def test_a_timed_out_commands_names_ride_the_ledger_both_ways(tmp_path):
+    """#940: the lens-scoped timeout's tool names are the attestation's
+    own tuple, written per attempt and read back exactly -- the draft
+    renders what the ledger carries, never a recount."""
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    timed = outcome(
+        causes=frozenset({Cause.COMMAND_TIMEOUT}), timed_out_tools=("run_tests",)
+    )
+    book.finish(KEY, 1, timed, scrub=str)
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt == Attempt(1, timed)
+    assert attempt.outcome.timed_out_tools == ("run_tests",)
+
+
+def test_a_ledger_line_from_before_the_timeout_field_has_no_timed_out_tools(tmp_path):
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(KEY, 1, outcome(), scrub=str)
+    lines = book.path.read_text().splitlines()
+    finished = json.loads(lines[-1])
+    del finished["outcome"]["timed_out_tools"]
+    lines[-1] = json.dumps(finished)
+    book.path.write_text("\n".join(lines) + "\n")
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt.outcome.timed_out_tools == ()
 
 
 def test_a_ledger_line_from_before_the_file_gate_has_no_unread_list(tmp_path):
