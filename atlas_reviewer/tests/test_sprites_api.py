@@ -448,8 +448,10 @@ def test_every_exec_in_a_review_is_built_the_same_way():
     wrapper alone sets the environment."""
     from atlas_reviewer.runner import (
         DEFAULT_TOOLS,
+        FIRST_FRAME_BUDGET_S,
         MINIMAL_ENV,
         START_MARKER,
+        STDIN_SEND_MIN_BYTES_S,
         TRIVIAL_TOOL,
     )
 
@@ -479,7 +481,16 @@ def test_every_exec_in_a_review_is_built_the_same_way():
         # A detached launcher closes its background group's stdin too,
         # so its wrapper carries a second `</dev/null`.
         assert argv[7].count("</dev/null") >= (0 if body else 1)
-        assert (window.first_byte_s is None) == bool(body)
+        # Every exec carries a first-byte window (issue #1010); one
+        # carrying a body gets the first-frame budget grown by its
+        # body's floor-rate send time, the response not starting before
+        # the body lands.
+        if body:
+            assert window.first_byte_s == FIRST_FRAME_BUDGET_S + -(
+                -len(body) // STDIN_SEND_MIN_BYTES_S
+            )
+        else:
+            assert window.first_byte_s is not None
 
 
 def test_a_review_runs_python_tools_only_by_the_resolved_absolute_path():
@@ -502,6 +513,7 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     from atlas_reviewer.runner import (
         FIRST_FRAME_BUDGET_S,
         PROBE_BUDGET_S,
+        STDIN_SEND_MIN_BYTES_S,
         UPLOAD_BUDGET_S,
         ToolSpec,
     )
@@ -529,7 +541,13 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     assert windows == [
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(UPLOAD_BUDGET_S, None),
+        # The upload's window is the first-frame budget grown by its
+        # body's floor-rate send time (issue #1010), the response not
+        # starting before the body lands.
+        StreamWindow(
+            UPLOAD_BUDGET_S,
+            FIRST_FRAME_BUDGET_S + -(-len(SOURCE_TARBALL) // STDIN_SEND_MIN_BYTES_S),
+        ),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         *holds,
         *holds,

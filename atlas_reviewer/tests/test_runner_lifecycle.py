@@ -54,6 +54,7 @@ from atlas_reviewer.runner import (
     SOURCE_ARCHIVE,
     START_MARKER,
     STDIN_CHECK_BYTES,
+    STDIN_SEND_MIN_BYTES_S,
     TRIVIAL_TOOL,
     UPLOAD_BUDGET_S,
     UPLOAD_CHECK_BYTES,
@@ -4008,24 +4009,112 @@ def _inner(script):
     return body.rsplit("\n}", 1)[0]
 
 
-def test_only_commands_without_input_get_the_first_frame_window():
+def test_the_first_frame_window_covers_stdin_bodies():
+    """Every exec asks for the run's first-frame window, except the hold
+    execs, whose own 15-second budget is the smaller window they are
+    given (issue #1010). An exec carrying stdin asks for more: its
+    response cannot start before its request body lands, so its window
+    is the first-frame budget plus the whole seconds the body needs at
+    the floor send rate -- a part still making progress at even that
+    rate is never failed by the window."""
     api = FakeSprites(rules=PY_RULES)
     run_disposable(
         api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, (COMPILEALL,)), name=NAME,
         deadline_s=600.0, clock=FakeClock(), first_frame_s=5.0,
     )  # fmt: skip
-    assert api.first_bytes_seen == [5.0, 5.0, None] + [5.0] * 13
+    for stdin, window in zip(api.stdin_seen, api.first_bytes_seen, strict=True):
+        if stdin:
+            assert window == 5.0 + -(-len(stdin) // STDIN_SEND_MIN_BYTES_S)
+        else:
+            assert window in (5.0, HOLD_BUDGET_S)
     run(api := FakeSprites(rules=PY_RULES), tools=(COMPILEALL,), deadline_s=600.0)
-    # Every no-input exec asks for the run's first-frame window, except
-    # the hold execs, whose own 15-second budget is the smaller window
-    # they are given.
-    assert set(api.first_bytes_seen) - {None} == {FIRST_FRAME_BUDGET_S, HOLD_BUDGET_S}
+    assert set(api.first_bytes_seen) == {
+        FIRST_FRAME_BUDGET_S,
+        HOLD_BUDGET_S,
+        FIRST_FRAME_BUDGET_S + -(-len(SOURCE_TARBALL) // STDIN_SEND_MIN_BYTES_S),
+    }
 
 
 def test_the_first_frame_window_never_exceeds_the_exec_budget():
     api = FakeSprites(rules=PY_RULES)
     run(api, tools=(COMPILEALL,), deadline_s=12.0)
     assert api.first_bytes_seen[0] == 12.0
+
+
+class _SilentUpload(FakeSprites):
+    """The transport the r4 hang rode (issue #1010's #961 evidence): the
+    part's request went out and no response byte ever came. The fake
+    models what the window the runner grants decides: with a first-frame
+    window the exchange dies at that bound, silent; without one it rides
+    to the exec's total -- the `response incomplete after 0 bytes within
+    300s` the eval logged."""
+
+    def __init__(self, clock, **kwargs):
+        super().__init__(rules=OK_RULES, **kwargs)
+        self.clock = clock
+
+    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+        if stdin:
+            if first_byte_s is None:
+                raise StreamTimeoutError(
+                    f"POST https://api.sprites.dev/v1/sprites/{name}/exec: "
+                    f"response incomplete after 0 byte(s) within {timeout_s:g}s",
+                    b"",
+                    first_byte=False,
+                )
+            self.clock.advance(first_byte_s)
+            raise StreamTimeoutError(
+                f"POST https://api.sprites.dev/v1/sprites/{name}/exec: "
+                f"no response byte within {first_byte_s:g}s",
+                b"",
+                first_byte=True,
+            )
+        return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+
+def test_a_silent_upload_fails_inside_the_first_frame_window():
+    """An upload exec -- stdin set -- whose part produces no frame fails
+    at its first-frame window, not at the upload budget: the hung part
+    used to sit silent for the whole 300s and only then fail."""
+    clock = FakeClock()
+    api = _SilentUpload(clock)
+    telemetry = Telemetry(clock, scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    failed = next(
+        e
+        for e in telemetry.events
+        if e.phase == "exec" and e.status == "error" and "bytes_sent" in e.fields
+    )
+    window = FIRST_FRAME_BUDGET_S + -(
+        -failed.fields["bytes_sent"] // STDIN_SEND_MIN_BYTES_S
+    )
+    assert failed.fields["first_frame_s"] == window
+    assert window < UPLOAD_BUDGET_S
+    assert f"within {window:g}s" in failed.error
+    assert "response incomplete after 0 byte(s) within 300s" not in failed.error
+    assert "silent -- no output frame" in outcome.report.note
+
+
+def test_an_upload_window_covers_the_bodys_floor_rate_send():
+    """Every stdin exec's first-frame window is the first-frame budget
+    plus its body's floor-rate send time: an upload still making progress
+    at even the floor rate is never failed by the window, and the window
+    never reaches the upload budget."""
+    api = FakeSprites(rules=OK_RULES)
+    run(api, deadline_s=600.0)
+    carrying = [
+        (stdin, window)
+        for stdin, window in zip(api.stdin_seen, api.first_bytes_seen, strict=True)
+        if stdin
+    ]
+    assert carrying
+    for stdin, window in carrying:
+        assert window == FIRST_FRAME_BUDGET_S + -(-len(stdin) // STDIN_SEND_MIN_BYTES_S)
+        assert window < UPLOAD_BUDGET_S
 
 
 class _SilentVersion(FakeSprites):
