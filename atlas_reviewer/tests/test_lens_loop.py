@@ -2751,6 +2751,53 @@ def test_the_prefix_is_byte_identical_across_lenses_and_a_retry():
     assert first == second == retried
 
 
+def test_the_prefix_system_presents_the_tools_as_reaching_the_repository(
+    tmp_path,
+):
+    """Parity slice 1a: the prefix path's reading paragraph presents the
+    tools as how the lens reads the rest of the repository beyond the
+    inlined diff -- the way the Claude Code routine's lens works in a
+    checkout with its read and search tools -- instead of framing them as
+    a fallback for what the diff block does not hold. Asserted on the
+    system text a prefixed lens request carries, built through the public
+    attempt path with a scripted model."""
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final()])
+    )
+    (request,) = model.requests
+    prefix = request.prefix
+    assert prefix is not None
+    system = " ".join(prefix.system.split())
+    # The tools reach the repository beyond the diff block, at any staged
+    # revision, for whatever the lens body asks beyond the diff.
+    assert "The tools reach the rest of the repository" in system
+    assert "read_file, grep and list_files read, search and list files" in system
+    assert "the history tools read the pull request's git history" in system
+    assert "the run tools, when the review offers them" in system
+    assert "for whatever the lens body asks you to check beyond that block" in system
+    # The old fallback framing is gone from the prefix path.
+    assert "The tools remain for what that block does not hold" not in system
+    assert "diff_file pages a diff again" not in system
+    # The sentences the slice does not touch survive.
+    assert "labelled pull-request-diff" in system
+    assert "Read the head file with read_file before you cite it" in system
+    assert "A head read does not replace the diff" in system
+    assert "Report only what you read." in system
+    assert outcome.state is LensState.CLEAN
+
+
+def test_the_paged_reading_paragraph_is_unchanged_by_the_prefix_reword():
+    """The paged layout's reading paragraph is untouched: it still reads
+    the change through the tools from the changed-file list, and carries
+    neither the prefix's new framing nor the prefix's old one."""
+    paged = " ".join(INSTRUCTIONS.split())
+    assert "Read the change with the tools" in paged
+    assert "read every changed file's diff with diff_file" in paged
+    assert "including every later page a truncated page names" in paged
+    assert "The tools reach the rest of the repository" not in paged
+    assert "The tools remain for what that block does not hold" not in paged
+
+
 def test_the_prefix_path_attests_coverage_from_what_the_prefix_held(tmp_path):
     """Mutant P4: attesting from `diff_file` chains on the prefix path
     leaves a no-tool-call attempt partial instead of clean, and a clean
