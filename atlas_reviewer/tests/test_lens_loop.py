@@ -2864,9 +2864,9 @@ def test_the_prefix_system_presents_the_tools_as_reaching_the_repository(
     system text a prefixed lens request carries, built through the public
     attempt path with a scripted model."""
     outcome, model, _spend = attempt(
-        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final()])
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()])
     )
-    (request,) = model.requests
+    request = model.requests[0]
     prefix = request.prefix
     assert prefix is not None
     system = " ".join(prefix.system.split())
