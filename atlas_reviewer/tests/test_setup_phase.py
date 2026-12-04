@@ -31,11 +31,12 @@ from atlas_reviewer.runner import (
     DETACHED_LONG_POLL_TAG,
     EGRESS_SETTLE_ATTEMPTS,
     SetupSpec,
+    parse_exit,
     run_session,
 )
-from atlas_reviewer.sprite_hold import hold_call
+from atlas_reviewer.sprite_hold import hold_script
 
-from .helpers import HEAD, OLD, FakeClock, source_tarball
+from .helpers import HEAD, OLD, FakeClock, hold_call, source_tarball
 from .test_bridge_runs import framed
 from .test_bridge_runs import staged as staged_reply
 
@@ -428,8 +429,10 @@ def test_a_frozen_sprite_s_setup_finishes_under_the_hold(monkeypatch):
     api = FakeSprites(rules=DENY_EGRESS, freeze_when_idle=True, detached_polls=50)
     report = run_setup(api, SetupSpec((SETUP_ECHO,)), deadline_s=2000.0, clock=clock)
     assert report.status is RunnerStatus.COMPLETED, report.note
-    # The completion rode the hold, not the fallback: the exec's hold was
-    # created, refreshed across the wait, and released.
+    # The completion rode the hold, not the fallback: the exec's hold
+    # was created, refreshed across the wait, and released -- the full
+    # sequence, one create, only refreshes between, and the delete last
+    # with nothing after it.
     methods = [
         method
         for c in api.calls
@@ -438,7 +441,7 @@ def test_a_frozen_sprite_s_setup_finishes_under_the_hold(monkeypatch):
         if held is not None and held[1].startswith("atlas-exec-")
         for method in [held[0]]
     ]
-    assert "POST" in methods and "PUT" in methods and "DELETE" in methods
+    assert methods == ["POST", *(["PUT"] * (len(methods) - 2)), "DELETE"]
 
 
 def test_a_frozen_sprite_s_setup_stalls_when_the_hold_is_never_refreshed(monkeypatch):
@@ -478,6 +481,38 @@ def test_a_frozen_sprite_long_polls_when_no_socket_exists(monkeypatch):
     assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
     assert not any("atlas-task-hold" in s for s in scripts)
     assert waits and all(w <= DETACHED_LONG_POLL_GAP_S for w in waits)
+
+
+def test_a_frozen_fake_refuses_a_duplicate_hold_create():
+    """The Tasks API behind the freeze model refuses a create whose name
+    already exists: the guest script exits nonzero, the failure the
+    runner's own hold client fails closed on. A refresh -- the PUT --
+    answers over the same name, the upsert the release guard exists for,
+    and a delete frees the name for a later create."""
+    api = FakeSprites(freeze_when_idle=True)
+    api.create("sprite")
+    post = hold_script(
+        "/.sprite/api.sock",
+        "POST",
+        "/v1/tasks/atlas-exec-abc",
+        '{"name": "atlas-exec-abc", "expire": "5m"}',
+    )
+    put = hold_script(
+        "/.sprite/api.sock", "PUT", "/v1/tasks/atlas-exec-abc", '{"expire": "5m"}'
+    )
+    delete = hold_script("/.sprite/api.sock", "DELETE", "/v1/tasks/atlas-exec-abc", "")
+
+    def hold_exit(script):
+        raw = api.exec("sprite", ["/bin/sh", "-c", script], b"", 15.0)
+        code, _text = parse_exit(raw.decode())
+        return code
+
+    assert hold_exit(post) == 0
+    assert hold_exit(post) == 1  # the duplicate create is the API's conflict
+    assert hold_exit(put) == 0
+    assert hold_exit(delete) == 0
+    assert hold_exit(put) == 0  # the PUT upserts over a deleted name
+    assert hold_exit(delete) == 0  # and a delete of nothing is already gone
 
 
 # ------------------------------------------------------ the bridge pass

@@ -40,7 +40,7 @@ from atlas_reviewer.runner import (
     PROBE_TAG,
     START_MARKER,
 )
-from atlas_reviewer.sprite_hold import hold_call
+from atlas_reviewer.sprite_hold import HOLD_SCRIPT_TAG
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
 
 
@@ -321,7 +321,11 @@ class FakeSprites:
             raise BoundaryError("exec connection closed")
         if self.freeze_when_idle:
             self._expire_holds(sprite)
-        hold = hold_call(script) if self.freeze_when_idle else None
+        hold = (
+            hold_call(script)
+            if self.freeze_when_idle and HOLD_SCRIPT_TAG in script
+            else None
+        )
         detached = None if hold is not None else self._detached_answer(sprite, script)
         if hold is not None:
             stdout, code = self._hold_answer(sprite, hold)
@@ -401,7 +405,12 @@ class FakeSprites:
         """One wake window per exec: every live hold spends one tick of
         its life on this exec, and a hold whose ticks are gone has
         expired -- the freeze model's stand-in for the task's 5-minute
-        expiry against the 60-second refresh cadence."""
+        expiry against the 60-second refresh cadence. The count is the
+        Sprite's execs in total -- every exec on it, whoever's hold
+        benefitted -- not per-task time: the fake has no clock, so a
+        tick is one exec call, and a hold's ticks measure how much
+        traffic the Sprite has served since its last refresh, which is
+        the same stand-in the tests set per model."""
         expired = [name for name, left in sprite.holds.items() if left <= 1]
         for name in expired:
             del sprite.holds[name]
@@ -443,7 +452,7 @@ class FakeSprites:
             return "\n".join(f"{PYTHON_TAG}:{p}:{v}" for p, v in self.pythons), 0
         if "wc -c" in script and _FEED_RE.search(script):
             return str(len(stdin)), 0
-        if "atlas-task-hold" in script:
+        if HOLD_SCRIPT_TAG in script:
             hold = hold_call(script)
             if hold is not None and hold[0] == "DELETE" and self.hold_delete_exit != 0:
                 return "", self.hold_delete_exit

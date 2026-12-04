@@ -43,6 +43,9 @@ if TYPE_CHECKING:
     from atlas_reviewer.runner import Session
 
 SOCKET_PATH = "/.sprite/api.sock"
+# The first line every `hold_script` exec carries: the marker the fake
+# and the tests classify hold traffic by, before any decoding.
+HOLD_SCRIPT_TAG = "# atlas-task-hold"
 HOST = "sprite"
 EXPIRE = "5m"
 REFRESH_S = 60.0
@@ -143,7 +146,7 @@ def hold_script(socket_path: str, method: str, target: str, body: str) -> str:
     )
     encoded = base64.b64encode(program.encode()).decode()
     return (
-        "# atlas-task-hold\n"
+        HOLD_SCRIPT_TAG + "\n"
         "/usr/bin/python3 -c "
         + shlex.quote("import base64,sys; exec(base64.b64decode(sys.argv[1]))")
         + " "
