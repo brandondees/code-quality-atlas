@@ -14,6 +14,15 @@ the next top-level bullet or heading: indented sub-bullets, and blank-line
 separated paragraphs that keep the indent. Two entries claiming one id fail
 rather than letting the later line win.
 
+Entries live in two places under the same rule: the legacy list in
+`docs/open-questions.md` (`D1` onward) and, for decisions from 2026-12-04,
+one file per decision under `docs/decisions/` (`d<PR>.md`, the id being the
+landing PR's number). The fragment arm adds two more enforced properties: a
+fragment present on the base survives as a byte-identical prefix of its
+branch copy, and a fragment's id must match its own file name -- so a
+renamed-away id or a stray `README.md` in the folder fails, not only an
+edited body.
+
 The base, per trigger:
 
 - a pull request's merge ref: the merge commit's first parent (`HEAD^1`),
@@ -44,8 +53,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC = "docs/open-questions.md"
+DECISIONS_DIR = "docs/decisions"
 _FETCH_HINT = "if the base looks stale, run `git fetch origin main` and re-run"
 _ENTRY_HEADING = re.compile(r"^- \*\*D(?P<id>\d+) — ")
+_FRAGMENT_NAME = re.compile(r"^" + DECISIONS_DIR + r"/d(?P<num>\d+)\.md$")
 
 
 def _under_ci() -> bool:
@@ -70,16 +81,68 @@ def _base_doc() -> str | None:
     if not (ROOT / ".git").exists():
         return None
     for ref in _base_refs(_under_ci()):
-        result = subprocess.run(
-            ["git", "show", f"{ref}:{DOC}"],
+        text = _base_ref_file(ref, DOC)
+        if text is not None:
+            return text
+    return None
+
+
+def _base_ref_file(ref: str, path: str) -> str | None:
+    """One file's text as of `ref`, or None when the read fails."""
+    result = subprocess.run(
+        ["git", "show", f"{ref}:{path}"],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def _base_fragment_texts() -> dict[str, str] | None:
+    """The base branch's decision fragments, by path, or None when no base
+    is readable and the run is not under CI. `ls-tree` on a ref without the
+    folder lists nothing and returns 0, which is a base with no fragments,
+    not a missing base. A fragment the ref lists but cannot then read makes
+    that ref unreadable -- the search moves to the next ref, and to None
+    when none can read every fragment it lists -- so a base fragment is
+    never silently dropped from the checked set."""
+    if not (ROOT / ".git").exists():
+        return None
+    for ref in _base_refs(_under_ci()):
+        listing = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", ref, DECISIONS_DIR],
             capture_output=True,
             text=True,
             cwd=ROOT,
             check=False,
         )
-        if result.returncode == 0:
-            return result.stdout
+        if listing.returncode != 0:
+            continue
+        texts: dict[str, str] = {}
+        readable = True
+        for path in [
+            line for line in listing.stdout.splitlines() if line.endswith(".md")
+        ]:
+            text = _base_ref_file(ref, path)
+            if text is None:
+                readable = False
+                break
+            texts[path] = text
+        if readable:
+            return texts
     return None
+
+
+def _current_fragments() -> dict[str, str]:
+    """The working tree's decision fragments, by path from the repo root."""
+    folder = ROOT / DECISIONS_DIR
+    if not folder.is_dir():
+        return {}
+    return {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(folder.rglob("*.md"))
+    }
 
 
 def _is_toplevel_boundary(line: str) -> bool:
@@ -164,6 +227,47 @@ def _failures(base_doc: str, current_doc: str) -> list[str]:
         problem = _violation(frozen, current)
         if problem is not None:
             failures.append(f"{did}: {problem}")
+    return failures
+
+
+def _fragment_failures(base: dict[str, str], current: dict[str, str]) -> list[str]:
+    """Every fragment-guard violation of `current` against `base`: a base
+    fragment removed or edited in place, a file name that is not
+    `d<number>.md`, a fragment without exactly one entry, an entry whose id
+    disagrees with its file name, one id claimed by two fragments, and an
+    id colliding with a legacy entry in the log itself."""
+    failures: list[str] = []
+    legacy, _ = _entries(_read())
+    for path in sorted(base):
+        text = current.get(path)
+        if text is None:
+            failures.append(f"{path}: the fragment exists on the base and was removed")
+            continue
+        problem = _violation(base[path], text)
+        if problem is not None:
+            failures.append(f"{path}: {problem}")
+    seen: dict[str, str] = {}
+    for path in sorted(current):
+        match = _FRAGMENT_NAME.match(path)
+        if match is None:
+            failures.append(f"{path}: fragment files are named d<PR>.md")
+            continue
+        expected = f"D{match.group('num')}"
+        entries, duplicates = _entries(current[path])
+        if duplicates or len(entries) != 1:
+            failures.append(f"{path}: a fragment carries exactly one decision entry")
+            continue
+        did = next(iter(entries))
+        if did != expected:
+            failures.append(
+                f"{path}: the entry claims {did}; the file name names {expected}"
+            )
+        if did in legacy:
+            failures.append(f"{path}: {did} collides with a legacy entry in {DOC}")
+        if did in seen:
+            failures.append(f"{path}: {did} is claimed by {seen[did]} too")
+        else:
+            seen[did] = path
     return failures
 
 
@@ -310,3 +414,203 @@ def test_the_d58_entry_grows_only_at_the_end() -> None:
     # Later corrections must keep the append order: the last one sits
     # after the first.
     assert line.rindex("**Correction (2026-11-14") >= first_correction
+
+
+def test_every_decision_fragment_appends_and_carries_its_own_id() -> None:
+    """The fragment arm's own guard, run against the base: every fragment
+    the base has survives as a byte-identical prefix, and every fragment in
+    the working tree -- base's or new -- names exactly its own id (the
+    file-name rule, the one-entry rule, no id twice, no id colliding with
+    a legacy entry). Without a readable base outside CI the prefix half
+    skips, the id half still runs; under CI a missing base fails, same as
+    the legacy guard."""
+    base = _base_fragment_texts()
+    if base is None:
+        if _under_ci():
+            pytest.fail(
+                "no readable base for the decision-fragment guard; "
+                "the guard must run where the gate runs"
+            )
+        base = {}
+    failures = _fragment_failures(base, _current_fragments())
+    message = (
+        "the decision-fragment guard is violated:\n" + "\n".join(failures)
+        if failures
+        else ""
+    )  # fmt: skip
+    if failures and not _under_ci():
+        message += f"\n({_FETCH_HINT}.)"
+    assert not failures, message
+
+
+def test_the_fragment_guard_accepts_a_new_fragment_and_an_appended_update() -> None:
+    """At the rule's own level: a fragment the base has passes unchanged,
+    its appended update passes, and a brand-new fragment passes -- the two
+    moves a legitimate PR makes."""
+    base = {"docs/decisions/d991.md": "- **D991 — Real.** Text.\n"}
+    current = {
+        "docs/decisions/d991.md": (
+            "- **D991 — Real.** Text.\n  **Update (later):** more.\n"
+        ),
+        "docs/decisions/d992.md": "- **D992 — New.** Text.\n",
+    }
+    assert _fragment_failures(base, current) == []
+
+
+def test_an_edited_or_removed_fragment_fails_the_guard() -> None:
+    """A fragment edited in place fails with the frozen-body rule, and a
+    base fragment the branch dropped fails as removed."""
+    base = {
+        "docs/decisions/d991.md": "- **D991 — Real.** Text.\n",
+        "docs/decisions/d992.md": "- **D992 — Kept.** Text.\n",
+    }
+    edited = {"docs/decisions/d991.md": "- **D991 — Real.** The edited text.\n"}
+    problems = _fragment_failures(base, {**base, **edited})
+    assert problems == [
+        (
+            "docs/decisions/d991.md: the frozen body was edited: the base entry "
+            "must be a byte-identical prefix, with any update appended after it"
+        )
+    ]
+    only_first = {"docs/decisions/d991.md": base["docs/decisions/d991.md"]}
+    problems = _fragment_failures(base, only_first)
+    assert problems == [
+        "docs/decisions/d992.md: the fragment exists on the base and was removed"
+    ]
+
+
+def test_a_fragment_away_from_its_own_number_fails_the_guard() -> None:
+    """The id rules: an entry claiming a number its file name does not
+    carry fails, a file name that is not `d<PR>.md` fails, and one id
+    claimed by two fragments fails rather than letting either win."""
+    misnamed = {
+        "docs/decisions/d991.md": "- **D993 — Real.** Text.\n",
+    }
+    problems = _fragment_failures({}, misnamed)
+    assert problems == [
+        "docs/decisions/d991.md: the entry claims D993; the file name names D991"
+    ]
+    stray = {"docs/decisions/readme.md": "# The folder\n"}
+    problems = _fragment_failures({}, stray)
+    assert problems == ["docs/decisions/readme.md: fragment files are named d<PR>.md"]
+    nested = {"docs/decisions/nested/d991.md": "- **D991 — Real.** Text.\n"}
+    problems = _fragment_failures({}, nested)
+    assert problems == [
+        "docs/decisions/nested/d991.md: fragment files are named d<PR>.md"
+    ]
+    two_files = {
+        "docs/decisions/d991.md": "- **D991 — Real.** Text.\n",
+        "docs/decisions/d992.md": "- **D991 — Also here.** Text.\n",
+    }
+    problems = _fragment_failures({}, two_files)
+    assert problems == [
+        "docs/decisions/d992.md: the entry claims D991; the file name names D992",
+        "docs/decisions/d992.md: D991 is claimed by docs/decisions/d991.md too",
+    ]
+
+
+def test_a_fragment_with_two_entries_fails_the_guard() -> None:
+    """A fragment carries exactly one decision entry: a second entry in the
+    same file fails rather than silently passing the first."""
+    two_entries = {
+        "docs/decisions/d991.md": (
+            "- **D991 — Real.** Text.\n- **D992 — Also here.** Text.\n"
+        )
+    }
+    problems = _fragment_failures({}, two_entries)
+    assert problems == [
+        "docs/decisions/d991.md: a fragment carries exactly one decision entry"
+    ]
+
+
+def test_a_fragment_colliding_with_a_legacy_entry_fails_the_guard() -> None:
+    """A fragment whose id collides with a legacy entry in the log itself
+    (D42 exists there) fails, so a fragment can never fork an id the list
+    below already owns."""
+    colliding = {"docs/decisions/d42.md": "- **D42 — Real.** Text.\n"}
+    problems = _fragment_failures({}, colliding)
+    assert problems == [
+        (
+            "docs/decisions/d42.md: D42 collides with a legacy entry in "
+            "docs/open-questions.md"
+        )
+    ]
+
+
+def test_an_entryless_fragment_fails_the_guard() -> None:
+    """The realistic first-draft mistake, at the rule's own level: a file
+    that is only the `# D<n> — title` heading with no entry bullet beneath
+    it carries zero entries, which is not the one entry a fragment must
+    carry."""
+    heading_only = {"docs/decisions/d991.md": "# D991 — A title\n"}
+    problems = _fragment_failures({}, heading_only)
+    assert problems == [
+        "docs/decisions/d991.md: a fragment carries exactly one decision entry"
+    ]
+
+
+def test_the_fragment_guard_accepts_the_real_fragment_shape() -> None:
+    """A fragment shaped like the real one -- `# D<n> — title` heading,
+    blank line, then the entry bullet -- parses as its one entry, so the
+    heading never shadows or splits the block the guard reads; and the
+    block the parser builds swallows an appended Update, base to grown,
+    as part of that one entry's text."""
+    fragment = "# D991 — The real shape\n\n- **D991 — Real.** Text.\n"
+    grown = fragment + "\n  **Update (later):** more.\n"
+    assert (
+        _fragment_failures(
+            {"docs/decisions/d991.md": fragment}, {"docs/decisions/d991.md": grown}
+        )
+        == []
+    )
+    entries, duplicates = _entries(grown)
+    assert not duplicates and list(entries) == ["D991"]
+    assert "**Update (later):**" in entries["D991"]
+
+
+def test_a_missing_base_fails_the_fragment_guard_closed_under_ci(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fragment arm's own fail-closed twin of the legacy guard's
+    missing-base test: under CI a base that cannot be read fails the guard
+    instead of skipping it, and the failure is the guard's own failure --
+    a `pytest.skip` escaping as a Skipped outcome would leave the suite
+    green, so the outcome's exact type is asserted."""
+    import sys
+
+    guard = sys.modules[__name__]
+
+    monkeypatch.setattr(guard, "_base_fragment_texts", lambda: None)
+    monkeypatch.setattr(guard, "_under_ci", lambda: True)
+    with pytest.raises(BaseException) as raised:
+        guard.test_every_decision_fragment_appends_and_carries_its_own_id()
+    assert raised.type is pytest.fail.Exception, f"the guard raised {raised.type}"
+    assert "the guard must run" in str(raised.value)
+
+
+def test_an_unreadable_base_fragment_is_not_silently_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A base that lists a fragment it then cannot read is an unreadable
+    base (None), not a base minus that fragment: the silent drop would skip
+    exactly that fragment's prefix check. The fake fabricates the whole
+    exchange -- the listing and the failed read are both its own outputs,
+    with no real git call involved -- so the test's outcome comes from the
+    branch it fabricates, never from a real failure on a path this
+    checkout happens to lack."""
+    import sys
+    from types import SimpleNamespace
+
+    guard = sys.modules[__name__]
+
+    def fake_run(args: list[str], **kwargs: object) -> object:
+        if args[:3] == ["git", "ls-tree", "-r"]:
+            return SimpleNamespace(
+                returncode=0, stdout="docs/decisions/fabricated.md\n"
+            )
+        if args[:2] == ["git", "show"] and args[2].endswith("fabricated.md"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="nope")
+        raise AssertionError(f"unexpected real git call under the fake: {args}")
+
+    monkeypatch.setattr(guard.subprocess, "run", fake_run)
+    assert guard._base_fragment_texts() is None

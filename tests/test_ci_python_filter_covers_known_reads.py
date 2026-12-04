@@ -45,6 +45,7 @@ _KNOWN_EXTERNAL_READS = (
     "docs/map/AGENTS.md",
     "docs/map/routing.md",
     "docs/map/_templates/process.md",
+    "docs/decisions/**",  # test_decision_updates_are_appended.py (fragment arm)
     "docs/session-log*.md",  # test_no_private_repo_names_in_runner_docs.py's
     # whole-tree scan: the live log and every dated archive
     "docs/runbooks/pr-review-automation.md",  # test_ack_round_identity_binding.py,

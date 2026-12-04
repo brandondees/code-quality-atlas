@@ -208,6 +208,12 @@ jobs:
               - "docs/collapsed-entrypoints-and-depth-modes.md"
               - "docs/review-depth-modes.md"
               - "docs/open-questions.md"
+              # tests/test_decision_updates_are_appended.py reads every
+              # docs/decisions/*.md fragment too (the same guard's
+              # fragment arm) -- a decisions-only PR must still run the
+              # `tests` step so the guard re-runs over the files it just
+              # changed.
+              - "docs/decisions/**"
               # tests/test_no_private_repo_names_in_runner_docs.py scans
               # every tracked file, the live log and its dated archives
               # included -- a session-log-only PR must still run the
