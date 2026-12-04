@@ -12,11 +12,14 @@ from atlas_reviewer.findings import MintedFinding
 from atlas_reviewer.lens_contract import (
     Attribution,
     ContractError,
+    DesignRef,
     Finding,
     LineRange,
+    PullBody,
     Route,
     Severity,
     Valence,
+    WholeFile,
 )
 from atlas_reviewer.prompt import UntrustedBlock
 from atlas_reviewer.synthesis import (
@@ -135,7 +138,6 @@ def test_a_reply_buried_in_prose_parses_from_the_last_fence():
         "[]",
         '{"clusters": "no"}',
         '{"clusters": [{"ids": ["L1-F1"], "reason": "alone"}]}',
-        '{"clusters": [{"ids": ["L1-F1", "L1-F1"], "reason": "twice"}]}',
         '{"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": " "}]}',
         '{"clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "x" * 601}]}',
         '{"dispositions": [{"id": "L1-F1", "action": "raise", "reason": "no"}]}',
@@ -217,17 +219,96 @@ def test_an_unknown_id_refuses_the_whole_reply():
         )
 
 
-def test_a_finding_named_twice_refuses_the_whole_reply():
-    with pytest.raises(ContractError, match="a second time"):
-        reconcile(
-            parse_merge_reply(
-                reply(
-                    clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "r"}],
-                    dispositions=[{"id": "L1-F1", "action": "drop", "reason": "r"}],
-                )
-            ),
-            [minted("L1-F1", "tracing"), minted("L2-F1", "naming")],
-        )
+def test_a_second_mention_of_a_finding_is_dropped_and_the_rest_applies():
+    """r3's shape (issue #1011): a disposition naming a finding the
+    reply's cluster already named must not refuse the whole merge -- the
+    second mention is dropped, the cluster still applies, and the result
+    names what was ignored. Mutant: the second mention refusing the
+    whole reply, which leaves the findings unmerged and the review
+    incomplete."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}],
+                dispositions=[{"id": "L1-F1", "action": "drop", "reason": "r"}],
+            )
+        ),
+        [minted("L1-F1", "tracing"), minted("L2-F1", "naming")],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert result.applied
+    assert result.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.proposals == () and result.drops == 0
+    assert result.ignored == (
+        "a disposition names L1-F1 a second time -- that disposition is ignored",
+    )
+
+
+def test_a_cluster_that_names_an_id_a_previous_cluster_named_loses_it():
+    """The same rule across clusters: the later cluster's second mention
+    of an id is dropped, the rest of that cluster still applies, and a
+    cluster reduced below two members is ignored whole -- both named,
+    neither refusing the reply."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[
+                    {"ids": ["L1-F1", "L2-F1"], "reason": "one defect"},
+                    {"ids": ["L2-F1", "L3-F1"], "reason": "also one defect"},
+                ]
+            )
+        ),
+        [
+            minted("L1-F1", "tracing"),
+            minted("L2-F1", "naming"),
+            minted("L3-F1", "sweeping"),
+        ],
+    )
+    assert [f.id for f in kept] == ["L1-F1", "L3-F1"]
+    assert result.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.clusters == 1
+    assert result.ignored == (
+        "a cluster names L2-F1 a second time -- the second mention is ignored",
+        (
+            "a cluster of L2-F1, L3-F1 merges fewer than two findings once the "
+            "second mentions are dropped -- the cluster is ignored"
+        ),
+    )
+
+
+def test_a_cluster_that_lists_an_id_twice_uniques_the_second_mention():
+    """The within-cluster shape of the same contract (issue #1011): a
+    cluster listing an id a second time is uniqued, not refused."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[{"ids": ["L1-F1", "L1-F1", "L2-F1"], "reason": "one defect"}]
+            )
+        ),
+        [minted("L1-F1", "tracing"), minted("L2-F1", "naming")],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert result.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.ignored == (
+        "a cluster names L1-F1 a second time -- the second mention is ignored",
+    )
+
+
+def test_a_cluster_that_lists_only_one_id_twice_is_ignored_whole():
+    """Uniquing the second mention leaves a cluster of one, which merges
+    nothing: the cluster is ignored and named, and the finding stands
+    unmerged rather than the reply being refused."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L1-F1"], "reason": "twice"}])
+        ),
+        [minted("L1-F1", "tracing")],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert result.applied
+    assert result.merged == () and result.clusters == 0
+    assert len(result.ignored) == 2
+    assert any("L1-F1" in text for text in result.ignored)
 
 
 def test_a_downgrade_that_is_not_strictly_lower_refuses_the_reply():
@@ -317,6 +398,134 @@ def test_a_cluster_over_same_shape_members_of_different_severity_still_merges():
     )
     assert [f.id for f in kept] == ["L2-F1"]
     assert result.applied
+
+
+def test_a_cluster_whose_representative_shrinks_a_citation_is_ignored():
+    """r4's shape (issue #1011, the clustering contract): two distinct
+    defects on toolchain.py:402-408 -- no env= on subprocess.run, and no
+    process-group kill on timeout, the latter also cited at line 407 --
+    must not fold into a representative citing only line 406. A cluster
+    whose representative would not still cite every member's span is
+    ignored whole: the findings stand separate, nothing is applied, and
+    the note names it. Mutant: the span check dropped, which folds the
+    pair into one finding citing one line of them and loses the rest."""
+    env = minted(
+        "L2-F1",
+        "sweeping-for-security",
+        finding=a_finding(
+            location=LineRange("toolchain.py", 402, 408),
+            finding="subprocess.run runs without env=, so the tool inherits the caller's environment",
+        ),
+    )
+    kill = minted(
+        "L3-F1",
+        "tracing",
+        finding=a_finding(
+            location=LineRange("toolchain.py", 402, 408),
+            finding="the timeout kills no process group, so children survive it",
+            evidence="proc.terminate() at line 407 never signals the group",
+        ),
+    )
+    short = minted(
+        "L1-F1",
+        "naming",
+        severity=Severity.BLOCKER,
+        finding=a_finding(
+            location=LineRange("toolchain.py", 406, 406),
+            finding="the call reads as one defect at line 406",
+        ),
+    )
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[{"ids": ["L1-F1", "L2-F1", "L3-F1"], "reason": "one defect"}]
+            )
+        ),
+        [short, env, kill],
+    )
+    assert [f.id for f in kept] == ["L1-F1", "L2-F1", "L3-F1"]
+    assert result.applied
+    assert result.merged == () and result.clusters == 0
+    assert result.ignored == (
+        (
+            "a cluster of L1-F1, L2-F1, L3-F1 is ignored -- its representative "
+            "cites toolchain.py:406, which does not carry every member's "
+            "citation (toolchain.py:402-408), and a merge must not shrink a "
+            "citation"
+        ),
+    )
+
+
+def test_a_cluster_whose_representative_carries_every_member_applies():
+    """The guard's other side: a fold that loses no citation still
+    merges, so the contract binds only the shrink. The representative's
+    wider span carries the member's narrower one."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        [
+            minted(
+                "L1-F1",
+                "tracing",
+                severity=Severity.BLOCKER,
+                location=LineRange("toolchain.py", 402, 408),
+            ),
+            minted(
+                "L2-F1",
+                "naming",
+                location=LineRange("toolchain.py", 406, 406),
+            ),
+        ],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert result.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.ignored == ()
+
+
+@pytest.mark.parametrize(
+    ("representative", "member", "applies"),
+    [
+        (LineRange("a.py", 402, 408), LineRange("a.py", 406, 406), True),
+        (LineRange("a.py", 406, 406), LineRange("a.py", 402, 408), False),
+        (LineRange("a.py", 402, 408), LineRange("a.py", 402, 408), True),
+        (LineRange("a.py", 400, 410), LineRange("b.py", 402, 408), False),
+        (WholeFile("a.py"), LineRange("a.py", 406, 406), True),
+        (LineRange("a.py", 402, 408), WholeFile("a.py"), False),
+        (WholeFile("a.py"), WholeFile("a.py"), True),
+        (DesignRef("component:runner"), DesignRef("component:runner"), True),
+        (DesignRef("component:runner"), DesignRef("component:cli"), False),
+        (PullBody(), PullBody(), True),
+        (PullBody(), LineRange("a.py", 406, 406), False),
+    ],
+)
+def test_a_cluster_applies_only_when_the_representative_carries_the_member(
+    representative, member, applies
+):
+    """The citation-preservation rule over the location kinds: a merge
+    keeps a member's citation only when the representative's location
+    still carries it -- the same path contained, a whole file over
+    anything in it, and otherwise the identical location."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        [
+            minted(
+                "L1-F1",
+                "tracing",
+                severity=Severity.BLOCKER,
+                location=representative,
+            ),
+            minted("L2-F1", "naming", location=member),
+        ],
+    )
+    if applies:
+        assert [f.id for f in kept] == ["L1-F1"]
+        assert result.ignored == ()
+    else:
+        assert [f.id for f in kept] == ["L1-F1", "L2-F1"]
+        assert result.merged == () and result.ignored
 
 
 def test_an_empty_reply_applies_as_a_no_op():
