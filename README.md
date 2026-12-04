@@ -160,7 +160,7 @@ loop: critique the research, let drift flag affected skills, regenerate, re-gate
 - Project intent, scope, phases, principles → [`docs/overview.md`](docs/overview.md)
 - The master map → [`docs/taxonomy.md`](docs/taxonomy.md); per-cluster research → [`docs/research/`](docs/research/)
 - Architecture & generation → [`docs/phase-2-skill-suite-design.md`](docs/phase-2-skill-suite-design.md); [regenerating skills](docs/runbooks/regenerating-skills.md)
-- Decisions & history → [`docs/open-questions.md`](docs/open-questions.md); [`docs/session-log.md`](docs/session-log.md); structural gaps → [`docs/map-gaps.md`](docs/map-gaps.md)
+- Decisions & history → [`docs/open-questions.md`](docs/open-questions.md) (the legacy decision list; later decisions live as one file each in [`docs/decisions/`](docs/decisions/)); [`docs/session-log.md`](docs/session-log.md); structural gaps → [`docs/map-gaps.md`](docs/map-gaps.md)
 - Prior art surveyed → [`docs/prior-art.md`](docs/prior-art.md)
 - Contributor system map (what a change hits) → [`docs/map/CLAUDE.md`](docs/map/CLAUDE.md)
 

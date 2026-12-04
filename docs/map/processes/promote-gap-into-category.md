@@ -39,7 +39,9 @@ with an add-factor to something adjacent.
    (`docs/open-questions.md::D14 — Promote agentic/tool-use safety`).
 2. Add the new `## #N Title` research section to the appropriate
    `docs/research/cluster-*.md` file and update `taxonomy.md`.
-3. Record the call as a `DN` bullet in `docs/open-questions.md` — e.g. D14
+3. Record the call as a `DN` entry — a new decision gets its own fragment
+   under `docs/decisions/`, named by the landing PR per
+   `docs/open-questions.md`'s Decisions preamble — e.g. D14
    for G2 → `#32 Agentic & tool-use safety`, or D13 for G10 → `#30
    Enforcement apparatus & meta-artifacts`
    (`docs/map-gaps.md::#30 Enforcement apparatus & meta-artifacts`).
@@ -65,7 +67,7 @@ with an add-factor to something adjacent.
 | Surface | Role |
 |---|---|
 | `docs/map-gaps.md` | where a `Gap` is named and, inline, marked resolved |
-| `docs/open-questions.md` | where the promotion decision (`DN`) is recorded |
+| `docs/decisions/` and `docs/open-questions.md` | where the promotion decision (`DN`) is recorded — a fragment per new decision, the legacy list for what it already holds |
 | `taxonomy.md` | the category list the promotion updates |
 
 ## See

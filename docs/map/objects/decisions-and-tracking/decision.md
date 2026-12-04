@@ -3,13 +3,14 @@ type: "Decision"
 cluster: "decisions-and-tracking"
 universe: live
 status: verified
-entity: "docs/open-questions.md"
+entity: "docs/open-questions.md and docs/decisions/"
 ---
 
 # Decision
 
 A tracked design question and its resolution state, in
-`docs/open-questions.md`.
+`docs/open-questions.md` — and, for decisions from 2026-12-04, in one file
+per decision under `docs/decisions/`.
 
 ## Why this shape
 
@@ -17,7 +18,12 @@ D3 (map first) and D6 (docs are the source of truth) together mean a design
 call needs one durable, citable home — not scattered across PR
 descriptions or session memory. `docs/open-questions.md` is that home,
 distinguishing a *settled* call from a still-*open* one so a session can
-tell which is which without re-deriving it.
+tell which is which without re-deriving it. The per-decision files under
+`docs/decisions/` extend that home without splitting it: every decision
+that lands from 2026-12-04 on is still one `DN` entry in the same bullet
+shape and the same append-only rule, just in its own file — added because
+the single shared list made parallel PRs collide on both the next number
+and the append point at the list's end.
 
 ## Shape
 
@@ -28,7 +34,14 @@ Both marker forms below are `Decision` instances, as defined by
   (`docs/open-questions.md::## Decisions made` onward, e.g.
   `- **D1 — Project framing.** ... *(2026-06-08)*`). Already resolved when
   written; carries a date and often a build-completion note added later
-  (`✅ built ...`).
+  (`✅ built ...`). This list stays as written for the entries it holds
+  (`D1` through the 2026-12 cutover); their updates still append in place.
+- **`DN` fragment — one file per decision under `docs/decisions/`**
+  (`docs/decisions/d<PR>.md`, from 2026-12-04): the file opens with a
+  `# DN — title` line and carries the entry in the same bullet shape as
+  the `DN` bullets in `docs/open-questions.md`; its number is the pull
+  request that lands it, unique by construction. A `DN` and `QN` about the
+  same question cross-reference each other by number exactly as before.
 - **`QN` — a `### QN — Title` header under `## Open questions`**
   (`docs/open-questions.md::## Open questions` onward). May be marked
   `→ RESOLVED` or `→ PARTIALLY RESOLVED` (with a pointer to the `DN` that
@@ -66,10 +79,14 @@ Both marker forms below are `Decision` instances, as defined by
 | Root `CLAUDE.md`/`AGENTS.md` orientation | points new sessions here first |
 | `docs/session-log.md` | narrates *how* a decision got made, dated |
 | `docs/map-gaps.md` | a `Gap` entry often resolves by becoming a `Decision` |
+| `docs/decisions/` | one file per decision from 2026-12-04, named by its landing PR |
 
 ## See
 
-- Source: `docs/open-questions.md`
+- Source: `docs/open-questions.md`; `docs/decisions/`
+- Verified 2026-12-04 — added the `docs/decisions/` fragment form (one
+  file per decision, its number the landing PR's); the legacy list is
+  unchanged and keeps the append-only rule
 - Verified 2026-09-14 (#503) — migrated the three `docs/open-questions.md`
   line citations above to `::` heading/phrase anchors, immune to the same
   class of drift the prior re-pin below was already fixing a second time
