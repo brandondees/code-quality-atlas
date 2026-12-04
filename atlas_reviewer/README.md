@@ -3070,9 +3070,12 @@ D41 records the 2026-11-12 probe that did.
   or state in one line why none applies (D1028, Brandon's 2026-12-04
   decision, a deliberate departure from the Claude Code procedure's
   parity). It fires once per attempt, on the shared-prefix path and the
-  paged path alike, whatever the reply carried; the unread list, a
-  contract repair and a quote repair are answered first, and a finalize
-  turn a stop or a limit injected never earns it.
+  paged path alike, whatever the reply carried; the unread list and a
+  quote repair are answered before the gate reaches a reply, as is the
+  contract repair while its one turn is still available (a second
+  contract-refused reply reaches the gate and is held like any other),
+  and a finalize turn a stop or a limit injected never earns it -- those
+  turns imply a placed tool call.
 - **Checking the reply.** The reply must meet the finding contract
   (`lens_contract.py`) and name the lens and its body digest. Each quote is
   checked against the head file at the cited lines. The cited span is the

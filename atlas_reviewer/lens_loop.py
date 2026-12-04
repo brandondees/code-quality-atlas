@@ -67,8 +67,11 @@ applies (D1028, Brandon's 2026-12-04 decision, a deliberate departure
 from the Claude Code procedure's parity), on the shared-prefix path and
 the paged path alike, and the next final reply is judged as usual even
 if it still made no call; a finalize turn a stop or a limit injected
-never earns it, and a reply the contract repair, the unread list or a
-quote repair refuses is answered by its own rule first. A model call
+never earns it -- those turns imply a placed call -- and the unread list
+and a quote repair are answered before the gate reaches a reply, as is
+the contract repair while its one turn is still available; a second
+contract-refused reply reaches the gate and is held like any other. A
+model call
 that failed on the
 transport is a `TRANSPORT_ERROR` cause, retryable on its own -- the
 unread-file veto below still applies -- while a model error is not. A
@@ -3179,7 +3182,7 @@ def _accept_or_repair(
     """Judge a final reply. A reply outside the finding contract earns
     D44's one repair turn; an accepted reply that leaves files unread
     earns D58's one unread-list nudge; an accepted reply a quote check
-    rejected earns D64's bounded quote-repair turn; an accepted reply
+    rejected earns D64's bounded quote-repair turn; a final reply
     from an attempt that has placed no tool call at all earns the
     zero-call nudge's one turn (D1028); the outcome otherwise.
     Each turn goes back into this conversation, and the next final reply
@@ -3314,25 +3317,21 @@ def _accept_or_repair(
             outcome,
             detail=f"{outcome.detail}; {detail}" if outcome.detail else detail,
         )
-    if (
-        not p.tools
-        and not p.zero_call_nudged
-        and not p.finalizing
-        and not p.limit_nudged
-    ):
+    if not p.tools and not p.zero_call_nudged:
         # Brandon's 2026-12-04 decision (D1028): a final reply from an
         # attempt that has placed no tool call at all does not stand yet
         # -- one turn asks the lens to trace with a tool or say why none
         # applies, and the next final reply is judged as usual even if it
         # still made no call. Once per attempt, on the shared-prefix path
-        # and the paged path alike, whatever the reply carried. The check
-        # sits on a reply that would otherwise be accepted, so the D44
-        # repair, the unread list and a quote repair are answered first;
-        # on the paged path a first reply always leaves files unread, so
-        # the unread list goes back first and this nudge reaches the next
-        # judged reply when it is still call-less. Finalize turns never
-        # earn it: the session stop's `finalizing` and the limits'
-        # reserve's `limit_nudged` each asked for a reply, not more work.
+        # and the paged path alike, whatever the reply carried. The gate
+        # runs after the earlier follow-ups have had their turn: the
+        # unread list and a quote repair return before this point, and
+        # D44's repair is answered first while it is available -- a second
+        # contract-refused reply, its one repair spent, reaches this gate
+        # and is held like any other. A finalize turn never earns the
+        # nudge, and needs no guard here: the session stop's `finalizing`
+        # and the limits' reserve both imply a placed tool call, so a
+        # turn they asked for a reply on can never see `p.tools` empty.
         # A finding-bearing reply keeps its verified findings on
         # `finding_hold` (set above) and on `held_outcome`, so a stop
         # before the nudged turn returns them.

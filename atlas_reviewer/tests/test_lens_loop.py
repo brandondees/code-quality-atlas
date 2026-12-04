@@ -907,6 +907,27 @@ def test_a_zero_call_reply_keeps_its_findings_when_the_stop_lands_first(tmp_path
     assert outcome.limit_hit.limit == "max_turns"
 
 
+def test_a_finding_less_zero_call_reply_s_hold_survives_the_stop(tmp_path):
+    """D1028: the hold is not only the findings' ferry. A finding-less
+    call-less reply is held like any other -- the stop that lands before
+    the nudged turn returns the held reply's own judged attestation, not
+    an unacknowledged stop outcome, so the reply's judgment is the
+    attempt's record however the nudge ends."""
+    outcome, _model, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([final()]),
+        limits=replace(LIMITS, max_turns=1),
+    )
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.findings == ()
+    assert outcome.causes == {Cause.TURN_CAP}
+    assert outcome.nudges == ("zero-call",)
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_turns"
+
+
 def test_a_finding_bearing_zero_call_reply_survives_a_stop_before_the_nudged_turn(
     tmp_path,
 ):
