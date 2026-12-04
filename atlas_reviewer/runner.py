@@ -60,7 +60,12 @@ nothing in the PR can choose an interpreter or a tool binary. Only the
 probe's labelled diagnostics run in the Sprite's default environment. A
 command that sends no input must produce its first output byte within
 `first_frame_s`; the start marker makes that immediate for any command
-that actually started.
+that actually started. An exec that carries stdin gets the same window
+grown by the whole seconds its request body needs at the floor send rate
+(`STDIN_SEND_MIN_BYTES_S`): the response cannot start before the body
+lands, and a part making progress at even that rate is never failed by
+the window, while a hung one dies inside it (issue #1010) instead of
+riding to the upload budget.
 
 Exec-session kill is untested against the live API, so it is never relied
 on: destroying the Sprite is the only cleanup primitive used.
@@ -223,6 +228,13 @@ PROBE_BUDGET_S = 60.0
 UPLOAD_BUDGET_S = 300.0
 UNPACK_BUDGET_S = 120.0
 FIRST_FRAME_BUDGET_S = 30.0
+# The floor send rate a stdin exec's first-frame window assumes (issue
+# #1010): the exec's response cannot start before its request body
+# lands, so its window grows by the whole seconds the body needs at
+# this rate. A part still making progress at even the floor rate is
+# never failed by the window; a hung one -- no frame, no progress --
+# dies inside it instead of riding to the upload budget.
+STDIN_SEND_MIN_BYTES_S = 256 * 1024
 # One setup command's own bound and the exec budget that carries it
 # (issue #819, D95): a `pip install` against a real index can take
 # minutes, and the review's wall deadline bounds the phase as a whole
@@ -2199,7 +2211,18 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
     while True:
         left = run.deadline.check(step.purpose)
         timeout = left if step.budget_s is None else min(left, step.budget_s)
-        first = None if step.stdin else min(run.first_frame_s, timeout)
+        # The first-frame window covers the exec's whole exchange up to
+        # its first response byte (issue #1010): for an exec carrying
+        # stdin, that exchange includes the request body's own send, so
+        # the window grows by the whole seconds the body needs at the
+        # floor send rate (`STDIN_SEND_MIN_BYTES_S`). A send still making
+        # progress at even that rate is never failed by the window; a
+        # hung part -- no frame, no progress -- dies inside it instead of
+        # riding to the upload budget.
+        first = min(
+            run.first_frame_s + -(-len(step.stdin) // STDIN_SEND_MIN_BYTES_S),
+            timeout,
+        )
         fields: Fields = {
             "stage": step.stage,
             "purpose": step.purpose,
@@ -2256,9 +2279,14 @@ def _send(run: _Run, step: _Exec, timeout: float, first: float | None) -> bytes:
 
 def _timeout_text(step: _Exec, exc: StreamTimeoutError) -> str:
     if exc.first_byte:
+        what = (
+            "an upload whose part sent no frame"
+            if step.stdin
+            else "a command that sends no input, not even the start marker"
+        )
         return (
             f"{step.stage} stage, {step.purpose}: silent -- no output frame for "
-            f"a command that sends no input, not even the start marker ({exc})"
+            f"{what} ({exc})"
         )
     got = exc.received
     return (

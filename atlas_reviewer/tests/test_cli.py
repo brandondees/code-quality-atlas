@@ -28,6 +28,7 @@ from atlas_reviewer.rounds import RoundLog, RoundRecord
 from atlas_reviewer.runner import (
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_TAG,
+    STDIN_SEND_MIN_BYTES_S,
     event_runner_name,
 )
 
@@ -2032,7 +2033,7 @@ def test_probe_runner_review_sequence_reports_a_missing_tool(tmp_path):
     assert "tool source-file-count: not run -- `sh` not found" in out.getvalue()
 
 
-def test_the_first_frame_window_flag_reaches_every_exec_without_input(tmp_path):
+def test_the_first_frame_window_flag_reaches_every_exec(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
     tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
     api = FakeSprites.from_script(
@@ -2048,8 +2049,11 @@ def test_the_first_frame_window_flag_reaches_every_exec_without_input(tmp_path):
     assert code == cli.EXIT_OK
     # The upload is the one stdin-bearing exec; the hold machinery's
     # execs -- the socket probe and each detached exec's create and
-    # delete -- carry no input, like every exec but the upload.
-    assert api.first_bytes_seen == [7.0] * 4 + [None] + [7.0] * 10
+    # delete -- carry no input, like every exec but the upload. The
+    # upload's window is the flag plus its body's floor-rate send time
+    # (issue #1010), so the flag still reaches it.
+    expected = 7.0 + -(-len(tarball.read_bytes()) // STDIN_SEND_MIN_BYTES_S)
+    assert api.first_bytes_seen == [7.0] * 4 + [expected] + [7.0] * 10
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])

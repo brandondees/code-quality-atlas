@@ -1510,8 +1510,10 @@ the lenses end to end through a scripted reviewer, and can exit 0, 4 or 5
   no telemetry file. The hold is a lock on a sibling `FILE.lock`, which
   stays after the run.
 - `--first-frame-seconds N` (default 30, also on `probe-runner`) fails any
-  exec that sends no input if no output byte arrives within N seconds (see
-  One exec shape).
+  exec if no output byte arrives within N seconds; an exec carrying stdin
+  gets N plus the whole seconds its request body needs at the floor send
+  rate (256 KiB/s), because its response cannot start before its body
+  lands (see One exec shape).
 - `--deadline-seconds N` on `probe-runner` is the per-probe wall clock
   (default 600): the protocol probe's upload round-trip carries 75 KB,
   200 KB, 3 MiB and 8 MiB payloads, chunked and confirmed one
@@ -2593,8 +2595,10 @@ exec event's `env` field says which one each exec used.
 So every command reads exactly the bytes sent and then EOF, and none can wait
 on the exec channel's own stdin, whose EOF behaviour is undocumented. The
 response is read as it streams (`http.UrllibStreamingTransport`, which uses
-`http.client` and so ignores proxy variables). A command that sends no input
-must produce a first byte within `--first-frame-seconds`, and the start
+`http.client` and so ignores proxy variables). A command must produce a first
+byte within `--first-frame-seconds` -- grown by the whole seconds its request
+body needs at the floor send rate when the exec carries stdin, since the
+response cannot start before the body lands -- and the start
 marker makes that immediate for any command that actually started. A stall
 after some output keeps those bytes, and the error names how many arrived,
 the frames seen, and the last output. Until a live run shows whether the HTTP
