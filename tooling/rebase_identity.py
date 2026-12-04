@@ -5,10 +5,13 @@ before a rebased head is pushed, its non-docs patch must be identical to the
 approved head's. The rebase may resolve conflicts under docs/, but the code
 the review approved must arrive on the new main unchanged -- identical as a
 diff: file modes, hunk positions, changed lines, and end-of-file newline
-markers are all compared; only the `index` lines (blob SHAs measured against
-a different base on each side) are excluded. Both sides' diffs run hermetically
-(--no-ext-diff --no-textconv --no-renames, diff.external cleared), so ambient
-git configuration cannot reshape or empty either side of the comparison.
+markers are all compared. Two artifacts that measure the bases rather than
+the patch are excluded: the `index` lines (blob SHAs, each measured against
+its own side's base) and the funcname suffix git appends to a `@@` header
+(the text enclosing the hunk, which the same patch can inherit differently
+from two bases). Both sides' diffs run hermetically (--no-ext-diff
+--no-textconv --no-renames, diff.external cleared), so ambient git
+configuration cannot reshape or empty either side of the comparison.
 
 Run from the repo root, on the rebased branch, with the approved head's SHA
 (the head as it was *before* the rebase) and the ref rebased onto:
@@ -124,19 +127,36 @@ def _numstat(repo: Path, base: str, head: str) -> list[tuple[str, str, str]]:
     return rows
 
 
+def _hunk_header(line: str) -> str:
+    """A `@@` hunk header stripped of its funcname suffix: `@@ -1 +1 @@`
+    stays; `@@ -1 +1 @@ def renamed():` becomes `@@ -1 +1 @@`. The suffix is
+    git's derived context -- the nearest enclosing section heading -- so the
+    same patch against two bases carries different suffixes when main
+    renamed the heading above the hunk; content lines never start with
+    `@@` (they carry their own `+`/`-` prefix)."""
+    if not line.startswith("@@"):
+        return line
+    _, spans, _ = line.split("@@", 2)
+    return "@@" + spans + "@@"
+
+
 def _diff_text(repo: Path, base: str, head: str) -> list[str]:
     r"""The whole raw `-U0` diff of the non-docs change -- mode lines, `@@`
     hunk positions, `+`/`-` content, and `\ No newline at end of file`
-    markers included -- with only the `index` lines excluded: they carry
-    blob SHAs measured against a different base on each side, so they never
-    agree even when the patch does."""
+    markers included -- with the base-measuring artifacts excluded: the
+    `index` lines, whose blob SHAs agree when neither side's base moved the
+    file and disagree when one did (so they measure the bases, not the
+    patch), and the funcname suffix of each `@@` header, which is the same
+    patch's derived context, not its content."""
     result = _run(repo, _diff_argv(base, head, ["-U0"]))
     if result.returncode != 0:
         raise IdentityError(
             f"git diff -U0 {base} {head} failed: {result.stderr.strip()}"
         )
     return [
-        line for line in result.stdout.splitlines() if not line.startswith("index ")
+        _hunk_header(line)
+        for line in result.stdout.splitlines()
+        if not line.startswith("index ")
     ]
 
 
@@ -155,7 +175,10 @@ def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
     point the branch grew from."""
     old_head_sha = _require_ref(repo, old_head)
     new_base_sha = _require_ref(repo, new_base)
-    if not _is_ancestor(repo, new_base, "HEAD"):
+    # The ancestry proof and every diff below measure the resolved SHA, so a
+    # ref that moves mid-check (an advancing origin/main) cannot make the
+    # proof and the patches disagree about which commit they measured.
+    if not _is_ancestor(repo, new_base_sha, "HEAD"):
         return IdentityReport(
             ok=False,
             detail=f"HEAD is not rebased onto {new_base}; rebase first, then check",
@@ -169,6 +192,13 @@ def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
             "head; pass the head as it was before the rebase -- passing the "
             "rebased head (or main itself) compares the head with itself and "
             "proves nothing"
+        )
+    if old_base == old_head_sha:
+        raise IdentityError(
+            f"{old_head} is an ancestor of {new_base}, so it predates the "
+            "branch and is not a pre-rebase head; pass the head as it was "
+            "before the rebase -- its diff against itself is empty, which a "
+            "docs-only branch would vacuously prove identical"
         )
     old_rows = _numstat(repo, old_base, old_head_sha)
     new_rows = _numstat(repo, new_base_sha, "HEAD")
@@ -208,7 +238,10 @@ def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
     if only_new:
         detail += f"; only the rebased head changed {only_new}"
     if not only_old and not only_new:
-        detail += "; the same files, with different changed lines"
+        detail += (
+            "; the same files, with diffs that differ in changed lines, mode "
+            "bits, hunk positions, or end-of-file newline markers"
+        )
     return IdentityReport(ok=False, detail=detail)
 
 

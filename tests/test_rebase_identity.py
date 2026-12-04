@@ -20,14 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from tooling.rebase_identity import (
-    _DIFF_FLAGS,
-    _DOCS_EXCLUSION,
-    IdentityError,
-    _diff_argv,
-    check,
-    main,
-)
+from tooling.rebase_identity import IdentityError, _diff_argv, check, main
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -96,6 +89,91 @@ def test_the_identity_check_passes_and_names_its_one_file(tmp_path: Path) -> Non
     assert "(1 file)" in report.detail
 
 
+def test_a_main_edit_below_the_branchs_hunk_still_proves_identical(
+    tmp_path: Path,
+) -> None:
+    """The index-line exclusion is load-bearing, not cosmetic: blob SHAs are
+    measured against each side's own base, so a main edit to the same file
+    below the branch's hunk changes the SHAs while the patch is unchanged
+    and the rebase is clean -- this must prove IDENTICAL, and would fail if
+    the base-relative index lines were compared."""
+    repo = _repo(tmp_path / "repo")
+    (repo / "code.py").write_text(
+        "value = 1\nfiller1 = 1\nfiller2 = 1\nhelper = 1\n", encoding="utf-8"
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "log.md").write_text("base\n", encoding="utf-8")
+    _commit(repo, "base")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / "code.py").write_text(
+        "value = 2\nfiller1 = 1\nfiller2 = 1\nhelper = 1\n", encoding="utf-8"
+    )
+    _commit(repo, "topic: change the top line")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    (repo / "code.py").write_text(
+        "value = 1\nfiller1 = 1\nfiller2 = 1\nhelper = 2\n", encoding="utf-8"
+    )
+    _commit(repo, "main: edit the same file below the branch's hunk")
+    _git(repo, "checkout", "topic")
+    _git(repo, "rebase", "main")
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail
+
+
+def test_a_main_rename_above_the_branchs_hunk_still_proves_identical(
+    tmp_path: Path,
+) -> None:
+    """The `@@` header's funcname suffix is git's derived context, not patch
+    content: main renaming the function that encloses the branch's change
+    makes the raw headers disagree (`def original():` vs `def renamed():`)
+    while the patch is unchanged and the rebase clean -- so the suffix is
+    stripped, and this proves IDENTICAL."""
+    repo = _repo(tmp_path / "repo")
+    (repo / "code.py").write_text(
+        "def original():\n"
+        "    setup1 = 1\n"
+        "    setup2 = 2\n"
+        "    setup3 = 3\n"
+        "    value = 1\n"
+        "\n"
+        "helper = 2\n",
+        encoding="utf-8",
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "log.md").write_text("base\n", encoding="utf-8")
+    _commit(repo, "base")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / "code.py").write_text(
+        "def original():\n"
+        "    setup1 = 1\n"
+        "    setup2 = 2\n"
+        "    setup3 = 3\n"
+        "    value = 2\n"
+        "\n"
+        "helper = 2\n",
+        encoding="utf-8",
+    )
+    _commit(repo, "topic: change the value line")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "main")
+    (repo / "code.py").write_text(
+        "def renamed():\n"
+        "    setup1 = 1\n"
+        "    setup2 = 2\n"
+        "    setup3 = 3\n"
+        "    value = 1\n"
+        "\n"
+        "helper = 2\n",
+        encoding="utf-8",
+    )
+    _commit(repo, "main: rename the function above the branch's hunk")
+    _git(repo, "checkout", "topic")
+    _git(repo, "rebase", "main")
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail
+
+
 def test_a_docs_only_branch_with_no_code_change_proves_identical(
     tmp_path: Path,
 ) -> None:
@@ -104,6 +182,7 @@ def test_a_docs_only_branch_with_no_code_change_proves_identical(
     _git(repo, "checkout", "-b", "docs-only")
     with (repo / "docs" / "log.md").open("a", encoding="utf-8") as log:
         log.write("branch's line\n")
+    _commit(repo, "docs-only: a docs change")
     old_head = _git(repo, "rev-parse", "HEAD").strip()
     _main_moves_docs_forward(repo)
     _git(repo, "checkout", "docs-only")
@@ -266,17 +345,43 @@ def test_an_ambient_external_diff_driver_cannot_empty_the_proof(
 
 
 def test_the_diff_commands_are_built_hermetically() -> None:
-    """The flags the constructions above depend on are pinned in the built
-    command itself: an external diff driver, textconv, and rename detection
-    are all disabled in construction, and the docs exclusion is the
-    directory, not a same-named root file."""
+    """The flags are asserted as the literal strings a mutant would have to
+    drop, not from the module's own constant (which would make the test
+    self-referential): an external diff driver, textconv, and rename
+    detection are all disabled in the built command, and the docs exclusion
+    is the directory, not a same-named root file."""
     for kinds in (["-U0"], ["--numstat"]):
         argv = _diff_argv("a", "b", kinds)
         assert argv[:2] == ["-c", "diff.external="]
         assert argv[2] == "diff"
-        assert set(_DIFF_FLAGS) <= set(argv[3 : argv.index("a")])
-        assert _DOCS_EXCLUSION == ":!docs/"
-        assert argv[-1] == _DOCS_EXCLUSION
+        assert {"--no-ext-diff", "--no-textconv", "--no-renames"} <= set(argv)
+        assert argv[-1] == ":!docs/"
+
+
+def test_an_ambient_textconv_filter_cannot_empty_the_proof(tmp_path: Path) -> None:
+    """The textconv twin of the external-diff test: a `.gitattributes`
+    mapping `*.txt` to a filter that swallows text would make both sides'
+    txt diffs empty without `--no-textconv`, so a genuinely changed
+    rebased head would pass as identical; hermetically, it fails."""
+    repo = _repo(tmp_path / "repo")
+    (repo / "code.py").write_text("value = 1\n", encoding="utf-8")
+    (repo / "notes.txt").write_text("first\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text("*.txt diff=swallow\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "log.md").write_text("base\n", encoding="utf-8")
+    _commit(repo, "base: code, a filtered text file, docs")
+    _git(repo, "config", "diff.swallow.textconv", "/bin/true")
+    _git(repo, "checkout", "-b", "topic")
+    (repo / "code.py").write_text("value = 2\n", encoding="utf-8")
+    (repo / "notes.txt").write_text("second\n", encoding="utf-8")
+    _commit(repo, "topic: change code and the filtered text file")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _rebase_topic_onto_main(repo)
+    (repo / "notes.txt").write_text("third\n", encoding="utf-8")
+    _commit(repo, "a fix round touching the filtered text file")
+    report = check(old_head, "main", repo)
+    assert not report.ok
 
 
 def test_the_rebased_head_passed_as_the_approved_head_proves_nothing(
@@ -295,6 +400,23 @@ def test_the_rebased_head_passed_as_the_approved_head_proves_nothing(
     for wrong_head in (rebased_head, "main"):
         with pytest.raises(IdentityError, match="not a pre-rebase head"):
             check(wrong_head, "main", repo)
+
+
+def test_a_pre_branch_head_passed_as_the_approved_head_proves_nothing(
+    tmp_path: Path,
+) -> None:
+    """The other wrong-SHA direction: an old head from before the branch (a
+    proper ancestor of the new base) is its own merge-base, so its old-side
+    diff is empty -- a docs-only branch would vacuously prove identical.
+    Rejected as not a pre-rebase head, like the on-or-after direction."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    pre_branch = _git(repo, "rev-parse", "HEAD").strip()
+    _topic_with_code_and_docs(repo)
+    _main_moves_docs_forward(repo)
+    _rebase_topic_onto_main(repo)
+    with pytest.raises(IdentityError, match="not a pre-rebase head"):
+        check(pre_branch, "main", repo)
 
 
 def test_an_unrebased_head_fails_before_any_comparison(tmp_path: Path) -> None:
@@ -318,7 +440,10 @@ def test_an_extra_code_commit_after_the_rebase_fails(tmp_path: Path) -> None:
     _commit(repo, "a fix round riding the rebase")
     report = check(old_head, "main", repo)
     assert not report.ok
-    assert "the same files, with different changed lines" in report.detail
+    assert (
+        "the same files, with diffs that differ in changed lines, mode "
+        "bits, hunk positions, or end-of-file newline markers" in report.detail
+    )
 
 
 def test_a_new_non_docs_file_after_the_rebase_fails(tmp_path: Path) -> None:

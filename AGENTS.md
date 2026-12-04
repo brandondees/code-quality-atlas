@@ -145,10 +145,12 @@ suites.
 
   (exit 0 = identical; 1 = the patch moved, or the head is not rebased onto
   the new base; 2 = cannot verify — an unknown ref, a binary non-docs
-  change, or an old head that is not the pre-rebase head). The proof is the
-  whole diff — file modes, hunk positions, changed lines, end-of-file
-  newline markers — run hermetically, and it fails closed: anything short
-  of a proven-identical patch is a stop.
+  change, an old head that is not the pre-rebase head, or an unreadable
+  repository). The proof is the raw diff — file modes, hunk positions,
+  changed lines, end-of-file newline markers, with the base-measuring
+  index lines and git's derived funcname suffixes excluded — run
+  hermetically, and it fails closed: anything short of a proven-identical
+  patch is a stop.
 - **When identity holds, run the cheap checks before pushing.** The
   identity check proves nothing about docs content — the rebase just
   hand-merged it — so run markdownlint on the touched `.md` files and

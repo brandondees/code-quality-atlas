@@ -552,20 +552,20 @@ def test_an_entryless_fragment_fails_the_guard() -> None:
 def test_the_fragment_guard_accepts_the_real_fragment_shape() -> None:
     """A fragment shaped like the real one -- `# D<n> — title` heading,
     blank line, then the entry bullet -- parses as its one entry, so the
-    heading never shadows or splits the block the guard reads."""
-    fragment = (
-        "# D991 — The real shape\n"
-        "\n"
-        "- **D991 — Real.** Text.\n"
-        "\n"
-        "  **Update (later):** more.\n"
-    )
+    heading never shadows or splits the block the guard reads; and the
+    block the parser builds swallows an appended Update, base to grown,
+    as part of that one entry's text."""
+    fragment = "# D991 — The real shape\n\n- **D991 — Real.** Text.\n"
+    grown = fragment + "\n  **Update (later):** more.\n"
     assert (
         _fragment_failures(
-            {"docs/decisions/d991.md": fragment}, {"docs/decisions/d991.md": fragment}
+            {"docs/decisions/d991.md": fragment}, {"docs/decisions/d991.md": grown}
         )
         == []
     )
+    entries, duplicates = _entries(grown)
+    assert not duplicates and list(entries) == ["D991"]
+    assert "**Update (later):**" in entries["D991"]
 
 
 def test_a_missing_base_fails_the_fragment_guard_closed_under_ci(
@@ -606,7 +606,7 @@ def test_an_unreadable_base_fragment_is_not_silently_dropped(
             return SimpleNamespace(
                 returncode=0, stdout="docs/decisions/d1.md\ndocs/decisions/d2.md\n"
             )
-        if args[:2] == ["git", "show"] and args[1].endswith("d2.md"):
+        if args[:2] == ["git", "show"] and args[2].endswith("d2.md"):
             return SimpleNamespace(returncode=1, stdout="", stderr="nope")
         return real_run(args, **kwargs)
 
