@@ -643,6 +643,13 @@ def test_the_snapshot_build_command_writes_the_fixture_offline(tmp_path, monkeyp
 
 
 # --- the stage-0 runs: the real driver over the committed anchors ---
+# One lens for the scaled stage-0 runs: the ladder of runner stagings the
+# pre-pass and each lens's own runner build is the runs' fixed inner cost,
+# and the single-lens run stages it once -- the honest run below keeps the
+# parity key's full owner set.
+SCALED_LENS = "tracing-correctness-and-invariants"
+
+
 def _eval_run(
     tmp_path: Path,
     fixture_dir: Path,
@@ -651,6 +658,7 @@ def _eval_run(
     state: str = "state",
     monkeypatch: pytest.MonkeyPatch | None = None,
     events: Path | None = None,
+    lenses: str = "owners",
 ) -> tuple[int, str]:
     """The stage-0 driver over one committed anchor, with the runner's
     mutant sweep disabled (`ATLAS_SWEEP_LENSES` is read from the process
@@ -666,7 +674,7 @@ def _eval_run(
         "--fixture",
         str(fixture_dir),
         "--lenses",
-        "owners",
+        lenses,
         "--lens-script",
         str(SAMPLE_SCENARIOS / "approve.json"),
         "--staged-python",
@@ -714,16 +722,17 @@ def test_the_anchor_fixture_runs_offline_through_eval_run(tmp_path, monkeypatch)
 
 
 def _scale_the_declared_commands(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scale the grounding pre-pass's declared commands to no-ops for the
-    scaled stage-0 runs: the plan is still parsed from the anchor's own
-    committed CI workflows, and every declared command still runs through
-    the pre-pass's real machinery -- its own disposable copy, the no-root
-    guard, the framed exec, the parsed result -- but its text is a no-op,
-    so the anchor tree's own full test suite, type check and the rest of
-    what its workflows declare never execute here. The honest end-to-end
-    run over the same anchor keeps the real commands and runs where that
-    cost is accepted (test_the_anchor_fixture_runs_offline_through_eval
-    _run); the pre-pass's own machinery has its own suites (test_grounding,
+    """Scale the grounding pre-pass's declared commands down to one no-op
+    stand-in for the scaled stage-0 runs: the plan is still parsed from
+    the anchor's own committed CI workflows, and the one command still
+    runs through the pre-pass's real machinery -- its own disposable copy
+    (a restage, each command running PR code), the no-root guard, the
+    framed exec, the parsed result -- but its text is a no-op, so the
+    anchor tree's own full test suite, type check and the rest of what
+    its workflows declare never execute here. The honest end-to-end run
+    over the same anchor keeps the real commands and runs where that cost
+    is accepted (test_the_anchor_fixture_runs_offline_through_eval_run);
+    the pre-pass's own machinery has its own suites (test_grounding,
     test_bridge_runs); what the scaled runs exist for is the wiring around
     it."""
     from atlas_reviewer import bridge as bridge_module
@@ -731,10 +740,9 @@ def _scale_the_declared_commands(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def scaled(contents: Mapping[str, bytes]):
         plan = parse_declared_commands(contents)
-        return replace(
-            plan,
-            commands=tuple(replace(command, command=":") for command in plan.commands),
-        )
+        if not plan.commands:
+            return plan
+        return replace(plan, commands=(replace(plan.commands[0], command=":"),))
 
     monkeypatch.setattr(bridge_module, "grounding_plan", scaled)
 
@@ -744,19 +752,26 @@ def test_the_anchor_fixtures_run_offline_through_a_scaled_eval_run(
     tmp_path, fixture_dir, monkeypatch
 ):
     """The stage-0 over both committed anchors with the grounding
-    pre-pass's declared commands scaled to no-ops: the same user-visible
-    contract the honest run pins -- the review completes, the fixture's
-    declared setup ran for real, the staged runner carries the eval's own
-    interpreter, and the run file the eval-parity gate scores reports
-    complete coverage from every planned lens -- exercised on every pull
-    request without re-running the anchor tree's own suite, type check
-    and the rest of its declared tooling inside each run."""
+    pre-pass's declared commands scaled to one no-op stand-in and one
+    lens standing in for the parity key's owner set: the same
+    user-visible contract the honest run pins -- the review completes,
+    the fixture's declared setup ran for real, the staged runner carries
+    the eval's own interpreter, and the run file the eval-parity gate
+    scores reports complete coverage from every planned lens -- exercised
+    on every pull request without re-running the anchor tree's own suite,
+    type check and the rest of its declared tooling inside each run, and
+    without the owner set's ladder of runner stagings per lens."""
     _require_fixture_binaries(fixture_dir)
     _scale_the_declared_commands(monkeypatch)
     run_file = tmp_path / f"{fixture_dir.name}-run.json"
     events = tmp_path / f"{fixture_dir.name}-events.jsonl"
     code, err = _eval_run(
-        tmp_path, fixture_dir, run_file, monkeypatch=monkeypatch, events=events
+        tmp_path,
+        fixture_dir,
+        run_file,
+        monkeypatch=monkeypatch,
+        events=events,
+        lenses=SCALED_LENS,
     )
     assert code == cli.EXIT_OK, err
     _assert_the_stage0_ran_clean(
@@ -871,9 +886,10 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     (revert-check: the same run over a fixture whose `history-base.txt`
     is missing records no upload at all -- the named no-history gap).
     Both halves run with the grounding pre-pass's declared commands
-    scaled to no-ops -- this test exists for the history wiring, not the
-    anchor's own suite, so neither half is a full eval-run's inner cost,
-    and the revert half's second driver pass rides the same scaling."""
+    scaled to one no-op stand-in and one lens standing in for the owner
+    set -- this test exists for the history wiring, not the anchor's own
+    suite, so neither half is a full eval-run's inner cost, and the
+    revert half's second driver pass rides the same scaling."""
     from atlas_reviewer import bridge_staging
 
     _require_fixture_binaries(PR640)
@@ -895,7 +911,11 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_staging, "upload_history_bundle", upload)
     monkeypatch.setattr(bridge_staging, "history_fetch_script", fetch_script)
     code, err = _eval_run(
-        tmp_path, PR640, tmp_path / "run.json", monkeypatch=monkeypatch
+        tmp_path,
+        PR640,
+        tmp_path / "run.json",
+        monkeypatch=monkeypatch,
+        lenses=SCALED_LENS,
     )
     assert code == cli.EXIT_OK, err
     assert recorded["bundle"] == (PR640 / "history.bundle").read_bytes()
@@ -916,6 +936,7 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
         tmp_path / "run2.json",
         state="state-2",
         monkeypatch=monkeypatch,
+        lenses=SCALED_LENS,
     )
     assert code == cli.EXIT_OK, err
     assert recorded == {}
