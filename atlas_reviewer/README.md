@@ -1188,7 +1188,11 @@ hit lists sit), the other families show the command and its exit only
 with a line saying the owning lenses received the output, and a lens the
 table does not name — the hygiene lens, or any lens an `eval-run
 --lenses` list forces — owns none. The routing reads the review's own
-lens selection, which the shared memo carries: a failing family no
+lens selection, which the shared memo carries; a review that runs a
+single lens, or any render whose selection the memo does not carry,
+treats that one lens as the review's whole selection, so the families
+no table owner covers reach it as the pass-along rather than hiding
+behind owners that are not running. A failing family no
 selected lens owns is the skill table's trailing note's case, and its
 tail is passed along to the selected lens nearest it — the nearest
 family in the pass's own family order a selected lens owns — named in

@@ -3956,7 +3956,12 @@ def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     as one fenced tool-evidence block -- not only the sweep's two lenses,
     and not dependent on a lens choosing to call bash. The block is
     routed: the family's output tail goes to the lens that owns the
-    family, the other lenses read the command and exit only."""
+    family, the other lenses read the command and exit only. A call with
+    no shared selection is a single-lens review: that lens IS the
+    review's selection, so it receives its own family's tail and, as the
+    orphan pass-along, the tails of the families the table gives no
+    selected owner for -- the owners sentence must not claim a delivery
+    nobody made."""
     runs: list[int] = []
     bridge = _grounding_bridge(runs)
     text = _grounding_evidence(bridge, job(), FakeClock())
@@ -3964,12 +3969,19 @@ def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     assert "lint:" in text
     assert "ruff check --force-exclude -- calc.py -- exit 1" in text
     assert "(ran over the changed files)" in text
-    # The default job's lens owns types, not lint: exit line, no tail.
-    assert "F401 unused" not in text
+    # The sole lens owns types and is the review's whole selection: the
+    # lint family has no selected owner, so its tail is passed along to
+    # the nearest lens -- this one.
+    assert "F401 unused" in text
+    assert "has no owning lens in this review's selection" in text
+    # And the owners sentence claims no delivery to owners that are not
+    # running.
+    assert "went to the lenses that own them" not in text
     owner = _grounding_evidence(
         bridge, replace(job(), lens="checking-idioms-and-consistency"), FakeClock()
     )
     assert "F401 unused" in owner
+    assert "has no owning lens in this review's selection" not in owner
 
 
 def test_the_grounding_evidence_names_a_failed_pass():

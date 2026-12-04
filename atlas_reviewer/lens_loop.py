@@ -2363,9 +2363,15 @@ def _grounding_evidence(
         and not outcome.failure
     ):
         return ""
-    selected = None
-    if shared is not None and shared.lenses:
-        selected = shared.lenses
+    # A review whose selection the shared memo does not carry -- a
+    # single-lens review (`review_lens` passes no shared memo) -- has one
+    # selected lens: this one. The table-owner assumption the render's
+    # None fallback makes would claim deliveries to owners that are not
+    # running, and would hide this review's unowned families' output
+    # from its only reader.
+    selected = (
+        shared.lenses if shared is not None and shared.lenses else frozenset({job.lens})
+    )
     return grounding_evidence(
         outcome,
         lens=job.lens,
