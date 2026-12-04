@@ -2017,16 +2017,18 @@ def mutant_outcome(
 
 def _collects_the_root(call: Call, argv: str | None) -> bool:
     """Whether the call's own run collects the staged copy's whole tree
-    -- the one fact the staging collection probe measured. `mutate`'s
-    baseline does (its default selector is the whole suite, and its
-    verdict is the controller's comparison of two such runs), and so
-    does the built-in `run_tests` entry with no selector. A
-    selector-scoped `run_tests` and a `run_probe` run pytest over only
-    what they name, so the root collection error is not on their path
-    and their own run carries whatever collection error they do hit; a
-    declared command's argv is its proposal's own rather than the
-    pytest entry, so the gate keeps covering it as the fail-closed
-    reading of a shape the probe cannot characterize."""
+    -- the one fact the staging collection probe measured. Every
+    `mutate` call is gated, a scoped `tests` selector included: the
+    fail-closed reading of a verdict (the controller's comparison of a
+    baseline and a mutated run against the environment) whose default
+    selector is the whole suite. The built-in `run_tests` entry with no
+    selector is gated with it. A selector-scoped `run_tests` and a
+    `run_probe` run pytest over only what they name, so the root
+    collection error is not on their path and their own run carries
+    whatever collection error they do hit; a declared command's argv is
+    its proposal's own rather than the pytest entry, so the gate keeps
+    covering it as the fail-closed reading of a shape the probe cannot
+    characterize."""
     if call.tool == "mutate":
         return True
     if call.tool != "run_tests":
@@ -3069,15 +3071,16 @@ class Bridge:
         built-in `run_tests` entry needs the pytest-capable interpreter
         itself; a proposed command (S7, D88) does not. The collection
         gate covers only the calls whose own run collects the staged
-        copy's whole tree -- `mutate`, and the built-in `run_tests`
-        entry with no selector (a declared command is gated with them:
-        its argv is the proposal's own, so the probe's verdict is kept
-        as the fail-closed reading of a shape it cannot characterize). A
-        `run_probe` or a selector-scoped `run_tests` runs pytest over
-        only what it names -- the root collection error is not on their
-        path -- so the probe's verdict is not their fact, and their own
-        run's exit and output tail report any collection error they do
-        hit."""
+        copy's whole tree -- `mutate` (every call, a scoped `tests`
+        selector included, gated fail-closed), and the built-in
+        `run_tests` entry with no selector (a declared command is gated
+        with them: its argv is the proposal's own, so the probe's
+        verdict is kept as the fail-closed reading of a shape it cannot
+        characterize). A `run_probe` or a selector-scoped `run_tests`
+        runs pytest over only what it names -- the root collection
+        error is not on their path -- so the probe's verdict is not
+        their fact, and their own run's exit and output tail report any
+        collection error they do hit."""
         if argv is None and self.staged.pytest is None:
             return self._failed(
                 call,
