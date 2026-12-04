@@ -2031,6 +2031,10 @@ def _cmd_probe(args: argparse.Namespace, run: _Run) -> int:
 
 
 PROBE_CONCURRENCY = 3
+# The setup-timing sequence's own default: its failure modes -- a stalled
+# wait, a wait over the ceiling, a failed command -- all show on one
+# runner, and each concurrent runner is a fresh Sprite spent.
+PROBE_SETUP_TIMING_CONCURRENCY = 1
 PROBE_CONCURRENCY_MAX = 16
 # The protocol probe's payloads need the room: the 8 MiB upload alone
 # runs as one chunked exec after another at the runner's chunk size,
@@ -2039,7 +2043,17 @@ PROBE_DEADLINE_S = 600.0
 
 
 def _probe_concurrency(args: argparse.Namespace) -> int:
-    count = args.concurrency
+    """The sequence's concurrency: an explicit `--concurrency`, or the
+    sequence's own default -- the protocol probe's three in flight is
+    issue #913's own shape, its failures needing several runners at
+    once, while setup-timing's show on one, so its default is 1. The
+    upper bound is shared."""
+    default = (
+        PROBE_CONCURRENCY
+        if args.sequence == "protocol"
+        else PROBE_SETUP_TIMING_CONCURRENCY
+    )
+    count = default if args.concurrency is None else args.concurrency
     if not 1 <= count <= PROBE_CONCURRENCY_MAX:
         raise UsageError(
             f"--concurrency must be between 1 and {PROBE_CONCURRENCY_MAX}, got {count}"
@@ -2268,13 +2282,17 @@ def _probe_setup_timing(
     `REVIEW.md` -- no GitHub App and no tarball -- and the setup runs
     through the same `run_session` path a review takes, deny-all flip
     and egress proof included, under a trivial body and no model call.
-    A runner that did not complete, a command that did not exit 0, or a
-    wait over `--setup-ceiling-seconds` fails the probe, the same
-    exit-3 contract the other sequences report under."""
+    One runner by default; `--concurrency` times several at once, the
+    protocol probe's bound. A runner that did not complete, a command
+    that did not exit 0, or a wait over `--setup-ceiling-seconds` fails
+    the probe, the same exit-3 contract the other sequences report
+    under."""
     spec = _local_setup_spec(args)
     clock: Clock = SystemClock()
     ledger = FileLedger(_state_dir(args, run.env) / "runners.ledger")
     names = [runner_name(clock) for _ in range(_probe_concurrency(args))]
+    if len(set(names)) != len(names):
+        raise UsageError("the concurrent probes' runner names collided; rerun")
     header = None if len(names) == 1 else "probe {} of {}: {}"
     if len(names) == 1:
         sections = [
@@ -2352,7 +2370,8 @@ def _setup_timing_concurrently(
     """Several fresh runners at once, the protocol probe's shape: each
     runner is its own thread, every thread is joined before anything is
     written or raised, so no Sprite outlives the probe whatever a
-    sibling did, and the sections print in name order."""
+    sibling did, and the sections print in the order the names were
+    generated."""
     sections: list[tuple[str, RunnerReport, tuple[_SetupWait, ...]] | None] = [
         None
     ] * len(names)
@@ -2724,11 +2743,12 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument(
         "--concurrency",
         type=int,
-        default=PROBE_CONCURRENCY,
+        default=None,
         help=(
-            "--sequence protocol|setup-timing: runners probed at once (issue "
-            "#913: the failures the protocol probe catches need several in "
-            f"flight; default {PROBE_CONCURRENCY}, at most {PROBE_CONCURRENCY_MAX})"
+            "--sequence protocol: Sprites probed at once (issue #913: the "
+            f"failures it catches need several in flight; default {PROBE_CONCURRENCY}, "
+            f"at most {PROBE_CONCURRENCY_MAX}); --sequence setup-timing: "
+            "one runner unless this is given"
         ),
     )
     probe.add_argument(

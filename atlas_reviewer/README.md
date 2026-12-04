@@ -1715,7 +1715,7 @@ python -m atlas_reviewer probe-runner                # Sprites protocol, tool an
 python -m atlas_reviewer probe-runner --sequence review --tarball checkout.tar.gz
                                                      # the review's exact exec sequence on a real checkout, no model
 python -m atlas_reviewer probe-runner --sequence setup-timing
-                                                     # the repo's declared setup, timed on a fresh runner, no model
+                                                     # the repo's declared setup, timed on one fresh runner, no model
 python -m atlas_reviewer sweep --force-live          # destroy runners a crashed review left behind
 python -m atlas_reviewer sweep --event event.json --force-live
                                                      # also destroy that event's runner, by name
@@ -1782,7 +1782,10 @@ beside it, and the setup runs through `run_session` with a `SetupSpec` and
 a trivial body -- the same provisioning a review gets, deny-all until the
 phase, the per-exec hold under the detached wait, the flip and its
 behavioral egress proof after -- with no model call and no GitHub App on
-the default path. Each runner's section carries the usual runner report
+the default path. It runs one fresh runner by default; `--concurrency`
+runs several at once, the protocol probe's bound, each its own section
+headed by its runner name, in the order the names were generated. Each
+runner's section carries the usual runner report
 plus a line per setup command: its exit status, the detached wait
 (`waited_s`) the poll loop measured, and the polls that wait took. The
 probe passes only when the runner completed, every declared command left a
@@ -1790,7 +1793,8 @@ wait record and exited 0, and every wait stayed under
 `--setup-ceiling-seconds` (default 120); anything else -- a failed command,
 a stalled detached wait, a runner that never completed -- exits 3. Run it
 against the checkout a deploy will review from, before the deploy: a setup
-stall shows up here without spending a review on it.
+stall shows up here without spending a review on it, and one runner is the
+default because those failures all show on one.
 
 `probe-runner` exits 3 when the runner did not complete or, for the
 protocol probe, the stdin round-trip did not come back `ok`, the upload

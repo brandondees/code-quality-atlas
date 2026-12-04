@@ -8,6 +8,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
@@ -23,7 +25,12 @@ from atlas_reviewer.fakes import ExecRule, FakeSprites
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
 from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs
-from atlas_reviewer.ports import BoundaryError, NotFoundError, StreamTimeoutError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    NotFoundError,
+    RefusedError,
+    StreamTimeoutError,
+)
 from atlas_reviewer.rounds import RoundLog, RoundRecord
 from atlas_reviewer.runner import (
     EGRESS_SETTLE_ATTEMPTS,
@@ -1049,6 +1056,7 @@ def test_probe_runner_exits_nonzero_when_the_runner_fails(tmp_path):
 
 # --- the setup-timing sequence -----------------------------------------------
 
+_SETUP_SYNC_WAIT_S = 30.0
 
 SETUP_SPEC_TEXT = (
     "# policy\n"
@@ -1065,12 +1073,13 @@ def setup_spec_dir(tmp_path):
 
 
 def test_probe_runner_setup_timing_times_the_declared_setup(tmp_path):
-    """The setup-timing probe runs the repo's declared setup through the
-    same `run_session` path a review takes -- the spec parsed from the
-    local checkout's REVIEW.md, the declared setup file uploaded into
-    the setup directory, the command run detached under its hold -- and
-    reports each command's wait, polls and exit beside the usual runner
-    report, then destroys the runner."""
+    """The setup-timing probe's default path -- one fresh runner -- runs
+    the repo's declared setup through the same `run_session` path a
+    review takes -- the spec parsed from the local checkout's REVIEW.md,
+    the declared setup file uploaded into the setup directory, the
+    command run detached under its hold -- and reports each command's
+    wait, polls and exit beside the usual runner report, then destroys
+    the runner."""
     review_md = setup_spec_dir(tmp_path)
     api = FakeSprites(rules=(ExecRule("pip install", "", 0),))
     out = io.StringIO()
@@ -1090,7 +1099,39 @@ def test_probe_runner_setup_timing_times_the_declared_setup(tmp_path):
     )
     assert m is not None, text
     assert float(m.group(1)) <= 120.0
+    # The default is one runner: no section headers, one created Sprite.
+    assert "== probe " not in text
+    assert sum(1 for call in api.calls if call[0] == "create") == 1
     assert api.live_names() == ()
+
+
+def test_the_probe_concurrency_default_depends_on_the_sequence():
+    """The protocol probe keeps issue #913's three-in-flight default --
+    its failures need several runners at once -- while setup-timing
+    defaults to one: its failure modes all show on one runner, and each
+    concurrent runner is a fresh Sprite spent. The upper bound is
+    shared."""
+    resolved = cli._probe_concurrency
+    assert (
+        resolved(cli.build_parser().parse_args(["probe-runner"]))
+        == cli.PROBE_CONCURRENCY
+    )
+    assert (
+        resolved(
+            cli.build_parser().parse_args(
+                ["probe-runner", "--sequence", "setup-timing"]
+            )
+        )
+        == cli.PROBE_SETUP_TIMING_CONCURRENCY
+    )
+    assert (
+        resolved(
+            cli.build_parser().parse_args(
+                ["probe-runner", "--sequence", "setup-timing", "--concurrency", "5"]
+            )
+        )
+        == 5
+    )
 
 
 def test_probe_runner_setup_timing_runs_the_review_setup_path(tmp_path):
@@ -1226,6 +1267,122 @@ def test_probe_runner_setup_timing_runs_concurrent_runners(tmp_path):
     assert text.count("status: completed") == 2
     assert text.count("cleanup: destroyed (verified absent)") == 2
     assert len(re.findall(r"^setup command 1: exit 0", text, re.MULTILINE)) == 2
+    assert api.live_names() == ()
+
+
+def test_a_failed_concurrent_setup_timing_still_destroys_the_survivors(tmp_path):
+    """The concurrent wrapper's nothing-leaks pin, mirroring the protocol
+    probe's: a create one sibling was refused raises out of the CLI after
+    every thread has joined, the Sprites the siblings created are still
+    destroyed, and no per-runner section is written -- the failure leaves
+    the report to the error line and the exit code."""
+    review_md = setup_spec_dir(tmp_path)
+
+    class SecondCreateRefused(FakeSprites):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.created: list[str] = []
+
+        def create(self, name):
+            self.created.append(name)
+            if len(self.created) == 2:
+                raise RefusedError("Sprites HTTP 409: sprite already exists")
+            super().create(name)
+
+    api = SecondCreateRefused(rules=(ExecRule("pip install", "", 0),))
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--concurrency", "3"],
+        env={}, out=out, err=err, sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_BOUNDARY
+    assert "runner:" not in out.getvalue()
+    assert api.live_names() == ()
+
+
+def test_a_concurrent_setup_timing_returns_only_after_every_runner_joins(tmp_path):
+    """The join-before-write pin, mirroring the protocol probe's crash
+    pin: while one sibling is still blocked mid-run, the wrapper has
+    neither returned nor raised -- a wrapper that joined only the first
+    thread, or raised a sibling failure before joining the rest, is back
+    with runners still live. Once the blocked siblings finish, the
+    wrapper raises the crashed sibling's error and every Sprite is
+    gone."""
+    review_md = setup_spec_dir(tmp_path)
+
+    class FirstCrashesRestStall(FakeSprites):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.created: list[str] = []
+            self.release = threading.Event()
+            self.crashed = threading.Event()
+
+        def create(self, name):
+            self.created.append(name)
+            super().create(name)
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if name == self.created[0]:
+                self.crashed.set()
+                raise RuntimeError("crashed mid-setup")
+            if name in self.created[1:]:
+                self.release.wait(_SETUP_SYNC_WAIT_S)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = FirstCrashesRestStall(rules=(ExecRule("pip install", "", 0),))
+    out, err = io.StringIO(), io.StringIO()
+    result: list[object] = []
+
+    def call():
+        try:
+            result.append(
+                cli.main(
+                    [
+                        "--state-dir",
+                        str(tmp_path),
+                        "probe-runner",
+                        "--sequence",
+                        "setup-timing",
+                        "--setup-review-md",
+                        str(review_md),
+                        "--concurrency",
+                        "3",
+                    ],
+                    env={},
+                    out=out,
+                    err=err,
+                    sprites_factory=lambda env: api,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001 -- the pin asserts on it
+            result.append(exc)
+
+    worker = threading.Thread(target=call)
+    worker.start()
+    try:
+        assert api.crashed.wait(_SETUP_SYNC_WAIT_S)
+        # A sibling is still blocked mid-run. Whatever the wrapper does
+        # with the crash it just recorded, it must not come back while
+        # that runner is live: a short window is all the early-return
+        # mutants need, and the correct wrapper cannot return here at
+        # all -- it is still joining.
+        gave_up = time.monotonic() + 0.2
+        while time.monotonic() < gave_up and not result:
+            time.sleep(0.01)
+        assert not result, (
+            f"the wrapper returned or raised while a sibling was still "
+            f"running: {result}"
+        )
+    finally:
+        api.release.set()
+    worker.join(_SETUP_SYNC_WAIT_S)
+    assert len(result) == 1
+    outcome = result[0]
+    assert isinstance(outcome, RuntimeError)
+    assert "crashed mid-setup" in str(outcome)
+    assert "runner:" not in out.getvalue()
     assert api.live_names() == ()
 
 
