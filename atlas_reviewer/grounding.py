@@ -2,9 +2,9 @@
 """The grounding pre-pass (the protocol's step 4.3, the harness gap
 audit's blocker 4): before any lens judges, the controller runs the
 deterministic tools the reviewed repository already gates its merges on
-and hands every lens the hits as evidence, each command scoped to what
-is under review where the tool's own CLI takes the file list and its
-line in the block saying which it was.
+and hands each lens the hits in the families it owns as evidence, each
+command scoped to what is under review where the tool's own CLI takes
+the file list and its line in the block saying which it was.
 
 The command list is parsed from the target repo's CI workflows (Brandon's
 Nov 26 decision): the `.github/workflows/*.yml`/`*.yaml` files' `run:`
@@ -52,6 +52,23 @@ class Scope(enum.Enum):
 
     CHANGED = "ran over the changed files"
     TREE = "ran over the tree"
+
+
+# The skill's routing table (step 3), reduced to the families this pass
+# runs: each family grounds the lenses whose checklist its hits feed, and
+# a lens the table does not name -- the hygiene lens, or any lens an
+# `eval-run --lenses` list forces -- owns none. Copied from the skill's
+# table; a family or lens mapping the skill does not carry is not added
+# here.
+FAMILY_LENSES: Mapping[str, frozenset[str]] = {
+    "lint": frozenset(
+        {"checking-idioms-and-consistency", "reviewing-naming-and-readability"}
+    ),
+    "type": frozenset(
+        {"tracing-correctness-and-invariants", "hunting-silent-failures"}
+    ),
+    "test": frozenset({"reviewing-test-quality"}),
+}
 
 
 # The run steps the pass executes, at most: each command stages its own
@@ -814,21 +831,67 @@ def _mark_changed(tail: str, changed: frozenset[str] | set[str], cwd: str) -> st
     return "\n".join(marked)
 
 
+def _orphan_sentence(mine: set[str], degenerate: bool) -> str:
+    """The block's sentence for the orphan families this lens carries: the
+    nearest-lens pass-along's wording, or -- when no selected lens owns any
+    family and the tail goes to every lens the review selected -- the
+    degenerate case's own words for that, so each block says what actually
+    happened to the tail it carries."""
+    one = len(mine) == 1
+    names = sorted(mine)
+    listing = names[0] if one else ", ".join(names[:-1]) + " and " + names[-1]
+    if degenerate:
+        return (
+            f"The {listing} famil{'y has' if one else 'ies have'} no "
+            "owning lens in this review's selection, and no selected lens "
+            f"owns any family, so {'its' if one else 'their'} output tail"
+            f"{' is' if one else 's are'} passed along to every lens "
+            "selected for this review -- you -- and a hit in a family no "
+            "selected lens owns never becomes a finding on its own "
+            "authority."
+        )
+    return (
+        f"The {listing} famil{'y has' if one else 'ies have'} no owning "
+        "lens in this review's selection, so "
+        f"{'its' if one else 'their'} output tail"
+        f"{' is' if one else 's are'} passed along to the lens nearest "
+        "it -- you -- and a hit in a family no selected lens owns never "
+        "becomes a finding on its own authority."
+    )
+
+
 def grounding_evidence(
     outcome: GroundingOutcome,
     *,
+    lens: str,
     changed: frozenset[str] | set[str],
     nonce: str,
+    selected: frozenset[str] | None = None,
 ) -> str:
-    """The pass's results as one tool-evidence block: the commands grouped
-    by family, each with its exit and the scope it ran over, and, for a
-    command that failed, its captured output tail -- the hits the owning
-    lens confirms, contextualizes or dismisses; for a command that ran
-    clean, the coverage summary its own coverage config printed, when it
-    printed one (the test family's evidence is the repo's own test runner
-    plus its coverage config). A gap is named, never silent: an
+    """The pass's results as one tool-evidence block for ONE lens: the
+    lens that owns a family gets that family's output tails -- the
+    skill's per-lens evidence bundle, the hits routed to the lens that
+    owns them (step 3) -- and every other family's results show the
+    command and exit only, with one sentence saying the owners received
+    the output; for a command that ran clean, the coverage summary its
+    own coverage config printed, when it printed one (the test family's
+    evidence is the repo's own test runner plus its coverage config).
+    `selected` is the review's selected lens names: a failing
+    family none of them owns is the skill table's trailing note's case,
+    and its tail is passed along to the selected lens nearest it -- the
+    nearest family in the pass's own family order that a selected lens
+    owns -- rather than dropped, the pass-along named in the block, so a
+    tail that reaches no lens is never silently absent. `selected` of
+    None -- the render's selection unknown, as in a direct single-lens
+    call -- assumes the table's own lenses, the routing table being the
+    only ownership the pass knows. A gap is named, never silent: an
     unparseable workflow, a command the budget never reached, a failed
     pass, and an empty inventory all say so."""
+    if selected is None:
+        selected = frozenset(
+            owner for owners in FAMILY_LENSES.values() for owner in owners
+        )
+    owned = {family for family, lenses in FAMILY_LENSES.items() if lens in lenses}
 
     lines = [
         "The controller ran the reviewed repo's declared CI tooling before",
@@ -840,6 +903,31 @@ def grounding_evidence(
         "contextualize or dismiss it; a clean run clears nothing.",
         "",
     ]
+    handed = {
+        result.command.family
+        for result in outcome.results
+        if result.ran and result.exit != 0 and _tail(result.tail, result.stderr_tail)
+    }
+    orphan = {
+        family
+        for family in handed
+        if not (FAMILY_LENSES.get(family, frozenset()) & selected)
+    }
+    if handed - orphan - owned:
+        lines.append(
+            "The output tails of the families you do not own went to the "
+            "lenses that own them."
+        )
+        lines.append("")
+    mine = {
+        family
+        for family, takers in _orphan_assignments(orphan, selected).items()
+        if lens in takers
+    }
+    if mine:
+        degenerate = not any(owners & selected for owners in FAMILY_LENSES.values())
+        lines.append(_orphan_sentence(mine, degenerate))
+        lines.append("")
     if outcome.failure:
         lines.append(f"The pass itself failed: {outcome.failure}")
     if (
@@ -855,7 +943,12 @@ def grounding_evidence(
         ran = [r for r in outcome.results if r.command.family == family and r.ran]
         if ran:
             lines.append(f"{family}:")
-            lines.extend(_result_line(result, changed) for result in ran)
+            lines.extend(
+                _result_line(result, changed)
+                if family in owned or family in (mine or ())
+                else _exit_line(result)
+                for result in ran
+            )
     for result in outcome.results:
         if not result.ran:
             lines.append(
@@ -892,11 +985,7 @@ def grounding_evidence(
 
 def _result_line(result: GroundingResult, changed: frozenset[str] | set[str]) -> str:
     assert result.exit is not None
-    state = "clean, " if result.exit == 0 else ""
-    line = (
-        f"- {result.command.command} -- exit {result.exit} "
-        f"({state}{result.command.scope.value})"
-    )
+    line = _exit_line(result)
     if result.exit == 0:
         summary = _coverage_summary(result.tail)
         if not summary:
@@ -994,6 +1083,51 @@ def _coverage_summary(tail: str) -> str:
     if header is None:
         return ""
     return _bounded_table(lines[header : total + 1])
+
+
+def _orphan_assignments(
+    orphan: set[str], selected: frozenset[str]
+) -> dict[str, frozenset[str]]:
+    """Which selected lens receives each orphan family's tail, the skill
+    table's trailing note made mechanical: the selected lens owning the
+    family nearest the orphan's in the pass's own family order (ties to
+    the earlier family), or every selected lens when none of them owns
+    any family -- the tail is passed along either way, never dropped. A
+    lens that owns no family is near no family and takes nothing but
+    that degenerate pass-along."""
+    order = {family: index for index, family in enumerate(FAMILIES)}
+    lens_families: dict[str, set[str]] = {}
+    for family, owners in FAMILY_LENSES.items():
+        for owner in owners:
+            lens_families.setdefault(owner, set()).add(family)
+    assignments: dict[str, frozenset[str]] = {}
+    for family in orphan:
+        candidates = sorted(
+            (
+                min(abs(order[g] - order[family]) for g in mine),
+                order[min(mine, key=lambda g: order[g])],
+                lens_name,
+            )
+            for lens_name, mine in lens_families.items()
+            if lens_name in selected and mine
+        )
+        if candidates:
+            assignments[family] = frozenset({candidates[0][2]})
+        else:
+            assignments[family] = frozenset(selected)
+    return assignments
+
+
+def _exit_line(result: GroundingResult) -> str:
+    """The command, its exit and its scope, no output tail: the family's
+    hits go to the lenses that own it (skill step 3), and what another
+    lens sees of the run is the fact it ran and how it ended."""
+    assert result.exit is not None
+    state = "clean, " if result.exit == 0 else ""
+    return (
+        f"- {result.command.command} -- exit {result.exit} "
+        f"({state}{result.command.scope.value})"
+    )
 
 
 def _tail(stdout: str, stderr: str) -> str:

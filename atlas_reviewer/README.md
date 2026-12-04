@@ -1123,8 +1123,9 @@ a fixture that ships neither is the ordinary no-bundle run.
 ## The grounding pre-pass (the protocol's step 4.3)
 
 Before any lens judges, the controller runs the deterministic tools the
-reviewed repository already gates its merges on and hands every lens the
-hits as evidence. The command list is **parsed from the target repo's CI
+reviewed repository already gates its merges on and hands each lens the
+hits in the families it owns as evidence. The command list is **parsed
+from the target repo's CI
 workflows** (Brandon's Nov 26 decision): the merge-base tree's
 `.github/workflows/*.yml`/`*.yaml` files' `run:` steps, read line by
 line and classified into the lint, type and test families by the tool
@@ -1178,15 +1179,30 @@ that directory — so a hit on the change reads differently from the
 tree's pre-existing noise.
 
 The pass runs once per review: the first lens to reach it runs it on its
-own runner and the others read the same outcome. Every lens gets the
-results as one fenced `tool-evidence` block grouped by family — each
-failing command's captured output tail (where pytest's summary and the
-linters' hit lists sit), each clean run's exit, every gap named: a
-workflow file that did not parse, a command the budget never reached, a
-pass that failed outright. The hits are evidence for the owning lens to
-confirm, contextualize or dismiss; a clean run clears nothing. A repo
-whose workflows declare no lint/type/test command sends no block, and
-the draft's coverage section states the empty inventory.
+own runner and the others read the same outcome, each lens's block
+rendered from it. Each lens gets the results as one fenced
+`tool-evidence` block grouped by family, routed the way the grounding
+skill's table routes them: the families the lens owns carry each failing
+command's captured output tail (where pytest's summary and the linters'
+hit lists sit), the other families show the command and its exit only
+with a line saying the owning lenses received the output, and a lens the
+table does not name — the hygiene lens, or any lens an `eval-run
+--lenses` list forces — owns none. The routing reads the review's own
+lens selection, which the shared memo carries; a review that runs a
+single lens, or any render whose selection the memo does not carry,
+treats that one lens as the review's whole selection, so the families
+no table owner covers reach it as the pass-along rather than hiding
+behind owners that are not running. A failing family no
+selected lens owns is the skill table's trailing note's case, and its
+tail is passed along to the selected lens nearest it — the nearest
+family in the pass's own family order a selected lens owns — named in
+the block, never dropped. Every gap is named in every lens's
+block: a workflow file that did not parse, a command the budget never
+reached, a pass that failed outright. The hits are evidence for the
+owning lens to confirm, contextualize or dismiss — input, never a
+finding on its own authority; a clean run clears nothing. A repo whose
+workflows declare no lint/type/test command sends no block, and the
+draft's coverage section states the empty inventory.
 
 The draft carries the coverage section (**Tool coverage (grounding
 pre-pass)**): what ran, what did not and why, which families carry no

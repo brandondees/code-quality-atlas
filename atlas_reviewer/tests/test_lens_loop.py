@@ -2912,6 +2912,13 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
         "List every other hit under the finding's siblings",
         "a sweep that ran over only part of the tree reads as partial",
         "not presented as swept clean",
+        # The tool-hit disposition, ported for parity with the grounding
+        # skill's step-4 table and its "check every hit against the diff"
+        # discipline bullet (slice 5).
+        "never a finding on its own authority",
+        "independently agree the flagged code is wrong",
+        "cite the tool and rule id as evidence",
+        "check every hit against the diff before reporting it",
     ):
         assert shared in flat(INSTRUCTIONS)
         assert shared in flat(PREFIX_INSTRUCTIONS)
@@ -3945,9 +3952,16 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
 
 def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     """The grounding pre-pass is the protocol's step 4.3: the repo's own
-    declared tooling runs before any lens, and the hits reach EVERY lens
+    declared tooling runs before any lens, and the hits reach every lens
     as one fenced tool-evidence block -- not only the sweep's two lenses,
-    and not dependent on a lens choosing to call bash."""
+    and not dependent on a lens choosing to call bash. The block is
+    routed: the family's output tail goes to the lens that owns the
+    family, the other lenses read the command and exit only. A call with
+    no shared selection is a single-lens review: that lens IS the
+    review's selection, so it receives its own family's tail and, as the
+    orphan pass-along, the tails of the families the table gives no
+    selected owner for -- the owners sentence must not claim a delivery
+    nobody made."""
     runs: list[int] = []
     bridge = _grounding_bridge(runs)
     text = _grounding_evidence(bridge, job(), FakeClock())
@@ -3955,7 +3969,19 @@ def test_the_grounding_pass_reaches_every_lens_as_tool_evidence():
     assert "lint:" in text
     assert "ruff check --force-exclude -- calc.py -- exit 1" in text
     assert "(ran over the changed files)" in text
+    # The sole lens owns types and is the review's whole selection: the
+    # lint family has no selected owner, so its tail is passed along to
+    # the nearest lens -- this one.
     assert "F401 unused" in text
+    assert "has no owning lens in this review's selection" in text
+    # And the owners sentence claims no delivery to owners that are not
+    # running.
+    assert "went to the lenses that own them" not in text
+    owner = _grounding_evidence(
+        bridge, replace(job(), lens="checking-idioms-and-consistency"), FakeClock()
+    )
+    assert "F401 unused" in owner
+    assert "has no owning lens in this review's selection" not in owner
 
 
 def test_the_grounding_evidence_names_a_failed_pass():
@@ -3969,7 +3995,7 @@ def test_the_grounding_evidence_names_a_failed_pass():
 def test_the_grounding_pass_runs_once_per_review():
     """Like the mutant sweep, the grounding pass runs the repo's tooling
     once per review: the first lens's runner executes it and the others
-    read the same evidence block."""
+    read the same outcome, each lens's block rendered from it."""
     runs: list[int] = []
     share = SharedGrounding()
     first = _grounding_evidence(_grounding_bridge(runs), job(), FakeClock(), share, 60)
@@ -4317,3 +4343,25 @@ def test_a_shared_grounding_failure_reaches_the_waiters():
     assert runs == [1]
     assert "The pass itself failed: the runner died" in first
     assert first == second
+
+
+def test_the_shared_memos_selection_routes_an_orphan_familys_tail():
+    """The coordinator hands the shared grounding memo the review's selected
+    lens names, and the per-lens block reads them: a failing family the
+    selection names no owner for is passed along to the selected lens
+    nearest it -- here the type-owning lens, lint's neighbor in the pass's
+    family order -- and a lens the selection does not make the nearest
+    reads the exit line only."""
+    selected = frozenset(
+        {"tracing-correctness-and-invariants", "reviewing-test-quality"}
+    )
+    share = SharedGrounding(lenses=selected)
+    nearest = _grounding_evidence(_grounding_bridge([]), job(), FakeClock(), share, 60)
+    assert "F401 unused" in nearest
+    assert "has no owning lens in this review's selection" in nearest
+    other = SharedGrounding(lenses=frozenset({"reviewing-test-quality"}))
+    not_nearest = _grounding_evidence(
+        _grounding_bridge([]), job(), FakeClock(), other, 60
+    )
+    assert "F401 unused" not in not_nearest
+    assert "has no owning lens in this review's selection" not in not_nearest
