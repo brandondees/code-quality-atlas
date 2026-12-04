@@ -291,8 +291,10 @@ def _poll_wait(polls: int) -> float:
     """The wait before the next poll of a still-running detached command:
     tens of milliseconds at first -- a command that finishes quickly is
     read on the very next poll, with no long tail -- then out to
-    `DETACHED_POLL_S`, so a long command is not read every instant."""
-    return min(0.05 * 6.0 ** max(polls - 1, 0), DETACHED_POLL_S)
+    `DETACHED_POLL_S`, so a long command is not read every instant. The
+    exponent is capped where the product already dwarfs the cap, so a
+    poll count a stuck clock let grow cannot overflow the pow."""
+    return min(0.05 * 6.0 ** min(max(polls - 1, 0), 30), DETACHED_POLL_S)
 
 
 # How often a detached launch may be re-sent after a poll reported the
