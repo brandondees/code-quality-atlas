@@ -63,6 +63,25 @@ def test_the_system_prompt_carries_the_instructions_and_the_fence_rule():
     assert 'id="f00dfeed"' in system
 
 
+def test_the_system_text_charges_cluster_not_downgrade_for_a_duplicate():
+    """The #961 r5 merge shape (parity slice 2a): the system text a
+    merge request actually carries charges the synthesizing skill's
+    dedupe rule -- findings at the same location with the same root
+    cause are one defect, clustered, and never reported twice -- says a
+    restatement of another finding is a cluster and never a downgrade,
+    and bounds each id to one disposition. Asserted on `merge_system`,
+    the public builder the coordinator's request is composed from, not
+    on a private constant's layout. Mutant: the cluster-not-downgrade
+    rule dropped from the instructions, which leaves the call free to
+    use `downgrade` as its dedup tool again."""
+    system = " ".join(merge_system("f00dfeed").split())
+    assert "same location with the same root cause" in system
+    assert "Never report a shared finding twice" in system
+    assert "restates another is a cluster, never a downgrade" in system
+    assert "at most one disposition" in system
+    assert "a second mention" in system
+
+
 def test_the_turn_opens_with_the_controller_subject_and_fences_every_block():
     from atlas_reviewer.domain import PrEvent
     from atlas_reviewer.prompt import RepoText
