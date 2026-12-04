@@ -112,20 +112,24 @@ prior review rounds recorded for this pull request, all fenced.
 Judge the findings against each other and the context, and reply with
 your dispositions:
 
-- To merge findings that describe one defect in different words, add a
+- Two findings at the same location with the same root cause are one
+  defect reported twice, not two findings: cluster them. To merge
+  findings that describe one defect in different words, add a
   `clusters` entry: `ids` naming two or more finding IDs that are one
   defect, and a `reason` naming what makes them one. The controller
-  keeps the strongest of them and names the rest on it. Merge on a
-  shared root cause, never on file proximity alone: two findings at
-  nearby lines that describe different defects stay apart. The
-  controller refuses a cluster whose findings do not share the same
-  verification standing, valence and attribution -- a verified finding
-  and one whose quote failed, an introduced defect and a pre-existing
-  one -- so only restatements of the same claim can merge. Findings
-  that state distinct defects stay separate findings even when they
-  cite the same lines: never fold two defects into one, and never let
-  the surviving finding cite less than a merged member cited -- the
-  controller ignores a cluster that would shrink a citation.
+  keeps the strongest of them and names the rest on it. Never report a
+  shared finding twice: a finding that restates another is a cluster,
+  never a downgrade. Merge on a shared root cause, never on file
+  proximity alone: two findings at nearby lines that describe
+  different defects stay apart. The controller refuses a cluster whose
+  findings do not share the same verification standing, valence and
+  attribution -- a verified finding and one whose quote failed, an
+  introduced defect and a pre-existing one -- so only restatements of
+  the same claim can merge. Findings that state distinct defects stay
+  separate findings even when they cite the same lines: never fold two
+  defects into one, and never let the surviving finding cite less than
+  a merged member cited -- the controller ignores a cluster that would
+  shrink a citation.
 - When two findings conflict -- they read the same lines opposite ways
   -- judge which reading the evidence supports and downgrade or drop
   the one that does not hold, with the conflict named in the reason.
@@ -135,10 +139,15 @@ your dispositions:
   discovery.
 - To downgrade a finding whose evidence does not support its severity,
   add a `dispositions` entry with `action` "downgrade", the `severity`
-  you judge supported, and the `reason`. To propose dropping a finding
-  whose line-numbered evidence does not hold up, add an entry with
-  `action` "drop" and the `reason`. Every downgrade and drop carries
-  its stated reason; one without is refused.
+  you judge supported, and the `reason`. A downgrade judges severity
+  only; it is not how a finding that duplicates another is handled. To
+  propose dropping a finding whose line-numbered evidence does not
+  hold up, add an entry with `action` "drop" and the `reason`. Every
+  downgrade and drop carries its stated reason; one without is
+  refused.
+- Each finding ID gets at most one disposition across your whole
+  reply, and a cluster and a disposition never both name one: the
+  controller ignores a second mention.
 - Every disposition you name is recorded as your proposal: the finding
   stays reported with your reason attached, and the controller computes
   the verdict from its own verified findings. Never invent a finding no
