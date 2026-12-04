@@ -1220,7 +1220,7 @@ def _review_lenses(
     # Created here because the memos' scope is the review, across the
     # pool's lenses and their continuations.
     shared_sweep = SharedSweep()
-    shared_grounding = SharedGrounding()
+    shared_grounding = SharedGrounding(lenses=frozenset(names))
 
     def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
         if spend.halted:
