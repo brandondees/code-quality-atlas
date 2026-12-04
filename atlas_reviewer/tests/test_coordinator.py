@@ -2234,6 +2234,93 @@ def test_a_merge_reply_that_names_an_unknown_id_leaves_the_review_incomplete(
     assert parse_status(draft)["merge"] == "not_applied"
 
 
+def test_a_merge_reply_that_names_a_finding_a_second_time_still_applies(tmp_path):
+    """r3's shape (issue #1011): a disposition naming a finding the
+    reply's cluster already named no longer refuses the whole merge --
+    the second mention is dropped, the merge applies, the review
+    completes, and the note names what was ignored. Mutant: the
+    duplicate refusing the merge, which leaves the review incomplete
+    with its findings unmerged."""
+    first = finding()
+    second = finding(
+        finding="totals drift because every item is rounded before the sum",
+    )
+    model = merge_model(
+        merge={
+            "clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "one rounding defect"}],
+            "dispositions": [{"id": "L1-F1", "action": "drop", "reason": "r"}],
+        }
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS, OTHER],
+        model,
+        models=[
+            ScriptedLensModel([READ_ALL, final(first)]),
+            ScriptedLensModel(
+                [READ_ALL, final(second, lens=OTHER, digest=body_digest(OTHER_BODY))]
+            ),
+        ],
+        pool=2,
+        limits=replace(LIMITS, pool_size=2),
+    )
+    assert result.coverage_complete
+    assert result.merge is not None and result.merge.applied
+    assert result.merge.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.merge.drops == 0
+    assert result.merge.ignored == (
+        "a disposition names L1-F1 a second time -- that disposition is ignored",
+    )
+    draft = render_draft(result, Redactor())
+    assert parse_status(draft)["merge"] == "applied"
+    assert "a disposition names L1-F1 a second time" in draft
+
+
+def test_a_merge_cluster_that_would_shrink_a_citation_keeps_the_findings(tmp_path):
+    """r4's shape (issue #1011, the clustering contract): the reply
+    folds a narrow representative over a finding whose citation is
+    wider; the cluster is ignored, both findings stand, the review still
+    completes, and the note names the ignored cluster. Mutant: the span
+    check dropped, which folds the pair into one finding citing only the
+    representative's line."""
+    narrow = finding(
+        location="calc.py:2",
+        severity="blocker",
+        finding="the rounding at line 2 is the defect",
+    )
+    wide = finding(
+        location="calc.py:1-2",
+        evidence="def total(xs):\n    return sum(round(x, 2) for x in xs)",
+        finding="the whole total function rounds before it sums",
+    )
+    model = merge_model(
+        merge={
+            "clusters": [{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}],
+        }
+    )
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS, OTHER],
+        model,
+        models=[
+            ScriptedLensModel([READ_ALL, final(narrow)]),
+            ScriptedLensModel(
+                [READ_ALL, final(wide, lens=OTHER, digest=body_digest(OTHER_BODY))]
+            ),
+        ],
+        pool=2,
+        limits=replace(LIMITS, pool_size=2),
+    )
+    assert result.coverage_complete
+    assert result.merge is not None and result.merge.applied
+    assert result.merge.merged == ()
+    assert [f.id for f in result.verified] == ["L1-F1", "L2-F1"]
+    assert result.merge.ignored and "L1-F1" in result.merge.ignored[0]
+    assert "L2-F1" in result.merge.ignored[0]
+    draft = render_draft(result, Redactor())
+    assert "does not carry every member's citation" in draft
+
+
 def test_a_merge_call_the_review_limits_refuse_is_not_sent_and_fails_closed():
     """The merge call is reserved at its worst case against the review's
     shared spend like any turn; a review whose budget cannot fund it

@@ -30,14 +30,21 @@ and the composition fails closed (D31, D54):
   the verdict is computed over the full verified set -- model output
   can lower a finding's visibility but never lower the verdict, and
   nothing is deleted on model say-so.
-- A reply that cites an unknown finding id, names a finding twice,
-  downgrades to a severity that is not strictly lower, drops or
-  downgrades without a stated reason, or clusters findings that do not
-  share the claim's shape -- the same verification standing, valence
-  and attribution the mechanical dedupe requires -- is refused whole:
-  the merge is then **not applied**, the review fails closed with
-  REVIEW INCOMPLETE, and the draft keeps the unmerged findings with the
-  refusal named.
+- A reply that cites an unknown finding id, downgrades to a severity
+  that is not strictly lower, drops or downgrades without a stated
+  reason, or clusters findings that do not share the claim's shape --
+  the same verification standing, valence and attribution the
+  mechanical dedupe requires -- is refused whole: the merge is then
+  **not applied**, the review fails closed with REVIEW INCOMPLETE, and
+  the draft keeps the unmerged findings with the refusal named. A
+  finding named a second time is not a refusal (issue #1011): the
+  second mention is dropped or uniqued, the rest of the reply applies,
+  and the result names what was ignored. Nor does a cluster that would
+  shrink a citation refuse the reply: it is ignored whole, because a
+  merge must not fold findings into a representative that no longer
+  cites what a merged-away member cited -- distinct defects stay
+  separate findings, which the instructions charge the call with
+  judging and the span check enforces where the controller can.
 
 The call spends against the review's shared `Spend` (D68's derived
 limits and dollar ceiling) like every other call, reserved at its worst
@@ -60,7 +67,10 @@ from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
     NO_OBJECT,
     ContractError,
+    LineRange,
+    Location,
     Severity,
+    WholeFile,
     last_fenced_object,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
@@ -111,7 +121,11 @@ your dispositions:
   controller refuses a cluster whose findings do not share the same
   verification standing, valence and attribution -- a verified finding
   and one whose quote failed, an introduced defect and a pre-existing
-  one -- so only restatements of the same claim can merge.
+  one -- so only restatements of the same claim can merge. Findings
+  that state distinct defects stay separate findings even when they
+  cite the same lines: never fold two defects into one, and never let
+  the surviving finding cite less than a merged member cited -- the
+  controller ignores a cluster that would shrink a citation.
 - When two findings conflict -- they read the same lines opposite ways
   -- judge which reading the evidence supports and downgrade or drop
   the one that does not hold, with the conflict named in the reason.
@@ -175,7 +189,9 @@ class MergeResult:
     cause named in `note`. `merged` maps each representative's id to the
     ids merged away under it, and `proposals` carries the downgrade and
     drop annotations as `(id, text)` pairs the draft appends to the
-    finding's line."""
+    finding's line. `ignored` names the reply's second mentions and the
+    clusters the controller could not apply without shrinking a
+    citation, which it dropped while the rest applied (issue #1011)."""
 
     applied: bool
     note: str = ""
@@ -184,6 +200,7 @@ class MergeResult:
     proposals: tuple[tuple[str, str], ...] = ()
     downgrades: int = 0
     drops: int = 0
+    ignored: tuple[str, ...] = ()
 
 
 def merge_system(nonce: str) -> str:
@@ -283,9 +300,9 @@ def _cluster(index: int, raw: Any) -> MergeCluster:
             f"cluster {index}: a cluster merges two or more findings; "
             "a finding alone needs no entry"
         )
-    if len(set(ids)) != len(ids) or len(ids) > MAX_FINDINGS:
+    if len(ids) > MAX_FINDINGS:
         raise ContractError(
-            f"cluster {index}: ids must name distinct findings, at most {MAX_FINDINGS}"
+            f"cluster {index}: ids must name at most {MAX_FINDINGS} findings"
         )
     if not isinstance(reason, str) or not reason.strip():
         raise ContractError(
@@ -349,22 +366,50 @@ def reconcile(
     reply: MergeReply, findings: Sequence[MintedFinding]
 ) -> tuple[tuple[MintedFinding, ...], MergeResult]:
     """The reply reconciled against the findings the controller holds,
-    or the contract error that refuses it whole.
+    with what could not be applied named in the result.
 
     Every id a cluster or disposition names must be one the review
-    holds, and a finding may be named at most once across all of them.
-    A downgrade must be strictly below the finding's own severity --
-    never a raise. The reply's clusters and dispositions are PROPOSALS
-    the controller composes: a cluster replaces its members with the
-    strongest of them, every lens attribution carried; a downgrade or
-    drop stays an annotation on the finding, and the verdict the
-    controller computes over the full verified set is never lowered by
-    model output (D73's rule)."""
+    holds; a second mention of an id -- within a cluster, across
+    clusters, or from a disposition after a cluster -- is dropped (the
+    mention, or the cluster reduced below two members by the drop, or
+    the disposition that named it again), the rest applies, and the
+    result's `ignored` names what was dropped, alongside any cluster
+    ignored for shrinking a citation (issue #1011). An id is recorded as
+    named when the cluster or disposition naming it applies, so an id
+    first mentioned by a cluster the controller ignored is free to be
+    named again. A downgrade
+    must be strictly below the finding's own severity -- never a raise.
+    A cluster whose representative would not still cite every member's
+    span is ignored whole: a merge must not shrink a citation to a line
+    a merged-away member cited, and distinct defects stay separate
+    findings (issue #1011's clustering contract). The reply's clusters
+    and dispositions are PROPOSALS the controller composes: a cluster
+    replaces its members with the strongest of them, every lens
+    attribution carried; a downgrade or drop stays an annotation on the
+    finding, and the verdict the controller computes over the full
+    verified set is never lowered by model output (D73's rule)."""
     held = {f.id: f for f in findings}
     named: dict[str, str] = {}
+    ignored: list[str] = []
+    merged: list[tuple[str, tuple[str, ...]]] = []
+    away: set[str] = set()
+    applied = 0
     for cluster in reply.clusters:
-        for identifier in cluster.ids:
-            _named_once(held, named, identifier, "a cluster")
+        ids = _considered(held, named, cluster, ignored)
+        if len(ids) < 2:
+            ignored.append(
+                (
+                    f"a cluster of {', '.join(ids)} merges fewer than two "
+                    "findings once the second mentions are dropped -- the "
+                    "cluster is ignored"
+                )
+                if ids
+                else (
+                    "a cluster whose every mention was a second mention "
+                    "merges fewer than two findings -- the cluster is ignored"
+                )
+            )
+            continue
         # A cluster's members must share the claim's shape -- the same
         # verification standing, valence and attribution -- exactly what
         # the mechanical dedupe requires before it clusters. Without the
@@ -373,8 +418,8 @@ def reconcile(
         # improvement member over the defect it claims to duplicate),
         # and the verified finding the verdict reads is merged away on
         # model say-so. The refusal is the whole reply, fail closed.
-        first = held[cluster.ids[0]]
-        for identifier in cluster.ids[1:]:
+        first = held[ids[0]]
+        for identifier in ids[1:]:
             member = held[identifier]
             if (
                 member.verified != first.verified
@@ -387,23 +432,25 @@ def reconcile(
                     "valence and attribution -- so the controller cannot "
                     "tell which reading the reply merged"
                 )
-    for disposition in reply.dispositions:
-        _named_once(held, named, disposition.id, "a disposition")
-        if disposition.severity is not None:
-            current = held[disposition.id].finding.severity
-            if disposition.severity.rank <= current.rank:
-                raise ContractError(
-                    f"a downgrade of {disposition.id} is not below its own "
-                    f"{current.value}"
-                )
-    merged: list[tuple[str, tuple[str, ...]]] = []
-    away: set[str] = set()
-    for cluster in reply.clusters:
-        representative = held[cluster.ids[0]]
-        for identifier in cluster.ids[1:]:
+        representative = held[ids[0]]
+        for identifier in ids[1:]:
             representative = stronger(representative, held[identifier])
+        shrunken = [
+            str(held[i].finding.location)
+            for i in ids[1:]
+            if not _carries(representative.finding.location, held[i].finding.location)
+        ]
+        if shrunken:
+            ignored.append(
+                f"a cluster of {', '.join(ids)} is ignored -- its "
+                f"representative cites {representative.finding.location}, which "
+                "does not carry every member's citation ("
+                f"{', '.join(dict.fromkeys(shrunken))}), and a merge must not "
+                "shrink a citation"
+            )
+            continue
         lenses: list[str] = []
-        for identifier in cluster.ids:
+        for identifier in ids:
             member = held[identifier]
             lenses.extend(member.lenses or (member.lens,))
         held[representative.id] = replace(
@@ -412,15 +459,34 @@ def reconcile(
         merged.append(
             (
                 representative.id,
-                tuple(i for i in cluster.ids if i != representative.id),
+                tuple(i for i in ids if i != representative.id),
             )
         )
-        away.update(i for i in cluster.ids if i != representative.id)
-    kept = tuple(held[f.id] for f in findings if f.id not in away)
+        away.update(i for i in ids if i != representative.id)
+        named.update((identifier, "a cluster") for identifier in ids)
+        applied += 1
     proposals: list[tuple[str, str]] = []
     downgrades = 0
     drops = 0
     for disposition in reply.dispositions:
+        if disposition.id not in held:
+            raise ContractError(
+                f"a disposition names {disposition.id}, which names no "
+                "finding this review holds"
+            )
+        if disposition.id in named:
+            ignored.append(
+                f"a disposition names {disposition.id} a second time -- "
+                "that disposition is ignored"
+            )
+            continue
+        if disposition.severity is not None:
+            current = held[disposition.id].finding.severity
+            if disposition.severity.rank <= current.rank:
+                raise ContractError(
+                    f"a downgrade of {disposition.id} is not below its own "
+                    f"{current.value}"
+                )
         if disposition.action == "downgrade" and disposition.severity is not None:
             downgrades += 1
             text = (
@@ -430,29 +496,74 @@ def reconcile(
         else:
             drops += 1
             text = f"merge proposal: drop -- {disposition.reason}"
+        named[disposition.id] = "a disposition"
         proposals.append((disposition.id, text))
+    kept = tuple(held[f.id] for f in findings if f.id not in away)
     return kept, MergeResult(
         True,
-        clusters=len(reply.clusters),
+        clusters=applied,
         merged=tuple(merged),
         proposals=tuple(proposals),
         downgrades=downgrades,
         drops=drops,
+        ignored=tuple(ignored),
     )
 
 
-def _named_once(
-    held: dict[str, MintedFinding], named: dict[str, str], identifier: str, what: str
-) -> None:
-    if identifier not in held:
-        raise ContractError(
-            f"{what} names {identifier}, which names no finding this review holds"
+def _considered(
+    held: dict[str, MintedFinding],
+    named: dict[str, str],
+    cluster: MergeCluster,
+    ignored: list[str],
+) -> list[str]:
+    """A cluster's ids the controller considers, in reply order. A second
+    mention -- an id an applied cluster or disposition already named, or
+    one the cluster's own list repeats -- is dropped and named in
+    `ignored`; an id that names no finding this review holds refuses the
+    reply. Naming records at application: the caller marks an id in
+    `named` only when the cluster or disposition naming it applies, so
+    an id first mentioned by a cluster the controller later ignores --
+    a shrink, or a drop below two members -- names nothing and cannot
+    block a later mention (round-1 review of #1018, issue #1011)."""
+    seen: set[str] = set()
+    ids: list[str] = []
+    for identifier in cluster.ids:
+        if identifier not in held:
+            raise ContractError(
+                f"a cluster names {identifier}, which names no finding "
+                "this review holds"
+            )
+        if identifier in seen or identifier in named:
+            ignored.append(
+                f"a cluster names {identifier} a second time -- "
+                "the second mention is ignored"
+            )
+            continue
+        seen.add(identifier)
+        ids.append(identifier)
+    return ids
+
+
+def _carries(representative: Location, member: Location) -> bool:
+    """Whether the representative's citation still carries a merged-away
+    member's own: the same path contained in it, a whole file over
+    anything in that file, or the identical location for the kinds that
+    cite no span. A merge must not shrink a citation (issue #1011's
+    clustering contract); this is containment, not `dedupe._overlap`'s
+    proximity question."""
+    if representative == member:
+        return True
+    if isinstance(representative, WholeFile):
+        return isinstance(member, LineRange | WholeFile) and (
+            representative.path == member.path
         )
-    if identifier in named:
-        raise ContractError(
-            f"a cluster or disposition names {identifier} a second time"
+    if isinstance(representative, LineRange) and isinstance(member, LineRange):
+        return (
+            representative.path == member.path
+            and representative.start <= member.start
+            and member.end <= representative.end
         )
-    named[identifier] = what
+    return False
 
 
 def merged_away(f: MintedFinding, merge: MergeResult) -> tuple[str, ...] | None:

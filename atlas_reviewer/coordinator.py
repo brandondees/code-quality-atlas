@@ -3142,8 +3142,10 @@ def _merge_not_applied(
 
 def _merge_section_note(result: MergeResult) -> str:
     """The applied merge's one-line note, for the draft's section: what
-    the call did, or that it kept everything."""
-    if not result.clusters and not result.proposals:
+    the call did, or that it kept everything, plus what the reply
+    proposed that the controller dropped -- a second mention of a
+    finding, or a cluster that would shrink a citation (issue #1011)."""
+    if not result.clusters and not result.proposals and not result.ignored:
         return "the merge call kept every finding as the controller holds it"
     parts = []
     if result.clusters:
@@ -3154,7 +3156,14 @@ def _merge_section_note(result: MergeResult) -> str:
         )
     if result.drops:
         parts.append(f"{result.drops} drop{_plural(result.drops)} proposed")
-    return "the merge call: " + ", ".join(parts)
+    text = (
+        "the merge call: " + ", ".join(parts)
+        if parts
+        else "the merge call kept every finding as the controller holds it"
+    )
+    if result.ignored:
+        text += " -- ignored: " + "; ".join(result.ignored)
+    return text
 
 
 def _plural(n: int) -> str:
