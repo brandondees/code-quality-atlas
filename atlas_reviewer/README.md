@@ -1154,7 +1154,14 @@ provisioning failure reading as the check's own, while offline chains
 (`ruff format --check . && git diff --exit-code`) run whole. One command
 runs at most 180 seconds (the execution tools' clock, #843); the pass's
 whole wall budget is 540 seconds, and a command the remainder cannot
-start is a named result, never a silent skip. The commands run with the
+start is a named result, never a silent skip. A run the 180-second
+bound kills (the `timeout` wrap's exit 124, a killed process's 137) is
+a coverage gap, not a tool result — the grounding skill's rule, "call a
+timeout a coverage gap": the command is named `timed out` under Not run
+in the evidence block and the coverage lines, never under Tools run
+with an exit code, and the tail it printed before the kill — which may
+be the truncation of a run a wider bound passes — is shown to no lens
+as the tool's failing result. The commands run with the
 setup-provisioned tools' own bin directory on PATH, so a repo whose
 setup spec installs its linters resolves them the way CI's environment
 does.
@@ -1189,7 +1196,9 @@ command's captured output tail (where pytest's summary and the linters'
 hit lists sit), the other families show the command and its exit only
 with a line saying the owning lenses received the output, and a lens the
 table does not name — the hygiene lens, or any lens an `eval-run
---lenses` list forces — owns none. The routing reads the review's own
+--lenses` list forces — owns none. The tail belongs to a command that
+finished: a run the bound killed is named not run, its printed tail
+handed to no lens. The routing reads the review's own
 lens selection, which the shared memo carries; a review that runs a
 single lens, or any render whose selection the memo does not carry,
 treats that one lens as the review's whole selection, so the families
@@ -1200,7 +1209,8 @@ tail is passed along to the selected lens nearest it — the nearest
 family in the pass's own family order a selected lens owns — named in
 the block, never dropped. Every gap is named in every lens's
 block: a workflow file that did not parse, a command the budget never
-reached, a pass that failed outright. The hits are evidence for the
+reached or whose run the bound killed, a pass that failed outright. The
+hits are evidence for the
 owning lens to confirm, contextualize or dismiss — input, never a
 finding on its own authority; a clean run clears nothing. A repo whose
 workflows declare no lint/type/test command sends no block, and the

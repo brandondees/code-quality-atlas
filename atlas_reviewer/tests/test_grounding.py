@@ -493,6 +493,56 @@ def test_an_over_cap_evidence_block_names_its_cut():
     assert "[... truncated by atlas_reviewer ...]" in text
 
 
+def test_the_cap_cuts_evidence_never_the_gap_lines():
+    """The named gap lines sit after the family tails, so a cap-hungry set
+    of failure tails must spend its room under the marker instead of
+    pushing the gaps past the cut: the timeout, budget, dropped,
+    unreproducible and unparseable notes survive the cap whole -- "a gap
+    is named, never silent" holds under the cap, not only under it."""
+    plan = GroundingPlan(
+        tuple(
+            GroundingCommand("lint", f"ruff check f{i}.py", "ruff", "ci.yml")
+            for i in range(12)
+        ),
+        dropped=(GroundingCommand("lint", "ruff check dropped.py", "ruff", "ci.yml"),),
+        unreproducible=(
+            GroundingCommand(
+                "lint", "pip install ruff && ruff check .", "ruff", "ci.yml"
+            ),
+        ),
+        unparseable=(".github/workflows/broken.yml",),
+    )
+    outcome = GroundingOutcome(
+        plan,
+        (
+            *(
+                GroundingResult(command, exit=1, tail="E501 line too long " * 70)
+                for command in list(plan.commands)[:11]
+            ),
+            GroundingResult(plan.commands[11], note="timed out"),
+            GroundingResult(
+                GroundingCommand(
+                    "test", "python3 -m pytest test_rest.py", "pytest", "ci.yml"
+                ),
+                note="the wall budget was spent",
+            ),
+        ),
+    )
+    text = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed=set(),
+        nonce="f00dfeed",
+    )
+    assert "[... truncated by atlas_reviewer ...]" in text
+    assert "not run (timed out)" in text
+    assert "the wall budget was spent" in text
+    assert "ruff check dropped.py" in text
+    assert "pip install ruff && ruff check ." in text
+    assert ".github/workflows/broken.yml" in text
+    assert "E501 line too long" in text
+
+
 def test_the_script_and_target_names_match_as_delimited_stems():
     """A script or make target's name declares its family when a
     delimited part of the name starts with it -- `typecheck`, `tests`,
