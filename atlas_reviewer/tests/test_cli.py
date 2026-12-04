@@ -1386,6 +1386,95 @@ def test_a_concurrent_setup_timing_returns_only_after_every_runner_joins(tmp_pat
     assert api.live_names() == ()
 
 
+def test_a_setup_timing_start_failure_joins_the_started_sibling(tmp_path, monkeypatch):
+    """A `Thread.start()` that raises -- the machine out of threads, say
+    -- used to leave the already-started sibling running past the
+    wrapper's return: the review lock released and the telemetry sink
+    closed under it. The wrapper joins whatever started before the start
+    error propagates, so the started sibling is joined and destroyed
+    verified, and the error still surfaces."""
+    review_md = setup_spec_dir(tmp_path)
+    real_start = threading.Thread.start
+    started_probes: list[threading.Thread] = []
+
+    def second_probe_start_refused(self):
+        if self.name.startswith("atlas-probe-"):
+            started_probes.append(self)
+            if len(started_probes) == 2:
+                raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", second_probe_start_refused)
+
+    class StartedSiblingStalls(FakeSprites):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.created: list[str] = []
+            self.release = threading.Event()
+            self.midrun = threading.Event()
+
+        def create(self, name):
+            self.created.append(name)
+            super().create(name)
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if name == self.created[0]:
+                self.midrun.set()
+                self.release.wait(_SETUP_SYNC_WAIT_S)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = StartedSiblingStalls(rules=(ExecRule("pip install", "", 0),))
+    out, err = io.StringIO(), io.StringIO()
+    result: list[object] = []
+
+    def call():
+        try:
+            result.append(
+                cli.main(
+                    [
+                        "--state-dir",
+                        str(tmp_path),
+                        "probe-runner",
+                        "--sequence",
+                        "setup-timing",
+                        "--setup-review-md",
+                        str(review_md),
+                        "--concurrency",
+                        "3",
+                    ],
+                    env={},
+                    out=out,
+                    err=err,
+                    sprites_factory=lambda env: api,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001 -- the pin asserts on it
+            result.append(exc)
+
+    worker = threading.Thread(target=call)
+    worker.start()
+    try:
+        assert api.midrun.wait(_SETUP_SYNC_WAIT_S)
+        # The started sibling is still blocked mid-run. The wrapper must
+        # not come back -- not with a result, not with the start error --
+        # while that runner is live; it is joining it.
+        gave_up = time.monotonic() + 0.2
+        while time.monotonic() < gave_up and not result:
+            time.sleep(0.01)
+        assert not result, (
+            f"the wrapper returned or raised while the started sibling was "
+            f"still running: {result}"
+        )
+    finally:
+        api.release.set()
+    worker.join(_SETUP_SYNC_WAIT_S)
+    assert len(result) == 1
+    outcome = result[0]
+    assert isinstance(outcome, RuntimeError)
+    assert "can't start new thread" in str(outcome)
+    assert api.live_names() == ()
+
+
 @pytest.mark.parametrize(
     "review_md_text, message",
     [

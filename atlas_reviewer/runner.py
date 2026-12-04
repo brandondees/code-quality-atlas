@@ -1289,8 +1289,18 @@ def probe_concurrently(
         )
         for index, name in enumerate(names)
     ]
-    for thread in threads:
-        thread.start()
+    started: list[threading.Thread] = []
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+    finally:
+        # A start that raised must not leave its started siblings running
+        # past this call: the caller's bookkeeping moves on when it
+        # returns, so whatever started is joined here first -- its
+        # Sprite destroyed with the rest -- before the error propagates.
+        for thread in started:
+            thread.join()
     for thread in threads:
         thread.join()
     if failures:
