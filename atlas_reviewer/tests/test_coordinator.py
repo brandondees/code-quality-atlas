@@ -593,7 +593,7 @@ def test_a_failed_quote_is_repaired_in_the_session_and_the_lens_settles_clean(
 
 
 def test_the_zero_call_nudge_is_named_on_the_lens_coverage_line(tmp_path):
-    """D<PID>: the one turn a call-less final reply earns carries its own
+    """D1028: the one turn a call-less final reply earns carries its own
     label on the ledger, and the draft's lens coverage line names it --
     here after the unread list it follows on the paged path."""
     result, _model, _ = review(tmp_path, [final(), final(), READ_ALL, final(finding())])
@@ -3870,7 +3870,7 @@ def test_a_prefix_review_is_clean_and_complete_with_no_tool_calls(tmp_path):
     """The parity gate on the prefix path: the prefix held every changed
     file's diff, so a lens that calls no tool still attests full coverage
     and the review can approve. The call-less reply earns the zero-call
-    nudge once (D<PID>); the second reply is the one that stands."""
+    nudge once (D1028); the second reply is the one that stands."""
     from .test_lens_loop import RoomModel
 
     result, _sprites = _lenses(tmp_path, [LENS], RoomModel([final(), final()]))

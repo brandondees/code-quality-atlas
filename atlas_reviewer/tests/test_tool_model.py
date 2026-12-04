@@ -909,7 +909,7 @@ def test_the_timeout_retry_is_its_own_reserved_call(tmp_path):
     # committed = the timed-out request's reservation, kept as spent, plus
     # the retry's and the two nudge turns' settled costs: the call-less
     # first reply earns the unread list, and the still call-less second
-    # earns the zero-call nudge (D<PID>); the third reply stands.
+    # earns the zero-call nudge (D1028); the third reply stands.
     assert spend.committed_usd == first_worst + Decimal("0.03")
     assert outcome.causes == {Cause.NO_SOURCE_READ, Cause.FILES_UNREAD}
 

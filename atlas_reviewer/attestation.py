@@ -225,7 +225,7 @@ class AttemptOutcome:
     # `unread-files`, `no-progress`, `duplicate-calls` (D58),
     # `quote-repair` (D64), `session-limit` (issue #693), and the limits'
     # finalize reserve (issue #906): `turn-cap`, `lens-clock`,
-    # `review-clock`, `reservation`; and `zero-call` (D<PID>), the one
+    # `review-clock`, `reservation`; and `zero-call` (D1028), the one
     # turn a final reply from a call-less attempt earns. Controller
     # labels, not model text.
     nudges: tuple[str, ...] = ()

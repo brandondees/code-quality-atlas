@@ -835,7 +835,7 @@ def test_the_unread_nudge_is_sent_once(tmp_path):
 
 
 def test_a_zero_call_final_reply_is_nudged_once_after_the_unread_list(tmp_path):
-    """D<PID>: a final reply from an attempt that has placed no tool call
+    """D1028: a final reply from an attempt that has placed no tool call
     at all does not stand on its first delivery -- one turn asks the lens
     to trace with a tool or say why none applies, and the next final
     reply is judged as usual. On the paged path a call-less first reply
@@ -861,7 +861,7 @@ def test_a_zero_call_final_reply_is_nudged_once_after_the_unread_list(tmp_path):
 
 
 def test_an_attempt_that_placed_a_tool_call_gets_no_zero_call_nudge(tmp_path):
-    """D<PID>: the nudge is for a reply with no tool call behind the
+    """D1028: the nudge is for a reply with no tool call behind the
     whole attempt -- one read before the reply is enough to stand."""
     outcome, model, _ = attempt(tmp_path, [READ_ALL, final()])
     assert outcome.state is LensState.CLEAN
@@ -870,7 +870,7 @@ def test_an_attempt_that_placed_a_tool_call_gets_no_zero_call_nudge(tmp_path):
 
 
 def test_the_nudged_reply_is_judged_normally_even_if_still_call_less(tmp_path):
-    """D<PID>: after the one nudge the next final reply is judged by the
+    """D1028: after the one nudge the next final reply is judged by the
     existing rules -- here it attests with a finding and still no tool
     call, and the attempt is clean on the shared-prefix path."""
     outcome, model, _ = attempt(
@@ -887,7 +887,7 @@ def test_the_nudged_reply_is_judged_normally_even_if_still_call_less(tmp_path):
 
 
 def test_a_zero_call_reply_keeps_its_findings_when_the_stop_lands_first(tmp_path):
-    """D<PID>: the zero-call nudge is queued and the turn cap lands
+    """D1028: the zero-call nudge is queued and the turn cap lands
     before the nudged turn is placed -- the held reply's verified
     findings stand, with the stop named, the way the unread list's hold
     behaves."""
@@ -910,7 +910,7 @@ def test_a_zero_call_reply_keeps_its_findings_when_the_stop_lands_first(tmp_path
 def test_a_finding_bearing_zero_call_reply_survives_a_stop_before_the_nudged_turn(
     tmp_path,
 ):
-    """D<PID>: on the paged path the call-less first reply earned the
+    """D1028: on the paged path the call-less first reply earned the
     unread list first; the second, still call-less and carrying the same
     finding, earns the zero-call nudge, and a stop before the nudged turn
     returns that reply's verified finding."""
@@ -1410,7 +1410,7 @@ def test_following_every_diff_page_reads_the_file(tmp_path):
 def test_no_findings_without_reading_the_change_is_partial(tmp_path, script):
     # Each first final reply is nudged for the unread diffs (D58); the
     # "nothing" script's reply is still call-less, so it also earns the
-    # zero-call nudge once (D<PID>), and the third reply is the accepted
+    # zero-call nudge once (D1028), and the third reply is the accepted
     # one. The other scripts placed a call, so their second reply stands.
     outcome, _, _ = attempt(tmp_path, script)
     assert outcome.causes == {Cause.NO_SOURCE_READ, Cause.FILES_UNREAD}
@@ -1434,7 +1434,7 @@ def test_a_reply_whose_every_finding_is_dropped_is_held_like_an_empty_one(
     an empty one. The unread-list nudge (D58) fires on the unread variants
     before a final reply is accepted, so each variant answers it with a
     second reply of the same kind; only the call-less "nothing" variant
-    also earns the zero-call nudge on that reply (D<PID>), so it stands on
+    also earns the zero-call nudge on that reply (D1028), so it stands on
     its third while the variants that placed a call stand on their second.
     The accepted reply's judgment is the one compared."""
     dropped, _, _ = attempt(
@@ -2906,7 +2906,7 @@ def test_the_prefix_path_attests_coverage_from_what_the_prefix_held(tmp_path):
     one from a prefix that did not hold the diff would be the mirror
     bug -- here the prefix held the whole diff and the attempt is clean
     with no tool call at all. The call-less first reply still earns the
-    zero-call nudge (D<PID>) once; the second reply is judged as usual."""
+    zero-call nudge (D1028) once; the second reply is judged as usual."""
     outcome, model, _spend = attempt(
         tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()])
     )
@@ -3190,7 +3190,7 @@ def test_a_failed_quote_repair_on_the_prefix_path_reports_no_coverage_gap(
     # No coverage gap: the prefix held every changed file's diff, so the
     # failed repair leaves the attempt partial on the quote failure alone.
     # The second reply is still call-less, so it also earns the zero-call
-    # nudge (D<PID>); the turn cap lands before the nudged turn is placed,
+    # nudge (D1028); the turn cap lands before the nudged turn is placed,
     # and the held fold is what the stop returns.
     assert outcome.unread == ()
     assert outcome.causes == {Cause.QUOTES_FAILED, Cause.TURN_CAP}

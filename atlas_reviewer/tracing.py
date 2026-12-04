@@ -494,7 +494,7 @@ def _retry_attributes(
         # `quote-repair`, `session-limit`, and the limits' reserve
         # (issue #906): `turn-cap`, `lens-clock`, `review-clock`,
         # `reservation`; and `zero-call`, the one turn a final reply
-        # from a call-less attempt earns (D<PID>).
+        # from a call-less attempt earns (D1028).
         note.set("atlas.nudge", nudge)
     if timeout_retries:
         # This completion follows a timed-out request's one retry (review

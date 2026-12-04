@@ -63,7 +63,7 @@ D42). Before a final reply is accepted with files unread, the loop sends
 the unread list back once, fenced (D58). A final reply from an attempt
 that has placed no tool call at all does not stand on its first delivery
 either: one turn asks the lens to trace with a tool or say why none
-applies (D<PID>, Brandon's 2026-12-04 decision, a deliberate departure
+applies (D1028, Brandon's 2026-12-04 decision, a deliberate departure
 from the Claude Code procedure's parity), on the shared-prefix path and
 the paged path alike, and the next final reply is judged as usual even
 if it still made no call; a finalize turn a stop or a limit injected
@@ -1755,7 +1755,7 @@ class _Progress:
     timed_out_tools: list[str] = field(default_factory=list)
     unread_nudged: bool = False
     stall_nudged: bool = False
-    # The zero-call nudge's one shot (D<PID>): a final reply from an
+    # The zero-call nudge's one shot (D1028): a final reply from an
     # attempt that has placed no tool call at all does not stand yet --
     # one turn asks the lens to trace with a tool or say why none
     # applies. Set only by `_accept_or_repair`; a finalize or stop turn
@@ -3181,7 +3181,7 @@ def _accept_or_repair(
     earns D58's one unread-list nudge; an accepted reply a quote check
     rejected earns D64's bounded quote-repair turn; an accepted reply
     from an attempt that has placed no tool call at all earns the
-    zero-call nudge's one turn (D<PID>); the outcome otherwise.
+    zero-call nudge's one turn (D1028); the outcome otherwise.
     Each turn goes back into this conversation, and the next final reply
     is the one that counts. A judged reply that queues one of those turns
     and brought no new verified finding counts as a stalled turn, with the
@@ -3320,7 +3320,7 @@ def _accept_or_repair(
         and not p.finalizing
         and not p.limit_nudged
     ):
-        # Brandon's 2026-12-04 decision (D<PID>): a final reply from an
+        # Brandon's 2026-12-04 decision (D1028): a final reply from an
         # attempt that has placed no tool call at all does not stand yet
         # -- one turn asks the lens to trace with a tool or say why none
         # applies, and the next final reply is judged as usual even if it
@@ -3468,7 +3468,7 @@ def _unread_nudge(unread: tuple[str, ...], nonce: str) -> str:
 
 def _zero_call_nudge() -> str:
     """The one turn a final reply from an attempt with no tool call
-    behind it earns (D<PID>, Brandon's 2026-12-04 decision): trace with a
+    behind it earns (D1028, Brandon's 2026-12-04 decision): trace with a
     tool, or say why none applies. The instruction is controller text
     alone -- no repo- or model-chosen string travels in it -- so unlike
     the unread-list and quote-repair turns there is nothing to fence."""
