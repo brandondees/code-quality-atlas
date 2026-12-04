@@ -2730,9 +2730,11 @@ class Bridge:
         Every
         command runs PR code, so the bridge stays suspect between
         commands and the next read re-stages; a command that never
-        started, a copy that could not be made, and a failed exec are
-        all named results, because a gap the report cannot show is a gap
-        the lens reads as a clean run."""
+        started, a copy that could not be made, a failed exec, and a run
+        the per-command bound killed (a named `timed out` result, its
+        printed tail shown to no lens) are all named results, because a
+        gap the report cannot show is a gap the lens reads as a clean
+        run."""
         budget_s = GROUNDING_BUDGET_S if budget_s is None else budget_s
         started = clock.monotonic()
         limits = ToolLimits(16 * 1024, GROUNDING_RUN_BOUND_S)
@@ -2779,7 +2781,11 @@ class Bridge:
         """One declared command's exec and its result. A failed exec is a
         named result -- the pass goes on to the next command -- because
         one broken command must not cost the review the rest of its
-        inventory."""
+        inventory. A run the per-command bound kills (the `timeout` wrap's
+        124, a killed process's 137 -- the sibling `_run_status`'s rule)
+        is the named not-run `timed out` result, never a tool result: the
+        tail it printed before the kill may be the truncation of a run a
+        wider bound passes, so it is shown to no lens."""
         if self._suspect:
             self._restage()
         # The command's own exec runs PR code, whatever its outcome: the
@@ -2815,6 +2821,10 @@ class Bridge:
                 note=f"the staged copy could not be made (exit {stage.code})",
             )
         assert run is not None
+        # The sibling `_run_status`'s rule decides: a killed process is a
+        # timeout, so a bound-killed run is the named not-run result below.
+        if run.code in (_TIMED_OUT, _KILLED):
+            return GroundingResult(command, note="timed out")
         return GroundingResult(
             command,
             exit=run.code,

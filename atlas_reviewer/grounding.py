@@ -230,8 +230,11 @@ class GroundingPlan:
 class GroundingResult:
     """One command's outcome in the sandbox: the exit code, the captured
     output tail the evidence block shows (empty for a clean run), and the
-    note when the pass never ran it -- the wall budget spent before it
-    started, or the copy the command runs in could not be made."""
+    note when the pass has no result to show for the command -- the wall
+    budget spent before it started, the copy the command runs in could
+    not be made, or the run the per-command bound killed, whose printed
+    tail cannot stand as the tool's result (the skill calls a timeout a
+    coverage gap, so the command renders under Not run, not Tools run)."""
 
     command: GroundingCommand
     exit: int | None = None
@@ -885,8 +888,10 @@ def grounding_evidence(
     None -- the render's selection unknown, as in a direct single-lens
     call -- assumes the table's own lenses, the routing table being the
     only ownership the pass knows. A gap is named, never silent: an
-    unparseable workflow, a command the budget never reached, a failed
-    pass, and an empty inventory all say so."""
+    unparseable workflow, a command the budget never reached or whose
+    run the per-command bound killed (a bound-killed run renders as not
+    run, its printed tail no lens sees), a failed pass, and an empty
+    inventory all say so."""
     if selected is None:
         selected = frozenset(
             owner for owners in FAMILY_LENSES.values() for owner in owners
@@ -1148,7 +1153,9 @@ def grounding_coverage_lines(
     """The draft's tool-coverage lines, the skill's five facts reduced to
     the four this pass can state honestly: what ran (and, per command,
     the scope it ran over -- the changed files its tool's own CLI took,
-    or the tree), what the budget never reached, which families carry no
+    or the tree), what the budget never reached or whose run the
+    per-command bound killed (a bound-killed run is a `timed out` Not-run
+    line, never a Tools-run exit), which families carry no
     configured command, and which changed file types no configured tool
     covers. The Pending in CI line is the CI evidence's own to state and
     is not produced here. `quote` renders the repo-derived values (the
