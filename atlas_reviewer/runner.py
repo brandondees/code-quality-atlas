@@ -126,6 +126,12 @@ from atlas_reviewer.ports import (
     TransportTimeoutError,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
+from atlas_reviewer.sprite_hold import (
+    REFRESH_S,
+    SOCKET_PATH,
+    ExecTaskClient,
+    exec_task_name,
+)
 from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
@@ -303,6 +309,42 @@ DETACHED_NOT_STARTED_TAG = "__ATLAS_DETACHED_NOT_STARTED__"
 DETACHED_RC_TAG = "__ATLAS_DETACHED_RC__="
 DETACHED_PAYLOAD_BEGIN = "# atlas-payload-begin"
 DETACHED_PAYLOAD_END = "# atlas-payload-end"
+# A detached command's background copy is the one thing on the Sprite
+# nothing else keeps scheduled: the polls that wait for it are quiet
+# execs, and a Sprite pauses after about 30 seconds without activity
+# (`sprite_hold`'s sources), so polls alone starve the very command they
+# wait for -- the 2026-12-03 setup stall ran every lens's `pip install`
+# into its whole 900 s budget while about 180 polls answered WAIT. Each
+# detached exec therefore runs under its own hold task
+# (`atlas-exec-<digest>`), created before the launch, refreshed from the
+# poll loop (which is already running) every `REFRESH_S`, and deleted on
+# the way out, on every path. When the guest carries no Tasks socket --
+# asked once per run, because the socket is the image's property, not
+# the moment's -- no hold can exist, and the exec's polls become long
+# polls instead: the script itself waits out to
+# `DETACHED_LONG_POLL_WAIT_S` for the rc file, so the exec stream is
+# nearly continuous and the in-flight request is the activity. A long
+# poll stays inside the gateway window; the exec's own poll budget
+# bounds it besides.
+DETACHED_LONG_POLL_WAIT_S = 25.0
+# The wait a long poll asks the guest for is clamped to the request's
+# effective window less this margin -- the connect, the send and the
+# answer's own framing spend it -- so a tail poll's request ends inside
+# its window and the wait ends in the labeled budget failure or a clean
+# deadline error, never a socket timeout's cut.
+DETACHED_LONG_POLL_MARGIN_S = 2.0
+# Below this the long poll cannot wait meaningfully; a first-frame
+# window that cannot hold it is a configuration the fallback refuses
+# with its own message instead of polling in a spin.
+DETACHED_LONG_POLL_MIN_WAIT_S = 1.0
+# The token gap between two long polls: the poll itself waited inside the
+# guest, so the gap is near-zero in real time (the wait-plus-gap cycle
+# stays under the idle pause the hold would have covered), but it is not
+# zero -- the gap is what lets the clock, and so the budget and the
+# deadline, advance against a poll that never answers.
+DETACHED_LONG_POLL_GAP_S = 0.25
+DETACHED_LONG_POLL_TAG = "atlas-detach-longpoll"
+HOLD_SOCKET_TAG = "atlas-hold-socket:"
 
 
 class DeadlineExceededError(RuntimeError):
@@ -573,6 +615,11 @@ class _Run:
     # the local runner's host, whose `/tmp` outlives it -- left behind.
     detached_seq: Iterator[int] = field(default_factory=itertools.count)
     detached_nonce: str = field(default_factory=lambda: os.urandom(4).hex())
+    # Whether the guest carries the Tasks socket the detached execs'
+    # holds need, asked once at the first detached exec and cached: the
+    # socket is a property of the image, so the answer does not change
+    # under a run. Empty until the first detached exec asks.
+    exec_hold_socket: dict[str, bool] = field(default_factory=dict)
     # The run's own neutral directory. A live Sprite's filesystem is its
     # own, so the shared default is private there; the local runner's
     # concurrent runners share the host's, where a shared directory races
@@ -2272,20 +2319,80 @@ def _detached_launch_script(step: _Exec, directory: str) -> str:
     )
 
 
-def _detached_poll_script(directory: str) -> str:
-    """One short read of the detached run's state: its exit status and
-    output when the marker file exists, `WAIT` while the started-marker
-    says the command is in flight, `NOT_STARTED` when not even the
-    launcher's marker landed -- the poll answer that authorizes one
-    re-sent launch."""
+def _detached_poll_script(directory: str, wait_s: float | None = None) -> str:
+    """One read of the detached run's state: its exit status and output
+    when the marker file exists, `WAIT` while the started-marker says
+    the command is in flight, `NOT_STARTED` when not even the launcher's
+    marker landed -- the poll answer that authorizes one re-sent launch.
+
+    With `wait_s` -- the no-socket fallback, where no hold can keep the
+    Sprite awake between the polls -- the script first waits up to
+    `wait_s` for the rc file, so the request itself is the activity and
+    the exec stream is nearly continuous; the tag comment names the
+    shape, so the fake and the tests can tell it from the plain poll.
+    The wait is the caller's clamp (`_long_poll_wait_s`), never this
+    module's fixed cap: a tail poll's window is smaller than the cap,
+    and its request must end inside it."""
+    wait = (
+        (
+            "n=0\n"
+            f'while [ "$n" -lt {round(wait_s * 10)} ]'
+            f" && [ ! -f {directory}/rc ]; do\n"
+            "  sleep 0.1\n"
+            "  n=$((n+1))\n"
+            "done\n"
+        )
+        if wait_s is not None
+        else ""
+    )
     return (
         f"# {DETACHED_POLL_TAG} {directory}\n"
-        f"if [ -f {directory}/rc ]; then\n"
+        + (f"# {DETACHED_LONG_POLL_TAG}\n" if wait_s is not None else "")
+        + wait
+        + f"if [ -f {directory}/rc ]; then\n"
         f'  echo "{DETACHED_RC_TAG}$(cat {directory}/rc)"\n'
         f"  cat {directory}/out\n"
         f'elif [ -f {directory}/started ]; then echo "{DETACHED_WAIT_TAG}"\n'
         f'else echo "{DETACHED_NOT_STARTED_TAG}"\n'
         "fi\n"
+    )
+
+
+def _long_poll_wait_s(run: _Run, window: float) -> float:
+    """The wait one long poll may spend inside the guest, clamped to the
+    request's effective window: the poll budget, the exec's remaining
+    budget and the deadline's remainder, whichever is smallest, less the
+    request's own framing margin -- so the poll's request always ends
+    inside its window, and a wait the window cannot hold is no wait at
+    all (a plain read; the budget or the deadline raises next, labeled).
+    The first-frame window bounds the wait besides -- the response's
+    first byte may be the whole buffered answer, so a wait longer than
+    the window would be cut, not answered -- and a first-frame window
+    that cannot hold the minimal wait is a configuration the fallback
+    refuses at once, naming the flag, instead of polling in a spin."""
+    if run.first_frame_s - DETACHED_LONG_POLL_MARGIN_S < DETACHED_LONG_POLL_MIN_WAIT_S:
+        raise BoundaryError(
+            f"the long poll's wait cannot fit this run's first-frame "
+            f"window: --first-frame-seconds {run.first_frame_s:g}s leaves "
+            f"no room for the minimal {DETACHED_LONG_POLL_MIN_WAIT_S:g}s "
+            f"wait beside the {DETACHED_LONG_POLL_MARGIN_S:g}s framing "
+            "margin, so the no-socket fallback is refused; raise the flag "
+            "or hold the Sprite with a Tasks socket"
+        )
+    effective = min(window, max(run.deadline.remaining(), 0.0))
+    return max(
+        min(DETACHED_LONG_POLL_WAIT_S, effective - DETACHED_LONG_POLL_MARGIN_S),
+        0.0,
+    )
+
+
+def _hold_socket_script() -> str:
+    """The once-per-run probe of the guest's Tasks socket: present means
+    the detached execs hold their Sprite awake with tasks; absent means
+    they fall back to long polls, because no hold can exist."""
+    return (
+        f'if [ -S {SOCKET_PATH} ]; then echo "{HOLD_SOCKET_TAG}present"; '
+        f'else echo "{HOLD_SOCKET_TAG}absent"; fi\n'
     )
 
 
@@ -2310,6 +2417,102 @@ def _detached_result(text: str) -> tuple[int, str] | None:
     return code, body.strip("\n")
 
 
+class _ExecHold:
+    """The awake-hold one detached exec runs under.
+
+    A detached command's background copy has no activity of its own: the
+    polls that wait for it are quiet execs, and a Sprite pauses after
+    about 30 seconds without activity, so an unheld detached command
+    starves while its polls wait out the budget. `start` asks once per
+    run whether the guest carries the Tasks socket and, when it does,
+    creates the hold before the launch. `refresh_due` is called from the
+    poll loop, which is already running, and refreshes at the cadence
+    (`REFRESH_S`); the refresh rides the same exec lock the polls do, so
+    it cannot interleave one. `release` deletes the hold on every path
+    -- success, timeout, exception -- best-effort: a hold left behind
+    expires with its 5-minute task, and a delete failure is recorded,
+    never allowed to change the exec's own outcome. A hold failure
+    (create or refresh) fails the exec closed, the way the lens hold
+    fails the lens: a Sprite whose task socket refuses a hold is one
+    this runner cannot keep awake.
+
+    The no-socket case is not a failure: when the probe answers absent,
+    `start` makes no client, and the exec's polls are long polls instead
+    (`_detached_poll_script`'s `long_wait`) -- the request itself is the
+    activity. A socket seen present whose create then fails is never
+    absorbed into that fallback: the fallback is for a socket the image
+    does not have, not for one that refused."""
+
+    def __init__(self, run: _Run, name: str) -> None:
+        self._run = run
+        self._name = name
+        self._client: ExecTaskClient | None = None
+        self._released = False
+        self._refreshed_at = 0.0
+
+    @property
+    def long_poll(self) -> bool:
+        """Whether this exec's polls are long polls: True when no hold
+        could be made because the guest carries no Tasks socket."""
+        return self._client is None
+
+    def start(self) -> None:
+        run = self._run
+        if not run.exec_hold_socket:
+            _code, text = _exec(
+                run,
+                _Exec(
+                    "keepalive",
+                    "task socket probe",
+                    _hold_socket_script(),
+                    budget_s=PROBE_BUDGET_S,
+                    idempotent=True,
+                ),
+            )
+            run.exec_hold_socket["present"] = HOLD_SOCKET_TAG + "present" in text
+        if not run.exec_hold_socket["present"]:
+            return
+        self._client = ExecTaskClient(Session(run))
+        self._client.create(self._name)
+        self._refreshed_at = run.deadline.clock.monotonic()
+
+    def refresh_due(self) -> None:
+        """One refresh when the cadence asks for one. A refresh after
+        this hold's release is impossible here, not merely discouraged:
+        the Tasks PUT is an upsert, so a post-release refresh would
+        resurrect the hold the exec just released. A refresh that fails
+        raises -- the exec fails closed, and `release` still runs
+        through the caller's `finally`."""
+        if self._client is None or self._released:
+            return
+        now = self._run.deadline.clock.monotonic()
+        if now - self._refreshed_at < REFRESH_S:
+            return
+        self._client.refresh(self._name)
+        self._refreshed_at = self._run.deadline.clock.monotonic()
+
+    def release(self) -> None:
+        """Delete the hold, best-effort and bounded: the delete exec
+        carries the hold budget, and any failure is recorded, not
+        raised -- the exec's own error (if there was one) is the one the
+        caller sees, and a forgotten hold expires with its task. The
+        released flag lands before the delete, so not even a delete
+        failure leaves a refresh able to run after it."""
+        if self._client is None or self._released:
+            return
+        self._released = True
+        try:
+            self._client.delete(self._name)
+        except Exception as exc:  # noqa: BLE001 - a delete never fails the exec
+            self._run.telemetry.record(
+                "keepalive",
+                "exec hold delete failed",
+                {},
+                status=ERROR,
+                error=str(exc),
+            )
+
+
 def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
     """A long exec, run so that no single HTTP request outlives the
     gateway window: the command is launched into the Sprite's background
@@ -2319,16 +2522,35 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
     started. The exec lock is taken per request and released between
     polls, so the keepalive can refresh while the command runs.
 
-    The wait is bounded by the exec's own budget, measured from the
-    launch, and by the run's deadline, checked around every poll. The
-    failure the launcher's started-marker cannot settle is a command
-    killed before it could write its marker: no rc ever appears, the
-    polls run out the budget, and the failure is the labeled one -- the
-    command's fate is the live check's to answer, and a run that loses
-    its reviewer process is a run that did not review."""
+    The whole exec runs under its own hold (`_ExecHold`): the polls are
+    quiet execs, and a Sprite pauses without activity, so the polls
+    alone would starve the very command they wait for. When the guest
+    carries no Tasks socket, the polls are long polls instead. The wait
+    is bounded by the exec's own budget, measured from the launch, and
+    by the run's deadline, checked around every poll. The failure the
+    launcher's started-marker cannot settle is a command killed before
+    it could write its marker: no rc ever appears, the polls run out
+    the budget, and the failure is the labeled one -- the command's
+    fate is the live check's to answer, and a run that loses its
+    reviewer process is a run that did not review."""
     directory = DETACHED_DIR_FMT.format(
         f"{run.name}-{run.detached_nonce}-{next(run.detached_seq)}"
     )
+    digest = hashlib.sha256(directory.encode()).hexdigest()[:16]
+    hold = _ExecHold(run, exec_task_name(digest))
+    try:
+        hold.start()
+        return _detached_wait(run, step, directory, hold)
+    finally:
+        hold.release()
+
+
+def _detached_wait(
+    run: _Run, step: _Exec, directory: str, hold: _ExecHold
+) -> tuple[int | None, str]:
+    """The launch and the poll loop of one detached exec, under the hold
+    its caller started. The hold is deleted by the caller's `finally`,
+    whatever happens here."""
     launch = _Exec(
         step.stage,
         f"{step.purpose} (launch)",
@@ -2341,6 +2563,7 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
     relaunches = 0
     unknown_noted = False
     polls = 0
+    long_poll = hold.long_poll
     while True:
         run.deadline.check(f"{step.purpose} (wait)")
         budget_left = (
@@ -2354,13 +2577,15 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
                 f"never wrote its exit marker within its "
                 f"{step.budget_s:g}s budget"
             )
+        hold.refresh_due()
         window = DETACHED_POLL_BUDGET_S
         if budget_left is not None:
             window = min(window, budget_left)
+        wait_s = _long_poll_wait_s(run, window) if long_poll else None
         poll = _Exec(
             step.stage,
             f"{step.purpose} (poll)",
-            _detached_poll_script(directory),
+            _detached_poll_script(directory, wait_s),
             budget_s=window,
             idempotent=True,
             quiet=True,
@@ -2401,11 +2626,21 @@ def _exec_detached(run: _Run, step: _Exec) -> tuple[int | None, str]:
                     f"not-started state: {guest_text(text, GUEST_TAIL_CHARS)!r}",
                 )  # fmt: skip
             polls += 1
-            # Still running: wait out this poll's interval -- short at
-            # first, so a command that finishes quickly is read on the
-            # next poll without a long tail -- inside the deadline,
-            # before the next short read.
-            _sleep(min(_poll_wait(polls), max(run.deadline.remaining(), 0.1)))
+            # Still running: wait out this poll's interval before the next
+            # read. Under a hold that interval is the poll cadence -- short
+            # at first, so a command that finishes quickly is read on the
+            # next poll without a long tail, then out to `DETACHED_POLL_S`.
+            # A long poll has just waited inside the guest for the rc file,
+            # so its gap is a token one -- the cycle of wait plus gap stays
+            # under the idle pause the hold would have covered -- but it is
+            # not zero: the gap is what lets the clock (and so the budget
+            # and the deadline) advance against a poll that never answers.
+            _sleep(
+                min(
+                    _poll_wait(polls) if not long_poll else DETACHED_LONG_POLL_GAP_S,
+                    max(run.deadline.remaining(), 0.1),
+                )
+            )
             continue
         exit_code, output = result
         run.telemetry.record(

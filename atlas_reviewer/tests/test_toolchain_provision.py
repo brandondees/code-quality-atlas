@@ -330,9 +330,10 @@ def test_the_extract_lands_the_tree_at_the_toolchain_root(tmp_path):
         for i, c in enumerate(api.calls)
         if c[0] == "exec" and "atlas-toolchain:extracted" in c[2]
     ]
-    # The create, then the upload exec, then the extract: the second exec
-    # this runner ever ran, before the flip.
-    assert extract_positions == [2]
+    # The create, the upload exec, the socket probe and the hold's
+    # create, then the extract: the fourth exec this runner ever ran,
+    # before the flip.
+    assert extract_positions == [3]
     assert extract_positions[0] < flip
     # The guest's own answer matched the manifest's record: no setup
     # fallback ran.
@@ -431,7 +432,11 @@ def test_the_archive_chain_stages_pytest_and_run_tests_returns_a_real_run(tmp_pa
     # before the flip.
     assert denied[extract_index] is False and denied[poll_index] is False
     assert denied[probe_index] and denied[run_index]
-    assert all(flagged for flagged in denied[poll_index + 1 :])
+    # From the extract's hold release on -- the exec that ends the
+    # detached extract -- every exec, the flip's side included, is
+    # denied.
+    delete_index = max(i for i, s in enumerate(scripts) if "atlas-task-hold" in s)
+    assert all(flagged for flagged in denied[delete_index + 1 :])
     assert [op for op, *_rest in sprites.calls].count("create") == 1
 
 

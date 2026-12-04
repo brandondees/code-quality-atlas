@@ -17,6 +17,10 @@ from atlas_reviewer.domain import (
     SourceKind,
     ToolInfo,
 )
+
+# Re-exported, not used here: the hold-exec decoder the tests read hold
+# traffic through -- the fake's own module is its one address.
+from atlas_reviewer.fakes import hold_call  # noqa: F401
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.lenses import LensLibrary
 

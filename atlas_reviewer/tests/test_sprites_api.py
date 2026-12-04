@@ -24,6 +24,7 @@ from atlas_reviewer.runner import (
     DETACHED_POLL_BUDGET_S,
     DETACHED_POLL_TAG,
     DETACHED_RC_TAG,
+    HOLD_SOCKET_TAG,
 )
 from atlas_reviewer.sprites_api import (
     EXEC_STDIN_MAX_BYTES,
@@ -392,7 +393,9 @@ class _SpritesServer:
             return self._control(method, path, window, body, headers)
         self.streams.append((method, url, dict(headers), body, window))
         script = [v for k, v in parse_qsl(urlsplit(url).query) if k == "cmd"][-1]
-        if DETACHED_LAUNCH_TAG in script:
+        if HOLD_SOCKET_TAG in script:
+            out = f"{HOLD_SOCKET_TAG}present"
+        elif DETACHED_LAUNCH_TAG in script:
             payload = PAYLOAD_RE.search(script)
             inner = payload.group(1) if payload else ""
             self.detached_answer = (
@@ -453,8 +456,10 @@ def test_every_exec_in_a_review_is_built_the_same_way():
     server, outcome = _review_over_http((*DEFAULT_TOOLS, TRIVIAL_TOOL))
     assert outcome.report.status.value == "completed"
     # The compileall tool's execs are budgeted past the gateway window, so
-    # each is a launch and a poll; the trivial tool's are in-band.
-    assert len(server.streams) == 11
+    # each is a launch and a poll; the trivial tool's are in-band. The
+    # detached execs' holds ride among them: the once-per-run socket
+    # probe, then a create and a delete per detached exec.
+    assert len(server.streams) == 18
     for method, url, headers, body, window in server.streams:
         query = parse_qsl(urlsplit(url).query)
         argv = [v for k, v in query if k == "cmd"]
@@ -500,6 +505,7 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
         UPLOAD_BUDGET_S,
         ToolSpec,
     )
+    from atlas_reviewer.sprite_hold import HOLD_BUDGET_S
 
     tool = ToolSpec(
         "t", "python3", "{python} -I --version", "{python} -I -c pass", timeout_s=120
@@ -509,17 +515,25 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     windows = [s[4] for s in server.streams]
     # The tool's execs are budgeted past the gateway window, so each
     # request is a launch or a poll at the detached budget; the tool's
-    # own budget is the detached wait's bound, never a request's.
+    # own budget is the detached wait's bound, never a request's. The
+    # detached execs' holds ride among them: the once-per-run socket
+    # probe at the probe budget, then each exec's create and delete at
+    # the hold budget -- whose own window is the first-frame cap too,
+    # the hold budget being the smaller of the two.
+    holds = [
+        StreamWindow(HOLD_BUDGET_S, HOLD_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(HOLD_BUDGET_S, HOLD_BUDGET_S),
+    ]
     assert windows == [
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(UPLOAD_BUDGET_S, None),
-        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        StreamWindow(DETACHED_POLL_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
+        *holds,
+        *holds,
+        *holds,
     ]
     assert [s[3] for s in server.streams][:3] == [b"", b"", SOURCE_TARBALL]
     assert {r[2] for r in server.requests} == {StreamWindow(30.0)}

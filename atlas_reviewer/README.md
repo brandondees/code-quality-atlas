@@ -2555,6 +2555,16 @@ started-marker, so a re-sent launch cannot start a second copy, and the
 exec lock is free between polls, so the keepalive keeps refreshing while
 the command runs.
 
+A detached exec also holds its Sprite awake for its own sake: the polls
+are quiet execs, and a Sprite pauses after about 30 seconds without
+activity, so polls alone starve the very command they wait for. Each
+detached exec creates its own task hold before its launch (`sprite_hold`,
+the lens hold's primitives), refreshes it from the poll loop, and deletes
+it on the way out, whatever happened; a hold failure fails the exec
+closed. When the guest carries no Tasks socket — asked once per run — no
+hold can exist, and the polls become long polls that wait for the exit
+marker inside the guest, the in-flight request itself being the activity.
+
 ## One exec shape
 
 Every exec goes through one builder on each side. `sprites_api.exec_request`

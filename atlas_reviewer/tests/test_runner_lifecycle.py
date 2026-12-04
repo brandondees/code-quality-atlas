@@ -34,6 +34,11 @@ from atlas_reviewer.runner import (
     CONTROL_RETRY_MAX_S,
     CREATE_RETRY_AFTER_CAP_S,
     DEFAULT_CREATE_RETRIES,
+    DETACHED_LONG_POLL_GAP_S,
+    DETACHED_LONG_POLL_MARGIN_S,
+    DETACHED_LONG_POLL_MIN_WAIT_S,
+    DETACHED_LONG_POLL_TAG,
+    DETACHED_LONG_POLL_WAIT_S,
     DETACHED_NOT_STARTED_TAG,
     DETACHED_POLL_BUDGET_S,
     DETACHED_POLL_TAG,
@@ -43,6 +48,7 @@ from atlas_reviewer.runner import (
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_SETTLE_S,
     FIRST_FRAME_BUDGET_S,
+    HOLD_SOCKET_TAG,
     PROBE_BUDGET_S,
     PROBE_TAG,
     SOURCE_ARCHIVE,
@@ -54,6 +60,7 @@ from atlas_reviewer.runner import (
     UPLOAD_CHUNK_BYTES,
     UPLOAD_CHUNK_RETRIES,
     CreateRefusedError,
+    Deadline,
     RunnerJob,
     Swept,
     ToolAbsent,
@@ -62,7 +69,10 @@ from atlas_reviewer.runner import (
     _create_waits,
     _detached_result,
     _Exec,
+    _ExecHold,
+    _long_poll_wait_s,
     _pattern_bytes,
+    _Run,
     decode_exec_output,
     destroy_runner,
     egress_script,
@@ -84,9 +94,17 @@ from atlas_reviewer.runner import (
     sweep,
 )
 from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, REFRESH_S
 from atlas_reviewer.telemetry import ERROR, Telemetry
 
-from .helpers import SOURCE_TARBALL, CallbackRule, FakeClock, fake_token, source_tarball
+from .helpers import (
+    SOURCE_TARBALL,
+    CallbackRule,
+    FakeClock,
+    fake_token,
+    hold_call,
+    source_tarball,
+)
 
 NAME = "cqa-rev-20261106-230000-abc123"
 TOOLS = (
@@ -1841,7 +1859,12 @@ def test_probe_runs_after_deny_all_and_before_the_source_upload():
     scripts = [c[2] for c in api.calls if c[0] == "exec"]
     assert PROBE_TAG in scripts[0]
     assert f"head -c {len(SOURCE_TARBALL)} | " in scripts[1]
-    assert "tar -xzf" in scripts[2]
+    # The unpack is detached, so its hold machinery sits between the
+    # upload and the launch: the socket probe, the hold's create, and
+    # the launch carrying the tar extraction.
+    assert HOLD_SOCKET_TAG in scripts[2]
+    assert "atlas-task-hold" in scripts[3]
+    assert "tar -xzf" in next(s for s in scripts if "atlas-detach-launch" in s)
 
 
 def test_binary_missing_from_probe_is_absent_and_never_executed():
@@ -2565,16 +2588,28 @@ def test_every_lifecycle_phase_is_recorded_in_order():
         ("tool check", "availability"),
         ("exec", "source upload"),
         ("upload", f"{len(SOURCE_TARBALL)}-byte tarball"),
+        # Each detached exec holds its Sprite awake: the socket is probed
+        # once for the run, and every detached exec creates its hold
+        # before its launch and deletes it after its completion poll.
+        ("exec", "task socket probe"),
+        ("exec", "task hold"),
         ("exec", "source unpack (launch)"),
         ("exec", "source unpack (detached)"),
+        ("exec", "task hold"),
         ("unpack", "tar -xzf"),
+        ("exec", "task hold"),
         ("exec", "ruff version (launch)"),
         ("exec", "ruff version (detached)"),
+        ("exec", "task hold"),
+        ("exec", "task hold"),
         ("exec", "ruff run (launch)"),
         ("exec", "ruff run (detached)"),
+        ("exec", "task hold"),
         ("tool", "ruff"),
+        ("exec", "task hold"),
         ("exec", "shellcheck version (launch)"),
         ("exec", "shellcheck version (detached)"),
+        ("exec", "task hold"),
         ("tool", "shellcheck"),
         ("destroy", "delete attempt 1"),
         ("verify", "existence check"),
@@ -2720,6 +2755,307 @@ def test_an_exec_that_carries_stdin_never_detaches():
     run(api)
     uploads = [c[2] for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
     assert uploads and all("atlas-detach-launch" not in s for s in uploads)
+
+
+# ----------------------------------------------- the detached exec's hold
+
+
+def _hold_ops(api):
+    """The hold traffic a run carried, decoded from the hold execs'
+    scripts in order: `(method, task name)` per hold call. The hold's
+    name only exists inside the script's encoded program, so the decode
+    is how a fake-backed test sees it."""
+    return [
+        call
+        for c in api.calls
+        if c[0] == "exec"
+        for call in [hold_call(c[2])]
+        if call is not None
+    ]
+
+
+def _scripts(api):
+    return [c[2] for c in api.calls if c[0] == "exec"]
+
+
+def test_a_detached_exec_runs_under_its_own_hold():
+    """A detached command's background copy has no activity of its own
+    and the polls that wait for it are quiet execs, so each detached
+    exec holds its Sprite awake: the socket is probed once for the run,
+    each exec creates its own hold before its launch and deletes it
+    after its completion poll, and no lens-shaped hold is created here
+    -- that one is the coordinator's."""
+    api = FakeSprites(rules=OK_RULES, detached_polls=1)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    scripts = _scripts(api)
+    assert len([s for s in scripts if HOLD_SOCKET_TAG in s]) == 1
+    hold_at = [i for i, s in enumerate(scripts) if "atlas-task-hold" in s]
+    launch_at = [i for i, s in enumerate(scripts) if "atlas-detach-launch" in s]
+    poll_at = [i for i, s in enumerate(scripts) if "atlas-detach-poll" in s]
+    holds = [op for op in _hold_ops(api) if op[1].startswith("atlas-exec-")]
+    creates = [name for method, name in holds if method == "POST"]
+    deletes = [name for method, name in holds if method == "DELETE"]
+    assert creates and sorted(creates) == sorted(deletes)
+    # One hold per detached exec: as many creates as launches, no name
+    # shared between two execs.
+    assert len(set(creates)) == len(creates) == len(launch_at)
+    assert not [op for op in _hold_ops(api) if op[1].startswith("atlas-lens-")]
+    # The hold exists before the launch that needs it and outlives the
+    # poll that reads the result: the first hold exec precedes the first
+    # launch and the last one follows the last poll.
+    assert min(hold_at) < min(launch_at) and max(hold_at) > max(poll_at)
+
+
+def test_the_hold_is_deleted_when_the_exec_fails_midway(monkeypatch):
+    """Delete runs on the error path too: an exec whose machinery fails
+    after its hold was created leaves none behind -- the next exec's
+    hold, and the run's failure, are not held hostage by a leftover
+    task."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class DiesHalfway(FakeSprites):
+        creates = 0
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            decoded = hold_call(argv[-1])
+            if decoded is not None and decoded[0] == "POST":
+                DiesHalfway.creates += 1
+            elif (
+                decoded is None
+                and DETACHED_POLL_TAG in argv[-1]
+                and (DiesHalfway.creates >= 2)
+            ):
+                # A refusal the exec machinery does not retry, raised once
+                # a second exec's hold already exists.
+                raise BoundaryError("exec refused")
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = DiesHalfway(rules=OK_RULES, detached_polls=1)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "exec refused" in outcome.report.note
+    holds = [op for op in _hold_ops(api) if op[1].startswith("atlas-exec-")]
+    creates = sorted(name for method, name in holds if method == "POST")
+    deletes = sorted(name for method, name in holds if method == "DELETE")
+    # Two detached execs got as far as their launch; both holds are gone.
+    assert len(creates) == 2 and creates == deletes
+
+
+def test_the_hold_is_deleted_when_the_exec_times_out(monkeypatch):
+    """Delete runs on the timeout path too: a detached command that
+    never writes its exit marker runs out its budget, fails closed, and
+    its hold is gone when it goes."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+
+    class RunLosesMarker(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            raw = FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+            if DETACHED_POLL_TAG in argv[-1]:
+                return re.sub(rb"__ATLAS_DETACHED_RC__=\d+\n", b"", raw)
+            return raw
+
+    api = RunLosesMarker(rules=OK_RULES)
+    outcome = run(api, clock=clock, deadline_s=600.0)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "never wrote its exit marker" in outcome.report.note
+    holds = [op for op in _hold_ops(api) if op[1].startswith("atlas-exec-")]
+    creates = sorted(name for method, name in holds if method == "POST")
+    deletes = sorted(name for method, name in holds if method == "DELETE")
+    assert creates and creates == deletes
+
+
+def test_the_hold_refreshes_on_the_cadence_and_never_after_its_delete(monkeypatch):
+    """The poll loop refreshes the hold at the cadence -- the loop is
+    already running, so the refresh rides it -- and the decoded sequence
+    runs create, the refreshes the cadence asks for, delete, nothing
+    after. That no refresh can ever run after the release is the
+    released-hold unit test's pin
+    (`test_a_released_hold_never_refreshes_again`), not this one's: the
+    in-loop refresh always runs just before the completing poll, so a
+    post-release call here would never be due."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+    api = FakeSprites(
+        rules=(*OK_RULES, ExecRule("echo done", "done", 0)), detached_polls=13
+    )
+
+    def body(session):
+        code, _text = session.exec("long call", "echo done", budget_s=300.0)
+        assert code == 0
+        return "done"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=2000.0, clock=clock
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    holds = [op for op in _hold_ops(api) if op[1].startswith("atlas-exec-")]
+    methods = [method for method, _name in holds]
+    assert len({name for _method, name in holds}) == 1
+    # Thirteen 10-second polls span two refresh cadences: create, a
+    # refresh every 60 fake seconds, delete -- in that order, nothing
+    # after the delete.
+    assert methods == ["POST", "PUT", "PUT", "DELETE"]
+
+
+def test_a_hold_failure_fails_the_run_closed():
+    """A Sprite whose task socket refuses the hold is one this runner
+    cannot keep awake: the exec fails closed, the way the lens hold
+    fails the lens, and the runner is destroyed verified."""
+    api = FakeSprites(rules=OK_RULES, hold_exit=1)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "sprite task hold POST failed (exit 1)" in outcome.report.note
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+def test_a_failed_hold_delete_changes_no_outcome_and_is_recorded():
+    """The release is best-effort by contract: a Sprite that refuses the
+    delete leaves the exec's outcome standing, the run completes, and
+    the failed release is recorded on the run -- every hold that was
+    created still got its delete attempt, so none is silently skipped."""
+    api = FakeSprites(rules=OK_RULES, hold_delete_exit=1)
+    outcome, events = run_traced(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    failures = [
+        e
+        for e in events
+        if e.phase == "keepalive" and e.step == "exec hold delete failed"
+    ]
+    assert failures
+    assert all(
+        e.status == "error" and "DELETE failed (exit 1)" in e.error for e in failures
+    )
+    holds = [op for op in _hold_ops(api) if op[1].startswith("atlas-exec-")]
+    creates = sorted(name for method, name in holds if method == "POST")
+    deletes = sorted(name for method, name in holds if method == "DELETE")
+    assert creates and creates == deletes
+
+
+def test_a_released_hold_never_refreshes_again():
+    """Refresh-after-delete is impossible at the class, not merely
+    discouraged: the Tasks PUT is an upsert, so a refresh that landed
+    after the release would resurrect the hold the exec just let go of.
+    `release` sets the flag before the delete, so not even a failed
+    delete leaves a refresh able to run after it."""
+    calls: list[str] = []
+
+    class Recording:
+        def create(self, name: str) -> None:
+            calls.append("create")
+
+        def refresh(self, name: str) -> None:
+            calls.append("refresh")
+
+        def delete(self, name: str) -> None:
+            calls.append("delete")
+
+    clock = FakeClock()
+    hold = _ExecHold(
+        _Run(
+            api=FakeSprites(),
+            name=NAME,
+            deadline=Deadline(clock, 60.0),
+            telemetry=Telemetry(clock),
+        ),
+        "atlas-exec-abc",
+    )
+    hold._client = Recording()
+    hold.release()
+    clock.advance(REFRESH_S + 1)
+    hold.refresh_due()
+    hold.refresh_due()
+    assert calls == ["delete"]
+
+
+def test_the_long_poll_wait_clamps_to_the_window_and_to_zero_at_its_end():
+    """The clamp's arithmetic, direct: a window barely over the margin
+    waits what is left, and a window the margin spends waits nothing at
+    all -- the plain read whose next loop iteration raises the labeled
+    budget failure."""
+    clock = FakeClock()
+    run = _Run(
+        api=FakeSprites(),
+        name=NAME,
+        deadline=Deadline(clock, 600.0),
+        telemetry=Telemetry(clock),
+    )
+    assert _long_poll_wait_s(run, 3.0) == DETACHED_LONG_POLL_MIN_WAIT_S
+    assert _long_poll_wait_s(run, 2.0) == 0.0
+
+
+def test_a_tail_long_poll_clamps_its_wait_to_its_window(monkeypatch):
+    """A long poll's guest-side wait is the request's own effective
+    window less the framing margin, not the fixed cap: as the exec's
+    budget runs out the waits shrink with it and the last polls are
+    plain reads, so the wait ends in the labeled budget failure -- never
+    a request its own timeout cut mid-wait. The old fixed-cap shape
+    asked the full wait of requests whose windows shrank past it."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+
+    class RunLosesMarker(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            raw = FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+            if DETACHED_POLL_TAG in argv[-1]:
+                return re.sub(rb"__ATLAS_DETACHED_RC__=\d+\n", b"", raw)
+            return raw
+
+    api = RunLosesMarker(rules=OK_RULES, hold_socket_present=False)
+    outcome = run(api, clock=clock, deadline_s=600.0)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "never wrote its exit marker" in outcome.report.note
+    waited = [
+        (
+            int(re.search(r'-lt (\d+)', s).group(1)) / 10.0,
+            timeout,
+        )
+        for s, timeout in zip(_scripts(api), api.timeouts_seen, strict=True)
+        if DETACHED_LONG_POLL_TAG in s
+    ]  # fmt: skip
+    assert waited
+    assert all(
+        wait <= timeout - DETACHED_LONG_POLL_MARGIN_S for wait, timeout in waited
+    )
+    assert waited[-1][0] < DETACHED_LONG_POLL_WAIT_S
+
+
+def test_a_first_frame_window_too_small_for_the_long_poll_fails_named(monkeypatch):
+    """The fallback cannot honor a first-frame window that cannot hold
+    its minimal wait -- the response's first byte may be the whole
+    buffered answer, so a wait longer than the window would be cut, not
+    answered -- and it refuses at once, naming the flag, instead of
+    polling in a spin."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = FakeSprites(rules=OK_RULES, hold_socket_present=False)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), first_frame_s=1.0,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "--first-frame-seconds" in outcome.report.note
+    assert "long poll" in outcome.report.note
+
+
+def test_a_guest_without_the_tasks_socket_long_polls_instead(monkeypatch):
+    """The fallback: no hold can exist where the guest carries no Tasks
+    socket, so the polls wait inside the guest -- up to the long-poll
+    bound, still inside the gateway window -- and the in-flight request
+    is the activity. No hold exec runs, and no inter-poll sleep is
+    inserted on top of the wait the poll itself just did."""
+    waits: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits.append)
+    api = FakeSprites(rules=OK_RULES, hold_socket_present=False, detached_polls=2)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    scripts = _scripts(api)
+    assert not any("atlas-task-hold" in s for s in scripts)
+    polls = [s for s in scripts if DETACHED_POLL_TAG in s]
+    assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+    # The long poll waited inside the guest already; the gap between two
+    # of them is a token one, never the ordinary cadence.
+    assert waits and all(w <= DETACHED_LONG_POLL_GAP_S for w in waits)
 
 
 def test_a_detached_wait_does_not_hold_the_exec_lock():
@@ -3594,7 +3930,9 @@ def test_the_trivial_tool_runs_through_the_review_sequence():
     assert (result.version, result.exit_code, result.output) == ("posix-sh", 0, "12")
     assert [e.step for e in events if e.phase == "exec"] == [
         "tool check", "source upload",
+        "task socket probe", "task hold",
         "source unpack (launch)", "source unpack (detached)",
+        "task hold",
         "source-file-count version", "source-file-count run",
     ]  # fmt: skip
 
@@ -3658,7 +3996,9 @@ def test_every_exec_of_a_review_uses_the_one_wrapper():
     assert outcome.report.status is RunnerStatus.COMPLETED
     # The compileall tool's execs are budgeted past the gateway window,
     # so each is a launch and a poll; the trivial tool's are in-band.
-    assert len(api.argv_seen) == 11
+    # The detached execs' holds ride among them: the once-per-run socket
+    # probe, then a create and a delete per detached exec.
+    assert len(api.argv_seen) == 18
     for argv, stdin in zip(api.argv_seen, api.stdin_seen, strict=True):
         assert argv == exec_argv(_inner(argv[-1]), len(stdin))
 
@@ -3674,9 +4014,12 @@ def test_only_commands_without_input_get_the_first_frame_window():
         api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, (COMPILEALL,)), name=NAME,
         deadline_s=600.0, clock=FakeClock(), first_frame_s=5.0,
     )  # fmt: skip
-    assert api.first_bytes_seen == [5.0, 5.0, None, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+    assert api.first_bytes_seen == [5.0, 5.0, None] + [5.0] * 13
     run(api := FakeSprites(rules=PY_RULES), tools=(COMPILEALL,), deadline_s=600.0)
-    assert set(api.first_bytes_seen) - {None} == {FIRST_FRAME_BUDGET_S}
+    # Every no-input exec asks for the run's first-frame window, except
+    # the hold execs, whose own 15-second budget is the smaller window
+    # they are given.
+    assert set(api.first_bytes_seen) - {None} == {FIRST_FRAME_BUDGET_S, HOLD_BUDGET_S}
 
 
 def test_the_first_frame_window_never_exceeds_the_exec_budget():
