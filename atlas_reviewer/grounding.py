@@ -891,7 +891,8 @@ def grounding_evidence(
     unparseable workflow, a command the budget never reached or whose
     run the per-command bound killed (a bound-killed run renders as not
     run, its printed tail no lens sees), a failed pass, and an empty
-    inventory all say so."""
+    inventory all say so -- under the block's cap too, which cuts the
+    evidence body and keeps the gap lines whole whenever they fit."""
     if selected is None:
         selected = frozenset(
             owner for owners in FAMILY_LENSES.values() for owner in owners
@@ -954,6 +955,7 @@ def grounding_evidence(
                 else _exit_line(result)
                 for result in ran
             )
+    gap_start = len(lines)
     for result in outcome.results:
         if not result.ran:
             lines.append(
@@ -983,9 +985,26 @@ def grounding_evidence(
         lines.append(f"Workflow files that did not parse, so not read: {shown}")
     text = "\n".join(lines)
     if len(text) > GROUNDING_EVIDENCE_CHARS:
-        text = text[: GROUNDING_EVIDENCE_CHARS - TRUNCATION_MARKER_CHARS]
-        text += TRUNCATION_MARKER
+        text = _under_cap(lines, gap_start)
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), nonce)
+
+
+def _under_cap(lines: list[str], gap_start: int) -> str:
+    """The block over the cap, cut where the gap rule says the cut goes:
+    the named gap lines -- not run, tree-fallback, dropped, unreproducible,
+    unparseable -- survive whole whenever they fit, the cap spends its
+    room on the evidence body above them, and the marker sits between the
+    cut evidence and the gap tail, the same cut-inside-the-tail shape
+    `_bounded_table` applies to a coverage table. A gap tail that cannot
+    fit whole under the cap even with no evidence above it falls back to
+    the flat end cut -- no render can keep every gap line whole there, and
+    the marker still names what the cut removed."""
+    budget = GROUNDING_EVIDENCE_CHARS - TRUNCATION_MARKER_CHARS
+    gap = "\n".join(lines[gap_start:])
+    if gap and len(gap) + 1 <= budget:
+        room = budget - len(gap) - 1
+        return "\n".join(lines[:gap_start])[:room] + TRUNCATION_MARKER + gap
+    return "\n".join(lines)[:budget] + TRUNCATION_MARKER
 
 
 def _result_line(result: GroundingResult, changed: frozenset[str] | set[str]) -> str:
