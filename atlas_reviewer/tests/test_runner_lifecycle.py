@@ -2868,12 +2868,13 @@ def test_the_hold_is_deleted_when_the_exec_times_out(monkeypatch):
 
 def test_the_hold_refreshes_on_the_cadence_and_never_after_its_delete(monkeypatch):
     """The poll loop refreshes the hold at the cadence -- the loop is
-    already running, so the refresh rides it -- and stops at the delete:
-    the Tasks API's PUT is an upsert, so a refresh that landed after the
-    delete would resurrect the hold the exec just released. The
-    completing poll lands a full cadence past the last refresh, so a
-    refresh that only ever ran after the release (the relocated call's
-    shape) would fire here and be caught."""
+    already running, so the refresh rides it -- and the decoded sequence
+    runs create, the refreshes the cadence asks for, delete, nothing
+    after. That no refresh can ever run after the release is the
+    released-hold unit test's pin
+    (`test_a_released_hold_never_refreshes_again`), not this one's: the
+    in-loop refresh always runs just before the completing poll, so a
+    post-release call here would never be due."""
     clock = FakeClock()
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
     api = FakeSprites(
