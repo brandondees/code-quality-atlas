@@ -340,11 +340,15 @@ jobs:
             # modules and the skills/collapsed/templates content its tests
             # parse (the manifest, the collapsed bundle the harness loads,
             # the template REVIEW.md), the repo-level files its tests read
-            # (REVIEW.md, docs/open-questions.md, the webhook-service plan,
-            # the Fly/Docker deploy files), the environment the suite runs
+            # and content-pin (REVIEW.md, the docs pages and plan docs the
+            # rounds and service-deploy tests read, the Fly/Docker deploy
+            # files), the environment the suite runs
             # under (the root conftest.py pytest loads, pyproject.toml,
             # the root-level *.py), and this workflow file, which decides
-            # how the suite is invoked. The dependency set is the
+            # how the suite is invoked. tests/test_ci_reviewer_filter_
+            # covers_known_reads.py keeps this list honest against the
+            # suite's known reads, the way the `python` filter's own
+            # inventory test does. The dependency set is the
             # `requirements` output, OR-ed into the job's `if` below the
             # way `lint` and `tests` do it. Everything else a docs-only
             # change touches leaves the job skipped, which the `gate`
@@ -361,7 +365,9 @@ jobs:
               - "pyproject.toml"
               - "REVIEW.md"
               - "docs/open-questions.md"
+              - "docs/agentic-reviewer.md"
               - "docs/plans/2026-11-12-webhook-service-mode.md"
+              - "docs/plans/2026-11-12-full-pr-context-rounds.md"
               - "Dockerfile"
               - "fly.toml"
               - "fly.service.toml"
@@ -921,8 +927,8 @@ jobs:
     # executes the anchor tree's own declared CI commands (its full test
     # suite and type check among them), and that inner cost is paid where
     # merges land, not on every PR; the PR-time tests in the same module
-    # exercise the same wiring with those declared commands scaled to
-    # no-ops. Pushes to main (and workflow_dispatch, and the weekly
+    # exercise the same wiring with those declared commands scaled to a
+    # no-op stand-in. Pushes to main (and workflow_dispatch, and the weekly
     # scheduled audit via the forced `requirements` output) run the full
     # suite including the honest run, so its failure is a failing job here,
     # never a silent skip. The job-level `if` is the only gate: every step
