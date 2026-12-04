@@ -1059,9 +1059,14 @@ shim adds no binary to the image; a drop that cannot happen exits 126
 with the reason named, never a root run. Staging also probes the
 environment once per review: `pytest --co -q` runs in a disposable copy
 of HEAD as that same user, and a failed collection becomes the named
-`the test environment is broken` gap on the execution tools instead of
-surfacing as silent INCONCLUSIVE mutants and red baselines the lens
-cannot read as evidence. The lenses also gain the **probe tool** (`run_probe`, D80's
+`the test environment is broken` gap on the calls whose own run
+collects the copy's whole tree — a whole-suite `run_tests` (no
+selector) and `mutate` — instead of surfacing as silent INCONCLUSIVE
+mutants and red baselines the lens cannot read as evidence. A
+selector-scoped `run_tests` and `run_probe` run pytest over only what
+they name, so the probe's verdict is not their fact: they run, and
+their own run's exit and output tail report any collection error they
+hit. The lenses also gain the **probe tool** (`run_probe`, D80's
 2026-11-26 update): the model writes one throwaway test file's source,
 the bridge writes it into its own fresh disposable copy of the head tree
 (base64-decoded, at the copy's root under a controller-chosen name no

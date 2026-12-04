@@ -2387,6 +2387,104 @@ def test_a_broken_collection_is_a_named_gap_not_a_run(tmp_path):
     assert collected == []  # the refusal happens before any run script
 
 
+def test_a_broken_collection_does_not_stop_the_probe(tmp_path):
+    """The probe runs pytest on its own throwaway file only -- the root
+    collection error is never reached -- so a failed collection probe
+    does not refuse it: the probe runs, and whatever collection error
+    its own run hits is in its own output."""
+    runs = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        runs.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_probe", {"content": "def test_written_here():\n    assert True\n"}),),
+    )
+    assert result.status is Status.OK
+    assert runs  # the probe's run script went out despite the failed probe
+    assert "1 passed" in result.content.text
+
+
+def test_a_broken_collection_does_not_stop_a_selector_run(tmp_path):
+    """A `run_tests` call naming a selector runs pytest over that
+    selector, not over the copy's whole tree: the root collection error
+    is not on its path, and its own run reports any collection error it
+    does hit -- the same scope the probe gets."""
+    runs = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        runs.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_tests", {"path": "tests/test_thing.py::test_one"}),),
+    )
+    assert result.status is Status.OK
+    assert runs
+    assert any("tests/test_thing.py::test_one" in script for script in runs)
+
+
+def test_the_probe_reports_a_collection_error_in_its_own_output(tmp_path):
+    """A probe whose own run cannot collect (the probe file's imports,
+    or a conftest on its path) is not a broken-environment refusal: the
+    run's exit and output tail carry the error to the lens."""
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        return staged() + framed(
+            2, b"ERROR collecting test_atlas_probe_1.py - ModuleNotFoundError"
+        )
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_probe", {"content": "import jwt\n"}),),
+    )
+    assert result.status is Status.OK  # the tool worked; the run is the record
+    assert "ModuleNotFoundError" in result.content.text
+
+
+def test_a_broken_collection_still_refuses_mutate(tmp_path):
+    collected = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        collected.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("mutate", {"path": "calc.py", "line": 3, "operator": "negate-condition"}),),
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "the test environment is broken" in result.error.text
+    assert collected == []  # the refusal happens before any run script
+
+
 def fake_bridge_collect(tmp_path, answer, requests, **kw):
     """fake_bridge with a scripted collection verdict."""
     sprites = FakeSprites(

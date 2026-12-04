@@ -2015,6 +2015,27 @@ def mutant_outcome(
     )
 
 
+def _collects_the_root(call: Call, argv: str | None) -> bool:
+    """Whether the call's own run collects the staged copy's whole tree
+    -- the one fact the staging collection probe measured. `mutate`'s
+    baseline does (its default selector is the whole suite, and its
+    verdict is the controller's comparison of two such runs), and so
+    does the built-in `run_tests` entry with no selector. A
+    selector-scoped `run_tests` and a `run_probe` run pytest over only
+    what they name, so the root collection error is not on their path
+    and their own run carries whatever collection error they do hit; a
+    declared command's argv is its proposal's own rather than the
+    pytest entry, so the gate keeps covering it as the fail-closed
+    reading of a shape the probe cannot characterize."""
+    if call.tool == "mutate":
+        return True
+    if call.tool != "run_tests":
+        return False
+    if argv is not None:
+        return True
+    return not call.get("path")
+
+
 def _run_status(code: int) -> Status:
     """A run's exit status as the tool's status: the process running to one
     of pytest's own outcomes (passed, failed, interrupted, an internal or
@@ -3046,7 +3067,17 @@ class Bridge:
         established: a missing pytest-capable interpreter, then a missing
         no-root-guard interpreter, then a failed collection probe. The
         built-in `run_tests` entry needs the pytest-capable interpreter
-        itself; a proposed command (S7, D88) does not."""
+        itself; a proposed command (S7, D88) does not. The collection
+        gate covers only the calls whose own run collects the staged
+        copy's whole tree -- `mutate`, and the built-in `run_tests`
+        entry with no selector (a declared command is gated with them:
+        its argv is the proposal's own, so the probe's verdict is kept
+        as the fail-closed reading of a shape it cannot characterize). A
+        `run_probe` or a selector-scoped `run_tests` runs pytest over
+        only what it names -- the root collection error is not on their
+        path -- so the probe's verdict is not their fact, and their own
+        run's exit and output tail report any collection error they do
+        hit."""
         if argv is None and self.staged.pytest is None:
             return self._failed(
                 call,
@@ -3062,7 +3093,7 @@ class Bridge:
                 "guard, so the execution tools cannot start",
                 started,
             )
-        if not self.staged.collection_ok:
+        if not self.staged.collection_ok and _collects_the_root(call, argv):
             return self._failed(
                 call,
                 Status.UNAVAILABLE,
@@ -3090,9 +3121,13 @@ class Bridge:
         named. The built-in entry also needs the pytest-capable
         interpreter itself. A runner whose collection probe failed (the
         test environment cannot import or collect the repo's tests)
-        refuses both with that named gap -- the run would only produce
+        refuses the calls whose own run collects the copy's whole tree
+        -- `mutate`, and the built-in `run_tests` entry with no
+        selector -- with that named gap: those runs would only produce
         INCONCLUSIVE mutants and red baselines the lens cannot read as
-        evidence."""
+        evidence. A `run_probe` or a selector-scoped `run_tests` runs
+        pytest over only what it names, so it is not refused: its own
+        run's exit and output tail report any collection error it hits."""
         command = call.get("command") if call.tool == "run_tests" else ""
         argv = self._command_argv(call) if command else None
         refused = self._runner_gates(call, argv, started)
