@@ -901,6 +901,17 @@ grep -E '^ATLAS_OPENROUTER_API_KEY=' "$SECRETS_DIR/secrets.env" |
 flyp secrets list --app atlas-reviewer
 ```
 
+### The setup-timing probe on Fly
+
+`probe-runner --sequence setup-timing` reads its setup spec from the
+machine's own filesystem (`--setup-review-md`, default `REVIEW.md` in the
+working directory) and the files that spec declares from beside it, so a
+Fly run needs a `REVIEW.md` and those files staged onto the machine the
+way `ATLAS_EVENT_JSON` is staged above; the image carries no checkout. The
+gate and the exit codes are the README's ([`README.md`](README.md),
+D1014): a wait over `--setup-ceiling-seconds` (default 120) or a stalled
+detached wait ends in `code: 3`.
+
 ## Tear it down
 
 `fly apps destroy` deletes the app

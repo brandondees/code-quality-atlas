@@ -1210,6 +1210,25 @@ def test_probe_runner_setup_timing_scrubs_the_setup_output(tmp_path):
         assert "[REDACTED:" in leaked
 
 
+def test_probe_runner_setup_timing_runs_concurrent_runners(tmp_path):
+    review_md = setup_spec_dir(tmp_path)
+    api = FakeSprites(rules=(ExecRule("pip install", "", 0),))
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--concurrency", "2"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_OK, out.getvalue()
+    text = out.getvalue()
+    assert text.count("== probe ") == 2
+    assert text.count("status: completed") == 2
+    assert text.count("cleanup: destroyed (verified absent)") == 2
+    assert len(re.findall(r"^setup command 1: exit 0", text, re.MULTILINE)) == 2
+    assert api.live_names() == ()
+
+
 @pytest.mark.parametrize(
     "review_md_text, message",
     [

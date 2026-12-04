@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -2273,27 +2274,42 @@ def _probe_setup_timing(
     spec = _local_setup_spec(args)
     clock: Clock = SystemClock()
     ledger = FileLedger(_state_dir(args, run.env) / "runners.ledger")
-    name = runner_name(clock)
-    _, report, waits = _setup_timing_runner(
-        args, run, telemetry, spec, ledger, clock, name
-    )
-    _write_setup_timing(out, report, waits, args.setup_ceiling_seconds, None)
-    ok = _setup_timing_usable(
-        report, waits, len(spec.commands), args.setup_ceiling_seconds
-    )
-    telemetry.record(
-        "setup-timing",
-        f"runner {name}",
-        {
-            "runner": name,
-            "status": report.status.value,
-            "commands_timed": len(waits),
-            "waited_s": max((w.waited_s for w in waits), default=0.0),
-            "polls": sum(w.polls for w in waits),
-        },
-        status=OK if ok else ERROR,
-    )  # fmt: skip
-    return ok
+    names = [runner_name(clock) for _ in range(_probe_concurrency(args))]
+    header = None if len(names) == 1 else "probe {} of {}: {}"
+    if len(names) == 1:
+        sections = [
+            _setup_timing_runner(args, run, telemetry, spec, ledger, clock, names[0])
+        ]
+    else:
+        sections = _setup_timing_concurrently(
+            args, run, telemetry, spec, ledger, clock, names
+        )
+    usable = True
+    for index, (name, report, waits) in enumerate(sections, start=1):
+        _write_setup_timing(
+            out,
+            report,
+            waits,
+            args.setup_ceiling_seconds,
+            None if header is None else header.format(index, len(names), name),
+        )
+        ok = _setup_timing_usable(
+            report, waits, len(spec.commands), args.setup_ceiling_seconds
+        )
+        telemetry.record(
+            "setup-timing",
+            f"runner {name}",
+            {
+                "runner": name,
+                "status": report.status.value,
+                "commands_timed": len(waits),
+                "waited_s": max((w.waited_s for w in waits), default=0.0),
+                "polls": sum(w.polls for w in waits),
+            },
+            status=OK if ok else ERROR,
+        )  # fmt: skip
+        usable = ok and usable
+    return usable
 
 
 def _setup_timing_runner(
@@ -2322,6 +2338,47 @@ def _setup_timing_runner(
         setup=spec,
     )
     return name, report, _setup_waits(child.events)
+
+
+def _setup_timing_concurrently(
+    args: argparse.Namespace,
+    run: _Run,
+    telemetry: Telemetry,
+    spec: SetupSpec,
+    ledger: FileLedger,
+    clock: Clock,
+    names: Sequence[str],
+) -> list[tuple[str, RunnerReport, tuple[_SetupWait, ...]]]:
+    """Several fresh runners at once, the protocol probe's shape: each
+    runner is its own thread, every thread is joined before anything is
+    written or raised, so no Sprite outlives the probe whatever a
+    sibling did, and the sections print in name order."""
+    sections: list[tuple[str, RunnerReport, tuple[_SetupWait, ...]] | None] = [
+        None
+    ] * len(names)
+    failures: list[BaseException] = []
+
+    def one(index: int, name: str) -> None:
+        try:
+            sections[index] = _setup_timing_runner(
+                args, run, telemetry, spec, ledger, clock, name
+            )
+        except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
+            failures.append(exc)
+
+    threads = [
+        threading.Thread(target=one, args=(index, name), name=f"atlas-probe-{name}")
+        for index, name in enumerate(names)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failures:
+        raise failures[0]
+    if any(section is None for section in sections):
+        raise BoundaryError("a concurrent setup-timing thread ended without an outcome")
+    return [section for section in sections if section is not None]
 
 
 def _write_setup_timing(
@@ -2669,9 +2726,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=PROBE_CONCURRENCY,
         help=(
-            "--sequence protocol: Sprites probed at once (issue #913: the "
-            f"failures it catches need several in flight; default {PROBE_CONCURRENCY}, "
-            f"at most {PROBE_CONCURRENCY_MAX})"
+            "--sequence protocol|setup-timing: runners probed at once (issue "
+            "#913: the failures the protocol probe catches need several in "
+            f"flight; default {PROBE_CONCURRENCY}, at most {PROBE_CONCURRENCY_MAX})"
         ),
     )
     probe.add_argument(
