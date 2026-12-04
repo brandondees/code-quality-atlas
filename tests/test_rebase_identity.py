@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: MIT
 # tests/test_rebase_identity.py
-"""tooling/rebase_identity.py at its own level: a docs-only branch rebased
-onto a newer main proves identical; a branch whose non-docs patch changed
-under the rebase -- an extra code commit, a new non-docs file, a binary
-blob -- fails; an unrebased HEAD fails before anything is compared; and a
-check that cannot run at all (an unknown ref) exits 2, not 0 or 1, so a
-caller cannot mistake "cannot verify" for either verdict.
-
-Every scenario runs against a throwaway git repo built in tmp_path, the
-same way the rebase path itself works: a base commit with code and docs,
-a topic branch carrying the branch's changes, a main that moved forward
-with its own docs-only change, then a rebase and the check."""
+"""tooling/rebase_identity.py at its own level. The proof must hold across
+the four constructions review round 1 built against the first version --
+mode bits, missing end-of-file newlines, moved hunk positions, and an
+ambient external diff driver -- plus the misuses that must fail closed:
+an unknown ref, an unrelated history, a binary non-docs change, and an
+old head that is not a pre-rebase head (passing the rebased head compares
+it with itself and proves nothing). The legitimate paths are pinned too:
+the docs-only rebase that proves identical, a rename, a multi-commit
+approved head, and a stacked child checked against origin/main both when
+its parent's patch is unchanged and when it changed. Every scenario runs
+against a throwaway git repo built in tmp_path, the same way the rebase
+path itself works."""
 
 from __future__ import annotations
 
@@ -19,7 +20,14 @@ from pathlib import Path
 
 import pytest
 
-from tooling.rebase_identity import IdentityError, check, main
+from tooling.rebase_identity import (
+    _DIFF_FLAGS,
+    _DOCS_EXCLUSION,
+    IdentityError,
+    _diff_argv,
+    check,
+    main,
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -72,15 +80,20 @@ def _main_moves_docs_forward(repo: Path) -> None:
     _commit(repo, "main: docs-only advance")
 
 
-def test_a_rebase_that_only_moved_docs_proves_identical(tmp_path: Path) -> None:
+def _rebase_topic_onto_main(repo: Path) -> None:
+    _git(repo, "checkout", "topic")
+    _git(repo, "rebase", "main")
+
+
+def test_the_identity_check_passes_and_names_its_one_file(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     _base_state(repo)
     old_head = _topic_with_code_and_docs(repo)
     _main_moves_docs_forward(repo)
-    _git(repo, "checkout", "topic")
-    _git(repo, "rebase", "main")
+    _rebase_topic_onto_main(repo)
     report = check(old_head, "main", repo)
     assert report.ok, report.detail
+    assert "(1 file)" in report.detail
 
 
 def test_a_docs_only_branch_with_no_code_change_proves_identical(
@@ -100,6 +113,190 @@ def test_a_docs_only_branch_with_no_code_change_proves_identical(
     assert "0 files" in report.detail
 
 
+def test_a_renamed_file_proves_identical(tmp_path: Path) -> None:
+    """A rename in the approved patch: both sides decompose it the same way
+    under --no-renames, so the identity holds without the comparison
+    depending on rename detection's similarity heuristics."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "rename-topic")
+    _git(repo, "mv", "code.py", "moved.py")
+    _commit(repo, "topic: rename the code file")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _git(repo, "checkout", "rename-topic")
+    _git(repo, "rebase", "main")
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail
+
+
+def test_a_multi_commit_approved_head_proves_identical(tmp_path: Path) -> None:
+    """The approved head of a real fix-round branch carries more than one
+    commit: its patch is measured from the branch point (the merge-base),
+    not from its first parent -- a second commit's change is part of the
+    approved patch, not a difference from it."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "multi-topic")
+    (repo / "code.py").write_text("value = 2\n", encoding="utf-8")
+    _commit(repo, "topic: first code change")
+    (repo / "notes.txt").write_text("round 2\n", encoding="utf-8")
+    _commit(repo, "topic: a fix round adds a file")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _git(repo, "checkout", "multi-topic")
+    _git(repo, "rebase", "main")
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail
+
+
+def test_a_stacked_child_proves_identical_until_its_parent_moves(
+    tmp_path: Path,
+) -> None:
+    """A stacked child checked against origin/main: its non-docs diff
+    includes the parent's patch, so it proves identical while the parent's
+    patch is unchanged, and stops conservatively the moment the parent's
+    rebased patch differs from its approved head (AGENTS.md's per-layer
+    rule, at the tool's level)."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "parent")
+    (repo / "parent-code.py").write_text("parent\n", encoding="utf-8")
+    _commit(repo, "parent: its own change")
+    _git(repo, "checkout", "-b", "child")
+    (repo / "child-code.py").write_text("child\n", encoding="utf-8")
+    _commit(repo, "child: its own change")
+    child_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _git(repo, "checkout", "parent")
+    _git(repo, "rebase", "main")
+    _git(repo, "checkout", "child")
+    _git(repo, "rebase", "parent")
+    report = check(child_head, "main", repo)
+    assert report.ok, report.detail
+    _git(repo, "checkout", "parent")
+    (repo / "parent-code.py").write_text(
+        "parent, edited under the rebase\n", encoding="utf-8"
+    )
+    _commit(repo, "parent: a fix round riding the rebase")
+    _git(repo, "checkout", "child")
+    _git(repo, "rebase", "parent")
+    report = check(child_head, "main", repo)
+    assert not report.ok
+
+
+def test_a_mode_only_change_under_the_rebase_fails(tmp_path: Path) -> None:
+    """Construction (a) from review round 1: mode bits render as mode lines,
+    not +./-. lines, so a rebased head that drops an exec bit the approved
+    head set must fail, not pass as identical."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "mode-topic")
+    (repo / "code.py").chmod(0o755)
+    _commit(repo, "topic: set the exec bit")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _git(repo, "checkout", "mode-topic")
+    _git(repo, "rebase", "main")
+    (repo / "code.py").chmod(0o644)
+    _commit(repo, "drop the exec bit under the rebase")
+    report = check(old_head, "main", repo)
+    assert not report.ok
+
+
+def test_a_missing_end_of_file_newline_fails(tmp_path: Path) -> None:
+    r"""Construction (b) from review round 1: `\ No newline at end of file`
+    is a marker line, not a +./-. line, so a rebased head that quietly adds
+    or drops a trailing newline must fail, not pass as identical."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "newline-topic")
+    (repo / "code.py").write_text("value = 2", encoding="utf-8")
+    _commit(repo, "topic: drop the trailing newline")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _git(repo, "checkout", "newline-topic")
+    _git(repo, "rebase", "main")
+    (repo / "code.py").write_text("value = 2\n", encoding="utf-8")
+    _commit(repo, "restore the trailing newline under the rebase")
+    report = check(old_head, "main", repo)
+    assert not report.ok
+
+
+def test_a_moved_hunk_position_fails(tmp_path: Path) -> None:
+    """Construction (c) from review round 1: the same added line moved from
+    the end of the file to the top compares different once `@@` hunk
+    positions are part of the proof, as they must be -- a moved change is a
+    moved patch, whatever its content lines alone say."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _git(repo, "checkout", "-b", "position-topic")
+    (repo / "code.py").write_text("value = 1\n# comment\n", encoding="utf-8")
+    _commit(repo, "topic: append a comment")
+    old_head = _git(repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(repo)
+    _git(repo, "checkout", "position-topic")
+    _git(repo, "rebase", "main")
+    (repo / "code.py").write_text("# comment\nvalue = 1\n", encoding="utf-8")
+    _commit(repo, "move the comment to the top under the rebase")
+    report = check(old_head, "main", repo)
+    assert not report.ok
+
+
+def test_an_ambient_external_diff_driver_cannot_empty_the_proof(
+    tmp_path: Path,
+) -> None:
+    """Construction (d) from review round 1: with a repo-local
+    `diff.external` that swallows diffs, the check must still see and
+    compare the real patches -- a genuinely changed rebased head fails, and
+    the identical scenario still passes, because the comparison runs
+    hermetically, not through the configured driver."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    old_head = _topic_with_code_and_docs(repo)
+    _main_moves_docs_forward(repo)
+    _rebase_topic_onto_main(repo)
+    _git(repo, "config", "diff.external", "/bin/true")
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail
+    (repo / "code.py").write_text("value = 3\n", encoding="utf-8")
+    _commit(repo, "a fix round riding the rebase")
+    report = check(old_head, "main", repo)
+    assert not report.ok
+
+
+def test_the_diff_commands_are_built_hermetically() -> None:
+    """The flags the constructions above depend on are pinned in the built
+    command itself: an external diff driver, textconv, and rename detection
+    are all disabled in construction, and the docs exclusion is the
+    directory, not a same-named root file."""
+    for kinds in (["-U0"], ["--numstat"]):
+        argv = _diff_argv("a", "b", kinds)
+        assert argv[:2] == ["-c", "diff.external="]
+        assert argv[2] == "diff"
+        assert set(_DIFF_FLAGS) <= set(argv[3 : argv.index("a")])
+        assert _DOCS_EXCLUSION == ":!docs/"
+        assert argv[-1] == _DOCS_EXCLUSION
+
+
+def test_the_rebased_head_passed_as_the_approved_head_proves_nothing(
+    tmp_path: Path,
+) -> None:
+    """The misuse the placeholder invites: passing the post-rebase head (or
+    main itself) makes the merge-base equal the new base, comparing the
+    head with itself. The check rejects the argument outright instead of
+    returning a vacuous pass."""
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    _topic_with_code_and_docs(repo)
+    _main_moves_docs_forward(repo)
+    _rebase_topic_onto_main(repo)
+    rebased_head = _git(repo, "rev-parse", "HEAD").strip()
+    for wrong_head in (rebased_head, "main"):
+        with pytest.raises(IdentityError, match="not a pre-rebase head"):
+            check(wrong_head, "main", repo)
+
+
 def test_an_unrebased_head_fails_before_any_comparison(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     _base_state(repo)
@@ -116,8 +313,7 @@ def test_an_extra_code_commit_after_the_rebase_fails(tmp_path: Path) -> None:
     _base_state(repo)
     old_head = _topic_with_code_and_docs(repo)
     _main_moves_docs_forward(repo)
-    _git(repo, "checkout", "topic")
-    _git(repo, "rebase", "main")
+    _rebase_topic_onto_main(repo)
     (repo / "code.py").write_text("value = 3\n", encoding="utf-8")
     _commit(repo, "a fix round riding the rebase")
     report = check(old_head, "main", repo)
@@ -130,8 +326,7 @@ def test_a_new_non_docs_file_after_the_rebase_fails(tmp_path: Path) -> None:
     _base_state(repo)
     old_head = _topic_with_code_and_docs(repo)
     _main_moves_docs_forward(repo)
-    _git(repo, "checkout", "topic")
-    _git(repo, "rebase", "main")
+    _rebase_topic_onto_main(repo)
     (repo / "notes.txt").write_text("extra\n", encoding="utf-8")
     _commit(repo, "an extra non-docs file")
     report = check(old_head, "main", repo)
@@ -157,7 +352,7 @@ def test_a_dropped_non_docs_file_after_the_rebase_fails(tmp_path: Path) -> None:
     assert "only the approved head changed ['extra.txt']" in report.detail
 
 
-def test_a_binary_non_docs_change_fails_closed(tmp_path: Path) -> None:
+def test_a_binary_non_docs_change_cannot_be_proven(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     _base_state(repo)
     _git(repo, "checkout", "-b", "binary")
@@ -167,9 +362,8 @@ def test_a_binary_non_docs_change_fails_closed(tmp_path: Path) -> None:
     _main_moves_docs_forward(repo)
     _git(repo, "checkout", "binary")
     _git(repo, "rebase", "main")
-    report = check(old_head, "main", repo)
-    assert not report.ok
-    assert "binary non-docs change(s) ['blob.bin']" in report.detail
+    with pytest.raises(IdentityError, match="binary non-docs change"):
+        check(old_head, "main", repo)
 
 
 def test_an_unknown_ref_raises_instead_of_guessing(tmp_path: Path) -> None:
@@ -177,9 +371,8 @@ def test_an_unknown_ref_raises_instead_of_guessing(tmp_path: Path) -> None:
     _base_state(repo)
     old_head = _topic_with_code_and_docs(repo)
     _main_moves_docs_forward(repo)
-    _git(repo, "checkout", "topic")
-    _git(repo, "rebase", "main")
-    with pytest.raises(IdentityError):
+    _rebase_topic_onto_main(repo)
+    with pytest.raises(IdentityError, match="unknown ref"):
         check(old_head, "no-such-ref", repo)
 
 
@@ -196,8 +389,7 @@ def test_an_approved_head_from_an_unrelated_history_cannot_be_compared(
     _git(repo, "checkout", "main")
     _topic_with_code_and_docs(repo)
     _main_moves_docs_forward(repo)
-    _git(repo, "checkout", "topic")
-    _git(repo, "rebase", "main")
+    _rebase_topic_onto_main(repo)
     with pytest.raises(IdentityError, match="no merge-base"):
         check(unrelated, "main", repo)
 
@@ -209,8 +401,7 @@ def test_main_reports_each_verdict_with_its_own_exit_code(
     _base_state(repo)
     old_head = _topic_with_code_and_docs(repo)
     _main_moves_docs_forward(repo)
-    _git(repo, "checkout", "topic")
-    _git(repo, "rebase", "main")
+    _rebase_topic_onto_main(repo)
     args = [old_head, "main", "--repo", str(repo)]
     assert main(args) == 0
     assert "IDENTICAL" in capsys.readouterr().out
@@ -220,3 +411,87 @@ def test_main_reports_each_verdict_with_its_own_exit_code(
     assert "NOT IDENTICAL" in capsys.readouterr().out
     assert main([old_head, "no-such-ref", "--repo", str(repo)]) == 2
     assert "cannot verify" in capsys.readouterr().err
+    # The two cannot-verify classes the contract names: a binary non-docs
+    # change, and an old head that is not a pre-rebase head.
+    binary_repo = _repo(tmp_path / "binary-repo")
+    _base_state(binary_repo)
+    _git(binary_repo, "checkout", "-b", "binary")
+    (binary_repo / "blob.bin").write_bytes(b"\x00\x01\x02")
+    _commit(binary_repo, "topic: a binary file")
+    binary_head = _git(binary_repo, "rev-parse", "HEAD").strip()
+    _main_moves_docs_forward(binary_repo)
+    _git(binary_repo, "checkout", "binary")
+    _git(binary_repo, "rebase", "main")
+    assert main([binary_head, "main", "--repo", str(binary_repo)]) == 2
+    assert "binary non-docs change" in capsys.readouterr().err
+    assert (
+        main([_git(repo, "rev-parse", "HEAD").strip(), "main", "--repo", str(repo)])
+        == 2
+    )
+    assert "not a pre-rebase head" in capsys.readouterr().err
+
+
+def test_an_unreadable_repository_cannot_be_verified(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A --repo that is not a git checkout surfaces as exit 2 (cannot
+    verify), never as exit 1 (patch moved) with a traceback."""
+    nowhere = tmp_path / "nowhere"
+    assert main(["abc123", "origin/main", "--repo", str(nowhere)]) == 2
+    assert "cannot verify" in capsys.readouterr().err
+
+
+def test_every_git_failure_the_check_can_hit_surfaces_as_cannot_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The proof's git invocations can each fail; every failure surfaces as
+    IdentityError (exit 2, cannot verify), never as a crash or a verdict.
+    The fake _run fails exactly one command shape per pass and lets the
+    rest run for real; a blank line inside numstat output is skipped, not
+    misparsed, so a polluted row set still reaches a verdict."""
+    import subprocess as real_subprocess
+
+    import tooling.rebase_identity as module
+
+    repo = _repo(tmp_path / "repo")
+    _base_state(repo)
+    old_head = _topic_with_code_and_docs(repo)
+    _main_moves_docs_forward(repo)
+    _rebase_topic_onto_main(repo)
+    real_run = module._run
+
+    def _fake(fail_when):
+        def run(repo_arg, args, **kwargs):
+            if fail_when(args):
+                return real_subprocess.CompletedProcess(
+                    args, 128, stdout="", stderr="boom"
+                )
+            return real_run(repo_arg, args, **kwargs)
+
+        return run
+
+    cases = [
+        # the is-ancestor probe
+        lambda args: args[:2] == ["merge-base", "--is-ancestor"],
+        # the merge-base lookup
+        lambda args: args[0] == "merge-base" and args[1] != "--is-ancestor",
+        # the numstat side
+        lambda args: args[0] == "-c" and "--numstat" in args,
+        # the raw-diff side
+        lambda args: args[0] == "-c" and "-U0" in args,
+    ]
+    for fail_when in cases:
+        monkeypatch.setattr(module, "_run", _fake(fail_when))
+        with pytest.raises(IdentityError, match="failed"):
+            check(old_head, "main", repo)
+
+    def padded_numstat(repo_arg, args, **kwargs):
+        if args[0] == "-c" and "--numstat" in args:
+            return real_subprocess.CompletedProcess(
+                args, 0, stdout="1\t1\tcode.py\n\n", stderr=""
+            )
+        return real_run(repo_arg, args, **kwargs)
+
+    monkeypatch.setattr(module, "_run", padded_numstat)
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail

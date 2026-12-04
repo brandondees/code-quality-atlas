@@ -81,23 +81,32 @@ def _base_doc() -> str | None:
     if not (ROOT / ".git").exists():
         return None
     for ref in _base_refs(_under_ci()):
-        result = subprocess.run(
-            ["git", "show", f"{ref}:{DOC}"],
-            capture_output=True,
-            text=True,
-            cwd=ROOT,
-            check=False,
-        )
-        if result.returncode == 0:
-            return result.stdout
+        text = _base_ref_file(ref, DOC)
+        if text is not None:
+            return text
     return None
+
+
+def _base_ref_file(ref: str, path: str) -> str | None:
+    """One file's text as of `ref`, or None when the read fails."""
+    result = subprocess.run(
+        ["git", "show", f"{ref}:{path}"],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
 
 
 def _base_fragment_texts() -> dict[str, str] | None:
     """The base branch's decision fragments, by path, or None when no base
     is readable and the run is not under CI. `ls-tree` on a ref without the
     folder lists nothing and returns 0, which is a base with no fragments,
-    not a missing base."""
+    not a missing base. A fragment the ref lists but cannot then read makes
+    that ref unreadable -- the search moves to the next ref, and to None
+    when none can read every fragment it lists -- so a base fragment is
+    never silently dropped from the checked set."""
     if not (ROOT / ".git").exists():
         return None
     for ref in _base_refs(_under_ci()):
@@ -111,19 +120,17 @@ def _base_fragment_texts() -> dict[str, str] | None:
         if listing.returncode != 0:
             continue
         texts: dict[str, str] = {}
+        readable = True
         for path in [
             line for line in listing.stdout.splitlines() if line.endswith(".md")
         ]:
-            got = subprocess.run(
-                ["git", "show", f"{ref}:{path}"],
-                capture_output=True,
-                text=True,
-                cwd=ROOT,
-                check=False,
-            )
-            if got.returncode == 0:
-                texts[path] = got.stdout
-        return texts
+            text = _base_ref_file(ref, path)
+            if text is None:
+                readable = False
+                break
+            texts[path] = text
+        if readable:
+            return texts
     return None
 
 
@@ -528,3 +535,80 @@ def test_a_fragment_colliding_with_a_legacy_entry_fails_the_guard() -> None:
             "docs/open-questions.md"
         )
     ]
+
+
+def test_an_entryless_fragment_fails_the_guard() -> None:
+    """The realistic first-draft mistake, at the rule's own level: a file
+    that is only the `# D<n> — title` heading with no entry bullet beneath
+    it carries zero entries, which is not the one entry a fragment must
+    carry."""
+    heading_only = {"docs/decisions/d991.md": "# D991 — A title\n"}
+    problems = _fragment_failures({}, heading_only)
+    assert problems == [
+        "docs/decisions/d991.md: a fragment carries exactly one decision entry"
+    ]
+
+
+def test_the_fragment_guard_accepts_the_real_fragment_shape() -> None:
+    """A fragment shaped like the real one -- `# D<n> — title` heading,
+    blank line, then the entry bullet -- parses as its one entry, so the
+    heading never shadows or splits the block the guard reads."""
+    fragment = (
+        "# D991 — The real shape\n"
+        "\n"
+        "- **D991 — Real.** Text.\n"
+        "\n"
+        "  **Update (later):** more.\n"
+    )
+    assert (
+        _fragment_failures(
+            {"docs/decisions/d991.md": fragment}, {"docs/decisions/d991.md": fragment}
+        )
+        == []
+    )
+
+
+def test_a_missing_base_fails_the_fragment_guard_closed_under_ci(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fragment arm's own fail-closed twin of the legacy guard's
+    missing-base test: under CI a base that cannot be read fails the guard
+    instead of skipping it, and the failure is the guard's own failure --
+    a `pytest.skip` escaping as a Skipped outcome would leave the suite
+    green, so the outcome's exact type is asserted."""
+    import sys
+
+    guard = sys.modules[__name__]
+
+    monkeypatch.setattr(guard, "_base_fragment_texts", lambda: None)
+    monkeypatch.setattr(guard, "_under_ci", lambda: True)
+    with pytest.raises(BaseException) as raised:
+        guard.test_every_decision_fragment_appends_and_carries_its_own_id()
+    assert raised.type is pytest.fail.Exception, f"the guard raised {raised.type}"
+    assert "the guard must run" in str(raised.value)
+
+
+def test_an_unreadable_base_fragment_is_not_silently_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A base that lists a fragment it then cannot read is an unreadable
+    base (None), not a base minus that fragment: the silent drop would skip
+    exactly that fragment's prefix check."""
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    guard = sys.modules[__name__]
+    real_run = subprocess.run
+
+    def fake_run(args: list[str], **kwargs: object) -> object:
+        if args[:3] == ["git", "ls-tree", "-r"]:
+            return SimpleNamespace(
+                returncode=0, stdout="docs/decisions/d1.md\ndocs/decisions/d2.md\n"
+            )
+        if args[:2] == ["git", "show"] and args[1].endswith("d2.md"):
+            return SimpleNamespace(returncode=1, stdout="", stderr="nope")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", fake_run)
+    assert guard._base_fragment_texts() is None

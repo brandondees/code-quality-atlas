@@ -6,9 +6,9 @@ Chronological record of how the research evolved. Newest at the bottom.
 turning points in the project — a discovery narrative, a reversal, a
 measured outcome the PR body and the decision record don't already tell.
 Routine code PRs and their fix rounds get **no** entry: the PR body, its
-commits and the `D<n>` decision record (the entry in
+commits and the `D<n>` decision record — the entry in
 [`open-questions.md`](open-questions.md) or its fragment in
-[`decisions/`](decisions/)) already record them. The old per-PR practice is what made this file a
+[`decisions/`](decisions/) — already record them. The old per-PR practice is what made this file a
 conflict magnet — every PR appending to the end of this one file made all
 open PRs conflict after each merge — and its entries largely duplicated the
 PR bodies; the currency gate that enforced per-PR entries (#548/#550) went

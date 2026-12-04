@@ -19,7 +19,11 @@ below uses, so the same guard parses both. The list below stays as written
 for the entries it already holds; their updates still append in place under
 the rule above. The rule covers the fragments the same way: a fragment
 present on the base must survive as a byte-identical prefix of its branch
-copy, and a fragment's id must match its own file name.*
+copy, and a fragment's id must match its own file name. Open the PR first —
+its number names the file — then add the fragment to the open PR. A
+fragment carries exactly one decision, so a PR lands at most one: two
+genuinely distinct calls in one PR either fold into a single record or
+split across PRs.*
 
 - **D1 — Project framing.** Build a *standalone, first-principles* skill suite for code review & maintenance. Existing skills/tools are prior art, not constraints. *(2026-06-08)*
 - **D2 — Scope.** Maximal: intrinsic code properties **plus** all cross-cutting concerns. *(2026-06-08)*

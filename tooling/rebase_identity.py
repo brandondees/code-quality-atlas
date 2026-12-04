@@ -3,8 +3,12 @@
 """The docs-only rebase path's proof step (AGENTS.md's "Docs-only rebases"):
 before a rebased head is pushed, its non-docs patch must be identical to the
 approved head's. The rebase may resolve conflicts under docs/, but the code
-the review approved must arrive on the new main unchanged -- byte for byte,
-changed line for changed line.
+the review approved must arrive on the new main unchanged -- identical as a
+diff: file modes, hunk positions, changed lines, and end-of-file newline
+markers are all compared; only the `index` lines (blob SHAs measured against
+a different base on each side) are excluded. Both sides' diffs run hermetically
+(--no-ext-diff --no-textconv --no-renames, diff.external cleared), so ambient
+git configuration cannot reshape or empty either side of the comparison.
 
 Run from the repo root, on the rebased branch, with the approved head's SHA
 (the head as it was *before* the rebase) and the ref rebased onto:
@@ -13,13 +17,14 @@ Run from the repo root, on the rebased branch, with the approved head's SHA
 
 Exit 0: identical -- the fast path may push. Exit 1: the non-docs patch
 moved, or HEAD is not even rebased onto the new base -- push nothing, hand
-the branch back. Exit 2: the check cannot prove anything (a bad ref, a
-binary non-docs change) -- treat exactly like exit 1: fail closed.
+the branch back. Exit 2: the check cannot prove anything (an unknown ref,
+a binary non-docs change, an old head that is not a pre-rebase head, an
+unreadable repository) -- treat exactly like exit 1: fail closed.
 
-"Non-docs" is everything outside the docs/ tree, the only place the
-docs-only procedure permits conflicts (and therefore the only place a
-resolved conflict may legitimately change the branch's diff).
-"""
+"Non-docs" is everything outside the docs/ tree (the `:!docs/` pathspec
+excludes the directory only), the only place the docs-only procedure permits
+conflicts -- and therefore the only place a resolved conflict may
+legitimately change the branch's diff."""
 
 from __future__ import annotations
 
@@ -30,35 +35,52 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-_DOCS_EXCLUSION = ":!docs"
+_DOCS_EXCLUSION = ":!docs/"
 _BINARY = "-"
+# The comparison must not depend on the machine's git configuration: an
+# external diff driver or textconv filter can change or empty a diff's text
+# (a repo-local `diff.external = /bin/true` made both sides empty), and
+# rename detection recomputes similarity against whichever base each side
+# measures from, so the same rename could be named differently on each side.
+# The config pin sits before the subcommand; the rest are diff options.
+_CONFIG_PIN = ["-c", "diff.external="]
+_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-renames"]
 
 
 class IdentityError(Exception):
     """The check could not run (unknown refs, a git failure, a binary
-    non-docs change it cannot compare) -- distinct from a proven mismatch,
-    which is a normal report result. Fails closed."""
+    non-docs change it cannot compare, an old head that is not a pre-rebase
+    head) -- distinct from a proven mismatch, which is a normal report
+    result. Fails closed."""
 
 
-def _git(repo: Path, args: list[str]) -> str:
-    result = subprocess.run(
+def _diff_argv(base: str, head: str, kinds: list[str]) -> list[str]:
+    """The git-diff argv (after the leading `git`) for one side of the
+    comparison, hermetic flags and the docs/ exclusion pinned in
+    construction."""
+    return [
+        *_CONFIG_PIN,
+        "diff",
+        *_DIFF_FLAGS,
+        *kinds,
+        base,
+        head,
+        "--",
+        ".",
+        _DOCS_EXCLUSION,
+    ]
+
+
+def _run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         ["git", *args], capture_output=True, text=True, cwd=str(repo), check=False
     )
-    if result.returncode != 0:
-        raise IdentityError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout
 
 
 def _merge_base(repo: Path, a: str, b: str) -> str:
     """The merge-base SHA, or "" when the two histories share none (git
     merge-base's own exit-1 semantic, not a failure)."""
-    result = subprocess.run(
-        ["git", "merge-base", a, b],
-        capture_output=True,
-        text=True,
-        cwd=str(repo),
-        check=False,
-    )
+    result = _run(repo, ["merge-base", a, b])
     if result.returncode == 0:
         return result.stdout.strip()
     if result.returncode == 1:
@@ -67,41 +89,34 @@ def _merge_base(repo: Path, a: str, b: str) -> str:
 
 
 def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
-    result = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-        capture_output=True,
-        text=True,
-        cwd=str(repo),
-        check=False,
-    )
+    result = _run(repo, ["merge-base", "--is-ancestor", ancestor, descendant])
+    if result.returncode > 1:
+        raise IdentityError(
+            f"git merge-base --is-ancestor {ancestor} {descendant} failed: "
+            f"{result.stderr.strip()}"
+        )
     return result.returncode == 0
 
 
-def _require_ref(repo: Path, ref: str) -> None:
-    """Fail on a ref that does not resolve, so a typo'd or un-fetched name
-    reads as "cannot verify" rather than masquerading as a verdict."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
-        capture_output=True,
-        text=True,
-        cwd=str(repo),
-        check=False,
-    )
+def _require_ref(repo: Path, ref: str) -> str:
+    """The ref's commit SHA, failing on a ref that does not resolve, so a
+    typo'd or un-fetched name reads as "cannot verify" rather than
+    masquerading as a verdict."""
+    result = _run(repo, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
     if result.returncode != 0:
         raise IdentityError(f"unknown ref: {ref}")
+    return result.stdout.strip()
 
 
 def _numstat(repo: Path, base: str, head: str) -> list[tuple[str, str, str]]:
-    """One (added, deleted, path) row per changed non-docs file. `--no-renames`
-    keeps the rows deterministic -- rename detection recomputes similarity
-    against the new base's content and could name the same branch change
-    differently on each side."""
-    out = _git(
-        repo,
-        ["diff", "--no-renames", "--numstat", base, head, "--", ".", _DOCS_EXCLUSION],
-    )
+    """One (added, deleted, path) row per changed non-docs file."""
+    result = _run(repo, _diff_argv(base, head, ["--numstat"]))
+    if result.returncode != 0:
+        raise IdentityError(
+            f"git diff --numstat {base} {head} failed: {result.stderr.strip()}"
+        )
     rows = []
-    for line in out.splitlines():
+    for line in result.stdout.splitlines():
         if not line:
             continue
         added, deleted, path = line.split("\t", 2)
@@ -109,14 +124,20 @@ def _numstat(repo: Path, base: str, head: str) -> list[tuple[str, str, str]]:
     return rows
 
 
-def _changed_lines(repo: Path, base: str, head: str) -> list[str]:
-    """Every changed line of the non-docs diff, add/delete prefixes and the
-    per-file `+++`/`---` headers included, context (`-U0`) and hunk headers
-    excluded: the patch's own bytes, not where it happens to sit."""
-    out = _git(
-        repo, ["diff", "--no-renames", "-U0", base, head, "--", ".", _DOCS_EXCLUSION]
-    )
-    return [line for line in out.splitlines() if line[:1] in ("+", "-")]
+def _diff_text(repo: Path, base: str, head: str) -> list[str]:
+    r"""The whole raw `-U0` diff of the non-docs change -- mode lines, `@@`
+    hunk positions, `+`/`-` content, and `\ No newline at end of file`
+    markers included -- with only the `index` lines excluded: they carry
+    blob SHAs measured against a different base on each side, so they never
+    agree even when the patch does."""
+    result = _run(repo, _diff_argv(base, head, ["-U0"]))
+    if result.returncode != 0:
+        raise IdentityError(
+            f"git diff -U0 {base} {head} failed: {result.stderr.strip()}"
+        )
+    return [
+        line for line in result.stdout.splitlines() if not line.startswith("index ")
+    ]
 
 
 @dataclass
@@ -128,22 +149,29 @@ class IdentityReport:
 def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
     """Whether the rebased HEAD's non-docs patch equals the approved head's.
 
-    `old_head` is the approved head as it was before the rebase; `new_base`
+    `old_head` is the approved head as it was *before* the rebase; `new_base`
     is what it was rebased onto. The approved head's patch is measured
     against the merge-base of the two, which the rebase made equal to the
     point the branch grew from."""
-    _require_ref(repo, old_head)
-    _require_ref(repo, new_base)
+    old_head_sha = _require_ref(repo, old_head)
+    new_base_sha = _require_ref(repo, new_base)
     if not _is_ancestor(repo, new_base, "HEAD"):
         return IdentityReport(
             ok=False,
             detail=f"HEAD is not rebased onto {new_base}; rebase first, then check",
         )
-    old_base = _merge_base(repo, old_head, new_base)
+    old_base = _merge_base(repo, old_head_sha, new_base_sha)
     if not old_base:
         raise IdentityError(f"no merge-base for {old_head} and {new_base}")
-    old_rows = _numstat(repo, old_base, old_head)
-    new_rows = _numstat(repo, new_base, "HEAD")
+    if old_base == new_base_sha:
+        raise IdentityError(
+            f"{old_head} sits on or after {new_base}, so it is not a pre-rebase "
+            "head; pass the head as it was before the rebase -- passing the "
+            "rebased head (or main itself) compares the head with itself and "
+            "proves nothing"
+        )
+    old_rows = _numstat(repo, old_base, old_head_sha)
+    new_rows = _numstat(repo, new_base_sha, "HEAD")
     binary = sorted(
         {
             path
@@ -152,18 +180,18 @@ def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
         }
     )
     if binary:
-        return IdentityReport(
-            ok=False,
-            detail=f"binary non-docs change(s) {binary} cannot be proven identical",
+        raise IdentityError(
+            f"binary non-docs change(s) {binary}: the check cannot compare "
+            "binary content, so it cannot prove identity"
         )
-    if old_rows == new_rows and _changed_lines(
-        repo, old_base, old_head
-    ) == _changed_lines(repo, new_base, "HEAD"):
+    if old_rows == new_rows and _diff_text(repo, old_base, old_head_sha) == _diff_text(
+        repo, new_base_sha, "HEAD"
+    ):
         files = len(new_rows)
         return IdentityReport(
             ok=True,
             detail=(
-                f"the non-docs patch of {old_head} vs {old_base} is identical "
+                f"the non-docs diff of {old_head} vs {old_base} is identical "
                 f"to HEAD's vs {new_base} ({files} file{'s' if files != 1 else ''})"
             ),
         )
@@ -205,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         report = check(args.old_head, args.new_base, args.repo)
-    except IdentityError as error:
+    except (IdentityError, OSError) as error:
         print(f"rebase-identity: cannot verify: {error}", file=sys.stderr)
         return 2
     verdict = "IDENTICAL" if report.ok else "NOT IDENTICAL"
@@ -213,5 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if report.ok else 1
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    sys.exit(main())
