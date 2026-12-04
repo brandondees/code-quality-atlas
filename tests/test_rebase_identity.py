@@ -359,10 +359,13 @@ def test_the_diff_commands_are_built_hermetically() -> None:
 
 
 def test_an_ambient_textconv_filter_cannot_empty_the_proof(tmp_path: Path) -> None:
-    """The textconv twin of the external-diff test: a `.gitattributes`
-    mapping `*.txt` to a filter that swallows text would make both sides'
-    txt diffs empty without `--no-textconv`, so a genuinely changed
-    rebased head would pass as identical; hermetically, it fails."""
+    """The textconv twin of the external-diff test, both directions: a
+    `.gitattributes` mapping `*.txt` to a filter that swallows text would
+    make both sides' txt diffs empty without `--no-textconv` -- so under
+    the filter a clean docs-only-rebased head still proves identical
+    (neither side's real diff can be emptied into a false mismatch), and
+    a genuinely changed rebased head fails instead of passing as
+    identical."""
     repo = _repo(tmp_path / "repo")
     (repo / "code.py").write_text("value = 1\n", encoding="utf-8")
     (repo / "notes.txt").write_text("first\n", encoding="utf-8")
@@ -378,6 +381,8 @@ def test_an_ambient_textconv_filter_cannot_empty_the_proof(tmp_path: Path) -> No
     old_head = _git(repo, "rev-parse", "HEAD").strip()
     _main_moves_docs_forward(repo)
     _rebase_topic_onto_main(repo)
+    report = check(old_head, "main", repo)
+    assert report.ok, report.detail
     (repo / "notes.txt").write_text("third\n", encoding="utf-8")
     _commit(repo, "a fix round touching the filtered text file")
     report = check(old_head, "main", repo)

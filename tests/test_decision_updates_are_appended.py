@@ -593,22 +593,24 @@ def test_an_unreadable_base_fragment_is_not_silently_dropped(
 ) -> None:
     """A base that lists a fragment it then cannot read is an unreadable
     base (None), not a base minus that fragment: the silent drop would skip
-    exactly that fragment's prefix check."""
-    import subprocess
+    exactly that fragment's prefix check. The fake fabricates the whole
+    exchange -- the listing and the failed read are both its own outputs,
+    with no real git call involved -- so the test's outcome comes from the
+    branch it fabricates, never from a real failure on a path this
+    checkout happens to lack."""
     import sys
     from types import SimpleNamespace
 
     guard = sys.modules[__name__]
-    real_run = subprocess.run
 
     def fake_run(args: list[str], **kwargs: object) -> object:
         if args[:3] == ["git", "ls-tree", "-r"]:
             return SimpleNamespace(
-                returncode=0, stdout="docs/decisions/d1.md\ndocs/decisions/d2.md\n"
+                returncode=0, stdout="docs/decisions/fabricated.md\n"
             )
-        if args[:2] == ["git", "show"] and args[2].endswith("d2.md"):
+        if args[:2] == ["git", "show"] and args[2].endswith("fabricated.md"):
             return SimpleNamespace(returncode=1, stdout="", stderr="nope")
-        return real_run(args, **kwargs)
+        raise AssertionError(f"unexpected real git call under the fake: {args}")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_run)
     assert guard._base_fragment_texts() is None
