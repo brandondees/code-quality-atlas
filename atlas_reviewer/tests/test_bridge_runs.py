@@ -4666,20 +4666,25 @@ class _UploadCounter(LocalSprites):
 class _TamperedKeeper(_UploadCounter):
     """A daemon an executed run left behind rewrites the keeper's base
     tarball once, just before the first re-stage reads it: recompressed,
-    the same tree, so only the digest check can see the rewrite."""
+    the same tree, so only the digest check can see the rewrite. The
+    re-stage exec's aftermath is recorded: whether the repository the
+    staging built still exists right after the stale reuse exec."""
 
     def __init__(self, tmp_path):
         super().__init__()
         self.tmp_path = tmp_path
         self.armed = True
+        self.repo_git_intact: bool | None = None
 
     def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
         script = argv[-1]
+        tampered = False
         if self.armed and "atlas-restage" in script:
             import glob as globmod
             import gzip as gzipmod
 
             self.armed = False
+            tampered = True
             for keeper in globmod.glob(
                 str(self.tmp_path / "**/keeper/base.tar.gz"), recursive=True
             ):
@@ -4689,7 +4694,18 @@ class _TamperedKeeper(_UploadCounter):
                     handle.write(
                         gzipmod.compress(gzipmod.decompress(original), compresslevel=1)
                     )
-        return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+        out = super().exec(name, argv, stdin, timeout_s, first_byte_s)
+        if tampered:
+            # The reuse gate must run before anything is removed: right
+            # after the stale reuse exec, the repository the staging
+            # built is still there -- the gate reported stale and
+            # stopped, it did not destroy anything first.
+            import glob as globmod
+
+            self.repo_git_intact = bool(
+                globmod.glob(str(self.tmp_path / "**/repo.git"), recursive=True)
+            )
+        return out
 
 
 def test_a_restage_reuses_the_keeper_copies_it_verifies(tmp_path):
@@ -4794,6 +4810,10 @@ def test_a_tampered_keeper_copy_is_reuploaded_and_the_restage_still_succeeds(
     # Two staging uploads, two re-uploads: the tampered keeper copy sent
     # the first restage back to the controller's bytes.
     assert sprites.tarball_uploads == 4
+    # The stale reuse exec stopped before removing anything: the
+    # repository the staging built was still standing when the exec
+    # returned -- the gate ran first, the `rm -rf` never did.
+    assert sprites.repo_git_intact is True
     # The fresh upload re-seeded the keeper: what sits there now is the
     # controller's own bytes, ready for the next restage.
     (keeper,) = tmp_path.rglob("keeper/base.tar.gz")
@@ -4802,6 +4822,102 @@ def test_a_tampered_keeper_copy_is_reuploaded_and_the_restage_still_succeeds(
     assert hashlibmod.sha256(keeper.read_bytes()).hexdigest() == (
         hashlibmod.sha256(source.base).hexdigest()
     )
+
+
+def test_a_tampered_keeper_bundle_is_reported_stale_and_reuploaded(tmp_path):
+    """The keeper's bundle copy is the same user's filesystem, so executed
+    code can rewrite it too -- with equivalent content, even: a second
+    bundle of the same repository serves the same history through the
+    fetch and the head check, so the digest gate is the only layer that
+    sees the rewrite. The rewritten copy is reported stale, the
+    controller re-uploads the bundle it holds, and the history the tools
+    read is still the real one; a presence-only gate -- any bundle file
+    in the keeper fetched, no digest asked -- would fetch the rewrite and
+    never re-upload."""
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    # The rewrite: the same repository, the same ref, packed at a
+    # different compression -- equivalent content, different bytes, so
+    # only the digest gate can tell it from the controller's bundle.
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "pack.compression=1",
+            "bundle",
+            "create",
+            str(tmp_path / "history-forged.bundle"),
+            "refs/heads/atlas-history",
+        ],
+        cwd=_repo,
+        check=True,
+        capture_output=True,
+    )
+    forged = (tmp_path / "history-forged.bundle").read_bytes()
+    assert forged != bundle
+
+    class TamperedBundle(_UploadCounter):
+        def __init__(self, tmp_path, forged):
+            super().__init__()
+            self.tmp_path = tmp_path
+            self.forged = forged
+            self.armed = True
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if self.armed and "atlas-restage" in script:
+                import glob as globmod
+
+                self.armed = False
+                for keeper in globmod.glob(
+                    str(self.tmp_path / "**/keeper/history.bundle"),
+                    recursive=True,
+                ):
+                    with open(keeper, "wb") as handle:
+                        handle.write(self.forged)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    source = SourceTrees(
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        base,
+        head,
+    )
+    sprites = TamperedBundle(tmp_path, forged)
+    results = []
+
+    def body(bridge):
+        results.append(bridge.call("run_tests", {}))
+        results.append(bridge.call("git_log", {}))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path,
+        body,
+        source=source,
+        sprites=sprites,
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    run_result, log = results
+    assert run_result.status is Status.OK
+    assert log.status is Status.OK
+    assert "the change under review" in log.content.text
+    # The rewrite was not fetched: the gate reported the keeper's copy
+    # stale, the controller re-uploaded the bundle it holds, and the
+    # re-fetch served the real history. A presence-only gate fetches the
+    # rewrite and leaves the upload count at the staging's one.
+    assert sprites.bundle_uploads == 2
 
 
 def test_the_history_survives_a_restage(tmp_path):

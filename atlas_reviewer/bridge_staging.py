@@ -598,18 +598,27 @@ def history_fetch_script(
     )
 
 
-def history_fetch_stale(text: str) -> bool:
-    """Whether a keeper re-fetch reported the keeper's bundle copy not
-    reusable: the caller re-uploads the bundle it holds and fetches from
-    that instead."""
-    return HISTORY_STALE_TAG in text
+_RESTAGE_STALE_RE = re.compile(r"^atlas-restage:stale$", re.MULTILINE)
 
 
 def restage_stale(text: str) -> bool:
     """Whether the re-stage's digest gate reported its source copies not
     reusable: the runner's state is untouched, and the caller answers
-    with a fresh upload of the bytes it holds."""
-    return RESTAGE_STALE_TAG in text
+    with a fresh upload of the bytes it holds. The verdict is matched
+    line-anchored, like `parse_history`'s verdicts: a line that merely
+    contains the tag -- guest output quoting it -- is not the verdict."""
+    return bool(_RESTAGE_STALE_RE.search(text))
+
+
+_HISTORY_STALE_RE = re.compile(r"^atlas-history:stale$", re.MULTILINE)
+
+
+def history_fetch_stale(text: str) -> bool:
+    """Whether a keeper re-fetch reported the keeper's bundle copy not
+    reusable: the caller re-uploads the bundle it holds and fetches from
+    that instead. Matched line-anchored, like `parse_history`'s
+    verdicts."""
+    return bool(_HISTORY_STALE_RE.search(text))
 
 
 def parse_history(code: int | None, text: str, head: str) -> bool:

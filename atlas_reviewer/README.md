@@ -1091,8 +1091,8 @@ never a partial history or a failed run. Because executed code can
 rewrite the staged repository, a re-stage (what every call after a run
 tool does) fetches the controller-held bundle's ref again; the keeper
 copy of the bundle the staging left behind -- digest-checked against
-the controller's own before use -- is the cheap source, and a fetch
-that fails there marks the history lost, and the history tools
+the controller's own before use -- is the cheap source. A fetch that
+fails there marks the history lost, and the history tools
 report the gap naming the failed re-fetch.
 
 Every history tool is read-only — log, show and blame write nothing —

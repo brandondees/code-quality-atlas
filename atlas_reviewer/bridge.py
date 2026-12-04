@@ -1684,16 +1684,22 @@ def restage_script(
         # are each an explicit `|| stale=1`, not a `set -e` subshell on
         # the left of a `||` -- errexit is suppressed inside a list
         # member, so a failing check there would not stop the subshell
-        # and the gate would never fire.
-        steps.append("stale=0")
-        for check in digest_checks(tuple(staged.commits), digests, source=source):
-            steps.append(f"{check} >/dev/null 2>&1 || stale=1")
-        steps += [
-            'if [ "$stale" != 0 ]; then',
-            f"  echo {quote(RESTAGE_STALE_TAG)}",
-            "  exit 0",
-            "fi",
-        ]
+        # and the gate would never fire. With nothing to check against,
+        # the reuse fails closed: a rebuild whose source copies were
+        # never verified is stale, not a blind pass.
+        if not digests:
+            steps.append(f"echo {quote(RESTAGE_STALE_TAG)}")
+            steps.append("exit 0")
+        else:
+            steps.append("stale=0")
+            for check in digest_checks(tuple(staged.commits), digests, source=source):
+                steps.append(f"{check} >/dev/null 2>&1 || stale=1")
+            steps += [
+                'if [ "$stale" != 0 ]; then',
+                f"  echo {quote(RESTAGE_STALE_TAG)}",
+                "  exit 0",
+                "fi",
+            ]
     steps += [
         (
             f"rm -rf {quote(staged.root)}/repo.git {quote(staged.root)}/trees "
