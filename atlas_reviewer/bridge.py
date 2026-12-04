@@ -61,19 +61,24 @@ from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
     GIT_ENV,
     GIT_OPTIONS,
+    KEEPER_DIR,
     PYTEST_CANDIDATES,
+    RESTAGE_STALE_TAG,
     SCRATCH_DIR,
     SCRATCH_WORK,
     SourceTrees,
     Staged,
     as_nobody,
     check_sizes,
+    digest_checks,
     guarded_env_exports,
     history_fetch_script,
+    history_fetch_stale,
     mutant_commit_steps,
     parse_history,
     parse_staged,
     quote,
+    restage_stale,
     stage,
     stage_copy_steps,
     stage_script,
@@ -1637,23 +1642,33 @@ def restage_script(
     mutation: MutationRecord | None,
     unpack: UnpackLimits,
     digests: Mapping[Rev, str],
+    source: str = ".",
 ) -> str:
-    """Rebuilds the staged repository, trees and scratch from the freshly
-    uploaded, digest-checked tarballs (D80 round 2). Executed PR code
-    cannot be prevented from writing into the runner -- it is the same
-    user -- and git does **not** re-verify a loose object on read, so an
-    in-place overwrite of a blob file is served verbatim by every later
-    read and by a copy staged from the object store. The one source of
-    truth executed code cannot touch is the controller's own copy of the
-    trees, so a re-stage removes everything it could have rewritten and
-    rebuilds it from those bytes; the staged commits are deterministic
-    (fixed identity and date), so the recorded BASE/HEAD ids come back
-    exactly. When a mutant is recorded, the same span splice re-applies
-    to a fresh copy and the mutant commit is re-created -- deterministic
-    for the same reason -- so the recorded mutant id comes back too and
+    """Rebuilds the staged repository, trees and scratch from digest-
+    checked tarballs (D80 round 2). Executed PR code cannot be prevented
+    from writing into the runner -- it is the same user -- and git does
+    **not** re-verify a loose object on read, so an in-place overwrite of
+    a blob file is served verbatim by every later read and by a copy
+    staged from the object store. The one source of truth executed code
+    cannot touch is the controller's own copy of the trees, so a re-stage
+    removes everything it could have rewritten and rebuilds it from those
+    bytes; the staged commits are deterministic (fixed identity and
+    date), so the recorded BASE/HEAD ids come back exactly. When a mutant
+    is recorded, the same span splice re-applies to a fresh copy and the
+    mutant commit is re-created -- deterministic for the same reason --
+    so the recorded mutant id comes back too and
     `read_file`/`grep` at MUTANT keep serving the mutation the record
     names. `stage_script`'s digest checks run first: a tarball rewritten
-    in the upload-to-verify window stops the staging."""
+    in the upload-to-verify window stops the staging.
+
+    `source` names the directory the tarballs sit in, relative to the
+    root: the root itself for a fallback re-upload, the keeper (issue
+    #1010) for the reuse path -- the copies a previous staging or
+    re-upload left in the guest, which the controller holds digests for
+    and the rebuild verifies before anything is removed. A keeper copy
+    that fails its check is the `atlas-restage:stale` verdict and nothing
+    below it runs -- the runner's state is exactly what the caller left
+    -- and the caller answers with a fresh upload of the bytes it holds."""
     # Only the mutation re-splice needs the pytest-capable interpreter,
     # and a runner that carries one is guaranteed there by the mutate
     # call's own gate. A plain re-stage -- what a read tool's `_exec`
@@ -1662,8 +1677,30 @@ def restage_script(
     # probe legitimately finds no pytest on the image, so the re-stage
     #     must rebuild exactly as the initial staging did, without one.
     root = quote(staged.root)
-    steps = [
-        f"cd {root}",
+    steps = [f"cd {root}"]
+    if source != ".":
+        # The reuse gate runs before anything is removed: a stale keeper
+        # costs one cheap exec, not a destroyed repository. The checks
+        # are each an explicit `|| stale=1`, not a `set -e` subshell on
+        # the left of a `||` -- errexit is suppressed inside a list
+        # member, so a failing check there would not stop the subshell
+        # and the gate would never fire. With nothing to check against,
+        # the reuse fails closed: a rebuild whose source copies were
+        # never verified is stale, not a blind pass.
+        if not digests:
+            steps.append(f"echo {quote(RESTAGE_STALE_TAG)}")
+            steps.append("exit 0")
+        else:
+            steps.append("stale=0")
+            for check in digest_checks(tuple(staged.commits), digests, source=source):
+                steps.append(f"{check} >/dev/null 2>&1 || stale=1")
+            steps += [
+                'if [ "$stale" != 0 ]; then',
+                f"  echo {quote(RESTAGE_STALE_TAG)}",
+                "  exit 0",
+                "fi",
+            ]
+    steps += [
         (
             f"rm -rf {quote(staged.root)}/repo.git {quote(staged.root)}/trees "
             f"{quote(staged.root)}/{SCRATCH_DIR} "
@@ -1682,6 +1719,7 @@ def restage_script(
             tuple(staged.commits),
             unpack,
             digests=digests,
+            source=source,
         ),
         "staged=$?",
     ]
@@ -3151,22 +3189,40 @@ class Bridge:
         re-created with the same id, so the reads at MUTANT keep serving
         the mutation the record names. Cleared, the runner's state is
         exactly what the controller staged, with nothing alive that could
-        rewrite it before the caller's read."""
+        rewrite it before the caller's read.
+
+        The rebuild's first source is the keeper (issue #1010): the
+        copies of the tarballs and the history bundle the staging left in
+        the guest, digest-checked against the bytes the controller holds
+        inside the rebuild itself, so executed code rewriting the keeper
+        -- it is the same user -- is caught before anything is removed,
+        the verdict is `stale`, and the controller re-uploads the bytes
+        it holds and rebuilds from those instead. A re-upload that passes
+        its digest checks re-seeds the keeper for the next restage."""
         digests = {
             rev: hashlib.sha256(data).hexdigest() for rev, data in self.trees.staged()
         }
-        for rev, data in self.trees.staged():
-            self.session.upload(
-                data,
-                f"{quote(self.staged.root)}/{rev.value.lower()}.tar.gz",
-                f"{rev.value} tree re-upload",
-            )
         code, text = self.session.exec(
             "bridge restage",
-            restage_script(self.staged, self._mutation, self.unpack, digests),
+            restage_script(
+                self.staged, self._mutation, self.unpack, digests, source=KEEPER_DIR
+            ),
             stage="bridge staging",
             budget_s=RESTAGE_BUDGET_S,
         )
+        if restage_stale(text):
+            for rev, data in self.trees.staged():
+                self.session.upload(
+                    data,
+                    f"{quote(self.staged.root)}/{rev.value.lower()}.tar.gz",
+                    f"{rev.value} tree re-upload",
+                )
+            code, text = self.session.exec(
+                "bridge restage",
+                restage_script(self.staged, self._mutation, self.unpack, digests),
+                stage="bridge staging",
+                budget_s=RESTAGE_BUDGET_S,
+            )
         commits = parse_staged(code, text, tuple(self.staged.commits), self.unpack)
         if commits != dict(self.staged.commits):
             raise BoundaryError(
@@ -3176,26 +3232,16 @@ class Bridge:
         if self.history_bundle is not None:
             # The restage rebuilt the repository from the tarballs: the
             # real history the bundle brought is gone with it, so the
-            # bundle is re-uploaded and re-fetched here. A re-fetch that
-            # fails marks the history lost -- the history tools then
-            # report the named gap -- rather than failing the caller's
-            # read, which has nothing to do with the bundle.
+            # bundle's ref is fetched again. The keeper's copy of the
+            # bundle is the cheap source, digest-checked inside the fetch
+            # script; a copy that fails the check falls back to
+            # re-uploading the bytes the controller holds, and a fetch
+            # that fails on digest-verified bytes marks the history lost
+            # -- the history tools then report the named gap -- rather
+            # than failing the caller's read, which has nothing to do
+            # with the bundle.
             try:
-                upload_history_bundle(
-                    self.session, self.history_bundle, self.staged.root
-                )
-                hcode, htext = self.session.exec(
-                    "history re-fetch",
-                    history_fetch_script(
-                        self.staged.root,
-                        self.staged.git,
-                        self.history_base,
-                        self.staged.history_head,
-                    ),
-                    stage="bridge staging",
-                    budget_s=RESTAGE_BUDGET_S,
-                )
-                parse_history(hcode, htext, self.staged.history_head)
+                self._refetch_history(self.history_bundle)
             except BoundaryError:
                 self._history_lost = True
         if self._mutation is not None:
@@ -3212,6 +3258,40 @@ class Bridge:
                     f"(exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
                 )
         self._suspect = False
+
+    def _refetch_history(self, bundle: bytes) -> None:
+        """Fetches the history bundle's ref into the rebuilt repository,
+        from the keeper's copy when it verifies against the digest of
+        `bundle` and from a fresh upload of it otherwise. Raises
+        `BoundaryError` when the history is lost -- the caller records
+        the gap, it does not fail the caller's read."""
+        hcode, htext = self.session.exec(
+            "history re-fetch",
+            history_fetch_script(
+                self.staged.root,
+                self.staged.git,
+                self.history_base,
+                self.staged.history_head,
+                source=KEEPER_DIR,
+                digest=hashlib.sha256(bundle).hexdigest(),
+            ),
+            stage="bridge staging",
+            budget_s=RESTAGE_BUDGET_S,
+        )
+        if history_fetch_stale(htext):
+            upload_history_bundle(self.session, bundle, self.staged.root)
+            hcode, htext = self.session.exec(
+                "history re-fetch",
+                history_fetch_script(
+                    self.staged.root,
+                    self.staged.git,
+                    self.history_base,
+                    self.staged.history_head,
+                ),
+                stage="bridge staging",
+                budget_s=RESTAGE_BUDGET_S,
+            )
+        parse_history(hcode, htext, self.staged.history_head)
 
     def _run_result(
         self,

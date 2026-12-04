@@ -1792,22 +1792,40 @@ def test_a_rejected_call_does_not_spend_an_execution_slot(tmp_path):
 
 def test_a_tampered_upload_stops_the_restage(tmp_path):
     """Round 2's upload-window shape: a daemon left behind by an executed
-    run can rewrite the freshly uploaded tarball before the staging exec
-    reads it. The staging verifies each tarball against the digest of the
-    bytes the controller holds, so a rewritten one stops the re-staging
-    (fail-closed), and the tool answers `unavailable`, never a result
-    built from attacker-chosen bytes. The rewrite here is a RECOMPRESSION
-    -- the same tree, unpacked identically -- so the digest check is the
-    only layer that sees it, and the mutant that drops the check dies on
-    this test."""
+    run can rewrite whatever the controller sends or leaves -- the
+    freshly uploaded tarball before the staging exec reads it, and the
+    keeper copy before the reuse digest gate reads it. Both are verified
+    against the digest of the bytes the controller holds, so a rewritten
+    one stops the re-staging (fail-closed), and the tool answers
+    `unavailable`, never a result built from attacker-chosen bytes. The
+    rewrite here is a RECOMPRESSION -- the same tree, unpacked
+    identically -- so the digest check is the only layer that sees it,
+    and the mutant that drops the check dies on this test."""
+
     import glob as globmod
 
     class UploadTamperer(LocalSprites):
         armed = False
 
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
-            result = super().exec(name, argv, stdin, timeout_s, first_byte_s)
             script = argv[-1]
+            if self.armed and "atlas-restage" in script:
+                # The keeper copy is rewritten before the reuse gate can
+                # read it -- the same recompression, the same tree.
+                import gzip as gzipmod
+
+                for keeper in globmod.glob(
+                    str(tmp_path / "**/keeper/base.tar.gz"), recursive=True
+                ):
+                    with open(keeper, "rb") as handle:
+                        original = handle.read()
+                    with open(keeper, "wb") as handle:
+                        handle.write(
+                            gzipmod.compress(
+                                gzipmod.decompress(original), compresslevel=1
+                            )
+                        )
+            result = super().exec(name, argv, stdin, timeout_s, first_byte_s)
             if self.armed and "cat > " in script and ".tar.gz" in script:
                 after = script.split("cat > ", 1)[1]
                 path = after.split(" &&")[0].split()[0]
@@ -2476,18 +2494,16 @@ def test_the_bridge_starts_suspect_when_the_collection_probe_ran(tmp_path):
             ExecRule("__ATLAS_BRIDGE__", "__ATLAS_BRIDGE__ 0 0 9 0 0\n", 0),
         )
     )
-    uploads = lambda: [
-        c
-        for c in sprites.calls
-        if c[0] == "exec" and "cat >" in c[2] and ".tar.gz" in c[2]
+    restages = lambda: [
+        c for c in sprites.calls if c[0] == "exec" and "atlas-restage" in c[2]
     ]
     results = []
 
     def body(bridge):
-        before = len(uploads())
+        before = len(restages())
         assert bridge._suspect is True
         results.append(bridge.call("grep", {"pattern": "total", "regex": True}))
-        assert len(uploads()) - before == 2
+        assert len(restages()) - before == 1
         return "done"
 
     report = run_bridge(
@@ -4120,10 +4136,8 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
             ),
         )
     )
-    uploads = lambda: [
-        c
-        for c in sprites.calls
-        if c[0] == "exec" and "cat >" in c[2] and ".tar.gz" in c[2]
+    restages = lambda: [
+        c for c in sprites.calls if c[0] == "exec" and "atlas-restage" in c[2]
     ]
     results = []
 
@@ -4143,10 +4157,11 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
         # The count starts at the read: the bridge may legitimately have
         # re-staged before the exec too, since the staging's collection
         # probe runs PR code and starts the bridge suspect.
-        before = len(uploads())
+        before = len(restages())
         results.append(bridge.call("grep", {"pattern": "total", "regex": True}))
-        # The runner-side read re-staged: both trees re-uploaded.
-        assert len(uploads()) - before == 2
+        # The runner-side read re-staged: the restage exec ran, reusing
+        # the keeper copies the staging left.
+        assert len(restages()) - before == 1
         return "done"
 
     report = run_bridge(
@@ -4209,10 +4224,8 @@ def test_a_failed_run_exec_still_marks_the_bridge_suspect(tmp_path):
             ),
         )
     )
-    uploads = lambda: [
-        c
-        for c in sprites.calls
-        if c[0] == "exec" and "cat >" in c[2] and ".tar.gz" in c[2]
+    restages = lambda: [
+        c for c in sprites.calls if c[0] == "exec" and "atlas-restage" in c[2]
     ]
     results = []
 
@@ -4224,9 +4237,9 @@ def test_a_failed_run_exec_still_marks_the_bridge_suspect(tmp_path):
         assert bridge._suspect is True
         # The count starts at the read, for the same collection-probe
         # reason the sweep test names.
-        before = len(uploads())
+        before = len(restages())
         results.append(bridge.call("grep", {"pattern": "total", "regex": True}))
-        assert len(uploads()) - before == 2
+        assert len(restages()) - before == 1
         return "done"
 
     report = run_bridge(
@@ -4630,13 +4643,290 @@ def test_a_refetch_that_fails_after_a_restage_names_the_gap(tmp_path):
     assert len(calls) == 2
 
 
+class _UploadCounter(LocalSprites):
+    """Counts the tree-tarball and history-bundle upload execs a run
+    makes, by the paths their `cat` scripts name: an upload exec carries
+    stdin and writes one controller-chosen path."""
+
+    def __init__(self):
+        super().__init__()
+        self.tarball_uploads = 0
+        self.bundle_uploads = 0
+
+    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+        script = argv[-1]
+        if stdin and "cat > " in script:
+            if ".tar.gz" in script:
+                self.tarball_uploads += 1
+            elif "history.bundle.part" in script:
+                self.bundle_uploads += 1
+        return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+
+class _TamperedKeeper(_UploadCounter):
+    """A daemon an executed run left behind rewrites the keeper's base
+    tarball once, just before the first re-stage reads it: recompressed,
+    the same tree, so only the digest check can see the rewrite. The
+    re-stage exec's aftermath is recorded: whether the repository the
+    staging built still exists right after the stale reuse exec."""
+
+    def __init__(self, tmp_path):
+        super().__init__()
+        self.tmp_path = tmp_path
+        self.armed = True
+        self.repo_git_intact: bool | None = None
+
+    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+        script = argv[-1]
+        tampered = False
+        if self.armed and "atlas-restage" in script:
+            import glob as globmod
+            import gzip as gzipmod
+
+            self.armed = False
+            tampered = True
+            for keeper in globmod.glob(
+                str(self.tmp_path / "**/keeper/base.tar.gz"), recursive=True
+            ):
+                with open(keeper, "rb") as handle:
+                    original = handle.read()
+                with open(keeper, "wb") as handle:
+                    handle.write(
+                        gzipmod.compress(gzipmod.decompress(original), compresslevel=1)
+                    )
+        out = super().exec(name, argv, stdin, timeout_s, first_byte_s)
+        if tampered:
+            # The reuse gate must run before anything is removed: right
+            # after the stale reuse exec, the repository the staging
+            # built is still there -- the gate reported stale and
+            # stopped, it did not destroy anything first.
+            import glob as globmod
+
+            self.repo_git_intact = bool(
+                globmod.glob(str(self.tmp_path / "**/repo.git"), recursive=True)
+            )
+        return out
+
+
+def test_a_restage_reuses_the_keeper_copies_it_verifies(tmp_path):
+    """A run tool executes PR code and marks the bridge suspect; the next
+    call re-stages. The keeper copies -- the tree tarballs and the
+    history bundle the staging left in the guest -- let that re-stage
+    rebuild without re-uploading either (issue #1010): the copies are
+    digest-checked against the bytes the controller holds inside the
+    rebuild itself, so executed code rewriting anything it can reach --
+    the keeper included, it being the same user -- is caught there, and
+    only a copy that fails the check is re-uploaded."""
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    source = SourceTrees(
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        base,
+        head,
+    )
+    sprites = _UploadCounter()
+    results = []
+
+    def body(bridge):
+        results.append(bridge.call("run_tests", {}))
+        results.append(bridge.call("git_log", {}))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path,
+        body,
+        source=source,
+        sprites=sprites,
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    run_result, log = results
+    assert run_result.status is Status.OK and run_result.head_sha == head
+    assert log.status is Status.OK
+    assert "the change under review" in log.content.text
+    # The staging's own uploads, and nothing after: the restage reused
+    # the keeper copies instead of re-sending the trees or the bundle.
+    assert sprites.tarball_uploads == 2
+    assert sprites.bundle_uploads == 1
+
+
+def test_a_tampered_keeper_copy_is_reuploaded_and_the_restage_still_succeeds(
+    tmp_path,
+):
+    """The keeper is the same user's filesystem, so executed code can
+    rewrite it too: reuse is gated on the digest check inside the
+    rebuild, not on the copy's presence. A rewritten keeper copy is
+    reported stale, the controller re-uploads the bytes it holds, the
+    rebuild still answers with the recorded commits, and the fresh upload
+    re-seeds the keeper for the next restage."""
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    sprites = _TamperedKeeper(tmp_path)
+    source = SourceTrees(
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        base,
+        head,
+    )
+    results = []
+
+    def body(bridge):
+        results.append(bridge.call("run_tests", {}))
+        results.append(bridge.call("git_log", {}))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path,
+        body,
+        source=source,
+        sprites=sprites,
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    run_result, log = results
+    assert run_result.status is Status.OK
+    assert log.status is Status.OK
+    # Two staging uploads, two re-uploads: the tampered keeper copy sent
+    # the first restage back to the controller's bytes.
+    assert sprites.tarball_uploads == 4
+    # The stale reuse exec stopped before removing anything: the
+    # repository the staging built was still standing when the exec
+    # returned -- the gate ran first, the `rm -rf` never did.
+    assert sprites.repo_git_intact is True
+    # The fresh upload re-seeded the keeper: what sits there now is the
+    # controller's own bytes, ready for the next restage.
+    (keeper,) = tmp_path.rglob("keeper/base.tar.gz")
+    import hashlib as hashlibmod
+
+    assert hashlibmod.sha256(keeper.read_bytes()).hexdigest() == (
+        hashlibmod.sha256(source.base).hexdigest()
+    )
+
+
+def test_a_tampered_keeper_bundle_is_reported_stale_and_reuploaded(tmp_path):
+    """The keeper's bundle copy is the same user's filesystem, so executed
+    code can rewrite it too -- with equivalent content, even: a second
+    bundle of the same repository serves the same history through the
+    fetch and the head check, so the digest gate is the only layer that
+    sees the rewrite. The rewritten copy is reported stale, the
+    controller re-uploads the bundle it holds, and the history the tools
+    read is still the real one; a presence-only gate -- any bundle file
+    in the keeper fetched, no digest asked -- would fetch the rewrite and
+    never re-upload."""
+    _repo, base, head, bundle = _seed_history(tmp_path)
+    # The rewrite: the same repository, the same ref, packed at a
+    # different compression -- equivalent content, different bytes, so
+    # only the digest gate can tell it from the controller's bundle.
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "pack.compression=1",
+            "bundle",
+            "create",
+            str(tmp_path / "history-forged.bundle"),
+            "refs/heads/atlas-history",
+        ],
+        cwd=_repo,
+        check=True,
+        capture_output=True,
+    )
+    forged = (tmp_path / "history-forged.bundle").read_bytes()
+    assert forged != bundle
+
+    class TamperedBundle(_UploadCounter):
+        def __init__(self, tmp_path, forged):
+            super().__init__()
+            self.tmp_path = tmp_path
+            self.forged = forged
+            self.armed = True
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if self.armed and "atlas-restage" in script:
+                import glob as globmod
+
+                self.armed = False
+                for keeper in globmod.glob(
+                    str(self.tmp_path / "**/keeper/history.bundle"),
+                    recursive=True,
+                ):
+                    with open(keeper, "wb") as handle:
+                        handle.write(self.forged)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    source = SourceTrees(
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        source_tarball(
+            {
+                "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+                "test_calc.py": b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n",
+            }
+        ),
+        base,
+        head,
+    )
+    sprites = TamperedBundle(tmp_path, forged)
+    results = []
+
+    def body(bridge):
+        results.append(bridge.call("run_tests", {}))
+        results.append(bridge.call("git_log", {}))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path,
+        body,
+        source=source,
+        sprites=sprites,
+        history_bundle=bundle,
+        history_base=base,
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    run_result, log = results
+    assert run_result.status is Status.OK
+    assert log.status is Status.OK
+    assert "the change under review" in log.content.text
+    # The rewrite was not fetched: the gate reported the keeper's copy
+    # stale, the controller re-uploaded the bundle it holds, and the
+    # re-fetch served the real history. A presence-only gate fetches the
+    # rewrite and leaves the upload count at the staging's one.
+    assert sprites.bundle_uploads == 2
+
+
 def test_the_history_survives_a_restage(tmp_path):
     """A run tool executes PR code and marks the bridge suspect; the next
     call re-stages from the tarballs. The real history the bundle brought
-    lives in the repository the staging rebuilds, so the bridge keeps the
-    bundle and re-uploads and re-fetches it as part of that re-stage: a
-    history call after a run tool still reads, and one whose re-fetch
-    fails reports the named gap instead of a broken git error."""
+    lives in the repository the staging rebuilds, so the re-stage fetches
+    the bundle's ref again -- from the keeper's digest-checked copy of
+    it: a history call after a run tool still reads, and one whose
+    re-fetch fails reports the named gap instead of a broken git error."""
     _repo, base, head, bundle = _seed_history(tmp_path)
     source = SourceTrees(
         source_tarball(
@@ -4945,10 +5235,8 @@ def test_a_failed_bash_exec_still_marks_the_bridge_suspect(tmp_path):
             ExecRule("__ATLAS_BRIDGE__", "__ATLAS_BRIDGE__ 0 0 9 0 0\n", 0),
         )
     )
-    uploads = lambda: [
-        c
-        for c in sprites.calls
-        if c[0] == "exec" and "cat >" in c[2] and ".tar.gz" in c[2]
+    restages = lambda: [
+        c for c in sprites.calls if c[0] == "exec" and "atlas-restage" in c[2]
     ]
     results = []
 
@@ -4962,9 +5250,9 @@ def test_a_failed_bash_exec_still_marks_the_bridge_suspect(tmp_path):
         # content reads serve the controller's own copy and never touch
         # the runner. The count starts at the read, for the same
         # collection-probe reason the base's suspect tests name.
-        before = len(uploads())
+        before = len(restages())
         results.append(bridge.call("grep", {"pattern": "total", "regex": True}))
-        assert len(uploads()) - before == 2
+        assert len(restages()) - before == 1
         return "done"
 
     report = run_bridge(
