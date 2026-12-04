@@ -11,8 +11,12 @@ interpreter resolution from `pythons`.
 
 from __future__ import annotations
 
+import ast
+import base64
+import binascii
 import json
 import re
+import shlex
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,6 +40,48 @@ from atlas_reviewer.runner import (
     START_MARKER,
 )
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
+
+
+def hold_call(script: str) -> tuple[str, str] | None:
+    """The `(method, name)` one `hold_script` exec carries, decoded from
+    the script's own embedded program; None when the script is not a
+    hold exec. The guest runs this script without this package, so the
+    name it acts on is only readable by decoding it back -- what the
+    fake and the tests do to assert on hold traffic they cannot see a
+    socket behind."""
+    for line in script.splitlines():
+        if "-c " not in line or "base64" not in line:
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            return None
+        marker = tokens.index("-c") if "-c" in tokens else -1
+        if marker < 0 or marker + 2 >= len(tokens):
+            continue
+        try:
+            program = base64.b64decode(tokens[marker + 2]).decode()
+        except (binascii.Error, UnicodeDecodeError):
+            return None
+        call = re.search(r"^exchange\((.*)\)\s*\Z", program, re.DOTALL | re.MULTILINE)
+        if call is None:
+            return None
+        try:
+            _socket_path, method, target, body = ast.literal_eval(f"({call.group(1)})")
+        except (SyntaxError, ValueError):
+            return None
+        if method == "POST":
+            # The create's name rides the body (`{"name": ...}`), not the
+            # target, which is the collection's own `/v1/tasks`.
+            try:
+                name = str(json.loads(body)["name"])
+            except (json.JSONDecodeError, KeyError, TypeError):
+                return None
+        else:
+            name = target.rsplit("/", 1)[-1]
+        return method, name
+    return None
+
 
 _HANG_LIMIT_S = 10.0
 _FEED_RE = re.compile(r"head -c (\d+) \| \{ ")
@@ -148,6 +194,11 @@ class FakeSprites:
     # Exit status of an `atlas-task-hold` exec. Tests set this to inject a
     # keepalive failure; the default is a hold that succeeds.
     hold_exit: int = 0
+    # Exit status for the hold's DELETE alone: the create and the refresh
+    # stay successful while the release is refused, so a test can pin the
+    # best-effort delete's contract -- the outcome unchanged, the failed
+    # release recorded.
+    hold_delete_exit: int = 0
     # Whether the fake's guests answer the runner's once-per-run Tasks
     # socket probe with the socket present. False models an image whose
     # guests carry no socket, the runner's long-poll fallback's trigger.
@@ -324,6 +375,9 @@ class FakeSprites:
         if "wc -c" in script and _FEED_RE.search(script):
             return str(len(stdin)), 0
         if "atlas-task-hold" in script:
+            hold = hold_call(script)
+            if hold is not None and hold[0] == "DELETE" and self.hold_delete_exit != 0:
+                return "", self.hold_delete_exit
             return "", self.hold_exit
         for rule in self.rules:
             if rule.match in script:

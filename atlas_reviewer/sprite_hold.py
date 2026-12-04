@@ -27,9 +27,7 @@ hold cannot hold the runner's exec lock until the 5-minute task expires.
 
 from __future__ import annotations
 
-import ast
 import base64
-import binascii
 import inspect
 import json
 import re
@@ -232,44 +230,3 @@ class ExecTaskClient:
             raise BoundaryError(
                 f"sprite task hold {method} failed (exit {code}){detail}"
             )
-
-
-def hold_call(script: str) -> tuple[str, str] | None:
-    """The `(method, name)` one `hold_script` exec carries, decoded from
-    the script's own embedded program; None when the script is not a
-    hold exec. The guest runs this script without this package, so the
-    name it acts on is only readable by decoding it back -- what the
-    fake and the tests do to assert on hold traffic they cannot see a
-    socket behind."""
-    for line in script.splitlines():
-        if "-c " not in line or "base64" not in line:
-            continue
-        try:
-            tokens = shlex.split(line)
-        except ValueError:
-            return None
-        marker = tokens.index("-c") if "-c" in tokens else -1
-        if marker < 0 or marker + 2 >= len(tokens):
-            continue
-        try:
-            program = base64.b64decode(tokens[marker + 2]).decode()
-        except (binascii.Error, UnicodeDecodeError):
-            return None
-        call = re.search(r"^exchange\((.*)\)\s*\Z", program, re.DOTALL | re.MULTILINE)
-        if call is None:
-            return None
-        try:
-            _socket_path, method, target, body = ast.literal_eval(f"({call.group(1)})")
-        except (SyntaxError, ValueError):
-            return None
-        if method == "POST":
-            # The create's name rides the body (`{"name": ...}`), not the
-            # target, which is the collection's own `/v1/tasks`.
-            try:
-                name = str(json.loads(body)["name"])
-            except (json.JSONDecodeError, KeyError, TypeError):
-                return None
-        else:
-            name = target.rsplit("/", 1)[-1]
-        return method, name
-    return None
