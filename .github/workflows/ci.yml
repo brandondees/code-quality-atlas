@@ -157,6 +157,7 @@ jobs:
       workflows: ${{ steps.filter.outputs.workflows == 'true' }}
       liveness: ${{ steps.filter.outputs.liveness == 'true' }}
       sweep_plan_pins: ${{ steps.filter.outputs.sweep_plan_pins == 'true' }}
+      reviewer: ${{ steps.filter.outputs.reviewer == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -326,6 +327,46 @@ jobs:
               - "pyproject.toml"
               - "requirements.in"
               - "requirements.txt"
+              - ".github/workflows/ci.yml"
+            # The reviewer service's suite has its own, narrower filter
+            # (`reviewer`, gating the `reviewer-tests` job) rather than
+            # riding `python`: `python` also gates `lint` and `tests`, and
+            # the paths that keep THOSE honest on docs-only PRs (the
+            # session-log and runbook scans, the routing-snippet and map
+            # twins, the license and pre-commit pins) are not paths the
+            # reviewer suite reads. This list is the reviewer suite's own
+            # read inventory, each entry a file or tree its tests actually
+            # open or import: the two packages under test, the tooling
+            # modules and the skills/collapsed/templates content its tests
+            # parse (the manifest, the collapsed bundle the harness loads,
+            # the template REVIEW.md), the repo-level files its tests read
+            # (REVIEW.md, docs/open-questions.md, the webhook-service plan,
+            # the Fly/Docker deploy files), the environment the suite runs
+            # under (the root conftest.py pytest loads, pyproject.toml,
+            # the root-level *.py), and this workflow file, which decides
+            # how the suite is invoked. The dependency set is the
+            # `requirements` output, OR-ed into the job's `if` below the
+            # way `lint` and `tests` do it. Everything else a docs-only
+            # change touches leaves the job skipped, which the `gate`
+            # aggregator counts as passing.
+            reviewer:
+              - "atlas_reviewer/**"
+              - "atlas_settings/**"
+              - "tooling/**"
+              - "skills/**"
+              - "collapsed/**"
+              - "templates/**"
+              - "conftest.py"
+              - "*.py"
+              - "pyproject.toml"
+              - "REVIEW.md"
+              - "docs/open-questions.md"
+              - "docs/plans/2026-11-12-webhook-service-mode.md"
+              - "Dockerfile"
+              - "fly.toml"
+              - "fly.service.toml"
+              - ".dockerignore"
+              - ".gitignore"
               - ".github/workflows/ci.yml"
 
   lint:
@@ -800,8 +841,8 @@ jobs:
 
   tests:
     # tooling's suite plus the atlas_settings suite -- the two fast
-    # coverage runs (52s and 15s hosted against ~8 minutes for the reviewer
-    # suite), split into their own job so they stop queueing behind it.
+    # coverage runs, split into their own job so they stop queueing behind
+    # the reviewer suite's job.
     needs: changes
     if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
     runs-on: ubuntu-latest
@@ -866,8 +907,7 @@ jobs:
         run: python -m pytest atlas_settings/tests -q --cov=atlas_settings
 
   reviewer-tests:
-    # The reviewer service's suite is the slow one (~4,600 tests, ~8 minutes
-    # hosted with coverage), so it gets its own job instead of queueing the
+    # The reviewer service's suite gets its own job instead of queueing the
     # fast suites behind it. A separate service boundary with its own suite
     # and its own coverage run against the same [tool.coverage.report] floor
     # (docs/plans/2026-11-06-manual-reviewer-service.md). Fully offline:
@@ -875,15 +915,33 @@ jobs:
     # fake, the model provider is the offline one (OpenRouter, GitHub
     # App minting and Sprites are driven only through recorded fakes) --
     # no credentials and no network calls beyond a loopback HTTP server.
-    # The backstop sits at 30, not 20: the staged-setup e2e tests (the
-    # anchors' declared setup runs a real pip install) plus the grounding
-    # pre-pass and the mutant sweep pushed the merged stack's suite past
-    # the 20-minute wall -- three consecutive runs on #881 died at
-    # 20m05s-20m16s with the job marked cancelled, while the same suite
-    # on the parent layer finished in 18m56s.
+    # The suite runs two shapes of itself: pull requests run it with the
+    # honest anchor eval-run deselected -- that test drives the real
+    # `eval-run` over a committed parity anchor, whose grounding pre-pass
+    # executes the anchor tree's own declared CI commands (its full test
+    # suite and type check among them), and that inner cost is paid where
+    # merges land, not on every PR; the PR-time tests in the same module
+    # exercise the same wiring with those declared commands scaled to
+    # no-ops. Pushes to main (and workflow_dispatch, and the weekly
+    # scheduled audit via the forced `requirements` output) run the full
+    # suite including the honest run, so its failure is a failing job here,
+    # never a silent skip. The job-level `if` is the only gate: every step
+    # needs the environment whenever the job runs (the pip install included
+    # -- a docs-only main push runs the suite too), so unlike the split
+    # `lint` job there are no step-level `if:`s to keep in sync with it,
+    # the same shape the `liveness` job uses.
     needs: changes
-    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.reviewer == 'true' ||
+      needs.changes.outputs.requirements == 'true'
     runs-on: ubuntu-latest
+    # The bound has to cover the slowest shape the job can take -- the full
+    # suite with the honest anchor eval-run, whose grounding pre-pass runs
+    # the anchor tree's own declared CI commands under their own bounds --
+    # with headroom for runner variance, without letting a hung run eat
+    # hours.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -896,7 +954,6 @@ jobs:
       # the rest of the job. Narrows what a compromised dependency pulled in
       # by the pip install below could exfiltrate.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
         with:
           python-version: "3.12"
           # Every run lands on a fresh hosted VM (D78) with a cold pip cache,
@@ -924,20 +981,35 @@ jobs:
       # setup-python already puts this exact interpreter's pip/python on
       # PATH for every later step (pip-tools, pip-audit, ruff, pytest,
       # tooling.cli included).
-      - if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
-        run: pip install --require-hashes --ignore-installed -r requirements.txt
+      - run: pip install --require-hashes --ignore-installed -r requirements.txt
       - name: reviewer service tests (atlas_reviewer)
-        # `-n auto`: the suite's 4,600 tests spread over the runner's cores.
-        # Measured locally on 4 workers: 6m19s serial -> ~1m45s with xdist
-        # (~3.7x). pytest-cov merges coverage across the xdist workers into
-        # one report, so the same [tool.coverage.report] floor is enforced
-        # over the whole suite as before -- verified against live runs,
-        # including order-shuffled ones. The suite is offline and its tests
-        # share no mutable state (the per-context markers and facts are
-        # reset per test), which is what makes worker parallelism safe
-        # here; the shuffle runs are also what surfaced and pinned the
-        # reset_events gap this PR fixes in call_facts.py.
-        if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
+        # `-n auto`: the suite spreads over the runner's cores. pytest-cov
+        # merges coverage across the xdist workers into one report, so the
+        # same [tool.coverage.report] floor is enforced over the whole
+        # suite as before -- verified against live runs, including
+        # order-shuffled ones. The suite is offline and its tests share no
+        # mutable state (the per-context markers and facts are reset per
+        # test), which is what makes worker parallelism safe here; the
+        # shuffle runs are also what surfaced and pinned the reset_events
+        # gap this PR fixes in call_facts.py.
+        #
+        # The pull-request arm deselects the honest anchor eval-run: the
+        # pre-pass's real declared-command executions it alone carries are
+        # the anchor tree's own full test suite and type check, and PRs
+        # exercise that wiring scaled down instead (the same module's
+        # scaled runs) while pushes to main pay it whole.
+        # tests/test_ci_reviewer_e2e_selection.py keeps the deselected id
+        # pointing at a test that exists.
+        if: github.event_name == 'pull_request'
+        run: >-
+          python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer -n auto
+          --deselect "atlas_reviewer/tests/test_snapshot.py::test_the_anchor_fixture_runs_offline_through_eval_run"
+      - name: reviewer service tests (atlas_reviewer, with the honest anchor eval-run)
+        # The full-suite arm: every non-PR trigger (pushes to main,
+        # workflow_dispatch, the weekly scheduled audit) runs the whole
+        # suite with the honest anchor eval-run included, so its failure
+        # fails this job and the gate, never a silent skip.
+        if: github.event_name != 'pull_request'
         run: python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer -n auto
 
   liveness-shards:

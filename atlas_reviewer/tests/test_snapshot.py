@@ -6,7 +6,11 @@ anchors are tested against the parity keys they serve; and each anchor
 runs the real `eval-run` driver end to end, offline, with the scripted
 reviewer -- the stage-0 check the parity brief's slice S3 asks for: the
 live context builders, the coordinator, the draft and the run file all
-over the recorded snapshot, spending nothing."""
+over the recorded snapshot, spending nothing. The honest run executes
+the anchor tree's own declared CI commands too (its full test suite and
+type check among them) and runs where that cost is accepted -- pushes to
+main, in CI; pull-request runs exercise the same driver with those
+declared commands scaled to no-ops."""
 
 import io
 import json
@@ -14,6 +18,8 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -682,24 +688,88 @@ def _eval_run(
     return code, err.getvalue()
 
 
-@pytest.mark.parametrize("fixture_dir", [PR640, PR661])
-def test_the_anchor_fixture_runs_offline_through_eval_run(
-    tmp_path, fixture_dir, monkeypatch
-):
-    """The offline stage-0 (the parity brief's slice E criterion): the
-    real `eval-run` over the committed anchor, the scripted reviewer
+def test_the_anchor_fixture_runs_offline_through_eval_run(tmp_path, monkeypatch):
+    """The honest offline stage-0 (the parity brief's slice E criterion):
+    the real `eval-run` over the committed anchor, the scripted reviewer
     standing in for the model, the in-memory runner standing in for the
     Sprite -- the review completes, coverage is complete, and the run
-    file the eval-parity gate scores is written. The staged copy's
-    `pytest --co` collection probe ran against the anchor's own tree on
-    the way."""
+    file the eval-parity gate scores is written, with every step the run
+    really takes: the fixture's declared setup, the staged copy's
+    `pytest --co` collection probe against the anchor's own tree, the
+    history fetch, and the grounding pre-pass executing the anchor tree's
+    own declared CI commands, its full test suite and type check among
+    them. That inner cost is paid where merges land -- CI runs this test
+    on pushes to main and deselects it from pull-request runs, which
+    exercise the same wiring scaled down instead (the test below) -- so
+    this test must keep carrying the real commands, never the scaled
+    plan."""
+    _require_fixture_binaries(PR640)
+    run_file = tmp_path / "pr640-run.json"
+    events = tmp_path / "pr640-events.jsonl"
+    code, err = _eval_run(
+        tmp_path, PR640, run_file, monkeypatch=monkeypatch, events=events
+    )
+    assert code == cli.EXIT_OK, err
+    _assert_the_stage0_ran_clean(events, run_file, HEAD_640)
+
+
+def _scale_the_declared_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scale the grounding pre-pass's declared commands to no-ops for the
+    scaled stage-0 runs: the plan is still parsed from the anchor's own
+    committed CI workflows, and every declared command still runs through
+    the pre-pass's real machinery -- its own disposable copy, the no-root
+    guard, the framed exec, the parsed result -- but its text is a no-op,
+    so the anchor tree's own full test suite, type check and the rest of
+    what its workflows declare never execute here. The honest end-to-end
+    run over the same anchor keeps the real commands and runs where that
+    cost is accepted (test_the_anchor_fixture_runs_offline_through_eval
+    _run); the pre-pass's own machinery has its own suites (test_grounding,
+    test_bridge_runs); what the scaled runs exist for is the wiring around
+    it."""
+    from atlas_reviewer import bridge as bridge_module
+    from atlas_reviewer.grounding import grounding_plan as parse_declared_commands
+
+    def scaled(contents: Mapping[str, bytes]):
+        plan = parse_declared_commands(contents)
+        return replace(
+            plan,
+            commands=tuple(replace(command, command=":") for command in plan.commands),
+        )
+
+    monkeypatch.setattr(bridge_module, "grounding_plan", scaled)
+
+
+@pytest.mark.parametrize("fixture_dir", [PR640, PR661])
+def test_the_anchor_fixtures_run_offline_through_a_scaled_eval_run(
+    tmp_path, fixture_dir, monkeypatch
+):
+    """The stage-0 over both committed anchors with the grounding
+    pre-pass's declared commands scaled to no-ops: the same user-visible
+    contract the honest run pins -- the review completes, the fixture's
+    declared setup ran for real, the staged runner carries the eval's own
+    interpreter, and the run file the eval-parity gate scores reports
+    complete coverage from every planned lens -- exercised on every pull
+    request without re-running the anchor tree's own suite, type check
+    and the rest of its declared tooling inside each run."""
     _require_fixture_binaries(fixture_dir)
+    _scale_the_declared_commands(monkeypatch)
     run_file = tmp_path / f"{fixture_dir.name}-run.json"
     events = tmp_path / f"{fixture_dir.name}-events.jsonl"
     code, err = _eval_run(
         tmp_path, fixture_dir, run_file, monkeypatch=monkeypatch, events=events
     )
     assert code == cli.EXIT_OK, err
+    _assert_the_stage0_ran_clean(
+        events, run_file, HEAD_640 if fixture_dir.name == "pr640" else HEAD_661
+    )
+
+
+def _assert_the_stage0_ran_clean(events: Path, run_file: Path, head_sha: str) -> None:
+    """The stage-0 contract, read where eval-run's users read it: the
+    fixture's declared setup ran and exited clean, the staged runner
+    carries the eval's own interpreter, and the run file reports complete
+    coverage from every planned lens, nothing found, at the anchor's
+    head."""
     # The required pin (the validation run's blocker 1): the fixture's
     # declared setup ran for real -- the pip install that stages pytest
     # -- and the staged runner carries that interpreter. A fixture whose
@@ -728,9 +798,7 @@ def test_the_anchor_fixture_runs_offline_through_eval_run(
     assert payload["coverage_complete"] is True
     assert payload["lenses_not_run"] == [] and payload["lenses_failed"] == []
     assert payload["findings"] == []
-    assert payload["head_sha"] == (
-        HEAD_640 if fixture_dir.name == "pr640" else HEAD_661
-    )
+    assert payload["head_sha"] == head_sha
 
 
 def test_select_before_normalizes_a_non_utc_explicit_cutoff():
@@ -801,10 +869,15 @@ def test_the_eval_path_stages_the_fixtures_history(tmp_path, monkeypatch):
     exact committed bytes and the fetch is built with the manifest's
     merge base, so the history tools read the anchor's real commits
     (revert-check: the same run over a fixture whose `history-base.txt`
-    is missing records no upload at all -- the named no-history gap)."""
+    is missing records no upload at all -- the named no-history gap).
+    Both halves run with the grounding pre-pass's declared commands
+    scaled to no-ops -- this test exists for the history wiring, not the
+    anchor's own suite, so neither half is a full eval-run's inner cost,
+    and the revert half's second driver pass rides the same scaling."""
     from atlas_reviewer import bridge_staging
 
     _require_fixture_binaries(PR640)
+    _scale_the_declared_commands(monkeypatch)
 
     recorded: dict[str, object] = {}
     real_upload = bridge_staging.upload_history_bundle
