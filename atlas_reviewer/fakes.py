@@ -31,6 +31,7 @@ from atlas_reviewer.runner import (
     DETACHED_WAIT_TAG,
     EXIT_MARKER,
     EXIT_NOT_FOUND,
+    HOLD_SOCKET_TAG,
     PROBE_TAG,
     START_MARKER,
 )
@@ -147,6 +148,10 @@ class FakeSprites:
     # Exit status of an `atlas-task-hold` exec. Tests set this to inject a
     # keepalive failure; the default is a hold that succeeds.
     hold_exit: int = 0
+    # Whether the fake's guests answer the runner's once-per-run Tasks
+    # socket probe with the socket present. False models an image whose
+    # guests carry no socket, the runner's long-poll fallback's trigger.
+    hold_socket_present: bool = True
     delete_takes_effect: bool = True
     # How many polls of a detached run pass before it answers done; the
     # default answers on the first poll.
@@ -308,6 +313,12 @@ class FakeSprites:
     def _answer(self, script: str, stdin: bytes) -> tuple[str, int]:
         if PROBE_TAG in script:
             return self._probe(script), 0
+        if HOLD_SOCKET_TAG in script:
+            return (
+                f"{HOLD_SOCKET_TAG}present"
+                if self.hold_socket_present
+                else f"{HOLD_SOCKET_TAG}absent"
+            ), 0
         if PYTHON_TAG in script:
             return "\n".join(f"{PYTHON_TAG}:{p}:{v}" for p, v in self.pythons), 0
         if "wc -c" in script and _FEED_RE.search(script):
