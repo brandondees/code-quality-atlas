@@ -3164,6 +3164,14 @@ def test_the_real_launcher_script_guards_its_re_send_and_names_a_bare_exit(
     script = _detached_launch_script(step, str(directory))
     for _ in range(2):
         subprocess.run(["/bin/sh", "-c", script], check=False, timeout=30)
+    # The payload runs in a background shell the launcher exits ahead of,
+    # so the read below races its writes unless it waits for the payload's
+    # own completion signal: the rc file its EXIT trap writes last, after
+    # the output group's writes are done. A loaded runner can hold that
+    # write past the launcher's return -- the failure this wait removes.
+    deadline = time.monotonic() + 30.0
+    while not (directory / "rc").is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
     # The first run's output only: a second copy of the payload would
     # have appended a second line and answered 2.
     out = (directory / "out").read_text()

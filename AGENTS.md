@@ -10,6 +10,8 @@ issues/PRs — check these before reporting nothing's queued:
 
 - [`docs/open-questions.md`](docs/open-questions.md) — the decisions log
   (`D1`-`D20`+) and the live "Genuinely still open (undecided)" list. Start here.
+  New decisions (from 2026-12-04) are one file each under
+  [`docs/decisions/`](docs/decisions/), named by the PR that lands them.
 - [`docs/plans/`](docs/plans/) — dated, scoped design docs, each carrying its
   own `**Status:**` header; check that header per file rather than assuming
   the whole directory is a live work queue or a historical record.
@@ -18,7 +20,7 @@ issues/PRs — check these before reporting nothing's queued:
 - [`docs/session-log.md`](docs/session-log.md) — research findings and real
   turning points in the project only (D115, 2026-12-03): routine code PRs
   and their fix rounds get no entry — the PR body, its commits and the
-  `D<n>` entry in `open-questions.md` already record them. Carries
+  `D<n>` decision record already record them. Carries
   2026-12-01 onward; older entries rotate out into dated
   `docs/session-log-<range>.md` archives once this file grows past ~1,500
   lines (#467), by whole month or, when one month alone overruns, by
@@ -110,6 +112,60 @@ whose trunk is the parent PR's branch. Today the reviewer stack is #606 → #607
   mechanical, run `--abort` and report.
 - Merges belong to the owner. PRs land bottom-up, and merging a PR lands every
   unmerged PR below it.
+
+## Docs-only rebases (the fast path)
+
+Rebasing an already-reviewed PR onto a newer main is its own run — never mixed
+with a fix round — and, when the code provably did not move, it skips the full
+suites.
+
+- **Enter only when** every PR the run will push is already reviewed and
+  every conflict the rebase hits is inside `docs/`. Any conflict outside
+  `docs/` — code, `tooling/`, `tests/`, `skills/`, `.github/`, root `*.md` —
+  ends the run: push nothing, hand the branch back to its author session.
+- **Rebase** after `git fetch origin main`: a stacked PR follows the stack
+  rules above (`gh stack rebase`, exit 3 = resolve or `--abort` and report);
+  an unstacked PR uses plain `git rebase origin/main`.
+- **Record each layer's head SHA before rebasing.** That SHA is the
+  `<approved-head-sha>` the identity check takes — the head as it was
+  *before* the rebase. After the rebase it survives only in the reflog.
+- **Resolve docs conflicts by keeping both sides' intent.** Session-log
+  conflicts keep main's entries plus the branch's, minus anything the D115
+  scope rule excludes (a routine PR entry gets no line at all, not a merged
+  one). Decision conflicts follow the fragment mechanism the Decisions
+  preamble in `docs/open-questions.md` describes: keep every fragment file
+  from both sides; on a legacy entry, keep the base text and append the
+  branch's update after main's.
+- **Prove patch identity, per layer, before pushing** — each rebased
+  layer's non-docs diff vs the new main must equal that layer's own
+  pre-rebase head's non-docs diff vs its merge-base, and a stack proves
+  every layer it is about to push, not only the one checked out:
+
+  `python -m tooling.rebase_identity <approved-head-sha> origin/main`
+
+  (exit 0 = identical; 1 = the patch moved, or the head is not rebased onto
+  the new base; 2 = cannot verify — an unknown ref, a binary non-docs
+  change, an old head that is not the pre-rebase head, or an unreadable
+  repository). The proof is the raw diff — file modes, hunk positions,
+  changed lines, end-of-file newline markers, with the base-measuring
+  index lines and git's derived funcname suffixes excluded — run
+  hermetically, and it fails closed: anything short of a proven-identical
+  patch is a stop.
+- **When identity holds, run the cheap checks before pushing.** The
+  identity check proves nothing about docs content — the rebase just
+  hand-merged it — so run markdownlint on the touched `.md` files and
+  `python -m pytest tests/test_decision_updates_are_appended.py -q` first;
+  a cheap-check failure stops the run exactly like an identity failure:
+  fix nothing, hand the branch back.
+- **Then push** (`--force-with-lease`, or `gh stack push`) and let CI on
+  the pushed head stay the merge gate. The full pytest/coverage suites that
+  Development setup lists are skipped: their non-docs inputs are what the
+  identity check proved unchanged, and their docs inputs are what the
+  cheap checks just ran locally and what CI re-runs on the head.
+- **When identity fails, any non-docs file conflicts, or a cheap check
+  fails:** stop, push nothing, hand the branch back.
+- **Report** only the new head SHA(s) and the identity result. A rebase run
+  carries no fix commits.
 
 ## Development setup
 

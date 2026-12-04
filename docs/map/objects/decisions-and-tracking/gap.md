@@ -54,7 +54,7 @@ unrecorded hunch.
 | Surface | Role |
 |---|---|
 | Root `CLAUDE.md`/`AGENTS.md` orientation | points new sessions here for structural gaps |
-| `docs/open-questions.md` | records the `Decision` that resolves a gap |
+| `docs/open-questions.md` and `docs/decisions/` | record the `Decision` that resolves a gap (new decisions as fragments, the legacy list for what it holds) |
 
 ## See
 
