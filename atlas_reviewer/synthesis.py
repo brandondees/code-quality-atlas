@@ -373,7 +373,11 @@ def reconcile(
     clusters, or from a disposition after a cluster -- is dropped (the
     mention, or the cluster reduced below two members by the drop, or
     the disposition that named it again), the rest applies, and the
-    result's `ignored` names what was dropped (issue #1011). A downgrade
+    result's `ignored` names what was dropped, alongside any cluster
+    ignored for shrinking a citation (issue #1011). An id is recorded as
+    named when the cluster or disposition naming it applies, so an id
+    first mentioned by a cluster the controller ignored is free to be
+    named again. A downgrade
     must be strictly below the finding's own severity -- never a raise.
     A cluster whose representative would not still cite every member's
     span is ignored whole: a merge must not shrink a citation to a line
@@ -391,20 +395,19 @@ def reconcile(
     away: set[str] = set()
     applied = 0
     for cluster in reply.clusters:
-        ids: list[str] = []
-        for identifier in cluster.ids:
-            if _first_mention(held, named, identifier, "a cluster"):
-                ids.append(identifier)
-            else:
-                ignored.append(
-                    f"a cluster names {identifier} a second time -- "
-                    "the second mention is ignored"
-                )
+        ids = _considered(held, named, cluster, ignored)
         if len(ids) < 2:
             ignored.append(
-                f"a cluster of {', '.join(cluster.ids)} merges fewer than two "
-                "findings once the second mentions are dropped -- the cluster "
-                "is ignored"
+                (
+                    f"a cluster of {', '.join(ids)} merges fewer than two "
+                    "findings once the second mentions are dropped -- the "
+                    "cluster is ignored"
+                )
+                if ids
+                else (
+                    "a cluster whose every mention was a second mention "
+                    "merges fewer than two findings -- the cluster is ignored"
+                )
             )
             continue
         # A cluster's members must share the claim's shape -- the same
@@ -439,7 +442,7 @@ def reconcile(
         ]
         if shrunken:
             ignored.append(
-                f"a cluster of {', '.join(cluster.ids)} is ignored -- its "
+                f"a cluster of {', '.join(ids)} is ignored -- its "
                 f"representative cites {representative.finding.location}, which "
                 "does not carry every member's citation ("
                 f"{', '.join(dict.fromkeys(shrunken))}), and a merge must not "
@@ -460,12 +463,18 @@ def reconcile(
             )
         )
         away.update(i for i in ids if i != representative.id)
+        named.update((identifier, "a cluster") for identifier in ids)
         applied += 1
     proposals: list[tuple[str, str]] = []
     downgrades = 0
     drops = 0
     for disposition in reply.dispositions:
-        if not _first_mention(held, named, disposition.id, "a disposition"):
+        if disposition.id not in held:
+            raise ContractError(
+                f"a disposition names {disposition.id}, which names no "
+                "finding this review holds"
+            )
+        if disposition.id in named:
             ignored.append(
                 f"a disposition names {disposition.id} a second time -- "
                 "that disposition is ignored"
@@ -487,6 +496,7 @@ def reconcile(
         else:
             drops += 1
             text = f"merge proposal: drop -- {disposition.reason}"
+        named[disposition.id] = "a disposition"
         proposals.append((disposition.id, text))
     kept = tuple(held[f.id] for f in findings if f.id not in away)
     return kept, MergeResult(
@@ -500,21 +510,38 @@ def reconcile(
     )
 
 
-def _first_mention(
-    held: dict[str, MintedFinding], named: dict[str, str], identifier: str, what: str
-) -> bool:
-    """Whether this is the id's first mention, which is then recorded;
-    False when a cluster or disposition already named it, so the second
-    mention's caller drops it and names the drop (issue #1011). An id
-    that names no finding this review holds still refuses the reply."""
-    if identifier not in held:
-        raise ContractError(
-            f"{what} names {identifier}, which names no finding this review holds"
-        )
-    if identifier in named:
-        return False
-    named[identifier] = what
-    return True
+def _considered(
+    held: dict[str, MintedFinding],
+    named: dict[str, str],
+    cluster: MergeCluster,
+    ignored: list[str],
+) -> list[str]:
+    """A cluster's ids the controller considers, in reply order. A second
+    mention -- an id an applied cluster or disposition already named, or
+    one the cluster's own list repeats -- is dropped and named in
+    `ignored`; an id that names no finding this review holds refuses the
+    reply. Naming records at application: the caller marks an id in
+    `named` only when the cluster or disposition naming it applies, so
+    an id first mentioned by a cluster the controller later ignores --
+    a shrink, or a drop below two members -- names nothing and cannot
+    block a later mention (round-1 review of #1018, issue #1011)."""
+    seen: set[str] = set()
+    ids: list[str] = []
+    for identifier in cluster.ids:
+        if identifier not in held:
+            raise ContractError(
+                f"a cluster names {identifier}, which names no finding "
+                "this review holds"
+            )
+        if identifier in seen or identifier in named:
+            ignored.append(
+                f"a cluster names {identifier} a second time -- "
+                "the second mention is ignored"
+            )
+            continue
+        seen.add(identifier)
+        ids.append(identifier)
+    return ids
 
 
 def _carries(representative: Location, member: Location) -> bool:

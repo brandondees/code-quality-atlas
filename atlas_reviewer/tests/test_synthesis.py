@@ -270,7 +270,7 @@ def test_a_cluster_that_names_an_id_a_previous_cluster_named_loses_it():
     assert result.ignored == (
         "a cluster names L2-F1 a second time -- the second mention is ignored",
         (
-            "a cluster of L2-F1, L3-F1 merges fewer than two findings once the "
+            "a cluster of L3-F1 merges fewer than two findings once the "
             "second mentions are dropped -- the cluster is ignored"
         ),
     )
@@ -491,6 +491,7 @@ def test_a_cluster_whose_representative_carries_every_member_applies():
         (LineRange("a.py", 402, 408), LineRange("a.py", 402, 408), True),
         (LineRange("a.py", 400, 410), LineRange("b.py", 402, 408), False),
         (WholeFile("a.py"), LineRange("a.py", 406, 406), True),
+        (WholeFile("a.py"), LineRange("b.py", 406, 406), False),
         (LineRange("a.py", 402, 408), WholeFile("a.py"), False),
         (WholeFile("a.py"), WholeFile("a.py"), True),
         (DesignRef("component:runner"), DesignRef("component:runner"), True),
@@ -526,6 +527,91 @@ def test_a_cluster_applies_only_when_the_representative_carries_the_member(
     else:
         assert [f.id for f in kept] == ["L1-F1", "L2-F1"]
         assert result.merged == () and result.ignored
+
+
+def test_an_id_first_named_by_an_ignored_cluster_is_free_to_be_named_again():
+    """Naming records at application: a cluster the controller ignores --
+    here because its representative would shrink a member's citation --
+    applies nothing and so names nothing, and a disposition on an id it
+    mentioned still applies (round-1 review of #1018). Mutant: the id
+    recorded at mention time, which ignores the disposition although
+    nothing of the ignored cluster ever applied."""
+    short = minted(
+        "L1-F1",
+        "naming",
+        severity=Severity.BLOCKER,
+        finding=a_finding(
+            location=LineRange("toolchain.py", 406, 406),
+            finding="the call reads as one defect at line 406",
+        ),
+    )
+    env = minted(
+        "L2-F1",
+        "sweeping-for-security",
+        finding=a_finding(
+            location=LineRange("toolchain.py", 402, 408),
+            finding="subprocess.run runs without env=, so the tool inherits the caller's environment",
+        ),
+    )
+    kill = minted(
+        "L3-F1",
+        "tracing",
+        finding=a_finding(
+            location=LineRange("toolchain.py", 402, 408),
+            finding="the timeout kills no process group, so children survive it",
+        ),
+    )
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[{"ids": ["L1-F1", "L2-F1", "L3-F1"], "reason": "one defect"}],
+                dispositions=[
+                    {
+                        "id": "L2-F1",
+                        "action": "drop",
+                        "reason": "the quote is wrong",
+                    }
+                ],
+            )
+        ),
+        [short, env, kill],
+    )
+    assert [f.id for f in kept] == ["L1-F1", "L2-F1", "L3-F1"]
+    assert result.drops == 1
+    assert result.proposals == (
+        ("L2-F1", "merge proposal: drop -- the quote is wrong"),
+    )
+    assert len(result.ignored) == 1
+    assert "shrink a citation" in result.ignored[0]
+    assert "second time" not in result.ignored[0]
+
+
+def test_a_cluster_whose_every_mention_was_already_named_is_ignored():
+    """A cluster reduced to nothing by the second-mention drops names
+    every id it lists as taken, so it merges fewer than two findings:
+    the cluster is ignored, and the note does not render the dropped
+    mentions as members it considered."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[
+                    {"ids": ["L1-F1", "L2-F1"], "reason": "one defect"},
+                    {"ids": ["L1-F1", "L1-F1"], "reason": "twice"},
+                ]
+            )
+        ),
+        [minted("L1-F1", "tracing"), minted("L2-F1", "naming")],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert result.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.ignored == (
+        "a cluster names L1-F1 a second time -- the second mention is ignored",
+        "a cluster names L1-F1 a second time -- the second mention is ignored",
+        (
+            "a cluster whose every mention was a second mention merges fewer "
+            "than two findings -- the cluster is ignored"
+        ),
+    )
 
 
 def test_an_empty_reply_applies_as_a_no_op():
