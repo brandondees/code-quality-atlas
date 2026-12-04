@@ -3889,6 +3889,82 @@ def test_a_concurrent_probe_thread_crash_is_raised_after_every_destroy():
     assert api.live_names() == ()
 
 
+def test_a_probe_start_failure_joins_the_started_sibling(monkeypatch):
+    """A `Thread.start()` that raises -- the machine out of threads, say
+    -- used to leave the already-started sibling running past the
+    wrapper's return: its Sprite outlived the probe call, and the
+    caller's bookkeeping moved on underneath it. The wrapper joins
+    whatever started before the start error propagates, so the started
+    sibling is joined and destroyed verified, and the error still
+    surfaces."""
+    real_start = threading.Thread.start
+    started_probes: list[threading.Thread] = []
+
+    def second_probe_start_refused(self):
+        if self.name.startswith("atlas-probe-"):
+            started_probes.append(self)
+            if len(started_probes) == 2:
+                raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", second_probe_start_refused)
+
+    class StartedSiblingStalls(FakeSprites):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.created: list[str] = []
+            self.release = threading.Event()
+            self.midrun = threading.Event()
+
+        def create(self, name):
+            self.created.append(name)
+            super().create(name)
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if name == self.created[0]:
+                self.midrun.set()
+                self.release.wait(_SYNC_WAIT_S)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    api = StartedSiblingStalls(rules=OK_RULES)
+    clock = FakeClock()
+    names = [runner_name(clock) for _ in range(3)]
+    result: list[object] = []
+
+    def call():
+        try:
+            probe_concurrently(
+                api, MemoryLedger(), TOOLS, names=names, deadline_s=2000.0,
+                clock=clock,
+            )  # fmt: skip
+            result.append("returned")
+        except BaseException as exc:  # noqa: BLE001 -- the pin asserts on it
+            result.append(exc)
+
+    worker = threading.Thread(target=call)
+    worker.start()
+    try:
+        assert api.midrun.wait(_SYNC_WAIT_S)
+        # The started sibling is still blocked mid-run. The wrapper must
+        # not come back -- not with an outcome, not with the start error
+        # -- while that runner is live; it is joining it.
+        gave_up = time.monotonic() + 0.2
+        while time.monotonic() < gave_up and not result:
+            time.sleep(0.01)
+        assert not result, (
+            f"the wrapper returned or raised while the started sibling was "
+            f"still running: {result}"
+        )
+    finally:
+        api.release.set()
+    worker.join(_SYNC_WAIT_S)
+    assert len(result) == 1
+    outcome = result[0]
+    assert isinstance(outcome, RuntimeError)
+    assert "can't start new thread" in str(outcome)
+    assert api.live_names() == ()
+
+
 def test_destroy_attempts_and_verification_are_recorded_when_delete_fails():
     api = FakeSprites(rules=OK_RULES, fail_on={"delete": BoundaryError("HTTP 500")})
     _, events = run_traced(api)
