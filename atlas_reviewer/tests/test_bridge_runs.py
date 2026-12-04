@@ -21,6 +21,7 @@ from types import MappingProxyType
 
 import pytest
 
+from atlas_reviewer.approval import ApprovalOutcome, RunApprovals
 from atlas_reviewer.bridge import (
     DEFAULT_LIMITS,
     EXEC_SLACK_S,
@@ -92,6 +93,7 @@ from atlas_reviewer.interpreter import TrustedPython
 from atlas_reviewer.local_runner import LocalSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.redact import Redactor
+from atlas_reviewer.repo_config import parse_run_proposals
 from atlas_reviewer.telemetry import Telemetry
 
 from .helpers import HEAD, OLD, FakeClock, ast_with_parse, source_tarball
@@ -2385,6 +2387,146 @@ def test_a_broken_collection_is_a_named_gap_not_a_run(tmp_path):
     assert result.status is Status.UNAVAILABLE
     assert "the test environment is broken" in result.error.text
     assert "No module named 'jwt'" in result.error.text
+    assert collected == []  # the refusal happens before any run script
+
+
+def test_a_broken_collection_does_not_stop_the_probe(tmp_path):
+    """The probe runs pytest on its own throwaway file only -- the root
+    collection error is never reached -- so a failed collection probe
+    does not refuse it: the probe runs, and whatever collection error
+    its own run hits is in its own output."""
+    runs = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        runs.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_probe", {"content": "def test_written_here():\n    assert True\n"}),),
+    )
+    assert result.status is Status.OK
+    assert runs  # the probe's run script went out despite the failed probe
+    assert "1 passed" in result.content.text
+
+
+def test_a_broken_collection_does_not_stop_a_selector_run(tmp_path):
+    """A `run_tests` call naming a selector runs pytest over that
+    selector, not over the copy's whole tree: the root collection error
+    is not on its path, and its own run reports any collection error it
+    does hit -- the same scope the probe gets."""
+    runs = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        runs.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_tests", {"path": "tests/test_thing.py::test_one"}),),
+    )
+    assert result.status is Status.OK
+    assert runs
+    assert any("tests/test_thing.py::test_one" in script for script in runs)
+
+
+def test_the_probe_reports_a_collection_error_in_its_own_output(tmp_path):
+    """A probe whose own run cannot collect (the probe file's imports,
+    or a conftest on its path) is not a broken-environment refusal: the
+    run's exit and output tail carry the error to the lens."""
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        return staged() + framed(
+            2, b"ERROR collecting test_atlas_probe_1.py - ModuleNotFoundError"
+        )
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_probe", {"content": "import jwt\n"}),),
+    )
+    assert result.status is Status.OK  # the tool worked; the run is the record
+    assert "ModuleNotFoundError" in result.content.text
+
+
+def test_a_broken_collection_still_refuses_mutate(tmp_path):
+    collected = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        collected.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("mutate", {"path": "calc.py", "line": 3, "operator": "negate-condition"}),),
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "the test environment is broken" in result.error.text
+    assert collected == []  # the refusal happens before any run script
+
+
+def test_a_broken_collection_still_refuses_a_declared_command(tmp_path):
+    """The declared-command shape (`run_tests` with `command`, S7/D88)
+    stays gated fail-closed: its argv is its proposal's own rather than
+    the pytest entry, so the collection probe's verdict cannot
+    characterize what it runs. A mutant that exempts the shape -- the
+    `argv is not None` branch of `_collects_the_root` flipped -- must
+    die here."""
+    collected = []
+    proposal = parse_run_proposals("review_test_commands: sh run.sh").proposals[0]
+
+    class Approved:
+        def request(self, _proposal, _deadline):
+            return ApprovalOutcome.APPROVED
+
+    approvals = RunApprovals(
+        {proposal.name: proposal},
+        Approved(),
+        FakeClock(),
+        lambda: 600.0,
+        lambda: True,
+    )
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        collected.append(script)
+        return staged() + framed(0, b"declared-command-marker")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_tests", {"command": "sh run.sh"}),),
+        approvals=approvals,
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "the test environment is broken" in result.error.text
     assert collected == []  # the refusal happens before any run script
 
 
