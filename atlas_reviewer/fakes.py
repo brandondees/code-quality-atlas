@@ -30,6 +30,7 @@ from atlas_reviewer.lens_loop import FinalReply, ModelTurn, TurnRequest, UserTex
 from atlas_reviewer.ports import BoundaryError, Json, NotFoundError, RefusedError
 from atlas_reviewer.runner import (
     DENY_ALL,
+    DETACHED_LONG_POLL_TAG,
     DETACHED_NOT_STARTED_TAG,
     DETACHED_RC_TAG,
     DETACHED_WAIT_TAG,
@@ -39,6 +40,7 @@ from atlas_reviewer.runner import (
     PROBE_TAG,
     START_MARKER,
 )
+from atlas_reviewer.sprite_hold import hold_call
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
 
 
@@ -177,6 +179,9 @@ class _Sprite:
     # A detached run per directory: the payload script it will run and
     # the polls that must pass before it answers done.
     detached: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # Live hold tasks per name, each counting down the execs it survives
+    # without a refresh (the freeze model's expiry stand-in).
+    holds: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -203,6 +208,18 @@ class FakeSprites:
     # socket probe with the socket present. False models an image whose
     # guests carry no socket, the runner's long-poll fallback's trigger.
     hold_socket_present: bool = True
+    # The freeze model (the 2026-12-04 setup stall): a detached command's
+    # background copy advances only while the Sprite is awake -- a long
+    # poll in flight or a live hold task -- because a Sprite pauses
+    # without activity and a quiet exec is not one. The default fake runs
+    # background work eagerly whatever else happens; this mode is the
+    # regression net the hold fix needs, and the old unheld detached
+    # shape fails against it.
+    freeze_when_idle: bool = False
+    # How many execs a hold lives without a refresh in freeze mode -- the
+    # fake's stand-in for the task's 5-minute expiry against the
+    # 60-second refresh cadence.
+    hold_ttl_execs: int = 40
     delete_takes_effect: bool = True
     # How many polls of a detached run pass before it answers done; the
     # default answers on the first poll.
@@ -302,45 +319,23 @@ class FakeSprites:
             if not sprite.destroyed.wait(_HANG_LIMIT_S):
                 raise BoundaryError("fake hang limit reached; nothing destroyed it")
             raise BoundaryError("exec connection closed")
-        resync = _RESYNC_RE.search(script)
-        resync_empty = _RESYNC_EMPTY_RE.search(script)
-        upload = _UPLOAD_RE.search(script)
-        received_check = _RECEIVED_RE.search(script)
-        read_back = _WC_READ_RE.search(script)
-        launch = DETACH_LAUNCH_RE.search(script)
-        poll = DETACH_POLL_RE.search(script)
-        if launch is not None:
-            # The launcher is guarded by its started-marker, modeled by
-            # the directory's presence: a re-sent launch never resets a
-            # run that is in flight or done.
-            directory = launch.group(1)
-            if directory not in sprite.detached:
-                payload = PAYLOAD_RE.search(script)
-                sprite.detached[directory] = (
-                    payload.group(1) if payload is not None else "",
-                    self.detached_polls,
-                )
-            stdout, code = "", 0
-        elif poll is not None:
-            state = sprite.detached.get(poll.group(1))
-            if state is None:
-                stdout, code = DETACHED_NOT_STARTED_TAG, 0
-            elif state[1] > 0:
-                sprite.detached[poll.group(1)] = (state[0], state[1] - 1)
-                stdout, code = DETACHED_WAIT_TAG, 0
-            else:
-                payload_out, payload_code = self._answer(state[0], b"")
-                stdout = f"{DETACHED_RC_TAG}{payload_code}\n{payload_out}"
-                code = 0
-        elif resync is not None:
+        if self.freeze_when_idle:
+            self._expire_holds(sprite)
+        hold = hold_call(script) if self.freeze_when_idle else None
+        detached = None if hold is not None else self._detached_answer(sprite, script)
+        if hold is not None:
+            stdout, code = self._hold_answer(sprite, hold)
+        elif detached is not None:
+            stdout, code = detached
+        elif (resync := _RESYNC_RE.search(script)) is not None:
             stdout, code = _resync_answer(
                 sprite, int(resync.group(1)), resync.group(2), resync.group(4), stdin
             )
-        elif resync_empty is not None:
+        elif (resync_empty := _RESYNC_EMPTY_RE.search(script)) is not None:
             stdout, code = _resync_empty_answer(sprite, resync_empty.group(1), stdin)
-        elif upload is not None:
+        elif (upload := _UPLOAD_RE.search(script)) is not None:
             stdout, code = _upload_answer(sprite, upload, stdin)
-        elif received_check is not None:
+        elif (received_check := _RECEIVED_RE.search(script)) is not None:
             # The settle gate's guarded read-back: the script maps an
             # absent file to zero itself, so the fake models the script.
             target = received_check.group(1)
@@ -348,7 +343,7 @@ class FakeSprites:
                 stdout, code = str(len(sprite.files[target])), 0
             else:
                 stdout, code = "0", 0
-        elif read_back is not None:
+        elif (read_back := _WC_READ_RE.search(script)) is not None:
             # A bare `wc -c <` of an absent path exits 1 with nothing on
             # stdout, the way the shell does.
             target = read_back.group(1)
@@ -360,6 +355,80 @@ class FakeSprites:
             stdout, code = self._answer(script, _fed(script, stdin))
         start = f"{START_MARKER}\n" if START_MARKER in script else ""
         return b"\x01" + f"{start}{stdout}\n{EXIT_MARKER}{code}\n".encode()
+
+    def _detached_answer(self, sprite: _Sprite, script: str) -> tuple[str, int] | None:
+        """The detached run's answers: the guarded launch -- it registers
+        the run its started-marker guards -- and the poll, which under
+        the freeze model advances the run only while the Sprite is awake,
+        a live hold or the long poll's own in-flight wait. None when the
+        script is neither a launch nor a poll."""
+        launch = DETACH_LAUNCH_RE.search(script)
+        if launch is not None:
+            # The launcher is guarded by its started-marker, modeled by
+            # the directory's presence: a re-sent launch never resets a
+            # run that is in flight or done.
+            directory = launch.group(1)
+            if directory not in sprite.detached:
+                payload = PAYLOAD_RE.search(script)
+                sprite.detached[directory] = (
+                    payload.group(1) if payload is not None else "",
+                    self.detached_polls,
+                )
+            return "", 0
+        poll = DETACH_POLL_RE.search(script)
+        if poll is None:
+            return None
+        state = sprite.detached.get(poll.group(1))
+        if state is None:
+            return DETACHED_NOT_STARTED_TAG, 0
+        if (
+            self.freeze_when_idle
+            and DETACHED_LONG_POLL_TAG not in script
+            and not sprite.holds
+        ):
+            # Frozen: the background copy gets no cycles -- the poll is
+            # quiet, no hold keeps the Sprite awake, and a long poll
+            # (whose own request is the activity) is not what ran. The
+            # poll answers WAIT forever, which is the stall.
+            return DETACHED_WAIT_TAG, 0
+        if state[1] > 0:
+            sprite.detached[poll.group(1)] = (state[0], state[1] - 1)
+            return DETACHED_WAIT_TAG, 0
+        payload_out, payload_code = self._answer(state[0], b"")
+        return f"{DETACHED_RC_TAG}{payload_code}\n{payload_out}", 0
+
+    def _expire_holds(self, sprite: _Sprite) -> None:
+        """One wake window per exec: every live hold spends one tick of
+        its life on this exec, and a hold whose ticks are gone has
+        expired -- the freeze model's stand-in for the task's 5-minute
+        expiry against the 60-second refresh cadence."""
+        expired = [name for name, left in sprite.holds.items() if left <= 1]
+        for name in expired:
+            del sprite.holds[name]
+        for name in sprite.holds:
+            sprite.holds[name] -= 1
+
+    def _hold_answer(self, sprite: _Sprite, call: tuple[str, str]) -> tuple[str, int]:
+        """The Tasks API behind a hold exec's guest script: a create
+        refuses a name that already exists, a refresh (the PUT) is an
+        upsert that resets the expiry, and a delete removes. A hold the
+        fake is told to fail (`hold_exit`) changes nothing -- the
+        runner's own fail-closed answer to it."""
+        method, name = call
+        if self.hold_exit != 0:
+            return "", self.hold_exit
+        if method == "POST":
+            if name in sprite.holds:
+                # A duplicate create is the API's 409: the guest script
+                # exits nonzero, which is the failure the runner fails
+                # closed on.
+                return "", 1
+            sprite.holds[name] = self.hold_ttl_execs
+        elif method == "PUT":
+            sprite.holds[name] = self.hold_ttl_execs
+        else:
+            sprite.holds.pop(name, None)
+        return "", 0
 
     def _answer(self, script: str, stdin: bytes) -> tuple[str, int]:
         if PROBE_TAG in script:

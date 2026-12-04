@@ -26,7 +26,14 @@ from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import parse_setup_commands, read_repo_config
-from atlas_reviewer.runner import EGRESS_SETTLE_ATTEMPTS, SetupSpec, run_session
+from atlas_reviewer.runner import (
+    DETACHED_LONG_POLL_GAP_S,
+    DETACHED_LONG_POLL_TAG,
+    EGRESS_SETTLE_ATTEMPTS,
+    SetupSpec,
+    run_session,
+)
+from atlas_reviewer.sprite_hold import hold_call
 
 from .helpers import HEAD, OLD, FakeClock, source_tarball
 from .test_bridge_runs import framed
@@ -229,7 +236,7 @@ def _scripts(api):
     return [argv[-1] for argv in api.argv_seen]
 
 
-def run_setup(api, spec, deadline_s=120.0):
+def run_setup(api, spec, deadline_s=120.0, clock=None):
     def body(session):
         session.exec("body", "true")
         return "done"
@@ -240,7 +247,7 @@ def run_setup(api, spec, deadline_s=120.0):
         body,
         name=NAME,
         deadline_s=deadline_s,
-        clock=FakeClock(),
+        clock=clock or FakeClock(),
         setup=spec,
     )
 
@@ -403,6 +410,74 @@ def test_a_hung_setup_command_ends_at_the_deadline_and_destroys():
     assert "deadline" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
+
+
+# ------------------------------------------------- the freeze model
+
+
+def test_a_frozen_sprite_s_setup_finishes_under_the_hold(monkeypatch):
+    """The regression net the setup stall needed: a Sprite whose
+    background work advances only while it is awake -- a live hold task,
+    or a long poll in flight -- finishes its setup under the runner's
+    per-exec hold. The wait here spans several hold refreshes and more
+    execs than an unrefreshed hold lives, so dropping the hold (the
+    launched-and-polled shape with nothing holding the Sprite) or
+    dropping the refresh each stalls this setup and fails the test."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+    api = FakeSprites(rules=DENY_EGRESS, freeze_when_idle=True, detached_polls=50)
+    report = run_setup(api, SetupSpec((SETUP_ECHO,)), deadline_s=2000.0, clock=clock)
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    # The completion rode the hold, not the fallback: the exec's hold was
+    # created, refreshed across the wait, and released.
+    methods = [
+        method
+        for c in api.calls
+        if c[0] == "exec"
+        for held in [hold_call(c[2])]
+        if held is not None and held[1].startswith("atlas-exec-")
+        for method in [held[0]]
+    ]
+    assert "POST" in methods and "PUT" in methods and "DELETE" in methods
+
+
+def test_a_frozen_sprite_s_setup_stalls_when_the_hold_is_never_refreshed(monkeypatch):
+    """The hold expires on its own schedule: a runner that never
+    refreshes it loses the hold mid-wait, the frozen Sprite's polls then
+    answer WAIT whatever they do, and the wait runs out the budget -- the
+    run fails closed, never completes on a Sprite nothing holds awake."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+    monkeypatch.setattr("atlas_reviewer.runner.REFRESH_S", 10.0**9)
+    api = FakeSprites(
+        rules=DENY_EGRESS, freeze_when_idle=True, hold_ttl_execs=10, detached_polls=15
+    )
+    report = run_setup(api, SetupSpec((SETUP_ECHO,)), deadline_s=2000.0, clock=clock)
+    assert report.status is RunnerStatus.FAILED
+    assert "never wrote its exit marker" in report.note
+
+
+def test_a_frozen_sprite_long_polls_when_no_socket_exists(monkeypatch):
+    """The fallback under the same freeze: where the guest carries no
+    Tasks socket no hold can exist, and the polls wait inside the guest
+    -- the in-flight request is the activity -- so the frozen background
+    copy advances all the same, with no hold exec anywhere and no gap
+    between the polls beyond the token one."""
+    waits: list[float] = []
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", waits.append)
+    api = FakeSprites(
+        rules=DENY_EGRESS,
+        freeze_when_idle=True,
+        hold_socket_present=False,
+        detached_polls=2,
+    )
+    report = run_setup(api, SetupSpec((SETUP_ECHO,)))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    scripts = _scripts(api)
+    polls = [s for s in scripts if "atlas-detach-poll" in s]
+    assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+    assert not any("atlas-task-hold" in s for s in scripts)
+    assert waits and all(w <= DETACHED_LONG_POLL_GAP_S for w in waits)
 
 
 # ------------------------------------------------------ the bridge pass
