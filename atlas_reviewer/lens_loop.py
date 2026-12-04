@@ -1016,8 +1016,11 @@ _PREFIX_READING = """\
 Apply the lens body below to the pull request, whole. The whole diff of the
 changed files this lens was given is already below, inside the fenced
 untrusted-data block labelled pull-request-diff: read every changed file's
-diff there. The tools remain for what that block does not hold: read_file
-reads a file at a revision, and diff_file pages a diff again. Read the head
+diff there. The tools reach the rest of the repository, at any revision
+this review stages, for whatever the lens body asks you to check beyond
+that block: read_file, grep and list_files read, search and list files;
+the history tools read the pull request's git history; and the run tools,
+when the review offers them, execute on the disposable copy. Read the head
 file with read_file before you cite it. A head read does not replace the
 diff. Report only what you read."""
 

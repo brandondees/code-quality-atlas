@@ -3865,8 +3865,10 @@ def first_turn(
     ranks: PathRanks | None = None,
 ) -> str:
     """The operator's subject, then fenced: any caller context, the diff
-    stat and the changed files in review order. No diff text: the lens
-    reads it through the tools. `only` narrows the list to a
+    stat and the changed files in review order. No diff text here: on the
+    paged path the lens reads the diff through the tools, and on the
+    shared-prefix path the diff travels in the prefix's fenced block.
+    `only` narrows the list to a
     continuation's files. `ranks` is the reviewed repo's path-ranking
     config (S5, D81 Q6) read from the merge-base tree: when it carries a
     setting, the listing follows `rank_files` -- ordering only, never
