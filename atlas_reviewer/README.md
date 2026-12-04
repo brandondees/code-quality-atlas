@@ -1089,8 +1089,10 @@ or a bundle whose head is not the pull request's degrades to the named
 no-history gap -- the run completes and every other tool is untouched,
 never a partial history or a failed run. Because executed code can
 rewrite the staged repository, a re-stage (what every call after a run
-tool does) re-uploads and re-fetches the controller-held bundle; a
-re-fetch that fails there marks the history lost, and the history tools
+tool does) fetches the controller-held bundle's ref again; the keeper
+copy of the bundle the staging left behind -- digest-checked against
+the controller's own before use -- is the cheap source, and a fetch
+that fails there marks the history lost, and the history tools
 report the gap naming the failed re-fetch.
 
 Every history tool is read-only — log, show and blame write nothing —
@@ -2745,8 +2747,11 @@ a `Bridge` to the caller.
     quote-gate protections as the diff trio.
   - **The re-stage from the controller-held tarballs** (below) closes
     every *timestamped* tamper: the repository, `trees`, the scratch and
-    the staging indexes are removed and rebuilt from freshly re-uploaded,
-    digest-checked tarballs, and the staged commits are deterministic, so
+    the staging indexes are removed and rebuilt from digest-checked
+    tarballs -- the keeper copies the staging left in the guest when
+    they verify against the digests of the bytes the controller holds,
+    a fresh re-upload of those bytes when they do not -- and the staged
+    commits are deterministic, so
     the recorded BASE/HEAD ids must come back exactly; a recorded
     mutation re-applies deterministically and the re-created mutant id is
     checked against the record.
@@ -2793,8 +2798,10 @@ a `Bridge` to the caller.
   proof -- the standing caveat `runner.parse_exit` records -- and here
   PR code runs, so a PR can shape its own test results; a forged verdict
   changes only what a lens may claim, and the finding still needs a
-  verified quote. The re-stage's cost -- an upload-and-rebuild per
-  execution and per post-execution runner read, plus a sweep -- is
+  verified quote. The re-stage's cost -- a digest-checked rebuild per
+  execution and per post-execution runner read (the tarballs and the
+  bundle ride the keeper the first staging left, re-uploaded only when a
+  copy fails its digest check), plus a sweep -- is
   bounded by the exec budget and the existing caps. The interpreter is
   resolved before any PR content is unpacked; none means the tools
   answer `unavailable`. The caps count what ran: a refused call --

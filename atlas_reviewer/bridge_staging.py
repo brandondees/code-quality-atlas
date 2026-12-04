@@ -464,6 +464,25 @@ HISTORY_BUNDLE_MAX_BYTES = 6 * HISTORY_CHUNK_BYTES
 HISTORY_BUNDLE_FILE = "history.bundle"
 HISTORY_REF = "refs/heads/atlas-history"
 HISTORY_FETCHED_REF = "refs/atlas-history/head"
+# The restage's keeper (issue #1010): the staging moves each uploaded
+# tarball and the fetched bundle into this directory under the staged
+# root -- out of the paths a rebuild removes -- so a re-stage can
+# rebuild from them instead of re-uploading the bytes the controller
+# already holds. Executed code can write here too, it being the same
+# user, so every reuse is gated on a digest check against the
+# controller's own copy, run inside the rebuild itself; a copy that
+# fails the check is reported stale and the controller re-uploads.
+KEEPER_DIR = "keeper"
+# The re-stage's verdict when its source copies fail that digest gate:
+# the exec stops before anything is removed, so the runner's state is
+# exactly what the caller left, and the controller answers with a fresh
+# upload of the bytes it holds.
+RESTAGE_STALE_TAG = "atlas-restage:stale"
+# The keeper re-fetch's verdict when the keeper's bundle copy is absent
+# or fails its digest check: the caller re-uploads the bundle it holds
+# and fetches from that instead. A fetch that fails on digest-verified
+# bytes is not retried -- the re-upload would send the same bytes.
+HISTORY_STALE_TAG = "atlas-history:stale"
 
 
 def upload_history_bundle(session: Session, bundle: bytes, root: str) -> None:
@@ -488,41 +507,109 @@ def upload_history_bundle(session: Session, bundle: bytes, root: str) -> None:
         )
 
 
-def history_fetch_script(root: str, git: str, base: str, head: str) -> str:
+def history_fetch_script(
+    root: str,
+    git: str,
+    base: str,
+    head: str,
+    source: str = ".",
+    digest: str | None = None,
+) -> str:
     """One staging exec (D80's git-history update): concatenate the
     bundle's parts, fetch its ref into the staged repository, and verify
     the fetched head is the pull request's own. The verdict is one
     `atlas-history` tag line; a fetch that fails is a staging failure
-    named like the others, and the parts and the bundle file are removed
-    whatever happened."""
+    named like the others. The parts are removed whatever happened, and
+    the concatenated bundle moves into the keeper (issue #1010) whatever
+    the verdict, so a re-stage can fetch from it instead of the
+    controller re-uploading the same bytes. A `source` past the root
+    names a keeper reuse: the bundle is not concatenated from parts but
+    fetched from the keeper's copy, after a digest check against the
+    controller's own -- a copy that fails the check (or is absent) is
+    the `stale` verdict, and the caller re-uploads. The `digest` is
+    passed whenever the caller holds the bundle's bytes to check
+    against."""
     quoted_root = shlex.quote(root)
-    quoted_file = shlex.quote(f"{root}/{HISTORY_BUNDLE_FILE}")
+    kept = source != "."
+    bundle = (
+        f"{root}/{source}/{HISTORY_BUNDLE_FILE}"
+        if kept
+        else f"{root}/{HISTORY_BUNDLE_FILE}"
+    )
+    quoted_bundle = shlex.quote(bundle)
     # The control structures join with newlines: a `; `-joined `then;` or
     # `else;` is a shell syntax error, and the exec would answer nothing.
+    fetch_block = (
+        (
+            f"if {quote(git)} --git-dir=repo.git fetch -q {quoted_bundle} "
+            f"{HISTORY_REF}:refs/atlas-history/head; then"
+        ),
+        (
+            f"  got=$({quote(git)} --git-dir=repo.git rev-parse "
+            "refs/atlas-history/head^{commit})"
+        ),
+        f'  if [ "$got" = {quote(head)} ]; then',
+        '    echo "atlas-history:ok"',
+        "  else",
+        '    echo "atlas-history:wrong-head:$got"',
+        "  fi",
+        "else",
+        '  echo "atlas-history:fetch-failed"',
+        "fi",
+    )
+    if kept:
+        # A keeper reuse without a digest to check against cannot verify
+        # the copy it would fetch from: stale, unconditionally -- the
+        # caller re-uploads the bytes it holds.
+        if digest is None:
+            return "\n".join(
+                (
+                    f"cd {quoted_root}",
+                    f'echo "{HISTORY_STALE_TAG}"',
+                )
+            )
+        verified = (
+            f"if [ -e {quoted_bundle} ] && printf '%s  %s\\n' {quote(digest)} "
+            f"{quoted_bundle} | sha256sum -c - >/dev/null 2>&1; then"
+        )
+        return "\n".join(
+            (
+                f"cd {quoted_root}",
+                verified,
+                *fetch_block,
+                "else",
+                f'  echo "{HISTORY_STALE_TAG}"',
+                "fi",
+            )
+        )
+    quoted_parts = shlex.quote(f"{root}/{HISTORY_BUNDLE_FILE}") + ".part*"
+    keeper_bundle = shlex.quote(f"{root}/{KEEPER_DIR}/{HISTORY_BUNDLE_FILE}")
     return "\n".join(
         (
             f"cd {quoted_root}",
-            f"cat {quoted_file}.part* > {quoted_file} 2>/dev/null",
-            "rm -f " + quoted_file + ".part*",
+            f"cat {quoted_parts} > {quoted_bundle} 2>/dev/null",
+            "rm -f " + quoted_parts,
+            *fetch_block,
             (
-                f"if {quote(git)} --git-dir=repo.git fetch -q {quoted_file} "
-                f"{HISTORY_REF}:refs/atlas-history/head; then"
+                f"mkdir -p {quoted_root}/{KEEPER_DIR} && "
+                f"mv -f {quoted_bundle} {keeper_bundle}"
             ),
-            (
-                f"  got=$({quote(git)} --git-dir=repo.git rev-parse "
-                "refs/atlas-history/head^{commit})"
-            ),
-            f'  if [ "$got" = {quote(head)} ]; then',
-            '    echo "atlas-history:ok"',
-            "  else",
-            '    echo "atlas-history:wrong-head:$got"',
-            "  fi",
-            "else",
-            '  echo "atlas-history:fetch-failed"',
-            "fi",
-            f"rm -f {quoted_file}",
         )
     )
+
+
+def history_fetch_stale(text: str) -> bool:
+    """Whether a keeper re-fetch reported the keeper's bundle copy not
+    reusable: the caller re-uploads the bundle it holds and fetches from
+    that instead."""
+    return HISTORY_STALE_TAG in text
+
+
+def restage_stale(text: str) -> bool:
+    """Whether the re-stage's digest gate reported its source copies not
+    reusable: the runner's state is untouched, and the caller answers
+    with a fresh upload of the bytes it holds."""
+    return RESTAGE_STALE_TAG in text
 
 
 def parse_history(code: int | None, text: str, head: str) -> bool:
@@ -742,12 +829,35 @@ def _git_cmd(git: str, root: str) -> str:
     return " ".join((quote(git), f"--git-dir={quote(root)}/repo.git", *GIT_OPTIONS))
 
 
+def digest_checks(
+    revs: Sequence[Rev],
+    digests: Mapping[Rev, str] | None,
+    source: str = ".",
+) -> list[str]:
+    """The `sha256sum -c` lines verifying each tree tarball against the
+    digest of the bytes the controller holds, with the tarball's path
+    relative to the staged root: `source` names the directory the
+    tarballs sit in, the root itself for a fresh upload and the keeper
+    for a reuse."""
+    if not digests:
+        return []
+    return [
+        (
+            f"printf '%s  %s\\n' {quote(digests[rev])} "
+            f"{quote(f'{source}/{rev.value.lower()}.tar.gz')} | sha256sum -c -"
+        )
+        for rev in revs
+        if rev in digests
+    ]
+
+
 def stage_script(
     root: str,
     git: str,
     revs: Sequence[Rev],
     unpack: UnpackLimits = DEFAULT_UNPACK,
     digests: Mapping[Rev, str] | None = None,
+    source: str = ".",
 ) -> str:
     """One exec: extract each uploaded tarball within `unpack`
     (`guest_unpack`), commit its tree into a fresh bare repository, print
@@ -757,31 +867,48 @@ def stage_script(
     code from an earlier call could have rewritten the uploaded file in
     the upload-to-verify window), each tarball is verified against its
     digest before anything is extracted, and a mismatch stops the
-    staging."""
+    staging. `source` names the directory the tarballs sit in, relative
+    to the root: the root itself for a fresh upload, the keeper (issue
+    #1010) for a re-stage reusing the copies a previous staging or
+    re-upload left there."""
     g = _git_cmd(git, root)
-    checks = [
-        (
-            f"printf '%s  {rev.value.lower()}.tar.gz\\n' {quote(digests[rev])} "
-            "| sha256sum -c -"
-        )
-        for rev in revs
-        if digests and rev in digests
-    ]
+    checks = digest_checks(revs, digests, source)
     steps = [
         f"cd {quote(root)}",
         f"export {' '.join(GIT_ENV)} {' '.join(_IDENTITY)}",
         *checks,
         f"{g} init -q --bare {quote(root)}/repo.git",
         f"printf '%s\\n' {quote(ATTRIBUTES)} > repo.git/info/attributes",
-        *(step for rev in revs for step in _commit_steps(root, g, rev, unpack)),
+        *(
+            step
+            for rev in revs
+            for step in _commit_steps(root, g, rev, unpack, source, keep=source == ".")
+        ),
     ]
     return f"( set -e; {'; '.join(steps)} )"
 
 
-def _commit_steps(root: str, g: str, rev: Rev, unpack: UnpackLimits) -> tuple[str, ...]:
+def _commit_steps(
+    root: str,
+    g: str,
+    rev: Rev,
+    unpack: UnpackLimits,
+    source: str = ".",
+    keep: bool = True,
+) -> tuple[str, ...]:
     name = rev.value.lower()
     tree = f"{quote(root)}/trees/{name}"
     index = f"GIT_INDEX_FILE={quote(root)}/index-{name}"
+    archive = f"{source}/{name}.tar.gz"
+    # A fresh upload's tarball moves into the keeper once it is unpacked
+    # (issue #1010): the bytes survive the rebuild that follows -- the
+    # re-stage's `rm -rf` never names the keeper -- digest-verified on
+    # every reuse. A tarball that already sits in the keeper stays there.
+    keeper = (
+        f"mkdir -p {quote(root)}/{KEEPER_DIR} && "
+        f"mv -f {quote(archive)} {quote(root)}/{KEEPER_DIR}/{name}.tar.gz"
+    )
+    keeper_step = (keeper,) if keep else ()
     parent = ' -p "$c_base"' if rev is Rev.HEAD else ""
     # The head commit becomes the bare repository's HEAD and its tree the
     # repository's index: the copies are work trees of this repository
@@ -801,12 +928,12 @@ def _commit_steps(root: str, g: str, rev: Rev, unpack: UnpackLimits) -> tuple[st
     )
     return (
         unpack_script(
-            f"{name}.tar.gz",
+            archive,
             f"{root}/trees/{name}",
             "--strip-components=1 --no-same-owner --no-same-permissions",
             unpack,
         ),
-        f"rm -f {name}.tar.gz",
+        *keeper_step,
         f"(cd {tree} && {index} {g} --work-tree=. add -A -f .)",
         f"t=$({index} {g} write-tree)",
         f'c_{name}=$({g} commit-tree "$t"{parent} -m {name})',
