@@ -3,6 +3,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -18,7 +19,7 @@ from atlas_reviewer import cli
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.fakes import FakeSprites
+from atlas_reviewer.fakes import ExecRule, FakeSprites
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.interpreter import PYENV_VERSIONS, PYTHON_TAG
 from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs
@@ -31,6 +32,7 @@ from atlas_reviewer.runner import (
 )
 
 from .helpers import FIXTURE, HEAD, SOURCE_TARBALL, FakeClock, fake_token
+from .test_setup_phase import DENY_EGRESS
 
 EVENT = str(FIXTURE / "event.json")
 
@@ -1043,6 +1045,214 @@ def test_probe_runner_exits_nonzero_when_the_runner_fails(tmp_path):
     )  # fmt: skip
     assert code == cli.EXIT_BOUNDARY
     assert "status: failed" in out.getvalue()
+
+
+# --- the setup-timing sequence -----------------------------------------------
+
+
+SETUP_SPEC_TEXT = (
+    "# policy\n"
+    "\n"
+    "review_setup_commands: {python} -m pip install --no-user -r requirements.txt\n"
+    "review_setup_files: requirements.txt\n"
+)
+
+
+def setup_spec_dir(tmp_path):
+    (tmp_path / "REVIEW.md").write_text(SETUP_SPEC_TEXT)
+    (tmp_path / "requirements.txt").write_text("pytest\n")
+    return tmp_path / "REVIEW.md"
+
+
+def test_probe_runner_setup_timing_times_the_declared_setup(tmp_path):
+    """The setup-timing probe runs the repo's declared setup through the
+    same `run_session` path a review takes -- the spec parsed from the
+    local checkout's REVIEW.md, the declared setup file uploaded into
+    the setup directory, the command run detached under its hold -- and
+    reports each command's wait, polls and exit beside the usual runner
+    report, then destroys the runner."""
+    review_md = setup_spec_dir(tmp_path)
+    api = FakeSprites(rules=(ExecRule("pip install", "", 0),))
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md)],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_OK, out.getvalue()
+    text = out.getvalue()
+    assert "status: completed" in text
+    assert "cleanup: destroyed (verified absent)" in text
+    m = re.search(
+        r"^setup command 1: exit 0, waited (\d+\.\d)s over \d+ polls$",
+        text,
+        re.MULTILINE,
+    )
+    assert m is not None, text
+    assert float(m.group(1)) <= 120.0
+    assert api.live_names() == ()
+
+
+def test_probe_runner_setup_timing_runs_the_review_setup_path(tmp_path):
+    """The probe's point is the real path: the runner the setup-timing
+    sequence drives provisions deny-all, runs the setup phase with
+    egress still allowed, then flips to deny-all and proves the flip --
+    the same provision order a review's setup phase takes, because the
+    probe calls `run_session` with a `SetupSpec` rather than execing the
+    commands itself. A probe that shortcut the setup into a bare exec
+    would miss a missing hold and a flip that raced."""
+    review_md = setup_spec_dir(tmp_path)
+    api = FakeSprites(rules=(ExecRule("pip install", "", 0),) + DENY_EGRESS)
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--concurrency", "1"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_OK, out.getvalue()
+    # The setup execs ran while egress was still allowed, and every exec
+    # after the phase ran under the verified deny-all flip.
+    denied = api.policy_deny_at_exec
+    flip = denied.index(True)
+    assert flip >= 1
+    assert denied[:flip] == [False] * flip
+    assert denied[flip:] == [True] * (len(denied) - flip)
+
+
+def test_probe_runner_setup_timing_exits_3_when_a_frozen_setup_stalls(
+    tmp_path, monkeypatch
+):
+    """The stall the probe exists to catch, pinned at the CLI: a Sprite
+    whose background work advances only while something holds it awake,
+    driven by a runner whose hold is never refreshed, waits out the
+    detached budget and fails the run -- and the probe exits 3, destroys
+    the runner, and says so in its report. The freeze model is #1008's;
+    the setup the probe times is the setup the fix covers."""
+    review_md = setup_spec_dir(tmp_path)
+    clock = FakeClock()
+    monkeypatch.setattr(cli, "SystemClock", lambda: clock)
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(10))
+    monkeypatch.setattr("atlas_reviewer.runner.REFRESH_S", 10.0**9)
+    api = FakeSprites(
+        rules=DENY_EGRESS, freeze_when_idle=True, hold_ttl_execs=10, detached_polls=15
+    )
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--deadline-seconds", "2000"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_BOUNDARY
+    text = out.getvalue()
+    assert "status: failed" in text
+    assert "never wrote its exit marker" in text
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+
+
+def test_probe_runner_setup_timing_exits_3_over_the_ceiling(tmp_path, monkeypatch):
+    """A setup that completes but waits past the documented ceiling fails
+    the probe too: the bound is the deploy gate's whole point, and a
+    slow-but-finished install must not read as a pass."""
+    review_md = setup_spec_dir(tmp_path)
+    clock = FakeClock()
+    monkeypatch.setattr(cli, "SystemClock", lambda: clock)
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(200))
+    api = FakeSprites(
+        rules=(ExecRule("pip install", "", 0),) + DENY_EGRESS,
+        detached_polls=1,
+    )
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--deadline-seconds", "2000"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_BOUNDARY
+    text = out.getvalue()
+    assert "status: completed" in text
+    assert (
+        re.search(
+            r"^setup command 1: exit 0, waited 200\.0s over 1 poll"
+            r" -- over the 120s ceiling$",
+            text,
+            re.MULTILINE,
+        )
+        is not None
+    ), text
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+
+
+def test_probe_runner_setup_timing_scrubs_the_setup_output(tmp_path):
+    """A setup command that fails quoting a credential hands that text to
+    the run's note, and the note reaches the report: it is scrubbed the
+    same way every other probe report is, and the events file carries
+    the same redaction."""
+    review_md = setup_spec_dir(tmp_path)
+    token = APP_ENV[cli.ENV_SPRITES_TOKEN]
+    api = FakeSprites(rules=(ExecRule("pip install", f"installed {token}", 1),))
+    events = tmp_path / "e.jsonl"
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--events", str(events)],
+        env=APP_ENV, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_BOUNDARY
+    assert "setup command 1 failed" in out.getvalue()
+    for leaked in (out.getvalue(), events.read_text()):
+        assert token not in leaked
+        assert "[REDACTED:" in leaked
+
+
+@pytest.mark.parametrize(
+    "review_md_text, message",
+    [
+        ("# policy only\n", "declares no usable setup commands"),
+        (
+            "review_setup_commands: make deps\nreview_setup_files: absent.txt\n",
+            "cannot read setup file absent.txt",
+        ),
+    ],
+)
+def test_probe_runner_setup_timing_needs_a_usable_spec(
+    tmp_path, review_md_text, message
+):
+    review_md = tmp_path / "REVIEW.md"
+    review_md.write_text(review_md_text)
+    api = FakeSprites()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md)],
+        env={}, out=out, err=err, sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert message in err.getvalue()
+    assert api.live_names() == ()
+
+
+def test_the_setup_timing_ceiling_must_be_positive_and_finite(tmp_path, capsys):
+    with pytest.raises(SystemExit) as info:
+        cli.main(
+            ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+             "setup-timing", "--setup-ceiling-seconds", "0"],
+            env={}, out=io.StringIO(), err=io.StringIO(),
+        )  # fmt: skip
+    assert info.value.code == 2
+    assert "positive number of seconds" in capsys.readouterr().err
+
+
+def test_the_setup_timing_sequence_is_a_probe_sequence_choice():
+    args = cli.build_parser().parse_args(["probe-runner", "--sequence", "setup-timing"])
+    assert args.sequence == "setup-timing"
+    assert args.setup_ceiling_seconds == cli.SETUP_TIMING_CEILING_S
+    assert args.setup_review_md == "REVIEW.md"
 
 
 def test_sweep_destroys_ledgered_runners(tmp_path):

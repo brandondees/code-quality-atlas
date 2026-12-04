@@ -235,6 +235,7 @@ from atlas_reviewer.runner import (
     probe_concurrently,
     probe_runner,
     run_disposable,
+    run_session,
     runner_name,
     sweep,
 )
@@ -256,7 +257,7 @@ from atlas_reviewer.snapshot import (
 )
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
-from atlas_reviewer.telemetry import ERROR, JsonlSink, Telemetry
+from atlas_reviewer.telemetry import ERROR, OK, Event, JsonlSink, Telemetry
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
     ENV_TENANT_MODEL,
@@ -2178,6 +2179,183 @@ def _read_tarball(path: Path) -> bytes:
         raise UsageError(f"cannot read tarball {path}: {exc}") from exc
 
 
+SETUP_TIMING_CEILING_S = 120.0
+# The body a setup-timing probe runs after the setup phase: the probe
+# times the setup alone, so the body does nothing a review would
+# recognize.
+SETUP_TIMING_NOTE = "setup timed; the review body did not run"
+
+
+@dataclass(frozen=True)
+class _SetupWait:
+    """One setup command's detached-wait record, read back from the
+    runner's telemetry: the wait the launch-to-exit-marker poll loop
+    measured, the polls it took, and the command's exit status."""
+
+    command: int
+    waited_s: float
+    polls: int
+    exit_status: int | None
+
+
+_SETUP_WAIT_STEP = re.compile(r"setup command (\d+) \(detached\)")
+
+
+def _setup_waits(events: Sequence[Event]) -> tuple[_SetupWait, ...]:
+    """The detached-wait record each completed setup command left in its
+    runner's telemetry. A command still waiting when the run failed left
+    none: the report's status and note carry that failure, and the
+    usable check requires a record for every command the spec declared,
+    so the probe cannot pass on a setup whose wait was never measured."""
+    waits: list[_SetupWait] = []
+    for event in events:
+        match = (
+            _SETUP_WAIT_STEP.fullmatch(event.step) if event.phase == "exec" else None
+        )
+        if match is None:
+            continue
+        waited = event.fields.get("waited_s")
+        polls = event.fields.get("polls")
+        exit_status = event.fields.get("exit_status")
+        waits.append(
+            _SetupWait(
+                int(match[1]),
+                float(waited) if isinstance(waited, (int, float)) else 0.0,
+                polls if isinstance(polls, int) and not isinstance(polls, bool) else 0,
+                exit_status
+                if isinstance(exit_status, int) and not isinstance(exit_status, bool)
+                else None,
+            )
+        )
+    return tuple(sorted(waits, key=lambda wait: wait.command))
+
+
+def _local_setup_spec(args: argparse.Namespace) -> SetupSpec:
+    """The local checkout's setup spec: the `REVIEW.md` the probe is
+    pointed at (`--setup-review-md`, default the working directory's),
+    parsed the same way the service parses the default branch's, and the
+    files its review_setup_files: line names read from beside it. No
+    GitHub App and no tarball: the probe times what this checkout
+    declares, the same text a deploy's reviews will read off the default
+    branch once it lands."""
+    path = Path(args.setup_review_md)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise UsageError(f"cannot read setup spec {path}: {exc}") from exc
+    read = parse_setup_commands(text)
+    if not read.commands:
+        note = f"; {read.notes[0]}" if read.notes else ""
+        raise UsageError(f"{path} declares no usable setup commands{note}")
+    files: dict[str, bytes] = {}
+    for name in read.files:
+        try:
+            files[name] = (path.parent / name).read_bytes()
+        except OSError as exc:
+            raise UsageError(
+                f"cannot read setup file {name} ({path.parent / name}): {exc}"
+            ) from exc
+    return SetupSpec(read.commands, files)
+
+
+def _probe_setup_timing(
+    args: argparse.Namespace, run: _Run, out: TextIO, telemetry: Telemetry
+) -> bool:
+    """The repo's declared setup phase, timed on a fresh disposable
+    runner (slice 3 of the post-#966 plan, the operator's one-off
+    stand-in made a command): the spec comes from the local checkout's
+    `REVIEW.md` -- no GitHub App and no tarball -- and the setup runs
+    through the same `run_session` path a review takes, deny-all flip
+    and egress proof included, under a trivial body and no model call.
+    A runner that did not complete, a command that did not exit 0, or a
+    wait over `--setup-ceiling-seconds` fails the probe, the same
+    exit-3 contract the other sequences report under."""
+    spec = _local_setup_spec(args)
+    clock: Clock = SystemClock()
+    ledger = FileLedger(_state_dir(args, run.env) / "runners.ledger")
+    name = runner_name(clock)
+    _, report, waits = _setup_timing_runner(
+        args, run, telemetry, spec, ledger, clock, name
+    )
+    _write_setup_timing(out, report, waits, args.setup_ceiling_seconds, None)
+    ok = _setup_timing_usable(
+        report, waits, len(spec.commands), args.setup_ceiling_seconds
+    )
+    telemetry.record(
+        "setup-timing",
+        f"runner {name}",
+        {
+            "runner": name,
+            "status": report.status.value,
+            "commands_timed": len(waits),
+            "waited_s": max((w.waited_s for w in waits), default=0.0),
+            "polls": sum(w.polls for w in waits),
+        },
+        status=OK if ok else ERROR,
+    )  # fmt: skip
+    return ok
+
+
+def _setup_timing_runner(
+    args: argparse.Namespace,
+    run: _Run,
+    telemetry: Telemetry,
+    spec: SetupSpec,
+    ledger: FileLedger,
+    clock: Clock,
+    name: str,
+) -> tuple[str, RunnerReport, tuple[_SetupWait, ...]]:
+    """One fresh disposable runner through the review's own setup path:
+    `run_session` with the parsed spec and a trivial body. Its own
+    telemetry carries the extraction -- it writes to the probe's shared
+    sink, the runners' events interleaving in the order they happened,
+    as the protocol probe's shared telemetry does."""
+    child = Telemetry(clock, telemetry.sink, scrub=telemetry.scrub)
+    report = run_session(
+        args.sprites_factory(run.env),
+        ledger,
+        lambda _session: SETUP_TIMING_NOTE,
+        name=name,
+        deadline_s=args.deadline_seconds,
+        clock=clock,
+        telemetry=child,
+        setup=spec,
+    )
+    return name, report, _setup_waits(child.events)
+
+
+def _write_setup_timing(
+    out: TextIO,
+    report: RunnerReport,
+    waits: tuple[_SetupWait, ...],
+    ceiling: float,
+    header: str | None,
+) -> None:
+    if header is not None:
+        out.write(f"== {header} ==\n")
+    _write_report(report, out)
+    for wait in waits:
+        over = f" -- over the {ceiling:g}s ceiling" if wait.waited_s > ceiling else ""
+        out.write(
+            f"setup command {wait.command}: exit {wait.exit_status}, "
+            f"waited {wait.waited_s:.1f}s over {wait.polls} "
+            f"poll{'s' if wait.polls != 1 else ''}{over}\n"
+        )
+
+
+def _setup_timing_usable(
+    report: RunnerReport,
+    waits: tuple[_SetupWait, ...],
+    commands: int,
+    ceiling: float,
+) -> bool:
+    return (
+        report.status is RunnerStatus.COMPLETED
+        and len(waits) == commands
+        and all(wait.exit_status == 0 and wait.waited_s <= ceiling for wait in waits)
+    )
+
+
 def _write_report(r: RunnerReport, out: TextIO) -> None:
     out.write(f"runner: {r.runner_name}\nstatus: {r.status.value}\n")
     out.write(f"cleanup: {r.cleanup.value}\nnote: {r.note}\n")
@@ -2196,7 +2374,11 @@ def _tool_report(result: ToolResult, redactor: Redactor) -> str:
 _PROBE_SEQUENCES: dict[
     str,
     Callable[[argparse.Namespace, _Run, TextIO, Telemetry], bool],
-] = {"protocol": _probe_protocol, "review": _probe_review_sequence}
+] = {
+    "protocol": _probe_protocol,
+    "review": _probe_review_sequence,
+    "setup-timing": _probe_setup_timing,
+}
 
 
 def _add_agentic_review_args(p: argparse.ArgumentParser) -> None:
@@ -2467,7 +2649,10 @@ def build_parser() -> argparse.ArgumentParser:
     parity.set_defaults(handler=_cmd_eval_parity)
     probe = sub.add_parser(
         "probe-runner",
-        help="live Sprites check without a model: protocol, or the review's exec sequence",
+        help=(
+            "live Sprites check without a model: the protocol, the review's "
+            "exec sequence, or the setup phase timed"
+        ),
     )
     probe.add_argument(
         "--deadline-seconds",
@@ -2494,7 +2679,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=tuple(_PROBE_SEQUENCES),
         default="protocol",
         help="protocol: tool check, framing, 3 MiB stdin; review: tool check, "
-        "upload, unpack and tools, exactly as a review runs them",
+        "upload, unpack and tools, exactly as a review runs them; "
+        "setup-timing: the repo's declared setup phase, timed on a fresh "
+        "runner",
     )
     probe.add_argument("--tarball", help="--sequence review: a local .tar.gz checkout")
     probe.add_argument(
@@ -2506,6 +2693,23 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("trivial", "review"),
         default="trivial",
         help="--sequence review: a trivial file count, or the review's default tools",
+    )
+    probe.add_argument(
+        "--setup-review-md",
+        default="REVIEW.md",
+        help=(
+            "--sequence setup-timing: the local REVIEW.md carrying the "
+            "repo's setup spec (default: REVIEW.md in the current directory)"
+        ),
+    )
+    probe.add_argument(
+        "--setup-ceiling-seconds",
+        type=_positive_seconds,
+        default=SETUP_TIMING_CEILING_S,
+        help=(
+            "--sequence setup-timing: a setup command's wait over this "
+            f"fails the probe (default {SETUP_TIMING_CEILING_S:g})"
+        ),
     )
     _events_arg(probe)
     _first_frame_arg(probe)
