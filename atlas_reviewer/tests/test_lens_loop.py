@@ -834,6 +834,99 @@ def test_the_unread_nudge_is_sent_once(tmp_path):
     assert outcome.nudges == ("unread-files",)
 
 
+def test_a_zero_call_final_reply_is_nudged_once_after_the_unread_list(tmp_path):
+    """D<PID>: a final reply from an attempt that has placed no tool call
+    at all does not stand on its first delivery -- one turn asks the lens
+    to trace with a tool or say why none applies, and the next final
+    reply is judged as usual. On the paged path a call-less first reply
+    always leaves files unread, so the unread list goes back first (its
+    ask is tool work too) and this nudge reaches the next judged reply,
+    still call-less."""
+    outcome, model, _ = attempt(
+        tmp_path, [final(), final(), READ_ALL, final(finding())]
+    )
+    assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ("unread-files", "zero-call")
+    assert outcome.turns == 4
+    unread_nudge = model.requests[1].messages[-1]
+    assert isinstance(unread_nudge, UserText)
+    assert "unread-files" in unread_nudge.text
+    zero_call_nudge = model.requests[2].messages[-1]
+    assert isinstance(zero_call_nudge, UserText)
+    assert "You made no tool call" in zero_call_nudge.text
+    assert "trace each changed function's consumers" in zero_call_nudge.text
+    # The nudged lens answered with the reads the nudge asked for, then
+    # attested clean: the record shows the work.
+    assert [t.tool for t in outcome.tools] == ["diff_file", "diff_file"]
+
+
+def test_an_attempt_that_placed_a_tool_call_gets_no_zero_call_nudge(tmp_path):
+    """D<PID>: the nudge is for a reply with no tool call behind the
+    whole attempt -- one read before the reply is enough to stand."""
+    outcome, model, _ = attempt(tmp_path, [READ_ALL, final()])
+    assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ()
+    assert len(model.requests) == 2
+
+
+def test_the_nudged_reply_is_judged_normally_even_if_still_call_less(tmp_path):
+    """D<PID>: after the one nudge the next final reply is judged by the
+    existing rules -- here it attests with a finding and still no tool
+    call, and the attempt is clean on the shared-prefix path."""
+    outcome, model, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([final(), final(finding())]),
+    )
+    assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ("zero-call",)
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert len(model.requests) == 2
+
+
+def test_a_zero_call_reply_keeps_its_findings_when_the_stop_lands_first(tmp_path):
+    """D<PID>: the zero-call nudge is queued and the turn cap lands
+    before the nudged turn is placed -- the held reply's verified
+    findings stand, with the stop named, the way the unread list's hold
+    behaves."""
+    outcome, _model, _ = attempt(
+        tmp_path,
+        [],
+        the_job=prefixed_job(),
+        model=RoomModel([final(finding())]),
+        limits=replace(LIMITS, max_turns=1),
+    )
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.causes == {Cause.TURN_CAP}
+    assert outcome.nudges == ("zero-call",)
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_turns"
+
+
+def test_a_finding_bearing_zero_call_reply_survives_a_stop_before_the_nudged_turn(
+    tmp_path,
+):
+    """D<PID>: on the paged path the call-less first reply earned the
+    unread list first; the second, still call-less and carrying the same
+    finding, earns the zero-call nudge, and a stop before the nudged turn
+    returns that reply's verified finding."""
+    outcome, _model, _ = attempt(
+        tmp_path,
+        [final(finding()), final(finding())],
+        limits=replace(LIMITS, max_turns=2),
+    )
+    (checked,) = outcome.findings
+    assert checked.verified
+    assert outcome.state is LensState.PARTIAL
+    assert outcome.nudges == ("unread-files", "zero-call")
+    assert outcome.causes == {Cause.FILES_UNREAD, Cause.TURN_CAP}
+    assert outcome.limit_hit is not None
+
+
 def test_a_valid_reply_survives_a_follow_up_that_never_runs(tmp_path):
     """Review M1: the nudge is queued after a parsed, quote-verified reply;
     if the follow-up turn can never run -- here the turn cap -- the judged
@@ -1306,7 +1399,7 @@ def test_following_every_diff_page_reads_the_file(tmp_path):
 @pytest.mark.parametrize(
     "script",
     [
-        [final(), final()],
+        [final(), final(), final()],
         [tools(("read_file", {"path": "docs/notes.md"})), final(), final()],
         [tools(("read_file", {"path": "calc.py", "rev": "BASE"})), final(), final()],
         [tools(("diff_stat", {})), final(), final()],
@@ -1316,7 +1409,9 @@ def test_following_every_diff_page_reads_the_file(tmp_path):
 )
 def test_no_findings_without_reading_the_change_is_partial(tmp_path, script):
     # Each first final reply is nudged for the unread diffs (D58); the
-    # repeated reply is the accepted one.
+    # "nothing" script's reply is still call-less, so it also earns the
+    # zero-call nudge once (D<PID>), and the third reply is the accepted
+    # one. The other scripts placed a call, so their second reply stands.
     outcome, _, _ = attempt(tmp_path, script)
     assert outcome.causes == {Cause.NO_SOURCE_READ, Cause.FILES_UNREAD}
     assert outcome.state is LensState.PARTIAL
@@ -1338,13 +1433,20 @@ def test_a_reply_whose_every_finding_is_dropped_is_held_like_an_empty_one(
     """D54: a reply whose every finding is dropped is treated exactly like
     an empty one. The unread-list nudge (D58) fires on the unread variants
     before a final reply is accepted, so each variant answers it with a
-    second reply of the same kind, and the accepted reply's judgment is
-    the one compared."""
+    second reply of the same kind; only the call-less "nothing" variant
+    also earns the zero-call nudge on that reply (D<PID>), so it stands on
+    its third while the variants that placed a call stand on their second.
+    The accepted reply's judgment is the one compared."""
     dropped, _, _ = attempt(
         tmp_path / "d",
-        [*reads, final(finding(severity="urgent")), final(finding(severity="urgent"))],
+        [
+            *reads,
+            final(finding(severity="urgent")),
+            final(finding(severity="urgent")),
+            final(finding(severity="urgent")),
+        ],
     )
-    empty, _, _ = attempt(tmp_path / "e", [*reads, final(), final()])
+    empty, _, _ = attempt(tmp_path / "e", [*reads, final(), final(), final()])
     assert dropped.findings == ()
     assert dropped.causes == empty.causes == causes
     assert dropped.state is empty.state
@@ -2715,9 +2817,9 @@ def test_the_prefix_request_carries_the_shared_prefix_and_the_skill_after_it(
     """Mutant P1: dropping the prefix from the turn request pages every
     review. Mutant P2: leaving the fence rule or the Finding contract out
     of the shared system text leaves the lens without them."""
-    model = RoomModel([final()])
+    model = RoomModel([final(), final()])
     outcome, model, _ = attempt(tmp_path, [], the_job=prefixed_job(), model=model)
-    (request,) = model.requests
+    request = model.requests[0]
     prefix = request.prefix
     assert prefix is not None
     assert outcome.diff_prefix.startswith("the shared diff prefix is inlined")
@@ -2756,15 +2858,20 @@ def test_the_prefix_path_attests_coverage_from_what_the_prefix_held(tmp_path):
     leaves a no-tool-call attempt partial instead of clean, and a clean
     one from a prefix that did not hold the diff would be the mirror
     bug -- here the prefix held the whole diff and the attempt is clean
-    with no tool call at all."""
-    outcome, _model, _spend = attempt(
-        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final()])
+    with no tool call at all. The call-less first reply still earns the
+    zero-call nudge (D<PID>) once; the second reply is judged as usual."""
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()])
     )
     assert outcome.attestation is Attestation.ATTESTED
     assert outcome.causes == frozenset()
     assert outcome.unread == ()
     assert outcome.changed_files == len(CHANGED)
     assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ("zero-call",)
+    nudge = model.requests[1].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert "You made no tool call" in nudge.text
 
 
 def test_the_prefix_path_never_sends_the_unread_files_nudge(tmp_path):
@@ -2962,7 +3069,7 @@ def test_the_prefix_fences_exactly_the_scope_it_attests(tmp_path):
     diff for exactly `changed`, so a narrower scope is attested only for
     what its block held."""
     scoped = replace(prefixed_job(), changed=frozenset({"calc.py"}))
-    model = RoomModel([final()])
+    model = RoomModel([final(), final()])
     outcome, model, _spend = attempt(tmp_path, [], the_job=scoped, model=model)
     prefix = model.requests[0].prefix
     assert prefix is not None
@@ -3025,15 +3132,21 @@ def test_a_failed_quote_repair_on_the_prefix_path_reports_no_coverage_gap(
     bad = finding(evidence="not in the head file")
     misacknowledged_repair = final(finding(), digest="0" * 64)
     model = RoomModel([final(finding(), bad), misacknowledged_repair])
-    outcome, model, _spend = attempt(tmp_path, [], the_job=prefixed_job(), model=model)
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        limits=replace(LIMITS, max_turns=2),
+    )  # fmt: skip
     # The combination really ran on the prefix path: every request carried
     # the same shared block, and the model made no tool call at all.
     assert all(request.prefix is not None for request in model.requests)
     assert all(t.tool != "diff_file" for t in outcome.tools)
     # No coverage gap: the prefix held every changed file's diff, so the
     # failed repair leaves the attempt partial on the quote failure alone.
+    # The second reply is still call-less, so it also earns the zero-call
+    # nudge (D<PID>); the turn cap lands before the nudged turn is placed,
+    # and the held fold is what the stop returns.
     assert outcome.unread == ()
-    assert outcome.causes == {Cause.QUOTES_FAILED}
+    assert outcome.causes == {Cause.QUOTES_FAILED, Cause.TURN_CAP}
     assert outcome.changed_files == len(CHANGED)
     assert outcome.state is LensState.PARTIAL
     # The held outcome survived the failed repair: the verified finding is
@@ -3042,7 +3155,9 @@ def test_a_failed_quote_repair_on_the_prefix_path_reports_no_coverage_gap(
     assert [c.verified for c in outcome.findings] == [True, False]
     assert "the reply named another lens or body" in outcome.detail
     assert "the quote-repair bound was reached" in outcome.detail
-    assert outcome.nudges == ("quote-repair",)
+    assert outcome.nudges == ("quote-repair", "zero-call")
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_turns"
     assert outcome.diff_prefix.startswith("the shared diff prefix is inlined")
 
 

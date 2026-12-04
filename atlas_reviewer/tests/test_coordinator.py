@@ -592,6 +592,21 @@ def test_a_failed_quote_is_repaired_in_the_session_and_the_lens_settles_clean(
     assert "drop the finding" in repair.text
 
 
+def test_the_zero_call_nudge_is_named_on_the_lens_coverage_line(tmp_path):
+    """D<PID>: the one turn a call-less final reply earns carries its own
+    label on the ledger, and the draft's lens coverage line names it --
+    here after the unread list it follows on the paged path."""
+    result, _model, _ = review(tmp_path, [final(), final(), READ_ALL, final(finding())])
+    (lens,) = result.lenses
+    assert lens.outcome.nudges == ("unread-files", "zero-call")
+    line = next(
+        line
+        for line in render_draft(result, Redactor()).splitlines()
+        if line.startswith(f"- L1 {LENS}:")
+    )
+    assert "a zero-call nudge turn" in line
+
+
 def test_a_window_correction_is_counted_in_the_lens_line(tmp_path):
     """D64: the tolerance window's corrected citations are counted on the
     lens line, next to the per-finding source tag."""
@@ -3854,12 +3869,14 @@ def test_both_lenses_share_one_byte_identical_prefix(tmp_path):
 def test_a_prefix_review_is_clean_and_complete_with_no_tool_calls(tmp_path):
     """The parity gate on the prefix path: the prefix held every changed
     file's diff, so a lens that calls no tool still attests full coverage
-    and the review can approve."""
+    and the review can approve. The call-less reply earns the zero-call
+    nudge once (D<PID>); the second reply is the one that stands."""
     from .test_lens_loop import RoomModel
 
-    result, _sprites = _lenses(tmp_path, [LENS], RoomModel([final()]))
+    result, _sprites = _lenses(tmp_path, [LENS], RoomModel([final(), final()]))
     assert result.coverage_complete
     assert result.lenses[0].state is LensState.CLEAN
+    assert result.lenses[0].outcome.nudges == ("zero-call",)
     assert result.lenses[0].outcome.changed_files == 2
     assert result.lenses[0].outcome.unread == ()
     assert "the shared diff prefix is inlined" in render_draft(result, Redactor())

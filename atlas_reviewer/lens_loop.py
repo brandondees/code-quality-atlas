@@ -60,7 +60,16 @@ from turn 1 (D65). A changed
 file left unread makes the attempt partial (`FILES_UNREAD`), and that
 cause is not retried (an `UNPARSED` reply is still retried; D58 narrows
 D42). Before a final reply is accepted with files unread, the loop sends
-the unread list back once, fenced (D58). A model call that failed on the
+the unread list back once, fenced (D58). A final reply from an attempt
+that has placed no tool call at all does not stand on its first delivery
+either: one turn asks the lens to trace with a tool or say why none
+applies (D<PID>, Brandon's 2026-12-04 decision, a deliberate departure
+from the Claude Code procedure's parity), on the shared-prefix path and
+the paged path alike, and the next final reply is judged as usual even
+if it still made no call; a finalize turn a stop or a limit injected
+never earns it, and a reply the contract repair, the unread list or a
+quote repair refuses is answered by its own rule first. A model call
+that failed on the
 transport is a `TRANSPORT_ERROR` cause, retryable on its own -- the
 unread-file veto below still applies -- while a model error is not. A
 provider that refuses the call before any request -- a zero-data-retention
@@ -1743,6 +1752,12 @@ class _Progress:
     timed_out_tools: list[str] = field(default_factory=list)
     unread_nudged: bool = False
     stall_nudged: bool = False
+    # The zero-call nudge's one shot (D<PID>): a final reply from an
+    # attempt that has placed no tool call at all does not stand yet --
+    # one turn asks the lens to trace with a tool or say why none
+    # applies. Set only by `_accept_or_repair`; a finalize or stop turn
+    # never earns it.
+    zero_call_nudged: bool = False
     # The no-progress detector's window (D58, D66): consecutive turns that
     # brought the lens nothing new, counted by the same rule on the paged
     # and the shared-prefix path. A turn with new content -- a successful
@@ -3161,7 +3176,9 @@ def _accept_or_repair(
     """Judge a final reply. A reply outside the finding contract earns
     D44's one repair turn; an accepted reply that leaves files unread
     earns D58's one unread-list nudge; an accepted reply a quote check
-    rejected earns D64's bounded quote-repair turn; the outcome otherwise.
+    rejected earns D64's bounded quote-repair turn; an accepted reply
+    from an attempt that has placed no tool call at all earns the
+    zero-call nudge's one turn (D<PID>); the outcome otherwise.
     Each turn goes back into this conversation, and the next final reply
     is the one that counts. A judged reply that queues one of those turns
     and brought no new verified finding counts as a stalled turn, with the
@@ -3294,6 +3311,42 @@ def _accept_or_repair(
             outcome,
             detail=f"{outcome.detail}; {detail}" if outcome.detail else detail,
         )
+    if (
+        not p.tools
+        and not p.zero_call_nudged
+        and not p.finalizing
+        and not p.limit_nudged
+    ):
+        # Brandon's 2026-12-04 decision (D<PID>): a final reply from an
+        # attempt that has placed no tool call at all does not stand yet
+        # -- one turn asks the lens to trace with a tool or say why none
+        # applies, and the next final reply is judged as usual even if it
+        # still made no call. Once per attempt, on the shared-prefix path
+        # and the paged path alike, whatever the reply carried. The check
+        # sits on a reply that would otherwise be accepted, so the D44
+        # repair, the unread list and a quote repair are answered first;
+        # on the paged path a first reply always leaves files unread, so
+        # the unread list goes back first and this nudge reaches the next
+        # judged reply when it is still call-less. Finalize turns never
+        # earn it: the session stop's `finalizing` and the limits'
+        # reserve's `limit_nudged` each asked for a reply, not more work.
+        # A finding-bearing reply keeps its verified findings on
+        # `finding_hold` (set above) and on `held_outcome`, so a stop
+        # before the nudged turn returns them.
+        p.causes.clear()
+        p.causes |= before
+        p.zero_call_nudged = True
+        p.nudges.append("zero-call")
+        note_nudge("zero-call")
+        p.held_outcome = outcome
+        p.held_placed = False
+        messages += [UserText(_zero_call_nudge())]
+        if not progressed:
+            # A zero-call reply that only earns this nudge is a stalled
+            # turn like any other (D66); its nudge, if the window fires,
+            # follows this one in the same conversation.
+            _stall_final_reply(p, limits, messages)
+        return None
     p.held_outcome = None
     p.held_placed = False
     if p.reserve_hit is not None and outcome.limit_hit is None:
@@ -3407,6 +3460,19 @@ def _unread_nudge(unread: tuple[str, ...], nonce: str) -> str:
         "the diff of every changed file. Read each one below with "
         "diff_file, then reply again, or finalize now with what you have.\n"
         + fence(UntrustedBlock("unread-files", RepoText("\n".join(unread))), nonce)
+    )
+
+
+def _zero_call_nudge() -> str:
+    """The one turn a final reply from an attempt with no tool call
+    behind it earns (D<PID>, Brandon's 2026-12-04 decision): trace with a
+    tool, or say why none applies. The instruction is controller text
+    alone -- no repo- or model-chosen string travels in it -- so unlike
+    the unread-list and quote-repair turns there is nothing to fence."""
+    return (
+        "You made no tool call. Before this reply stands, trace each "
+        "changed function's consumers and the boundary values your lens "
+        "names with a tool call, or state in one line why none applies."
     )
 
 
