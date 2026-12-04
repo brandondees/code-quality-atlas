@@ -2015,6 +2015,29 @@ def mutant_outcome(
     )
 
 
+def _collects_the_root(call: Call, argv: str | None) -> bool:
+    """Whether the call's own run collects the staged copy's whole tree
+    -- the one fact the staging collection probe measured. Every
+    `mutate` call is gated, a scoped `tests` selector included: the
+    fail-closed reading of a verdict (the controller's comparison of a
+    baseline and a mutated run against the environment) whose default
+    selector is the whole suite. The built-in `run_tests` entry with no
+    selector is gated with it. A selector-scoped `run_tests` and a
+    `run_probe` run pytest over only what they name, so the root
+    collection error is not on their path and their own run carries
+    whatever collection error they do hit; a declared command's argv is
+    its proposal's own rather than the pytest entry, so the gate keeps
+    covering it as the fail-closed reading of a shape the probe cannot
+    characterize."""
+    if call.tool == "mutate":
+        return True
+    if call.tool != "run_tests":
+        return False
+    if argv is not None:
+        return True
+    return not call.get("path")
+
+
 def _run_status(code: int) -> Status:
     """A run's exit status as the tool's status: the process running to one
     of pytest's own outcomes (passed, failed, interrupted, an internal or
@@ -2730,9 +2753,11 @@ class Bridge:
         Every
         command runs PR code, so the bridge stays suspect between
         commands and the next read re-stages; a command that never
-        started, a copy that could not be made, and a failed exec are
-        all named results, because a gap the report cannot show is a gap
-        the lens reads as a clean run."""
+        started, a copy that could not be made, a failed exec, and a run
+        the per-command bound killed (a named `timed out` result, its
+        printed tail shown to no lens) are all named results, because a
+        gap the report cannot show is a gap the lens reads as a clean
+        run."""
         budget_s = GROUNDING_BUDGET_S if budget_s is None else budget_s
         started = clock.monotonic()
         limits = ToolLimits(16 * 1024, GROUNDING_RUN_BOUND_S)
@@ -2779,7 +2804,11 @@ class Bridge:
         """One declared command's exec and its result. A failed exec is a
         named result -- the pass goes on to the next command -- because
         one broken command must not cost the review the rest of its
-        inventory."""
+        inventory. A run the per-command bound kills (the `timeout` wrap's
+        124, a killed process's 137 -- the sibling `_run_status`'s rule)
+        is the named not-run `timed out` result, never a tool result: the
+        tail it printed before the kill may be the truncation of a run a
+        wider bound passes, so it is shown to no lens."""
         if self._suspect:
             self._restage()
         # The command's own exec runs PR code, whatever its outcome: the
@@ -2815,6 +2844,10 @@ class Bridge:
                 note=f"the staged copy could not be made (exit {stage.code})",
             )
         assert run is not None
+        # The sibling `_run_status`'s rule decides: a killed process is a
+        # timeout, so a bound-killed run is the named not-run result below.
+        if run.code in (_TIMED_OUT, _KILLED):
+            return GroundingResult(command, note="timed out")
         return GroundingResult(
             command,
             exit=run.code,
@@ -3046,7 +3079,18 @@ class Bridge:
         established: a missing pytest-capable interpreter, then a missing
         no-root-guard interpreter, then a failed collection probe. The
         built-in `run_tests` entry needs the pytest-capable interpreter
-        itself; a proposed command (S7, D88) does not."""
+        itself; a proposed command (S7, D88) does not. The collection
+        gate covers only the calls whose own run collects the staged
+        copy's whole tree -- `mutate` (every call, a scoped `tests`
+        selector included, gated fail-closed), and the built-in
+        `run_tests` entry with no selector (a declared command is gated
+        with them: its argv is the proposal's own, so the probe's
+        verdict is kept as the fail-closed reading of a shape it cannot
+        characterize). A `run_probe` or a selector-scoped `run_tests`
+        runs pytest over only what it names -- the root collection
+        error is not on their path -- so the probe's verdict is not
+        their fact, and their own run's exit and output tail report any
+        collection error they do hit."""
         if argv is None and self.staged.pytest is None:
             return self._failed(
                 call,
@@ -3062,7 +3106,7 @@ class Bridge:
                 "guard, so the execution tools cannot start",
                 started,
             )
-        if not self.staged.collection_ok:
+        if not self.staged.collection_ok and _collects_the_root(call, argv):
             return self._failed(
                 call,
                 Status.UNAVAILABLE,
@@ -3090,9 +3134,13 @@ class Bridge:
         named. The built-in entry also needs the pytest-capable
         interpreter itself. A runner whose collection probe failed (the
         test environment cannot import or collect the repo's tests)
-        refuses both with that named gap -- the run would only produce
+        refuses the calls whose own run collects the copy's whole tree
+        -- `mutate`, and the built-in `run_tests` entry with no
+        selector -- with that named gap: those runs would only produce
         INCONCLUSIVE mutants and red baselines the lens cannot read as
-        evidence."""
+        evidence. A `run_probe` or a selector-scoped `run_tests` runs
+        pytest over only what it names, so it is not refused: its own
+        run's exit and output tail report any collection error it hits."""
         command = call.get("command") if call.tool == "run_tests" else ""
         argv = self._command_argv(call) if command else None
         refused = self._runner_gates(call, argv, started)

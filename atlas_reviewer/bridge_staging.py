@@ -178,11 +178,14 @@ class Staged:
     # slice, D80's update): whether `pytest --co -q` collects the staged
     # copy's tests, run as the same non-root user the execution tools
     # run as. False when collection failed, with `collection_note`
-    # carrying the output tail that says why -- the named gap the
-    # execution tools report instead of silent INCONCLUSIVE mutants and
-    # red baselines. True-with-no-note also when no pytest was staged at
-    # all (the tools are refused on the missing interpreter before the
-    # verdict could matter).
+    # carrying the output tail that says why -- the named gap the calls
+    # whose own run collects the whole tree (`mutate`, and the built-in
+    # `run_tests` entry with no selector) report instead of silent
+    # INCONCLUSIVE mutants and red baselines; a `run_probe` or a
+    # selector-scoped `run_tests` runs over only what it names and is
+    # not gated on this. True-with-no-note also when no pytest was
+    # staged at all (the tools are refused on the missing interpreter
+    # before the verdict could matter).
     collection_ok: bool = True
     collection_note: str = ""
     # Whether the collection probe ran (it runs whenever a pytest-capable

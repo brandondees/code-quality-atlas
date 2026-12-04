@@ -21,6 +21,7 @@ from types import MappingProxyType
 
 import pytest
 
+from atlas_reviewer.approval import ApprovalOutcome, RunApprovals
 from atlas_reviewer.bridge import (
     DEFAULT_LIMITS,
     EXEC_SLACK_S,
@@ -87,10 +88,12 @@ from atlas_reviewer.fakes import (
     FakeSprites,
     MemoryLedger,
 )
+from atlas_reviewer.grounding import GroundingOutcome
 from atlas_reviewer.interpreter import TrustedPython
 from atlas_reviewer.local_runner import LocalSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.redact import Redactor
+from atlas_reviewer.repo_config import parse_run_proposals
 from atlas_reviewer.telemetry import Telemetry
 
 from .helpers import HEAD, OLD, FakeClock, ast_with_parse, source_tarball
@@ -2387,6 +2390,146 @@ def test_a_broken_collection_is_a_named_gap_not_a_run(tmp_path):
     assert collected == []  # the refusal happens before any run script
 
 
+def test_a_broken_collection_does_not_stop_the_probe(tmp_path):
+    """The probe runs pytest on its own throwaway file only -- the root
+    collection error is never reached -- so a failed collection probe
+    does not refuse it: the probe runs, and whatever collection error
+    its own run hits is in its own output."""
+    runs = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        runs.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_probe", {"content": "def test_written_here():\n    assert True\n"}),),
+    )
+    assert result.status is Status.OK
+    assert runs  # the probe's run script went out despite the failed probe
+    assert "1 passed" in result.content.text
+
+
+def test_a_broken_collection_does_not_stop_a_selector_run(tmp_path):
+    """A `run_tests` call naming a selector runs pytest over that
+    selector, not over the copy's whole tree: the root collection error
+    is not on its path, and its own run reports any collection error it
+    does hit -- the same scope the probe gets."""
+    runs = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        runs.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_tests", {"path": "tests/test_thing.py::test_one"}),),
+    )
+    assert result.status is Status.OK
+    assert runs
+    assert any("tests/test_thing.py::test_one" in script for script in runs)
+
+
+def test_the_probe_reports_a_collection_error_in_its_own_output(tmp_path):
+    """A probe whose own run cannot collect (the probe file's imports,
+    or a conftest on its path) is not a broken-environment refusal: the
+    run's exit and output tail carry the error to the lens."""
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        return staged() + framed(
+            2, b"ERROR collecting test_atlas_probe_1.py - ModuleNotFoundError"
+        )
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_probe", {"content": "import jwt\n"}),),
+    )
+    assert result.status is Status.OK  # the tool worked; the run is the record
+    assert "ModuleNotFoundError" in result.content.text
+
+
+def test_a_broken_collection_still_refuses_mutate(tmp_path):
+    collected = []
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        collected.append(script)
+        return staged() + framed(0, b"1 passed in 0.01s")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("mutate", {"path": "calc.py", "line": 3, "operator": "negate-condition"}),),
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "the test environment is broken" in result.error.text
+    assert collected == []  # the refusal happens before any run script
+
+
+def test_a_broken_collection_still_refuses_a_declared_command(tmp_path):
+    """The declared-command shape (`run_tests` with `command`, S7/D88)
+    stays gated fail-closed: its argv is its proposal's own rather than
+    the pytest entry, so the collection probe's verdict cannot
+    characterize what it runs. A mutant that exempts the shape -- the
+    `argv is not None` branch of `_collects_the_root` flipped -- must
+    die here."""
+    collected = []
+    proposal = parse_run_proposals("review_test_commands: sh run.sh").proposals[0]
+
+    class Approved:
+        def request(self, _proposal, _deadline):
+            return ApprovalOutcome.APPROVED
+
+    approvals = RunApprovals(
+        {proposal.name: proposal},
+        Approved(),
+        FakeClock(),
+        lambda: 600.0,
+        lambda: True,
+    )
+
+    def answer(script):
+        if "atlas-collect" in script and "__ATLAS_RUN__" not in script:
+            tail = base64.b64encode(
+                b"ModuleNotFoundError: No module named 'jwt'"
+            ).decode()
+            return f"atlas-collect:2:{tail}\n"
+        collected.append(script)
+        return staged() + framed(0, b"declared-command-marker")
+
+    (result,) = fake_bridge_collect(
+        tmp_path,
+        answer,
+        (("run_tests", {"command": "sh run.sh"}),),
+        approvals=approvals,
+    )
+    assert result.status is Status.UNAVAILABLE
+    assert "the test environment is broken" in result.error.text
+    assert collected == []  # the refusal happens before any run script
+
+
 def fake_bridge_collect(tmp_path, answer, requests, **kw):
     """fake_bridge with a scripted collection verdict."""
     sprites = FakeSprites(
@@ -3553,6 +3696,176 @@ def test_the_grounding_pass_reports_a_failing_commands_hits(tmp_path):
     (result,) = results
     assert result.ran and result.exit not in (0,)
     assert "missing_module.py" in result.tail
+
+
+def test_a_grounding_command_its_bound_kills_is_not_run_timed_out(tmp_path):
+    """A grounding command the per-command run bound kills -- the `timeout`
+    wrap's 124, a killed process's 137 -- is a coverage gap, not a tool
+    result (the grounding skill's "Bound the cost, and call a timeout a
+    coverage gap"): the coverage lines and the evidence block name it
+    under Not run as timed out, it never shows under Tools run with an
+    exit code, and the tail it printed before the kill is never handed to
+    a lens as the tool's failing result -- an exit-124 pytest the pass ran
+    for its whole bound read as a failing tool run, which the same command
+    under a wider bound passes. A command that failed on its own and one
+    that ran clean keep today's rendering."""
+    outcomes: list[object] = []
+
+    def answer(script):
+        if "test_slow.py" in script:
+            return staged() + framed(124, b"slow tail\n")
+        if "test_stubborn.py" in script:
+            return staged() + framed(137, b"stubborn tail\n")
+        if "missing_module.py" in script:
+            return staged() + framed(1, b"calc.py:1:1: F401 unused import\n")
+        return staged() + framed(0, b"1 passed in 0.01s\n")
+
+    sprites = FakeSprites(
+        rules=(
+            ReplyRule(
+                "atlas-git",
+                lambda _script: (
+                    f"atlas-git:/usr/bin/git\ngit version 2.43.0\n"
+                    f"atlas-pytest:{PYENV_PYTHON}:3.13.7\n"
+                    f"atlas-shim:{PYENV_PYTHON}:3.13.7\n"
+                ),
+            ),
+            ReplyRule(
+                "atlas-staged",
+                lambda _script: (
+                    f"atlas-staged:base:{'b' * 40}\natlas-staged:head:{'c' * 40}\n"
+                ),
+            ),
+            ReplyRule("atlas-collect", lambda _script: "atlas-collect:0:\n"),
+            ReplyRule("__ATLAS_RUN__", answer),
+        )
+    )
+    source = SourceTrees(
+        source_tarball(
+            {
+                **SUITE,
+                "test_slow.py": b"def test_slow():\n    assert 1\n",
+                "test_stubborn.py": b"def test_stubborn():\n    assert 1\n",
+                ".github/workflows/ci.yml": (
+                    b"jobs:\n"
+                    b"  gate:\n"
+                    b"    steps:\n"
+                    b"      - run: python3 -m pytest test_slow.py -q\n"
+                    b"      - run: python3 -m pytest test_stubborn.py -q\n"
+                    b"      - run: python3 -m pytest test_calc.py -q\n"
+                    b"      - run: ruff check calc.py missing_module.py\n"
+                ),
+            }
+        ),
+        source_tarball(SUITE),
+        OLD,
+        HEAD,
+    )
+
+    def body(bridge):
+        plan = bridge.grounding_plan()
+        outcomes.append(
+            GroundingOutcome(plan, bridge.grounding(plan.commands, clock=FakeClock()))
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        source,
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-grounding-bound-test",
+        deadline_s=300,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    (outcome,) = outcomes
+    by_command = {r.command.command: r for r in outcome.results}
+    timed_out = by_command["python3 -m pytest test_slow.py -q"]
+    killed = by_command["python3 -m pytest test_stubborn.py -q"]
+    passed = by_command["python3 -m pytest test_calc.py -q"]
+    failed = by_command["ruff check calc.py missing_module.py"]
+
+    for bound in (timed_out, killed):
+        assert not bound.ran, bound
+        assert bound.note == "timed out", bound
+        assert not bound.tail and not bound.stderr_tail, bound
+    assert passed.ran and passed.exit == 0, passed
+    assert failed.ran and failed.exit == 1 and failed.tail, failed
+
+    from atlas_reviewer.grounding import grounding_coverage_lines, grounding_evidence
+
+    lines = grounding_coverage_lines(outcome, frozenset())
+    (tools,) = [line for line in lines if line.startswith("Tools run:")]
+    (not_run,) = [line for line in lines if line.startswith("Not run:")]
+    for bound in (timed_out, killed):
+        assert bound.command.command not in tools, tools
+    assert "exit 124" not in tools and "exit 137" not in tools, tools
+    assert "test_calc.py" in tools and "exit 0" in tools, tools
+    assert "ruff check" in tools and "exit 1" in tools, tools
+    for bound in (timed_out, killed):
+        assert bound.command.command in not_run, not_run
+    assert "timed out" in not_run, not_run
+    assert "slow tail" not in not_run and "stubborn tail" not in not_run, not_run
+
+    text = grounding_evidence(
+        outcome,
+        lens="checking-idioms-and-consistency",
+        changed=frozenset(),
+        nonce="f00dfeed",
+    )
+    assert "exit 124" not in text and "exit 137" not in text, text
+    assert "not run (timed out)" in text, text
+    assert "slow tail" not in text and "stubborn tail" not in text, text
+    assert "exit 1" in text and "F401" in text, text
+
+
+def test_a_grounding_command_past_its_real_bound_is_not_run_timed_out(
+    tmp_path, monkeypatch
+):
+    """The same verdict from the real bound, not a scripted exit: the pass
+    runs a test that sleeps past the per-command bound it gives its exec
+    script, the script's `timeout` kills it, and the result is the named
+    not-run timed-out coverage gap."""
+    from atlas_reviewer import bridge as bridge_module
+    from atlas_reviewer.grounding import grounding_coverage_lines
+
+    monkeypatch.setattr(bridge_module, "GROUNDING_RUN_BOUND_S", 1)
+    source = trees(
+        {
+            **SUITE,
+            "test_slow.py": b"import time\n\n\ndef test_slow():\n    time.sleep(5)\n",
+            ".github/workflows/ci.yml": (
+                b"jobs:\n  gate:\n    steps:\n"
+                b"      - run: python3 -m pytest test_slow.py -q\n"
+            ),
+        }
+    )
+    outcomes: list[object] = []
+
+    def body(bridge):
+        plan = bridge.grounding_plan()
+        outcomes.append(
+            GroundingOutcome(
+                plan,
+                bridge.grounding(plan.commands, clock=FakeClock(), budget_s=600.0),
+            )
+        )
+        return "done"
+
+    bridge_run(tmp_path, body, source=source)
+    (outcome,) = outcomes
+    (result,) = outcome.results
+    assert not result.ran, result
+    assert result.note == "timed out", result
+    assert not result.tail and not result.stderr_tail, result
+    lines = grounding_coverage_lines(outcome, frozenset())
+    assert not any(line.startswith("Tools run:") for line in lines), lines
+    (not_run,) = [line for line in lines if line.startswith("Not run:")]
+    assert "test_slow.py" in not_run and "timed out" in not_run, not_run
 
 
 def test_the_sweep_reports_what_no_test_imports(tmp_path):
