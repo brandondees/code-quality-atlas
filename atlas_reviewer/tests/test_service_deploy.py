@@ -186,10 +186,23 @@ def test_serve_runs_the_service_module_and_not_the_one_off_cli(tmp_path):
     )
     program.chmod(program.stat().st_mode | stat.S_IEXEC)
     subprocess.run(["sh", "-n", str(ENTRYPOINT)], check=True)
+    # `id` is an absolute `/usr/bin/id` call in the real file, so a
+    # caller-controlled PATH only reaches it via a copy. The copy exists
+    # to keep this test's own process uid (0 in an agent sandbox or root
+    # dev container, non-root in CI) from deciding whether the real
+    # entrypoint's uid-10001-only root branch runs here -- this test is
+    # about "serve" dispatch, not the privilege drop (see #994).
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        ENTRYPOINT.read_text(encoding="utf-8").replace("/usr/bin/id -u", "id -u")
+    )
+    fake_id = bindir / "id"
+    fake_id.write_text("#!/bin/sh\necho 1000\n", encoding="utf-8")
+    fake_id.chmod(fake_id.stat().st_mode | stat.S_IEXEC)
     env = os.environ.copy()
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     env["RECORD"] = str(recorded)
-    subprocess.run(["sh", str(ENTRYPOINT), "serve"], check=True, env=env)
+    subprocess.run(["sh", str(script), "serve"], check=True, env=env)
     assert recorded.read_text(encoding="utf-8").splitlines() == [
         "-m",
         "atlas_reviewer.service",

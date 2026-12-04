@@ -693,12 +693,28 @@ finally:
 
 @pytest.fixture
 def entrypoint(tmp_path):
-    """The real entrypoint with /home/atlas moved under tmp_path, and a
-    `python` on PATH that runs a stub CLI instead of the controller."""
+    """The real entrypoint with /home/atlas moved under tmp_path, its
+    ``/usr/bin/id -u`` call aimed at a stub that always reports a non-root
+    uid, and a `python` on PATH that runs a stub CLI instead of the
+    controller.
+
+    The real entrypoint's root branch (uid 10001, created only inside the
+    Dockerfile's image) is what these tests' own process uid is not
+    standing in for -- they exercise the CLI-dispatch/signal-forwarding
+    behaviour after the privilege drop, not the drop itself (that's
+    `test_image_is_pinned_python_312_slim_installed_with_hashes_as_non_root`
+    and `test_the_entrypoint_chowns_the_volume_before_dropping_root`, both
+    plain text assertions against the real file). Stubbing `id` makes that
+    true regardless of whether the test process's real uid happens to be
+    0 (an agent sandbox or root dev container) or not (CI's `runner` user)
+    -- see #994.
+    """
     home = tmp_path / "home"
     home.mkdir()
     script = tmp_path / "entrypoint.sh"
-    script.write_text(ENTRYPOINT.replace("/home/atlas", str(home)))
+    script.write_text(
+        ENTRYPOINT.replace("/home/atlas", str(home)).replace("/usr/bin/id -u", "id -u")
+    )
     stub = tmp_path / "stub_cli.py"
     stub.write_text(STUB_CLI)
     bin_dir = tmp_path / "bin"
@@ -709,6 +725,9 @@ def entrypoint(tmp_path):
         f'exec "{sys.executable}" "{stub}" "$@"\n'
     )
     wrapper.chmod(0o755)
+    fake_id = bin_dir / "id"
+    fake_id.write_text("#!/bin/sh\necho 1000\n")
+    fake_id.chmod(0o755)
     marker = tmp_path / "marker"
 
     def start(*args, **env):
