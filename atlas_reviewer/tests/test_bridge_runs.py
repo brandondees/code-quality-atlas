@@ -4392,7 +4392,7 @@ def test_a_failed_baseline_runs_no_mutant_and_names_the_group(tmp_path):
     assert "atlas-baseline" in launches[0] and "atlas-sweep" not in launches[0]
 
 
-def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
+def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path, monkeypatch):
     """PR code runs during the sweep's execs, whatever their outcome:
     the suspect flag is set before the first exec, so an exec that
     raises -- a lost connection mid-chunk -- still leaves the bridge
@@ -4402,6 +4402,10 @@ def test_a_failed_sweep_exec_still_marks_the_bridge_suspect(tmp_path):
     attempts die here -- and the group is then inconclusive, named,
     instead of the raise the one-exec sweep used to propagate (the
     retry's second attempt is pinned by the rule's own call count)."""
+    # The verdict schedule's waits are real seconds otherwise; the
+    # subject here is the suspect flag and the call counts, not the
+    # waiting.
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     import atlas_reviewer.bridge as bridge_module
 
     class ExplodingRule:
