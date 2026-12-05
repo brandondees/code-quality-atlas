@@ -3852,6 +3852,7 @@ def run_bridge(
     env: Mapping[str, str] | None = None,
     history_bundle: bytes | None = None,
     history_base: str = "",
+    unique_names: bool = False,
 ) -> RunnerReport:
     """Stage `trees` on a fresh disposable runner and hand `body` the
     bridge; the runner is always destroyed. Trees over the upload cap or
@@ -3944,6 +3945,7 @@ def run_bridge(
         create_retries=create_retries, create_gate=create_gate, setup=setup,
         python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
+        unique_names=unique_names,
     )  # fmt: skip
 
 

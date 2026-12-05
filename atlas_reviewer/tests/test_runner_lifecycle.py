@@ -33,7 +33,6 @@ from atlas_reviewer.runner import (
     CLEANUP_BUDGET_S,
     CONTROL_RETRIES,
     CONTROL_RETRY_MAX_S,
-    CREATE_RETRY_AFTER_CAP_S,
     DEFAULT_CREATE_RETRIES,
     DETACHED_LONG_POLL_GAP_S,
     DETACHED_LONG_POLL_MARGIN_S,
@@ -52,6 +51,7 @@ from atlas_reviewer.runner import (
     HOLD_SOCKET_TAG,
     PROBE_BUDGET_S,
     PROBE_TAG,
+    RETRY_AFTER_CAP_S,
     SOURCE_ARCHIVE,
     START_MARKER,
     STDIN_CHECK_BYTES,
@@ -62,6 +62,8 @@ from atlas_reviewer.runner import (
     UPLOAD_CHUNK_BYTES,
     UPLOAD_CHUNK_RETRIES,
     UPLOAD_WRITE_RETRIES,
+    VERDICT_BACKOFF,
+    VERDICT_RETRIES,
     CreateRefusedError,
     Deadline,
     RunnerJob,
@@ -69,7 +71,10 @@ from atlas_reviewer.runner import (
     ToolAbsent,
     ToolRan,
     ToolSpec,
+    _Attempt,
+    _Create,
     _create_waits,
+    _Destroyer,
     _detached_result,
     _Exec,
     _ExecHold,
@@ -128,7 +133,7 @@ def _no_secrets(text):
     return text
 
 
-def run(api, ledger=None, clock=None, deadline_s=60.0, tools=TOOLS):
+def run(api, ledger=None, clock=None, deadline_s=60.0, tools=TOOLS, **kwargs):
     return run_disposable(
         api,
         ledger if ledger is not None else MemoryLedger(),
@@ -136,6 +141,7 @@ def run(api, ledger=None, clock=None, deadline_s=60.0, tools=TOOLS):
         name=NAME,
         deadline_s=deadline_s,
         clock=clock or FakeClock(),
+        **kwargs,
     )
 
 
@@ -152,6 +158,21 @@ def chunked_only(api):
         f"Sprites HTTP 404 for PUT https://api.sprites.dev/v1/sprites/{NAME}/fs/write"
     )
     return api
+
+
+def _run_for_tests(api, name, clock, deadline_s=60.0):
+    """A bare `_Run` for the unit tests that need one: the ledger and the
+    destroyer wired as a real run's would be, nothing recorded."""
+    ledger = MemoryLedger()
+    telemetry = Telemetry(clock)
+    return _Run(
+        api=api,
+        attempt=_Attempt(name),
+        deadline=Deadline(clock, deadline_s),
+        telemetry=telemetry,
+        ledger=ledger,
+        destroyer=_Destroyer(api, ledger, name, telemetry, _Create(), clock),
+    )
 
 
 def test_success_runs_tools_and_destroys_verified():
@@ -542,6 +563,198 @@ def test_a_stall_retry_that_runs_out_of_deadline_starts_no_second_create(monkeyp
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
 
+def _owned_run(monkeypatch, nonces):
+    """A run with owned names on a pinned nonce source, sleeps patched
+    out: the harness the per-attempt-nonce tests share."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    source = iter(nonces)
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+
+def test_an_owned_create_whose_verdict_is_lost_is_deleted_and_rotated(monkeypatch):
+    """The per-attempt nonce makes the name this run's own: a create that
+    lost its verdict -- a 5xx -- is deleted, verified absent, and retried
+    under a fresh name no earlier outcome and no sibling review is
+    entangled with."""
+    _owned_run(monkeypatch, ["aaaa", "bbbb"])
+
+    class LostOnce(FakeSprites):
+        left = 1
+
+        def create(self, name):
+            if LostOnce.left > 0:
+                LostOnce.left -= 1
+                self._record("create", name)
+                raise BoundaryError(
+                    "Sprites HTTP 502 for POST https://api.sprites.dev/v1/sprites"
+                )
+            return FakeSprites.create(self, name)
+
+    api = LostOnce(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger, unique_names=True)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert [c[1] for c in api.calls if c[0] == "create"] == [
+        f"{NAME}-aaaa",
+        f"{NAME}-bbbb",
+    ]
+    assert ops(api)[:4] == ["create", "delete", "exists", "create"]
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+
+
+def test_an_owned_refused_create_never_touches_a_sprite(monkeypatch):
+    """A 4xx refusal is definitive in both directions, owned name or not:
+    one attempt, no delete, no rotation -- the nonce collision case is
+    still the loser keeping its hands off the winner's Sprite."""
+    _owned_run(monkeypatch, ["aaaa"])
+
+    class Refused(FakeSprites):
+        def create(self, name):
+            self._record("create", name)
+            raise RefusedError("Sprites HTTP 409 for POST")
+
+    api = Refused(rules=OK_RULES)
+    with pytest.raises(CreateRefusedError, match="refused to create"):
+        run(api, MemoryLedger(), unique_names=True)
+    assert ops(api) == ["create"]
+    assert api.live_names() == ()
+
+
+def test_an_owned_create_that_never_settles_gives_up_with_a_fresh_name_each_time(
+    monkeypatch,
+):
+    """Exhausting the verdict schedule on an owned name leaves nothing:
+    every attempt's name was deleted and verified absent before the next,
+    every attempt's name was fresh, and the give-up is on the record."""
+    _owned_run(monkeypatch, [f"{n:04x}" for n in range(100)])
+    api = _silent_create(_503, 10**9)(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger, unique_names=True)
+    assert outcome.report.status is RunnerStatus.FAILED
+    created = [c[1] for c in api.calls if c[0] == "create"]
+    assert len(created) == 1 + VERDICT_RETRIES
+    assert len(set(created)) == len(created)
+    sequence = ops(api)
+    for index, op in enumerate(sequence):
+        if op == "create" and index + 3 <= len(sequence):
+            assert sequence[index + 1 : index + 3] == ["delete", "exists"]
+    assert api.live_names() == ()
+    assert ledger.pending() == ()
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+def _unretryable_500() -> BoundaryError:
+    """A 5xx whose body the server used to say `retryable: false` -- the
+    adapter's read of the MessageError field, attached to the error."""
+    exc = _exec_500()
+    exc.retryable = False
+    return exc
+
+
+def test_an_error_body_saying_not_retryable_stops_the_retries(monkeypatch):
+    """The error body's own `retryable: false` is final whatever the
+    status: a 503 that says so is answered, not retried -- the server's
+    word beats the schedule's."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("exec", _unretryable_500(), 10**9)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("exec") == 1
+
+
+def test_an_error_body_saying_not_retryable_stops_the_policy_retries(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = _flaky("set_network_policy", _unretryable_500(), 10**9)(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api).count("set_network_policy") == 1
+
+
+def test_a_rate_limited_create_saying_not_retryable_gives_up_at_once(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class Told(FakeSprites):
+        def create(self, name):
+            exc = RateLimitedError("Sprites HTTP 429 for PUT")
+            exc.retryable = False
+            self._record("create", name)
+            raise exc
+
+    api = Told(rules=OK_RULES)
+    with pytest.raises(CreateRefusedError, match="refused to create"):
+        run(api, MemoryLedger())
+    assert ops(api) == ["create"]
+
+
+def test_an_error_body_saying_not_retryable_stops_the_write_retries(monkeypatch):
+    """The write path's verdict-loss branch honors the body's own verdict
+    the way `_retry_losses` does: one write attempt, no rewrite."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class FinalWrite(FakeSprites):
+        def write_file(self, name, path, data, timeout_s=None):
+            exc = BoundaryError(
+                f"Sprites HTTP 503 for PUT https://api.sprites.dev/v1/sprites/"
+                f"{name}/fs/write"
+            )
+            exc.retryable = False
+            self._record("write_file", name, path)
+            raise exc
+
+    api = FinalWrite(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert len([c for c in api.calls if c[0] == "write_file"]) == 1
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+def test_a_create_body_saying_not_retryable_stops_the_owned_recovery(monkeypatch):
+    """An owned run's recovery honors the body's own verdict too: a 503
+    that says the request will never succeed is answered, not deleted and
+    retried -- the name stays with the sweep."""
+    _owned_run(monkeypatch, ["aaaa"])
+
+    class Final(FakeSprites):
+        def create(self, name):
+            exc = BoundaryError(
+                "Sprites HTTP 503 for POST https://api.sprites.dev/v1/sprites"
+            )
+            exc.retryable = False
+            self._record("create", name)
+            raise exc
+
+    api = Final(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger, unique_names=True)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create"]
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (f"{NAME}-aaaa",)
+
+
+def test_an_error_body_saying_not_retryable_stops_the_chunk_retries(monkeypatch):
+    """The chunk fallback's transport retry honors the body's own verdict:
+    one chunk send, no re-append, the upload failed with the shape
+    named."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class FinalChunk(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "cat >" in argv[-1] or "cat >>" in argv[-1]:
+                exc = _exec_500()
+                exc.retryable = False
+                self._record("exec", name, argv[-1])
+                raise exc
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = chunked_only(FinalChunk(rules=OK_RULES))
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
+
+
 # The policy calls of `_provision` retry the same verdict losses the
 # create does (#934), on the same short schedule, and stay fail-closed
 # whatever the retries saw: no exec runs unless the read-back is deny-all.
@@ -592,7 +805,7 @@ def test_a_policy_call_that_never_answers_fails_closed(monkeypatch):
     assert outcome.report.status is RunnerStatus.FAILED
     assert "exec" not in ops(api)
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
-    assert ops(api).count("set_network_policy") == 1 + CONTROL_RETRIES
+    assert ops(api).count("set_network_policy") == 1 + VERDICT_RETRIES
     assert ops(api).count("get_network_policy") == 0
 
 
@@ -605,7 +818,7 @@ def test_a_read_back_that_stays_refused_fails_closed(monkeypatch):
     assert outcome.report.status is RunnerStatus.FAILED
     assert "exec" not in ops(api)
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
-    assert ops(api).count("get_network_policy") == 1 + CONTROL_RETRIES
+    assert ops(api).count("get_network_policy") == 1 + VERDICT_RETRIES
 
 
 def test_a_read_back_404_is_a_definitive_answer_not_a_retry():
@@ -790,7 +1003,7 @@ def test_an_idempotent_exec_that_never_answers_fails_the_run(monkeypatch):
     api = _flaky("exec", _exec_500(), 10**9)(rules=OK_RULES)
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.FAILED
-    assert ops(api).count("exec") == CONTROL_RETRIES + 1
+    assert ops(api).count("exec") == VERDICT_RETRIES + 1
     assert api.live_names() == ()
 
 
@@ -856,7 +1069,9 @@ def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
     assert ops(api).count("exec") == _exec_count() + 1
     assert len(slept) == 1
-    assert slept[0] == min(30.0, CREATE_RETRY_AFTER_CAP_S)
+    # The honored Retry-After is jittered upward, never earlier than the
+    # header says: at least the asked-for 30s, at most a tenth more.
+    assert 30.0 <= slept[0] <= 33.0
 
 
 def test_a_stalled_refusal_on_an_exec_is_attempted_exactly_once(monkeypatch):
@@ -1118,7 +1333,10 @@ def test_a_retry_after_is_capped_so_one_value_cannot_park_the_deadline(monkeypat
             api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS),
             name=NAME, deadline_s=600.0, clock=FakeClock(),
         )  # fmt: skip
-    assert slept == [CREATE_RETRY_AFTER_CAP_S] * DEFAULT_CREATE_RETRIES
+    # The honored Retry-After is capped, then jittered upward -- never
+    # earlier than the header says, at most a tenth past the cap.
+    assert len(slept) == DEFAULT_CREATE_RETRIES
+    assert all(RETRY_AFTER_CAP_S <= wait <= RETRY_AFTER_CAP_S * 1.1 for wait in slept)
 
 
 def test_a_retry_after_past_the_deadline_starts_no_create(monkeypatch):
@@ -1171,9 +1389,19 @@ def test_the_default_schedule_is_the_six_doubling_waits(monkeypatch):
             name=NAME, deadline_s=600.0, clock=FakeClock(),
         )  # fmt: skip
     assert DEFAULT_CREATE_RETRIES == 6
-    assert CREATE_RETRY_AFTER_CAP_S == 120.0
+    assert RETRY_AFTER_CAP_S == 120.0
     assert _create_waits(DEFAULT_CREATE_RETRIES) == (2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
     assert slept == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0]
+
+
+def test_the_verdict_schedule_spends_at_most_forty_five_seconds():
+    """The approved ceiling, pinned literally: six waits from a 1s base
+    capped at 15s -- 1, 2, 4, 8, 15, 15 -- sum to exactly 45s, the total
+    the review deadline bounds besides and the keepalive margins were
+    checked against. None of the three numbers is free to drift."""
+    assert VERDICT_RETRIES == 6
+    assert VERDICT_BACKOFF.waits() == (1.0, 2.0, 4.0, 8.0, 15.0, 15.0)
+    assert sum(VERDICT_BACKOFF.waits()) == 45.0
 
 
 def test_the_jitter_scales_the_scheduled_wait(monkeypatch):
@@ -1223,7 +1451,9 @@ def test_a_rate_limited_create_names_its_waits_and_its_give_up_in_telemetry(
         range(1, DEFAULT_CREATE_RETRIES + 1)
     )
     assert all(e.fields["retry_after_s"] == 30.0 for e in waits)
-    assert all(e.fields["wait_s"] == 30.0 for e in waits)
+    # The honored Retry-After is jittered upward, never earlier than the
+    # header says: at least 30s, at most a tenth more.
+    assert all(30.0 <= e.fields["wait_s"] <= 33.0 for e in waits)
     gave_up = [
         e for e in telemetry.events if e.phase == "create" and e.step == "gave up"
     ]
@@ -1350,6 +1580,17 @@ def test_a_lens_runner_name_has_a_twelve_digit_suffix_and_fits_a_dns_label():
     suffix = name.removeprefix(base + "-")
     assert len(suffix) == 12 and all(c in "0123456789abcdef" for c in suffix)
     assert len(name) <= 63
+
+
+def test_the_whole_runner_name_with_its_nonce_fits_the_dns_label():
+    """The per-attempt nonce rides the base: a 13-digit pull request
+    number -- the largest the 63-character DNS label admits once the
+    nonce's `-` and four hex digits are appended -- keeps the whole name
+    a label."""
+    from atlas_reviewer.runner import lens_runner_name
+
+    event = PrEvent("example-org/example-app", 9_999_999_999_999, "b" * 40)
+    assert len(f"{lens_runner_name(event, 'any-lens')}-9f2e") <= 63
 
 
 def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch):
@@ -2812,7 +3053,13 @@ def test_stdin_roundtrip_reports_a_short_read_as_a_mismatch():
     assert outcome.report.status is RunnerStatus.COMPLETED
 
 
-def test_stdin_roundtrip_transport_failure_is_reported_not_fatal_to_the_probe():
+def test_stdin_roundtrip_transport_failure_is_reported_not_fatal_to_the_probe(
+    monkeypatch,
+):
+    # The raising exec is idempotent, so the verdict schedule retries it;
+    # its waits are not this test's subject.
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
     class StdinTimesOut(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             if stdin:
@@ -2872,6 +3119,7 @@ def test_every_lifecycle_phase_is_recorded_in_order():
         ("exec", "source unpack (detached)"),
         ("exec", "task hold"),
         ("unpack", "tar -xzf"),
+        ("exec", "source archive removal"),
         ("exec", "task hold"),
         ("exec", "ruff version (launch)"),
         ("exec", "ruff version (detached)"),
@@ -3031,6 +3279,20 @@ def test_an_exec_that_carries_stdin_never_detaches():
     run(api)
     uploads = [c[2] for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
     assert uploads and all("atlas-detach-launch" not in s for s in uploads)
+
+
+def test_the_unpack_starts_from_a_fresh_target():
+    """The extract is retryable -- a verdict loss on it is re-sent -- and
+    the re-run rebuilds instead of layering: the script starts by
+    removing its own work directory, so a half-extracted tree can never
+    survive into the tools."""
+    api = FakeSprites(rules=OK_RULES)
+    run(api)
+    launches = [
+        c[2] for c in api.calls if c[0] == "exec" and "atlas-detach-launch" in c[2]
+    ]
+    unpack = next(s for s in launches if "tar -xzf" in s)
+    assert unpack.index("rm -rf /work") < unpack.index("tar -xzf")
 
 
 # ----------------------------------------------- the detached exec's hold
@@ -3229,12 +3491,7 @@ def test_a_released_hold_never_refreshes_again():
 
     clock = FakeClock()
     hold = _ExecHold(
-        _Run(
-            api=FakeSprites(),
-            name=NAME,
-            deadline=Deadline(clock, 60.0),
-            telemetry=Telemetry(clock),
-        ),
+        _run_for_tests(api=FakeSprites(), name=NAME, clock=clock),
         "atlas-exec-abc",
     )
     hold._client = Recording()
@@ -3251,12 +3508,7 @@ def test_the_long_poll_wait_clamps_to_the_window_and_to_zero_at_its_end():
     all -- the plain read whose next loop iteration raises the labeled
     budget failure."""
     clock = FakeClock()
-    run = _Run(
-        api=FakeSprites(),
-        name=NAME,
-        deadline=Deadline(clock, 600.0),
-        telemetry=Telemetry(clock),
-    )
+    run = _run_for_tests(api=FakeSprites(), name=NAME, clock=clock, deadline_s=600.0)
     assert _long_poll_wait_s(run, 3.0) == DETACHED_LONG_POLL_MIN_WAIT_S
     assert _long_poll_wait_s(run, 2.0) == 0.0
 
@@ -3647,7 +3899,7 @@ def test_a_timed_out_tool_check_names_its_step_and_timing_not_a_bare_timeout(
     )
     assert first_failure.fields["timeout_s"] == PROBE_BUDGET_S
     retried = [e for e in rest if e.step == "retried"]
-    assert [e.fields["attempt"] for e in retried] == [1, 2, 3]
+    assert [e.fields["attempt"] for e in retried] == list(range(1, VERDICT_RETRIES + 1))
     assert "upload" not in {e.phase for e in events}
     assert events[-1].fields["cleanup"] == "destroyed (verified absent)"
 
@@ -3699,9 +3951,13 @@ def test_a_lost_chunk_exec_is_retried_and_the_file_lands_whole(monkeypatch):
     captured: dict[str, bytes] = {}
 
     class _Capture(_chunk_failure(1)):
-        def delete(self, name):
-            captured.update(self._get(name).files)
-            super().delete(name)
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                captured.update(self._get(name).files)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     outcome, events = run_traced(chunked_only(_Capture(rules=OK_RULES)))
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
@@ -3726,9 +3982,13 @@ def test_a_chunk_whose_append_landed_before_the_response_was_lost_lands_whole(
     captured: dict[str, bytes] = {}
 
     class _Capture(_chunk_failure(1, land_first=True)):
-        def delete(self, name):
-            captured.update(self._get(name).files)
-            super().delete(name)
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                captured.update(self._get(name).files)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     api = chunked_only(_Capture(rules=OK_RULES))
     outcome, events = run_traced(api)
@@ -3780,6 +4040,9 @@ def test_a_chunk_whose_append_may_still_be_running_is_not_retried(monkeypatch):
 
     class _Capture(_partial_chunk(0.5)):
         def delete(self, name):
+            # The upload failed closed, so no removal step ever ran: the
+            # partial write is captured at the destroy, exactly as the
+            # failed attempt left it.
             captured.update(self._get(name).files)
             super().delete(name)
 
@@ -3806,9 +4069,13 @@ def test_a_lost_first_chunk_on_a_fresh_sprite_recovers(monkeypatch):
     captured: dict[str, bytes] = {}
 
     class _Capture(_chunk_failure(1)):
-        def delete(self, name):
-            captured.update(self._get(name).files)
-            super().delete(name)
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                captured.update(self._get(name).files)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     outcome, events = run_traced(chunked_only(_Capture(rules=OK_RULES)))
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
@@ -3942,6 +4209,9 @@ def test_a_lost_setup_file_upload_is_retried_and_the_file_lands_whole(monkeypatc
 
     class _Capture(_chunk_failure(1)):
         def delete(self, name):
+            # This flow uploads the spec's declared files only -- no
+            # source archive, so no removal step -- and the landed bytes
+            # are captured at the destroy.
             captured.update(self._get(name).files)
             super().delete(name)
 
@@ -3998,11 +4268,12 @@ def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
     class ShortOnce(FakeSprites):
         captured: dict[str, bytes] = field(default_factory=dict)
 
-        def delete(self, name):
-            self.captured.update(self._get(name).files)
-            super().delete(name)
-
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                self.captured.update(self._get(name).files)
             if stdin and not dropped:
                 dropped.append(True)
                 return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
@@ -4035,15 +4306,18 @@ def test_a_short_mid_chunk_resyncs_from_the_confirmed_total():
     class ShortSecondChunk(FakeSprites):
         captured: dict[str, bytes] = field(default_factory=dict)
 
-        def delete(self, name):
-            self.captured.update(self._get(name).files)
-            super().delete(name)
-
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             if "cat >>" in argv[-1] and len(dropped) < 1:
                 dropped.append(1)
                 return super().exec(name, argv, stdin[:2000], timeout_s, first_byte_s)
             return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+        def delete(self, name):
+            # This flow uploads a scratch path only -- no source archive,
+            # so no removal step -- and the landed bytes are captured at
+            # the destroy.
+            self.captured.update(self._get(name).files)
+            super().delete(name)
 
     api = chunked_only(ShortSecondChunk(rules=OK_RULES))
     telemetry = Telemetry(FakeClock())
@@ -4285,6 +4559,7 @@ def test_the_trivial_tool_runs_through_the_review_sequence():
         "task socket probe", "task hold",
         "source unpack (launch)", "source unpack (detached)",
         "task hold",
+        "source archive removal",
         "source-file-count version", "source-file-count run",
     ]  # fmt: skip
 
@@ -4349,8 +4624,9 @@ def test_every_exec_of_a_review_uses_the_one_wrapper():
     # The compileall tool's execs are budgeted past the gateway window,
     # so each is a launch and a poll; the trivial tool's are in-band.
     # The detached execs' holds ride among them: the once-per-run socket
-    # probe, then a create and a delete per detached exec.
-    assert len(api.argv_seen) == 18
+    # probe, then a create and a delete per detached exec, and the
+    # unpack's post-verdict archive removal rides between the holds.
+    assert len(api.argv_seen) == 19
     for argv, stdin in zip(api.argv_seen, api.stdin_seen, strict=True):
         assert argv == exec_argv(_inner(argv[-1]), len(stdin))
 
@@ -4625,7 +4901,10 @@ def test_returned_tool_and_diagnostic_text_is_scrubbed(secret, scrub):
 
 
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
-def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(secret, scrub):
+def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(
+    secret, scrub, monkeypatch
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     outcome = _leaky_review(
         secret,
         scrub,
@@ -4638,7 +4917,11 @@ def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(secret, scrub):
 
 
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
-def test_returned_probe_checks_are_scrubbed(secret, scrub):
+def test_returned_probe_checks_are_scrubbed(secret, scrub, monkeypatch):
+    # The fake raises on execs the verdict schedule retries; the subject
+    # is the scrubbing, not the waiting.
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
     class Leaky(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             if stdin or "atlas-egress" in argv[-1]:

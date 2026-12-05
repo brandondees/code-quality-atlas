@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+from pathlib import Path
 
 import pytest
 
@@ -29,10 +30,16 @@ from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import (
     SOURCE_ARCHIVE,
     TRIVIAL_TOOL,
+    UNPACK_BUDGET_S,
     WORKDIR,
     RunnerJob,
     ToolRan,
+    decode_exec_output,
+    exec_argv,
+    parse_exit,
     run_disposable,
+    source_unpack_script,
+    strip_start,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
@@ -179,6 +186,24 @@ class MappedSprites(LocalSprites):
 
     def write_file(self, name, path, data, timeout_s=None):
         return super().write_file(name, self._mapped(path), data)
+
+
+def test_a_re_sent_source_extract_rebuilds_from_a_fresh_workdir(tmp_path):
+    """The extract's retry shape, run for real: the script starts by
+    removing its own work directory and never removes the archive (the
+    removal is the runner's separate step, after the extract's verdict is
+    in hand), so running it twice -- the re-send a verdict loss earns --
+    lands the same tree whole both times."""
+    api = MappedSprites()
+    api.root = str(tmp_path)
+    api.create("cqa-unpack-test")
+    Path(f"{tmp_path}/source.tar.gz").write_bytes(source_tarball({"a.py": b"x" * 100}))
+    script = source_unpack_script(LIMITS)
+    for _ in range(2):
+        raw = api.exec("cqa-unpack-test", exec_argv(script, 0), b"", UNPACK_BUDGET_S)
+        code, text = parse_exit(strip_start(decode_exec_output(raw)))
+        assert code == 0, text
+    assert (tmp_path / "work" / "a.py").read_bytes() == b"x" * 100
 
 
 def one_shot(tmp_path, archive, limits=LIMITS):

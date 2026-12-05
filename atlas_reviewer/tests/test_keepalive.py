@@ -29,6 +29,9 @@ from atlas_reviewer.runner import (
     Deadline,
     DeadlineExceededError,
     Session,
+    _Attempt,
+    _Create,
+    _Destroyer,
     _Run,
     run_session,
 )
@@ -712,7 +715,18 @@ def test_a_keepalive_refresh_does_not_overlap_a_tool_exec():
     stream with a tool, and the lock is what keeps them apart."""
     api = _Overlap()
     clock = FakeClock()
-    session = Session(_Run(api, "n", Deadline(clock, 30), Telemetry(clock)))
+    ledger = MemoryLedger()
+    telemetry = Telemetry(clock)
+    session = Session(
+        _Run(
+            api=api,
+            attempt=_Attempt("n"),
+            deadline=Deadline(clock, 30),
+            telemetry=telemetry,
+            ledger=ledger,
+            destroyer=_Destroyer(api, ledger, "n", telemetry, _Create(), clock),
+        )
+    )
     barrier = threading.Barrier(2)
 
     def one():

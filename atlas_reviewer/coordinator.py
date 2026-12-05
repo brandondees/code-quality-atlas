@@ -1859,6 +1859,7 @@ def _review_one(
         toolchain_root=toolchain_root,
         history_bundle=history.bundle if history is not None else None,
         history_base=history.base_sha if history is not None else "",
+        unique_names=True,
     )
     result = replace(
         _result(key, ledger.attempts(key), resolved, scrub(report.note), index),

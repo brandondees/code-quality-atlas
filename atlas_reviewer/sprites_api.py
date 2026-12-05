@@ -171,14 +171,31 @@ def _mark(
     exc: BoundaryError, method: str, url: str, resp: HttpResponse | None
 ) -> BoundaryError:
     """Attaches the failure's evidence to the error it raises: the
-    endpoint, the HTTP status when a response arrived, and the request id
-    that response named. The telemetry reads these off the raised error,
+    endpoint, the HTTP status when a response arrived, the request id
+    that response named, and the body's own `retryable` verdict when it
+    carried one. The telemetry reads these off the raised error,
     so every Sprites failure is logged with what it can be traced by."""
     exc.endpoint = f"{method} {safe_url(url)}"
     if resp is not None:
         exc.http_status = resp.status
         exc.request_id = _request_id(resp)
+        exc.retryable = _body_retryable(resp)
     return exc
+
+
+def _body_retryable(resp: HttpResponse) -> bool | None:
+    """The `retryable` field the error body carries (the Sprites
+    MessageError schema: "whether retrying the same request may succeed"),
+    when the body is a readable JSON object carrying a boolean. Any other
+    shape -- no body, a truncated one, a plain-text error -- is None, and
+    the caller's status-based read stays in charge."""
+    try:
+        data = json.loads(resp.body)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("retryable"), bool):
+        return data["retryable"]
+    return None
 
 
 def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:

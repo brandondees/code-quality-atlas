@@ -43,6 +43,15 @@ class BoundaryError(RuntimeError):
     """The request id the failed response's headers named, when it sent
     one -- the handle a provider's own logs are searched by."""
 
+    retryable: bool | None = None
+    """The `retryable` field the error body itself carried (the Sprites
+    MessageError schema: whether retrying the same request may succeed),
+    when the body was a readable one carrying a boolean. True agrees with
+    a retryable status; False overrides one -- the server's own word that
+    the same request will not succeed, which every retry loop treats as
+    final. None -- no body, an unreadable body, no such field -- leaves
+    the caller's status-based read in charge."""
+
 
 class KeyRefusedError(BoundaryError):
     """The model endpoint refused the key: credit exhausted (HTTP 402) or

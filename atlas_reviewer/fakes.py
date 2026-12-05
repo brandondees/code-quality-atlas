@@ -125,6 +125,10 @@ _WC_READ_RE = re.compile("wc -c < " + _TOKEN + r"\n\}")
 _RECEIVED_RE = re.compile(
     r"if \[ -e " + _TOKEN + r" \]; then wc -c < \1; else echo 0; fi\n\}"
 )
+# A bare `rm -f <path>` exec (the unpack's post-verdict archive removal):
+# the file leaves the fake's model the way it leaves the guest; the
+# builder quotes the path, so the capture is the quoted token shape.
+_RM_RE = re.compile("\\{ rm -f " + _TOKEN + r"\n\}")
 # The upload gate's digest read-back: a bare `sha256sum <path>` answered
 # from the same file model. The path is the sha256sum argument's only
 # argument, quoted like the others; the token-shaped capture is what
@@ -361,44 +365,61 @@ class FakeSprites:
             stdout, code = self._hold_answer(sprite, hold)
         elif detached is not None:
             stdout, code = detached
-        elif (resync := _RESYNC_RE.search(script)) is not None:
-            stdout, code = _resync_answer(
-                sprite, int(resync.group(1)), resync.group(2), resync.group(4), stdin
+        elif (filed := self._file_answer(sprite, script, stdin)) is not None:
+            stdout, code = filed
+        else:
+            stdout, code = self._answer(script, _fed(script, stdin))
+        start = f"{START_MARKER}\n" if START_MARKER in script else ""
+        return b"\x01" + f"{start}{stdout}\n{EXIT_MARKER}{code}\n".encode()
+
+    def _file_answer(
+        self, sprite: _Sprite, script: str, stdin: bytes
+    ) -> tuple[str, int] | None:
+        """The file-model answers the exec chain runs before its rules:
+        the upload shapes, the read-backs, the digest read-back and the
+        removal, all against the same `sprite.files` model -- or None
+        when the script names none of them."""
+        if (resync := _RESYNC_RE.search(script)) is not None:
+            return _resync_answer(
+                sprite,
+                int(resync.group(1)),
+                _guest_path(resync.group(2)),
+                resync.group(4),
+                stdin,
             )
-        elif (resync_empty := _RESYNC_EMPTY_RE.search(script)) is not None:
-            stdout, code = _resync_empty_answer(sprite, resync_empty.group(1), stdin)
-        elif (upload := _UPLOAD_RE.search(script)) is not None:
-            stdout, code = _upload_answer(sprite, upload, stdin)
-        elif (received_check := _RECEIVED_RE.search(script)) is not None:
+        if (resync_empty := _RESYNC_EMPTY_RE.search(script)) is not None:
+            return _resync_empty_answer(
+                sprite, _guest_path(resync_empty.group(1)), stdin
+            )
+        if (upload := _UPLOAD_RE.search(script)) is not None:
+            return _upload_answer(sprite, upload, stdin)
+        if (received_check := _RECEIVED_RE.search(script)) is not None:
             # The settle gate's guarded read-back: the script maps an
             # absent file to zero itself, so the fake models the script.
             target = _guest_path(received_check.group(1))
             if target in sprite.files:
-                stdout, code = str(len(sprite.files[target])), 0
-            else:
-                stdout, code = "0", 0
-        elif (digest := _SHA256_RE.search(script)) is not None:
+                return str(len(sprite.files[target])), 0
+            return "0", 0
+        if (digest := _SHA256_RE.search(script)) is not None:
             # The upload gate's digest read-back: the digest of the bytes
             # the fake's guest holds at the named path, or the exit 1 an
             # absent file's sha256sum gives.
             target = _guest_path(digest.group(1))
             held = sprite.files.get(target)
             if held is None:
-                stdout, code = "", 1
-            else:
-                stdout, code = f"{hashlib.sha256(held).hexdigest()}  {target}", 0
-        elif (read_back := _WC_READ_RE.search(script)) is not None:
+                return "", 1
+            return f"{hashlib.sha256(held).hexdigest()}  {target}", 0
+        if (read_back := _WC_READ_RE.search(script)) is not None:
             # A bare `wc -c <` of an absent path exits 1 with nothing on
             # stdout, the way the shell does.
             target = _guest_path(read_back.group(1))
             if target in sprite.files:
-                stdout, code = str(len(sprite.files[target])), 0
-            else:
-                stdout, code = "", 1
-        else:
-            stdout, code = self._answer(script, _fed(script, stdin))
-        start = f"{START_MARKER}\n" if START_MARKER in script else ""
-        return b"\x01" + f"{start}{stdout}\n{EXIT_MARKER}{code}\n".encode()
+                return str(len(sprite.files[target])), 0
+            return "", 1
+        if (removed := _RM_RE.search(script)) is not None:
+            sprite.files.pop(removed.group(1), None)
+            return "", 0
+        return None
 
     def write_file(
         self, name: str, path: str, data: bytes, timeout_s: float | None = None

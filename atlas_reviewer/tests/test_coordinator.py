@@ -2875,6 +2875,21 @@ def _acknowledge(request):
     return final(lens=match.group(1), digest=match.group(2))
 
 
+@pytest.fixture(autouse=True)
+def _pinned_name_nonce(monkeypatch):
+    """The live reviews mint a per-attempt runner-name nonce
+    (`unique_names`), so the run owns its name; the tests pin one value so
+    the fakes can name the exact Sprites a review creates."""
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: "9f2e")
+
+
+def _sprite_name(lens: str) -> str:
+    """The Sprite name a live review creates for `lens`: the
+    deterministic base the lens hashes into, plus the attempt nonce the
+    pinned fixture fixes."""
+    return f"{lens_runner_name(EVENT, lens)}-9f2e"
+
+
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
@@ -3122,7 +3137,7 @@ def test_a_rate_limited_create_degrades_only_that_lens(tmp_path, monkeypatch):
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
     # A runner name hashes the lens label into its suffix, so the fake
     # refuses by the name this review gives this lens's runs.
-    refused_names = {lens_runner_name(EVENT, f"{OTHER}:{i}") for i in range(2, 8)}
+    refused_names = {_sprite_name(f"{OTHER}:{i}") for i in range(2, 8)}
 
     class Refused(LocalSprites):
         def create(self, name):
@@ -3160,7 +3175,7 @@ def test_a_rate_limited_create_degrades_only_that_lens(tmp_path, monkeypatch):
 def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(tmp_path):
     """A 502 on one lens's tree upload fails that runner; the review keeps
     the other lens's result and cannot approve on the gap."""
-    refused_names = {lens_runner_name(EVENT, f"{OTHER}:{i}") for i in range(2, 8)}
+    refused_names = {_sprite_name(f"{OTHER}:{i}") for i in range(2, 8)}
 
     class Lost(LocalSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
@@ -3197,7 +3212,7 @@ def test_a_later_clean_run_supersedes_an_earlier_not_run_for_coverage(
     held at COMMENT, while the failure stays in the draft, marked
     recovered."""
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
-    refused_names = {lens_runner_name(EVENT, f"{OTHER}:2")}
+    refused_names = {_sprite_name(f"{OTHER}:2")}
 
     class Refused(LocalSprites):
         def create(self, name):
@@ -3295,7 +3310,7 @@ def test_the_coordinator_passes_its_create_retries_to_the_runner(tmp_path, monke
     refused lens makes exactly one create per run, with no waits (not the
     runner's default six)."""
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
-    refused_names = {lens_runner_name(EVENT, f"{OTHER}:{i}") for i in range(2, 8)}
+    refused_names = {_sprite_name(f"{OTHER}:{i}") for i in range(2, 8)}
 
     class Refused(LocalSprites):
         def create(self, name):
@@ -3328,7 +3343,7 @@ def test_a_garbage_retry_after_degrades_instead_of_crashing(tmp_path, monkeypatc
     failure reached through a header. The fake reads its header value the
     way the adapter does, through the real `parse_retry_after`."""
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
-    refused_names = {lens_runner_name(EVENT, f"{OTHER}:{i}") for i in range(2, 8)}
+    refused_names = {_sprite_name(f"{OTHER}:{i}") for i in range(2, 8)}
 
     class Garbage(LocalSprites):
         def create(self, name):
