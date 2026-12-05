@@ -731,8 +731,10 @@ class _CountedModel:
     counted when it is attempted, not when it answers -- a model call
     that raised (a BYOK refusal, a transport error) is still a call the
     re-provision must not sit behind. The dollar side needs no counter --
-    a turn reserves its own spend before it is sent -- but no turn means
-    no reservation either."""
+    the turn itself reserves its spend before it is sent, though a
+    reservation can also be made by a call the counter never sees, so
+    the reservation ledger, not this counter, is what spend accounting
+    reads."""
 
     model: LensModel
     turns: list[Any] = field(default_factory=list)
@@ -915,7 +917,13 @@ def review_lens(
         single = synthesize(
             [ran.result],
             ran.secrets,
-            ran.report,
+            # The same recovery rule the pooled review applies: a
+            # re-provisioned lens's earlier failed runner does not hold
+            # the single-lens review's coverage back when its standing
+            # runner completed (D1036), while an unverified delete of
+            # either still blocks and is the report the Runner line
+            # shows.
+            _combined_runner(_marked_run_reports((ran,))),
             ran.spend,
             ran.flagged,
             context_omissions=omissions,
@@ -1395,7 +1403,10 @@ def _review_lenses(
     flagged = tuple(value for ran in runs for value in ran.flagged)
     # Every lens runner's report is kept, the re-provisioned lens's
     # earlier ones included, so an unverified delete of any of them is
-    # named in the draft.
+    # named in the draft. Each report carries whether a re-provision
+    # recovered it under the lens's standing completed runner: a
+    # recovered failure does not hold the review's coverage back (D1036),
+    # while an unverified delete still blocks and stays visible.
     reports = tuple(
         report
         for ran in runs
@@ -1404,11 +1415,12 @@ def _review_lenses(
             *(() if ran.report is None else (ran.report,)),
         )
     )
+    marked = _marked_run_reports(runs)
     grounding = shared_grounding.stored()
     review = synthesize(
         [ran.result for ran in runs],
         secrets,
-        _combined_runner(reports),
+        _combined_runner(marked),
         spend,
         flagged,
         context_omissions=omissions,
@@ -1739,18 +1751,46 @@ def _record_progress(
     telemetry.record(PROGRESS_PHASE, step, fields)
 
 
-def _combined_runner(reports: Sequence[RunnerReport]) -> RunnerReport | None:
+def _marked_run_reports(
+    runs: Sequence[_LensRun],
+) -> tuple[tuple[RunnerReport, bool], ...]:
+    """Every lens runner's report, paired with whether a re-provision
+    recovered it: an earlier runner's failure is recovered when the same
+    lens's standing runner completed (D1036) -- the re-provision is the
+    retry the failure earned -- and the standing runner's own report is
+    never marked recovered."""
+    return tuple(
+        (report, report is not ran.report and _standing_completed(ran))
+        for ran in runs
+        for report in (
+            *ran.earlier_reports,
+            *(() if ran.report is None else (ran.report,)),
+        )
+    )
+
+
+def _standing_completed(ran: _LensRun) -> bool:
+    return ran.report is not None and ran.report.status is RunnerStatus.COMPLETED
+
+
+def _combined_runner(
+    marked: Sequence[tuple[RunnerReport, bool]],
+) -> RunnerReport | None:
     """The report the draft's Runner line shows: a runner that did not
-    complete, else one whose delete was not verified, else the last."""
-    if not reports:
+    complete -- unless a re-provision recovered it under its lens's
+    standing completed runner (D1036), in which case the failure does
+    not hold the review's coverage back -- else one whose delete was not
+    verified, which blocks and stays visible whatever the recovery, else
+    the last."""
+    if not marked:
         return None
-    for report in reports:
-        if report.status is not RunnerStatus.COMPLETED:
+    for report, recovered in marked:
+        if report.status is not RunnerStatus.COMPLETED and not recovered:
             return report
-    for report in reports:
+    for report, _ in marked:
         if report.cleanup is CleanupStatus.DESTROY_UNVERIFIED:
             return report
-    return reports[-1]
+    return marked[-1][0]
 
 
 def _review_one(
@@ -2031,8 +2071,8 @@ def _provisioned_report(
             )
         note = (
             "the first create was refused before the lens's first model "
-            "call, and the lens ran once more on a fresh Sprite "
-            "(the create was refused)"
+            "call, and the lens spent its one re-provision on a fresh "
+            "Sprite (the create was refused)"
         )
         try:
             return provision(), note, earlier
@@ -2047,7 +2087,8 @@ def _provisioned_report(
         )
     note = (
         "the first runner failed before the lens's first model call, and "
-        f"the lens ran once more on a fresh Sprite ({first_failure})"
+        "the lens spent its one re-provision on a fresh Sprite "
+        f"({first_failure})"
     )
     try:
         return provision(), note, (first,)
