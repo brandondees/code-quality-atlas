@@ -345,6 +345,49 @@ def test_the_extract_lands_the_tree_at_the_toolchain_root(tmp_path):
     assert not any("atlas-setup-ran" in s for s in _scripts(api))
 
 
+def test_a_re_sent_toolchain_extract_rebuilds_from_a_fresh_root(tmp_path):
+    """The extract's retry shape, run for real: the script starts by
+    removing its own root, so a re-sent extract -- the retry a verdict
+    loss earns -- lands the same tree whole instead of layering onto a
+    half-extracted one."""
+    from atlas_reviewer.runner import (
+        TOOLCHAIN_TAG,
+        decode_exec_output,
+        exec_argv,
+        parse_exit,
+        strip_start,
+        toolchain_extract_script,
+    )
+
+    tree = tmp_path / TOOLCHAIN_DIR
+    tree.mkdir()
+    (tree / "bin").mkdir()
+    (tree / "bin" / "pytest").write_bytes(b"#!/bin/sh\n")
+    (tree / "manifest-marker").write_bytes(b"payload\n")
+    (tree / "bin" / "python3").symlink_to("/usr/bin/python3")
+    base = os.path.realpath("/usr/bin/python3")
+    archive = ToolchainArchive(
+        archive_file_name(IDENTITY),
+        IDENTITY,
+        pack_archive(tree, IDENTITY, base_interpreter=base),
+        base,
+        str(tree),
+    )
+    archive_file = tmp_path / "toolchain.tar.gz"
+    archive_file.write_bytes(archive.data)
+    root = str(tmp_path / "extracted")
+    api = LocalSprites()
+    api.create(NAME)
+    script = toolchain_extract_script(str(archive_file), root, base)
+    for _ in range(2):
+        raw = api.exec(NAME, exec_argv(script, 0), b"", 300.0)
+        code, text = parse_exit(strip_start(decode_exec_output(raw)))
+        assert code == 0, text
+        assert f"{TOOLCHAIN_TAG}:extracted" in text
+    assert (Path(root) / "manifest-marker").read_bytes() == b"payload\n"
+    assert (Path(root) / "bin" / "pytest").exists()
+
+
 # ------------------------------------------------------- the bridge chain
 
 

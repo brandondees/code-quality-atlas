@@ -473,6 +473,7 @@ def _run_tools(
         clock=deps.clock,
         telemetry=deps.telemetry,
         first_frame_s=config.first_frame_s,
+        unique_names=True,
     )
     _record_tool_results(event, deps, config, collected, result.results, result.report)
     return result.report, result.results

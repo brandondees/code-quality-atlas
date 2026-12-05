@@ -141,6 +141,30 @@ def test_a_response_without_a_request_id_header_leaves_it_empty():
     assert caught.value.endpoint == f"POST {API_S}/v1/sprites"
 
 
+def test_an_error_body_s_retryable_field_rides_the_error():
+    """The MessageError body's own `retryable` -- the server's word on
+    whether the same request may succeed -- travels on the raised error,
+    for the retry loops to honor over the status."""
+    body = json.dumps({"error": "control plane unavailable", "retryable": False})
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(Recorder(ok(status=503, body=body.encode())), "t").create(NAME)
+    assert caught.value.retryable is False
+
+    body = json.dumps({"error": "busy", "retryable": True})
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(Recorder(ok(status=503, body=body.encode())), "t").create(NAME)
+    assert caught.value.retryable is True
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"error": "no such field"}', b"gateway timeout", b""]
+)
+def test_an_error_body_without_a_readable_retryable_leaves_it_none(body):
+    with pytest.raises(BoundaryError) as caught:
+        SpritesClient(Recorder(ok(status=503, body=body)), "t").create(NAME)
+    assert caught.value.retryable is None
+
+
 def test_an_oversized_request_id_header_is_capped_not_echoed_whole():
     """A hostile proxy's oversized header does not land verbatim in the
     error's text, an event, or a stderr line."""

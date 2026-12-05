@@ -272,23 +272,38 @@ _FRAMING_BYTES = dict.fromkeys(range(0x05))
 # capped at 60s -- `DEFAULT_CREATE_RETRIES` waits spend about two minutes
 # before the create gives up, against the old three waits of 1, 2 and 4s
 # that gave up inside seven. The runner's deadline bounds it sooner. A
-# Retry-After the server names is honored up to `CREATE_RETRY_AFTER_CAP_S`,
+# Retry-After the server names is honored up to `RETRY_AFTER_CAP_S`,
 # so one huge value cannot park a lens's whole deadline in a single wait.
 CREATE_BACKOFF_BASE_S = 2.0
 CREATE_BACKOFF_MAX_S = 60.0
-CREATE_RETRY_AFTER_CAP_S = 120.0
+RETRY_AFTER_CAP_S = 120.0
 DEFAULT_CREATE_RETRIES = 6
 # How a create the server answered with success but whose response then
 # stalled is retried (#934): the name is deleted and verified absent
 # before every retry -- the success status is this run's own answer, so
 # the name is this run's Sprite -- and the waits are short -- 0.5s, 1s,
 # 2s -- because a stalled control plane costs a lens seconds of waiting,
-# not the 429 schedule's minutes. The same schedule serves
-# `_create_attempts` and `_control_retries`, which wraps `_provision`'s
-# deny-all flip, policy read-back and memory limit.
+# not the 429 schedule's minutes. The same schedule serves the chunk
+# fallback's and the write path's own bounded retries.
 CONTROL_RETRIES = 3
 CONTROL_RETRY_BASE_S = 0.5
 CONTROL_RETRY_MAX_S = 8.0
+# How a verdict loss on an idempotent call -- a 5xx, a reset connection, a
+# stalled response, a socket timeout -- is retried: five waits, full
+# jitter, doubling from 1s and capped at 15s, so the whole schedule spends
+# at most about 45s waiting (on average about half that) before it gives
+# up and the runner fails -- a brownout worth waiting out is waited out,
+# and one worth re-provisioning is handed to the coordinator's fresh
+# runner sooner than minutes would. Every wait is bounded by the
+# review's remaining deadline first. The exec path runs these waits while
+# holding the lock the keepalive refreshes through: the refresh runs
+# every REFRESH_S (60s) against a hold expiry of about five minutes and
+# a stuck refresh holding the lock at most its own 15s budget, so a
+# schedule that delays one refresh by at most its ~45s plus that 15s
+# budget still lands the next refresh minutes inside the hold's expiry.
+VERDICT_RETRIES = 5
+VERDICT_BACKOFF_BASE_S = 1.0
+VERDICT_BACKOFF_CAP_S = 15.0
 # How many creates one review may have in flight at once. The 2026-11-14
 # trials saw about 12 Sprites starting together draw 429s the short backoff
 # could not wait out; the coordinator passes a gate of this size
@@ -611,17 +626,52 @@ class _Create:
     outcome: CreateOutcome = "not started"
 
 
+def _next_nonce() -> str:
+    """A fresh per-attempt name suffix: four hex digits over the caller's
+    base, so two runs deriving the same base collide only against 65,536
+    -- and a collision is a 409 refusal, never a touched Sprite."""
+    return secrets.token_hex(2)
+
+
+@dataclass
+class _Attempt:
+    """The runner name one create attempt owns. A run with `owned_names`
+    starts every attempt -- the first included -- on its own nonce over
+    the caller's base name, so no sibling review can hold the name it is
+    about to create, and rotates to a fresh nonce after a create whose
+    verdict was lost was deleted and verified absent. Without it the name
+    is exactly the caller's, deterministic and shared by construction."""
+
+    base: str
+    nonce: str = ""
+
+    @property
+    def name(self) -> str:
+        return f"{self.base}-{self.nonce}" if self.nonce else self.base
+
+    def rotate(self) -> None:
+        self.nonce = _next_nonce()
+
+
 @dataclass(frozen=True)
 class _Run:
     api: SpritesApi
-    name: str
+    attempt: _Attempt
     deadline: Deadline
     telemetry: Telemetry
+    ledger: RunnerLedger
+    destroyer: _Destroyer
     first_frame_s: float = FIRST_FRAME_BUDGET_S
     create: _Create = field(default_factory=_Create)
     exec_lock: threading.Lock = field(default_factory=threading.Lock)
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
+    # Whether this run owns its name: `unique_names` minted the current
+    # attempt's nonce, so no sibling review can hold the name and a create
+    # whose verdict was lost may delete it, verify it absent, and retry
+    # under a fresh one. False keeps the caller's exact name and the
+    # #934-only delete-verify.
+    owned_names: bool = False
     setup: SetupSpec | None = None
     # The baked toolchain archive (issue #819, D95): present and matching,
     # the runner provisions from it and never opens egress at all; None
@@ -653,15 +703,22 @@ class _Run:
     # is derived from its name.
     neutral_dir: str = NEUTRAL_DIR
 
+    @property
+    def name(self) -> str:
+        """The current attempt's runner name: the caller's base, plus the
+        attempt's nonce when the run owns its names."""
+        return self.attempt.name
+
 
 @dataclass(frozen=True)
 class _Exec:
     """One exec: the lifecycle stage it belongs to, what it is for (its
     telemetry step), the script, the stdin bytes, and its own budget.
     `idempotent` marks the execs whose re-run cannot corrupt anything --
-    the read-only probes and the version checks -- which is what makes a
-    verdict loss on them retryable; a non-idempotent exec (a tool run, a
-    setup command, an unpack, an upload chunk) raises on its first
+    the read-only probes, the version checks, the extract that starts by
+    removing its own target directory -- which is what makes a verdict
+    loss on them retryable; a non-idempotent exec (a tool run, a setup
+    command, an upload chunk) raises on its first
     failure and its own owner decides what a retry may re-send."""
 
     stage: str
@@ -820,6 +877,12 @@ class _Destroyer:
         self._status: CleanupStatus | None = None
         self.deleted = False
         self._budget_start: float | None = None
+
+    def rename(self, name: str) -> None:
+        """The create retry's fresh name: after a rotation, every delete
+        and verification names the Sprite the retry actually made."""
+        with self._lock:
+            self._name = name
 
     def _budget_left(self) -> float:
         if self._budget_start is None:
@@ -1019,19 +1082,24 @@ def _disposable(
     python_candidates: Sequence[str] | None = None,
     toolchain: ToolchainArchive | None = None,
     toolchain_root: str = TOOLCHAIN_ROOT,
+    unique_names: bool = False,
 ) -> RunnerReport:
     """Run `body` on a fresh, policy-verified Sprite; always destroy it."""
     deadline = Deadline(clock, deadline_s)
+    attempt = _Attempt(name, _next_nonce() if unique_names else "")
+    create = _Create()
+    destroyer = _Destroyer(api, ledger, attempt.name, telemetry, create, clock)
     run = _Run(
-        api, name, deadline, telemetry, first_frame_s,
+        api, attempt, deadline, telemetry, ledger, destroyer,
+        first_frame_s=first_frame_s,
+        create=create, owned_names=unique_names,
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
-    destroyer = _Destroyer(api, ledger, name, telemetry, run.create, clock)
-    ledger.record(name)
-    telemetry.record("ledger", "record runner name", {"runner": name})
+    ledger.record(run.name)
+    telemetry.record("ledger", "record runner name", {"runner": run.name})
 
     def on_deadline() -> None:
         deadline.expired.set()
@@ -1120,6 +1188,7 @@ def run_session(
     python_candidates: Sequence[str] | None = None,
     toolchain: ToolchainArchive | None = None,
     toolchain_root: str = TOOLCHAIN_ROOT,
+    unique_names: bool = False,
 ) -> RunnerReport:
     """`body` on a fresh disposable runner with the same lifecycle as a
     review: recorded in the ledger, provisioned deny-all and verified,
@@ -1127,13 +1196,17 @@ def run_session(
     return value is the report's note. `create_gate`, when given, is how
     many creates may be in flight at once across the callers sharing it;
     `create_retries` is how many times a 429'd create waits and retries.
-    A `setup` spec (issue #819, D95) runs the repo's declared setup
-    commands with egress still allowed, before the deny-all flip and
-    before anything of the review -- the body included -- executes; every
-    exec after the flip runs under verified deny-all. A `toolchain`
-    archive, when given instead, replaces that phase: the baked toolchain
-    is uploaded and extracted on the fresh runner, which never needs
-    egress at all, and the flip follows the extract."""
+    `unique_names` gives every create attempt its own nonce over `name`,
+    so the run owns the name and a create whose verdict was lost is
+    deleted, verified absent, and retried under a fresh one; the default
+    keeps the caller's exact name. A `setup` spec (issue #819, D95) runs
+    the repo's declared setup commands with egress still allowed, before
+    the deny-all flip and before anything of the review -- the body
+    included -- executes; every exec after the flip runs under verified
+    deny-all. A `toolchain` archive, when given instead, replaces that
+    phase: the baked toolchain is uploaded and extracted on the fresh
+    runner, which never needs egress at all, and the flip follows the
+    extract."""
     return _disposable(
         api, ledger, lambda run: body(Session(run)), name=name,
         deadline_s=deadline_s, clock=clock,
@@ -1141,6 +1214,7 @@ def run_session(
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
+        unique_names=unique_names,
     )  # fmt: skip
 
 
@@ -1156,6 +1230,7 @@ def run_disposable(
     first_frame_s: float = FIRST_FRAME_BUDGET_S,
     create_retries: int = DEFAULT_CREATE_RETRIES,
     create_gate: threading.Semaphore | None = None,
+    unique_names: bool = False,
 ) -> RunnerOutcome:
     """The review's exec sequence: tool check, upload, unpack, then each
     available tool. An archive over the upload cap, or one
@@ -1195,6 +1270,7 @@ def run_disposable(
         api, ledger, body, name=name, deadline_s=deadline_s, clock=clock,
         telemetry=telemetry, first_frame_s=first_frame_s,
         create_retries=create_retries, create_gate=create_gate,
+        unique_names=unique_names,
     )  # fmt: skip
     scrub = telemetry.scrub
     return RunnerOutcome(
@@ -1543,52 +1619,123 @@ def _upload_check(run: _Run) -> str:
     return f"ok: uploaded {sizes} bytes"
 
 
+@dataclass(frozen=True)
+class Backoff:
+    """One retry contract's shape -- the parameters every retry loop
+    shares instead of each carrying its own schedule (#943): `retries`
+    waits after the first attempt, each doubling from `base_s` and capped
+    at `cap_s`; a scheduled wait is drawn under jitter so pooled callers
+    do not retry in step, half-jitter (half to the whole of the wait) by
+    default and full jitter (uniform from zero up to the wait) when
+    `full_jitter` is set; and a Retry-After the server named is honored
+    over the schedule, never earlier than it says (at most a tenth more,
+    so pooled callers still do not retry in step), clamped to
+    `retry_after_cap_s` when the contract sets one and to `cap_s`
+    otherwise."""
+
+    retries: int
+    base_s: float
+    cap_s: float
+    full_jitter: bool = False
+    retry_after_cap_s: float | None = None
+
+    def waits(self) -> tuple[float, ...]:
+        """The scheduled wait ceilings, one per retry."""
+        return tuple(
+            min(self.base_s * 2**i, self.cap_s) for i in range(max(self.retries, 0))
+        )
+
+    def wait(self, attempt: int, retry_after: float | None = None) -> float:
+        """The wait before retry number `attempt` (0-based): the server's
+        Retry-After when it named one, else the scheduled wait, jittered."""
+        if retry_after is not None:
+            cap = (
+                self.retry_after_cap_s
+                if self.retry_after_cap_s is not None
+                else self.cap_s
+            )
+            base = min(max(retry_after, 0.0), cap)
+            return base * random.uniform(1.0, 1.1)
+        scheduled = min(self.base_s * 2 ** max(attempt, 0), self.cap_s)
+        if self.full_jitter:
+            return random.uniform(0.0, scheduled)
+        return scheduled * random.uniform(0.5, 1.0)
+
+
+CREATE_BACKOFF = Backoff(
+    retries=DEFAULT_CREATE_RETRIES,
+    base_s=CREATE_BACKOFF_BASE_S,
+    cap_s=CREATE_BACKOFF_MAX_S,
+    retry_after_cap_s=RETRY_AFTER_CAP_S,
+)
+CONTROL_BACKOFF = Backoff(
+    retries=CONTROL_RETRIES,
+    base_s=CONTROL_RETRY_BASE_S,
+    cap_s=CONTROL_RETRY_MAX_S,
+    retry_after_cap_s=RETRY_AFTER_CAP_S,
+)
+VERDICT_BACKOFF = Backoff(
+    retries=VERDICT_RETRIES,
+    base_s=VERDICT_BACKOFF_BASE_S,
+    cap_s=VERDICT_BACKOFF_CAP_S,
+    full_jitter=True,
+    retry_after_cap_s=RETRY_AFTER_CAP_S,
+)
+
+
+def _create_waits(retries: int) -> tuple[float, ...]:
+    """The 429 create schedule's waits for a run given `retries`."""
+    return replace(CREATE_BACKOFF, retries=retries).waits()
+
+
 def _control_waits(retries: int) -> tuple[float, ...]:
-    """`retries` short waits, doubling from `CONTROL_RETRY_BASE_S` and
-    capped at `CONTROL_RETRY_MAX_S`: the schedule shared by
-    `_create_attempts` (a create whose success answer stalled, #934) and
-    `_control_retries` (`_provision`'s deny-all flip, policy read-back and
-    memory limit) -- with the default three, at most 3.5s of waiting
-    between attempts, against the 429 schedule's minutes."""
-    return tuple(
-        min(CONTROL_RETRY_BASE_S * 2**i, CONTROL_RETRY_MAX_S)
-        for i in range(max(retries, 0))
-    )
+    """The short control schedule's waits for a contract given `retries`:
+    the create-stall and the upload paths' bounded retries."""
+    return replace(CONTROL_BACKOFF, retries=retries).waits()
 
 
-def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T]) -> T:
-    """One control-plane call with the verdict-loss schedule (#934): a
-    stalled response, a 5xx, a dead connection -- and a 429, which is a
-    rate refusal, not a verdict on the request -- is retried on
-    `_control_waits`, honoring the server's Retry-After; a 4xx refusal or
-    a 404 is final, the same definitive answers the create path never
-    retries, and so is every other `BoundaryError` that delivered an
-    answer (`_is_verdict_loss`) -- including a stall whose status line
-    already refused the request. The runner's deadline bounds the loop,
-    checked before and after every wait. Exhaustion re-raises the last error, and the
-    caller's own check after this returns is what stays fail-closed: an
-    egress flip whose read-back never confirmed deny-all raises, and no
-    lens runs."""
-    t = run.telemetry
-    waits = _control_waits(CONTROL_RETRIES)
+def _retry_losses[T](
+    run: _Run,
+    backoff: Backoff,
+    call: Callable[[], T],
+    *,
+    stage: str,
+    step: str,
+    lost: Callable[[BoundaryError], bool],
+) -> T:
+    """One call with the verdict-loss retries behind it: a 429 -- a rate
+    refusal, not a verdict on the request -- and every loss `lost` names
+    are retried on `backoff`'s schedule, the server's Retry-After honored
+    when one came; an error body whose own `retryable` is false is final
+    whatever the status; a 4xx refusal or a 404 is final, the same
+    definitive answers the create path never retries. Each failed attempt
+    is recorded with its attempt number and the request's evidence, every
+    wait is deadline-checked on both sides, and exhaustion re-raises the
+    last error -- the caller's own check after this returns is what stays
+    fail-closed."""
     attempt = 0
     while True:
         try:
             return call()
         except RateLimitedError as exc:
-            if attempt >= len(waits):
+            if attempt >= len(backoff.waits()) or exc.retryable is False:
                 raise
             error: BoundaryError = exc
-            delay = _wait_s(exc.retry_after, waits[attempt])
+            delay = backoff.wait(attempt, exc.retry_after)
         except (RefusedError, NotFoundError):
             raise
         except BoundaryError as exc:
-            if attempt >= len(waits) or not _is_verdict_loss(exc):
+            if (
+                attempt >= len(backoff.waits())
+                or not lost(exc)
+                or exc.retryable is False
+            ):
                 raise
             error = exc
-            delay = _wait_s(None, waits[attempt])
-        t.record(
-            stage, "retried",
+            delay = backoff.wait(attempt)
+        run.telemetry.record(
+            stage,
+            "retried",
             {
                 "step": step,
                 "attempt": attempt + 1,
@@ -1601,6 +1748,23 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
         _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
         run.deadline.check(f"{step} retry")
         attempt += 1
+
+
+def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T]) -> T:
+    """One control-plane call with the verdict-loss schedule: a stalled
+    response, a 5xx, a dead connection -- and a 429 -- is retried on the
+    verdict schedule (`VERDICT_BACKOFF`), honoring the server's
+    Retry-After and the error body's own `retryable` verdict; a 4xx
+    refusal or a 404 is final, the same definitive answers the create
+    path never retries, and so is every other `BoundaryError` that
+    delivered an answer (`_is_verdict_loss`) -- including a stall whose
+    status line already refused the request. The runner's deadline bounds
+    the loop. Exhaustion re-raises the last error, and the caller's own
+    check after this returns is what stays fail-closed: an egress flip
+    whose read-back never confirmed deny-all raises, and no lens runs."""
+    return _retry_losses(
+        run, VERDICT_BACKOFF, call, stage=stage, step=step, lost=_is_verdict_loss
+    )
 
 
 def _is_plain_boundary_error(exc: BoundaryError) -> bool:
@@ -1637,27 +1801,6 @@ def _is_verdict_loss(exc: BoundaryError) -> bool:
     return isinstance(exc, TransportTimeoutError) or _is_plain_boundary_error(exc)
 
 
-def _create_waits(retries: int) -> tuple[float, ...]:
-    """`retries` waits, doubling from `CREATE_BACKOFF_BASE_S` and capped at
-    `CREATE_BACKOFF_MAX_S`. The default six spend at most about two minutes
-    waiting a 429 out; the runner's deadline bounds the whole loop sooner."""
-    return tuple(
-        min(CREATE_BACKOFF_BASE_S * 2**i, CREATE_BACKOFF_MAX_S)
-        for i in range(max(retries, 0))
-    )
-
-
-def _wait_s(retry_after: float | None, scheduled: float) -> float:
-    """The server's Retry-After exactly, clamped to `[0,
-    CREATE_RETRY_AFTER_CAP_S]` -- a Retry-After of 0 is what the server
-    asked for, so the next create goes out at once -- or, when no header
-    came, the scheduled wait, jittered so pooled lenses do not retry in
-    step."""
-    if retry_after is None:
-        return scheduled * random.uniform(0.5, 1.0)
-    return min(max(retry_after, 0.0), CREATE_RETRY_AFTER_CAP_S)
-
-
 def _create_with_backoff(run: _Run) -> None:
     """Sprites answers HTTP 429 when several creates arrive together.
     The #636 live run refused two of ten creates before anything existed,
@@ -1690,43 +1833,109 @@ def _create_with_backoff(run: _Run) -> None:
         gate.release()
 
 
+def _rotate_runner_name(run: _Run) -> None:
+    """Mints the next attempt's name: a fresh nonce over the same base,
+    so the retry's create is a name no earlier outcome and no sibling
+    review is entangled with. The new name is recorded in the ledger
+    before the old entry is cleared -- the old name was just deleted and
+    verified absent, and a crash between the two writes must never leave
+    a live name unrecorded."""
+    previous = run.name
+    run.attempt.rotate()
+    run.ledger.record(run.name)
+    run.ledger.clear(previous)
+    run.destroyer.rename(run.name)
+    run.telemetry.record("ledger", "record runner name", {"runner": run.name})
+
+
+def _create_gave_up(t: Telemetry, exc: BoundaryError, attempts: int) -> None:
+    t.record(
+        "create", "gave up",
+        {"attempts": attempts + 1, **failure_evidence(exc)},
+        status=ERROR, error=str(exc),
+    )  # fmt: skip
+
+
+def _wait_out_create(run: _Run, delay: float) -> None:
+    run.deadline.check("create retry")
+    _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+    run.deadline.check("create retry")
+
+
+def _clean_the_name(run: _Run) -> bool:
+    """Delete the current attempt's name and verify it absent, rotating to
+    a fresh nonce when the run owns its name; False when the delete could
+    not be verified (the caller stops, the sweep owning the name)."""
+    if not _delete_unsettled_create(run):
+        return False
+    if run.owned_names:
+        _rotate_runner_name(run)
+    return True
+
+
+def _after_the_cleanup(
+    run: _Run, t: Telemetry, exc: BoundaryError, backoff: Backoff, done: int
+) -> bool:
+    """The bounded wait between two recovered create attempts: False when
+    the schedule is spent -- the give-up recorded, the caller re-raises."""
+    if done >= len(backoff.waits()):
+        _create_gave_up(t, exc, done)
+        return False
+    delay = backoff.wait(done)
+    t.record(
+        "create",
+        "stall retry",
+        {
+            "attempt": done + 1,
+            "wait_s": round(delay, 1),
+            "runner": run.name,
+            **failure_evidence(exc),
+        },
+    )  # fmt: skip
+    _wait_out_create(run, delay)
+    return True
+
+
 def _create_attempts(run: _Run) -> None:
-    """The create itself, with the 429 waits and, since #934, the
-    success-stall's own short schedule. `unknown` is set only while a
-    create call is actually in flight or its outcome is genuinely unclear:
-    the call's own 429 says nothing was made, so the outcome goes back to
-    `not started` for the wait, and a deadline that fires during it leaves
-    cleanup nothing to guess about. The one verdict loss the loop cleans
-    up after is a response that stopped arriving after the server had
-    already answered success: that status line is this run's own answer,
-    so the name it names is this run's Sprite, and it is deleted and
-    verified absent before the retry or the give-up. Every other ending --
-    a 5xx, a server that never sent a byte, a connection that died
-    mid-exchange -- keeps the outcome `unknown` and stops: nothing in it
-    says the server acted on this create, and a sibling review of the same
-    commit may hold the name."""
-    api, name, t = run.api, run.name, run.telemetry
-    waits = _create_waits(run.create_retries)
-    stall_waits = _control_waits(CONTROL_RETRIES)
+    """The create itself, with the 429 waits and the verdict-loss
+    recoveries. `unknown` is set only while a create call is actually in
+    flight or its outcome is genuinely unclear: the call's own 429 says
+    nothing was made, so the outcome goes back to `not started` for the
+    wait, and a deadline that fires during it leaves cleanup nothing to
+    guess about.
+
+    A run that owns its name (the per-attempt nonce) recovers from every
+    verdict loss -- a 5xx, a server that never sent a byte, a connection
+    that died mid-exchange, a stalled response, and the success-stall
+    whose status line is this run's own answer -- by deleting the name,
+    verifying it absent, and retrying under a fresh one, bounded by the
+    verdict schedule and the deadline. A run that does not own its name
+    keeps the #934 split: only the success-stall is cleaned (that status
+    line is this run's own answer, so the name is this run's Sprite) and
+    retried on the same name; every other ending keeps the outcome
+    `unknown` and stops, because nothing in it says the server acted on
+    this create and a sibling review of the same commit may hold the
+    name."""
+    api, t = run.api, run.telemetry
+    create_backoff = replace(CREATE_BACKOFF, retries=run.create_retries)
+    waits = create_backoff.waits()
+    recovery_backoff = VERDICT_BACKOFF if run.owned_names else CONTROL_BACKOFF
     waits_done = 0
-    stalls_done = 0
+    recoveries_done = 0
     while True:
         try:
             run.create.outcome = "unknown"
-            t.span("create", "create sprite", lambda: api.create(name))
+            t.span("create", "create sprite", lambda: api.create(run.name))
             return
         except RateLimitedError as exc:
             # A 429 is definitive: the server did not act, so nothing
-            # exists to clean up however long the wait runs.
+            # exists to clean up however long the wait runs -- unless the
+            # body's own retryable says even this would not succeed.
             run.create.outcome = "not started"
-            if waits_done >= len(waits):
-                t.record(
-                    "create", "gave up",
-                    {"attempts": waits_done + 1, **failure_evidence(exc)},
-                    status=ERROR, error=str(exc),
-                )  # fmt: skip
+            if waits_done >= len(waits) or exc.retryable is False:
+                _create_gave_up(t, exc, waits_done)
                 raise
-            delay = _wait_s(exc.retry_after, waits[waits_done])
+            delay = create_backoff.wait(waits_done, exc.retry_after)
             t.record(
                 "create", "rate limited",
                 {
@@ -1738,9 +1947,7 @@ def _create_attempts(run: _Run) -> None:
                     **failure_evidence(exc),
                 },
             )  # fmt: skip
-            run.deadline.check("create retry")
-            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-            run.deadline.check("create retry")
+            _wait_out_create(run, delay)
             waits_done += 1
         except (RefusedError, NotFoundError):
             # A 4xx answer -- a refusal or a 404 -- is definitive in the
@@ -1750,41 +1957,42 @@ def _create_attempts(run: _Run) -> None:
             # case, and the loser must never touch its Sprite.
             raise
         except StreamTimeoutError as exc:
-            # The one verdict loss that carries the server's own answer:
-            # the status line arrived and the body never did. A success
+            # The verdict losses that carry a status line: a success
             # status names this create's own Sprite -- a name another
             # review of the commit holds is refused with a 4xx, which
-            # completes instead of stalling -- so only that shape is
-            # cleaned and retried; every other stall keeps the outcome
-            # `unknown` for the sweep.
-            if not _answered_success(exc) or not _delete_unsettled_create(run):
+            # completes instead of stalling -- and an owned run may also
+            # recover a stall whose status refused or said nothing, the
+            # nonce making the name its own. A stall whose status line is
+            # a 4xx refusal delivered its verdict; retrying would only
+            # replay it.
+            refused_stall = (
+                exc.response_status is not None
+                and 400 <= exc.response_status < 500
+                and exc.response_status != 429
+            )
+            recoverable = _answered_success(exc) or (
+                run.owned_names and not refused_stall
+            )
+            if not recoverable or not _clean_the_name(run):
                 raise
-            if stalls_done >= len(stall_waits):
-                t.record(
-                    "create", "gave up",
-                    {"attempts": stalls_done + 1, **failure_evidence(exc)},
-                    status=ERROR, error=str(exc),
-                )  # fmt: skip
+            if not _after_the_cleanup(run, t, exc, recovery_backoff, recoveries_done):
                 raise
-            delay = _wait_s(None, stall_waits[stalls_done])
-            t.record(
-                "create", "stall retry",
-                {
-                    "attempt": stalls_done + 1,
-                    "wait_s": round(delay, 1),
-                    **failure_evidence(exc),
-                },
-            )  # fmt: skip
-            run.deadline.check("create retry")
-            _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-            run.deadline.check("create retry")
-            stalls_done += 1
-        except BoundaryError:
-            # A 5xx, a dead connection, an unreadable answer: nothing here
-            # says the server acted on this create, and a sibling review
-            # of the same commit may hold the name live, so the delete
-            # stays with the sweep (#934 fix round 1).
-            raise
+            recoveries_done += 1
+        except BoundaryError as exc:
+            # A 5xx, a dead connection, an unreadable answer, a socket
+            # timeout. An owned run proves the name free again -- delete,
+            # verify, fresh name -- and retries; anything else keeps the
+            # outcome unknown and stops, the delete staying with the
+            # sweep (#934 fix round 1).
+            if (
+                not run.owned_names
+                or not _is_verdict_loss(exc)
+                or not _clean_the_name(run)
+            ):
+                raise
+            if not _after_the_cleanup(run, t, exc, recovery_backoff, recoveries_done):
+                raise
+            recoveries_done += 1
 
 
 def _answered_success(exc: StreamTimeoutError) -> bool:
@@ -1799,12 +2007,13 @@ def _answered_success(exc: StreamTimeoutError) -> bool:
 
 
 def _delete_unsettled_create(run: _Run) -> bool:
-    """Delete the runner name after a create whose success answer the
-    server sent and whose response then stalled: the Sprite was made -- the
-    2026-12-01 probe leaked exactly that (`cqa-rev-*` sitting until a
-    `sweep --force-live`) -- and the success status is this run's own
-    answer, so the delete is this run's own. The delete is sent whatever
-    the name's current state -- a 404 is the answer where nothing was made
+    """Delete the runner name after a create whose outcome is unknown but
+    whose name this run owns: either the success answer the server sent
+    (the status line is this run's own, so the Sprite was made -- the
+    2026-12-01 probe leaked exactly that, `cqa-rev-*` sitting until a
+    `sweep --force-live`) or the per-attempt nonce that puts the name
+    beyond any sibling review's reach. The delete is sent whatever the
+    name's current state -- a 404 is the answer where nothing was made
     -- and the existence check after it is the verdict: True, and the
     create's outcome `cleaned`, only when the name is verified absent, so
     a retry starts from an empty name and a give-up leaves nothing behind.
@@ -1847,14 +2056,14 @@ def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
 
 
 def _provision(run: _Run) -> None:
-    api, name, t = run.api, run.name, run.telemetry
+    api, t = run.api, run.telemetry
     run.deadline.check("create")
     try:
         _create_with_backoff(run)
     except (RefusedError, NotFoundError) as exc:
         run.create.outcome = "refused"
         raise CreateRefusedError(
-            f"Sprites refused to create runner {name} ({exc}); this review "
+            f"Sprites refused to create runner {run.name} ({exc}); this review "
             "created and deletes nothing. If a Sprite by that name exists, "
             "another review of this commit may be using it."
         ) from exc
@@ -1877,11 +2086,13 @@ def _provision(run: _Run) -> None:
         # what ends the phase, and nothing of the review runs before it.
         _setup_phase(run)
     run.deadline.check("network policy")
+    # Every policy call names the Sprite the create actually settled: the
+    # name a rotation moved is the retry's, never the failed attempt's.
     t.span(
         "egress", "set deny-all",
         lambda: _control_retries(
             run, "egress", "set deny-all",
-            lambda: api.set_network_policy(name, DENY_ALL),
+            lambda: api.set_network_policy(run.name, DENY_ALL),
         ),
         {"rules": len(DENY_ALL)},
     )  # fmt: skip
@@ -1890,7 +2101,7 @@ def _provision(run: _Run) -> None:
         lambda: _require_deny_all(
             _control_retries(
                 run, "egress", "read back",
-                lambda: api.get_network_policy(name),
+                lambda: api.get_network_policy(run.name),
             )
         ),
         after=lambda _: {"deny_all": True},
@@ -1900,7 +2111,7 @@ def _provision(run: _Run) -> None:
         "resources", "memory limit",
         lambda: _control_retries(
             run, "resources", "memory limit",
-            lambda: api.set_memory_limit(name, MEMORY_LIMIT_MB),
+            lambda: api.set_memory_limit(run.name, MEMORY_LIMIT_MB),
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
@@ -1923,8 +2134,9 @@ def toolchain_extract_script(
     limits: UnpackLimits = TOOLCHAIN_UNPACK,
 ) -> str:
     """The extract the runner runs before the flip (issue #819, D95's
-    archive stand-in): the archive unpacked into the toolchain root within
-    `limits` (`guest_unpack`), then three verdict lines -- the extract tag
+    archive stand-in): the archive unpacked into a fresh toolchain root
+    within `limits` (`guest_unpack`), then three verdict lines -- the
+    extract tag
     the controller requires, the guest's own answer for the interpreter
     the payload's `bin/python3` resolves through, and the guest's
     resolution of the manifest's recorded base interpreter. The controller
@@ -1958,6 +2170,7 @@ def toolchain_extract_script(
         f'else echo "{TOOLCHAIN_TAG}-base:absent"; fi'
     )
     return (
+        f"rm -rf {shlex.quote(root)} && "
         f"{unpack_script(archive, root, '--strip-components=1', limits)}"
         f" && echo {TOOLCHAIN_TAG}:extracted"
         f" && {{ {base_query}; }}"
@@ -1995,6 +2208,7 @@ def _toolchain_phase(run: _Run) -> None:
                 archive_path, run.toolchain_root, toolchain.base_interpreter
             ),
             budget_s=TOOLCHAIN_BUDGET_S,
+            idempotent=True,
         ),
     )  # fmt: skip
     base = _confirm_toolchain_extract(code, text)
@@ -2218,78 +2432,70 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
     """One exec's send, with the verdict-loss schedule behind it when the
     exec is idempotent: a 5xx, a reset connection, an SSL read cut short
     (`_is_exec_verdict_loss`) and a 429, whose Retry-After is honored,
-    are retried on the control schedule (`_control_waits`), each failed
-    attempt and each retry recorded in the run's events with its attempt
-    and the request's evidence. A 4xx refusal, an oversized response, a
-    stalled response or a socket timeout is an answer, not a lost one,
-    and raises at once; a non-idempotent exec never retries here. The
-    deadline bounds the loop, checked before and after every wait, and
-    each attempt gets its own window from what is left."""
-    # The schedule's own waits are a few seconds, spent while holding the
-    # exec lock the keepalive refreshes through: the refresh runs every
-    # 60s against a 5-minute hold expiry and a stuck refresh holds the
-    # lock at most its own 15s budget, so a schedule that grows past that
-    # margin must re-check the keepalive's numbers before it lands here.
-    waits = _control_waits(CONTROL_RETRIES) if step.idempotent else ()
-    attempt = 0
-    while True:
-        left = run.deadline.check(step.purpose)
-        timeout = left if step.budget_s is None else min(left, step.budget_s)
-        # The first-frame window covers the exec's whole exchange up to
-        # its first response byte (issue #1010): for an exec carrying
-        # stdin, that exchange includes the request body's own send, so
-        # the window grows by the whole seconds the body needs at the
-        # floor send rate (`STDIN_SEND_MIN_BYTES_S`). A send still making
-        # progress at even that rate is never failed by the window; a
-        # hung part -- no frame, no progress -- dies inside it instead of
-        # riding to the upload budget.
-        first = min(
-            run.first_frame_s + -(-len(step.stdin) // STDIN_SEND_MIN_BYTES_S),
-            timeout,
-        )
-        fields: Fields = {
-            "stage": step.stage,
-            "purpose": step.purpose,
-            "timeout_s": round(timeout, 1),
-            "first_frame_s": None if first is None else round(first, 1),
-            "bytes_sent": len(step.stdin),
-            "env": "sprite default" if step.sprite_env else "minimal",
-        }
-        try:
-            send = partial(_send, run, step, timeout, first)
-            if step.quiet:
-                return run.telemetry.span_quiet("exec", step.purpose, send, fields)
-            return run.telemetry.span(
-                "exec",
-                step.purpose,
-                send,
-                fields,
-                _exec_fields,
-            )
-        except RateLimitedError as exc:
-            if attempt >= len(waits):
-                raise
-            error: BoundaryError = exc
-            delay = _wait_s(exc.retry_after, waits[attempt])
-        except BoundaryError as exc:
-            if attempt >= len(waits) or not _is_exec_verdict_loss(exc):
-                raise
-            error = exc
-            delay = _wait_s(None, waits[attempt])
-        run.telemetry.record(
-            "exec", "retried",
-            {
-                "purpose": step.purpose,
-                "attempt": attempt + 1,
-                "wait_s": round(delay, 1),
-                **failure_evidence(error),
-            },
-            status=ERROR, error=str(error),
-        )  # fmt: skip
-        run.deadline.check(f"{step.purpose} retry")
-        _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-        run.deadline.check(f"{step.purpose} retry")
-        attempt += 1
+    are retried on the verdict schedule (`VERDICT_BACKOFF` -- #980's
+    shared loop, `_retry_losses`), each failed attempt and each retry
+    recorded in the run's events with its attempt and the request's
+    evidence. A 4xx refusal, an oversized response, a stalled response or
+    a socket timeout is an answer, not a lost one, and raises at once; a
+    non-idempotent exec never retries here. The deadline bounds the loop,
+    checked before and after every wait, and each attempt gets its own
+    window from what is left."""
+    # The schedule's own waits are spent while holding the exec lock the
+    # keepalive refreshes through: the refresh runs every REFRESH_S (60s)
+    # against a hold expiry of about five minutes, and a stuck refresh
+    # holds the lock at most its own 15s budget (HOLD_BUDGET_S). The
+    # verdict schedule's whole ~45s of waits delays at most one refresh
+    # by that much, so the next refresh still lands minutes inside the
+    # hold's expiry; a schedule that grows past that margin must re-check
+    # these numbers before it lands here.
+    if not step.idempotent:
+        return _exec_once(run, step)
+    return _retry_losses(
+        run,
+        VERDICT_BACKOFF,
+        lambda: _exec_once(run, step),
+        stage="exec",
+        step=step.purpose,
+        lost=_is_exec_verdict_loss,
+    )
+
+
+def _exec_once(run: _Run, step: _Exec) -> bytes:
+    """One attempt of an exec: its own window from what the deadline has
+    left, the first-frame window grown by a stdin body's floor-rate send
+    time, and the send recorded in the run's events."""
+    left = run.deadline.check(step.purpose)
+    timeout = left if step.budget_s is None else min(left, step.budget_s)
+    # The first-frame window covers the exec's whole exchange up to
+    # its first response byte (issue #1010): for an exec carrying
+    # stdin, that exchange includes the request body's own send, so
+    # the window grows by the whole seconds the body needs at the
+    # floor send rate (`STDIN_SEND_MIN_BYTES_S`). A send still making
+    # progress at even that rate is never failed by the window; a
+    # hung part -- no frame, no progress -- dies inside it instead of
+    # riding to the upload budget.
+    first = min(
+        run.first_frame_s + -(-len(step.stdin) // STDIN_SEND_MIN_BYTES_S),
+        timeout,
+    )
+    fields: Fields = {
+        "stage": step.stage,
+        "purpose": step.purpose,
+        "timeout_s": round(timeout, 1),
+        "first_frame_s": None if first is None else round(first, 1),
+        "bytes_sent": len(step.stdin),
+        "env": "sprite default" if step.sprite_env else "minimal",
+    }
+    send = partial(_send, run, step, timeout, first)
+    if step.quiet:
+        return run.telemetry.span_quiet("exec", step.purpose, send, fields)
+    return run.telemetry.span(
+        "exec",
+        step.purpose,
+        send,
+        fields,
+        _exec_fields,
+    )
 
 
 def _send(run: _Run, step: _Exec, timeout: float, first: float | None) -> bytes:
@@ -2934,24 +3140,24 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
     write the transport lost, a write whose digest came back different,
     and the rewrite each earns are the same attempt budget
     (`UPLOAD_WRITE_RETRIES` rewrites after the first), each wait on the
-    control schedule and deadline-checked, the write's own window clamped
-    to the review's remaining deadline like the digest exec beside it. A
-    digest read-back that cannot produce a digest -- the write "succeeded"
-    but left no file, an unreadable answer, a transport loss the read's
-    own retries could not recover -- spends the same budget: the whole
-    file is rewritten and read again. A refusal or the deadline is
-    terminal, and exhaustion raises fail-closed: an upload whose bytes
-    the guest provably does not hold is never passed along as written.
-    The write call's own 404 or 405 is the route's absence and raises
-    `_WriteUnsupported`; a 404 from the digest read-back -- a Sprite gone
-    between the write and its gate, say -- is the upload's failure, never
-    a fallback trigger."""
-    assert len(_control_waits(CONTROL_RETRIES)) >= UPLOAD_WRITE_RETRIES, (
+    control schedule (`CONTROL_BACKOFF`) and deadline-checked, the
+    write's own window clamped to the review's remaining deadline like
+    the digest exec beside it. A digest read-back that cannot produce a
+    digest -- the write "succeeded" but left no file, an unreadable
+    answer, a transport loss the read's own retries could not recover --
+    spends the same budget: the whole file is rewritten and read again.
+    An error body whose own `retryable` is false is final whatever the
+    status. A refusal or the deadline is terminal, and exhaustion raises
+    fail-closed: an upload whose bytes the guest provably does not hold
+    is never passed along as written. The write call's own 404 or 405 is
+    the route's absence and raises `_WriteUnsupported`; a 404 from the
+    digest read-back -- a Sprite gone between the write and its gate,
+    say -- is the upload's failure, never a fallback trigger."""
+    assert len(CONTROL_BACKOFF.waits()) >= UPLOAD_WRITE_RETRIES, (
         "the write retry indexes the control schedule by attempt; the "
         "schedule must have a wait for every rewrite the budget allows"
     )
     expected = hashlib.sha256(data).hexdigest()
-    waits = _control_waits(CONTROL_RETRIES)
     reported: int | None = None
     last_read_failure: str | None = None
     for attempt in range(UPLOAD_WRITE_RETRIES + 1):
@@ -2963,20 +3169,24 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
             raise _WriteUnsupported(str(exc), exc.http_status) from exc
         except RefusedError as exc:
             if isinstance(exc, RateLimitedError):
-                if attempt >= len(waits):
+                if attempt >= len(CONTROL_BACKOFF.waits()) or exc.retryable is False:
                     raise
                 _retry_the_write(
-                    run, purpose, attempt, _wait_s(exc.retry_after, waits[attempt]),
+                    run,
+                    purpose,
+                    attempt,
+                    CONTROL_BACKOFF.wait(attempt, exc.retry_after),
                     exc,
-                )  # fmt: skip
+                )
                 continue
             if exc.http_status == 405:
                 raise _WriteUnsupported(str(exc), exc.http_status) from exc
             raise
+            raise
         except BoundaryError as exc:
-            if attempt >= len(waits) or not _is_verdict_loss(exc):
+            if attempt >= len(CONTROL_BACKOFF.waits()) or not _is_verdict_loss(exc):
                 raise
-            _retry_the_write(run, purpose, attempt, _wait_s(None, waits[attempt]), exc)
+            _retry_the_write(run, purpose, attempt, CONTROL_BACKOFF.wait(attempt), exc)
             continue
         try:
             digest = _guest_digest(run, path, purpose)
@@ -2999,7 +3209,10 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
                 break
             run.deadline.check(f"{purpose} retry")
             _sleep(
-                min(_wait_s(None, waits[attempt]), max(run.deadline.remaining(), 0.0))
+                min(
+                    CONTROL_BACKOFF.wait(attempt),
+                    max(run.deadline.remaining(), 0.0),
+                )
             )
             run.deadline.check(f"{purpose} retry")
             continue
@@ -3019,7 +3232,7 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
         if attempt >= UPLOAD_WRITE_RETRIES:
             break
         run.deadline.check(f"{purpose} retry")
-        _sleep(min(_wait_s(None, waits[attempt]), max(run.deadline.remaining(), 0.0)))
+        _sleep(min(CONTROL_BACKOFF.wait(attempt), max(run.deadline.remaining(), 0.0)))
         run.deadline.check(f"{purpose} retry")
     tail = (
         f"; the last digest read: {last_read_failure}"
@@ -3212,7 +3425,7 @@ def _carry_chunk(
     schedule's, deadline-checked, each retry recorded with its attempt,
     a `reason`, and the request's evidence. A 4xx refusal, a stall or a
     socket timeout is not retried at all."""
-    assert len(_control_waits(CONTROL_RETRIES)) >= UPLOAD_CHUNK_RETRIES, (
+    assert len(CONTROL_BACKOFF.waits()) >= UPLOAD_CHUNK_RETRIES, (
         "the chunk retry indexes the control schedule by attempt; the "
         "schedule must have a wait for every retry the chunk budget allows"
     )
@@ -3224,7 +3437,6 @@ def _carry_chunk(
     script = f"{prefix}{append} && wc -c < {shlex.quote(path)}"
     expected = written + len(chunk)
     attempt = 0
-    waits = _control_waits(CONTROL_RETRIES)
     while True:
         error: BoundaryError | None = None
         code: int | None = None
@@ -3245,7 +3457,7 @@ def _carry_chunk(
             # The exec's answer is lost, and the append it carried may or
             # may not have run: wait the schedule's wait, wait out the
             # settle, and read once what the Sprite received.
-            delay = _wait_s(None, waits[attempt])
+            delay = CONTROL_BACKOFF.wait(attempt)
             run.deadline.check(f"{purpose} retry")
             _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
             run.deadline.check(f"{purpose} retry")
@@ -3369,8 +3581,14 @@ def _resync_to(path: str, written: int) -> str:
 
 
 def _unpack(run: _Run, limits: UnpackLimits) -> None:
-    """The runner holds `limits` again by its own tar (`guest_unpack`)."""
+    """The runner holds `limits` again by its own tar (`guest_unpack`).
+    The extract is idempotent and retryable: it starts by removing the
+    work directory, so a re-sent extract -- a verdict loss the runner
+    retries -- rebuilds from a fresh tree instead of layering onto a
+    partially extracted one; the archive is removed only by a successful
+    extract, so a retry still has the bytes."""
     script = (
+        f"rm -rf {shlex.quote(WORKDIR)} && "
         f"{unpack_script(SOURCE_ARCHIVE, WORKDIR, '--strip-components=1', limits)}"
         f" && rm -f {SOURCE_ARCHIVE}"
     )
@@ -3379,7 +3597,14 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
         "tar -xzf",
         lambda: _confirm_unpack(
             _exec(
-                run, _Exec("unpack", "source unpack", script, budget_s=UNPACK_BUDGET_S)
+                run,
+                _Exec(
+                    "unpack",
+                    "source unpack",
+                    script,
+                    budget_s=UNPACK_BUDGET_S,
+                    idempotent=True,
+                ),
             ),
             limits,
         ),

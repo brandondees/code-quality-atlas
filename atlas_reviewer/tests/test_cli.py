@@ -1666,6 +1666,13 @@ def test_a_pending_stop_is_not_dropped_when_the_command_fails(tmp_path, kind):
 def test_a_live_review_prints_its_event_runner_name_before_creating_it(
     tmp_path, monkeypatch
 ):
+    """The printed name is the event's deterministic base; the Sprite the
+    runner actually creates carries the per-attempt nonce that makes the
+    name this review's own, and the pre-create existence check is the
+    base's."""
+    nonce = "aaaa"
+    sprite_name = f"{EVENT_RUNNER}-{nonce}"
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: nonce)
     api = scripted_sprites({})
     code, _, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_INCOMPLETE, err
@@ -1673,7 +1680,7 @@ def test_a_live_review_prints_its_event_runner_name_before_creating_it(
         f"atlas_reviewer: runner Sprite for this review: {EVENT_RUNNER}\n"
     )
     assert api.calls.index(("exists", EVENT_RUNNER)) < api.calls.index(
-        ("create", EVENT_RUNNER)
+        ("create", sprite_name)
     )
     assert api.live_names() == ()
 
@@ -1695,23 +1702,27 @@ def test_a_live_review_refuses_a_sprite_that_already_holds_its_name(
 def test_a_live_review_that_loses_the_create_race_stops_and_deletes_nothing(
     tmp_path, monkeypatch
 ):
-    """Another review of the commit creates the runner between this one's
-    existence check and its create: create is the claim, so this review
-    exits 3 without touching the other review's Sprite."""
+    """The one way another review can hold the name this one is about to
+    create is the nonce collision -- both minted the same attempt nonce
+    for the same commit. Create is the claim, so this review exits 3
+    without touching the other review's Sprite."""
+    nonce = "aaaa"
+    sprite_name = f"{EVENT_RUNNER}-{nonce}"
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: nonce)
     api = scripted_sprites({})
     checked = api.exists
 
     def the_other_review_creates_it_next(name):
         found = checked(name)
-        api.create(name)
+        api.create(sprite_name)
         return found
 
     monkeypatch.setattr(api, "exists", the_other_review_creates_it_next)
     code, out, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_BOUNDARY, err
-    assert f"refused to create runner {EVENT_RUNNER}" in err
+    assert f"refused to create runner {sprite_name}" in err
     assert "delete" not in [c[0] for c in api.calls]
-    assert api.live_names() == (EVENT_RUNNER,)
+    assert api.live_names() == (sprite_name,)
     assert (tmp_path / "runners.ledger").read_text() == ""
     assert out == ""
 
@@ -1721,8 +1732,11 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
 ):
     """This review's create times out and its cleanup cannot verify the
     delete, so its name stays in the ledger. A review of the same commit
-    on another machine then creates that name. A plain sweep here must not
-    delete the other review's Sprite."""
+    on another machine then mints the same nonce and creates that name. A
+    plain sweep here must not delete the other review's Sprite."""
+    nonce = "aaaa"
+    sprite_name = f"{EVENT_RUNNER}-{nonce}"
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: nonce)
     api = scripted_sprites({})
     api.fail_on["delete"] = BoundaryError("Sprites HTTP 503 for DELETE")
 
@@ -1734,9 +1748,9 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     code, out, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_INCOMPLETE, err
     assert "destroy was NOT verified" in out
-    assert (tmp_path / "runners.ledger").read_text() == f"{EVENT_RUNNER}\n"
+    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name}\n"
 
-    FakeSprites.create(api, EVENT_RUNNER)
+    FakeSprites.create(api, sprite_name)
     err = io.StringIO()
     code = cli.main(
         ["--state-dir", str(tmp_path), "sweep"],
@@ -1744,7 +1758,7 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     )  # fmt: skip
     assert code == cli.EXIT_USAGE
     assert "add --force-live" in err.getvalue()
-    assert api.live_names() == (EVENT_RUNNER,)
+    assert api.live_names() == (sprite_name,)
 
 
 def test_a_plain_sweep_of_an_empty_ledger_needs_no_force_live(tmp_path):
