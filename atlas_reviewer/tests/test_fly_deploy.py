@@ -24,6 +24,7 @@ import pytest
 from atlas_reviewer import cli, eval_harness, harness, lens_loop, lenses, picker
 from atlas_reviewer.domain import CleanupStatus
 from atlas_reviewer.notes import CLEANUP_SENTENCE
+from atlas_reviewer.tests.helpers import entrypoint_with_bare_id
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -703,8 +704,9 @@ def entrypoint(tmp_path):
     standing in for -- they exercise the CLI-dispatch/signal-forwarding
     behaviour after the privilege drop, not the drop itself (that's
     `test_image_is_pinned_python_312_slim_installed_with_hashes_as_non_root`
-    and `test_the_entrypoint_chowns_the_volume_before_dropping_root`, both
-    plain text assertions against the real file). Stubbing `id` makes that
+    here and `test_the_entrypoint_chowns_the_volume_before_dropping_root`
+    in `test_service_deploy.py`, both plain text assertions against the
+    real file). Stubbing `id` makes that
     true regardless of whether the test process's real uid happens to be
     0 (an agent sandbox or root dev container) or not (CI's `runner` user)
     -- see #994.
@@ -713,7 +715,7 @@ def entrypoint(tmp_path):
     home.mkdir()
     script = tmp_path / "entrypoint.sh"
     script.write_text(
-        ENTRYPOINT.replace("/home/atlas", str(home)).replace("/usr/bin/id -u", "id -u")
+        entrypoint_with_bare_id(ENTRYPOINT).replace("/home/atlas", str(home))
     )
     stub = tmp_path / "stub_cli.py"
     stub.write_text(STUB_CLI)
