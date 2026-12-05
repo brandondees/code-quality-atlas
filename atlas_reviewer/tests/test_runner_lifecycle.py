@@ -3053,7 +3053,13 @@ def test_stdin_roundtrip_reports_a_short_read_as_a_mismatch():
     assert outcome.report.status is RunnerStatus.COMPLETED
 
 
-def test_stdin_roundtrip_transport_failure_is_reported_not_fatal_to_the_probe():
+def test_stdin_roundtrip_transport_failure_is_reported_not_fatal_to_the_probe(
+    monkeypatch,
+):
+    # The raising exec is idempotent, so the verdict schedule retries it;
+    # its waits are not this test's subject.
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
     class StdinTimesOut(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             if stdin:
@@ -4895,7 +4901,10 @@ def test_returned_tool_and_diagnostic_text_is_scrubbed(secret, scrub):
 
 
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
-def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(secret, scrub):
+def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(
+    secret, scrub, monkeypatch
+):
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     outcome = _leaky_review(
         secret,
         scrub,
@@ -4908,7 +4917,11 @@ def test_a_failed_check_detail_returned_on_a_tool_is_scrubbed(secret, scrub):
 
 
 @pytest.mark.parametrize("secret,scrub", _scrubbers())
-def test_returned_probe_checks_are_scrubbed(secret, scrub):
+def test_returned_probe_checks_are_scrubbed(secret, scrub, monkeypatch):
+    # The fake raises on execs the verdict schedule retries; the subject
+    # is the scrubbing, not the waiting.
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
     class Leaky(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             if stdin or "atlas-egress" in argv[-1]:
