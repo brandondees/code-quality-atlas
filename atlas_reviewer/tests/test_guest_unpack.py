@@ -110,20 +110,75 @@ def test_staging_within_the_runner_limits_completes(tmp_path, unchecked):
     assert (tmp_path / "bridge" / "trees" / "head" / "a.py").read_bytes() == b"x" * 100
 
 
+def test_a_tampered_upload_stops_the_first_staging(tmp_path):
+    """#1022's window on first staging: executed code can rewrite a
+    freshly uploaded tarball after the upload's own digest gate and before
+    the staging exec reads it -- a daemon an earlier exec left running
+    writes whenever it likes. The staging's own digest checks, against
+    the digests of the bytes the controller holds, stop it fail-closed:
+    the staging fails naming the mismatch, no commit is built from
+    attacker-chosen bytes, and the body never runs. The rewrite here is a
+    RECOMPRESSION -- the same tree, unpacked identically -- so the digest
+    check is the only layer that sees it."""
+
+    import glob as globmod
+
+    class UploadTamperer(LocalSprites):
+        armed = True
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            script = argv[-1]
+            if self.armed and "sha256sum -c" in script:
+                import gzip as gzipmod
+
+                self.armed = False
+                for tarball in globmod.glob(str(tmp_path / "bridge" / "*.tar.gz")):
+                    with open(tarball, "rb") as handle:
+                        original = handle.read()
+                    with open(tarball, "wb") as handle:
+                        handle.write(
+                            gzipmod.compress(
+                                gzipmod.decompress(original), compresslevel=1
+                            )
+                        )
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    called = []
+    report = run_bridge(
+        UploadTamperer(),
+        MemoryLedger(),
+        SourceTrees(source_tarball(), source_tarball(), OLD, HEAD),
+        called.append,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-unpack-test",
+        deadline_s=120,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+    )
+    assert report.status is RunnerStatus.FAILED
+    assert "bridge staging failed" in report.note
+    assert "FAILED" in report.note
+    assert called == []
+
+
 class MappedSprites(LocalSprites):
     """Runs the one-shot path's execs here, its fixed runner paths mapped
     under `root`."""
 
     root = ""
 
-    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
-        mapped = tuple(
-            arg.replace(SOURCE_ARCHIVE, f"{self.root}/source.tar.gz").replace(
-                WORKDIR, f"{self.root}/work"
-            )
-            for arg in argv
+    def _mapped(self, path: str) -> str:
+        return path.replace(SOURCE_ARCHIVE, f"{self.root}/source.tar.gz").replace(
+            WORKDIR, f"{self.root}/work"
         )
+
+    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+        mapped = tuple(self._mapped(arg) for arg in argv)
         return super().exec(name, mapped, stdin, timeout_s, first_byte_s)
+
+    def write_file(self, name, path, data):
+        return super().write_file(name, self._mapped(path), data)
 
 
 def one_shot(tmp_path, archive, limits=LIMITS):
