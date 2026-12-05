@@ -2890,6 +2890,39 @@ def _sprite_name(lens: str) -> str:
     return f"{lens_runner_name(EVENT, lens)}-9f2e"
 
 
+class RefusedWriteOnce(LocalSprites):
+    """A local runner whose first archive-write is refused -- a 403 on
+    the fs/write endpoint, the transient a re-provision exists for. The
+    refusal counter is per instance, so tests sharing the class cannot
+    spend each other's one failure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusals_left = 1
+
+    def write_file(self, name, path, data, timeout_s=None):
+        if self.refusals_left > 0 and ".tar.gz" in path:
+            self.refusals_left -= 1
+            self._record("write_file", name, path)
+            raise RefusedError(
+                f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
+                f"{name}/fs/write"
+            )
+        return super().write_file(name, path, data)
+
+
+class UnverifiedFirstDelete(RefusedWriteOnce):
+    """The same one-shot write refusal, with the first runner's destroy
+    unable to verify: its Sprite is left for the sweep, so the draft must
+    name it and the review must not approve over it."""
+
+    def delete(self, name):
+        if name.endswith("-aaaa"):
+            self._record("delete", name)
+            raise BoundaryError("Sprites HTTP 503 for DELETE")
+        super().delete(name)
+
+
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
@@ -3266,19 +3299,6 @@ def test_a_runner_lost_before_the_first_model_call_is_re_provisioned_once(
     source = iter(["aaaa", "bbbb", "cccc"])
     monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
 
-    class RefusedWriteOnce(LocalSprites):
-        left = 1
-
-        def write_file(self, name, path, data, timeout_s=None):
-            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
-                RefusedWriteOnce.left -= 1
-                self._record("write_file", name, path)
-                raise RefusedError(
-                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
-                    f"{name}/fs/write"
-                )
-            return super().write_file(name, path, data)
-
     result, sprites = _lenses(
         tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
         sprites=RefusedWriteOnce(),
@@ -3362,30 +3382,9 @@ def test_the_first_runner_s_unverified_delete_reaches_the_draft(tmp_path, monkey
     source = iter(["aaaa", "bbbb", "cccc"])
     monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
 
-    class RefusedWriteOnce(LocalSprites):
-        left = 1
-
-        def write_file(self, name, path, data, timeout_s=None):
-            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
-                RefusedWriteOnce.left -= 1
-                self._record("write_file", name, path)
-                raise RefusedError(
-                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
-                    f"{name}/fs/write"
-                )
-            return super().write_file(name, path, data)
-
-        def delete(self, name):
-            if name.endswith("-aaaa"):
-                # The first runner's destroy cannot verify: its Sprite is
-                # left for the sweep, and the draft must say so.
-                self._record("delete", name)
-                raise BoundaryError("Sprites HTTP 503 for DELETE")
-            super().delete(name)
-
     result, _ = _lenses(
         tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
-        sprites=RefusedWriteOnce(),
+        sprites=UnverifiedFirstDelete(),
     )  # fmt: skip
     (lens,) = result.lenses
     assert lens.state is LensState.CLEAN, lens.reason
@@ -3411,19 +3410,6 @@ def test_a_recovered_earlier_runner_does_not_block_coverage(tmp_path, monkeypatc
     source = iter(["aaaa", "bbbb", "cccc"])
     monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
 
-    class RefusedWriteOnce(LocalSprites):
-        left = 1
-
-        def write_file(self, name, path, data, timeout_s=None):
-            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
-                RefusedWriteOnce.left -= 1
-                self._record("write_file", name, path)
-                raise RefusedError(
-                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
-                    f"{name}/fs/write"
-                )
-            return super().write_file(name, path, data)
-
     result, _ = _lenses(
         tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
         sprites=RefusedWriteOnce(),
@@ -3447,19 +3433,6 @@ def test_a_reprovisioned_single_lens_review_covers_completely(tmp_path, monkeypa
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
     source = iter(["aaaa", "bbbb", "cccc"])
     monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
-
-    class RefusedWriteOnce(LocalSprites):
-        left = 1
-
-        def write_file(self, name, path, data, timeout_s=None):
-            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
-                RefusedWriteOnce.left -= 1
-                self._record("write_file", name, path)
-                raise RefusedError(
-                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
-                    f"{name}/fs/write"
-                )
-            return super().write_file(name, path, data)
 
     result, _model, sprites = review(
         tmp_path,
@@ -3487,31 +3460,10 @@ def test_the_single_lens_reprovision_s_unverified_delete_still_blocks(
     source = iter(["aaaa", "bbbb", "cccc"])
     monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
 
-    class RefusedWriteOnce(LocalSprites):
-        left = 1
-
-        def write_file(self, name, path, data, timeout_s=None):
-            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
-                RefusedWriteOnce.left -= 1
-                self._record("write_file", name, path)
-                raise RefusedError(
-                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
-                    f"{name}/fs/write"
-                )
-            return super().write_file(name, path, data)
-
-        def delete(self, name):
-            if name.endswith("-aaaa"):
-                # The first runner's destroy cannot verify: its Sprite is
-                # left for the sweep, and the review must not approve.
-                self._record("delete", name)
-                raise BoundaryError("Sprites HTTP 503 for DELETE")
-            super().delete(name)
-
     result, _model, _sprites = review(
         tmp_path,
         [READ_ALL, _acknowledge],
-        sprites=RefusedWriteOnce(),
+        sprites=UnverifiedFirstDelete(),
     )
     assert not result.coverage_complete
     assert result.event is ReviewEvent.COMMENT
