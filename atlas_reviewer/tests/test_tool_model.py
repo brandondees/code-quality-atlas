@@ -884,6 +884,7 @@ def test_the_timeout_retry_is_its_own_reserved_call(tmp_path):
         TransportTimeoutError("POST timed out"),
         reply(completion(final().text, usage={"cost": "0.01", "is_byok": False})),
         reply(completion(final().text, usage={"cost": "0.01", "is_byok": False})),
+        reply(completion(final().text, usage={"cost": "0.01", "is_byok": False})),
     )
     # The first request's worst case, measured on the exact conversation
     # the loop's first turn sends.
@@ -903,11 +904,13 @@ def test_the_timeout_retry_is_its_own_reserved_call(tmp_path):
             replace(LIMITS, reservation_usd=Decimal(5), lens_wall_s=600).resolve()
         ),
     )
-    assert len(fake.chat_requests()) == 3
-    assert spend.calls == 3
+    assert len(fake.chat_requests()) == 4
+    assert spend.calls == 4
     # committed = the timed-out request's reservation, kept as spent, plus
-    # the retry's and the nudge turn's settled costs.
-    assert spend.committed_usd == first_worst + Decimal("0.02")
+    # the retry's and the two nudge turns' settled costs: the call-less
+    # first reply earns the unread list, and the still call-less second
+    # earns the zero-call nudge (D1028); the third reply stands.
+    assert spend.committed_usd == first_worst + Decimal("0.03")
     assert outcome.causes == {Cause.NO_SOURCE_READ, Cause.FILES_UNREAD}
 
 

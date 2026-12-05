@@ -476,8 +476,10 @@ class LensScriptModel:
     file's diff (a `diff_file` page at a time, following each truncated
     page's next offset), then a `read_file` at HEAD of every file a
     finding cites, then the final reply. A changed file named in the
-    script's `unread` is never diffed, and the loop's one unread-list
-    nudge is answered by finalizing again with the same findings — the
+    script's `unread` is never diffed, and each controller nudge the
+    loop sends for it -- the unread list, then the zero-call nudge the
+    call-less reply earns after it -- is answered by finalizing again
+    with the same findings: the
     scenario keeps its gap. The reply's quotes are the script's, and the
     controller verifies them against the head tree the way it verifies a
     live model's."""
@@ -537,8 +539,9 @@ class LensScriptModel:
             self._read.clear()
         self._note_results(request.messages)
         if _after_first_turn(request.messages):
-            # A controller nudge (the unread list, or finalize now): the
-            # scenario holds, so finalize with what we have.
+            # A controller nudge (the unread list, the zero-call nudge,
+            # or finalize now): the scenario holds, so finalize with what
+            # we have.
             return self._final(lens, digest)
         paths = _changed_paths(request.messages)
         if paths is None:
