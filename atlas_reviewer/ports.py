@@ -245,6 +245,15 @@ class SpritesApi(Protocol):
         `first_byte_s` or the whole response takes longer than `timeout_s`."""
         ...
 
+    def write_file(self, name: str, path: str, data: bytes) -> int | None:
+        """Writes `data` over the guest file at `path` in one request.
+        Returns the size the response reported, or None when it named none;
+        the caller verifies the written bytes against the digest it holds.
+        Raises `NotFoundError` where the write endpoint is absent (an API
+        without it answers 404), so a caller can fall back to the exec
+        path."""
+        ...
+
     def delete(self, name: str) -> None: ...
 
     def exists(self, name: str) -> bool: ...

@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
+import hashlib
 import json
 import re
 import shlex
@@ -110,6 +111,11 @@ _WC_READ_RE = re.compile(r"wc -c < (\S+)\n\}")
 # The settle gate's guarded read-back (`_received_total`): the
 # script maps an absent file to zero itself.
 _RECEIVED_RE = re.compile(r"if \[ -e (\S+) \]; then wc -c < \1; else echo 0; fi\n\}")
+# The upload gate's digest read-back: a bare `sha256sum <path>` answered
+# from the same file model. The path is the sha256sum argument's last
+# token; the gate's script names exactly one, so a greedy path match is
+# safe against nothing but its own scripts.
+_SHA256_RE = re.compile(r"sha256sum (\S+)(?:\n\}|$)")
 # A detached run's launcher (`_detached_launch_script`): the tag comment
 # names the run's directory; the payload between the markers is the
 # script the background copy will run, answered by the same `_answer`
@@ -347,6 +353,16 @@ class FakeSprites:
                 stdout, code = str(len(sprite.files[target])), 0
             else:
                 stdout, code = "0", 0
+        elif (digest := _SHA256_RE.search(script)) is not None:
+            # The upload gate's digest read-back: the digest of the bytes
+            # the fake's guest holds at the named path, or the exit 1 an
+            # absent file's sha256sum gives.
+            target = digest.group(1)
+            held = sprite.files.get(target)
+            if held is None:
+                stdout, code = "", 1
+            else:
+                stdout, code = f"{hashlib.sha256(held).hexdigest()}  {target}", 0
         elif (read_back := _WC_READ_RE.search(script)) is not None:
             # A bare `wc -c <` of an absent path exits 1 with nothing on
             # stdout, the way the shell does.
@@ -359,6 +375,17 @@ class FakeSprites:
             stdout, code = self._answer(script, _fed(script, stdin))
         start = f"{START_MARKER}\n" if START_MARKER in script else ""
         return b"\x01" + f"{start}{stdout}\n{EXIT_MARKER}{code}\n".encode()
+
+    def write_file(self, name: str, path: str, data: bytes) -> int | None:
+        """The fs/write path: the body lands on the named file whole (the
+        documented full-file overwrite), and the size the fake reports is
+        the body's own. A test that needs a short or failed write models
+        one by subclassing, the way `exec` failures are modeled."""
+        self._record("write_file", name, path)
+        sprite = self._get(name)
+        with self._lock:
+            sprite.files[path] = data
+        return len(data)
 
     def _detached_answer(self, sprite: _Sprite, script: str) -> tuple[str, int] | None:
         """The detached run's answers: the guarded launch -- it registers

@@ -63,6 +63,16 @@ class LocalSprites(FakeSprites):
     run must not wait out the poll intervals a live Sprite's asynchrony
     needs."""
 
+    def write_file(self, name: str, path: str, data: bytes) -> int | None:
+        """The fs/write path's local twin: the bytes land on the real file
+        the later scripts read (the write endpoint creates parents), beside
+        the fake's own record."""
+        reported = super().write_file(name, path, data)
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return reported
+
     def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
         script = argv[-1]
         if EGRESS_TAG in script:
