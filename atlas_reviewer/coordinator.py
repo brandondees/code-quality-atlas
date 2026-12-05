@@ -1303,7 +1303,12 @@ def _review_lenses(
             # A capacity refusal on one lens's runner is that lens's
             # problem (#690): the review keeps every other lens's result,
             # and this one is NOT RUN with why, so the draft cannot approve.
-            return _not_run(trace, lens, index, assigned, str(exc), spend)
+            # A refusal of the re-provision's own create carries the
+            # re-provision note, so the draft still names it.
+            return _not_run(
+                trace, lens, index, assigned, str(exc), spend,
+                reprovision_note=getattr(exc, "reprovision_note", ""),
+            )  # fmt: skip
         except BaseException:
             spend.halt()
             raise
@@ -1388,7 +1393,17 @@ def _review_lenses(
     )
     secrets = [secret for ran in runs for secret in ran.secrets]
     flagged = tuple(value for ran in runs for value in ran.flagged)
-    reports = tuple(ran.report for ran in runs if ran.report is not None)
+    # Every lens runner's report is kept, the re-provisioned lens's
+    # earlier ones included, so an unverified delete of any of them is
+    # named in the draft.
+    reports = tuple(
+        report
+        for ran in runs
+        for report in (
+            *ran.earlier_reports,
+            *(() if ran.report is None else (ran.report,)),
+        )
+    )
     grounding = shared_grounding.stored()
     review = synthesize(
         [ran.result for ran in runs],
@@ -1615,14 +1630,31 @@ def _not_run(
     assigned: frozenset[str],
     reason: str,
     spend: Spend,
+    reprovision_note: str = "",
 ) -> _LensRun:
     """A lens that was never started still gets a span, so a trace shows
     why a picked lens has no model calls."""
     with trace.lens(lens) as lens_span:
-        result = LensResult(lens, index, None, None, reason=reason, scope=assigned)
+        result = LensResult(
+            lens, index, None, None, reason=reason, scope=assigned,
+            reprovision_note=reprovision_note,
+        )  # fmt: skip
         lens_span.set("atlas.lens.state", result.state.value)
         lens_span.set("atlas.lens.reason", reason)
         return _LensRun(result, [], None, spend, ())
+
+
+class _ReprovisionedRefusal(CreateRefusedError):
+    """A create refused on the re-provision's own provisioning: the
+    original refusal propagates to the caller's NOT RUN handling, and the
+    note it carries is what keeps the re-provision named in the draft
+    whatever the retry's outcome."""
+
+    reprovision_note: str
+
+    def __init__(self, message: str, reprovision_note: str) -> None:
+        super().__init__(message)
+        self.reprovision_note = reprovision_note
 
 
 @dataclass
@@ -1632,6 +1664,10 @@ class _LensRun:
     report: RunnerReport | None
     spend: Spend
     flagged: tuple[str, ...]
+    earlier_reports: tuple[RunnerReport, ...] = ()
+    """This lens's earlier runners' reports, when the lens was
+    re-provisioned: every runner's report is kept, so an unverified
+    delete of any of them is named in the draft."""
 
 
 def _record_progress(
@@ -1881,7 +1917,7 @@ def _review_one(
         return scrubber(text).text
 
     lens_trace = trace.with_scrub(scrub)
-    turns: list[ModelTurn] = []
+    turns: list[TurnRequest] = []
     traced_model = _CountedModel(lens_trace.wrap_model(model), turns)
     job = LensJob(
         lens,
@@ -1936,35 +1972,87 @@ def _review_one(
             unique_names=True,
         )
 
-    try:
-        report = provision()
-    except CreateRefusedError:
-        report = None
-    why = _re_provision_note(report, len(turns), deadline, clock, scrub)
-    if why is not None:
-        # The runner failed before the lens's first model call: one fresh
-        # Sprite, bounded by the review deadline. A failure after any
-        # model call is never retried -- that would spend twice for one
-        # lens's verdict -- and a second refused create propagates, the
-        # caller's NOT RUN handling being what a refused lens earns.
-        if telemetry is not None:
-            telemetry.record("runner", "re-provisioned", {"lens": lens, "why": why})
-        report = provision()
-    assert report is not None
+    report, reprovision_note, earlier_reports = _provisioned_report(
+        provision,
+        turns=turns,
+        deadline=deadline,
+        clock=clock,
+        scrub=scrub,
+        telemetry=telemetry,
+        lens=lens,
+    )
     result = replace(
         _result(key, ledger.attempts(key), resolved, scrub(report.note), index),
         lens=lens,
         scope=scope,
-        reprovision_note=(
-            "the first runner failed before the lens's first model call, "
-            f"and the lens ran once more on a fresh Sprite ({why})"
-            if why is not None
-            else ""
-        ),
+        reprovision_note=reprovision_note,
     )
     secrets = list(session.secrets)
     flagged = tuple(diff_secrets.values) + tuple(session.flagged())
-    return _LensRun(result, secrets, report, spend, flagged)
+    return _LensRun(
+        result, secrets, report, spend, flagged, earlier_reports=earlier_reports
+    )
+
+
+def _provisioned_report(
+    provision: Callable[[], RunnerReport],
+    *,
+    turns: Sequence[TurnRequest],
+    deadline: float,
+    clock: Clock,
+    scrub: Callable[[str], str],
+    telemetry: Telemetry | None,
+    lens: str,
+) -> tuple[RunnerReport, str, tuple[RunnerReport, ...]]:
+    """One provisioning of the lens's runner, with the one re-provision
+    behind it: a runner that failed -- or whose create was refused --
+    before the lens's first model call is provisioned once more on a
+    fresh Sprite, bounded by what the review's wall has left. Returns the
+    standing report, the re-provision note (empty when there was none),
+    and the earlier runners' reports -- every runner's report is kept, so
+    an unverified delete of the first reaches the draft. A refusal the
+    wall cannot answer propagates: the caller's NOT RUN handling is what
+    a refused lens has always earned, never an assert."""
+    note = ""
+    earlier: tuple[RunnerReport, ...] = ()
+    try:
+        first = provision()
+    except CreateRefusedError:
+        # A refused create can land after the wall -- the create loop's
+        # give-up carries no trailing deadline check -- and with no time
+        # left there is nothing to re-provision across.
+        if clock.monotonic() >= deadline or len(turns):
+            raise
+        if telemetry is not None:
+            telemetry.record(
+                "runner",
+                "re-provisioned",
+                {"lens": lens, "why": "the create was refused"},
+            )
+        note = (
+            "the first create was refused before the lens's first model "
+            "call, and the lens ran once more on a fresh Sprite "
+            "(the create was refused)"
+        )
+        try:
+            return provision(), note, earlier
+        except CreateRefusedError as later:
+            raise _ReprovisionedRefusal(str(later), note) from later
+    first_failure = _re_provision_note(first, len(turns), deadline, clock, scrub)
+    if first_failure is None:
+        return first, note, earlier
+    if telemetry is not None:
+        telemetry.record(
+            "runner", "re-provisioned", {"lens": lens, "why": first_failure}
+        )
+    note = (
+        "the first runner failed before the lens's first model call, and "
+        f"the lens ran once more on a fresh Sprite ({first_failure})"
+    )
+    try:
+        return provision(), note, (first,)
+    except CreateRefusedError as exc:
+        raise _ReprovisionedRefusal(str(exc), note) from exc
 
 
 def _reassess_key(key: LensKey) -> LensKey:

@@ -3269,7 +3269,7 @@ def test_a_runner_lost_before_the_first_model_call_is_re_provisioned_once(
     class RefusedWriteOnce(LocalSprites):
         left = 1
 
-        def write_file(self, name, path, data):
+        def write_file(self, name, path, data, timeout_s=None):
             if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
                 RefusedWriteOnce.left -= 1
                 self._record("write_file", name, path)
@@ -3327,6 +3327,72 @@ def test_the_re_provision_needs_no_turns_a_failure_and_deadline_room():
     assert note(failed, 1, 50.0) is None
     assert note(completed, 0, 50.0) is None
     assert note(failed, 0, 100.0) is None
+
+
+def test_a_refused_create_after_the_wall_propagates_not_crashes(tmp_path, monkeypatch):
+    """The create loop's give-up carries no trailing deadline check, so a
+    refusal can land after the review's wall has been spent. It propagates
+    to the caller's NOT RUN handling -- the lens is NOT RUN with the
+    refusal as its reason, and the review never crashes on the
+    re-provision gate's decline."""
+    clock = FakeClock()
+
+    class RefusesLate(FakeSprites):
+        def create(self, name):
+            # The create's own window outlived the review's wall.
+            clock.advance(600.0)
+            self._record("create", name)
+            raise RefusedError("Sprites HTTP 409 for POST")
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=RefusesLate(), clock=clock,
+    )  # fmt: skip
+    (lens,) = result.lenses
+    assert lens.state is LensState.NOT_RUN and lens.outcome is None
+    assert "refused to create" in lens.reason
+    assert "409" in lens.reason
+
+
+def test_the_first_runner_s_unverified_delete_reaches_the_draft(tmp_path, monkeypatch):
+    """Every lens runner's report is kept: the re-provisioned lens's first
+    runner, whose delete could not be verified, is named by the draft's
+    Runner line with its sweep recovery, beside the retry's own report."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    class RefusedWriteOnce(LocalSprites):
+        left = 1
+
+        def write_file(self, name, path, data, timeout_s=None):
+            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
+                RefusedWriteOnce.left -= 1
+                self._record("write_file", name, path)
+                raise RefusedError(
+                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
+                    f"{name}/fs/write"
+                )
+            return super().write_file(name, path, data)
+
+        def delete(self, name):
+            if name.endswith("-aaaa"):
+                # The first runner's destroy cannot verify: its Sprite is
+                # left for the sweep, and the draft must say so.
+                self._record("delete", name)
+                raise BoundaryError("Sprites HTTP 503 for DELETE")
+            super().delete(name)
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=RefusedWriteOnce(),
+    )  # fmt: skip
+    (lens,) = result.lenses
+    assert lens.state is LensState.CLEAN, lens.reason
+    draft = render_draft(result, Redactor())
+    assert "re-provisioned" in draft
+    assert "Runner delete NOT verified" in draft
+    assert "-aaaa" in draft
 
 
 def test_the_review_gates_its_creates_at_the_configured_concurrency(tmp_path):
