@@ -179,6 +179,7 @@ from atlas_reviewer.lens_loop import (
     LensJob,
     LensModel,
     Limits,
+    ModelTurn,
     PickerSpend,
     SharedGrounding,
     SharedSweep,
@@ -312,6 +313,11 @@ class LensResult:
     reassess_note: str = ""
     """Controller text about the re-assessments (D73) recorded for this
     reused result, for the lens line; empty when there were none."""
+    reprovision_note: str = ""
+    """Controller text naming this lens's one re-provision (S3): the
+    first runner failed before the lens's first model call and the lens
+    ran once more on a fresh Sprite, with the first failure as the why.
+    Empty when the lens was never re-provisioned."""
 
     @property
     def state(self) -> LensState:
@@ -715,6 +721,70 @@ def _rerank_note(
 
 
 # --------------------------------------------------------------- the review
+
+
+@dataclass
+class _CountedModel:
+    """The lens's traced model with an attempted-turn counter beside it:
+    the re-provision retries only a runner that failed before the lens's
+    first model call, and the counter is how that is known. A turn is
+    counted when it is attempted, not when it answers -- a model call
+    that raised (a BYOK refusal, a transport error) is still a call the
+    re-provision must not sit behind. The dollar side needs no counter --
+    a turn reserves its own spend before it is sent -- but no turn means
+    no reservation either."""
+
+    model: LensModel
+    turns: list[Any] = field(default_factory=list)
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        # The protocol's `name` is a settable member, not a read-only
+        # property; the wrapper carries the wrapped model's name.
+        self.name = self.model.name
+
+    def __getattr__(self, name: str) -> Any:
+        # The loop asks the model beyond the protocol's four members (the
+        # prefix room, the per-call limits); a counting wrapper delegates
+        # whatever it does not carry itself. Dunder lookups stop here --
+        # a copy or a pickle asking this wrapper for the model's own
+        # protocol must not receive it.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.model, name)
+
+    def worst_case_usd(self, request: TurnRequest) -> Decimal:
+        return self.model.worst_case_usd(request)
+
+    def output_tokens_within(self, request: TurnRequest, budget_usd: Decimal) -> int:
+        return self.model.output_tokens_within(request, budget_usd)
+
+    def turn(self, request: TurnRequest) -> ModelTurn:
+        self.turns.append(request)
+        return self.model.turn(request)
+
+
+def _re_provision_note(
+    report: RunnerReport | None,
+    turns_made: int,
+    deadline: float,
+    clock: Clock,
+    scrub: Callable[[str], str],
+) -> str | None:
+    """Why the lens's runner gets its one re-provision, or None when it
+    does not: the first runner failed before the lens's first model call
+    -- provisioning, staging, or any pre-model runner failure -- and the
+    review deadline still has room for a fresh Sprite. A failure after
+    any model call is never retried, and neither is a wall the first
+    runner already spent. The note is the first failure's own text,
+    scrubbed, as the draft's lens line and the telemetry event carry it."""
+    if turns_made:
+        return None
+    if report is not None and report.status is not RunnerStatus.FAILED:
+        return None
+    if clock.monotonic() >= deadline:
+        return None
+    return "the create was refused" if report is None else scrub(report.note)
 
 
 @dataclass
@@ -1811,7 +1881,8 @@ def _review_one(
         return scrubber(text).text
 
     lens_trace = trace.with_scrub(scrub)
-    traced_model = lens_trace.wrap_model(model)
+    turns: list[ModelTurn] = []
+    traced_model = _CountedModel(lens_trace.wrap_model(model), turns)
     job = LensJob(
         lens,
         body,
@@ -1852,19 +1923,44 @@ def _review_one(
             **overrides,
         )  # fmt: skip
 
-    report = run_bridge_call(
-        setup=setup,
-        python_candidates=python_candidates,
-        toolchain=toolchain,
-        toolchain_root=toolchain_root,
-        history_bundle=history.bundle if history is not None else None,
-        history_base=history.base_sha if history is not None else "",
-        unique_names=True,
-    )
+    def provision() -> RunnerReport:
+        """One provisioning of this lens's runner and staging of the
+        trees: a fresh, nonce-owned Sprite each time it is called."""
+        return run_bridge_call(
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            history_bundle=history.bundle if history is not None else None,
+            history_base=history.base_sha if history is not None else "",
+            unique_names=True,
+        )
+
+    try:
+        report = provision()
+    except CreateRefusedError:
+        report = None
+    why = _re_provision_note(report, len(turns), deadline, clock, scrub)
+    if why is not None:
+        # The runner failed before the lens's first model call: one fresh
+        # Sprite, bounded by the review deadline. A failure after any
+        # model call is never retried -- that would spend twice for one
+        # lens's verdict -- and a second refused create propagates, the
+        # caller's NOT RUN handling being what a refused lens earns.
+        if telemetry is not None:
+            telemetry.record("runner", "re-provisioned", {"lens": lens, "why": why})
+        report = provision()
+    assert report is not None
     result = replace(
         _result(key, ledger.attempts(key), resolved, scrub(report.note), index),
         lens=lens,
         scope=scope,
+        reprovision_note=(
+            "the first runner failed before the lens's first model call, "
+            f"and the lens ran once more on a fresh Sprite ({why})"
+            if why is not None
+            else ""
+        ),
     )
     secrets = list(session.secrets)
     flagged = tuple(diff_secrets.values) + tuple(session.flagged())
@@ -4837,6 +4933,10 @@ def _lens_line(
         line = f"{head}; {quote_untrusted(r.reason, QUOTED_CHARS, scrub=scrub)}"
     else:
         line = f"{head}; " + "; ".join(_lens_line_parts(r, scrub))
+    if r.reprovision_note:
+        line += "; re-provisioned: " + quote_untrusted(
+            r.reprovision_note, QUOTED_CHARS, scrub=scrub
+        )
     if recovered_by is not None:
         line += f"; {recovered_note(recovered_by)}"
     return line
