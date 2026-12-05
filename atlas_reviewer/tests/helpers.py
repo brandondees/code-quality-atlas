@@ -178,3 +178,18 @@ def small_bundle(*extra: str, chars: int = 100) -> StubLibrary:
     from atlas_reviewer.picker import CRITICAL_TIER
 
     return StubLibrary({n: n[0] * chars for n in (*CRITICAL_TIER, *extra)})
+
+
+def entrypoint_with_bare_id(text: str) -> str:
+    """`text` with the entrypoint's absolute ``/usr/bin/id -u`` call
+    rewritten to a PATH-resolved ``id -u``, for the tests that put a
+    non-root-reporting stub `id` on PATH (#994). The anchor assert is
+    the rewrite's own tripwire: if the script's wording drifts, the
+    rewrite would silently do nothing and leave the absolute call in
+    place, so a root-run test would take the `setpriv` branch again."""
+    anchor = "/usr/bin/id -u"
+    assert anchor in text, (
+        "docker-entrypoint.sh no longer calls /usr/bin/id -u; the stub-id "
+        "rewrite would silently do nothing"
+    )
+    return text.replace(anchor, "id -u")
