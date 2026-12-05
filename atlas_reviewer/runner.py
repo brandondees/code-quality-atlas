@@ -3208,7 +3208,6 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
             if exc.http_status == 405:
                 raise _WriteUnsupported(str(exc), exc.http_status) from exc
             raise
-            raise
         except BoundaryError as exc:
             if (
                 attempt >= len(CONTROL_BACKOFF.waits())
