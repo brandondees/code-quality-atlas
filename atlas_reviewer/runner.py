@@ -8,7 +8,7 @@ bounded by the client's own window (`sprites_api`, 30s by default), and
 all of a runner's cleanup by `CLEANUP_BUDGET_S` from its first destroy, so
 cleanup ends at most that plus one call window after it starts:
 
-0. refuse a source archive the exec stdin cannot carry, or one that is
+0. refuse a source archive over the upload cap, or one that is
    unreadable or unpacks past its size or member cap (`source_archive`)
 1. record the runner name in the ledger (before anything exists remotely)
 2. create a fresh Sprite -- never reuse one: guests can restore checkpoints
@@ -22,10 +22,13 @@ cleanup ends at most that plus one call window after it starts:
    baked toolchain archive instead (D95's archive stand-in) uploads and
    extracts it first -- controller scripts over default-branch-derived
    content, no egress needed -- and proves the flip held the same way;
-4. cap memory; probe which tool binaries exist (tool check); upload the
-   head-SHA tarball over exec stdin to a file in `UPLOAD_CHUNK_BYTES`
-   chunks, confirming the byte count the runner received after each;
-   unpack it in a second exec; run each available tool
+4. cap memory; probe which tool binaries exist (tool check); write the
+   head-SHA tarball with one `PUT fs/write` request and verify the bytes
+   the guest holds against the digest of the bytes sent (`_upload`'s
+   digest gate; an API without the write endpoint falls back to the
+   chunked exec-stdin upload, `UPLOAD_CHUNK_BYTES` per exec, each
+   chunk's byte count confirmed); unpack it in a second exec; run each
+   available tool
 5. destroy -- in `finally`, and from a watchdog timer at the deadline.
    Destroy is idempotent and is verified by a follow-up existence check;
    only the final verified destroy clears the ledger entry, never the
@@ -159,6 +162,10 @@ UPLOAD_CHUNK_BYTES = 64_000
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
 UPLOAD_CHUNK_RETRIES = 3
+# Bounded whole-file rewrites the fs/write upload's failed or unverifiable
+# attempts earn before the upload is declared failed: the first write plus
+# these, each verified by the digest gate before the next is sent.
+UPLOAD_WRITE_RETRIES = 3
 # The settle a lost chunk exec's retry waits out before its one
 # received-size read: long enough that an append still in flight has
 # finished or shows in the read, short enough to burn no deadline.
@@ -203,6 +210,10 @@ _NOT_ISOLATED_RE = re.compile(
     re.escape(PYTHON_PLACEHOLDER) + r"(?! -I[A-Za-z]*(?:\s|$))"
 )
 _INT_RE = re.compile(r"\d+")
+# The hex digest line a guest `sha256sum` prints for the uploaded file:
+# the upload gate reads exactly this shape, and any other output -- a
+# missing binary's error, a truncated answer -- fails the gate closed.
+_DIGEST_RE = re.compile(r"^([0-9a-f]{64})\s", re.MULTILINE)
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
 _UNPRINTABLE_RE = re.compile(r"[^\x21-\x7e]+")
 GUEST_TAIL_CHARS = 300
@@ -466,13 +477,14 @@ class RunnerJob:
 
 
 def refused_archive(data: bytes, limits: UnpackLimits = DEFAULT_UNPACK) -> str | None:
-    """Why a source archive may not go to a runner, or None: over the exec
-    stdin it is uploaded through, unreadable, or past an unpack cap
-    (`source_archive.measure`)."""
+    """Why a source archive may not go to a runner, or None: over the
+    upload cap (the chunked fallback's exec-stdin bound, which the fs/write
+    path shares so one limit holds either way), unreadable, or past an
+    unpack cap (`source_archive.measure`)."""
     if len(data) > EXEC_STDIN_MAX_BYTES:
         return (
             f"source archive is {len(data)} bytes, over the {EXEC_STDIN_MAX_BYTES}-byte "
-            "limit of the exec stdin it is uploaded through"
+            "upload limit"
         )
     try:
         measure(data, limits)
@@ -1085,8 +1097,10 @@ class Session:
         return _exec(self._run, _Exec(stage, purpose, script, budget_s=budget_s))
 
     def upload(self, data: bytes, path: str, purpose: str) -> None:
-        """Writes `data` to the controller-chosen `path` through the same
-        exec shape as the source upload; raises unless every byte landed."""
+        """Writes `data` to the controller-chosen `path` and verifies the
+        guest holds exactly those bytes (one `fs/write` request and its
+        digest gate, the chunked exec fallback when the API has no write
+        endpoint); raises unless the bytes are verified."""
         _upload(self._run, data, path, purpose)
 
 
@@ -1144,7 +1158,7 @@ def run_disposable(
     create_gate: threading.Semaphore | None = None,
 ) -> RunnerOutcome:
     """The review's exec sequence: tool check, upload, unpack, then each
-    available tool. An archive the one-exec upload cannot carry, or one
+    available tool. An archive over the upload cap, or one
     that is unreadable or unpacks past `job.unpack`, is refused before
     anything is created or recorded in the ledger."""
     telemetry = telemetry or Telemetry(clock)
@@ -2845,19 +2859,261 @@ def _upload(
     *,
     parents: str | None = None,
 ) -> None:
-    """`exec_argv` feeds exactly the bytes sent through `head -c`, so the
-    upload does not depend on the exec channel delivering a stdin EOF; the
-    runner reports back how many bytes it wrote. `path` is controller-chosen
-    and inserted as is. `parents`, when given, is a directory the script
-    creates first -- the setup spec's declared files may name a nested
-    path, and `cat >` creates no directories.
+    """Writes `data` to the controller-chosen `path` and verifies the bytes
+    the guest holds against the digest of the bytes sent, so a write this
+    controller cannot prove landed whole is a failure, never a silent
+    pass.
 
-    The body is chunked (`UPLOAD_CHUNK_BYTES` per exec): the first chunk
-    `cat >`, the rest `cat >>`, and every chunk's own `wc -c <` confirms
-    the cumulative total. A live exec truncated single bodies between
-    about 67,000 and 400,000 bytes to about 68,200 (2026-11-30, the Stage
-    1 parity run's setup upload), so a chunk stays under that window and
-    a truncated append cannot pass the count unnoticed.
+    The write is one `PUT fs/write` request (`sprites_api.write_file`):
+    the body is exactly the bytes sent, the response's `WriteResponse`
+    names the size written, and the file is overwritten whole -- so the
+    exec-stdin chunking is gone from the common path, and with it the
+    silent-part case a hung chunk exec used to ride to the upload budget
+    (issue #1010). The `sha256sum` read-back that follows is the gate:
+    the Sprites docs' own 503 `control_plane_unavailable` note says a
+    failed write may still have landed partly, so the response alone is
+    never trusted -- a mismatched or unreadable digest fails the attempt,
+    and the retry rewrites the whole file and verifies again, bounded by
+    `UPLOAD_WRITE_RETRIES` and the run's deadline. The digest exec runs
+    in the guest under the same isolation every exec does; it reads the
+    controller-chosen path and prints one hex line.
+
+    Only an API without the write endpoint -- the write call's own 404 or
+    a 405, an answer about the route, not about the bytes -- falls back to
+    the chunked exec-stdin path (`_upload_chunked`); a 5xx, a 429 or a
+    lost connection retries the write itself, because the digest gate
+    makes a re-send over a possibly-partial write safe. A 4xx refusal is
+    definitive and raises. Only the write call's own route answer triggers
+    the fallback: a 404 from any other call in the upload -- the digest
+    read-back on a Sprite that has gone, say -- is the upload's failure,
+    never a fallback trigger.
+
+    `parents`, when given, is a directory the fallback's script creates
+    first -- the setup spec's declared files may name a nested path, and
+    the write endpoint creates parent directories itself (the documented
+    `mkdirParents` default)."""
+    size = len(data)
+    try:
+        run.telemetry.span(
+            "upload",
+            f"{size}-byte tarball",
+            lambda: _write_whole(run, data, path, purpose),
+            {"bytes": size},
+            _upload_fields,
+        )
+    except _WriteUnsupported as exc:
+        run.telemetry.record(
+            "upload",
+            "fs/write unavailable",
+            {"bytes": size, "http_status": exc.http_status},
+            error=str(exc),
+        )  # fmt: skip
+        _upload_chunked(run, data, path, purpose, parents=parents)
+
+
+class _WriteUnsupported(BoundaryError):
+    """The write endpoint itself is absent: the fs/write call's own 404
+    (the endpoint unknown to this API) or 405 (the method not allowed on
+    it) -- an answer about the API version, and the chunked fallback is
+    what such an API gets. Only this error, raised from the write call
+    itself, sends an upload to the fallback; a 404 from any other call in
+    the upload (a digest read-back on a gone Sprite, say) is the upload's
+    own failure, never a fallback trigger."""
+
+    def __init__(self, message: str, http_status: int | None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def _upload_fields(reported: int | None) -> Fields:
+    return {"runner_received": reported, "digest": "verified"}
+
+
+def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
+    """One whole-file write plus its digest gate, retried as a unit: a
+    write the transport lost, a write whose digest came back different,
+    and the rewrite each earns are the same attempt budget
+    (`UPLOAD_WRITE_RETRIES` rewrites after the first), each wait on the
+    control schedule and deadline-checked, the write's own window clamped
+    to the review's remaining deadline like the digest exec beside it. A
+    digest read-back that cannot produce a digest -- the write "succeeded"
+    but left no file, an unreadable answer, a transport loss the read's
+    own retries could not recover -- spends the same budget: the whole
+    file is rewritten and read again. A refusal or the deadline is
+    terminal, and exhaustion raises fail-closed: an upload whose bytes
+    the guest provably does not hold is never passed along as written.
+    The write call's own 404 or 405 is the route's absence and raises
+    `_WriteUnsupported`; a 404 from the digest read-back -- a Sprite gone
+    between the write and its gate, say -- is the upload's failure, never
+    a fallback trigger."""
+    assert len(_control_waits(CONTROL_RETRIES)) >= UPLOAD_WRITE_RETRIES, (
+        "the write retry indexes the control schedule by attempt; the "
+        "schedule must have a wait for every rewrite the budget allows"
+    )
+    expected = hashlib.sha256(data).hexdigest()
+    waits = _control_waits(CONTROL_RETRIES)
+    reported: int | None = None
+    last_read_failure: str | None = None
+    for attempt in range(UPLOAD_WRITE_RETRIES + 1):
+        try:
+            reported = run.api.write_file(
+                run.name, path, data, timeout_s=max(run.deadline.remaining(), 0.0)
+            )
+        except NotFoundError as exc:
+            raise _WriteUnsupported(str(exc), exc.http_status) from exc
+        except RefusedError as exc:
+            if isinstance(exc, RateLimitedError):
+                if attempt >= len(waits):
+                    raise
+                _retry_the_write(
+                    run, purpose, attempt, _wait_s(exc.retry_after, waits[attempt]),
+                    exc,
+                )  # fmt: skip
+                continue
+            if exc.http_status == 405:
+                raise _WriteUnsupported(str(exc), exc.http_status) from exc
+            raise
+        except BoundaryError as exc:
+            if attempt >= len(waits) or not _is_verdict_loss(exc):
+                raise
+            _retry_the_write(run, purpose, attempt, _wait_s(None, waits[attempt]), exc)
+            continue
+        try:
+            digest = _guest_digest(run, path, purpose)
+        except _DigestReadFailed as exc:
+            # The write answered success but left nothing the controller
+            # can verify -- no file, an unreadable digest, a transport
+            # loss the read's own retries could not recover: the same
+            # whole-file attempt budget applies, the rewrite happening
+            # before the next read. A refusal or the deadline is never
+            # this shape; both stay terminal.
+            last_read_failure = str(exc)
+            run.telemetry.record(
+                "upload",
+                "digest read failed",
+                {"attempt": attempt + 1, "written": reported},
+                status=ERROR,
+                error=last_read_failure,
+            )  # fmt: skip
+            if attempt >= UPLOAD_WRITE_RETRIES:
+                break
+            run.deadline.check(f"{purpose} retry")
+            _sleep(
+                min(_wait_s(None, waits[attempt]), max(run.deadline.remaining(), 0.0))
+            )
+            run.deadline.check(f"{purpose} retry")
+            continue
+        if digest == expected:
+            return reported
+        run.telemetry.record(
+            "upload",
+            "digest mismatch",
+            {"attempt": attempt + 1, "written": reported},
+            status=ERROR,
+            error=(
+                f"{purpose}: the guest's sha256sum read {digest}, not the "
+                f"{expected} of the bytes sent -- the write did not land "
+                f"whole; the whole file is rewritten"
+            ),
+        )  # fmt: skip
+        if attempt >= UPLOAD_WRITE_RETRIES:
+            break
+        run.deadline.check(f"{purpose} retry")
+        _sleep(min(_wait_s(None, waits[attempt]), max(run.deadline.remaining(), 0.0)))
+        run.deadline.check(f"{purpose} retry")
+    tail = (
+        f"; the last digest read: {last_read_failure}"
+        if last_read_failure is not None
+        else ""
+    )
+    raise BoundaryError(
+        f"{purpose}: the guest does not hold the bytes sent after "
+        f"{UPLOAD_WRITE_RETRIES + 1} whole-file writes (last write "
+        f"reported {reported}){tail}"
+    )
+
+
+def _retry_the_write(
+    run: _Run, purpose: str, attempt: int, delay: float, error: BoundaryError
+) -> None:
+    """One failed write attempt's record and its wait, deadline-checked on
+    both sides."""
+    run.telemetry.record(
+        "upload",
+        "write retried",
+        {
+            "attempt": attempt + 1,
+            "wait_s": round(delay, 1),
+            **failure_evidence(error),
+        },
+        status=ERROR, error=str(error),
+    )  # fmt: skip
+    run.deadline.check(f"{purpose} retry")
+    _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
+    run.deadline.check(f"{purpose} retry")
+
+
+class _DigestReadFailed(BoundaryError):
+    """The digest read-back could not produce a digest: the file the
+    write was supposed to leave is absent (a `sha256sum` exit 1), its
+    output is unreadable, or the read's transport lost the answer after
+    its own retries. A retryable failure -- the upload's whole-file
+    attempt budget rewrites the file and reads again. A 4xx refusal or
+    the deadline is never this error; both stay terminal."""
+
+
+def _guest_digest(run: _Run, path: str, purpose: str) -> str:
+    """The guest's own sha256 of the file at `path`, read back with one
+    bounded, idempotent exec -- the gate that makes a re-send safe and a
+    partial write visible. A digest the guest cannot produce -- a missing
+    file, no `sha256sum` on the image, an unreadable answer, or a
+    transport loss its own retries could not recover -- raises
+    `_DigestReadFailed`, the retryable shape the caller's rewrite budget
+    spends. A refusal or the deadline is terminal here: an upload this
+    controller can never verify, or has no wall left to verify in, fails
+    closed without a rewrite."""
+    try:
+        code, text = _exec(
+            run,
+            _Exec(
+                "upload",
+                f"{purpose} (digest)",
+                f"sha256sum {shlex.quote(path)}",
+                budget_s=PROBE_BUDGET_S,
+                idempotent=True,
+            ),
+        )
+    except BoundaryError as exc:
+        if not _is_verdict_loss(exc):
+            raise
+        raise _DigestReadFailed(
+            f"{purpose}: the digest read-back lost its answer: {exc}"
+        ) from exc
+    found = _DIGEST_RE.search(text)
+    if code != 0 or found is None:
+        raise _DigestReadFailed(
+            f"{purpose}: the digest read-back failed (exit {code}): "
+            f"{guest_text(text, GUEST_TAIL_CHARS)}"
+        )
+    return found.group(1)
+
+
+def _upload_chunked(
+    run: _Run,
+    data: bytes,
+    path: str = SOURCE_ARCHIVE,
+    purpose: str = "source upload",
+    *,
+    parents: str | None = None,
+) -> None:
+    """The chunked exec-stdin upload (`UPLOAD_CHUNK_BYTES` per exec), the
+    fallback an API without the write endpoint gets. The body is chunked:
+    the first chunk `cat >`, the rest `cat >>`, and every chunk's own
+    `wc -c <` confirms the cumulative total. A live exec truncated single
+    bodies between about 67,000 and 400,000 bytes to about 68,200
+    (2026-11-30, the Stage 1 parity run's setup upload), so a chunk stays
+    under that window and a truncated append cannot pass the count
+    unnoticed.
 
     A chunk whose count came back short (issue #913: under several
     concurrent Sprites the exec channel dropped tail bytes with exit 0,
@@ -2866,9 +3122,12 @@ def _upload(
     the last confirmed cumulative total -- `cat` over it rewrites it whole
     at that length, so a partially appended chunk cannot survive as a
     duplicate or a gap -- re-appends the full chunk, and re-counts. The
-    last chunk's confirmed total is the final file's size, and the unpack
-    (gzip CRC, tar header checksums) verifies the bytes' integrity."""
+    last chunk's confirmed total is the final file's size, and -- as on
+    the write path -- the bytes the guest holds are verified by a
+    `sha256sum` read-back against the digest of the bytes sent, so a
+    count-correct but content-wrong file fails closed too."""
     size = len(data)
+    expected = hashlib.sha256(data).hexdigest()
     chunks = [
         data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
     ]
@@ -2876,7 +3135,7 @@ def _upload(
         chunks = [b""]
     mkdir = f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
 
-    def carry() -> int:
+    def carry_and_verify() -> int:
         written = 0
         for n, chunk in enumerate(chunks):
             written = _carry_chunk(
@@ -2889,14 +3148,21 @@ def _upload(
                 len(chunks),
                 mkdir if n == 0 else "",
             )
+        digest = _guest_digest(run, path, purpose)
+        if digest != expected:
+            raise BoundaryError(
+                f"{purpose}: the guest's sha256sum read {digest}, not the "
+                f"{expected} of the bytes sent -- the chunked upload did "
+                f"not land whole"
+            )
         return written
 
     run.telemetry.span(
         "upload",
         f"{size}-byte tarball",
-        carry,
+        carry_and_verify,
         {"bytes": size},
-        lambda got: {"runner_received": got},
+        lambda got: {"runner_received": got, "digest": "verified"},
     )
 
 
@@ -2950,8 +3216,12 @@ def _carry_chunk(
         "the chunk retry indexes the control schedule by attempt; the "
         "schedule must have a wait for every retry the chunk budget allows"
     )
-    append = f"cat {'>' if n == 0 else '>>'} {path}"
-    script = f"{prefix}{append} && wc -c < {path}"
+    # The controller's path goes into the guest's shell, so it is quoted
+    # at the builder -- the write endpoint's own parameter takes the raw
+    # path (the client urlencodes it), but every script here runs under
+    # `/bin/sh -c`, where a space in a path is two words unquoted.
+    append = f"cat {'>' if n == 0 else '>>'} {shlex.quote(path)}"
+    script = f"{prefix}{append} && wc -c < {shlex.quote(path)}"
     expected = written + len(chunk)
     attempt = 0
     waits = _control_waits(CONTROL_RETRIES)
@@ -3027,7 +3297,7 @@ def _carry_chunk(
                 status=ERROR,
                 error=f"the exec failed: {error}",
             )  # fmt: skip
-            script = f"{prefix}{append} && wc -c < {path}"
+            script = f"{prefix}{append} && wc -c < {shlex.quote(path)}"
             continue
         if attempt >= UPLOAD_CHUNK_RETRIES:
             break
@@ -3049,7 +3319,7 @@ def _carry_chunk(
                 f"{chunks}, exit {code})"
             ),
         )  # fmt: skip
-        script = f"{prefix}{_resync_to(path, written)}{append} && wc -c < {path}"
+        script = f"{prefix}{_resync_to(path, written)}{append} && wc -c < {shlex.quote(path)}"
     raise BoundaryError(
         f"{purpose}: runner wrote {got} of {expected} bytes "
         f"(chunk {n + 1} of {chunks}, exit {code}): "
@@ -3069,7 +3339,8 @@ def _received_total(run: _Run, path: str, purpose: str) -> int:
         _Exec(
             "upload",
             f"{purpose} (received check)",
-            f"if [ -e {path} ]; then wc -c < {path}; else echo 0; fi",
+            f"if [ -e {shlex.quote(path)} ]; then wc -c < {shlex.quote(path)}; "
+            f"else echo 0; fi",
             budget_s=PROBE_BUDGET_S,
             idempotent=True,
         ),
@@ -3088,11 +3359,12 @@ def _resync_to(path: str, written: int) -> str:
     empty target is removed outright (the next `cat >` recreates it), a
     non-empty one is rewritten from its own confirmed prefix."""
     if written == 0:
-        return f"rm -f {path} && "
+        return f"rm -f {shlex.quote(path)} && "
     scratch = f"{path}.resync"
     return (
-        f"head -c {written} {path} > {scratch} && cat {scratch} > {path} "
-        f"&& rm -f {scratch} && "
+        f"head -c {written} {shlex.quote(path)} > {shlex.quote(scratch)} "
+        f"&& cat {shlex.quote(scratch)} > {shlex.quote(path)} "
+        f"&& rm -f {shlex.quote(scratch)} && "
     )
 
 

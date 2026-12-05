@@ -35,7 +35,6 @@ from atlas_reviewer.rounds import RoundLog, RoundRecord
 from atlas_reviewer.runner import (
     EGRESS_SETTLE_ATTEMPTS,
     EGRESS_TAG,
-    STDIN_SEND_MIN_BYTES_S,
     event_runner_name,
 )
 
@@ -2193,13 +2192,15 @@ def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_
     assert "## Lifecycle telemetry" in text
     scripts = [c[2] for c in api.calls if c[0] == "exec"]
     steps = [
-        "for b in", "atlas-python:", "readlink -f", "ls -1", "head -c",
+        "for b in", "atlas-python:", "readlink -f", "ls -1", "sha256sum",
         "atlas-hold-socket", "atlas-task-hold", "tar -xzf",
         "atlas-detach-poll", "atlas-task-hold",
         "echo posix-sh", "find .", "-I --version", "PYENV_VERSION=3.13.7",
         "timeout -k 2 15 python3 --version",
     ]  # fmt: skip
     assert [step in s for step, s in zip(steps, scripts, strict=True)] == [True] * 15
+    writes = [c for c in api.calls if c[0] == "write_file"]
+    assert len(writes) == 1 and ".tar.gz" in writes[0][2]
     sprite_env = [a[0] == "/bin/sh" for a in api.argv_seen]
     assert sprite_env == [False] * 13 + [True] * 2
     (events_file,) = (tmp_path / "telemetry").glob("probe-review-*.jsonl")
@@ -2312,13 +2313,12 @@ def test_the_first_frame_window_flag_reaches_every_exec(tmp_path):
         env={}, out=io.StringIO(), err=io.StringIO(), sprites_factory=lambda env: api,
     )  # fmt: skip
     assert code == cli.EXIT_OK
-    # The upload is the one stdin-bearing exec; the hold machinery's
-    # execs -- the socket probe and each detached exec's create and
-    # delete -- carry no input, like every exec but the upload. The
-    # upload's window is the flag plus its body's floor-rate send time
-    # (issue #1010), so the flag still reaches it.
-    expected = 7.0 + -(-len(tarball.read_bytes()) // STDIN_SEND_MIN_BYTES_S)
-    assert api.first_bytes_seen == [7.0] * 4 + [expected] + [7.0] * 10
+    # No exec in the review sequence carries stdin any more -- the
+    # tarball rides one fs/write request -- so every exec's window is
+    # the flag itself; the hold machinery's execs (the socket probe and
+    # each detached exec's create and delete) are given the smaller of
+    # the flag and their own 15-second budget, and 7 is the smaller.
+    assert api.first_bytes_seen == [7.0] * 15
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])

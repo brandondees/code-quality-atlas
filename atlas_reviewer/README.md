@@ -1015,8 +1015,9 @@ payload's **interpreter contract** — the absolute path of the
 interpreter the venv was built from, and the bake path the venv lived
 at. A review takes the archive when
 `ATLAS_TOOLCHAIN_ARCHIVE` names one whose identity matches the
-default-branch spec it just read: the runner uploads it over the chunked
-exec-stdin path, extracts it into the toolchain root before the deny-all
+default-branch spec it just read: the runner uploads it with one
+`fs/write` request, digest-gated like every upload, extracts it into the
+toolchain root before the deny-all
 flip — the runner never needs egress — and the extracted venv's
 interpreter joins the staging probe's pytest candidates, so `run_tests`
 and `mutate` find the toolchain's pytest. The extract's own verdict
@@ -1086,9 +1087,10 @@ commit range as `git log --oneline`), `git_show` (one commit's patch, or
 one path's patch within it), and `git_blame` (who last touched each line
 of a cited span, as of the pull request's head — the pre-existing/
 introduced context a finding's attribution needs). The history reaches
-the runner as a **git bundle** the staging uploads in parts (one exec's
-stdin caps at 10 MiB) and fetches into the staged repository, verified
-against the pull request's own head SHA; the bundle's cap is
+the runner as a **git bundle** the staging uploads in parts (one
+verified `fs/write` request per part) and fetches into the staged
+repository, verified against the pull request's own head SHA; the
+bundle's cap is
 `HISTORY_BUNDLE_MAX_BYTES`. A bundle over the cap, a fetch that fails,
 or a bundle whose head is not the pull request's degrades to the named
 no-history gap -- the run completes and every other tool is untouched,
@@ -1533,9 +1535,9 @@ the lenses end to end through a scripted reviewer, and can exit 0, 4 or 5
   lands (see One exec shape).
 - `--deadline-seconds N` on `probe-runner` is the per-probe wall clock
   (default 600): the protocol probe's upload round-trip carries 75 KB,
-  200 KB, 3 MiB and 8 MiB payloads, chunked and confirmed one
-  64,000-byte exec at a time, which the 120s default the flag predated
-  cannot hold.
+  200 KB, 3 MiB and 8 MiB payloads, each one `fs/write` request with its
+  digest read-back, so a write that lands short fails in the probe and
+  not in a paid run.
 
 Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`.
 
@@ -1818,9 +1820,9 @@ default because those failures all show on one.
 `probe-runner` exits 3 when the runner did not complete or, for the
 protocol probe, the stdin round-trip did not come back `ok`, the upload
 round-trip did not (its payloads are the body sizes a live exec was seen
-to truncate while carrying them whole -- 75 KB and 200 KB -- plus, since
-issue #929 saw a persistent short chunk 22 there, the 3 MiB and 8 MiB
-sizes the tree and history-bundle uploads run at), or the
+to truncate while carrying them whole -- 75 KB and 200 KB -- plus the
+3 MiB and 8 MiB sizes the tree and history-bundle uploads run at, each
+now one digest-verified `fs/write` request), or the
 outbound-connection check got out (`OPEN`), so a script cannot take an
 unusable runner for a ready one. That check tries a bounded TCP connect to
 an IP literal and to a hostname; `no outbound connection` means both were
@@ -2585,11 +2587,16 @@ Transient Sprites failures are retried where a re-send is safe. The
 control-plane calls retry a lost request — a 5xx, a reset connection, an
 SSL read cut short, a stalled response — on a short doubling schedule; the
 idempotent execs (the probes, the interpreter resolution, the tool version
-checks) and the upload's chunk execs retry the same losses, each chunk
-retry re-syncing the file to the last confirmed byte count from the file's
-own bytes before it re-appends. A 4xx refusal, an oversized response, or a
-stream that stopped arriving is never replayed; a tool run or a setup
-command is never re-sent.
+checks, the upload's digest read-back) retry the same losses. The upload
+itself is one `fs/write` request verified by a `sha256sum` read-back
+against the digest of the bytes sent: a lost write, a short reported
+size, or a digest that comes back different is retried as a whole-file
+rewrite, bounded, before the upload fails closed. Only an API without
+the write endpoint (a 404 or 405) falls back to the chunked exec-stdin
+upload, whose chunk retries re-sync the file to the last confirmed byte
+count from the file's own bytes before they re-append. A 4xx refusal, an
+oversized response, or a stream that stopped arriving is never replayed;
+a tool run or a setup command is never re-sent.
 
 No exec request outlives the gateway's window. An exec budgeted past it
 (the setup commands, the tool runs, the unpack, the bridge's long calls)
@@ -3411,10 +3418,15 @@ D41 records the 2026-11-12 probe that did.
   connectors and no credentials. A probe (`command -v` for each tool
   binary) runs before the source is uploaded, so PR code cannot answer it.
   A binary it does not report present is never executed and its tool is
-  UNKNOWN. Source goes in as the head-SHA tarball over exec stdin
-  (fed through `head -c N` into `/tmp/atlas-source.tar.gz`, so nothing
-  waits for a stdin EOF) with a 300-second budget, and the runner reports the bytes it wrote,
-  which must equal the bytes sent. A second exec unpacks it into `/work`
+  UNKNOWN. Source goes in as the head-SHA tarball with one `fs/write`
+  request -- the raw bytes as the request body, the guest path as the
+  documented `path` parameter -- and the bytes the guest holds are
+  verified by a `sha256sum` read-back against the digest of the bytes
+  sent, before anything reads the file. An API without the write endpoint
+  falls back to the chunked exec-stdin upload (fed through `head -c N`
+  into `/tmp/atlas-source.tar.gz`, so nothing waits for a stdin EOF) with
+  a 300-second budget, the runner reporting the bytes it wrote, which
+  must equal the bytes sent. A second exec unpacks it into `/work`
   with a 120-second budget. Before writing anything, the runner's own tar
   checks the archive against the same unpacked-size and member caps
   (`guest_unpack.py`), and extraction runs under `ulimit -f` sized to the
@@ -3445,9 +3457,12 @@ offline only. Before another live review:
    `python -m atlas_reviewer probe-runner` from a trusted machine. It
    creates one runner, sets and reads back deny-all, probes the default
    tools, runs `echo atlas-framing-check` and prints the raw response bytes,
-   then sends 3 MiB over exec stdin through the same `head -c` the source
-   upload uses and prints how many bytes the runner received, and destroys
-   the runner. Then run `probe-runner --sequence review` (see Live mode),
+   then sends 3 MiB over exec stdin through the same `head -c` mechanism
+   (the chunked fallback's transport, still the exec channel's own
+   round-trip check) and prints how many bytes the runner received, and
+   destroys the runner. Its upload round-trip also writes 75 KB, 200 KB,
+   3 MiB and 8 MiB payloads with one `fs/write` request each, digest
+   verified. Then run `probe-runner --sequence review` (see Live mode),
    which repeats a review's exec sequence on a real checkout without a
    model. Its telemetry table names the step that fails, if one does.
 2. **GitHub App.** Set `ATLAS_GITHUB_APP_ID`, `ATLAS_GITHUB_APP_PRIVATE_KEY`

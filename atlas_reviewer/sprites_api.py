@@ -9,6 +9,16 @@ fetched 2026-11-07), and matches the 2026-11-06 live validation:
   /v1/sprites/{name}`
 - `POST|GET /v1/sprites/{name}/policy/network` `{"rules": [...]}`
 - `POST /v1/sprites/{name}/policy/resources` `{"memory": {"limit_mb"}}`
+- `PUT /v1/sprites/{name}/fs/write?path=...` (Write File, the OpenAPI
+  document's `write_file` operation): the raw bytes as an
+  `application/octet-stream` body, the guest path as the required `path`
+  query parameter, and no other parameter -- `mkdirParents` stays at its
+  documented default (true), and `mode`, `workingDir` and `asRoot` are
+  never sent, so a write cannot change a mode or escape the guest user.
+  The 200 response is the documented `WriteResponse` object (`path`,
+  `size`, `mode`); the `size` it reports is evidence the caller may
+  check, and the caller's digest read-back -- not this number -- is what
+  verifies the write.
 - `POST /v1/sprites/{name}/exec` (https://docs.fly.io/sprites/api/exec/execute-command):
   argv as repeated `cmd` query parameters, always with `stdin=true` and a
   raw `application/octet-stream` body (empty when there is no input), at
@@ -32,7 +42,12 @@ review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds a runner's
 cleanup as a whole, so it ends within that budget plus one such window.
 
 The token is sent only to the control plane; no method here can pass an
-environment, a file, or a connector into a Sprite.
+environment, a connector, or caller-controlled bytes anywhere but the
+paths this module's own methods name: `exec` carries only the stdin bytes
+its caller built the script around, and `write_file` writes only those
+bytes to the guest path its caller names -- a file write is the same
+trust boundary the exec-stdin upload has always had, and neither method
+can carry a credential or a token into a Sprite.
 """
 
 from __future__ import annotations
@@ -186,6 +201,21 @@ def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:
     return resp
 
 
+def _write_response_size(resp: HttpResponse) -> int | None:
+    """The `size` the write endpoint's 200 body reports (the documented
+    `WriteResponse`), or None when the body is not one: a JSON object
+    carrying a non-negative integer `size` -- a boolean is not a size,
+    and neither is a negative one. Any other shape -- an empty body, a
+    proxy page, a truncated response -- is unreadable, not a size, and
+    the caller's digest gate is what verifies the write."""
+    try:
+        data = json.loads(resp.body)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    size = data.get("size") if isinstance(data, dict) else None
+    return size if type(size) is int and size >= 0 else None
+
+
 class SpritesClient:
     def __init__(
         self,
@@ -284,6 +314,41 @@ class SpritesClient:
             _mark(exc, "POST", request.url, None)
             raise
         return _checked("POST", request.url, resp).body
+
+    def write_file(
+        self, name: str, path: str, data: bytes, timeout_s: float | None = None
+    ) -> int | None:
+        """Writes `data` over the guest file at `path` in one request (the
+        OpenAPI document's `write_file`): an octet-stream PUT whose body is
+        exactly the bytes to write and whose only parameter is the required
+        `path`. Returns the size the 200's `WriteResponse` reported, or
+        None when that body is not a readable one -- a 200 whose body the
+        adapter cannot read says nothing about what landed, so the caller's
+        own digest gate, not this return value, is what verifies the write.
+        `timeout_s`, when given, clamps the request's own window (the
+        caller's remaining deadline, the digest exec beside the write being
+        clamped the same way). A transport failure or a non-2xx raises, the
+        evidence attached like every other call's."""
+        sprite_path = self._path(name)
+        url = f"{self._api_url}{sprite_path}/fs/write?{urlencode({'path': path})}"
+        headers = {
+            **self._headers(),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(data)),
+        }
+        window = (
+            self._timeout_s
+            if timeout_s is None
+            else min(self._timeout_s, max(timeout_s, 0.0))
+        )
+        try:
+            resp = self._transport.stream(
+                "PUT", url, headers, data, StreamWindow(window)
+            )
+        except BoundaryError as exc:
+            _mark(exc, "PUT", url, None)
+            raise
+        return _write_response_size(_checked("PUT", url, resp))
 
     def delete(self, name: str) -> None:
         self._call("DELETE", self._path(name))

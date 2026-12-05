@@ -2,7 +2,9 @@
 """The live Sprites adapter, driven through a recording transport.
 No test here touches the network."""
 
+import hashlib
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -371,6 +373,8 @@ class _SpritesServer:
         self.requests = []
         self.control_headers = []
         self.streams = []
+        self.writes = []
+        self.files = {}
         self.deleted = False
         self.base = f"{API_S}/v1/sprites/{NAME}"
         self.detached_answer = ""
@@ -389,6 +393,11 @@ class _SpritesServer:
 
     def stream(self, method, url, headers, body, window, max_bytes=None):
         path = url.split("?")[0]
+        if path.endswith("/fs/write"):
+            self.writes.append((method, url, dict(headers), body, window))
+            target = dict(parse_qsl(urlsplit(url).query))["path"]
+            self.files[target] = body
+            return ok({"path": target, "size": len(body), "mode": "0644"})
         if not path.endswith("/exec"):
             return self._control(method, path, window, body, headers)
         self.streams.append((method, url, dict(headers), body, window))
@@ -409,6 +418,15 @@ class _SpritesServer:
             out = ""
         elif DETACHED_POLL_TAG in script:
             out = f"{DETACHED_RC_TAG}0\n{self.detached_answer}"
+        elif "sha256sum " in script:
+            # The upload gate's digest read-back: the digest of the bytes
+            # this server holds at the named path, or the exit 1 an
+            # absent file's sha256sum gives.
+            target = re.search(r"sha256sum (\S+)", script).group(1)
+            held = self.files.get(target)
+            if held is None:
+                return ok(body=b"\x01__ATLAS_START__\n__ATLAS_EXIT__=1\n\x03\x00")
+            out = f"{hashlib.sha256(held).hexdigest()}  {target}"
         else:
             out = (
                 "atlas-probe:present:python3:/usr/bin/python3:/usr/bin/python3.13\n"
@@ -513,8 +531,6 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     from atlas_reviewer.runner import (
         FIRST_FRAME_BUDGET_S,
         PROBE_BUDGET_S,
-        STDIN_SEND_MIN_BYTES_S,
-        UPLOAD_BUDGET_S,
         ToolSpec,
     )
     from atlas_reviewer.sprite_hold import HOLD_BUDGET_S
@@ -541,20 +557,63 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     assert windows == [
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
-        # The upload's window is the first-frame budget grown by its
-        # body's floor-rate send time (issue #1010), the response not
-        # starting before the body lands.
-        StreamWindow(
-            UPLOAD_BUDGET_S,
-            FIRST_FRAME_BUDGET_S + -(-len(SOURCE_TARBALL) // STDIN_SEND_MIN_BYTES_S),
-        ),
+        # The upload rides one fs/write request at the client's own
+        # control-plane window (recorded in `server.writes`, not here);
+        # the exec beside it is the upload's digest read-back, at the
+        # probe budget.
+        StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         *holds,
         *holds,
         *holds,
     ]
-    assert [s[3] for s in server.streams][:3] == [b"", b"", SOURCE_TARBALL]
+    assert [s[3] for s in server.streams][:3] == [b"", b"", b""]
+    # The upload itself is the one fs/write request: the whole tarball as
+    # one octet-stream body at the documented write endpoint.
+    assert len(server.writes) == 1
+    method, url, headers, body, window = server.writes[0]
+    assert method == "PUT"
+    assert url.endswith("/fs/write?path=%2Ftmp%2Fatlas-source.tar.gz")
+    assert headers["Content-Type"] == "application/octet-stream"
+    assert headers["Content-Length"] == str(len(SOURCE_TARBALL))
+    assert body == SOURCE_TARBALL
+    assert window == StreamWindow(30.0)
     assert {r[2] for r in server.requests} == {StreamWindow(30.0)}
+
+
+def test_the_write_window_is_the_smaller_of_the_clients_and_the_callers():
+    """The write's window is the client's own, clamped by the caller's
+    remaining deadline when one is given -- the digest exec beside the
+    write is clamped the same way -- and a deadline past means a window
+    of zero: a write cannot outlive the wall it runs inside."""
+    t = Recorder(
+        ok({"path": "/tmp/x", "size": 2, "mode": "0644"}),
+        ok({"path": "/tmp/x", "size": 2, "mode": "0644"}),
+        ok({"path": "/tmp/x", "size": 2, "mode": "0644"}),
+    )
+    client = SpritesClient(t, "t", timeout_s=30.0)
+    client.write_file(NAME, "/tmp/x", b"ab")
+    client.write_file(NAME, "/tmp/x", b"ab", timeout_s=7.0)
+    client.write_file(NAME, "/tmp/x", b"ab", timeout_s=600.0)
+    assert [r[4] for r in t.requests] == [
+        StreamWindow(30.0),
+        StreamWindow(7.0),
+        StreamWindow(30.0),
+    ]
+
+
+def test_the_write_response_size_is_a_non_negative_integer_not_a_bool():
+    """A `size` the body reports is read only as a non-negative integer:
+    a boolean -- `isinstance(True, int)` -- and a negative one are not a
+    size, and the caller's digest gate decides instead."""
+    for body in (
+        b'{"path": "/tmp/x", "size": true, "mode": "0644"}',
+        b'{"path": "/tmp/x", "size": -1, "mode": "0644"}',
+    ):
+        t = Recorder(ok(body=body))
+        assert SpritesClient(t, "t").write_file(NAME, "/tmp/x", b"ab") is None
+    t = Recorder(ok(body=b'{"path": "/tmp/x", "size": 2, "mode": "0644"}'))
+    assert SpritesClient(t, "t").write_file(NAME, "/tmp/x", b"ab") == 2
 
 
 def test_the_token_goes_only_in_the_authorization_header():
@@ -567,12 +626,13 @@ def test_the_token_goes_only_in_the_authorization_header():
     server, outcome = _review_over_http((*DEFAULT_TOOLS, TRIVIAL_TOOL), token)
     assert outcome.report.status.value == "completed"
     exec_headers = [s[2] for s in server.streams]
-    for headers in (*exec_headers, *server.control_headers):
+    write_headers = [w[2] for w in server.writes]
+    for headers in (*exec_headers, *write_headers, *server.control_headers):
         assert headers["Authorization"] == f"Bearer {token}"
         assert token not in json.dumps(
             {k: v for k, v in headers.items() if k != "Authorization"}
         )
-    for _, url, _, body, _ in server.streams:
+    for _, url, _, body, _ in (*server.streams, *server.writes):
         assert token not in url
         assert token.encode() not in body
     for _, path, _, body in server.requests:

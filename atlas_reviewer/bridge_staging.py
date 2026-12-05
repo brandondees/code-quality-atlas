@@ -19,6 +19,7 @@ executed.
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -457,11 +458,11 @@ def guarded_env_exports(scratch: str) -> str:
 # hangs at import cannot eat the staging budget. The exec's window is the
 # bound plus the kill slack and the copy's staging.
 # The history bundle's upload (D80's git-history update): the controller
-# uploads it in chunks -- one exec's stdin caps at EXEC_STDIN_MAX_BYTES --
-# and the staging step concatenates the parts, fetches the bundle's ref
-# into the staged repository, and verifies the fetched head is the pull
-# request's own. Above the cap the history tools report the named
-# no-history gap instead of a partial history.
+# uploads it in parts -- `HISTORY_CHUNK_BYTES` each, one verified write
+# per part -- and the staging step concatenates the parts, fetches the
+# bundle's ref into the staged repository, and verifies the fetched head
+# is the pull request's own. Above the cap the history tools report the
+# named no-history gap instead of a partial history.
 HISTORY_CHUNK_BYTES = 8 * 1024 * 1024
 HISTORY_BUNDLE_MAX_BYTES = 6 * HISTORY_CHUNK_BYTES
 HISTORY_BUNDLE_FILE = "history.bundle"
@@ -489,9 +490,11 @@ HISTORY_STALE_TAG = "atlas-history:stale"
 
 
 def upload_history_bundle(session: Session, bundle: bytes, root: str) -> None:
-    """The history bundle, chunked across the exec-stdin cap: each part is
-    one bounded upload; the staging step concatenates them. Above the cap
-    the refusal is the run's named gap, never a silent partial history."""
+    """The history bundle, one verified write per part: each part rides a
+    single `fs/write` request with its digest gate (`Session.upload`), not
+    a chunked exec; the staging step still concatenates the parts. Above
+    the cap the refusal is the run's named gap, never a silent partial
+    history."""
     if len(bundle) > HISTORY_BUNDLE_MAX_BYTES:
         raise BoundaryError(
             "the history bundle exceeds "
@@ -998,15 +1001,24 @@ def stage(
     pytest = choose_pytest(text, pytest_candidates, pytest_preferred)
     shim = choose_shim(text, pytest_candidates, pytest)
     revs = tuple(rev for rev, _ in trees.staged())
+    # The digests of the bytes the controller holds, checked inside the
+    # staging exec before anything is extracted: the same fail-closed gate
+    # the re-stage paths carry (issue #1022), so a guest-side rewrite
+    # between upload and use fails the first staging too, not only a
+    # restage.
+    digests = {rev: hashlib.sha256(data).hexdigest() for rev, data in trees.staged()}
     for rev, data in trees.staged():
+        # The write endpoint's path parameter is urlencoded once by the
+        # client; the controller's path goes raw -- a shell-quoted one
+        # would double-encode on the wire.
         session.upload(
             data,
-            f"{quote(root)}/{rev.value.lower()}.tar.gz",
+            f"{root}/{rev.value.lower()}.tar.gz",
             f"{rev.value} tree upload",
         )
     code, text = session.exec(
         "stage repository",
-        stage_script(root, git, revs, unpack),
+        stage_script(root, git, revs, unpack, digests=digests),
         stage="bridge staging",
         budget_s=UNPACK_BUDGET_S,
     )

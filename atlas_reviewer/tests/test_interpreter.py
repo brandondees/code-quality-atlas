@@ -177,12 +177,18 @@ def test_the_interpreter_is_resolved_before_any_pr_byte_reaches_the_sprite():
     api = FakeSprites(rules=RULES)
     outcome, events = review(api)
     assert outcome.report.status is RunnerStatus.COMPLETED
-    sent = scripts(api)
-    resolve = next(i for i, s in enumerate(sent) if "atlas-python:" in s)
-    upload = next(i for i, s in enumerate(sent) if "cat > /tmp/atlas-source" in s)
-    assert resolve < upload
-    assert f"cd {NEUTRAL_DIR}" in sent[resolve]
-    assert api.stdin_seen[resolve] == b""
+    calls = api.calls
+    resolve = next(
+        i for i, c in enumerate(calls) if c[0] == "exec" and "atlas-python:" in c[2]
+    )
+    write = next(i for i, c in enumerate(calls) if c[0] == "write_file")
+    digest = next(
+        i for i, c in enumerate(calls) if c[0] == "exec" and "sha256sum" in c[2]
+    )
+    # The interpreter is resolved before the PR's bytes are written, and
+    # the digest gate reads the written file back before anything else.
+    assert resolve < write < digest
+    assert f"cd {NEUTRAL_DIR}" in calls[resolve][2]
     assert outcome.python == TrustedPython(PYENV_PYTHON, "3.13.7")
     interp = next(e for e in events if e.phase == "interpreter")
     assert interp.fields["python"] == PYENV_PYTHON
@@ -294,10 +300,11 @@ def test_the_diagnostics_record_the_shim_versions_and_the_bare_python3_last():
 def test_shim_and_version_diagnostics_run_before_the_upload():
     api = FakeSprites(rules=RULES)
     review(api, diagnose=True)
-    sent = scripts(api)
-    upload = next(i for i, s in enumerate(sent) if "cat > /tmp/atlas-source" in s)
-    assert any("readlink -f" in s for s in sent[:upload])
-    assert any("ls -1" in s for s in sent[:upload])
+    calls = api.calls
+    write = next(i for i, c in enumerate(calls) if c[0] == "write_file")
+    before = [c[2] for c in calls[:write] if c[0] == "exec"]
+    assert any("readlink -f" in s for s in before)
+    assert any("ls -1" in s for s in before)
 
 
 def test_a_hanging_diagnostic_is_recorded_and_the_sprite_still_destroyed():
