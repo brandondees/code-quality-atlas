@@ -221,7 +221,7 @@ itself, and a timeout is a coverage gap.
 
 - **Caps.** The one-shot path keeps D25's 3 calls, $3.00 reservation,
   and 200,000 input cap. The model defaults to
-  `anthropic/claude-sonnet-5.5` (`ATLAS_MODEL` or `--model`; no fallback
+  `anthropic/claude-haiku-5.5` (`ATLAS_MODEL` or `--model`; no fallback
   list). Agentic mode has
   Brandon's provisional defaults (2026-11-11), for headroom and
   configurable. The $5 reservation is D43's decision; the other four

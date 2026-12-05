@@ -1893,7 +1893,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 4) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
-| `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-sonnet-5.5`. `--model` wins. A response from any other model is rejected |
+| `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
 | `ATLAS_PROVIDERS` | OpenRouter adapter | Comma-separated `provider.only` slugs. Unset is one endpoint, `google-vertex/global`, for an Anthropic-family model (`anthropic/...`), and `amazon-bedrock,google-vertex/europe,google-vertex/global,google-vertex/us` for any other model (#695, D63). One slug pins that provider. `--providers` wins |
 | `ATLAS_ALLOW_SAFETY_RETENTION` | OpenRouter adapter | `true` allows Safety Retention endpoints. Unset or `false` keeps the request on pure zero-data-retention endpoints. `--allow-safety-retention` also turns it on |
 | `ATLAS_REQUIRE_ZDR` | OpenRouter adapter | Unset or `true` sends `zdr: true` and selects only the ZDR list. `false` or `--no-require-zdr` drops that requirement and still refuses a tag the ZDR list marks Safety Retention unless the opt-in is on. Caching does not depend on it. `data_collection: deny` stays on either way. The flag wins over the variable |
@@ -2002,7 +2002,7 @@ inside the same fenced, redacted, room-budgeted block -- never a finding;
 the lens decides.
 
 **OpenRouter limits** (`openrouter.py`, `budget.py`, `pricing.py`). The
-model defaults to `anthropic/claude-sonnet-5.5` (`ATLAS_MODEL` or
+model defaults to `anthropic/claude-haiku-5.5` (`ATLAS_MODEL` or
 `--model`). There is no fallback model, no plugins and no web search. A
 response is accepted only from the configured id or a dated revision of
 it (`<id>-YYYYMMDD`). Provider routing stays pinned: `allow_fallbacks`
@@ -2015,7 +2015,7 @@ single endpoint `google-vertex/global`, so one conversation's
 consecutive turns share that endpoint's prompt cache instead of
 spreading across every eligible Bedrock and Vertex endpoint (#695, D63
 — of the three tags with a `safety_retention: false` ZDR row for both
-default Sonnet and Haiku on the list fetched 2026-11-15, it is the
+Sonnet and Haiku on the list fetched 2026-11-15, it is the
 cheapest, at $0.10 cache read and $2.50 cache write per million against
 $0.11/$2.75 on `google-vertex/europe` and `amazon-bedrock/eu-west-1`,
 and the only region-unbound one; the bare `amazon-bedrock` tag prices

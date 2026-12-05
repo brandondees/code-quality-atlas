@@ -334,8 +334,10 @@ flyp machine run "$IMAGE" \
 
 `ATLAS_REQUIRE_ZDR=true` is the default; set it to `false` on that
 Machine to drop the ZDR requirement. Safety Retention stays opt-in
-either way. `ATLAS_MAX_OUTPUT_TOKENS=128000` is Sonnet 5.5's completion
-limit, which is also the unset default on its 1,000,000-token context.
+either way. `ATLAS_MAX_OUTPUT_TOKENS=128000` is the completion limit
+both `anthropic/claude-haiku-5.5` (the default) and
+`anthropic/claude-sonnet-5.5` report on their 1,000,000-token context,
+which is also the unset default there.
 Set another positive integer to override the per-call output cap.
 Omit either variable to keep its default.
 

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Live OpenRouter model provider, pinned to the approved pilot settings.
 
-- The model defaults to `anthropic/claude-sonnet-5.5`. `ATLAS_MODEL` or
-  `--model` selects another id. No `models` fallback list, no plugins, no
+- The model defaults to `anthropic/claude-haiku-5.5`. `ATLAS_MODEL` or
+  `--model` selects another id; the previous default,
+  `anthropic/claude-sonnet-5.5`, stays one such id. No `models` fallback list, no plugins, no
   web search. A response is accepted only from the configured id, or from
   a dated revision of that id (`<id>-YYYYMMDD`).
 - Provider routing stays pinned (`provider.only`, `allow_fallbacks:
@@ -192,7 +193,7 @@ from atlas_reviewer.pricing import (
 from atlas_reviewer.prompt import Prompt
 
 API_URL = "https://openrouter.ai/api/v1"
-MODEL_ID = "anthropic/claude-sonnet-5.5"
+MODEL_ID = "anthropic/claude-haiku-5.5"
 ENV_MODEL = "ATLAS_MODEL"
 ENV_PROVIDERS = "ATLAS_PROVIDERS"
 ENV_ALLOW_SAFETY_RETENTION = "ATLAS_ALLOW_SAFETY_RETENTION"
@@ -212,7 +213,7 @@ PINNED_PROVIDERS = (
 # provider slug matches every eligible endpoint of that provider and each
 # endpoint keeps its own prompt cache, so the four-slug pin let a lens's
 # turns alternate between independent caches. Of the three tags with a
-# ZDR `safety_retention: false` row for both default Sonnet and Haiku on
+# ZDR `safety_retention: false` row for both Sonnet and Haiku on
 # the list fetched 2026-11-15 (this one, `google-vertex/europe`, and
 # `amazon-bedrock/eu-west-1`), this is the cheapest (read $0.10, write
 # $2.50 per million against $0.11/$2.75) and the only region-unbound one.
