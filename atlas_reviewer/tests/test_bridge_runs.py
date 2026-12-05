@@ -4948,18 +4948,21 @@ def test_a_refetch_that_fails_after_a_restage_names_the_gap(tmp_path):
 class _UploadCounter(LocalSprites):
     """Counts the tree-tarball and history-bundle uploads a run makes, by
     the paths their fs/write requests name: one request writes one
-    controller-chosen path whole."""
+    controller-chosen path whole, and the paths are recorded raw, so a
+    caller that pre-encodes or shell-quotes them is visible."""
 
     def __init__(self):
         super().__init__()
         self.tarball_uploads = 0
         self.bundle_uploads = 0
+        self.write_paths: list[str] = []
 
-    def write_file(self, name, path, data):
+    def write_file(self, name, path, data, timeout_s=None):
         if ".tar.gz" in path:
             self.tarball_uploads += 1
         elif "history.bundle.part" in path:
             self.bundle_uploads += 1
+        self.write_paths.append(path)
         return super().write_file(name, path, data)
 
 
@@ -5059,6 +5062,14 @@ def test_a_restage_reuses_the_keeper_copies_it_verifies(tmp_path):
     # the keeper copies instead of re-sending the trees or the bundle.
     assert sprites.tarball_uploads == 2
     assert sprites.bundle_uploads == 1
+    # The write paths are the controller's raw paths: the client
+    # urlencodes the path parameter once, so a caller that pre-encoded or
+    # shell-quoted them would double-encode on the wire.
+    assert sprites.write_paths == [
+        f"{tmp_path}/bridge/base.tar.gz",
+        f"{tmp_path}/bridge/head.tar.gz",
+        f"{tmp_path}/bridge/history.bundle.part00",
+    ]
 
 
 def test_a_tampered_keeper_copy_is_reuploaded_and_the_restage_still_succeeds(

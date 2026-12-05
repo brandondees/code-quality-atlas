@@ -3260,9 +3260,11 @@ class Bridge:
         )
         if restage_stale(text):
             for rev, data in self.trees.staged():
+                # The write endpoint's path parameter is urlencoded once
+                # by the client; the controller's path goes raw.
                 self.session.upload(
                     data,
-                    f"{quote(self.staged.root)}/{rev.value.lower()}.tar.gz",
+                    f"{self.staged.root}/{rev.value.lower()}.tar.gz",
                     f"{rev.value} tree re-upload",
                 )
             code, text = self.session.exec(

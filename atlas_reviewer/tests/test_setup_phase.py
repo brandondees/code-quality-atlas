@@ -892,10 +892,42 @@ def test_the_chunked_fallback_creates_a_nested_files_parent_directory():
         SetupSpec((SETUP_ECHO,), {"requirements/dev.txt": b"pytest==8.0.0\n"}),
     )
     assert report.status is RunnerStatus.COMPLETED, report.note
-    uploads = [
-        c for c in api.calls if c[0] == "exec" and "requirements/dev.txt" in c[2]
+    # The mkdir exec prepares the nested parent (`cat >` creates no
+    # directories), and the digest read-back reads the nested path back.
+    mkdirs = [
+        c
+        for c in api.calls
+        if c[0] == "exec" and "mkdir -p" in c[2] and "requirements" in c[2]
     ]
-    assert len(uploads) == 1
-    assert f"mkdir -p /tmp/atlas-neutral-{NAME}/requirements" in uploads[0][2], uploads[
+    assert len(mkdirs) == 1
+    assert f"mkdir -p /tmp/atlas-neutral-{NAME}/requirements" in mkdirs[0][2], mkdirs[
         0
     ][2]
+    digests = [c for c in api.calls if c[0] == "exec" and "sha256sum" in c[2]]
+    assert len(digests) == 1
+    assert "requirements/dev.txt" in digests[0][2]
+
+
+def test_a_nested_setup_file_lands_through_the_write_endpoint():
+    """The write endpoint creates parent directories itself (the
+    documented `mkdirParents` default), so the primary path sends no
+    mkdir exec and does not rely on one: the nested declared file is
+    written straight to its nested path, and the command's relative path
+    resolves against it."""
+    api = FakeSprites(rules=DENY_EGRESS)
+    report = run_setup(
+        api,
+        SetupSpec((SETUP_ECHO,), {"requirements/dev.txt": b"pytest==8.0.0\n"}),
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    writes = [c for c in api.calls if c[0] == "write_file"]
+    assert [c[2] for c in writes] == [f"/tmp/atlas-neutral-{NAME}/requirements/dev.txt"]
+    digests = [c for c in api.calls if c[0] == "exec" and "sha256sum" in c[2]]
+    assert len(digests) == 1
+    # No mkdir exec prepares the file's own parent: the endpoint's
+    # documented default is what creates it.
+    assert not [
+        c
+        for c in api.calls
+        if c[0] == "exec" and "mkdir" in c[2] and "requirements" in c[2]
+    ]

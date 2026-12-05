@@ -16,9 +16,9 @@ fetched 2026-11-07), and matches the 2026-11-06 live validation:
   documented default (true), and `mode`, `workingDir` and `asRoot` are
   never sent, so a write cannot change a mode or escape the guest user.
   The 200 response is the documented `WriteResponse` object (`path`,
-  `size`, `mode`), and the `size` it reports is what the upload gate
-  verifies against the bytes this process sent, before the digest gate
-  reads the file back.
+  `size`, `mode`); the `size` it reports is evidence the caller may
+  check, and the caller's digest read-back -- not this number -- is what
+  verifies the write.
 - `POST /v1/sprites/{name}/exec` (https://docs.fly.io/sprites/api/exec/execute-command):
   argv as repeated `cmd` query parameters, always with `stdin=true` and a
   raw `application/octet-stream` body (empty when there is no input), at
@@ -204,16 +204,16 @@ def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:
 def _write_response_size(resp: HttpResponse) -> int | None:
     """The `size` the write endpoint's 200 body reports (the documented
     `WriteResponse`), or None when the body is not one: a JSON object
-    carrying an integer `size`. Any other shape -- an empty body, a proxy
-    page, a truncated response -- is unreadable, not a size, and the
-    caller's digest gate is what verifies the write."""
+    carrying a non-negative integer `size` -- a boolean is not a size,
+    and neither is a negative one. Any other shape -- an empty body, a
+    proxy page, a truncated response -- is unreadable, not a size, and
+    the caller's digest gate is what verifies the write."""
     try:
         data = json.loads(resp.body)
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("size"), int):
-        return None
-    return data["size"]
+    size = data.get("size") if isinstance(data, dict) else None
+    return size if type(size) is int and size >= 0 else None
 
 
 class SpritesClient:
@@ -315,7 +315,9 @@ class SpritesClient:
             raise
         return _checked("POST", request.url, resp).body
 
-    def write_file(self, name: str, path: str, data: bytes) -> int | None:
+    def write_file(
+        self, name: str, path: str, data: bytes, timeout_s: float | None = None
+    ) -> int | None:
         """Writes `data` over the guest file at `path` in one request (the
         OpenAPI document's `write_file`): an octet-stream PUT whose body is
         exactly the bytes to write and whose only parameter is the required
@@ -323,8 +325,10 @@ class SpritesClient:
         None when that body is not a readable one -- a 200 whose body the
         adapter cannot read says nothing about what landed, so the caller's
         own digest gate, not this return value, is what verifies the write.
-        A transport failure or a non-2xx raises, the evidence attached like
-        every other call's."""
+        `timeout_s`, when given, clamps the request's own window (the
+        caller's remaining deadline, the digest exec beside the write being
+        clamped the same way). A transport failure or a non-2xx raises, the
+        evidence attached like every other call's."""
         sprite_path = self._path(name)
         url = f"{self._api_url}{sprite_path}/fs/write?{urlencode({'path': path})}"
         headers = {
@@ -332,9 +336,14 @@ class SpritesClient:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(len(data)),
         }
+        window = (
+            self._timeout_s
+            if timeout_s is None
+            else min(self._timeout_s, max(timeout_s, 0.0))
+        )
         try:
             resp = self._transport.stream(
-                "PUT", url, headers, data, StreamWindow(self._timeout_s)
+                "PUT", url, headers, data, StreamWindow(window)
             )
         except BoundaryError as exc:
             _mark(exc, "PUT", url, None)

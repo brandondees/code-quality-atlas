@@ -17,7 +17,7 @@ import pytest
 
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
-from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.fakes import _UPLOAD_RE, ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.interpreter import PYTHON_TAG
 from atlas_reviewer.ports import (
     BoundaryError,
@@ -2524,7 +2524,7 @@ class TruncatingWrite(FakeSprites):
 
     keep: int = 60_000
 
-    def write_file(self, name, path, data):
+    def write_file(self, name, path, data, timeout_s=None):
         return super().write_file(name, path, data[: self.keep])
 
 
@@ -2561,7 +2561,7 @@ def test_a_failed_write_is_retried_whole_and_then_fails_closed(monkeypatch):
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
 
     class WriteDies(FakeSprites):
-        def write_file(self, name, path, data):
+        def write_file(self, name, path, data, timeout_s=None):
             raise BoundaryError(
                 f"Sprites HTTP 502 for PUT https://api.sprites.dev/v1/sprites/"
                 f"{name}/fs/write"
@@ -2586,7 +2586,7 @@ def test_a_write_refusal_is_attempted_once_and_fails_the_upload():
     retry, no rewrite, one write attempt and the failure named."""
 
     class WriteRefused(FakeSprites):
-        def write_file(self, name, path, data):
+        def write_file(self, name, path, data, timeout_s=None):
             raise RefusedError(
                 f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
                 f"{name}/fs/write"
@@ -2601,6 +2601,63 @@ def test_a_write_refusal_is_attempted_once_and_fails_the_upload():
     assert outcome.report.status is RunnerStatus.FAILED
     assert "403" in outcome.report.note
     assert not [e for e in telemetry.events if e.step == "write retried"]
+
+
+def test_a_404_from_the_digest_readback_is_not_a_fallback_trigger(monkeypatch):
+    """Only the write call's own route answer (404/405) sends an upload to
+    the chunked fallback: a 404 from the digest read-back -- a Sprite gone
+    between the write and its gate -- is the upload's failure, with no
+    wasted chunked re-upload and no false `fs/write unavailable`
+    telemetry."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class DigestVanishes(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "sha256sum" in argv[-1]:
+                self._record("exec", name, argv[-1])
+                raise NotFoundError(
+                    f"Sprites HTTP 404 for POST https://api.sprites.dev/v1/sprites/"
+                    f"{name}/exec"
+                )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = DigestVanishes(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "404" in outcome.report.note
+    assert not [e for e in telemetry.events if e.step == "fs/write unavailable"]
+    assert not [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+
+
+def test_the_chunked_fallback_verifies_the_bytes_it_landed(monkeypatch):
+    """The fallback verifies like the write path does: a `sha256sum`
+    read-back against the digest of the bytes sent, so a file whose byte
+    COUNT came back right but whose content was corrupted fails closed --
+    the count alone was never the verification."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class CorruptsAfterCounting(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            raw = FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+            if "cat >" in argv[-1] and "wc -c" in argv[-1]:
+                # The count came back right; the file is corrupted after
+                # it, the shape the count cannot see and the digest can.
+                sprite = self._get(name)
+                target = _UPLOAD_RE.search(argv[-1]).group(2)
+                held = bytearray(sprite.files[target])
+                held[0] ^= 0xFF
+                sprite.files[target] = bytes(held)
+            return raw
+
+    api = chunked_only(CorruptsAfterCounting(rules=OK_RULES))
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "sha256sum read" in outcome.report.note
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
 
 
 def test_stdin_roundtrip_reports_a_short_read_as_a_mismatch():

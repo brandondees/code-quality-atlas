@@ -1008,9 +1008,12 @@ def stage(
     # restage.
     digests = {rev: hashlib.sha256(data).hexdigest() for rev, data in trees.staged()}
     for rev, data in trees.staged():
+        # The write endpoint's path parameter is urlencoded once by the
+        # client; the controller's path goes raw -- a shell-quoted one
+        # would double-encode on the wire.
         session.upload(
             data,
-            f"{quote(root)}/{rev.value.lower()}.tar.gz",
+            f"{root}/{rev.value.lower()}.tar.gz",
             f"{rev.value} tree upload",
         )
     code, text = session.exec(

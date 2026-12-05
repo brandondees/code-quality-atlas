@@ -178,3 +178,19 @@ def _alive(pid: int) -> bool:
         return False
     state = stat.rpartition(")")[2].lstrip()[:1]
     return state != "Z"
+
+
+def test_a_local_write_failure_is_a_boundary_error(monkeypatch, tmp_path):
+    """The local write twin converts the machine's own write failure into
+    the `BoundaryError` every other failed call raises, so the runner's
+    upload path fails the same way it does live -- never a raw OSError
+    escaping the lifecycle."""
+
+    def full_disk(self, data):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr("pathlib.Path.write_bytes", full_disk)
+    api = LocalSprites()
+    api.create("cqa-rev-test-abc")
+    with pytest.raises(BoundaryError, match="local fs/write"):
+        api.write_file("cqa-rev-test-abc", str(tmp_path / "f"), b"data")

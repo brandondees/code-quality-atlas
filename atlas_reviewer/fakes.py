@@ -376,7 +376,9 @@ class FakeSprites:
         start = f"{START_MARKER}\n" if START_MARKER in script else ""
         return b"\x01" + f"{start}{stdout}\n{EXIT_MARKER}{code}\n".encode()
 
-    def write_file(self, name: str, path: str, data: bytes) -> int | None:
+    def write_file(
+        self, name: str, path: str, data: bytes, timeout_s: float | None = None
+    ) -> int | None:
         """The fs/write path: the body lands on the named file whole (the
         documented full-file overwrite), and the size the fake reports is
         the body's own. A test that needs a short or failed write models

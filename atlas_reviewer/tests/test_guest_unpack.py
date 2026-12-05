@@ -177,7 +177,7 @@ class MappedSprites(LocalSprites):
         mapped = tuple(self._mapped(arg) for arg in argv)
         return super().exec(name, mapped, stdin, timeout_s, first_byte_s)
 
-    def write_file(self, name, path, data):
+    def write_file(self, name, path, data, timeout_s=None):
         return super().write_file(name, self._mapped(path), data)
 
 

@@ -2878,12 +2878,15 @@ def _upload(
     in the guest under the same isolation every exec does; it reads the
     controller-chosen path and prints one hex line.
 
-    Only an API without the write endpoint -- a 404 or a 405 on the first
-    write, an answer about the route, not about the bytes -- falls back to
+    Only an API without the write endpoint -- the write call's own 404 or
+    a 405, an answer about the route, not about the bytes -- falls back to
     the chunked exec-stdin path (`_upload_chunked`); a 5xx, a 429 or a
     lost connection retries the write itself, because the digest gate
     makes a re-send over a possibly-partial write safe. A 4xx refusal is
-    definitive and raises.
+    definitive and raises. Only the write call's own route answer triggers
+    the fallback: a 404 from any other call in the upload -- the digest
+    read-back on a Sprite that has gone, say -- is the upload's failure,
+    never a fallback trigger.
 
     `parents`, when given, is a directory the fallback's script creates
     first -- the setup spec's declared files may name a nested path, and
@@ -2898,9 +2901,7 @@ def _upload(
             {"bytes": size},
             _upload_fields,
         )
-    except BoundaryError as exc:
-        if not _write_unsupported(exc):
-            raise
+    except _WriteUnsupported as exc:
         run.telemetry.record(
             "upload",
             "fs/write unavailable",
@@ -2910,23 +2911,22 @@ def _upload(
         _upload_chunked(run, data, path, purpose, parents=parents)
 
 
+class _WriteUnsupported(BoundaryError):
+    """The write endpoint itself is absent: the fs/write call's own 404
+    (the endpoint unknown to this API) or 405 (the method not allowed on
+    it) -- an answer about the API version, and the chunked fallback is
+    what such an API gets. Only this error, raised from the write call
+    itself, sends an upload to the fallback; a 404 from any other call in
+    the upload (a digest read-back on a gone Sprite, say) is the upload's
+    own failure, never a fallback trigger."""
+
+    def __init__(self, message: str, http_status: int | None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
 def _upload_fields(reported: int | None) -> Fields:
     return {"runner_received": reported, "digest": "verified"}
-
-
-def _write_unsupported(exc: BoundaryError) -> bool:
-    """Whether this write failure is the route's absence, not the write's:
-    a 404 (the endpoint unknown to this API) or a 405 (the method not
-    allowed on it) is an answer about the API version, and the chunked
-    fallback is what such an API gets. A 4xx refusal of the request
-    itself, a 429, a 5xx, a lost connection or a stall is not."""
-    if isinstance(exc, NotFoundError):
-        return True
-    return (
-        isinstance(exc, RefusedError)
-        and not isinstance(exc, RateLimitedError)
-        and exc.http_status == 405
-    )
 
 
 def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
@@ -2934,9 +2934,14 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
     write the transport lost, a write whose digest came back different,
     and the rewrite each earns are the same attempt budget
     (`UPLOAD_WRITE_RETRIES` rewrites after the first), each wait on the
-    control schedule and deadline-checked. Exhaustion raises fail-closed:
-    an upload whose bytes the guest provably does not hold is never
-    passed along as written."""
+    control schedule and deadline-checked, the write's own window clamped
+    to the review's remaining deadline like the digest exec beside it.
+    Exhaustion raises fail-closed: an upload whose bytes the guest
+    provably does not hold is never passed along as written. The write
+    call's own 404 or 405 is the route's absence and raises
+    `_WriteUnsupported`; a 404 from the digest read-back -- a Sprite gone
+    between the write and its gate, say -- is the upload's failure, never
+    a fallback trigger."""
     assert len(_control_waits(CONTROL_RETRIES)) >= UPLOAD_WRITE_RETRIES, (
         "the write retry indexes the control schedule by attempt; the "
         "schedule must have a wait for every rewrite the budget allows"
@@ -2946,15 +2951,22 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
     reported: int | None = None
     for attempt in range(UPLOAD_WRITE_RETRIES + 1):
         try:
-            reported = run.api.write_file(run.name, path, data)
-        except RateLimitedError as exc:
-            if attempt >= len(waits):
-                raise
-            _retry_the_write(
-                run, purpose, attempt, _wait_s(exc.retry_after, waits[attempt]), exc
+            reported = run.api.write_file(
+                run.name, path, data, timeout_s=max(run.deadline.remaining(), 0.0)
             )
-            continue
-        except (RefusedError, NotFoundError):
+        except NotFoundError as exc:
+            raise _WriteUnsupported(str(exc), exc.http_status) from exc
+        except RefusedError as exc:
+            if isinstance(exc, RateLimitedError):
+                if attempt >= len(waits):
+                    raise
+                _retry_the_write(
+                    run, purpose, attempt, _wait_s(exc.retry_after, waits[attempt]),
+                    exc,
+                )  # fmt: skip
+                continue
+            if exc.http_status == 405:
+                raise _WriteUnsupported(str(exc), exc.http_status) from exc
             raise
         except BoundaryError as exc:
             if attempt >= len(waits) or not _is_verdict_loss(exc):
@@ -3057,9 +3069,12 @@ def _upload_chunked(
     the last confirmed cumulative total -- `cat` over it rewrites it whole
     at that length, so a partially appended chunk cannot survive as a
     duplicate or a gap -- re-appends the full chunk, and re-counts. The
-    last chunk's confirmed total is the final file's size, and the unpack
-    (gzip CRC, tar header checksums) verifies the bytes' integrity."""
+    last chunk's confirmed total is the final file's size, and -- as on
+    the write path -- the bytes the guest holds are verified by a
+    `sha256sum` read-back against the digest of the bytes sent, so a
+    count-correct but content-wrong file fails closed too."""
     size = len(data)
+    expected = hashlib.sha256(data).hexdigest()
     chunks = [
         data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
     ]
@@ -3067,7 +3082,7 @@ def _upload_chunked(
         chunks = [b""]
     mkdir = f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
 
-    def carry() -> int:
+    def carry_and_verify() -> int:
         written = 0
         for n, chunk in enumerate(chunks):
             written = _carry_chunk(
@@ -3080,14 +3095,21 @@ def _upload_chunked(
                 len(chunks),
                 mkdir if n == 0 else "",
             )
+        digest = _guest_digest(run, path, purpose)
+        if digest != expected:
+            raise BoundaryError(
+                f"{purpose}: the guest's sha256sum read {digest}, not the "
+                f"{expected} of the bytes sent -- the chunked upload did "
+                f"not land whole"
+            )
         return written
 
     run.telemetry.span(
         "upload",
         f"{size}-byte tarball",
-        carry,
+        carry_and_verify,
         {"bytes": size},
-        lambda got: {"runner_received": got},
+        lambda got: {"runner_received": got, "digest": "verified"},
     )
 
 

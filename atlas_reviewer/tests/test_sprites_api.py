@@ -581,6 +581,41 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     assert {r[2] for r in server.requests} == {StreamWindow(30.0)}
 
 
+def test_the_write_window_is_the_smaller_of_the_clients_and_the_callers():
+    """The write's window is the client's own, clamped by the caller's
+    remaining deadline when one is given -- the digest exec beside the
+    write is clamped the same way -- and a deadline past means a window
+    of zero: a write cannot outlive the wall it runs inside."""
+    t = Recorder(
+        ok({"path": "/tmp/x", "size": 2, "mode": "0644"}),
+        ok({"path": "/tmp/x", "size": 2, "mode": "0644"}),
+        ok({"path": "/tmp/x", "size": 2, "mode": "0644"}),
+    )
+    client = SpritesClient(t, "t", timeout_s=30.0)
+    client.write_file(NAME, "/tmp/x", b"ab")
+    client.write_file(NAME, "/tmp/x", b"ab", timeout_s=7.0)
+    client.write_file(NAME, "/tmp/x", b"ab", timeout_s=600.0)
+    assert [r[4] for r in t.requests] == [
+        StreamWindow(30.0),
+        StreamWindow(7.0),
+        StreamWindow(30.0),
+    ]
+
+
+def test_the_write_response_size_is_a_non_negative_integer_not_a_bool():
+    """A `size` the body reports is read only as a non-negative integer:
+    a boolean -- `isinstance(True, int)` -- and a negative one are not a
+    size, and the caller's digest gate decides instead."""
+    for body in (
+        b'{"path": "/tmp/x", "size": true, "mode": "0644"}',
+        b'{"path": "/tmp/x", "size": -1, "mode": "0644"}',
+    ):
+        t = Recorder(ok(body=body))
+        assert SpritesClient(t, "t").write_file(NAME, "/tmp/x", b"ab") is None
+    t = Recorder(ok(body=b'{"path": "/tmp/x", "size": 2, "mode": "0644"}'))
+    assert SpritesClient(t, "t").write_file(NAME, "/tmp/x", b"ab") == 2
+
+
 def test_the_token_goes_only_in_the_authorization_header():
     """The credential boundary at the wire: across a whole review, the
     token is never in an exec's URL (its argv), stdin, or any other
@@ -591,12 +626,13 @@ def test_the_token_goes_only_in_the_authorization_header():
     server, outcome = _review_over_http((*DEFAULT_TOOLS, TRIVIAL_TOOL), token)
     assert outcome.report.status.value == "completed"
     exec_headers = [s[2] for s in server.streams]
-    for headers in (*exec_headers, *server.control_headers):
+    write_headers = [w[2] for w in server.writes]
+    for headers in (*exec_headers, *write_headers, *server.control_headers):
         assert headers["Authorization"] == f"Bearer {token}"
         assert token not in json.dumps(
             {k: v for k, v in headers.items() if k != "Authorization"}
         )
-    for _, url, _, body, _ in server.streams:
+    for _, url, _, body, _ in (*server.streams, *server.writes):
         assert token not in url
         assert token.encode() not in body
     for _, path, _, body in server.requests:
