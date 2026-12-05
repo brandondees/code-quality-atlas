@@ -102,8 +102,9 @@ class TokenLimits(Protocol):
 
 
 MESSAGE_OVERHEAD_TOKENS = 64
-# The pinned model's context window as the operator states it (Sonnet,
-# 200k tokens). Planning with it is stricter than a catalog that reports more.
+# The context window the one-shot planner assumes for the pinned model.
+# Planning with it is stricter than a catalog that reports more, and
+# every call is still checked against the catalog's own `context_length`.
 ASSUMED_CONTEXT_TOKENS = 200_000
 
 

@@ -2928,7 +2928,7 @@ def _model_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "OpenRouter model id (env ATLAS_MODEL; default "
-            "anthropic/claude-sonnet-5.5). A response from any other model "
+            "anthropic/claude-haiku-5.5). A response from any other model "
             "is rejected."
         ),
     )
