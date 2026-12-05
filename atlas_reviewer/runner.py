@@ -289,19 +289,19 @@ CONTROL_RETRIES = 3
 CONTROL_RETRY_BASE_S = 0.5
 CONTROL_RETRY_MAX_S = 8.0
 # How a verdict loss on an idempotent call -- a 5xx, a reset connection, a
-# stalled response, a socket timeout -- is retried: five waits, full
+# stalled response, a socket timeout -- is retried: six waits, full
 # jitter, doubling from 1s and capped at 15s, so the whole schedule spends
-# at most about 45s waiting (on average about half that) before it gives
-# up and the runner fails -- a brownout worth waiting out is waited out,
-# and one worth re-provisioning is handed to the coordinator's fresh
-# runner sooner than minutes would. Every wait is bounded by the
+# at most 45s waiting (1+2+4+8+15+15; on average about half that) before
+# it gives up and the runner fails -- a brownout worth waiting out is
+# waited out, and one worth re-provisioning is handed to the coordinator's
+# fresh runner sooner than minutes would. Every wait is bounded by the
 # review's remaining deadline first. The exec path runs these waits while
 # holding the lock the keepalive refreshes through: the refresh runs
 # every REFRESH_S (60s) against a hold expiry of about five minutes and
 # a stuck refresh holding the lock at most its own 15s budget, so a
-# schedule that delays one refresh by at most its ~45s plus that 15s
+# schedule that delays one refresh by at most its 45s plus that 15s
 # budget still lands the next refresh minutes inside the hold's expiry.
-VERDICT_RETRIES = 5
+VERDICT_RETRIES = 6
 VERDICT_BACKOFF_BASE_S = 1.0
 VERDICT_BACKOFF_CAP_S = 15.0
 # How many creates one review may have in flight at once. The 2026-11-14
@@ -750,7 +750,12 @@ def lens_runner_name(event: PrEvent, lens: str) -> str:
     """One Sprite name per lens of a commit. Parallel lenses would collide
     on `event_runner_name` alone, and one lens's cleanup deletes by name,
     so the suffix is 12 hex digits: a collision would delete a sibling's
-    Sprite. The whole name stays under a 63-character DNS label."""
+    Sprite. This is the name's *base*: a live review's per-attempt nonce
+    (S2, `_Attempt`) appends `-` plus four more hex digits, so the whole
+    name stays under the 63-character DNS label while the pull request's
+    number is at most 13 digits -- `cqa-rev-pr` plus the number, the
+    commit's 12, the repo digest's 8, the lens digest's 12 and the
+    nonce's 4, with their separators."""
     extra = hashlib.sha256(lens.encode()).hexdigest()[:12]
     return f"{event_runner_name(event)}-{extra}"
 
@@ -1700,7 +1705,7 @@ def _retry_losses[T](
     call: Callable[[], T],
     *,
     stage: str,
-    step: str,
+    purpose: str,
     lost: Callable[[BoundaryError], bool],
 ) -> T:
     """One call with the verdict-loss retries behind it: a 429 -- a rate
@@ -1737,20 +1742,22 @@ def _retry_losses[T](
             stage,
             "retried",
             {
-                "step": step,
+                "purpose": purpose,
                 "attempt": attempt + 1,
                 "wait_s": round(delay, 1),
                 **failure_evidence(error),
             },
             status=ERROR, error=str(error),
         )  # fmt: skip
-        run.deadline.check(f"{step} retry")
+        run.deadline.check(f"{purpose} retry")
         _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-        run.deadline.check(f"{step} retry")
+        run.deadline.check(f"{purpose} retry")
         attempt += 1
 
 
-def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T]) -> T:
+def _control_retries[T](
+    run: _Run, stage: str, purpose: str, call: Callable[[], T]
+) -> T:
     """One control-plane call with the verdict-loss schedule: a stalled
     response, a 5xx, a dead connection -- and a 429 -- is retried on the
     verdict schedule (`VERDICT_BACKOFF`), honoring the server's
@@ -1763,7 +1770,7 @@ def _control_retries[T](run: _Run, stage: str, step: str, call: Callable[[], T])
     check after this returns is what stays fail-closed: an egress flip
     whose read-back never confirmed deny-all raises, and no lens runs."""
     return _retry_losses(
-        run, VERDICT_BACKOFF, call, stage=stage, step=step, lost=_is_verdict_loss
+        run, VERDICT_BACKOFF, call, stage=stage, purpose=purpose, lost=_is_verdict_loss
     )
 
 
@@ -1862,22 +1869,33 @@ def _wait_out_create(run: _Run, delay: float) -> None:
     run.deadline.check("create retry")
 
 
-def _clean_the_name(run: _Run) -> bool:
+def _clean_the_name(run: _Run) -> str | None:
     """Delete the current attempt's name and verify it absent, rotating to
-    a fresh nonce when the run owns its name; False when the delete could
-    not be verified (the caller stops, the sweep owning the name)."""
+    a fresh nonce when the run owns its name. Returns the FAILED
+    attempt's name -- the one the delete and the failure's evidence
+    belong to -- or None when the delete could not be verified, the
+    caller stopping and the sweep owning the name."""
+    failed = run.name
     if not _delete_unsettled_create(run):
-        return False
+        return None
     if run.owned_names:
         _rotate_runner_name(run)
-    return True
+    return failed
 
 
 def _after_the_cleanup(
-    run: _Run, t: Telemetry, exc: BoundaryError, backoff: Backoff, done: int
+    run: _Run,
+    t: Telemetry,
+    exc: BoundaryError,
+    backoff: Backoff,
+    done: int,
+    failed: str,
 ) -> bool:
     """The bounded wait between two recovered create attempts: False when
-    the schedule is spent -- the give-up recorded, the caller re-raises."""
+    the schedule is spent -- the give-up recorded, the caller re-raises.
+    The event names the FAILED attempt's runner -- the name the failure's
+    evidence belongs to -- not the fresh one the retry is about to
+    mint."""
     if done >= len(backoff.waits()):
         _create_gave_up(t, exc, done)
         return False
@@ -1888,7 +1906,7 @@ def _after_the_cleanup(
         {
             "attempt": done + 1,
             "wait_s": round(delay, 1),
-            "runner": run.name,
+            "runner": failed,
             **failure_evidence(exc),
         },
     )  # fmt: skip
@@ -1909,7 +1927,9 @@ def _create_attempts(run: _Run) -> None:
     that died mid-exchange, a stalled response, and the success-stall
     whose status line is this run's own answer -- by deleting the name,
     verifying it absent, and retrying under a fresh one, bounded by the
-    verdict schedule and the deadline. A run that does not own its name
+    verdict schedule and the deadline; an error body whose own
+    `retryable` is false is final whatever the status. A run that does
+    not own its name
     keeps the #934 split: only the success-stall is cleaned (that status
     line is this run's own answer, so the name is this run's Sprite) and
     retried on the same name; every other ending keeps the outcome
@@ -1964,18 +1984,17 @@ def _create_attempts(run: _Run) -> None:
             # recover a stall whose status refused or said nothing, the
             # nonce making the name its own. A stall whose status line is
             # a 4xx refusal delivered its verdict; retrying would only
-            # replay it.
-            refused_stall = (
-                exc.response_status is not None
-                and 400 <= exc.response_status < 500
-                and exc.response_status != 429
-            )
+            # replay it -- which is `_is_verdict_loss`'s own answer for a
+            # stalled status.
             recoverable = _answered_success(exc) or (
-                run.owned_names and not refused_stall
+                run.owned_names and _is_verdict_loss(exc)
             )
-            if not recoverable or not _clean_the_name(run):
+            failed = _clean_the_name(run) if recoverable else None
+            if failed is None:
                 raise
-            if not _after_the_cleanup(run, t, exc, recovery_backoff, recoveries_done):
+            if not _after_the_cleanup(
+                run, t, exc, recovery_backoff, recoveries_done, failed
+            ):
                 raise
             recoveries_done += 1
         except BoundaryError as exc:
@@ -1983,14 +2002,21 @@ def _create_attempts(run: _Run) -> None:
             # timeout. An owned run proves the name free again -- delete,
             # verify, fresh name -- and retries; anything else keeps the
             # outcome unknown and stops, the delete staying with the
-            # sweep (#934 fix round 1).
+            # sweep (#934 fix round 1). A body whose own `retryable` is
+            # false is the server's word that no retry would succeed,
+            # whatever the status.
             if (
                 not run.owned_names
                 or not _is_verdict_loss(exc)
-                or not _clean_the_name(run)
+                or exc.retryable is False
             ):
                 raise
-            if not _after_the_cleanup(run, t, exc, recovery_backoff, recoveries_done):
+            failed = _clean_the_name(run)
+            if failed is None:
+                raise
+            if not _after_the_cleanup(
+                run, t, exc, recovery_backoff, recoveries_done, failed
+            ):
                 raise
             recoveries_done += 1
 
@@ -2444,7 +2470,7 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
     # keepalive refreshes through: the refresh runs every REFRESH_S (60s)
     # against a hold expiry of about five minutes, and a stuck refresh
     # holds the lock at most its own 15s budget (HOLD_BUDGET_S). The
-    # verdict schedule's whole ~45s of waits delays at most one refresh
+    # verdict schedule's whole 45s of waits delays at most one refresh
     # by that much, so the next refresh still lands minutes inside the
     # hold's expiry; a schedule that grows past that margin must re-check
     # these numbers before it lands here.
@@ -2455,7 +2481,7 @@ def _raw_exec(run: _Run, step: _Exec) -> bytes:
         VERDICT_BACKOFF,
         lambda: _exec_once(run, step),
         stage="exec",
-        step=step.purpose,
+        purpose=step.purpose,
         lost=_is_exec_verdict_loss,
     )
 
@@ -3184,7 +3210,11 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
             raise
             raise
         except BoundaryError as exc:
-            if attempt >= len(CONTROL_BACKOFF.waits()) or not _is_verdict_loss(exc):
+            if (
+                attempt >= len(CONTROL_BACKOFF.waits())
+                or not _is_verdict_loss(exc)
+                or exc.retryable is False
+            ):
                 raise
             _retry_the_write(run, purpose, attempt, CONTROL_BACKOFF.wait(attempt), exc)
             continue
@@ -3424,7 +3454,8 @@ def _carry_chunk(
     would trust is never taken from a file in a state like that. The waits are the control
     schedule's, deadline-checked, each retry recorded with its attempt,
     a `reason`, and the request's evidence. A 4xx refusal, a stall or a
-    socket timeout is not retried at all."""
+    socket timeout is not retried at all; an error body whose own
+    `retryable` is false is final whatever the status."""
     assert len(CONTROL_BACKOFF.waits()) >= UPLOAD_CHUNK_RETRIES, (
         "the chunk retry indexes the control schedule by attempt; the "
         "schedule must have a wait for every retry the chunk budget allows"
@@ -3448,7 +3479,11 @@ def _carry_chunk(
             )
             got = _last_int(text)
         except BoundaryError as exc:
-            if attempt >= UPLOAD_CHUNK_RETRIES or not _is_exec_verdict_loss(exc):
+            if (
+                attempt >= UPLOAD_CHUNK_RETRIES
+                or not _is_exec_verdict_loss(exc)
+                or exc.retryable is False
+            ):
                 raise
             error, code, text, got = exc, None, "", None
         if error is None and code == 0 and got == expected:
@@ -3580,18 +3615,27 @@ def _resync_to(path: str, written: int) -> str:
     )
 
 
+def source_unpack_script(limits: UnpackLimits) -> str:
+    """The source extract's script: a fresh work directory, then the
+    archive unpacked within `limits`. The script never removes the
+    archive itself -- the removal is the runner's separate step, after
+    the extract's verdict is in hand -- so the script's re-run, the retry
+    a verdict loss earns, still has the bytes to extract."""
+    return (
+        f"rm -rf {shlex.quote(WORKDIR)} && "
+        f"{unpack_script(SOURCE_ARCHIVE, WORKDIR, '--strip-components=1', limits)}"
+    )
+
+
 def _unpack(run: _Run, limits: UnpackLimits) -> None:
     """The runner holds `limits` again by its own tar (`guest_unpack`).
     The extract is idempotent and retryable: it starts by removing the
     work directory, so a re-sent extract -- a verdict loss the runner
     retries -- rebuilds from a fresh tree instead of layering onto a
-    partially extracted one; the archive is removed only by a successful
-    extract, so a retry still has the bytes."""
-    script = (
-        f"rm -rf {shlex.quote(WORKDIR)} && "
-        f"{unpack_script(SOURCE_ARCHIVE, WORKDIR, '--strip-components=1', limits)}"
-        f" && rm -f {SOURCE_ARCHIVE}"
-    )
+    partially extracted one, and it never removes its own input, so a
+    re-send after a fully executed attempt still succeeds. The archive is
+    removed by its own step, only once the extract's verdict is in hand:
+    a failed extract keeps the bytes for the retry."""
     run.telemetry.span(
         "unpack",
         "tar -xzf",
@@ -3601,7 +3645,7 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
                 _Exec(
                     "unpack",
                     "source unpack",
-                    script,
+                    source_unpack_script(limits),
                     budget_s=UNPACK_BUDGET_S,
                     idempotent=True,
                 ),
@@ -3609,6 +3653,16 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
             limits,
         ),
         after=lambda code: {"exit_status": code},
+    )
+    _exec(
+        run,
+        _Exec(
+            "unpack",
+            "source archive removal",
+            f"rm -f {shlex.quote(SOURCE_ARCHIVE)}",
+            budget_s=PROBE_BUDGET_S,
+            idempotent=True,
+        ),
     )
 
 

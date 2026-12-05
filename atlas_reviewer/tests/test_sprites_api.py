@@ -503,7 +503,7 @@ def test_every_exec_in_a_review_is_built_the_same_way():
     # each is a launch and a poll; the trivial tool's are in-band. The
     # detached execs' holds ride among them: the once-per-run socket
     # probe, then a create and a delete per detached exec.
-    assert len(server.streams) == 18
+    assert len(server.streams) == 19
     for method, url, headers, body, window in server.streams:
         query = parse_qsl(urlsplit(url).query)
         argv = [v for k, v in query if k == "cmd"]
@@ -588,6 +588,9 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         *holds,
+        # The unpack's post-verdict archive removal is its own in-band
+        # exec, at the probe budget like the other small steps.
+        StreamWindow(PROBE_BUDGET_S, FIRST_FRAME_BUDGET_S),
         *holds,
         *holds,
     ]

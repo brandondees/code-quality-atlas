@@ -62,6 +62,7 @@ from atlas_reviewer.runner import (
     UPLOAD_CHUNK_BYTES,
     UPLOAD_CHUNK_RETRIES,
     UPLOAD_WRITE_RETRIES,
+    VERDICT_BACKOFF,
     VERDICT_RETRIES,
     CreateRefusedError,
     Deadline,
@@ -684,6 +685,74 @@ def test_a_rate_limited_create_saying_not_retryable_gives_up_at_once(monkeypatch
     with pytest.raises(CreateRefusedError, match="refused to create"):
         run(api, MemoryLedger())
     assert ops(api) == ["create"]
+
+
+def test_an_error_body_saying_not_retryable_stops_the_write_retries(monkeypatch):
+    """The write path's verdict-loss branch honors the body's own verdict
+    the way `_retry_losses` does: one write attempt, no rewrite."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class FinalWrite(FakeSprites):
+        def write_file(self, name, path, data, timeout_s=None):
+            exc = BoundaryError(
+                f"Sprites HTTP 503 for PUT https://api.sprites.dev/v1/sprites/"
+                f"{name}/fs/write"
+            )
+            exc.retryable = False
+            self._record("write_file", name, path)
+            raise exc
+
+    api = FinalWrite(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert len([c for c in api.calls if c[0] == "write_file"]) == 1
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+
+
+def test_a_create_body_saying_not_retryable_stops_the_owned_recovery(monkeypatch):
+    """An owned run's recovery honors the body's own verdict too: a 503
+    that says the request will never succeed is answered, not deleted and
+    retried -- the name stays with the sweep."""
+    _owned_run(monkeypatch, ["aaaa"])
+
+    class Final(FakeSprites):
+        def create(self, name):
+            exc = BoundaryError(
+                "Sprites HTTP 503 for POST https://api.sprites.dev/v1/sprites"
+            )
+            exc.retryable = False
+            self._record("create", name)
+            raise exc
+
+    api = Final(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run(api, ledger, unique_names=True)
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert ops(api) == ["create"]
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (f"{NAME}-aaaa",)
+
+
+def test_an_error_body_saying_not_retryable_stops_the_chunk_retries(monkeypatch):
+    """The chunk fallback's transport retry honors the body's own verdict:
+    one chunk send, no re-append, the upload failed with the shape
+    named."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class FinalChunk(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "cat >" in argv[-1] or "cat >>" in argv[-1]:
+                exc = _exec_500()
+                exc.retryable = False
+                self._record("exec", name, argv[-1])
+                raise exc
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = chunked_only(FinalChunk(rules=OK_RULES))
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.FAILED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
+    assert len(chunk_execs) == 1
 
 
 # The policy calls of `_provision` retry the same verdict losses the
@@ -1325,6 +1394,16 @@ def test_the_default_schedule_is_the_six_doubling_waits(monkeypatch):
     assert slept == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0]
 
 
+def test_the_verdict_schedule_spends_at_most_forty_five_seconds():
+    """The approved ceiling, pinned literally: six waits from a 1s base
+    capped at 15s -- 1, 2, 4, 8, 15, 15 -- sum to exactly 45s, the total
+    the review deadline bounds besides and the keepalive margins were
+    checked against. None of the three numbers is free to drift."""
+    assert VERDICT_RETRIES == 6
+    assert VERDICT_BACKOFF.waits() == (1.0, 2.0, 4.0, 8.0, 15.0, 15.0)
+    assert sum(VERDICT_BACKOFF.waits()) == 45.0
+
+
 def test_the_jitter_scales_the_scheduled_wait(monkeypatch):
     """With the jitter pinned low, every wait is half the scheduled one --
     so a schedule that lost its jitter, or its per-wait cap, names itself
@@ -1501,6 +1580,17 @@ def test_a_lens_runner_name_has_a_twelve_digit_suffix_and_fits_a_dns_label():
     suffix = name.removeprefix(base + "-")
     assert len(suffix) == 12 and all(c in "0123456789abcdef" for c in suffix)
     assert len(name) <= 63
+
+
+def test_the_whole_runner_name_with_its_nonce_fits_the_dns_label():
+    """The per-attempt nonce rides the base: a 13-digit pull request
+    number -- the largest the 63-character DNS label admits once the
+    nonce's `-` and four hex digits are appended -- keeps the whole name
+    a label."""
+    from atlas_reviewer.runner import lens_runner_name
+
+    event = PrEvent("example-org/example-app", 9_999_999_999_999, "b" * 40)
+    assert len(f"{lens_runner_name(event, 'any-lens')}-9f2e") <= 63
 
 
 def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch):
@@ -3023,6 +3113,7 @@ def test_every_lifecycle_phase_is_recorded_in_order():
         ("exec", "source unpack (detached)"),
         ("exec", "task hold"),
         ("unpack", "tar -xzf"),
+        ("exec", "source archive removal"),
         ("exec", "task hold"),
         ("exec", "ruff version (launch)"),
         ("exec", "ruff version (detached)"),
@@ -3854,9 +3945,13 @@ def test_a_lost_chunk_exec_is_retried_and_the_file_lands_whole(monkeypatch):
     captured: dict[str, bytes] = {}
 
     class _Capture(_chunk_failure(1)):
-        def delete(self, name):
-            captured.update(self._get(name).files)
-            super().delete(name)
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                captured.update(self._get(name).files)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     outcome, events = run_traced(chunked_only(_Capture(rules=OK_RULES)))
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
@@ -3881,9 +3976,13 @@ def test_a_chunk_whose_append_landed_before_the_response_was_lost_lands_whole(
     captured: dict[str, bytes] = {}
 
     class _Capture(_chunk_failure(1, land_first=True)):
-        def delete(self, name):
-            captured.update(self._get(name).files)
-            super().delete(name)
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                captured.update(self._get(name).files)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     api = chunked_only(_Capture(rules=OK_RULES))
     outcome, events = run_traced(api)
@@ -3935,6 +4034,9 @@ def test_a_chunk_whose_append_may_still_be_running_is_not_retried(monkeypatch):
 
     class _Capture(_partial_chunk(0.5)):
         def delete(self, name):
+            # The upload failed closed, so no removal step ever ran: the
+            # partial write is captured at the destroy, exactly as the
+            # failed attempt left it.
             captured.update(self._get(name).files)
             super().delete(name)
 
@@ -3961,9 +4063,13 @@ def test_a_lost_first_chunk_on_a_fresh_sprite_recovers(monkeypatch):
     captured: dict[str, bytes] = {}
 
     class _Capture(_chunk_failure(1)):
-        def delete(self, name):
-            captured.update(self._get(name).files)
-            super().delete(name)
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                captured.update(self._get(name).files)
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     outcome, events = run_traced(chunked_only(_Capture(rules=OK_RULES)))
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
@@ -4097,6 +4203,9 @@ def test_a_lost_setup_file_upload_is_retried_and_the_file_lands_whole(monkeypatc
 
     class _Capture(_chunk_failure(1)):
         def delete(self, name):
+            # This flow uploads the spec's declared files only -- no
+            # source archive, so no removal step -- and the landed bytes
+            # are captured at the destroy.
             captured.update(self._get(name).files)
             super().delete(name)
 
@@ -4153,11 +4262,12 @@ def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
     class ShortOnce(FakeSprites):
         captured: dict[str, bytes] = field(default_factory=dict)
 
-        def delete(self, name):
-            self.captured.update(self._get(name).files)
-            super().delete(name)
-
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            # The archive is removed by its own post-verdict step now, so
+            # the landed bytes are captured at the removal exec, before
+            # the fake's guest deletes the file.
+            if "rm -f /tmp/atlas-source.tar.gz" in argv[-1]:
+                self.captured.update(self._get(name).files)
             if stdin and not dropped:
                 dropped.append(True)
                 return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
@@ -4190,15 +4300,18 @@ def test_a_short_mid_chunk_resyncs_from_the_confirmed_total():
     class ShortSecondChunk(FakeSprites):
         captured: dict[str, bytes] = field(default_factory=dict)
 
-        def delete(self, name):
-            self.captured.update(self._get(name).files)
-            super().delete(name)
-
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             if "cat >>" in argv[-1] and len(dropped) < 1:
                 dropped.append(1)
                 return super().exec(name, argv, stdin[:2000], timeout_s, first_byte_s)
             return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+        def delete(self, name):
+            # This flow uploads a scratch path only -- no source archive,
+            # so no removal step -- and the landed bytes are captured at
+            # the destroy.
+            self.captured.update(self._get(name).files)
+            super().delete(name)
 
     api = chunked_only(ShortSecondChunk(rules=OK_RULES))
     telemetry = Telemetry(FakeClock())
@@ -4440,6 +4553,7 @@ def test_the_trivial_tool_runs_through_the_review_sequence():
         "task socket probe", "task hold",
         "source unpack (launch)", "source unpack (detached)",
         "task hold",
+        "source archive removal",
         "source-file-count version", "source-file-count run",
     ]  # fmt: skip
 
@@ -4504,8 +4618,9 @@ def test_every_exec_of_a_review_uses_the_one_wrapper():
     # The compileall tool's execs are budgeted past the gateway window,
     # so each is a launch and a poll; the trivial tool's are in-band.
     # The detached execs' holds ride among them: the once-per-run socket
-    # probe, then a create and a delete per detached exec.
-    assert len(api.argv_seen) == 18
+    # probe, then a create and a delete per detached exec, and the
+    # unpack's post-verdict archive removal rides between the holds.
+    assert len(api.argv_seen) == 19
     for argv, stdin in zip(api.argv_seen, api.stdin_seen, strict=True):
         assert argv == exec_argv(_inner(argv[-1]), len(stdin))
 
