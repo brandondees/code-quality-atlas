@@ -3437,6 +3437,93 @@ def test_a_recovered_earlier_runner_does_not_block_coverage(tmp_path, monkeypatc
     assert "re-provisioned" in draft
 
 
+def test_a_reprovisioned_single_lens_review_covers_completely(tmp_path, monkeypatch):
+    """The single-lens entry's recovery rule, end to end: the first
+    runner's tree write is refused, the lens is re-provisioned once on a
+    fresh Sprite and runs clean there, and the review's coverage is
+    complete with no REVIEW INCOMPLETE -- the earlier failed runner does
+    not hold a single-lens review back (D1036's recovery, through
+    `review_lens`)."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    class RefusedWriteOnce(LocalSprites):
+        left = 1
+
+        def write_file(self, name, path, data, timeout_s=None):
+            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
+                RefusedWriteOnce.left -= 1
+                self._record("write_file", name, path)
+                raise RefusedError(
+                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
+                    f"{name}/fs/write"
+                )
+            return super().write_file(name, path, data)
+
+    result, _model, sprites = review(
+        tmp_path,
+        [READ_ALL, _acknowledge],
+        sprites=RefusedWriteOnce(),
+    )
+    created = [c[1] for c in sprites.calls if c[0] == "create"]
+    # One re-provision: the fresh runner is a fresh name.
+    assert len(created) == 2 and created[0] != created[1]
+    assert result.coverage_complete
+    assert result.event is ReviewEvent.APPROVE
+    draft = render_draft(result, Redactor())
+    assert "re-provisioned" in draft
+    assert "REVIEW INCOMPLETE" not in draft
+
+
+def test_the_single_lens_reprovision_s_unverified_delete_still_blocks(
+    tmp_path, monkeypatch
+):
+    """The same single-lens shape with the first runner's delete
+    unverified: the unverified delete blocks the review's coverage even
+    though the lens's standing run is clean, and the draft names the
+    delete with its sweep recovery."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    class RefusedWriteOnce(LocalSprites):
+        left = 1
+
+        def write_file(self, name, path, data, timeout_s=None):
+            if RefusedWriteOnce.left > 0 and ".tar.gz" in path:
+                RefusedWriteOnce.left -= 1
+                self._record("write_file", name, path)
+                raise RefusedError(
+                    f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
+                    f"{name}/fs/write"
+                )
+            return super().write_file(name, path, data)
+
+        def delete(self, name):
+            if name.endswith("-aaaa"):
+                # The first runner's destroy cannot verify: its Sprite is
+                # left for the sweep, and the review must not approve.
+                self._record("delete", name)
+                raise BoundaryError("Sprites HTTP 503 for DELETE")
+            super().delete(name)
+
+    result, _model, _sprites = review(
+        tmp_path,
+        [READ_ALL, _acknowledge],
+        sprites=RefusedWriteOnce(),
+    )
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+    # The single-lens path names the unverified delete on its Runner
+    # line, sweep guidance included -- the pooled path's separate
+    # "Runner delete NOT verified" list is not this entry's shape.
+    draft = render_draft(result, Redactor())
+    assert "REVIEW INCOMPLETE" in draft
+    assert "cleanup destroy NOT verified" in draft
+    assert "sweep --runner" in draft
+
+
 def test_the_not_run_line_names_the_refused_re_provision(tmp_path, monkeypatch):
     """The re-provision's own create was refused: the lens is NOT RUN and
     its line still names the re-provision, in wording true of what
