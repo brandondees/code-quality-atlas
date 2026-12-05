@@ -710,8 +710,9 @@ def default_output_tokens(context_length: int, max_completion_tokens: int) -> in
     above the completion limit). Otherwise the default is the completion
     limit itself. On a 262,144-token context the quarter is 65,536
     output tokens, which leaves 196,608 for input. On a 1,000,000-token
-    context whose completion limit is already 128,000, Sonnet 5.5's
-    limit, the default stays 128,000. `ATLAS_MAX_OUTPUT_TOKENS` can set a larger cap, up to the
+    context whose completion limit is already 128,000 — the limit both
+    default ids report — the default stays 128,000.
+    `ATLAS_MAX_OUTPUT_TOKENS` can set a larger cap, up to the
     completion limit, as long as one input token remains.
     """
     quarter = context_length // 4

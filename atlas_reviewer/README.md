@@ -2015,11 +2015,12 @@ single endpoint `google-vertex/global`, so one conversation's
 consecutive turns share that endpoint's prompt cache instead of
 spreading across every eligible Bedrock and Vertex endpoint (#695, D63
 — of the three tags with a `safety_retention: false` ZDR row for both
-Sonnet and Haiku on the list fetched 2026-11-15, it is the
+Sonnet and Haiku on the list fetched 2026-11-15, it is the only
+region-unbound one; on that list, at Sonnet's rates, it was also the
 cheapest, at $0.10 cache read and $2.50 cache write per million against
-$0.11/$2.75 on `google-vertex/europe` and `amazon-bedrock/eu-west-1`,
-and the only region-unbound one; the bare `amazon-bedrock` tag prices
-the same for Sonnet but has no Haiku row and expands to regional
+$0.11/$2.75 on `google-vertex/europe` and `amazon-bedrock/eu-west-1`;
+the bare `amazon-bedrock` tag priced the same for Sonnet there but has
+no Haiku row and expands to regional
 endpoints). The old four-slug default refused Haiku outright against
 that list, so the single-endpoint default is also what makes a
 default-config Haiku route runnable. Any other model keeps the slugs

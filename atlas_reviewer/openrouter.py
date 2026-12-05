@@ -215,8 +215,9 @@ PINNED_PROVIDERS = (
 # turns alternate between independent caches. Of the three tags with a
 # ZDR `safety_retention: false` row for both Sonnet and Haiku on
 # the list fetched 2026-11-15 (this one, `google-vertex/europe`, and
-# `amazon-bedrock/eu-west-1`), this is the cheapest (read $0.10, write
-# $2.50 per million against $0.11/$2.75) and the only region-unbound one.
+# `amazon-bedrock/eu-west-1`), this is the only region-unbound one; on
+# that list, at Sonnet's rates, it was also the cheapest (read $0.10,
+# write $2.50 per million against $0.11/$2.75).
 ANTHROPIC_PINNED_PROVIDERS = ("google-vertex/global",)
 _MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
 _PROVIDER_SLUG = re.compile(r"^[a-z0-9][a-z0-9._+-]*(?:/[a-z0-9][a-z0-9._+-]*)*$")

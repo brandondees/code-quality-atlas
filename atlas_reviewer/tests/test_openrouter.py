@@ -160,7 +160,7 @@ def zdr_payload(
             "context_length": context_length,
             "max_completion_tokens": max_completion_tokens,
             # Present and null on the live ZDR list (2026-11-14): 1,071 of
-            # 1,108 rows, including every default Sonnet pin.
+            # 1,108 rows, including every default Anthropic pin.
             "max_prompt_tokens": None,
         }
         for tag in providers
