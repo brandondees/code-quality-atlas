@@ -60,6 +60,7 @@ from atlas_reviewer.runner import (
     UPLOAD_CHECK_BYTES,
     UPLOAD_CHUNK_BYTES,
     UPLOAD_CHUNK_RETRIES,
+    UPLOAD_WRITE_RETRIES,
     CreateRefusedError,
     Deadline,
     RunnerJob,
@@ -139,6 +140,17 @@ def run(api, ledger=None, clock=None, deadline_s=60.0, tools=TOOLS):
 
 def ops(api):
     return [c[0] for c in api.calls]
+
+
+def chunked_only(api):
+    """A fake whose guests have no fs/write endpoint -- the 404 an API
+    without the write route answers -- so the upload rides the chunked
+    exec-stdin fallback, the path the chunk-behavior pins were written
+    against."""
+    api.fail_on["write_file"] = NotFoundError(
+        f"Sprites HTTP 404 for PUT https://api.sprites.dev/v1/sprites/{NAME}/fs/write"
+    )
+    return api
 
 
 def test_success_runs_tools_and_destroys_verified():
@@ -1767,10 +1779,12 @@ def test_the_only_input_the_runner_gets_is_the_tarball():
     (test_sprites_api.test_the_token_goes_only_in_the_authorization_header)
     and every exec under `env -i` with the minimal environment
     (test_exec_argv_gives_every_command_exactly_its_stdin_then_eof,
-    test_the_wrapper_really_runs_with_only_the_minimal_environment)."""
+    test_the_wrapper_really_runs_with_only_the_minimal_environment). The
+    tarball itself rides one fs/write request, and no exec carries stdin."""
     api = FakeSprites(rules=OK_RULES)
     run(api)
-    assert [s for s in api.stdin_seen if s] == [SOURCE_TARBALL]
+    assert [c[2] for c in api.calls if c[0] == "write_file"] == [SOURCE_ARCHIVE]
+    assert not [s for s in api.stdin_seen if s]
 
 
 def test_network_policy_sent_is_deny_all():
@@ -1857,12 +1871,17 @@ def test_empty_version_output_is_unknown_version():
 def test_probe_runs_after_deny_all_and_before_the_source_upload():
     api = FakeSprites(rules=OK_RULES)
     run(api)
-    scripts = [c[2] for c in api.calls if c[0] == "exec"]
-    assert PROBE_TAG in scripts[0]
-    assert f"head -c {len(SOURCE_TARBALL)} | " in scripts[1]
+    calls = api.calls
+    probe = next(i for i, c in enumerate(calls) if c[0] == "exec" and PROBE_TAG in c[2])
+    write = next(i for i, c in enumerate(calls) if c[0] == "write_file")
+    digest = next(
+        i for i, c in enumerate(calls) if c[0] == "exec" and "sha256sum" in c[2]
+    )
+    assert probe < write < digest
     # The unpack is detached, so its hold machinery sits between the
-    # upload and the launch: the socket probe, the hold's create, and
-    # the launch carrying the tar extraction.
+    # upload's digest gate and the launch: the socket probe, the hold's
+    # create, and the launch carrying the tar extraction.
+    scripts = [c[2] for c in calls if c[0] == "exec"]
     assert HOLD_SOCKET_TAG in scripts[2]
     assert "atlas-task-hold" in scripts[3]
     assert "tar -xzf" in next(s for s in scripts if "atlas-detach-launch" in s)
@@ -2320,19 +2339,22 @@ def exec_timeouts(api):
     return dict(zip((c[2] for c in execs), api.timeouts_seen, strict=True))
 
 
-def test_upload_exec_gets_the_dedicated_upload_budget_not_the_client_default():
+def test_the_upload_write_rides_the_client_window_and_its_digest_the_probe_budget():
+    """The fs/write upload is a control-plane call at the client's own
+    window, never the 300s exec budget; the exec beside it -- the digest
+    read-back -- is budgeted like the other probes."""
     api = FakeSprites(rules=OK_RULES)
     run(api, deadline_s=600.0)
-    (timeout,) = [t for s, t in exec_timeouts(api).items() if "cat > " in s]
-    assert timeout == UPLOAD_BUDGET_S
-    assert timeout > 30.0
+    assert [c for c in api.calls if c[0] == "write_file"]
+    (timeout,) = [t for s, t in exec_timeouts(api).items() if "sha256sum" in s]
+    assert timeout == PROBE_BUDGET_S
 
 
-def test_upload_exec_is_capped_by_the_remaining_review_deadline():
+def test_the_digest_gate_is_capped_by_the_remaining_review_deadline():
     api = FakeSprites(rules=OK_RULES)
-    run(api, deadline_s=90.0)
-    (timeout,) = [t for s, t in exec_timeouts(api).items() if "cat > " in s]
-    assert 60.0 < timeout <= 90.0
+    run(api, deadline_s=45.0)
+    (timeout,) = [t for s, t in exec_timeouts(api).items() if "sha256sum" in s]
+    assert 30.0 < timeout < PROBE_BUDGET_S
 
 
 @pytest.mark.parametrize(
@@ -2389,8 +2411,8 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     assert outcome.report.status is RunnerStatus.FAILED
     assert outcome.report.cleanup is CleanupStatus.NOT_CREATED
     assert outcome.report.note == (
-        "source archive is 10485761 bytes, over the 10485760-byte limit of the "
-        "exec stdin it is uploaded through; no runner was created"
+        "source archive is 10485761 bytes, over the 10485760-byte "
+        "upload limit; no runner was created"
     )
     assert outcome.results == ()
     assert api.calls == []
@@ -2399,8 +2421,8 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     assert events == [("upload", "size check", "error")]
 
 
-def test_upload_does_not_wait_for_a_stdin_eof():
-    api = FakeSprites(rules=OK_RULES)
+def test_the_chunked_fallback_does_not_wait_for_a_stdin_eof():
+    api = chunked_only(FakeSprites(rules=OK_RULES))
     run(api)
     (script,) = [s for s in exec_timeouts(api) if "cat > " in s]
     assert f"head -c {len(SOURCE_TARBALL)} | {{ cat > " in script
@@ -2434,11 +2456,11 @@ def test_the_truncating_fake_reproduces_the_live_truncation():
 
 
 def test_a_body_in_the_live_truncation_window_uploads_whole_in_chunks():
-    """`_upload` chunks a body under the truncation window's floor
-    (`UPLOAD_CHUNK_BYTES` per exec) and confirms every append's running
-    total, so a setup file the old single-exec upload truncated lands
-    whole, whatever size the window cuts at."""
-    api = TruncatingExec(rules=OK_RULES)
+    """The fallback (`_upload_chunked`) chunks a body under the truncation
+    window's floor (`UPLOAD_CHUNK_BYTES` per exec) and confirms every
+    append's running total, so a setup file the old single-exec upload
+    truncated lands whole, whatever size the window cuts at."""
+    api = chunked_only(TruncatingExec(rules=OK_RULES))
     sizes = (75_200, 200_000)
     read_back: list[int] = []
 
@@ -2474,8 +2496,9 @@ def test_the_probe_uploads_cover_the_short_chunk_class():
 def test_the_probe_uploads_the_truncation_window_payloads_whole():
     """The protocol probe carries the payload sizes the live exec truncated
     through `_upload` itself, so this class fails in the probe and not in
-    a paid run; against the chunked upload the plain fake reports every
-    append whole."""
+    a paid run; against the fs/write upload the plain fake reports every
+    write whole and digest-verified, one write and one digest read-back
+    per payload."""
     api = FakeSprites(rules=OK_RULES)
     outcome = probe_runner(
         api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
@@ -2484,43 +2507,100 @@ def test_the_probe_uploads_the_truncation_window_payloads_whole():
         "ok: uploaded 75200, 200000, 3145728 and 8388608 bytes"
     )
     assert outcome.report.status is RunnerStatus.COMPLETED
-    execs = [c for c in api.calls if c[0] == "exec"]
-    bodies = [
-        stdin
-        for (_, _, script), stdin in zip(execs, api.stdin_seen, strict=True)
-        if "cat >" in script
-    ]
-    expected_chunks = sum(-(-size // UPLOAD_CHUNK_BYTES) for size in UPLOAD_CHECK_BYTES)
-    assert len(bodies) == expected_chunks
-    assert all(len(b) <= UPLOAD_CHUNK_BYTES for b in bodies)
+    writes = [c[2] for c in api.calls if c[0] == "write_file"]
+    assert len(writes) == len(UPLOAD_CHECK_BYTES)
+    digests = [c[2] for c in api.calls if c[0] == "exec" and "sha256sum" in c[2]]
+    assert len(digests) == len(UPLOAD_CHECK_BYTES)
 
 
-def test_the_probe_fails_when_an_upload_body_is_truncated():
-    """A transport that truncates what `_upload` sends is a probe failure
-    naming the payload, not a completed probe."""
-    api = TruncatingExec(low=60_000, high=400_000, keep=60_000)
+@dataclass
+class TruncatingWrite(FakeSprites):
+    """The live write behavior the digest gate exists for (the Sprites
+    docs' own 503 `control_plane_unavailable` note): the write answers
+    success but the guest holds fewer bytes than were sent -- a partial
+    write the response alone would pass. The fake stores the truncated
+    body and reports its size, so both the reported size and the digest
+    read-back see the shortfall."""
+
+    keep: int = 60_000
+
+    def write_file(self, name, path, data):
+        return super().write_file(name, path, data[: self.keep])
+
+
+def test_the_probe_fails_when_an_upload_lands_short(monkeypatch):
+    """A write whose bytes the guest does not hold is caught by the digest
+    gate -- a probe failure naming the payload, not a completed probe.
+    The whole file is rewritten and verified again, bounded, before the
+    failure is declared."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
+    api = TruncatingWrite()
     outcome = probe_runner(
-        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=60, clock=FakeClock()
+        api, MemoryLedger(), TOOLS, name=NAME, deadline_s=600, clock=clock
     )
     assert outcome.upload_check.startswith("FAILED uploading 75200 bytes")
-    assert "runner wrote 60000 of 64000 bytes" in outcome.upload_check
-
-
-def test_upload_transport_failure_names_the_size_and_still_destroys():
-    class UploadTimesOut(FakeSprites):
-        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
-            if stdin:
-                raise BoundaryError("The read operation timed out")
-            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
-
-    api = UploadTimesOut(rules=OK_RULES)
-    outcome = run(api)
-    assert outcome.report.status is RunnerStatus.FAILED
-    assert outcome.report.note.startswith(
-        "exec / source upload failed after 0.0s (0.0s into the run): "
+    assert "the guest does not hold the bytes sent after 4 whole-file writes" in (
+        outcome.upload_check
     )
-    assert "read operation timed out" in outcome.report.note
+    assert outcome.report.status is RunnerStatus.COMPLETED
+    # The gate rewrote the whole file its budget allows before giving up:
+    # four writes of the same payload, each followed by a digest read-back.
+    first_payload_writes = [
+        c for c in api.calls if c[0] == "write_file" and c[2].endswith("-1")
+    ]
+    assert len(first_payload_writes) == UPLOAD_WRITE_RETRIES + 1
+
+
+def test_a_failed_write_is_retried_whole_and_then_fails_closed(monkeypatch):
+    """A transport failure on the write is a verdict loss the digest gate
+    makes safe to retry: every failed attempt is recorded with its
+    evidence, the rewrites are bounded, and an upload that still cannot be
+    verified fails the run closed -- which still destroys the runner."""
+    clock = FakeClock()
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
+
+    class WriteDies(FakeSprites):
+        def write_file(self, name, path, data):
+            raise BoundaryError(
+                f"Sprites HTTP 502 for PUT https://api.sprites.dev/v1/sprites/"
+                f"{name}/fs/write"
+            )
+
+    api = WriteDies(rules=OK_RULES)
+    telemetry = Telemetry(clock, scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "Sprites HTTP 502" in outcome.report.note
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    retries = [e for e in telemetry.events if e.step == "write retried"]
+    assert len(retries) == UPLOAD_WRITE_RETRIES
+    assert all("502" in e.error for e in retries)
+
+
+def test_a_write_refusal_is_attempted_once_and_fails_the_upload():
+    """A 4xx refusal of the write itself is an answer, not a lost one: no
+    retry, no rewrite, one write attempt and the failure named."""
+
+    class WriteRefused(FakeSprites):
+        def write_file(self, name, path, data):
+            raise RefusedError(
+                f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
+                f"{name}/fs/write"
+            )
+
+    api = WriteRefused(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "403" in outcome.report.note
+    assert not [e for e in telemetry.events if e.step == "write retried"]
 
 
 def test_stdin_roundtrip_reports_a_short_read_as_a_mismatch():
@@ -2587,7 +2667,7 @@ def test_every_lifecycle_phase_is_recorded_in_order():
         ("resources", "memory limit"),
         ("exec", "tool check"),
         ("tool check", "availability"),
-        ("exec", "source upload"),
+        ("exec", "source upload (digest)"),
         ("upload", f"{len(SOURCE_TARBALL)}-byte tarball"),
         # Each detached exec holds its Sprite awake: the socket is probed
         # once for the run, and every detached exec creates its hold
@@ -2622,6 +2702,7 @@ def test_every_lifecycle_phase_is_recorded_in_order():
     assert by_step[("upload", f"{len(SOURCE_TARBALL)}-byte tarball")] == {
         "bytes": len(SOURCE_TARBALL),
         "runner_received": len(SOURCE_TARBALL),
+        "digest": "verified",
     }
     assert by_step[("tool", "ruff")]["exit_status"] == 1
     assert by_step[("verify", "existence check")] == {
@@ -2637,13 +2718,13 @@ def test_every_lifecycle_phase_is_recorded_in_order():
 def test_each_exec_records_purpose_timeouts_bytes_frames_and_exit():
     _, events = run_traced(FakeSprites(rules=OK_RULES))
     execs = {e.step: e.fields for e in events if e.phase == "exec"}
-    upload = execs["source upload"]
-    assert upload["purpose"] == "source upload"
-    assert upload["timeout_s"] == UPLOAD_BUDGET_S
-    assert upload["bytes_sent"] == len(SOURCE_TARBALL)
-    assert upload["bytes_received"] > 0
-    assert upload["frames_seen"] == "0x01:1"
-    assert upload["exit_status"] == 0
+    digest = execs["source upload (digest)"]
+    assert digest["purpose"] == "source upload (digest)"
+    assert digest["timeout_s"] == PROBE_BUDGET_S
+    assert digest["bytes_sent"] == 0
+    assert digest["bytes_received"] > 0
+    assert digest["frames_seen"] == "0x01:1"
+    assert digest["exit_status"] == 0
     assert execs["tool check"]["timeout_s"] == PROBE_BUDGET_S
     launch = execs["source unpack (launch)"]
     assert launch["timeout_s"] == DETACHED_POLL_BUDGET_S
@@ -2750,9 +2831,9 @@ def test_a_detached_launch_that_never_landed_is_re_sent_bounded(monkeypatch):
 
 
 def test_an_exec_that_carries_stdin_never_detaches():
-    """The background copy could not be fed: the upload's chunk execs,
+    """The background copy could not be fed: the fallback's chunk execs,
     stdin included however long their budget, run in-band."""
-    api = FakeSprites(rules=OK_RULES)
+    api = chunked_only(FakeSprites(rules=OK_RULES))
     run(api)
     uploads = [c[2] for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
     assert uploads and all("atlas-detach-launch" not in s for s in uploads)
@@ -3428,7 +3509,7 @@ def test_a_lost_chunk_exec_is_retried_and_the_file_lands_whole(monkeypatch):
             captured.update(self._get(name).files)
             super().delete(name)
 
-    outcome, events = run_traced(_Capture(rules=OK_RULES))
+    outcome, events = run_traced(chunked_only(_Capture(rules=OK_RULES)))
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
     assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
     retried = [e for e in events if (e.phase, e.step) == ("upload", "chunk retried")]
@@ -3455,7 +3536,7 @@ def test_a_chunk_whose_append_landed_before_the_response_was_lost_lands_whole(
             captured.update(self._get(name).files)
             super().delete(name)
 
-    api = _Capture(rules=OK_RULES)
+    api = chunked_only(_Capture(rules=OK_RULES))
     outcome, events = run_traced(api)
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
     assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
@@ -3508,7 +3589,7 @@ def test_a_chunk_whose_append_may_still_be_running_is_not_retried(monkeypatch):
             captured.update(self._get(name).files)
             super().delete(name)
 
-    api = _Capture(rules=OK_RULES)
+    api = chunked_only(_Capture(rules=OK_RULES))
     outcome, events = run_traced(api)
     assert outcome.report.status is RunnerStatus.FAILED
     assert "may still be running" in outcome.report.note
@@ -3535,7 +3616,7 @@ def test_a_lost_first_chunk_on_a_fresh_sprite_recovers(monkeypatch):
             captured.update(self._get(name).files)
             super().delete(name)
 
-    outcome, events = run_traced(_Capture(rules=OK_RULES))
+    outcome, events = run_traced(chunked_only(_Capture(rules=OK_RULES)))
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
     assert captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
     checks = [e for e in events if "(received check)" in e.step]
@@ -3575,7 +3656,7 @@ def test_an_absent_file_with_a_confirmed_total_fails_closed(monkeypatch):
     # Incompressible bytes: gzip must leave the tarball over the
     # chunk size, so the upload really has a second chunk.
     big = source_tarball({"big.bin": os.urandom(UPLOAD_CHUNK_BYTES + 6000)})
-    api = _Vanishing(rules=OK_RULES)
+    api = chunked_only(_Vanishing(rules=OK_RULES))
     job_outcome = run_disposable(
         api,
         MemoryLedger(),
@@ -3590,7 +3671,7 @@ def test_an_absent_file_with_a_confirmed_total_fails_closed(monkeypatch):
 
 def test_a_lost_chunk_exec_that_never_recovers_fails_the_upload(monkeypatch):
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
-    api = _chunk_failure(10**9)(rules=OK_RULES)
+    api = chunked_only(_chunk_failure(10**9)(rules=OK_RULES))
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.FAILED
     assert "upload" in outcome.report.note
@@ -3606,7 +3687,7 @@ def test_a_refusal_on_a_chunk_exec_is_attempted_once():
                 raise RefusedError("Sprites HTTP 403 for POST")
             return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
 
-    api = _RefusedChunk(rules=OK_RULES)
+    api = chunked_only(_RefusedChunk(rules=OK_RULES))
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.FAILED
     chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
@@ -3630,7 +3711,7 @@ def test_a_stall_on_a_chunk_exec_is_not_retried(monkeypatch):
                 )
             return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
 
-    api = _StalledChunk(rules=OK_RULES)
+    api = chunked_only(_StalledChunk(rules=OK_RULES))
     outcome = run(api)
     assert outcome.report.status is RunnerStatus.FAILED
     chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
@@ -3649,7 +3730,7 @@ def test_a_lost_chunk_retry_that_runs_out_of_deadline_starts_no_resend():
                 raise _exec_500()
             return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
 
-    api = _LostChunk(rules=OK_RULES)
+    api = chunked_only(_LostChunk(rules=OK_RULES))
     outcome = run(api, clock=clock, deadline_s=30.0)
     assert outcome.report.status is RunnerStatus.DEADLINE_EXCEEDED
     chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat >" in c[2]]
@@ -3676,7 +3757,7 @@ def test_a_lost_setup_file_upload_is_retried_and_the_file_lands_whole(monkeypatc
     )
     rules = (*OK_RULES, ExecRule("cat requirements.txt", "ruff==0.17.6\n", 0))
     report = run_session(
-        _Capture(rules=rules),
+        chunked_only(_Capture(rules=rules)),
         MemoryLedger(),
         lambda session: "setup ran",
         name=NAME,
@@ -3694,7 +3775,7 @@ def test_a_lost_setup_file_upload_is_retried_and_the_file_lands_whole(monkeypatc
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
 
-    api = ShortWrite(rules=OK_RULES)
+    api = chunked_only(ShortWrite(rules=OK_RULES))
     outcome, events = run_traced(api)
     assert outcome.report.status is RunnerStatus.FAILED
     assert (
@@ -3733,7 +3814,7 @@ def test_a_short_first_chunk_is_retried_and_the_file_lands_whole():
                 return super().exec(name, argv, stdin[:5], timeout_s, first_byte_s)
             return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
-    api = ShortOnce(rules=OK_RULES)
+    api = chunked_only(ShortOnce(rules=OK_RULES))
     outcome, events = run_traced(api)
     assert outcome.report.status is RunnerStatus.COMPLETED
     assert api.captured[SOURCE_ARCHIVE] == SOURCE_TARBALL
@@ -3770,7 +3851,7 @@ def test_a_short_mid_chunk_resyncs_from_the_confirmed_total():
                 return super().exec(name, argv, stdin[:2000], timeout_s, first_byte_s)
             return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
-    api = ShortSecondChunk(rules=OK_RULES)
+    api = chunked_only(ShortSecondChunk(rules=OK_RULES))
     telemetry = Telemetry(FakeClock())
 
     def body(session):
@@ -4006,7 +4087,7 @@ def test_the_trivial_tool_runs_through_the_review_sequence():
     assert isinstance(result, ToolRan)
     assert (result.version, result.exit_code, result.output) == ("posix-sh", 0, "12")
     assert [e.step for e in events if e.phase == "exec"] == [
-        "tool check", "source upload",
+        "tool check", "source upload (digest)",
         "task socket probe", "task hold",
         "source unpack (launch)", "source unpack (detached)",
         "task hold",
@@ -4092,8 +4173,9 @@ def test_the_first_frame_window_covers_stdin_bodies():
     response cannot start before its request body lands, so its window
     is the first-frame budget plus the whole seconds the body needs at
     the floor send rate -- a part still making progress at even that
-    rate is never failed by the window."""
-    api = FakeSprites(rules=PY_RULES)
+    rate is never failed by the window. The stdin execs a review carries
+    live on the chunked fallback, so that is where the windows are read."""
+    api = chunked_only(FakeSprites(rules=PY_RULES))
     run_disposable(
         api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, (COMPILEALL,)), name=NAME,
         deadline_s=600.0, clock=FakeClock(), first_frame_s=5.0,
@@ -4103,7 +4185,11 @@ def test_the_first_frame_window_covers_stdin_bodies():
             assert window == 5.0 + -(-len(stdin) // STDIN_SEND_MIN_BYTES_S)
         else:
             assert window in (5.0, HOLD_BUDGET_S)
-    run(api := FakeSprites(rules=PY_RULES), tools=(COMPILEALL,), deadline_s=600.0)
+    run(
+        api := chunked_only(FakeSprites(rules=PY_RULES)),
+        tools=(COMPILEALL,),
+        deadline_s=600.0,
+    )
     assert set(api.first_bytes_seen) == {
         FIRST_FRAME_BUDGET_S,
         HOLD_BUDGET_S,
@@ -4148,12 +4234,13 @@ class _SilentUpload(FakeSprites):
         return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
 
-def test_a_silent_upload_fails_inside_the_first_frame_window():
-    """An upload exec -- stdin set -- whose part produces no frame fails
-    at its first-frame window, not at the upload budget: the hung part
-    used to sit silent for the whole 300s and only then fail."""
+def test_a_silent_upload_fails_inside_the_first_frame_window(monkeypatch):
+    """A fallback chunk exec -- stdin set -- whose part produces no frame
+    fails at its first-frame window, not at the upload budget: the hung
+    part used to sit silent for the whole 300s and only then fail."""
     clock = FakeClock()
-    api = _SilentUpload(clock)
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(s))
+    api = chunked_only(_SilentUpload(clock))
     telemetry = Telemetry(clock, scrub=_no_secrets)
     outcome = run_disposable(
         api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
@@ -4179,8 +4266,9 @@ def test_an_upload_window_covers_the_bodys_floor_rate_send():
     """Every stdin exec's first-frame window is the first-frame budget
     plus its body's floor-rate send time: an upload still making progress
     at even the floor rate is never failed by the window, and the window
-    never reaches the upload budget."""
-    api = FakeSprites(rules=OK_RULES)
+    never reaches the upload budget. The stdin execs a review carries
+    live on the chunked fallback."""
+    api = chunked_only(FakeSprites(rules=OK_RULES))
     run(api, deadline_s=600.0)
     carrying = [
         (stdin, window)

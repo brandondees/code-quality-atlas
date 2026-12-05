@@ -852,40 +852,41 @@ def test_the_setup_phase_uploads_the_declared_files_before_the_commands():
     own names before the first command execs: a relative
     `-r requirements.txt` resolves against them, and the bytes are the
     default branch's, uploaded before the deny-all flip like the
-    commands themselves."""
+    commands themselves. The upload is one fs/write request whose digest
+    gate reads the file back before the command runs."""
     api = FakeSprites(rules=DENY_EGRESS)
     report = run_setup(
         api,
         SetupSpec((SETUP_ECHO,), {"requirements.txt": b"pytest==8.0.0\n"}),
     )
     assert report.status is RunnerStatus.COMPLETED, report.note
-    uploads = [c for c in api.calls if c[0] == "exec" and "requirements.txt" in c[2]]
-    assert len(uploads) == 1
-    script = uploads[0][2]
-    # The neutral directory is the run's own (the runner name suffixes
-    # it): concurrent local runners do not race the setup files'
-    # uploads on one shared path.
-    assert f"cat > /tmp/atlas-neutral-{NAME}/requirements.txt" in script
+    writes = [c for c in api.calls if c[0] == "write_file"]
+    assert [c[2] for c in writes] == [f"/tmp/atlas-neutral-{NAME}/requirements.txt"]
+    digests = [c for c in api.calls if c[0] == "exec" and "sha256sum" in c[2]]
+    assert len(digests) == 1
     command_execs = [c for c in api.calls if c[0] == "exec" and SETUP_ECHO[-1] in c[2]]
     assert len(command_execs) == 1
-    # The upload exec sits between the interpreter resolution and the
-    # setup command, all before the flip.
-    assert api.calls.index(uploads[0]) < api.calls.index(command_execs[0])
+    # The write and its digest gate sit between the interpreter
+    # resolution and the setup command, all before the flip.
+    assert api.calls.index(writes[0]) < api.calls.index(command_execs[0])
+    assert api.calls.index(digests[0]) < api.calls.index(command_execs[0])
     sequence = ops(api)
     flip = sequence.index("set_network_policy")
-    # The resolution, the file upload, and the detached setup command's
-    # socket probe, hold create, launch, completion poll and hold
-    # delete, all before the flip.
+    # The resolution, the digest read-back, and the detached setup
+    # command's socket probe, hold create, launch, completion poll and
+    # hold delete, all before the flip.
     execs_before = [i for i, c in enumerate(sequence) if c == "exec" and i < flip]
     assert len(execs_before) == 7
 
 
-def test_a_nested_setup_file_gets_its_parent_directory_created():
-    """The file-name grammar admits a nested path (`requirements/dev.txt`);
-    the upload's own script creates the parent directory first, so a
-    nested declared file lands where the command's relative path expects
-    it instead of failing the setup phase on a missing directory."""
+def test_the_chunked_fallback_creates_a_nested_files_parent_directory():
+    """The fallback's upload script creates a nested declared file's
+    parent directory first (`cat >` creates no directories), so a nested
+    file lands where the command's relative path expects it."""
     api = FakeSprites(rules=DENY_EGRESS)
+    api.fail_on["write_file"] = NotFoundError(
+        f"Sprites HTTP 404 for PUT https://api.sprites.dev/v1/sprites/{NAME}/fs/write"
+    )
     report = run_setup(
         api,
         SetupSpec((SETUP_ECHO,), {"requirements/dev.txt": b"pytest==8.0.0\n"}),

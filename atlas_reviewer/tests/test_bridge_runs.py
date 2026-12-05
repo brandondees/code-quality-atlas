@@ -1812,32 +1812,21 @@ def test_a_tampered_upload_stops_the_restage(tmp_path):
 
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             script = argv[-1]
-            if self.armed and "atlas-restage" in script:
-                # The keeper copy is rewritten before the reuse gate can
-                # read it -- the same recompression, the same tree.
+            if self.armed and "sha256sum -c" in script:
+                # Every tree tarball the rebuild might read is rewritten
+                # just before the exec starts -- the keeper copy before
+                # the reuse gate can read it, and, on the attempt that
+                # rebuilds from fresh uploads, the freshly written tarball
+                # after the upload's own digest gate and before the
+                # staging exec reads it: the window the staging's own
+                # digest check covers. Recompressed, not corrupted: the
+                # archive unpacks exactly as before and yields the same
+                # tree, so only the digest checks can see the rewrite.
                 import gzip as gzipmod
 
-                for keeper in globmod.glob(
-                    str(tmp_path / "**/keeper/base.tar.gz"), recursive=True
+                for tarball in globmod.glob(
+                    str(tmp_path / "**/base.tar.gz"), recursive=True
                 ):
-                    with open(keeper, "rb") as handle:
-                        original = handle.read()
-                    with open(keeper, "wb") as handle:
-                        handle.write(
-                            gzipmod.compress(
-                                gzipmod.decompress(original), compresslevel=1
-                            )
-                        )
-            result = super().exec(name, argv, stdin, timeout_s, first_byte_s)
-            if self.armed and "cat > " in script and ".tar.gz" in script:
-                after = script.split("cat > ", 1)[1]
-                path = after.split(" &&")[0].split()[0]
-                import gzip as gzipmod
-
-                for tarball in globmod.glob(path):
-                    # Recompressed, not corrupted: the archive unpacks
-                    # exactly as before and yields the same tree, so only
-                    # the digest check can see the rewrite.
                     with open(tarball, "rb") as handle:
                         original = handle.read()
                     with open(tarball, "wb") as handle:
@@ -1846,7 +1835,7 @@ def test_a_tampered_upload_stops_the_restage(tmp_path):
                                 gzipmod.decompress(original), compresslevel=1
                             )
                         )
-            return result
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
 
     collected = {}
     sprites = UploadTamperer()
@@ -4957,23 +4946,21 @@ def test_a_refetch_that_fails_after_a_restage_names_the_gap(tmp_path):
 
 
 class _UploadCounter(LocalSprites):
-    """Counts the tree-tarball and history-bundle upload execs a run
-    makes, by the paths their `cat` scripts name: an upload exec carries
-    stdin and writes one controller-chosen path."""
+    """Counts the tree-tarball and history-bundle uploads a run makes, by
+    the paths their fs/write requests name: one request writes one
+    controller-chosen path whole."""
 
     def __init__(self):
         super().__init__()
         self.tarball_uploads = 0
         self.bundle_uploads = 0
 
-    def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
-        script = argv[-1]
-        if stdin and "cat > " in script:
-            if ".tar.gz" in script:
-                self.tarball_uploads += 1
-            elif "history.bundle.part" in script:
-                self.bundle_uploads += 1
-        return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+    def write_file(self, name, path, data):
+        if ".tar.gz" in path:
+            self.tarball_uploads += 1
+        elif "history.bundle.part" in path:
+            self.bundle_uploads += 1
+        return super().write_file(name, path, data)
 
 
 class _TamperedKeeper(_UploadCounter):

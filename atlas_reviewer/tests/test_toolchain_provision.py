@@ -125,10 +125,15 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     assert before and all(flag is False for flag in before)
     assert after and all(after)
     scripts = _scripts(api)
-    # The archive's guest path is the runner's own -- concurrent runners
-    # do not race one fixed upload path.
-    assert "cat > /tmp/atlas-toolchain-" in scripts[0]
+    # The archive rides one fs/write request (recorded among the calls,
+    # not the execs); the first exec is its digest read-back, and the
+    # archive's guest path is the runner's own -- concurrent runners do
+    # not race one fixed upload path.
+    assert "sha256sum /tmp/atlas-toolchain-" in scripts[0]
     assert ".tar.gz" in scripts[0]
+    writes = [c for c in api.calls if c[0] == "write_file"]
+    assert len(writes) == 1
+    assert ".tar.gz" in writes[0][2]
     extract = next(
         script for script in scripts if "atlas-toolchain:extracted" in script
     )
@@ -330,10 +335,10 @@ def test_the_extract_lands_the_tree_at_the_toolchain_root(tmp_path):
         for i, c in enumerate(api.calls)
         if c[0] == "exec" and "atlas-toolchain:extracted" in c[2]
     ]
-    # The create, the upload exec, the socket probe and the hold's
-    # create, then the extract: the fourth exec this runner ever ran,
-    # before the flip.
-    assert extract_positions == [3]
+    # The create, the digest read-back exec (the fs/write upload itself
+    # is not an exec), the socket probe and the hold's create, then the
+    # extract: the fifth call this runner ever made, before the flip.
+    assert extract_positions == [4]
     assert extract_positions[0] < flip
     # The guest's own answer matched the manifest's record: no setup
     # fallback ran.
@@ -687,14 +692,14 @@ def test_two_runners_upload_their_archives_to_distinct_guest_paths(tmp_path):
             toolchain_root=str(tmp_path / f"extracted-{suffix}"),
         )
         assert report.status is RunnerStatus.COMPLETED, report.note
-        (upload,) = [
+        (digest,) = [
             argv[-1]
             for argv in api.argv_seen
             if "atlas-toolchain" in argv[-1]
             and ".tar.gz" in argv[-1]
-            and "cat >" in argv[-1]
+            and "sha256sum" in argv[-1]
         ]
-        paths.append(upload.split("cat > ")[1].split(" ")[0])
+        paths.append(digest.split("sha256sum ")[1].split()[0])
     assert paths[0] != paths[1]
     assert all(path.startswith("/tmp/atlas-toolchain-") for path in paths)
 
