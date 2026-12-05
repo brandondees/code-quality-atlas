@@ -4,6 +4,7 @@ inside it before deny-all egress is set and read back from outside."""
 
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -1816,7 +1817,13 @@ def test_exec_output_decoding_and_exit_marker():
     assert parse_exit("no marker") == (None, "no marker")
 
 
-def test_an_upload_without_exit_marker_is_a_failed_run():
+def test_an_exec_without_exit_marker_is_never_a_success(monkeypatch):
+    """An exec whose answer carries no exit marker is a failed read,
+    never an assumed exit 0: on the upload's digest read-back the
+    marker-less answer is a retryable read failure -- the whole-file
+    budget spends on it -- and the exhaustion fails the run closed."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
     class NoMarker(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
             super().exec(name, argv, stdin, timeout_s, first_byte_s)
@@ -1825,7 +1832,10 @@ def test_an_upload_without_exit_marker_is_a_failed_run():
     api = NoMarker(rules=OK_RULES)
     outcome = run(api, tools=())
     assert outcome.report.status is RunnerStatus.FAILED
-    assert "exit None" in outcome.report.note
+    assert (
+        "the guest does not hold the bytes sent after 4 whole-file writes"
+        in outcome.report.note
+    )
 
 
 def test_a_detached_run_whose_exit_marker_never_arrives_fails_closed(monkeypatch):
@@ -2601,6 +2611,133 @@ def test_a_write_refusal_is_attempted_once_and_fails_the_upload():
     assert outcome.report.status is RunnerStatus.FAILED
     assert "403" in outcome.report.note
     assert not [e for e in telemetry.events if e.step == "write retried"]
+
+
+def test_a_missing_file_after_a_write_is_rewritten_and_verified(monkeypatch):
+    """The write answered success but left no file -- the `sha256sum`
+    exit 1 a missing file gives: the same whole-file attempt budget
+    applies, the file is rewritten and read again, and the upload
+    succeeds on the retry instead of failing after a single write."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    reads = {"n": 0}
+
+    class VanishingDigest(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "sha256sum" in argv[-1]:
+                reads["n"] += 1
+                if reads["n"] == 1:
+                    return b"\x01__ATLAS_START__\n__ATLAS_EXIT__=1\n\x03\x00"
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = VanishingDigest(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert reads["n"] == 2
+    assert len([c for c in api.calls if c[0] == "write_file"]) == 2
+    (failed,) = [e for e in telemetry.events if e.step == "digest read failed"]
+    assert failed.fields["attempt"] == 1
+    assert "exit 1" in failed.error
+
+
+def test_an_unreadable_digest_exhausting_the_budget_fails_closed(monkeypatch):
+    """A digest read-back that answers but never produces a digest is the
+    retryable shape too: every rewrite is attempted, each read is on the
+    record, and the exhaustion fails closed -- the upload is never passed
+    along as written."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class GarbageDigest(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "sha256sum" in argv[-1]:
+                self._record("exec", name, argv[-1])
+                return b"\x01__ATLAS_START__\nnot a digest\n__ATLAS_EXIT__=0\n\x03\x00"
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = GarbageDigest(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert (
+        "the guest does not hold the bytes sent after 4 whole-file writes"
+        in outcome.report.note
+    )
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    reads = [e for e in telemetry.events if e.step == "digest read failed"]
+    assert [e.fields["attempt"] for e in reads] == [1, 2, 3, 4]
+    assert len([c for c in api.calls if c[0] == "write_file"]) == 4
+
+
+def test_a_digest_readback_refusal_stays_terminal(monkeypatch):
+    """A 4xx refusal on the digest read-back is an answer, not a lost
+    one: the upload fails at once -- one write attempt, no rewrite, no
+    digest-read-failed record."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+
+    class RefusingDigest(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if "sha256sum" in argv[-1]:
+                self._record("exec", name, argv[-1])
+                raise RefusedError(
+                    f"Sprites HTTP 403 for POST https://api.sprites.dev/v1/sprites/"
+                    f"{name}/exec"
+                )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = RefusingDigest(rules=OK_RULES)
+    telemetry = Telemetry(FakeClock(), scrub=_no_secrets)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "403" in outcome.report.note
+    assert len([c for c in api.calls if c[0] == "write_file"]) == 1
+    assert not [e for e in telemetry.events if e.step == "digest read failed"]
+
+
+def test_the_chunked_fallback_quotes_the_paths_it_builds(monkeypatch):
+    """The fallback's scripts run under `/bin/sh -c`, so the builder
+    quotes the controller's path: a path with a space is one file, the
+    upload lands whole with its count confirmed and its digest verified,
+    and the read-back finds it under the same raw path."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    telemetry = Telemetry(FakeClock())
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 2 + 100)
+    path = "/tmp/atlas-upload dir with space.tar"
+
+    seen: dict[str, bytes] = {}
+
+    def body(session):
+        session.upload(payload, path, "space-path upload")
+        code, text = session.exec("read back", f"wc -c < {shlex.quote(path)}")
+        assert code == 0
+        assert int(text) == len(payload)
+        # The fake's guest holds the file under its raw path, read before
+        # the run's destroy takes the sprite away.
+        seen.update(api._get(NAME).files)
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0,
+        clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    (span,) = [
+        e
+        for e in telemetry.events
+        if e.phase == "upload" and e.step.endswith("tarball") and e.status == "ok"
+    ]
+    assert span.fields["runner_received"] == len(payload)
+    assert span.fields["digest"] == "verified"
+    assert seen[path] == payload
 
 
 def test_a_404_from_the_digest_readback_is_not_a_fallback_trigger(monkeypatch):

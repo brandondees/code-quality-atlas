@@ -2935,10 +2935,14 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
     and the rewrite each earns are the same attempt budget
     (`UPLOAD_WRITE_RETRIES` rewrites after the first), each wait on the
     control schedule and deadline-checked, the write's own window clamped
-    to the review's remaining deadline like the digest exec beside it.
-    Exhaustion raises fail-closed: an upload whose bytes the guest
-    provably does not hold is never passed along as written. The write
-    call's own 404 or 405 is the route's absence and raises
+    to the review's remaining deadline like the digest exec beside it. A
+    digest read-back that cannot produce a digest -- the write "succeeded"
+    but left no file, an unreadable answer, a transport loss the read's
+    own retries could not recover -- spends the same budget: the whole
+    file is rewritten and read again. A refusal or the deadline is
+    terminal, and exhaustion raises fail-closed: an upload whose bytes
+    the guest provably does not hold is never passed along as written.
+    The write call's own 404 or 405 is the route's absence and raises
     `_WriteUnsupported`; a 404 from the digest read-back -- a Sprite gone
     between the write and its gate, say -- is the upload's failure, never
     a fallback trigger."""
@@ -2949,6 +2953,7 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
     expected = hashlib.sha256(data).hexdigest()
     waits = _control_waits(CONTROL_RETRIES)
     reported: int | None = None
+    last_read_failure: str | None = None
     for attempt in range(UPLOAD_WRITE_RETRIES + 1):
         try:
             reported = run.api.write_file(
@@ -2973,7 +2978,31 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
                 raise
             _retry_the_write(run, purpose, attempt, _wait_s(None, waits[attempt]), exc)
             continue
-        digest = _guest_digest(run, path, purpose)
+        try:
+            digest = _guest_digest(run, path, purpose)
+        except _DigestReadFailed as exc:
+            # The write answered success but left nothing the controller
+            # can verify -- no file, an unreadable digest, a transport
+            # loss the read's own retries could not recover: the same
+            # whole-file attempt budget applies, the rewrite happening
+            # before the next read. A refusal or the deadline is never
+            # this shape; both stay terminal.
+            last_read_failure = str(exc)
+            run.telemetry.record(
+                "upload",
+                "digest read failed",
+                {"attempt": attempt + 1, "written": reported},
+                status=ERROR,
+                error=last_read_failure,
+            )  # fmt: skip
+            if attempt >= UPLOAD_WRITE_RETRIES:
+                break
+            run.deadline.check(f"{purpose} retry")
+            _sleep(
+                min(_wait_s(None, waits[attempt]), max(run.deadline.remaining(), 0.0))
+            )
+            run.deadline.check(f"{purpose} retry")
+            continue
         if digest == expected:
             return reported
         run.telemetry.record(
@@ -2992,10 +3021,15 @@ def _write_whole(run: _Run, data: bytes, path: str, purpose: str) -> int | None:
         run.deadline.check(f"{purpose} retry")
         _sleep(min(_wait_s(None, waits[attempt]), max(run.deadline.remaining(), 0.0)))
         run.deadline.check(f"{purpose} retry")
+    tail = (
+        f"; the last digest read: {last_read_failure}"
+        if last_read_failure is not None
+        else ""
+    )
     raise BoundaryError(
         f"{purpose}: the guest does not hold the bytes sent after "
         f"{UPLOAD_WRITE_RETRIES + 1} whole-file writes (last write "
-        f"reported {reported})"
+        f"reported {reported}){tail}"
     )
 
 
@@ -3019,26 +3053,45 @@ def _retry_the_write(
     run.deadline.check(f"{purpose} retry")
 
 
+class _DigestReadFailed(BoundaryError):
+    """The digest read-back could not produce a digest: the file the
+    write was supposed to leave is absent (a `sha256sum` exit 1), its
+    output is unreadable, or the read's transport lost the answer after
+    its own retries. A retryable failure -- the upload's whole-file
+    attempt budget rewrites the file and reads again. A 4xx refusal or
+    the deadline is never this error; both stay terminal."""
+
+
 def _guest_digest(run: _Run, path: str, purpose: str) -> str:
     """The guest's own sha256 of the file at `path`, read back with one
     bounded, idempotent exec -- the gate that makes a re-send safe and a
-    partial write visible. A digest the guest cannot produce -- no
-    `sha256sum` on the image, an unreadable answer -- fails closed: an
-    upload this controller cannot verify is an error, never a silent
-    pass."""
-    code, text = _exec(
-        run,
-        _Exec(
-            "upload",
-            f"{purpose} (digest)",
-            f"sha256sum {shlex.quote(path)}",
-            budget_s=PROBE_BUDGET_S,
-            idempotent=True,
-        ),
-    )
+    partial write visible. A digest the guest cannot produce -- a missing
+    file, no `sha256sum` on the image, an unreadable answer, or a
+    transport loss its own retries could not recover -- raises
+    `_DigestReadFailed`, the retryable shape the caller's rewrite budget
+    spends. A refusal or the deadline is terminal here: an upload this
+    controller can never verify, or has no wall left to verify in, fails
+    closed without a rewrite."""
+    try:
+        code, text = _exec(
+            run,
+            _Exec(
+                "upload",
+                f"{purpose} (digest)",
+                f"sha256sum {shlex.quote(path)}",
+                budget_s=PROBE_BUDGET_S,
+                idempotent=True,
+            ),
+        )
+    except BoundaryError as exc:
+        if not _is_verdict_loss(exc):
+            raise
+        raise _DigestReadFailed(
+            f"{purpose}: the digest read-back lost its answer: {exc}"
+        ) from exc
     found = _DIGEST_RE.search(text)
     if code != 0 or found is None:
-        raise BoundaryError(
+        raise _DigestReadFailed(
             f"{purpose}: the digest read-back failed (exit {code}): "
             f"{guest_text(text, GUEST_TAIL_CHARS)}"
         )
@@ -3163,8 +3216,12 @@ def _carry_chunk(
         "the chunk retry indexes the control schedule by attempt; the "
         "schedule must have a wait for every retry the chunk budget allows"
     )
-    append = f"cat {'>' if n == 0 else '>>'} {path}"
-    script = f"{prefix}{append} && wc -c < {path}"
+    # The controller's path goes into the guest's shell, so it is quoted
+    # at the builder -- the write endpoint's own parameter takes the raw
+    # path (the client urlencodes it), but every script here runs under
+    # `/bin/sh -c`, where a space in a path is two words unquoted.
+    append = f"cat {'>' if n == 0 else '>>'} {shlex.quote(path)}"
+    script = f"{prefix}{append} && wc -c < {shlex.quote(path)}"
     expected = written + len(chunk)
     attempt = 0
     waits = _control_waits(CONTROL_RETRIES)
@@ -3240,7 +3297,7 @@ def _carry_chunk(
                 status=ERROR,
                 error=f"the exec failed: {error}",
             )  # fmt: skip
-            script = f"{prefix}{append} && wc -c < {path}"
+            script = f"{prefix}{append} && wc -c < {shlex.quote(path)}"
             continue
         if attempt >= UPLOAD_CHUNK_RETRIES:
             break
@@ -3262,7 +3319,7 @@ def _carry_chunk(
                 f"{chunks}, exit {code})"
             ),
         )  # fmt: skip
-        script = f"{prefix}{_resync_to(path, written)}{append} && wc -c < {path}"
+        script = f"{prefix}{_resync_to(path, written)}{append} && wc -c < {shlex.quote(path)}"
     raise BoundaryError(
         f"{purpose}: runner wrote {got} of {expected} bytes "
         f"(chunk {n + 1} of {chunks}, exit {code}): "
@@ -3282,7 +3339,8 @@ def _received_total(run: _Run, path: str, purpose: str) -> int:
         _Exec(
             "upload",
             f"{purpose} (received check)",
-            f"if [ -e {path} ]; then wc -c < {path}; else echo 0; fi",
+            f"if [ -e {shlex.quote(path)} ]; then wc -c < {shlex.quote(path)}; "
+            f"else echo 0; fi",
             budget_s=PROBE_BUDGET_S,
             idempotent=True,
         ),
@@ -3301,11 +3359,12 @@ def _resync_to(path: str, written: int) -> str:
     empty target is removed outright (the next `cat >` recreates it), a
     non-empty one is rewritten from its own confirmed prefix."""
     if written == 0:
-        return f"rm -f {path} && "
+        return f"rm -f {shlex.quote(path)} && "
     scratch = f"{path}.resync"
     return (
-        f"head -c {written} {path} > {scratch} && cat {scratch} > {path} "
-        f"&& rm -f {scratch} && "
+        f"head -c {written} {shlex.quote(path)} > {shlex.quote(scratch)} "
+        f"&& cat {shlex.quote(scratch)} > {shlex.quote(path)} "
+        f"&& rm -f {shlex.quote(scratch)} && "
     )
 
 

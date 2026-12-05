@@ -92,30 +92,54 @@ _FEED_RE = re.compile(r"head -c (\d+) \| \{ ")
 # `cat >` or `cat >>` and the trailing `wc -c <` confirmation, last before
 # the wrapper's closing brace. Only this exact shape is modeled as a file
 # write; a `wc -c` embedded anywhere else in a script keeps falling
-# through to `_answer`.
-_UPLOAD_RE = re.compile(r"cat (>{1,2}) (\S+)(?: && wc -c < (\S+))?\n\}")
+# through to `_answer`. The path captures are delimiter-bounded, not
+# `\S+`: the builder quotes the path (`shlex.quote`), so a path with a
+# space arrives as one escaped-space token and `\S+` would cut it.
+# The shell token the builders put a path in: `shlex.quote` leaves a
+# safe path bare and single-quotes one with spaces, so the fake's
+# captures match exactly that shape and nothing greedier.
+_TOKEN_SRC = r"(?:'[^']*'|\S+)"
+_TOKEN = "(" + _TOKEN_SRC + ")"
+
+_UPLOAD_RE = re.compile(
+    "cat (>{1,2}) " + _TOKEN + r"(?: && wc -c < " + _TOKEN + r")?\n\}"
+)
 # A retry's re-sync upload (`_carry_chunk`'s retry shape, issue #913): the
 # file is rewritten back to a confirmed byte count from itself, then the
 # chunk re-appended, then the total re-counted. Modeled before `_UPLOAD_RE`,
 # whose `cat >> ... wc -c` tail it also contains.
 _RESYNC_RE = re.compile(
-    r"head -c (\d+) (\S+) > (\S+) && cat \3 > \2 && rm -f \3"
+    r"head -c (\d+) " + _TOKEN + " > " + _TOKEN + " && cat \\3 > \\2 && rm -f \\3"
     r" && cat (>{1,2}) \2 && wc -c < \2\n\}"
 )
 # The same retry when nothing was confirmed yet: the target is removed
 # and recreated whole by the `cat >`.
-_RESYNC_EMPTY_RE = re.compile(r"rm -f (\S+) && cat (>{1,2}) \1 && wc -c < \1\n\}")
+_RESYNC_EMPTY_RE = re.compile(
+    "rm -f " + _TOKEN + r" && cat (>{1,2}) \1 && wc -c < \1\n\}"
+)
 # A bare read-back exec (`wc -c < path` last before the closing brace),
 # answered from the same file model.
-_WC_READ_RE = re.compile(r"wc -c < (\S+)\n\}")
+_WC_READ_RE = re.compile("wc -c < " + _TOKEN + r"\n\}")
 # The settle gate's guarded read-back (`_received_total`): the
 # script maps an absent file to zero itself.
-_RECEIVED_RE = re.compile(r"if \[ -e (\S+) \]; then wc -c < \1; else echo 0; fi\n\}")
+_RECEIVED_RE = re.compile(
+    r"if \[ -e " + _TOKEN + r" \]; then wc -c < \1; else echo 0; fi\n\}"
+)
 # The upload gate's digest read-back: a bare `sha256sum <path>` answered
-# from the same file model. The path is the sha256sum argument's last
-# token; the gate's script names exactly one, so a greedy path match is
-# safe against nothing but its own scripts.
-_SHA256_RE = re.compile(r"sha256sum (\S+)(?:\n\}|$)")
+# from the same file model. The path is the sha256sum argument's only
+# argument, quoted like the others; the token-shaped capture is what
+# lets a quoted path survive it.
+_SHA256_RE = re.compile("sha256sum " + _TOKEN + r"(?:\n\}|$)")
+
+
+def _guest_path(token: str) -> str:
+    """The file-model key a script token names: the builder quotes paths
+    with `shlex.quote`, so the fake unquotes the capture before it looks
+    the file up -- the write endpoint was handed the raw path."""
+    parts = shlex.split(token)
+    return parts[0] if parts else token
+
+
 # A detached run's launcher (`_detached_launch_script`): the tag comment
 # names the run's directory; the payload between the markers is the
 # script the background copy will run, answered by the same `_answer`
@@ -135,7 +159,7 @@ def _upload_answer(
     file whole -- `cat >` truncates, `cat >>` appends -- and the trailing
     `wc -c <` reports the file's size, so a chunked upload's per-chunk
     confirmation reads the running total."""
-    path = upload.group(2)
+    path = _guest_path(upload.group(2))
     if upload.group(1) == ">>":
         sprite.files[path] = sprite.files.get(path, b"") + stdin
     else:
@@ -348,7 +372,7 @@ class FakeSprites:
         elif (received_check := _RECEIVED_RE.search(script)) is not None:
             # The settle gate's guarded read-back: the script maps an
             # absent file to zero itself, so the fake models the script.
-            target = received_check.group(1)
+            target = _guest_path(received_check.group(1))
             if target in sprite.files:
                 stdout, code = str(len(sprite.files[target])), 0
             else:
@@ -357,7 +381,7 @@ class FakeSprites:
             # The upload gate's digest read-back: the digest of the bytes
             # the fake's guest holds at the named path, or the exit 1 an
             # absent file's sha256sum gives.
-            target = digest.group(1)
+            target = _guest_path(digest.group(1))
             held = sprite.files.get(target)
             if held is None:
                 stdout, code = "", 1
@@ -366,7 +390,7 @@ class FakeSprites:
         elif (read_back := _WC_READ_RE.search(script)) is not None:
             # A bare `wc -c <` of an absent path exits 1 with nothing on
             # stdout, the way the shell does.
-            target = read_back.group(1)
+            target = _guest_path(read_back.group(1))
             if target in sprite.files:
                 stdout, code = str(len(sprite.files[target])), 0
             else:
