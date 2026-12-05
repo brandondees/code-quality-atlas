@@ -2890,6 +2890,39 @@ def _sprite_name(lens: str) -> str:
     return f"{lens_runner_name(EVENT, lens)}-9f2e"
 
 
+class RefusedWriteOnce(LocalSprites):
+    """A local runner whose first archive-write is refused -- a 403 on
+    the fs/write endpoint, the transient a re-provision exists for. The
+    refusal counter is per instance, so tests sharing the class cannot
+    spend each other's one failure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusals_left = 1
+
+    def write_file(self, name, path, data, timeout_s=None):
+        if self.refusals_left > 0 and ".tar.gz" in path:
+            self.refusals_left -= 1
+            self._record("write_file", name, path)
+            raise RefusedError(
+                f"Sprites HTTP 403 for PUT https://api.sprites.dev/v1/sprites/"
+                f"{name}/fs/write"
+            )
+        return super().write_file(name, path, data)
+
+
+class UnverifiedFirstDelete(RefusedWriteOnce):
+    """The same one-shot write refusal, with the first runner's destroy
+    unable to verify: its Sprite is left for the sweep, so the draft must
+    name it and the review must not approve over it."""
+
+    def delete(self, name):
+        if name.endswith("-aaaa"):
+            self._record("delete", name)
+            raise BoundaryError("Sprites HTTP 503 for DELETE")
+        super().delete(name)
+
+
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
@@ -3240,7 +3273,10 @@ def test_a_later_clean_run_supersedes_an_earlier_not_run_for_coverage(
     assert by_index[3].lens == OTHER
     assert by_index[3].state is LensState.CLEAN
     created = [call[1] for call in sprites.calls if call[0] == "create"]
-    assert sum(name in refused_names for name in created) == 1
+    # The first attempt is provisioned twice -- the re-provision is one
+    # fresh Sprite, refused by the same pinned name -- and the
+    # continuation's own runner (index 3's name) is not refused at all.
+    assert sum(name in refused_names for name in created) == 2
     assert result.coverage_complete
     assert result.event is ReviewEvent.APPROVE
     parsed = status(result)
@@ -3249,6 +3285,233 @@ def test_a_later_clean_run_supersedes_an_earlier_not_run_for_coverage(
     assert "502" in draft
     assert "recovered by L3's clean run" in draft
     assert "REVIEW INCOMPLETE" not in draft
+
+
+def test_a_runner_lost_before_the_first_model_call_is_re_provisioned_once(
+    tmp_path, monkeypatch
+):
+    """S3: a runner that fails before the lens's first model call -- here
+    the first runner's tree write is refused -- is retried exactly once on
+    a fresh Sprite. The fresh runner is a fresh name (the nonce rotates,
+    never a reused Sprite), the lens runs clean on it, and the draft's
+    lens line names the re-provision with the first failure as the why."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    result, sprites = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=RefusedWriteOnce(),
+    )  # fmt: skip
+    (lens,) = result.lenses
+    assert lens.state is LensState.CLEAN, lens.reason
+    created = [c[1] for c in sprites.calls if c[0] == "create"]
+    assert len(created) == 2
+    assert created[0] != created[1]
+    # The first runner was destroyed -- verified -- before the second was
+    # created: no Sprite is reused, and none is left behind.
+    deletes = [c[1] for c in sprites.calls if c[0] == "delete"]
+    assert deletes[:1] == [created[0]]
+    assert sprites.calls.index(("delete", created[0])) < sprites.calls.index(
+        ("create", created[1])
+    )
+    assert sprites.live_names() == ()
+    draft = render_draft(result, Redactor())
+    assert "re-provisioned" in draft
+    assert "403" in draft
+
+
+def test_the_re_provision_needs_no_turns_a_failure_and_deadline_room():
+    """The gate itself, unit-pinned: a completed runner is never
+    re-provisioned, a runner that failed after a model turn is never
+    re-provisioned, a wall the first runner spent is never re-provisioned
+    across, and a refused create with room left is."""
+    from atlas_reviewer.coordinator import _re_provision_note
+    from atlas_reviewer.domain import RunnerReport
+
+    clock = FakeClock()
+    deadline = 100.0
+
+    def note(report, turns, now):
+        clock.t = now
+        return _re_provision_note(report, turns, deadline, clock, lambda t: t)
+
+    failed = RunnerReport(
+        RunnerStatus.FAILED, CleanupStatus.DESTROYED_VERIFIED, "n", "boom"
+    )
+    completed = RunnerReport(
+        RunnerStatus.COMPLETED, CleanupStatus.DESTROYED_VERIFIED, "n", "done"
+    )
+    assert note(failed, 0, 50.0) == "boom"
+    assert note(None, 0, 50.0) == "the create was refused"
+    assert note(failed, 1, 50.0) is None
+    assert note(completed, 0, 50.0) is None
+    assert note(failed, 0, 100.0) is None
+
+
+def test_a_refused_create_after_the_wall_propagates_not_crashes(tmp_path, monkeypatch):
+    """The create loop's give-up carries no trailing deadline check, so a
+    refusal can land after the review's wall has been spent. It propagates
+    to the caller's NOT RUN handling -- the lens is NOT RUN with the
+    refusal as its reason, and the review never crashes on the
+    re-provision gate's decline."""
+    clock = FakeClock()
+
+    class RefusesLate(FakeSprites):
+        def create(self, name):
+            # The create's own window outlived the review's wall.
+            clock.advance(600.0)
+            self._record("create", name)
+            raise RefusedError("Sprites HTTP 409 for POST")
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=RefusesLate(), clock=clock,
+    )  # fmt: skip
+    (lens,) = result.lenses
+    assert lens.state is LensState.NOT_RUN and lens.outcome is None
+    assert "refused to create" in lens.reason
+    assert "409" in lens.reason
+
+
+def test_the_first_runner_s_unverified_delete_reaches_the_draft(tmp_path, monkeypatch):
+    """Every lens runner's report is kept: the re-provisioned lens's first
+    runner, whose delete could not be verified, is named by the draft's
+    Runner line with its sweep recovery, beside the retry's own report."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=UnverifiedFirstDelete(),
+    )  # fmt: skip
+    (lens,) = result.lenses
+    assert lens.state is LensState.CLEAN, lens.reason
+    draft = render_draft(result, Redactor())
+    assert "re-provisioned" in draft
+    assert "Runner delete NOT verified" in draft
+    assert "-aaaa" in draft
+    # The unverified delete still blocks: the review cannot approve and
+    # the draft says the coverage is not complete, whatever the lens's
+    # own clean run.
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+    assert "REVIEW INCOMPLETE" in draft
+
+
+def test_a_recovered_earlier_runner_does_not_block_coverage(tmp_path, monkeypatch):
+    """D1036's point, end to end: a re-provisioned lens's earlier FAILED
+    runner is recovered by its standing completed runner -- the review's
+    coverage is complete, the event is APPROVE-eligible, and the draft
+    carries no REVIEW INCOMPLETE -- while the failure itself stays on the
+    record in the lens line."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=RefusedWriteOnce(),
+    )  # fmt: skip
+    (lens,) = result.lenses
+    assert lens.state is LensState.CLEAN, lens.reason
+    assert result.coverage_complete
+    assert result.event is ReviewEvent.APPROVE
+    draft = render_draft(result, Redactor())
+    assert "REVIEW INCOMPLETE" not in draft
+    assert "re-provisioned" in draft
+
+
+def test_a_reprovisioned_single_lens_review_covers_completely(tmp_path, monkeypatch):
+    """The single-lens entry's recovery rule, end to end: the first
+    runner's tree write is refused, the lens is re-provisioned once on a
+    fresh Sprite and runs clean there, and the review's coverage is
+    complete with no REVIEW INCOMPLETE -- the earlier failed runner does
+    not hold a single-lens review back (D1036's recovery, through
+    `review_lens`)."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    result, _model, sprites = review(
+        tmp_path,
+        [READ_ALL, _acknowledge],
+        sprites=RefusedWriteOnce(),
+    )
+    created = [c[1] for c in sprites.calls if c[0] == "create"]
+    # One re-provision: the fresh runner is a fresh name.
+    assert len(created) == 2 and created[0] != created[1]
+    assert result.coverage_complete
+    assert result.event is ReviewEvent.APPROVE
+    draft = render_draft(result, Redactor())
+    assert "re-provisioned" in draft
+    assert "REVIEW INCOMPLETE" not in draft
+
+
+def test_the_single_lens_reprovision_s_unverified_delete_still_blocks(
+    tmp_path, monkeypatch
+):
+    """The same single-lens shape with the first runner's delete
+    unverified: the unverified delete blocks the review's coverage even
+    though the lens's standing run is clean, and the draft names the
+    delete with its sweep recovery."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    source = iter(["aaaa", "bbbb", "cccc"])
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+
+    result, _model, _sprites = review(
+        tmp_path,
+        [READ_ALL, _acknowledge],
+        sprites=UnverifiedFirstDelete(),
+    )
+    assert not result.coverage_complete
+    assert result.event is ReviewEvent.COMMENT
+    # The single-lens path names the unverified delete on its Runner
+    # line, sweep guidance included -- the pooled path's separate
+    # "Runner delete NOT verified" list is not this entry's shape.
+    draft = render_draft(result, Redactor())
+    assert "REVIEW INCOMPLETE" in draft
+    assert "cleanup destroy NOT verified" in draft
+    assert "sweep --runner" in draft
+
+
+def test_the_not_run_line_names_the_refused_re_provision(tmp_path, monkeypatch):
+    """The re-provision's own create was refused: the lens is NOT RUN and
+    its line still names the re-provision, in wording true of what
+    happened -- the one re-provision was spent, not a run that never
+    happened."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    source = iter(f"{n:04x}" for n in range(50))
+    monkeypatch.setattr("atlas_reviewer.runner._next_nonce", lambda: next(source))
+    refusals = {"n": 0}
+
+    class RefusedTwice(LocalSprites):
+        def create(self, name):
+            refusals["n"] += 1
+            self._record("create", name)
+            raise RefusedError(
+                "Sprites HTTP 409 for POST https://api.sprites.dev/v1/sprites"
+            )
+
+    result, _ = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=RefusedTwice(),
+    )  # fmt: skip
+    # The lens's own run is NOT RUN, its re-provision's create refused
+    # too; the continuation the unread files earn is its own lens-run
+    # with its own provisionings, so every entry is NOT RUN and the
+    # re-provision note renders on the entry that spent it.
+    assert refusals["n"] >= 2
+    assert all(
+        lens.state is LensState.NOT_RUN and lens.outcome is None
+        for lens in result.lenses
+    )
+    assert "refused to create" in result.lenses[0].reason
+    draft = render_draft(result, Redactor())
+    assert "re-provisioned" in draft
+    assert "spent its one re-provision" in draft
+    assert "ran once more" not in draft
 
 
 def test_the_review_gates_its_creates_at_the_configured_concurrency(tmp_path):
@@ -3307,8 +3570,9 @@ def test_the_review_gates_its_creates_at_the_configured_concurrency(tmp_path):
 
 def test_the_coordinator_passes_its_create_retries_to_the_runner(tmp_path, monkeypatch):
     """The review's own `create_retries` reaches the runner: with 0, a
-    refused lens makes exactly one create per run, with no waits (not the
-    runner's default six)."""
+    refused lens makes exactly one create per provisioning, with no waits
+    (not the runner's default six) -- and the one re-provision doubles
+    that, the second runner's own single create included."""
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
     refused_names = {_sprite_name(f"{OTHER}:{i}") for i in range(2, 8)}
 
@@ -3334,7 +3598,11 @@ def test_the_coordinator_passes_its_create_retries_to_the_runner(tmp_path, monke
     assert by_lens[LENS].state is LensState.CLEAN
     assert by_lens[OTHER].state is LensState.NOT_RUN
     created = [call[1] for call in sprites.calls if call[0] == "create"]
-    assert sum(name in refused_names for name in created) == 2
+    # One create per provisioning (create_retries 0). The refused lens is
+    # provisioned twice per attempt -- the re-provision is one fresh
+    # Sprite, whose create the fake refuses the same way -- across its
+    # two attempts, so four refused creates in all.
+    assert sum(name in refused_names for name in created) == 4
 
 
 def test_a_garbage_retry_after_degrades_instead_of_crashing(tmp_path, monkeypatch):
@@ -3514,10 +3782,13 @@ def test_an_unverified_runner_delete_is_named_in_a_multi_lens_draft():
     gone = RunnerReport(
         RunnerStatus.COMPLETED, CleanupStatus.DESTROYED_VERIFIED, "cqa-rev-b", ""
     )
-    assert _combined_runner((orphan, gone)) is orphan
+    # Neither report is a re-provision's recovered failure, so both keep
+    # their unmarked form.
+    marked = ((orphan, False), (gone, False))
+    assert _combined_runner(marked) is orphan
     lens = scoped(LENS, ["a.py"])
     review = replace(
-        synthesize([lens], runner=_combined_runner((orphan, gone))),
+        synthesize([lens], runner=_combined_runner(marked)),
         runners=(orphan, gone),
     )
     draft = render_draft(review, Redactor())
