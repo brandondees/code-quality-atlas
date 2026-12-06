@@ -4,6 +4,7 @@ each become an explicit omission, and whatever they left unread is UNKNOWN."""
 
 import io
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +13,12 @@ from atlas_reviewer.classify import REASON_ONLY_OTHER_SHAS, classify, tally
 from atlas_reviewer.domain import Missing, Outcome, PrEvent, SourceKind, outcome
 from atlas_reviewer.gather import Collected, IngestConfig, gather_ci
 from atlas_reviewer.github_fixture import FixtureGitHub
-from atlas_reviewer.ports import BoundaryError, Listing, ResponseTooLargeError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    Listing,
+    NotFoundError,
+    ResponseTooLargeError,
+)
 from atlas_reviewer.redact import Redactor
 
 from .helpers import FIXTURE, HEAD, NOW, OLD, fake_token
@@ -383,6 +389,125 @@ def test_job_log_cap_counts_action_required_as_failing():
     gh = ActionRequired(FIXTURE)
     gather(gh, max_job_logs=1)
     assert [c[2] for c in calls(gh, "get_job_logs")] == ["7002"]
+
+
+class _ExtraJobs(FixtureGitHub):
+    """Run 5001's listing with extra jobs appended, each shaped like the
+    fixture's own; `jobs` are field overrides over a fresh job id."""
+
+    EXTRA_ID = 7003
+
+    def __init__(self, root: Path, *extras: dict) -> None:
+        super().__init__(root)
+        self._extras = extras
+
+    def list_run_jobs(self, repo, run_id):
+        jobs = super().list_run_jobs(repo, run_id).items
+        if run_id != 5001:
+            return Listing(jobs, False, 1)
+        appended = tuple(
+            {
+                "id": self.EXTRA_ID + i,
+                "name": f"extra-{i}",
+                "head_sha": HEAD,
+                **extra,
+            }
+            for i, extra in enumerate(self._extras)
+        )
+        return Listing((*jobs, *appended), False, 1)
+
+
+def test_a_skipped_job_is_not_fetched_and_is_no_gap():
+    """A job GitHub skipped never ran, so GitHub stores no log for it and
+    the fetch could only 404 (issue #926): it is not fetched, spends no
+    cap slot, and is neither an omission nor a missing log."""
+    gh = _ExtraJobs(
+        FIXTURE,
+        {"status": "completed", "conclusion": "skipped", "name": "sweep-plan-pins"},
+    )
+    out = gather(gh)
+    assert "7003" not in {c[2] for c in calls(gh, "get_job_logs")}
+    assert not [o for o in out.omissions if "7003" in o.source or "7003" in o.detail]
+    assert not [f for f in out.failures if "7003" in f.key.name or "7003" in f.reason]
+    assert any("skipped job" in note for note in out.notes)
+    # The skipped job itself is still evidence, with the conclusion GitHub
+    # gave it -- the block shows it skipped, not missing.
+    assert "job:7003" in {i.provenance.source_id for i in out.items}
+
+
+def test_skipped_jobs_never_spend_the_log_cap():
+    """15 jobs, 6 of them skipped, cap 10: the 9 real logs are all fetched
+    and no cap omission is recorded -- a job with no log never spends a
+    slot a real log could use (issue #926)."""
+
+    class Fifteen(FixtureGitHub):
+        def list_run_jobs(self, repo, run_id):
+            if run_id != 5001:
+                return super().list_run_jobs(repo, run_id)
+            jobs = tuple(
+                {
+                    "id": 7000 + i,
+                    "name": f"job-{i}",
+                    "head_sha": HEAD,
+                    "status": "completed",
+                    "conclusion": "skipped" if i < 6 else "success",
+                }
+                for i in range(15)
+            )
+            return Listing(jobs, False, 1)
+
+        def get_job_logs(self, repo, job_id, max_bytes):
+            self.calls.append(("get_job_logs", repo, str(job_id)))
+            return b"log"
+
+    gh = Fifteen(FIXTURE)
+    out = gather(gh)
+    fetched = [c[2] for c in calls(gh, "get_job_logs")]
+    assert len(fetched) == 9
+    assert {int(j) for j in fetched} == set(range(7006, 7015))
+    assert not [o for o in out.omissions if o.source == "job logs"]
+    assert not [f for f in out.failures if "per-review cap" in f.reason]
+
+
+def test_a_completed_jobs_missing_log_is_still_a_fetch_failure():
+    """A completed job whose log answers 404 is real lost evidence -- an
+    expired or never-stored log of a job that ran -- and stays the fetch
+    failure the omission gate holds the review on (issue #926 keeps this
+    stop; only the no-log shapes stop being failures)."""
+
+    class Expired(FixtureGitHub):
+        def get_job_logs(self, repo, job_id, max_bytes):
+            self.calls.append(("get_job_logs", repo, str(job_id)))
+            raise NotFoundError(
+                "GitHub 404 for https://api.github.com/repos/o/r/actions/"
+                f"jobs/{job_id}/logs"
+            )
+
+    out = gather(Expired(FIXTURE))
+    reasons = missing_reasons(out)
+    assert reasons["ci / test"].startswith("could not fetch: GitHub 404")
+    assert reasons["ci / gate"].startswith("could not fetch: GitHub 404")
+
+
+def test_a_job_still_running_is_not_finished_yet_not_a_fetch_failure():
+    """A job whose run has not finished has no log yet; the gather fetches
+    nothing for it and names it "not finished yet", never "fetch failed"
+    (issue #926's "Done when")."""
+
+    class Running(_ExtraJobs):
+        def __init__(self, root: Path) -> None:
+            super().__init__(
+                root,
+                {"status": "in_progress", "conclusion": None, "name": "reviewer-tests"},
+            )
+
+    gh = Running(FIXTURE)
+    out = gather(gh)
+    assert "7003" not in {c[2] for c in calls(gh, "get_job_logs")}
+    (unfinished,) = [o for o in out.omissions if o.source == "log of job:7003"]
+    assert unfinished.limit == "not finished yet"
+    assert "has not finished" in unfinished.detail
+    assert not [f for f in out.failures if "reviewer-tests" in f.key.name]
 
 
 def test_run_cap_is_noted():

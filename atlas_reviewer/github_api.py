@@ -66,6 +66,7 @@ class GitHubClient:
         repository); once the chain leaves the API, the token is dropped for
         the rest of it, so a pre-signed download never sees it."""
         headers = self._headers(accept)
+        answered = url
         resp = self._transport.request(
             "GET", url, headers, None, self._timeout_s, max_bytes
         )
@@ -77,10 +78,11 @@ class GitHubClient:
                 raise BoundaryError("GitHub redirect without an https Location")
             if not location.startswith(f"{self._api_url}/"):
                 headers = {"User-Agent": "code-quality-atlas-reviewer"}
+            answered = location
             resp = self._transport.request(
                 "GET", location, headers, None, self._timeout_s, max_bytes
             )
-        _check(resp, url)
+        _check(resp, url, answered)
         return resp
 
     def _get(
@@ -239,8 +241,22 @@ def _array(body: bytes, path: str) -> list[Json]:
     return data
 
 
-def _check(resp: HttpResponse, url: str) -> None:
+def _check(resp: HttpResponse, url: str, answered: str) -> None:
     if resp.status == 404:
-        raise NotFoundError(f"GitHub 404 for {safe_url(url)}")
+        raise NotFoundError(
+            f"GitHub 404 for {safe_url(url)}{_answered_by(url, answered)}"
+        )
     if not 200 <= resp.status < 300:
         raise BoundaryError(f"GitHub HTTP {resp.status} for {safe_url(url)}")
+
+
+def _answered_by(url: str, answered: str) -> str:
+    """The 404's own host when a redirect moved the request off the API:
+    the log and archive endpoints redirect to signed blob storage, and it
+    is the blob host -- not the API the URL names -- that answered 404
+    (issue #926). The host only: the redirect target's signed query never
+    travels in an error message."""
+    host = urlsplit(answered).netloc.rpartition("@")[2]
+    if host == urlsplit(url).netloc.rpartition("@")[2]:
+        return ""
+    return f" (404 answered by {host} after a redirect)"

@@ -246,6 +246,39 @@ def test_a_redirect_chain_is_bounded():
     assert len(t.requests) == 4
 
 
+def test_a_404_after_a_redirect_names_the_host_that_answered():
+    """The log endpoint redirects to signed blob storage, and a skipped
+    job's missing blob is what answers 404 there (issue #926): the error
+    names the blob host beside the API URL it was fetched through, and
+    the signed query never travels in the message."""
+    t = Recorder(
+        ok(
+            status=302,
+            body=b"",
+            headers={"Location": "https://blob.example/logs.txt?sig=1"},
+        ),
+        ok(status=404),
+    )
+    with pytest.raises(NotFoundError) as info:
+        github(t).get_job_logs("o/r", 5, max_bytes=50)
+    message = str(info.value)
+    assert "https://api.github.com/repos/o/r/actions/jobs/5/logs" in message
+    assert "blob.example" in message
+    assert "sig=1" not in message
+    # The redirect left the API, so the follow carried no token -- the 404
+    # came from an unauthenticated request, not a refused one.
+    assert "Authorization" not in t.requests[1][2]
+
+
+def test_a_404_without_a_redirect_keeps_the_apis_own_message():
+    t = Recorder(ok(status=404))
+    with pytest.raises(
+        NotFoundError,
+        match=r"GitHub 404 for https://api\.github\.com/repos/o/r/pulls/42$",
+    ):
+        github(t).get_pull("o/r", 42)
+
+
 @pytest.mark.parametrize(
     "response,error",
     [
