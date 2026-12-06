@@ -502,6 +502,7 @@ def render_comment(
                 f"early: {scrub(report.review_error)}{not_run}. What ran before "
                 "the stop stands below."
             ),
+            *_trace_line(report, scrub),
         )
     elif report.review_error:
         return "\n\n".join(
@@ -518,6 +519,7 @@ def render_comment(
         )
         if incomplete:
             head += (_INCOMPLETE,)
+        head += _trace_line(report, scrub)
     config = post or DEFAULT_POST_CONFIG
     # The placements annotate the findings before the floor partitions
     # them: the annotation is controller text at the line's end, and the
@@ -644,6 +646,16 @@ def render_comment(
     # line the plain cut would have split is dropped whole instead.
     cut = body.rfind("\n", 0, max(keep, 0)) + 1
     return body[: cut or max(keep, 0)] + ending
+
+
+def _trace_line(report: ReviewReport, scrub: Callable[[str], str]) -> tuple[str, ...]:
+    """The run's trace id, when the review ran traced (issue #926): the
+    one handle the post may carry to look the run up by. A controller hex
+    id, never an error message, exception text, URL or provider detail --
+    the failure's own text stays in the draft, the telemetry and the trace."""
+    if not report.trace_id:
+        return ()
+    return (f"Trace id: `{scrub(report.trace_id)}`.",)
 
 
 def _section(title: str, items: tuple[str, ...], scrub: Callable[[str], str]) -> str:

@@ -450,6 +450,10 @@ class ReviewReport:
     refused`. Non-empty means the post is the error that cause names, not
     a review -- no findings section, no coverage claim. Empty on every
     review that ran on a served key."""
+    trace_id: str = ""
+    """The run's trace id, from the draft status line, when the review ran
+    traced (issue #926): the one handle a posted comment may carry to look
+    the run up by, in place of the failure text it must not carry."""
 
 
 @dataclass(frozen=True)
@@ -908,6 +912,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         )
     preamble = draft.split("\n## ", 1)[0]
     recommended = status.get("review_event")
+    raw_trace = status.get("trace_id")
     return ReviewReport(
         tuple(run_names),
         tuple(skipped),
@@ -923,6 +928,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         coverage_complete=_status_flag(status, "coverage_complete"),
         delta_note=_status_flag(status, "delta_note"),
         review_error=_review_error(status),
+        trace_id=raw_trace if isinstance(raw_trace, str) else "",
     )
 
 
@@ -1144,9 +1150,11 @@ def _agentic_coverage(
     limit notes. A not-run line carries its reason only when the line is
     exactly the state and one quoted reason -- the shape a lens that was
     never attempted renders; a failed lens with an outcome has parts, not
-    a reason, and stays name-only. A line the coordinator marked recovered
-    (#692) is neither: the same lens's later clean run supersedes the
-    failure for coverage, so the lens is run, and the failure stays
+    a reason, and stays name-only: the post names which lenses failed and
+    the run's trace id, and the failure's own text stays in the draft, the
+    telemetry and the trace (issue #926). A line the coordinator marked
+    recovered (#692) is neither: the same lens's later clean run supersedes
+    the failure for coverage, so the lens is run, and the failure stays
     visible as the line itself, carried among the limit notes rather than
     dropped."""
     run: list[str] = []

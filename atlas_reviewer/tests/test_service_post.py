@@ -884,6 +884,65 @@ def test_a_secret_and_markup_in_the_report_do_not_reach_the_comment(tmp_path):
     assert "[REDACTED]" in body
 
 
+def test_a_failed_lens_reason_does_not_carry_its_secret_to_the_comment(tmp_path):
+    """Every report field goes through the poster's scrub -- the layer
+    that does not have to trust the child's own scrubbing. The "Lenses
+    not run" line is name-only now (issue #926), and the guard holds for
+    whatever the field carries."""
+    secret = "super-secret-value"
+    reason = (
+        "tracing-correctness-and-invariants: a model call failed; "
+        f'detail `"endpoint refused {secret}"`'
+    )
+    report = ReviewReport((), (reason,), "note", (), (), (), "COMMENT")
+    poster, github = _poster(tmp_path)
+    poster._scrub = lambda text: text.replace(secret, "[REDACTED]")
+    poster.post(EVENT, report)
+    body = _posted_body(github)["body"]
+    assert secret not in body
+    assert "a model call failed" in body
+    assert "tracing-correctness-and-invariants" in body
+
+
+def test_the_post_carries_the_trace_id_and_no_error_text(tmp_path):
+    """#926, Brandon's scope: the posted comment names the failed lens and
+    the run's trace id -- the handle to look the run up by -- and carries
+    no error message, exception text, URL or provider detail. The
+    failure's own text stays in the draft, the telemetry and the trace."""
+    report = ReviewReport(
+        (),
+        ("tracing-correctness-and-invariants",),
+        "note",
+        (),
+        (),
+        (),
+        "COMMENT",
+        trace_id="c" * 32,
+    )
+    poster, github = _poster(tmp_path)
+    poster.post(EVENT, report)
+    body = _posted_body(github)["body"]
+    assert f"Trace id: `{'c' * 32}`" in body
+    assert "tracing-correctness-and-invariants" in body
+
+
+def test_a_post_without_a_trace_id_carries_no_trace_line(tmp_path):
+    """A review that ran untraced posts no trace line: the placeholder
+    would be a lie about a handle that does not exist."""
+    report = ReviewReport(
+        ("tracing-correctness-and-invariants",),
+        (),
+        "note",
+        (),
+        (),
+        (),
+        "COMMENT",
+    )
+    poster, github = _poster(tmp_path)
+    poster.post(EVENT, report)
+    assert "Trace id" not in _posted_body(github)["body"]
+
+
 def test_an_off_api_link_is_refused_and_not_followed(tmp_path):
     class OffApi(GitHub):
         def request(self, method, url, headers, body, timeout_s, max_bytes=None):

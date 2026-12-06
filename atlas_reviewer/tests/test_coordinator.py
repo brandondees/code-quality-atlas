@@ -287,6 +287,70 @@ def test_any_other_bad_finding_gets_the_repair_turn_and_never_approves(
     assert result.event is not ReviewEvent.APPROVE
 
 
+def test_a_failed_lens_is_recorded_in_the_telemetry_with_its_cause(tmp_path):
+    """One telemetry event per lens failure (issue #926): the lens and the
+    causes-and-detail text the draft's own line renders, so a review whose
+    lenses all failed is diagnosable from the events file alone -- the
+    #1005 post that named five lenses and no cause is what this answers.
+    A lens that ran clean records no failure event."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    failed_telemetry = Telemetry(FakeClock())
+    bad = finding(note="x")
+    turn = final(finding(severity="nit"), bad)
+    failed_dir = tmp_path / "failed"
+    failed_dir.mkdir()
+    result, _model, _ = review(
+        failed_dir, [READ_ALL, turn, turn] * 2, telemetry=failed_telemetry
+    )
+    (lens,) = result.lenses
+    assert lens.state is LensState.FAILED
+    events = [e for e in failed_telemetry.events if e.step == "failed"]
+    assert [(e.phase, e.fields["lens"]) for e in events] == [("lens", LENS)]
+    assert "the reply did not meet the finding contract" in events[0].fields["why"]
+
+    clean_telemetry = Telemetry(FakeClock())
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    review(clean_dir, [READ_ALL, _acknowledge], telemetry=clean_telemetry)
+    assert not [e for e in clean_telemetry.events if e.step == "failed"]
+
+
+def test_a_failed_lens_reason_is_on_its_trace_span(tmp_path):
+    """#926, Brandon's scope: the failed lens's own why lives on its trace
+    span -- the place debug detail is allowed -- so the posted comment can
+    stay name-only beside the run's trace id. A clean lens's span carries
+    no failure attribute."""
+    from atlas_reviewer.tracing import memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    bad = finding(note="x")
+    turn = final(finding(severity="nit"), bad)
+    failed_dir = tmp_path / "failed"
+    failed_dir.mkdir()
+    try:
+        result, _model, _ = review(failed_dir, [READ_ALL, turn, turn] * 2, trace=trace)
+    finally:
+        trace.shutdown()
+    (lens,) = result.lenses
+    assert lens.state is LensState.FAILED
+    spans = [s for s in exporter.get_finished_spans() if s.name == "lens"]
+    assert len(spans) == 1
+    failure = spans[0].attributes["atlas.lens.failure"]
+    assert "the reply did not meet the finding contract" in str(failure)
+    assert spans[0].attributes["atlas.lens.state"] == "failed"
+
+    clean_trace, clean_exporter = memory_trace(lambda text: text)
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    try:
+        review(clean_dir, [READ_ALL, _acknowledge], trace=clean_trace)
+    finally:
+        clean_trace.shutdown()
+    clean = [s for s in clean_exporter.get_finished_spans() if s.name == "lens"]
+    assert all("atlas.lens.failure" not in s.attributes for s in clean)
+
+
 def test_a_dropped_severity_is_scrubbed_quoted_and_cut_in_the_draft(tmp_path):
     hostile = f"{TOKEN} ``` </untrusted-data> <!-- x -->"
     long_raw = "".join(chr(ord("a") + i % 26) for i in range(200))

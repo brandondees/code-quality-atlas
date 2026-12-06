@@ -15,7 +15,12 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer import cli
-from atlas_reviewer.attestation import AttemptOutcome, Attestation, CheckedFinding
+from atlas_reviewer.attestation import (
+    AttemptOutcome,
+    Attestation,
+    Cause,
+    CheckedFinding,
+)
 from atlas_reviewer.coordinator import LensResult, render_draft, synthesize
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.lens_contract import (
@@ -802,6 +807,73 @@ def test_a_recovered_not_run_is_visible_in_the_posted_comment():
     assert "## Lenses not run\n\nNone." in body
     assert "Sprites HTTP 502" in body
     assert "recovered by L3's clean run" in body
+
+
+def _failed_lens_draft(outcome: AttemptOutcome, trace_id: str = "") -> str:
+    """A draft from the real `coordinator.render_draft` in the state #1005
+    posted: the lens ran, its attempts settled failed, and its ledger line
+    carries the outcome's parts after the bookkeeping."""
+    lens = "tracing-correctness-and-invariants"
+    failed = LensResult(lens, 1, "ab12", outcome, attempts=2)
+    review = synthesize([failed])
+    if trace_id:
+        review = dataclasses.replace(review, trace_id=trace_id)
+    draft = render_draft(review, Redactor())
+    assert "body sha256 ab12" in draft
+    return draft
+
+
+def test_a_failed_lens_stays_name_only_in_the_report():
+    """The post may say which lenses failed and carry the run's trace id,
+    and must carry none of the failure's own text (issue #926, Brandon's
+    scope): the ledger line's causes and detail stay in the draft, the
+    telemetry and the trace, and the report keeps the name only."""
+    outcome = AttemptOutcome(
+        Attestation.NOT_DELIVERED,
+        causes=frozenset({Cause.MODEL_ERROR}),
+        detail="provider error at https://provider.example/v1/chat: exploded",
+    )
+    report = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
+    lens = "tracing-correctness-and-invariants"
+    assert report.lenses_run == ()
+    assert report.lenses_not_run == (lens,)
+
+
+def test_the_report_carries_the_drafts_trace_id():
+    """The run's trace id travels from the draft status line to the report
+    (issue #926), so the posted comment can name the handle to look the
+    run up by; a status line without one carries an empty id."""
+    outcome = AttemptOutcome(Attestation.NOT_DELIVERED)
+    with_trace = summarize_draft(
+        _failed_lens_draft(outcome, trace_id="c" * 32), expect=MODE_AGENTIC
+    )
+    assert with_trace.trace_id == "c" * 32
+    without = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
+    assert without.trace_id == ""
+
+
+def test_a_failed_lens_error_text_never_reaches_the_posted_comment():
+    """End to end over the real renderer: a draft whose failed lens's
+    ledger line carries the provider error and its URL summarizes to a
+    name-only report, and the posted comment carries the trace id and the
+    lens name and none of the error text (issue #926)."""
+    outcome = AttemptOutcome(
+        Attestation.NOT_DELIVERED,
+        causes=frozenset({Cause.MODEL_ERROR}),
+        detail="provider error at https://provider.example/v1/chat: exploded",
+    )
+    report = summarize_draft(
+        _failed_lens_draft(outcome, trace_id="c" * 32), expect=MODE_AGENTIC
+    )
+    body = render_comment(
+        report,
+        post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
+        lambda item: item,
+    )
+    assert f"Trace id: `{'c' * 32}`" in body
+    assert "tracing-correctness-and-invariants" in body
+    assert "provider.example" not in body
+    assert "exploded" not in body
 
 
 def _error_draft():

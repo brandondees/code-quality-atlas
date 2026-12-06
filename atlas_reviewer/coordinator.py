@@ -1632,7 +1632,19 @@ def _traced_lens(
             )
             if label:
                 lens_span.set("atlas.limit_stop", label)
+            if ran.result.state is LensState.FAILED:
+                lens_span.set("atlas.lens.failure", _failure_reason(ran.result))
         return ran
+
+
+def _failure_reason(result: LensResult) -> str:
+    """The failed lens's own why, as the ledger line renders it: the
+    attestation's causes and the quoted detail. Trace-span text only
+    (issue #926) -- the posted comment names the failed lens and the run's
+    trace id, and carries none of this; the span's scrub applies."""
+    outcome = result.outcome
+    assert outcome is not None
+    return "; ".join(retry_reasons(outcome))
 
 
 def _not_run(
@@ -2027,11 +2039,33 @@ def _review_one(
         scope=scope,
         reprovision_note=reprovision_note,
     )
+    _record_lens_failure(telemetry, scrub, lens, result)
     secrets = list(session.secrets)
     flagged = tuple(diff_secrets.values) + tuple(session.flagged())
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
+
+
+def _record_lens_failure(
+    telemetry: Telemetry | None,
+    scrub: Callable[[str], str],
+    lens: str,
+    result: LensResult,
+) -> None:
+    """One telemetry event per failed lens (issue #926): the lens and the
+    causes-and-detail text the draft's own ledger line renders, so a
+    review whose lenses all failed is diagnosable from the events file
+    alone, without reading the draft. A never-attempted lens is a NOT RUN,
+    not a failure, and records nothing here."""
+    if telemetry is None or result.state is not LensState.FAILED:
+        return
+    why = (
+        "; ".join(retry_reasons(result.outcome))
+        if result.outcome is not None
+        else result.reason
+    )
+    telemetry.record("lens", "failed", {"lens": lens, "why": scrub(why)})
 
 
 def _provisioned_report(
