@@ -765,13 +765,15 @@ def test_an_incomplete_coverage_with_no_unread_file_names_no_cause():
     )
 
 
-def _recovered_draft():
+def _recovered_draft(reason: str = "Sprites HTTP 502 for POST") -> str:
     """A draft from the real `coordinator.render_draft` in #692's state:
     one lens whose first entry is NOT RUN and whose later clean run
     supersedes it, so coverage is complete and the failure is a recovered
-    note on the earlier entry's line."""
+    note on the earlier entry's line. The reason is the superseded run's
+    own text -- provider error text with its URL, the shape #926 forbids
+    in a post."""
     lens = "tracing-correctness-and-invariants"
-    lost = LensResult(lens, 2, None, None, reason="Sprites HTTP 502 for POST")
+    lost = LensResult(lens, 2, None, None, reason=reason)
     rerun = LensResult(
         lens, 3, None, AttemptOutcome(Attestation.ATTESTED, changed_files=2)
     )
@@ -782,8 +784,8 @@ def _recovered_draft():
 def test_a_recovered_not_run_is_run_in_the_report_with_the_failure_kept():
     """#692: the service report agrees with the draft's coverage. A lens a
     later clean run recovered counts as run -- not as a NOT RUN lens the
-    parity gate would fail -- and the failure survives as the recovered
-    note among the limit stops, never silently dropped."""
+    parity gate would fail -- and the recovery survives among the limit
+    stops by name and the recovered marker, never silently dropped."""
     draft = _recovered_draft()
     assert "recovered by L3's clean run" in draft
     report = summarize_draft(draft, expect=MODE_AGENTIC)
@@ -795,7 +797,23 @@ def test_a_recovered_not_run_is_run_in_the_report_with_the_failure_kept():
     )
     stops = " ".join(report.limit_stops)
     assert "recovered by L3's clean run" in stops
-    assert "Sprites HTTP 502" in stops
+    assert "NOT RUN" in stops
+
+
+def test_a_recovered_lens_error_text_never_reaches_the_limit_stops():
+    """Fix round 1 on #1042: the superseded entry's own text -- here the
+    provider error and its URL -- stays out of the limit stops the post
+    renders. The draft keeps the whole line; the post names the lens and
+    the recovery, and nothing of the failure's own text."""
+    draft = _recovered_draft(
+        reason="provider error at https://provider.example/v1/chat: exploded"
+    )
+    report = summarize_draft(draft, expect=MODE_AGENTIC)
+    assert "provider.example" in draft
+    stops = " ".join(report.limit_stops)
+    assert "recovered by L3's clean run" in stops
+    assert "provider.example" not in stops
+    assert "exploded" not in stops
 
 
 def test_a_recovered_not_run_is_visible_in_the_posted_comment():
@@ -805,8 +823,8 @@ def test_a_recovered_not_run_is_visible_in_the_posted_comment():
         lambda item: item,
     )
     assert "## Lenses not run\n\nNone." in body
-    assert "Sprites HTTP 502" in body
     assert "recovered by L3's clean run" in body
+    assert "Sprites HTTP 502" not in body
 
 
 def _failed_lens_draft(outcome: AttemptOutcome, trace_id: str = "") -> str:
@@ -850,6 +868,25 @@ def test_the_report_carries_the_drafts_trace_id():
     assert with_trace.trace_id == "c" * 32
     without = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
     assert without.trace_id == ""
+
+
+def test_a_trace_id_that_is_not_32_hex_carries_no_line():
+    """Fix round 1 on #1042: the trace id is validated at the boundary --
+    32 hex characters, what the trace itself formats -- and anything else
+    becomes an empty id, so no trace line renders and no unvalidated
+    string reaches the post."""
+    outcome = AttemptOutcome(Attestation.NOT_DELIVERED)
+    forged = summarize_draft(
+        _failed_lens_draft(outcome, trace_id="look at https://evil.example"),
+        expect=MODE_AGENTIC,
+    )
+    assert forged.trace_id == ""
+    body = render_comment(
+        forged,
+        post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
+        lambda item: item,
+    )
+    assert "Trace id" not in body
 
 
 def test_a_failed_lens_error_text_never_reaches_the_posted_comment():

@@ -928,7 +928,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         coverage_complete=_status_flag(status, "coverage_complete"),
         delta_note=_status_flag(status, "delta_note"),
         review_error=_review_error(status),
-        trace_id=raw_trace if isinstance(raw_trace, str) else "",
+        trace_id=_trace_id(raw_trace),
     )
 
 
@@ -1168,7 +1168,7 @@ def _agentic_coverage(
             if state in _AGENTIC_RUN_STATES:
                 run.append(name)
             elif RECOVERED_NOTE_PATTERN.search(rest):
-                notes.append(line)
+                notes.append(_recovered_stop(name, state, rest))
             elif "body sha256" not in rest:
                 quoted = _quoted_strings(rest)
                 not_run.append((name, quoted[0] if quoted else ""))
@@ -1182,6 +1182,33 @@ def _agentic_coverage(
         elif not line.startswith(_AGENTIC_NON_LIMITS):
             notes.append(line)
     return run, not_run, cost, notes
+
+
+def _recovered_stop(name: str, state: str, rest: str) -> str:
+    """A recovered lens's limit-stop note: the lens's name, its superseded
+    state, and the controller's own recovered marker (#692, D76) -- never
+    the superseded entry's quoted reason or detail. Those carry provider
+    error text and URLs, and the post renders the limit stops (issue
+    #926's posting rule: debug detail never reaches GitHub). The full
+    line stays in the draft, on the run's trace and in the telemetry; the
+    note is matched at the line's end, where only a controller-appended
+    note can sit, so a quoted reason carrying the same words cannot
+    forge it."""
+    (note,) = RECOVERED_NOTE_PATTERN.findall(rest)
+    return f"{name}: {state}; {note}"
+
+
+def _trace_id(raw: object) -> str:
+    """The draft status line's trace id, validated at the boundary: a
+    trace id is 32 hex characters -- what `ReviewTrace.trace_id` formats
+    -- and anything else renders no trace line, rather than carrying an
+    unvalidated string into the post."""
+    return (
+        raw if isinstance(raw, str) and _TRACE_ID.fullmatch(raw) else ""
+    )  # fmt: skip
+
+
+_TRACE_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def _agentic_coverage_note(status: Mapping[str, object]) -> str:
