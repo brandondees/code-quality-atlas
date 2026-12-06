@@ -891,6 +891,49 @@ def test_a_ci_fetch_failure_is_an_omission_and_holds_the_review_at_comment(
         assert "could not fetch" in fenced.group(1)
 
 
+def test_skipped_jobs_hold_nothing_back_and_the_review_stays_complete(tmp_path):
+    """A green PR whose CI skipped jobs reviews complete: a skipped job
+    never ran, so GitHub stores no log for it and the fetch could only
+    404 -- the exact "CI evidence" limit stop #918/#919/#1005 posted. It
+    is no longer fetched, so no stop, no REVIEW INCOMPLETE, and the
+    coverage flag the status line carries stays true."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    jobs = json.loads((fixtures / "jobs-5001.json").read_text())
+    jobs["jobs"].append(
+        {
+            "id": 7003,
+            "run_id": 5001,
+            "name": "sweep-plan-pins",
+            "head_sha": HEAD_SHA,
+            "status": "completed",
+            "conclusion": "skipped",
+        }
+    )
+    (fixtures / "jobs-5001.json").write_text(json.dumps(jobs))
+    code, draft, err = _run(
+        tmp_path,
+        "--depth", "review",
+        "--fixtures", str(fixtures),
+        "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+    )  # fmt: skip
+    assert code == cli.EXIT_OK, err
+    assert '"coverage_complete": true' in draft
+    assert "REVIEW INCOMPLETE" not in draft
+    lines = _context_omission_lines(draft)
+    assert not [
+        line for line in lines if "CI evidence" in line or "fetch failed" in line
+    ]
+    assert Recording.first_turns
+    for turn in Recording.first_turns:
+        fenced = _ci_fence(turn)
+        assert fenced is not None
+        block = fenced.group(1)
+        # The skipped job is still evidence -- shown skipped, never missing.
+        assert "sweep-plan-pins" in block
+        assert "could not fetch" not in block
+
+
 def test_an_injected_job_name_stays_fenced(tmp_path):
     """A job name is PR-written text and can carry an instruction; it
     travels inside the review's one fence like every other block, never in

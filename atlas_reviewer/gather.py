@@ -24,11 +24,14 @@ listing uses; a commit usually carries several runs, so the bound counts
 commits, never runs.
 
 Downloads (job logs, artifact ZIPs) happen for every job of every
-ingested run -- the whole branch, failing jobs first, within per-review
-count caps, each under a byte cap -- and for artifacts at the head SHA.
-Anything a cap or a page limit leaves unread is recorded twice: as an
-`Omission` (listed in the draft) and, where it could have held evidence,
-as `Missing` (UNKNOWN, never a pass).
+ingested run that has a log to give -- the whole branch, failing jobs
+first, within per-review count caps, each under a byte cap -- and for
+artifacts at the head SHA. A job GitHub skipped never ran, so it holds
+no log and is never fetched (it spends no cap slot and is no gap); a job
+still running has no log yet and is named "not finished" rather than
+failed. Anything a cap or a page limit leaves unread is recorded twice:
+as an `Omission` (listed in the draft) and, where it could have held
+evidence, as `Missing` (UNKNOWN, never a pass).
 """
 
 from __future__ import annotations
@@ -80,6 +83,11 @@ GITHUB_PR_COMMIT_LIMIT = 250
 _FAILING = frozenset(
     {Conclusion.FAILURE, Conclusion.TIMED_OUT, Conclusion.ACTION_REQUIRED}
 )
+# A skipped job never ran its steps, so GitHub stores no log for it; a job
+# that has not finished has no log yet. Fetching either could only 404, and
+# neither 404 is lost evidence (issue #926): the skipped job is no gap at
+# all, and the running one is "not finished", not a fetch failure.
+_NO_LOG = frozenset({Conclusion.SKIPPED, Conclusion.PENDING})
 
 
 @dataclass(frozen=True)
@@ -447,8 +455,22 @@ def _job_links(run: WorkflowRun, jobs: tuple[Job, ...]) -> list[Link]:
 
 def _gather_job_logs(ctx: _Ctx, jobs: list[Job]) -> None:
     ordered = sorted(jobs, key=lambda j: j.item.conclusion not in _FAILING)
+    pending = [j for j in ordered if j.item.conclusion is Conclusion.PENDING]
+    skipped = [j for j in ordered if j.item.conclusion is Conclusion.SKIPPED]
+    for job in pending:
+        ctx.out.omit(
+            f"log of job:{job.job_id}",
+            "not finished yet",
+            "the job has not finished running, so GitHub holds no log for it yet",
+        )
+    if skipped:
+        ctx.out.notes.append(
+            f"{len(skipped)} skipped job(s) ran no steps: GitHub stores no log "
+            "for a skipped job, so none was fetched and none is missing."
+        )
+    fetchable = [j for j in ordered if j.item.conclusion not in _NO_LOG]
     taken = _capped(
-        ctx, "job logs", ordered, ctx.left.job_logs, ctx.config.max_job_logs, _log_key
+        ctx, "job logs", fetchable, ctx.left.job_logs, ctx.config.max_job_logs, _log_key
     )
     ctx.left.job_logs -= len(taken)
     for job in taken:
