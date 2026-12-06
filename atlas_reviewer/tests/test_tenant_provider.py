@@ -324,6 +324,36 @@ def test_an_auth_error_names_itself_and_never_the_key():
         provider.complete(PROMPT)
     assert "auth error (HTTP 401" in str(exc.value)
     assert CREDENTIALS.key not in str(exc.value)
+    # The endpoint's own words about the failure ride as the bounded
+    # excerpt (fix round 1 on #1044), raw here, scrubbed wherever the
+    # internal surfaces render it.
+    assert exc.value.body_excerpt == '{"error": "bad key"}'
+
+
+def test_an_error_bodys_excerpt_rides_on_a_tenant_failure():
+    """Fix round 1 on #1044: a non-200 no longer throws the body away --
+    the raised error carries the same bounded excerpt the OpenRouter path
+    attaches, so a tenant endpoint failure is diagnosable from the
+    internal record. The message stays controller text; the excerpt is
+    raw here and scrubbed wherever it renders, and the posted comment
+    renders no lens failure text at all."""
+    provider, _transport = _provider([(500, b'{"error": "upstream\n  exploded"}')])
+    provider.preflight()
+    with pytest.raises(BoundaryError) as exc:
+        provider.complete(PROMPT)
+    assert exc.value.body_excerpt == '{"error": "upstream exploded"}'
+    assert "upstream" not in str(exc.value)
+
+
+def test_a_tenant_retryable_failure_keeps_the_excerpt_through_its_reraise():
+    provider, _transport = _provider(
+        [(503, b'{"error": "overloaded"}')], limits=CallLimits(max_calls=1)
+    )
+    provider.preflight()
+    with pytest.raises(BoundaryError) as exc:
+        provider.complete(PROMPT)
+    assert exc.value.body_excerpt == '{"error": "overloaded"}'
+    assert "overloaded" not in str(exc.value)
 
 
 def test_a_refused_key_classifies_as_a_review_error():

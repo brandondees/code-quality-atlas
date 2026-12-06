@@ -1008,16 +1008,31 @@ def test_a_key_refusals_body_rides_as_the_excerpt_too():
 
 
 def test_the_excerpt_is_bounded_and_absent_without_a_body():
-    from atlas_reviewer.openrouter import _ERROR_BODY_CHARS, key_refusal_or_boundary
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import ERROR_BODY_CHARS
 
     long = key_refusal_or_boundary(
         500, "OpenRouter HTTP 500 for https://x", body=b"x" * 1000
     )
-    assert len(long.body_excerpt) == _ERROR_BODY_CHARS
+    assert len(long.body_excerpt) == ERROR_BODY_CHARS
     no_body = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x")
     assert no_body.body_excerpt == ""
     blank = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=b"")
     assert blank.body_excerpt == ""
+
+
+def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
+    """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
+    to discard the body outright -- `_attempts` re-raises the last error
+    the retries earned, and that error now carries the excerpt the
+    response's body earned. The message stays controller text."""
+    fake = OpenRouterFake(
+        reply(b'{"error": {"message": "overloaded\n  upstream"}}', status=503)
+    )
+    with pytest.raises(BoundaryError) as caught:
+        provider(fake, max_calls=1).complete(SMALL)
+    assert caught.value.body_excerpt == '{"error": {"message": "overloaded upstream"}}'
+    assert "overloaded" not in str(caught.value)
 
 
 def test_a_403_is_a_plain_per_call_error_and_never_a_key_refusal():

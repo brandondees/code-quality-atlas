@@ -61,6 +61,47 @@ class BoundaryError(RuntimeError):
     the caller's status-based read in charge."""
 
 
+ERROR_BODY_CHARS = 200
+"""The bound on an error response's body excerpt: enough to name the
+failure, never a transcript."""
+
+BODY_DETAIL_MARKER = " (body: "
+"""The separator a failure detail writes before the error's body excerpt
+(`lens_loop._failure_detail`). The controller part of a detail -- the
+message, status and safe URL -- never contains it, so any check that
+must not read provider text cuts here."""
+
+
+def body_excerpt(body: bytes | None) -> str:
+    """The error response's first characters, whitespace-flattened and
+    bounded, for the trace span and the internal failure details (issue
+    #926). Empty when the failure carried no body. The text is
+    provider-written and kept raw here: every surface that renders it
+    scrubs it first, and the posted comment renders no lens failure text
+    at all."""
+    if not body:
+        return ""
+    return " ".join(body.decode("utf-8", errors="replace").split())[:ERROR_BODY_CHARS]
+
+
+def with_body_excerpt(error: BoundaryError, excerpt: str) -> BoundaryError:
+    """Attach the response body's excerpt to the error it caused."""
+    error.body_excerpt = excerpt
+    return error
+
+
+def controller_detail(detail: str) -> str:
+    """The detail's controller part: a failure detail carries the
+    error's message first and the body excerpt after `BODY_DETAIL_MARKER`,
+    and any check that must not read provider text -- a limit-stop
+    label, say -- reads only what comes before the marker. A body whose
+    own text carries the marker only moves the cut earlier, never feeds
+    provider text past it; a detail with no marker is all controller
+    text and returns whole."""
+    cut = detail.find(BODY_DETAIL_MARKER)
+    return detail if cut < 0 else detail[:cut]
+
+
 class KeyRefusedError(BoundaryError):
     """The model endpoint refused the key: credit exhausted (HTTP 402) or
     the authentication refusal (401). A 403 is deliberately not this: a

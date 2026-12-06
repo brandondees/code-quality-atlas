@@ -178,6 +178,8 @@ from atlas_reviewer.ports import (
     Json,
     KeyRefusedError,
     ResponseTooLargeError,
+    body_excerpt,
+    with_body_excerpt,
 )
 from atlas_reviewer.pricing import (
     KeyStatus,
@@ -274,34 +276,15 @@ def key_refusal_or_boundary(
     excerpt on `body_excerpt` (issue #926): the trace span and the
     internal failure details render it (scrubbed); the posted comment
     never carries lens failure text at all."""
-    excerpt = _body_excerpt(body)
+    excerpt = body_excerpt(body)
     if byok and status == 400 and credit_balance_too_low(body):
-        return _with_excerpt(
+        return with_body_excerpt(
             KeyRefusedError(message, review_error=KEY_OUT_OF_CREDIT), excerpt
         )
     cause = KEY_REFUSAL_CAUSES.get(status)
     if cause is None:
-        return _with_excerpt(BoundaryError(message), excerpt)
-    return _with_excerpt(KeyRefusedError(message, review_error=cause), excerpt)
-
-
-_ERROR_BODY_CHARS = 200
-
-
-def _body_excerpt(body: bytes | None) -> str:
-    """The error response's first characters, whitespace-flattened, for
-    the trace span and the internal failure details (issue #926). Empty
-    when the failure carried no body. The text is provider-written and
-    kept raw here: every surface that renders it scrubs it first, and the
-    posted comment renders no lens failure text at all."""
-    if not body:
-        return ""
-    return " ".join(body.decode("utf-8", errors="replace").split())[:_ERROR_BODY_CHARS]
-
-
-def _with_excerpt(error: BoundaryError, excerpt: str) -> BoundaryError:
-    error.body_excerpt = excerpt
-    return error
+        return with_body_excerpt(BoundaryError(message), excerpt)
+    return with_body_excerpt(KeyRefusedError(message, review_error=cause), excerpt)
 
 
 @dataclass(frozen=True)
@@ -1154,10 +1137,11 @@ class OpenRouterProvider:
             return exc, None
         if resp.status in RETRYABLE:
             ReviewBudget.release(record, f"HTTP {resp.status} (retryable)")
-            return (
+            retry = with_body_excerpt(
                 BoundaryError(f"OpenRouter HTTP {resp.status} for {safe_url(url)}"),
-                resp.header("Retry-After"),
+                body_excerpt(resp.body),
             )
+            return retry, resp.header("Retry-After")
         if resp.status != 200:
             ReviewBudget.release(record, f"HTTP {resp.status}")
             raise key_refusal_or_boundary(

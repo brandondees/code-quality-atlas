@@ -82,6 +82,8 @@ from atlas_reviewer.ports import (
     ResponseTooLargeError,
     TransportError,
     TransportTimeoutError,
+    body_excerpt,
+    with_body_excerpt,
 )
 from atlas_reviewer.pricing import (
     ModelTerms,
@@ -672,34 +674,49 @@ def _response(
     the operator's accounting (D81 §4)."""
     if resp.status in REDIRECT_STATUSES:
         ReviewBudget.release(record, f"HTTP {resp.status} (redirect refused)")
-        raise BoundaryError(
-            f"the tenant endpoint redirected (HTTP {resp.status} for "
-            f"{safe_url(url)}); redirects are refused"
+        raise with_body_excerpt(
+            BoundaryError(
+                f"the tenant endpoint redirected (HTTP {resp.status} for "
+                f"{safe_url(url)}); redirects are refused"
+            ),
+            body_excerpt(resp.body),
         )
     if resp.status in AUTH_STATUSES:
         ReviewBudget.release(record, f"HTTP {resp.status} (auth error)")
-        raise KeyRefusedError(
-            f"the tenant endpoint refused the key: auth error (HTTP {resp.status} "
-            f"for {safe_url(url)})",
-            review_error=KEY_AUTH_REFUSED,
+        raise with_body_excerpt(
+            KeyRefusedError(
+                f"the tenant endpoint refused the key: auth error (HTTP {resp.status} "
+                f"for {safe_url(url)})",
+                review_error=KEY_AUTH_REFUSED,
+            ),
+            body_excerpt(resp.body),
         )
     if resp.status in QUOTA_STATUSES:
         ReviewBudget.release(record, f"HTTP {resp.status} (quota error)")
-        raise KeyRefusedError(
-            f"the tenant endpoint refused the call: quota error (HTTP {resp.status} "
-            f"for {safe_url(url)})",
-            review_error=KEY_OUT_OF_CREDIT,
+        raise with_body_excerpt(
+            KeyRefusedError(
+                f"the tenant endpoint refused the call: quota error (HTTP {resp.status} "
+                f"for {safe_url(url)})",
+                review_error=KEY_OUT_OF_CREDIT,
+            ),
+            body_excerpt(resp.body),
         )
     if resp.status in RETRYABLE:
         ReviewBudget.release(record, f"HTTP {resp.status} (retryable)")
         return (
-            BoundaryError(f"the tenant endpoint returned HTTP {resp.status}"),
+            with_body_excerpt(
+                BoundaryError(f"the tenant endpoint returned HTTP {resp.status}"),
+                body_excerpt(resp.body),
+            ),
             resp.header("Retry-After"),
         )
     if resp.status != 200:
         ReviewBudget.release(record, f"HTTP {resp.status}")
-        raise BoundaryError(
-            f"the tenant endpoint failed: HTTP {resp.status} for {safe_url(url)}"
+        raise with_body_excerpt(
+            BoundaryError(
+                f"the tenant endpoint failed: HTTP {resp.status} for {safe_url(url)}"
+            ),
+            body_excerpt(resp.body),
         )
     try:
         data = _json_object(resp.body)

@@ -446,6 +446,44 @@ def test_an_error_bodys_excerpt_is_scrubbed_wherever_it_renders(tmp_path):
     assert any("a model call failed" in str(e.fields["why"]) for e in events)
 
 
+def test_a_bodys_limit_wording_never_marks_the_lens_span(tmp_path):
+    """Fix round 1 on #1044: the limit label's substring fallback reads
+    the detail's controller part only -- the body excerpt is provider
+    text and can name a limit the call never hit. The lens span still
+    carries its state and failure reason, and the completion span still
+    carries the excerpt; no atlas.limit_stop appears anywhere."""
+    from atlas_reviewer.tracing import memory_trace
+
+    message = "OpenRouter HTTP 400 for https://openrouter.ai/api/v1/chat/completions"
+    excerpt = '{"error": "the output-token limit stopped this request"}'
+
+    class _LimitWorded(ScriptedLensModel):
+        def turn(self, request):
+            exc = BoundaryError(message)
+            exc.body_excerpt = excerpt
+            raise exc
+
+    trace, exporter = memory_trace(lambda text: text)
+    try:
+        result, _sprites = _lenses(
+            tmp_path,
+            [LENS],
+            _LimitWorded([]),
+            trace=trace,
+        )
+    finally:
+        trace.shutdown()
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert "atlas.limit_stop" not in spans["lens"].attributes
+    assert "atlas.limit_stop" not in spans["completion"].attributes
+    assert spans["completion"].attributes["atlas.error_body"] == excerpt
+    failed = [r for r in result.lenses if r.state is LensState.FAILED]
+    assert failed
+    # The excerpt does reach the internal detail -- that is the hole this
+    # closes: the label check reads the controller part alone.
+    assert "output-token limit" in failed[-1].outcome.detail
+
+
 def test_a_dropped_severity_is_scrubbed_quoted_and_cut_in_the_draft(tmp_path):
     hostile = f"{TOKEN} ``` </untrusted-data> <!-- x -->"
     long_raw = "".join(chr(ord("a") + i % 26) for i in range(200))

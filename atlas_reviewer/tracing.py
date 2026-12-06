@@ -69,6 +69,7 @@ from atlas_reviewer.lens_loop import (
     TurnRequest,
     UserText,
 )
+from atlas_reviewer.ports import controller_detail
 from atlas_reviewer.redact import redact
 
 ENDPOINT = "ATLAS_OTEL_ENDPOINT"
@@ -599,16 +600,20 @@ def _caught(note: _Note, caught: Exception | None) -> None:
     if caught is None:
         return
     text = str(caught)
-    if "output-token limit" in text:
-        note.set("atlas.limit_stop", "output-token limit")
-    elif "prompt bound" in text:
-        note.set("atlas.limit_stop", "prompt bound")
     excerpt = getattr(caught, "body_excerpt", "")
     if isinstance(excerpt, str) and excerpt:
         # The error response's own words about the failure (issue #926),
         # scrubbed by `set` like every span value: debug detail lives on
         # the trace, never in the posted comment.
         note.set("atlas.error_body", excerpt)
+        # The limit fallbacks below read controller text only: cut the
+        # body excerpt off, so provider wording that names a limit can
+        # never mark the span as one.
+        text = controller_detail(text)
+    if "output-token limit" in text:
+        note.set("atlas.limit_stop", "output-token limit")
+    elif "prompt bound" in text:
+        note.set("atlas.limit_stop", "prompt bound")
     note.error(text)
 
 

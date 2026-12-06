@@ -413,6 +413,31 @@ def test_a_length_stop_is_named_on_the_model_span():
     assert attrs["llm.model_name"] == "scripted"
 
 
+def test_a_bodys_limit_wording_never_marks_the_span_as_a_limit_stop():
+    """Fix round 1 on #1044: the body excerpt is provider text, and a
+    provider can write "output-token limit" or "prompt bound" about
+    anything. The error's message is the controller text the limit
+    fallback reads, and the excerpt rides beside it after the ports
+    marker -- so a folded message whose tail is the excerpt marks
+    nothing, while the excerpt itself still reaches the span."""
+    error = BoundaryError("provider refused (body: upstream says output-token limit)")
+    error.body_excerpt = "upstream says output-token limit"
+    trace, exporter = memory_trace(scrub)
+    try:
+        with (
+            trace.lens(LENS),
+            pytest.raises(BoundaryError, match="provider refused"),
+        ):
+            trace.wrap_model(_Model(error)).turn(TurnRequest("prompt", (), ()))
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert "atlas.limit_stop" not in attrs
+    assert attrs["atlas.error_body"] == "upstream says output-token limit"
+
+
 def test_a_tool_error_is_recorded_without_the_result_body():
     trace, exporter = memory_trace(scrub, bodies=True)
     result = BridgeResult(

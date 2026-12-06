@@ -194,6 +194,7 @@ from atlas_reviewer.lenses import BUNDLE_ROOT
 from atlas_reviewer.limit_stop import SETTINGS, LimitHit, LimitRefused, hit
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import (
+    BODY_DETAIL_MARKER,
     BoundaryError,
     ByokRefusedError,
     Clock,
@@ -2056,12 +2057,13 @@ class _TimeoutRetry:
 def _failure_detail(exc: BoundaryError) -> str:
     """A failed model call's detail, as the attempt records it: the
     error's message and, when the adapter attached one, the response
-    body's short excerpt (issue #926). Internal detail only -- the draft
+    body's short excerpt after the ports marker -- the split
+    `controller_detail` reads back. Internal detail only -- the draft
     quotes it scrubbed, the trace span carries it scrubbed, and the
     posted comment renders no lens failure text at all."""
     if not exc.body_excerpt:
         return str(exc)
-    return f"{exc} (body: {exc.body_excerpt})"
+    return f"{exc}{BODY_DETAIL_MARKER}{exc.body_excerpt})"
 
 
 def _place_call(
