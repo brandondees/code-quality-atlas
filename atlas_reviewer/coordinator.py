@@ -283,6 +283,15 @@ HALTED_REASON = (
 )
 LATE_REASON = "not started: the review deadline had passed"
 NO_BODY_REASON = "no lens body in the bundle"
+SANDBOX_REFUSED_REASON = "not started: the sandbox could not be created"
+"""The fixed reason a refused runner create renders (issue #926): the
+refusal's own text -- exception message and Sprites API URL -- is debug
+detail, kept on the trace and the telemetry; the draft and the post
+render this."""
+NO_ATTEMPT_REASON = "no attempt was recorded"
+"""The fixed reason a lens whose runner left no attempt renders (issue
+#926): the runner's own note -- its error text -- stays on the Runner
+line, the trace and the telemetry; the draft and the post render this."""
 
 # ----------------------------------------------------------------- results
 
@@ -1312,10 +1321,15 @@ def _review_lenses(
             # problem (#690): the review keeps every other lens's result,
             # and this one is NOT RUN with why, so the draft cannot approve.
             # A refusal of the re-provision's own create carries the
-            # re-provision note, so the draft still names it.
+            # re-provision note, so the draft still names it. The refusal's
+            # own text is debug detail (issue #926): the fixed reason is
+            # what the draft and the post render, and the trace and the
+            # telemetry keep the refusal itself.
             return _not_run(
-                trace, lens, index, assigned, str(exc), spend,
+                trace, lens, index, assigned, SANDBOX_REFUSED_REASON, spend,
                 reprovision_note=getattr(exc, "reprovision_note", ""),
+                telemetry=telemetry,
+                recorded=str(exc),
             )  # fmt: skip
         except BaseException:
             spend.halt()
@@ -1625,6 +1639,12 @@ def _traced_lens(
     with trace.lens(lens) as lens_span:
         ran = _review_one(event, lens, *args, trace=trace, **kwargs)
         lens_span.set("atlas.lens.state", ran.result.state.value)
+        runner_note = ran.report.note if ran.report is not None else ""
+        if ran.result.state is LensState.NOT_RUN and runner_note:
+            # The runner's own note is the diagnostic the fixed NOT RUN
+            # reason no longer carries (issue #926): the trace keeps it,
+            # the draft's Runner line keeps it, the post renders neither.
+            lens_span.set("atlas.lens.runner_note", runner_note)
         if ran.result.outcome is not None:
             label = limit_label(
                 [cause.value for cause in ran.result.outcome.causes],
@@ -1663,9 +1683,15 @@ def _not_run(
     reason: str,
     spend: Spend,
     reprovision_note: str = "",
+    telemetry: Telemetry | None = None,
+    recorded: str = "",
 ) -> _LensRun:
     """A lens that was never started still gets a span, so a trace shows
-    why a picked lens has no model calls."""
+    why a picked lens has no model calls. `recorded` is the failure's own
+    text -- an exception message with its endpoint URL -- when `reason` is
+    its fixed controller mapping: the trace and the telemetry keep it
+    (issue #926's rule), and the draft and the post render only the fixed
+    reason."""
     with trace.lens(lens) as lens_span:
         result = LensResult(
             lens, index, None, None, reason=reason, scope=assigned,
@@ -1673,6 +1699,10 @@ def _not_run(
         )  # fmt: skip
         lens_span.set("atlas.lens.state", result.state.value)
         lens_span.set("atlas.lens.reason", reason)
+        if recorded:
+            lens_span.set("atlas.lens.refusal", recorded)
+        if recorded and telemetry is not None:
+            telemetry.record("lens", "not run", {"lens": lens, "why": recorded})
         return _LensRun(result, [], None, spend, ())
 
 
@@ -1929,7 +1959,7 @@ def _review_one(
         event.repo, event.pr_number, event.head_sha, ledger_lens, body_digest(body)
     )
     if isinstance(next_step(ledger.attempts(key), resolved.retries), Settled):
-        settled = _result(key, ledger.attempts(key), resolved, "", index)
+        settled = _result(key, ledger.attempts(key), resolved, index)
         run = _LensRun(
             replace(settled, lens=lens, scope=scope),
             [],
@@ -2042,12 +2072,13 @@ def _review_one(
         lens=lens,
     )
     result = replace(
-        _result(key, ledger.attempts(key), resolved, scrub(report.note), index),
+        _result(key, ledger.attempts(key), resolved, index),
         lens=lens,
         scope=scope,
         reprovision_note=reprovision_note,
     )
     _record_lens_failure(telemetry, scrub, lens, result)
+    _record_not_run(telemetry, scrub, lens, result, report.note)
     secrets = list(session.secrets)
     flagged = tuple(diff_secrets.values) + tuple(session.flagged())
     return _LensRun(
@@ -2070,6 +2101,25 @@ def _record_lens_failure(
         return
     why = scrub(_failure_reason(result))
     telemetry.record("lens", "failed", {"lens": lens, "why": why})
+
+
+def _record_not_run(
+    telemetry: Telemetry | None,
+    scrub: Callable[[str], str],
+    lens: str,
+    result: LensResult,
+    runner_note: str,
+) -> None:
+    """One telemetry event per never-attempted lens whose runner left a
+    note (issue #926): the runner's own text -- the diagnostic the fixed
+    NOT RUN reason no longer carries -- stays on the trace, the telemetry
+    and the draft's Runner line, never in the posted comment. A lens with
+    no runner note records nothing here."""
+    if telemetry is None or result.state is not LensState.NOT_RUN:
+        return
+    if not runner_note:
+        return
+    telemetry.record("lens", "not run", {"lens": lens, "why": scrub(runner_note)})
 
 
 def _provisioned_report(
@@ -3849,14 +3899,15 @@ def _result(
     key: LensKey,
     attempts: tuple[Attempt, ...],
     limits: Limits,
-    runner_note: str,
     index: int = 1,
 ) -> LensResult:
     if not attempts:
+        # The runner's own note -- its error text -- is debug detail (issue
+        # #926): it stays on the Runner line, the trace and the telemetry,
+        # and the reason renders fixed.
         return LensResult(
-            key.lens, index, key.body_sha256, None,
-            reason=f"no attempt was recorded: {runner_note or 'the runner did not start'}",
-        )  # fmt: skip
+            key.lens, index, key.body_sha256, None, reason=NO_ATTEMPT_REASON
+        )
     step = next_step(attempts, limits.retries)
     if isinstance(step, Settled):
         return LensResult(
