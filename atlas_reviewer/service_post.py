@@ -509,6 +509,7 @@ def render_comment(
             (
                 _ERROR_HEAD,
                 f"Cause: {scrub(report.review_error)}.",
+                *_trace_line(report, scrub),
                 error_marker_for(key),
             )
         )

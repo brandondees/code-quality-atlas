@@ -1639,12 +1639,20 @@ def _traced_lens(
 
 def _failure_reason(result: LensResult) -> str:
     """The failed lens's own why, as the ledger line renders it: the
-    attestation's causes and the quoted detail. Trace-span text only
-    (issue #926) -- the posted comment names the failed lens and the run's
-    trace id, and carries none of this; the span's scrub applies."""
+    attestation's causes and the outcome's detail. `retry_reasons` stays
+    controller text only, so this formatter adds the detail a model or
+    transport error records beside its cause label -- the text the ledger
+    line renders as its detail part, so the span and the event match the
+    line instead of carrying labels alone. An UNPARSED reply's detail is
+    already among the reasons, and is not added twice. Trace-span text
+    only (issue #926) -- the posted comment names the failed lens and the
+    run's trace id, and carries none of this; the span's scrub applies."""
     outcome = result.outcome
     assert outcome is not None
-    return "; ".join(retry_reasons(outcome))
+    reasons = [*retry_reasons(outcome)]
+    if outcome.detail and Cause.UNPARSED not in outcome.causes:
+        reasons.append(outcome.detail)
+    return "; ".join(reasons)
 
 
 def _not_run(
@@ -2060,12 +2068,8 @@ def _record_lens_failure(
     not a failure, and records nothing here."""
     if telemetry is None or result.state is not LensState.FAILED:
         return
-    why = (
-        "; ".join(retry_reasons(result.outcome))
-        if result.outcome is not None
-        else result.reason
-    )
-    telemetry.record("lens", "failed", {"lens": lens, "why": scrub(why)})
+    why = scrub(_failure_reason(result))
+    telemetry.record("lens", "failed", {"lens": lens, "why": why})
 
 
 def _provisioned_report(

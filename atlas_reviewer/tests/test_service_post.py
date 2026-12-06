@@ -926,6 +926,45 @@ def test_the_post_carries_the_trace_id_and_no_error_text(tmp_path):
     assert "tracing-correctness-and-invariants" in body
 
 
+def test_the_error_post_carries_the_trace_id_too(tmp_path):
+    """Review round 1 on #1042: a halted review's error post keeps its
+    fixed shape -- the banner, the fixed cause, the idempotency marker,
+    no findings and no coverage claim -- and still names the run's trace
+    id when the draft's status line carried one: the halt is exactly when
+    the handle matters. An empty trace id still produces no line."""
+    report = ReviewReport(
+        (),
+        (),
+        "note",
+        (),
+        (),
+        (),
+        "COMMENT",
+        review_error="model key refused",
+        trace_id="c" * 32,
+    )
+    poster, github = _poster(tmp_path / "traced")
+    poster.post(EVENT, report)
+    body = _posted_body(github)["body"]
+    assert f"Trace id: `{'c' * 32}`" in body
+    assert "model key refused" in body
+    assert "## Findings" not in body
+
+    untraced = ReviewReport(
+        (),
+        (),
+        "note",
+        (),
+        (),
+        (),
+        "COMMENT",
+        review_error="model key refused",
+    )
+    poster, github = _poster(tmp_path / "untraced")
+    poster.post(EVENT, untraced)
+    assert "Trace id" not in _posted_body(github)["body"]
+
+
 def test_a_post_without_a_trace_id_carries_no_trace_line(tmp_path):
     """A review that ran untraced posts no trace line: the placeholder
     would be a lie about a handle that does not exist."""
