@@ -269,13 +269,39 @@ def key_refusal_or_boundary(
     refusal (D94). A 403 is a per-call boundary error, not a key refusal.
     Any other status, including that 400 on the pilot key, stays the
     plain boundary error it was. The message is controller text -- a
-    status and a safe URL, never a response body and never key material."""
+    status and a safe URL, never a response body and never key material.
+    The body's own words about the failure ride separately, as a short
+    excerpt on `body_excerpt` (issue #926): the trace span and the
+    internal failure details render it (scrubbed); the posted comment
+    never carries lens failure text at all."""
+    excerpt = _body_excerpt(body)
     if byok and status == 400 and credit_balance_too_low(body):
-        return KeyRefusedError(message, review_error=KEY_OUT_OF_CREDIT)
+        return _with_excerpt(
+            KeyRefusedError(message, review_error=KEY_OUT_OF_CREDIT), excerpt
+        )
     cause = KEY_REFUSAL_CAUSES.get(status)
     if cause is None:
-        return BoundaryError(message)
-    return KeyRefusedError(message, review_error=cause)
+        return _with_excerpt(BoundaryError(message), excerpt)
+    return _with_excerpt(KeyRefusedError(message, review_error=cause), excerpt)
+
+
+_ERROR_BODY_CHARS = 200
+
+
+def _body_excerpt(body: bytes | None) -> str:
+    """The error response's first characters, whitespace-flattened, for
+    the trace span and the internal failure details (issue #926). Empty
+    when the failure carried no body. The text is provider-written and
+    kept raw here: every surface that renders it scrubs it first, and the
+    posted comment renders no lens failure text at all."""
+    if not body:
+        return ""
+    return " ".join(body.decode("utf-8", errors="replace").split())[:_ERROR_BODY_CHARS]
+
+
+def _with_excerpt(error: BoundaryError, excerpt: str) -> BoundaryError:
+    error.body_excerpt = excerpt
+    return error
 
 
 @dataclass(frozen=True)

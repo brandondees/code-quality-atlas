@@ -43,6 +43,14 @@ class BoundaryError(RuntimeError):
     """The request id the failed response's headers named, when it sent
     one -- the handle a provider's own logs are searched by."""
 
+    body_excerpt: str = ""
+    """A short excerpt of the error response's body, attached by the
+    adapter that holds one (issue #926): the provider's own words about
+    the failure, for the trace span and the internal failure details.
+    Raw text -- every surface that renders it scrubs it first, and the
+    posted comment renders no lens failure text at all. Empty when the
+    failure has no response body to excerpt."""
+
     retryable: bool | None = None
     """The `retryable` field the error body itself carried (the Sprites
     MessageError schema: whether retrying the same request may succeed),

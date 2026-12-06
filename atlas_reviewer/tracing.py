@@ -603,6 +603,12 @@ def _caught(note: _Note, caught: Exception | None) -> None:
         note.set("atlas.limit_stop", "output-token limit")
     elif "prompt bound" in text:
         note.set("atlas.limit_stop", "prompt bound")
+    excerpt = getattr(caught, "body_excerpt", "")
+    if isinstance(excerpt, str) and excerpt:
+        # The error response's own words about the failure (issue #926),
+        # scrubbed by `set` like every span value: debug detail lives on
+        # the trace, never in the posted comment.
+        note.set("atlas.error_body", excerpt)
     note.error(text)
 
 

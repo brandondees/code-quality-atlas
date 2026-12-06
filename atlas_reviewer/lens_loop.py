@@ -2053,6 +2053,17 @@ class _TimeoutRetry:
     its own call."""
 
 
+def _failure_detail(exc: BoundaryError) -> str:
+    """A failed model call's detail, as the attempt records it: the
+    error's message and, when the adapter attached one, the response
+    body's short excerpt (issue #926). Internal detail only -- the draft
+    quotes it scrubbed, the trace span carries it scrubbed, and the
+    posted comment renders no lens failure text at all."""
+    if not exc.body_excerpt:
+        return str(exc)
+    return f"{exc} (body: {exc.body_excerpt})"
+
+
 def _place_call(
     request: TurnRequest,
     model: LensModel,
@@ -2123,7 +2134,7 @@ def _place_call(
         # as the error it is, never as an incomplete review.
         spend.fail_and_halt(worst, None, exc.review_error)
         usage(Decimal(0))
-        return p.cut(Cause.MODEL_ERROR, str(exc))
+        return p.cut(Cause.MODEL_ERROR, _failure_detail(exc))
     except ByokRefusedError as exc:
         # The refusal still leaves the loop. The turns and tool calls
         # already completed travel with it, so the ledger records them.
@@ -2181,7 +2192,7 @@ def _place_call(
             # A ZDR or a worst-case pricing refusal is a decision, not a
             # failure: it is not retried (D49).
             return p.cut(Cause.MODEL_REFUSED, str(exc))
-        return f"{exc}{reserved.note}"
+        return f"{_failure_detail(exc)}{reserved.note}"
     spend.settle(worst, reply.cost_usd)
     usage(reply.cost_usd if valid_cost(reply.cost_usd) else worst)
     return reply
