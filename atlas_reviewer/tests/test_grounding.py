@@ -434,7 +434,7 @@ def test_the_coverage_lines_state_the_four_honest_facts():
     lines = grounding_coverage_lines(outcome, {"calc.py", "README.md"})
     assert len(lines) == 4
     assert lines[0].startswith(
-        "Tools run: lint ruff check . exit 0 (ran over the tree) -- each in"
+        "Tools run: lint ruff check . exit 0 (ran over the tree) -- in the"
     )
     assert (
         lines[1] == "Not run: python3 -m pytest tests/ -q (the wall budget was spent)."
@@ -1660,3 +1660,184 @@ def test_a_mixed_selections_non_owner_block_carries_no_degenerate_sentence():
     assert "passed along to every lens selected for this review" not in text
     assert "passed along to the lens nearest it" not in text
     assert "F401 unused import" not in text
+
+
+# ------------------------------------------------------------- CI-backed runs
+
+from atlas_reviewer.domain import (
+    Conclusion,
+    EvidenceItem,
+    Provenance,
+    SourceKey,
+    SourceKind,
+    ToolInfo,
+)
+from atlas_reviewer.redact import redact
+from atlas_reviewer.tests.helpers import HEAD
+
+CI_BACKED_WORKFLOW = {
+    ".github/workflows/ci.yml": (
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  test:\n"
+        b"    steps:\n"
+        b"      - run: python3 -m pytest tests/ -q\n"
+        b"  lint:\n"
+        b"    name: lint gate\n"
+        b"    steps:\n"
+        b"      - run: ruff check .\n"
+    ),
+}
+
+
+def _raw_item(
+    name: str,
+    *,
+    sha: str,
+    kind: SourceKind,
+    conclusion: Conclusion,
+    when: object,
+) -> EvidenceItem:
+    return EvidenceItem(
+        head_sha=sha,
+        provenance=Provenance(SourceKey(kind, name), f"{kind.value}:{name}"),
+        tool=ToolInfo("github-actions", "unreported"),
+        fetched_at=when,  # type: ignore[arg-type]
+        conclusion=conclusion,
+        detail=redact(""),
+    )
+
+
+def test_the_plan_records_the_workflow_and_job_a_command_runs_in():
+    plan = grounding_plan(CI_BACKED_WORKFLOW)
+    by_command = {command.command: command for command in plan.commands}
+    assert by_command["python3 -m pytest tests/ -q"].ci_job == "ci / test"
+    # A job's own `name:` key is the display name GitHub lists the job
+    # under; a job with none is listed under its id.
+    assert by_command["ruff check ."].ci_job == "ci / lint gate"
+
+
+def test_a_workflow_without_a_name_is_listed_under_its_path():
+    workflow = CI_BACKED_WORKFLOW[".github/workflows/ci.yml"].replace(
+        b"name: ci\n", b""
+    )
+    plan = grounding_plan({".github/workflows/ci.yml": workflow})
+    assert all(
+        command.ci_job.split(" / ")[0] == ".github/workflows/ci.yml"
+        for command in plan.commands
+    )
+
+
+def test_the_ci_backing_holds_the_head_sha_jobs_by_display_name():
+    from atlas_reviewer.grounding import ci_backing
+    from atlas_reviewer.tests.helpers import NOW
+
+    items = (
+        _raw_item(
+            "ci / test",
+            sha=HEAD,
+            kind=SourceKind.JOB,
+            conclusion=Conclusion.SUCCESS,
+            when=NOW,
+        ),
+        _raw_item(
+            "ci / test",
+            sha="1" * 40,
+            kind=SourceKind.JOB,
+            conclusion=Conclusion.FAILURE,
+            when=NOW,
+        ),
+        _raw_item(
+            "ci / lint gate",
+            sha=HEAD,
+            kind=SourceKind.JOB,
+            conclusion=Conclusion.FAILURE,
+            when=NOW,
+        ),
+    )
+    backing = ci_backing(items, HEAD)
+    assert set(backing) == {"ci / test", "ci / lint gate"}
+    assert backing["ci / test"] is Conclusion.SUCCESS
+    assert backing["ci / lint gate"] is Conclusion.FAILURE
+
+
+def test_a_green_head_job_backs_its_command_without_a_run():
+    from atlas_reviewer.grounding import ci_backed_results
+
+    plan = grounding_plan(CI_BACKED_WORKFLOW)
+    backing = {"ci / test": Conclusion.SUCCESS}
+    backed, remaining = ci_backed_results(plan.commands, backing)
+    assert [command.command for command in remaining] == ["ruff check ."]
+    (result,) = backed.values()
+    assert result.ran and result.exit == 0
+    assert result.via == "ci / test"
+    assert result.tail == ""
+    assert result.command.command == "python3 -m pytest tests/ -q"
+
+
+def test_a_red_or_unfinished_head_job_does_not_back_its_command():
+    from atlas_reviewer.grounding import ci_backed_results
+
+    plan = grounding_plan(CI_BACKED_WORKFLOW)
+    for conclusion in (Conclusion.FAILURE, Conclusion.PENDING, Conclusion.SKIPPED):
+        _backed, remaining = ci_backed_results(plan.commands, {"ci / test": conclusion})
+        assert "python3 -m pytest tests/ -q" in [c.command for c in remaining]
+
+
+def test_an_empty_backing_backs_nothing():
+    from atlas_reviewer.grounding import ci_backed_results
+
+    plan = grounding_plan(CI_BACKED_WORKFLOW)
+    backed, remaining = ci_backed_results(plan.commands, {})
+    assert not backed
+    assert len(remaining) == len(plan.commands)
+
+
+def test_the_block_marks_a_ci_backed_result_and_says_why_it_did_not_rerun():
+    from atlas_reviewer.grounding import GroundingOutcome, ci_backed_results
+
+    plan = grounding_plan(CI_BACKED_WORKFLOW)
+    backed, remaining = ci_backed_results(
+        plan.commands, {"ci / test": Conclusion.SUCCESS}
+    )
+    ran = (GroundingResult(remaining[0], exit=1, tail="F401 unused"),)
+    results = [
+        backed[command] if command in backed else ran[0] for command in plan.commands
+    ]
+    text = grounding_evidence(
+        GroundingOutcome(plan, tuple(results)),
+        lens="reviewing-test-quality",
+        changed={"calc.py"},
+        nonce="f00dfeed",
+    )
+    assert (
+        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree; "
+        "in CI: ci / test)" in text
+    )
+    assert "was not run again here" in text
+    assert "ruff check . -- exit 1" in text
+
+
+def test_the_coverage_lines_render_a_ci_backed_command_honestly():
+    from atlas_reviewer.grounding import GroundingOutcome, ci_backed_results
+
+    plan = grounding_plan(CI_BACKED_WORKFLOW)
+    backed, remaining = ci_backed_results(
+        plan.commands, {"ci / test": Conclusion.SUCCESS}
+    )
+    results = [
+        *(backed[command] for command in plan.commands if command in backed),
+        GroundingResult(remaining[0], exit=1, tail="F401 unused"),
+    ]
+    lines = grounding_coverage_lines(
+        GroundingOutcome(plan, tuple(results)), {"calc.py"}
+    )
+    joined = "\n".join(lines)
+    assert (
+        "python3 -m pytest tests/ -q exit 0 (ran over the tree; in CI: ci / test)"
+        in joined
+    )
+    # The closing sentence must not claim the CI-backed command ran in the
+    # runner's copy.
+    assert "each in the runner's disposable copy" not in joined
+    assert "the pull request's own CI ran at the reviewed head SHA" in joined

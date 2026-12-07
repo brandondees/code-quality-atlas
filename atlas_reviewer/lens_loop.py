@@ -184,10 +184,15 @@ from atlas_reviewer.call_facts import (
     reset_events,
 )
 from atlas_reviewer.diffs import scope_text, split_files
+from atlas_reviewer.domain import Conclusion
 from atlas_reviewer.grounding import (
+    GroundingCommand,
     GroundingOutcome,
     GroundingPlan,
+    GroundingResult,
+    ci_backed_results,
     grounding_evidence,
+    merge_grounding_results,
     scoped_results,
 )
 from atlas_reviewer.lens_contract import (
@@ -2633,12 +2638,38 @@ class _GroundingEntry:
     outcome: GroundingOutcome | None
 
 
+def _note_grounding_split(
+    note: Any | None,
+    backed: Mapping[GroundingCommand, GroundingResult],
+    executed: Sequence[GroundingResult],
+) -> None:
+    """The grounding split, on the review span (speed item 1,
+    2026-12-07): the declared commands the pull request's own CI already
+    ran at the reviewed head -- their results stand in the block -- and
+    the ones the pass still ran in the runner because CI had no result
+    for them. Trace-only detail (issue #926): the draft and the post
+    render neither."""
+    if note is None:
+        return
+    if backed:
+        note.set(
+            "atlas.grounding.ci_backed",
+            "; ".join(result.command.command for result in backed.values()),
+        )
+    if executed:
+        note.set(
+            "atlas.grounding.rerun",
+            "; ".join(result.command.command for result in executed),
+        )
+
+
 def _grounding_evidence(
     bridge: Bridge,
     job: LensJob,
     clock: Clock,
     shared: SharedGrounding | None = None,
     wait_s: float = 0.0,
+    ci_backing: Mapping[str, Conclusion] | None = None,
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
@@ -2659,16 +2690,23 @@ def _grounding_evidence(
     def run() -> GroundingOutcome:
         try:
             plan = bridge.grounding_plan()
-            results = (
+            backing = ci_backing if ci_backing is not None else {}
+            backed, remaining = ci_backed_results(plan.commands, backing)
+            executed = (
                 scoped_results(
-                    plan.commands,
+                    remaining,
                     job.changed,
                     lambda commands: bridge.grounding(commands, clock=clock),
                     exists=lambda path: path in bridge.head_files(),
                 )
-                if plan.configured
+                if remaining
                 else ()
             )
+            results = merge_grounding_results(plan.commands, backed, executed)
+            # A late import: tracing imports this module's protocol types.
+            from atlas_reviewer.tracing import current_review
+
+            _note_grounding_split(current_review(), backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
             # did not expect is the pass's failure, not the lens's crash:
@@ -2792,6 +2830,7 @@ def run_attempt(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[str, Conclusion] | None = None,
 ) -> AttemptOutcome:
     """Run one attempt to its end. `review_deadline` and `review_started`
     are on `clock.monotonic`; `attempt` is the attempt's number in its
@@ -2820,6 +2859,7 @@ def run_attempt(
         clock,
         shared_grounding,
         max(review_deadline - clock.monotonic(), 0.0),
+        ci_backing,
     )
     sweep_text = _sweep_evidence(
         bridge,

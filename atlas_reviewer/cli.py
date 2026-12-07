@@ -129,6 +129,7 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.github_fixture import FixtureGitHub
+from atlas_reviewer.grounding import ci_backing
 from atlas_reviewer.harness import SkillBundleHarness, load_bundle
 from atlas_reviewer.history_source import (
     HISTORY_PHASE,
@@ -1384,6 +1385,12 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     body=None if pull_info is None else pull_info.body,
                     base_sha="" if pull_info is None else pull_info.base_sha,
                 )
+                # Speed item 1 (2026-12-07): the grounding pre-pass reads
+                # the head-SHA job conclusions this gather already holds
+                # instead of rerunning a command CI's job already ran and
+                # passed; only the commands CI has no result for run in
+                # the runner, and the split is named on the review span.
+                ci_grounding = ci_backing(ci_collected.items, event.head_sha)
                 ci_bytes = len(ci.content.text.encode("utf-8")) if ci else 0
                 # The delta highlight block (D83) takes the room the
                 # conversation and CI blocks left, sized like the CI
@@ -1465,6 +1472,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     history_source=history_source,
                     pr_body=pr_text,
                     tool_log=tool_log_sink,
+                    ci_backing=ci_grounding,
                 )
                 review = replace(
                     review,
