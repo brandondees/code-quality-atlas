@@ -1953,7 +1953,12 @@ def _create_attempts(run: _Run) -> None:
     while True:
         try:
             run.create.outcome = "unknown"
-            t.span("create", "create sprite", lambda: api.create(run.name))
+            t.span(
+                "create",
+                "create sprite",
+                lambda: api.create(run.name),
+                after=lambda _: {"wait_for_capacity": True},
+            )
             return
         except RateLimitedError as exc:
             # A 429 is definitive: the server did not act, so nothing
