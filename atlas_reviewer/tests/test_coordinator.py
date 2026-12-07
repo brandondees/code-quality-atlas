@@ -3321,7 +3321,7 @@ class UnverifiedFirstDelete(RefusedWriteOnce):
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
-    event=None,
+    event=None, the_trees=None,
     **kw,
 ):  # fmt: skip
     from .test_keepalive import TaskServer, socket_path
@@ -3341,7 +3341,7 @@ def _lenses(
             event or EVENT,
             names,
             DIFF if diff is None else diff,
-            trees(),
+            trees() if the_trees is None else the_trees,
             library=StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
             model=model,
             limits=replace(LIMITS, pool_size=pool) if limits is None else limits,
@@ -7412,3 +7412,80 @@ def test_a_review_that_never_ran_the_pre_pass_carries_no_coverage_section():
     result = synthesize([LensResult(LENS, 1, DIGEST, None, reason="x")])
     draft = render_draft(result, Redactor())
     assert "## Tool coverage (grounding pre-pass)" not in draft
+
+
+def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
+    tmp_path,
+):
+    """Speed item 1 (2026-12-07): the sweep starts on its own background
+    runner as soon as a Sprite is ready -- concurrent with the first
+    wave's grounding and model work -- and the sweep lens's first turn
+    reads the background's verdicts through the shared memo. The lens's
+    own runner runs no sweep chunk, and the sweep runner is destroyed
+    when the sweep ends."""
+    import sys
+
+    from atlas_reviewer.bridge_staging import SourceTrees
+
+    base_calc = (
+        b"def total(xs):\n    if not xs:\n        return 0\n    return sum(xs)\n"
+    )
+    head_calc = (
+        b"def total(xs):\n    if not xs:\n        return 0\n"
+        b"    return sum(round(x, 2) for x in xs)\n"
+    )
+    test_calc = (
+        b"from calc import total\n\ndef test_total():\n    assert total([]) == 0\n"
+    )
+    the_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -2,3 +2,3 @@\n"
+        "     if not xs:\n"
+        "         return 0\n"
+        "-    return sum(xs)\n"
+        "+    return sum(round(x, 2) for x in xs)\n"
+        "diff --git a/test_calc.py b/test_calc.py\n"
+        "new file mode 100644\n"
+        "index 0000000..3333333\n"
+        "--- /dev/null\n"
+        "+++ b/test_calc.py\n"
+        "@@ -0,0 +1,3 @@\n"
+        "+from calc import total\n"
+        "+\n"
+        "+def test_total():\n"
+        "+    assert total([]) == 0\n"
+    )
+    the_trees = SourceTrees(
+        source_tarball({"calc.py": base_calc}),
+        source_tarball({"calc.py": head_calc, "test_calc.py": test_calc}),
+        OLD,
+        HEAD,
+    )
+    model = ScriptedLensModel([final()])
+    _result, sprites = _lenses(
+        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
+        python_candidates=(sys.executable,),
+    )  # fmt: skip
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+
+    def sweep_created() -> bool:
+        return any(
+            call[0] == "create" and call[1].startswith(sweep_base)
+            for call in sprites.calls
+        )
+
+    # The background thread races the review's own return: the sweep
+    # runner's create lands while the lenses run or shortly after.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not sweep_created():
+        time.sleep(0.05)
+    assert sweep_created(), sprites.calls
+    # The lens's first turn carries the background's verdicts.
+    assert (
+        "The controller swept the diff's changed conditions"
+        in model.requests[0].messages[0].text
+    )
+    assert "calc.py:2 negate-condition" in model.requests[0].messages[0].text

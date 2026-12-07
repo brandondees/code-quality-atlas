@@ -2443,6 +2443,11 @@ class SharedSweep:
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entries: dict[tuple[SweepSpec, ...], _SweepEntry] = field(default_factory=dict)
+    # Set when the review's sweep is claimed for its background runner,
+    # and set again -- with the entries -- when that runner finishes,
+    # whatever its outcome. None: no background claim, the lenses' own
+    # owner path.
+    _background_done: threading.Event | None = None
 
     def verdicts(
         self,
@@ -2476,6 +2481,71 @@ class SharedSweep:
             # left to read it.
             return None
         return entry.verdicts
+
+    def claim_background(self) -> bool:
+        """Reserve the review's sweep for the background runner (speed
+        item 1, 2026-12-07): True for the caller that will run it, so the
+        sweep lenses wait on that runner's verdicts instead of running
+        the mutants on their own. Claimed once, before any lens starts."""
+        with self._lock:
+            if self._background_done is None:
+                self._background_done = threading.Event()
+                return True
+            return False
+
+    @property
+    def background_claimed(self) -> bool:
+        """Whether a background runner owns this review's sweep."""
+        return self._background_done is not None
+
+    def complete(
+        self, specs: Sequence[SweepSpec], verdicts: Sequence[SweepVerdict] | None
+    ) -> None:
+        """The background runner's verdicts, whatever they are, and the
+        completion signal the waiting sweep lenses read."""
+        key = tuple(specs)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _SweepEntry(threading.Event(), None)
+                self._entries[key] = entry
+            entry.verdicts = tuple(verdicts) if verdicts is not None else None
+            entry.done.set()
+            if self._background_done is not None:
+                self._background_done.set()
+
+    def finish_background(self) -> None:
+        """The background runner is done -- a refusal before it ran, an
+        exec that never reached the sweep -- so the waiters stop waiting."""
+        with self._lock:
+            if self._background_done is not None:
+                self._background_done.set()
+
+    def background_result(
+        self,
+        specs: Sequence[SweepSpec],
+        run: Callable[[], tuple[SweepVerdict, ...] | None],
+        wait_s: float,
+    ) -> tuple[SweepVerdict, ...] | None:
+        """The sweep lens's verdicts behind a background claim: wait
+        bounded for the background runner to finish, then read the entry
+        under these specs' key. `run` -- the caller's own sweep -- is
+        never invoked: a second sweep on the lens's own runner is exactly
+        what the background exists to avoid, so specs whose key the
+        background did not register get no evidence, the way an expired
+        wait already does. An unclaimed memo falls back to the owner
+        path."""
+        if not self.background_claimed:
+            return self.verdicts(specs, run, wait_s)
+        done = self._background_done
+        assert done is not None
+        if not done.wait(wait_s):
+            return None
+        with self._lock:
+            entry = self._entries.get(tuple(specs))
+            if entry is None or not entry.done.is_set():
+                return None
+            return entry.verdicts
 
 
 CACHE_WRITE_WAIT_S = 120.0
@@ -2826,6 +2896,8 @@ def _sweep_evidence(
 
     if shared is None:
         verdicts = run()
+    elif shared.background_claimed:
+        verdicts = shared.background_result(specs, run, wait_s)
     else:
         verdicts = shared.verdicts(specs, run, wait_s)
     if verdicts is None:

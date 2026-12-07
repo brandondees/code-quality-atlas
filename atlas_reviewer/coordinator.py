@@ -72,11 +72,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
+import tarfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
@@ -105,7 +108,16 @@ from atlas_reviewer.attestation import (
     body_digest,
     next_step,
 )
-from atlas_reviewer.bridge import Bridge, BridgeSecret, run_bridge, session_for_diff
+from atlas_reviewer.bridge import (
+    SWEEP_BUDGET_S,
+    SWEEP_CAP,
+    Bridge,
+    BridgeSecret,
+    _tree_files,
+    run_bridge,
+    session_for_diff,
+    sweep_specs,
+)
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
@@ -195,6 +207,7 @@ from atlas_reviewer.lens_loop import (
     retry_reasons,
     run_attempt,
     spend_for_picker,
+    sweep_lenses,
 )
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
@@ -208,6 +221,7 @@ from atlas_reviewer.ports import (
     KeyRefusedError,
     RunnerLedger,
     SpritesApi,
+    StreamTimeoutError,
     TransportError,
     controller_detail,
     readable_detail,
@@ -1223,6 +1237,122 @@ def review_lenses(
     )
 
 
+def _start_background_sweep(
+    event: PrEvent,
+    diff: str,
+    trees: SourceTrees,
+    names: Sequence[str],
+    shared_sweep: SharedSweep,
+    *,
+    sprites: SpritesApi,
+    runner_ledger: RunnerLedger,
+    redactor: Redactor,
+    clock: Clock,
+    telemetry: Telemetry | None,
+    deadline: float,
+    gate: threading.Semaphore | None,
+    create_retries: int,
+    bridge_root: str,
+    setup: SetupSpec | None,
+    python_candidates: Sequence[str] | None,
+    toolchain: Any | None,
+    toolchain_root: str,
+) -> None:
+    """The review's mutant sweep, off the lenses' critical path (speed
+    item 1, 2026-12-07): a dedicated runner created through the same
+    create gate as the lenses', and the sweep started in a background
+    thread the moment that Sprite is ready -- concurrent with the
+    grounding pass and the first wave's model work, where the old path
+    ran the sweep on the first sweep lens's own runner, after the
+    grounding pass, before that lens's first model call. The sweep lenses
+    read the background's verdicts through the shared memo (bounded by
+    the review's remaining wall); no lens ever runs a second sweep behind
+    the claim.
+
+    Nothing starts when no selected lens reads sweep evidence or the diff
+    carries no changed condition to sweep: the memo stays unclaimed and
+    the lenses keep the owner path -- which, with no specs, dispatches
+    nothing. The runner is destroyed by `run_bridge`'s own lifecycle; a
+    sweep the review outlives ends at the review's wall (the thread is a
+    daemon and the runner's watchdog destroys it at the deadline).
+
+    The specs are computed here, from the controller's own copy of the
+    head tree, and reserved on the memo before any lens starts -- the
+    lenses compute the same specs from the same bytes, so the memo's key
+    matches. A refused create leaves the memo finished with no verdicts:
+    the sweep lenses get no evidence, the way a failed shared sweep
+    already degrades."""
+    selected = sweep_lenses(os.environ) & set(names)
+    note = current_review()
+    if not selected:
+        return
+    try:
+        files = _tree_files(trees.head)
+    except (tarfile.TarError, OSError, EOFError):
+        return
+    specs = sweep_specs(diff, files, SWEEP_CAP)
+    if not specs:
+        return
+    if not shared_sweep.claim_background():
+        return
+    if note is not None:
+        note.set("atlas.sweep.background", "; ".join(spec.path for spec in specs))
+    if telemetry is not None:
+        telemetry.record("mutant sweep", "background start", {"specs": len(specs)})
+    deadline_s = max(deadline - clock.monotonic(), 0.0)
+
+    def body(bridge: Bridge) -> str:
+        try:
+            verdicts = bridge.sweep(
+                specs,
+                clock=clock,
+                budget_s=min(SWEEP_BUDGET_S, max(deadline - clock.monotonic(), 0.0)),
+            )
+        except (BoundaryError, StreamTimeoutError):
+            verdicts = None
+        shared_sweep.complete(specs, verdicts)
+        if telemetry is not None:
+            telemetry.record(
+                "mutant sweep",
+                "background done",
+                {"verdicts": "none" if verdicts is None else len(verdicts)},
+            )
+        return "the mutant sweep finished"
+
+    def run() -> None:
+        try:
+            run_bridge(
+                sprites,
+                runner_ledger,
+                trees,
+                body,
+                redactor=redactor,
+                changed=frozenset(f.path for f in split_files(diff)),
+                name=lens_runner_name(event, "mutant-sweep"),
+                deadline_s=deadline_s,
+                clock=clock,
+                telemetry=telemetry,
+                root=f"{bridge_root}-sweep",
+                create_gate=gate,
+                create_retries=create_retries,
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+            )
+        except BaseException:
+            # A refused create, a lost api, anything else: the waiting
+            # lenses stop waiting and read no evidence, exactly the way a
+            # failed shared sweep degrades.
+            shared_sweep.finish_background()
+            raise
+
+    context = copy_context()
+    threading.Thread(
+        target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
+    ).start()
+
+
 def _review_lenses(
     trace: ReviewTrace,
     event: PrEvent,
@@ -1320,6 +1450,26 @@ def _review_lenses(
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.
     shared_cache_write = SharedCacheWrite()
+    _start_background_sweep(
+        event,
+        diff,
+        trees,
+        names,
+        shared_sweep,
+        sprites=sprites,
+        runner_ledger=runner_ledger,
+        redactor=redactor,
+        clock=clock,
+        telemetry=telemetry,
+        deadline=deadline,
+        gate=gate,
+        create_retries=resolved.create_retries,
+        bridge_root=bridge_root,
+        setup=runner_setup,
+        python_candidates=python_candidates,
+        toolchain=toolchain,
+        toolchain_root=toolchain_root,
+    )
 
     def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
         if spend.halted:
