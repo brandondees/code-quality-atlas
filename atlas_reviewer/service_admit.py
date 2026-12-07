@@ -199,7 +199,6 @@ def _updated_at(raw: object) -> datetime | None:
 COMMENT_EVENT = "issue_comment"
 COMMENT_ACTION = "created"
 REVIEW_COMMAND = "/atlas review"
-OWNER_ASSOCIATION = "OWNER"
 # The fixed reason a delivery whose requester is the service's own bot
 # -- the App's ``{slug}[bot]`` login or a configured decoy -- is
 # dropped: the loop the service must not walk through itself, kept even
@@ -293,6 +292,16 @@ def _login_of(user: object) -> str | None:
         return None
     stripped = login.strip()
     return stripped or None
+
+
+def valid_app_slug(slug: str) -> bool:
+    """Whether the name is a GitHub App slug the grammar carries: ASCII
+    letters, digits and hyphens. The builders that consume the slug --
+    the service's own config, the poster and the status publisher --
+    share this one check, so they cannot drift into accepting different
+    names, and the bot login the self-loop guard derives from it is
+    always a name the same rule produced."""
+    return slug.isascii() and slug.replace("-", "").isalnum()
 
 
 REVIEW_MD = "REVIEW.md"
@@ -807,3 +816,16 @@ def role_rank(permission: str | None) -> int | None:
     if not isinstance(permission, str):
         return None
     return _ROLE_RANK.get(permission.strip().lower())
+
+
+def ranked_role(*candidates: object) -> str | None:
+    """The first candidate the floor table ranks -- the collaborator
+    reply's ``role_name`` preferred over its base ``permission`` -- or
+    None when none is a role the table ranks: an unknown name is no
+    evidence, and the caller treats it as the gap."""
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        if role_rank(candidate) is not None:
+            return candidate
+    return None

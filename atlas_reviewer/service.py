@@ -120,10 +120,11 @@ from atlas_reviewer.service_admit import (
     narrow,
     parse_delivery,
     parse_repo_admission,
+    ranked_role,
     requester_allowed,
     requester_policy,
-    role_rank,
     signature_matches,
+    valid_app_slug,
 )
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
 from atlas_reviewer.service_run import (
@@ -308,9 +309,7 @@ class ServiceConfig:
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
             raise ServiceError("the webhook secret must be at least 16 characters")
-        if self.app_slug and not (
-            self.app_slug.isascii() and self.app_slug.replace("-", "").isalnum()
-        ):
+        if self.app_slug and not valid_app_slug(self.app_slug):
             raise ServiceError("ATLAS_GITHUB_APP_SLUG must be an App slug")
         if not self.allowlist:
             raise ServiceError("the repository allowlist is empty")
@@ -687,7 +686,7 @@ def _comment_command(
         worker=worker,
         classifier=classifier,
         telemetry=telemetry,
-        read_started=started,
+        read_started=read_started,
     )
 
 
@@ -751,13 +750,15 @@ def _repo_admission(
 def _bot_logins(config: ServiceConfig) -> frozenset[str]:
     """The identities the self-loop guard blocks on every
     requester-driven trigger: the service's own bot login derived from
-    the App slug, and -- once slice 3 lands -- every configured decoy
-    login. A delivery from any of them is the service talking to
-    itself, never a request to serve, and the block stands even when a
-    repo's policy names the login."""
+    the App slug, and every configured decoy login. A delivery from any
+    of them is the service talking to itself, never a request to serve,
+    and the block stands even when a repo's policy names the login. The
+    derived login is lowercased like every login the guard compares
+    against: the guard compares ``requester.lower()``, so a mixed-case
+    slug must not disable it."""
     if not config.app_slug:
         return frozenset()
-    return frozenset({f"{config.app_slug}[bot]"})
+    return frozenset({f"{config.app_slug}[bot]".lower()})
 
 
 def _budget_left(read_started: float | None) -> float:
@@ -854,9 +855,9 @@ def _requester_facts(payload: Mapping[str, Any]) -> RequesterFacts:
     the Members: read lookup the App does not hold yet, and a payload
     that omits the type cannot prove a user-owned repo."""
     repository = payload.get("repository")
-    owner = repository.get("owner") if isinstance(repository, dict) else None
-    login = owner.get("login") if isinstance(owner, dict) else None
-    owner_type = owner.get("type") if isinstance(owner, dict) else None
+    owner = repository.get("owner") if isinstance(repository, Mapping) else None
+    login = owner.get("login") if isinstance(owner, Mapping) else None
+    owner_type = owner.get("type") if isinstance(owner, Mapping) else None
     return RequesterFacts(
         repo_owner_login=login if isinstance(login, str) else "",
         repo_owner_is_user=isinstance(owner_type, str) and owner_type == "User",
@@ -2808,6 +2809,18 @@ def serve(
                 f" `{REVIEW_COMMAND}` comment cannot resolve the pull"
                 f" request's head ({comment_head_reason})"
             )
+        if not config.app_slug:
+            # The self-loop guard derives the service's own bot login
+            # from the App slug; a deployment that names none has no bot
+            # login to block, and the bot's own deliveries are then
+            # judged by the repo's policy alone. That is a deployment
+            # gap named at boot, not a silent one.
+            log(
+                "atlas-reviewer: the self-loop guard is off:"
+                " ATLAS_GITHUB_APP_SLUG is unset, so the service's own"
+                " bot login cannot be derived and nothing is blocked as"
+                " the bot's own delivery"
+            )
         if permission_reader is None and permission_reason:
             # The requester policy's `permission:` entries (#1052)
             # cannot be decided without the collaborator-permission
@@ -3104,16 +3117,16 @@ def _permission_reader(
 
     def read(repo: str, login: str) -> str:
         reply = client.get_collaborator_permission(repo, login)
-        role_name = reply.get("role_name") if isinstance(reply, dict) else None
-        if role_rank(role_name) is not None and isinstance(role_name, str):
-            return role_name
-        permission = reply.get("permission") if isinstance(reply, dict) else None
-        if role_rank(permission) is not None and isinstance(permission, str):
-            return permission
-        raise BoundaryError(
-            f"the collaborator-permission reply for {login} on {repo}"
-            " names no role the policy's floor table ranks"
+        role = ranked_role(
+            reply.get("role_name") if isinstance(reply, dict) else None,
+            reply.get("permission") if isinstance(reply, dict) else None,
         )
+        if role is None:
+            raise BoundaryError(
+                f"the collaborator-permission reply for {login} on {repo}"
+                " names no role the policy's floor table ranks"
+            )
+        return role
 
     return read, ""
 

@@ -19,11 +19,7 @@ from atlas_reviewer.service import (
     config_from_env,
     handle_delivery,
 )
-from atlas_reviewer.service_admit import (
-    OWNER_ASSOCIATION,
-    REVIEW_COMMAND,
-    admit_comment,
-)
+from atlas_reviewer.service_admit import REVIEW_COMMAND, admit_comment
 from atlas_reviewer.service_queue import Board, JobState
 from atlas_reviewer.telemetry import Telemetry
 
@@ -41,7 +37,7 @@ def _comment_body(
     number=7,
     body=REVIEW_COMMAND,
     login=OWNER,
-    association=OWNER_ASSOCIATION,
+    association="OWNER",
     state="open",
     draft=False,
     include_draft=True,
@@ -323,7 +319,7 @@ def test_an_explicit_command_login_replaces_the_owner_association(tmp_path):
     owner = _deliver(
         config,
         board,
-        _comment_body(login=OWNER, association=OWNER_ASSOCIATION),
+        _comment_body(login=OWNER, association="OWNER"),
         head_reader=_reader(),
     )
     assert owner.detail == "ignored:commenter"

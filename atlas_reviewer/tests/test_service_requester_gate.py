@@ -13,6 +13,7 @@ behavior unchanged."""
 import hashlib
 import hmac
 import json
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from atlas_reviewer.service import (
     config_from_env,
     handle_delivery,
 )
-from atlas_reviewer.service_admit import OWNER_ASSOCIATION, REVIEW_COMMAND
+from atlas_reviewer.service_admit import REVIEW_COMMAND
 from atlas_reviewer.service_queue import Board, JobState
 from atlas_reviewer.telemetry import Telemetry
 
@@ -48,7 +49,7 @@ def _comment_body(
     number=7,
     body=REVIEW_COMMAND,
     login=OWNER,
-    association=OWNER_ASSOCIATION,
+    association="OWNER",
     state="open",
     draft=False,
     owner_login=OWNER,
@@ -140,6 +141,7 @@ def _deliver(
     head_reader=None,
     admission_reader=None,
     permission_reader=None,
+    classifier=None,
     telemetry=None,
     spend=None,
 ):
@@ -153,17 +155,23 @@ def _deliver(
         comment_head_reader=head_reader,
         admission_reader=admission_reader,
         permission_reader=permission_reader,
+        classifier=classifier,
         telemetry=telemetry,
         spend=spend,
     )
 
 
-def test_the_default_policy_admits_the_user_repo_owner_with_no_lookups(tmp_path):
+def test_the_default_policy_admits_the_user_repo_owner_without_a_permission_read(
+    tmp_path,
+):
     """No policy line, no command login: the owner's comment queues on
-    the payload's own facts. Neither reader is touched -- the default
-    policy needs no read, so an unconfigured deployment behaves exactly
-    as D105 left it. Mutant: the gate demanding a permission read before
-    deciding, which costs one read per owner comment."""
+    the payload's own facts. The permission reader is never touched --
+    the default policy needs no lookup, so an unconfigured deployment
+    behaves exactly as D105 left it. The policy's source is still read
+    once -- the gate cannot know the line is absent without reading the
+    file -- and the read gets the payload's default branch. Mutant: the
+    gate demanding a permission read before deciding, which costs one
+    read per owner comment."""
     config = _config(tmp_path, app_slug=APP_SLUG)
     board = Board(tmp_path / "queue.json")
     admission_seen: list[tuple[str, str]] = []
@@ -178,6 +186,7 @@ def test_the_default_policy_admits_the_user_repo_owner_with_no_lookups(tmp_path)
     )
     assert result.body == b"queued\n"
     assert board.states() == ((SHA_B, JobState.QUEUED),)
+    assert admission_seen == [(REPO, "main")]
     assert permission_seen == []
 
 
@@ -324,18 +333,40 @@ def test_the_policy_is_read_from_the_payloads_default_branch(tmp_path):
 
 def test_the_guard_drops_the_apps_own_bot_before_any_policy(tmp_path):
     """A delivery whose requester is the App's own bot login is dropped
-    before any policy check -- even when the policy names that login
-    with ``user:``. Mutant: the guard after the policy, where a policy
-    naming the bot would re-open the loop the guard closes."""
+    before any policy check -- before the reads and before the decision,
+    so no repo configuration is even consulted for it. The entry
+    grammar could not name the bot anyway -- a GitHub login carries no
+    bracket -- so the bot's only way in would be a decoy login, which
+    the guard blocks too. Mutant: the guard after the policy, which
+    spends the reads on a delivery whose answer was already fixed."""
     config = _config(tmp_path, app_slug=APP_SLUG)
     board = Board(tmp_path / "queue.json")
-    both = "review_requesters: user:code-quality-atlas[bot]\n"
     result = _deliver(
         config,
         board,
         _comment_body(login=BOT),
         head_reader=_head_reader(),
-        admission_reader=_reader(both),
+        admission_reader=_reader(POLICY_MD),
+        permission_reader=_permissions(),
+    )
+    assert result.detail == "ignored:self"
+    assert board.states() == ()
+
+
+def test_the_guard_lowercases_the_apps_bot_login(tmp_path):
+    """The bot login is derived from the slug and compared without
+    case, like every login comparison: a mixed-case
+    ``ATLAS_GITHUB_APP_SLUG`` must not disable the guard. Mutant: the
+    derivation keeping the operator's casing, which lets the bot's own
+    delivery through to the policy."""
+    config = _config(tmp_path, app_slug="Code-Quality-Atlas")
+    board = Board(tmp_path / "queue.json")
+    result = _deliver(
+        config,
+        board,
+        _comment_body(login="CODE-QUALITY-ATLAS[bot]"),
+        head_reader=_head_reader(),
+        admission_reader=_reader(PROSE_MD),
         permission_reader=_permissions(),
     )
     assert result.detail == "ignored:self"
@@ -491,7 +522,7 @@ def test_a_command_login_default_needs_no_lookups(tmp_path):
     owner = _deliver(
         config,
         board,
-        _comment_body(login=OWNER, association=OWNER_ASSOCIATION),
+        _comment_body(login=OWNER, association="OWNER"),
         head_reader=_head_reader(),
         admission_reader=_reader(PROSE_MD),
         permission_reader=_permissions(),
@@ -540,3 +571,55 @@ def test_config_from_env_reads_and_validates_the_app_slug():
                 "ATLAS_GITHUB_APP_SLUG": "bad slug!",
             }
         )
+
+
+def test_the_classification_gets_what_the_policy_reads_left(tmp_path, monkeypatch):
+    """The comment path's keep-or-cancel classification runs on what is
+    left of the handler's shared read budget after the policy's reads --
+    the same budget arithmetic the pull-request path uses, keyed on the
+    monotonic read start, not on the telemetry's elapsed clock. Mutant:
+    the telemetry's elapsed time passed where a monotonic timestamp
+    belongs, which makes the remaining budget hugely negative, so the
+    classification is refused as pre-spent on every comment delivery
+    instead of being given its real share (#1064)."""
+    import threading
+
+    import atlas_reviewer.service as service_module
+    from atlas_reviewer.domain import PrEvent
+
+    shipped_budget = service_module._READ_BUDGET_S
+    release = threading.Event()
+
+    def slow_admission(repo: str, branch: str) -> bytes | None:
+        time.sleep(0.1)
+        return PROSE_MD.encode()
+
+    def blocked_classifier(running, new):
+        release.wait(30)
+
+    monkeypatch.setattr(service_module, "_READ_BUDGET_S", 0.2)
+    try:
+        config = _config(tmp_path, app_slug=APP_SLUG)
+        telemetry = Telemetry(SystemClock())
+        board = Board(tmp_path / "queue.json")
+        board.enqueue(PrEvent(REPO, 7, "a" * 40))
+        job = board.claim()
+        assert job is not None
+        result = _deliver(
+            config,
+            board,
+            _comment_body(),
+            head_reader=_head_reader(),
+            admission_reader=slow_admission,
+            permission_reader=_permissions(),
+            classifier=blocked_classifier,
+            telemetry=telemetry,
+        )
+        assert result.body == b"kept\n"
+        decisions = [e for e in telemetry.events if e.step == "head change"]
+        assert len(decisions) == 1
+        assert decisions[0].fields.get("timed_out") == "1"
+        assert "classification" in decisions[0].error
+    finally:
+        release.set()
+    assert shipped_budget >= 1.0

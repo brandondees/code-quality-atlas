@@ -7571,3 +7571,52 @@ def test_a_heads_recorded_cause_wins_over_the_exhausted_notice(tmp_path):
     assert posted == [KEY_OUT_OF_CREDIT]
     assert "no funding source is available" not in posted[0]
     assert board.states() == ((SHA_A, JobState.DONE),)
+
+
+def test_a_missing_app_slug_names_the_guard_gap_at_boot(tmp_path, monkeypatch):
+    """The self-loop guard derives the service's own bot login from
+    ``ATLAS_GITHUB_APP_SLUG``; a deployment that names none has no bot
+    login to block, and the gap is named at boot rather than letting the
+    bot's own deliveries be judged by policy alone, silently. Mutant:
+    the boot log dropped, which hides a deployment that never said who
+    it is."""
+    import atlas_reviewer.service as service_mod
+
+    monkeypatch.setattr(
+        service_mod.ReviewServer,
+        "serve_forever",
+        lambda self, poll_interval=0.5: None,
+    )
+    lines: list[str] = []
+    config = ServiceConfig(
+        secret=SECRET,
+        allowlist=frozenset({REPO}),
+        state_dir=tmp_path,
+        host="127.0.0.1",
+        port=0,
+    )
+    assert serve(config, {}, runner=lambda event, cancel: None, log=lines.append) == 0
+    assert any("self-loop guard is off" in line for line in lines)
+
+
+def test_a_set_app_slug_leaves_no_guard_gap_at_boot(tmp_path, monkeypatch):
+    """The gap is the unset slug's alone: a deployment that named its
+    slug boots without the guard's warning line."""
+    import atlas_reviewer.service as service_mod
+
+    monkeypatch.setattr(
+        service_mod.ReviewServer,
+        "serve_forever",
+        lambda self, poll_interval=0.5: None,
+    )
+    lines: list[str] = []
+    config = ServiceConfig(
+        secret=SECRET,
+        allowlist=frozenset({REPO}),
+        state_dir=tmp_path,
+        host="127.0.0.1",
+        port=0,
+        app_slug="code-quality-atlas",
+    )
+    assert serve(config, {}, runner=lambda event, cancel: None, log=lines.append) == 0
+    assert not any("self-loop guard is off" in line for line in lines)
