@@ -157,6 +157,7 @@ from atlas_reviewer.egress import TenantEndpointTransport
 from atlas_reviewer.eval_harness import EvalFormatError, load_directory
 from atlas_reviewer.evidence import PullInfo, Remark, parse_pull
 from atlas_reviewer.fakes import FakeSprites, MemoryLedger
+from atlas_reviewer.fleet import ReviewFleet
 from atlas_reviewer.funding import funding_byok, noted_funding_source
 from atlas_reviewer.gather import Collected, pr_commits
 from atlas_reviewer.github_api import GitHubClient
@@ -1589,6 +1590,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 else:
                     used = sum(len(b.content.text.encode("utf-8")) for b in context)
                     prior = min(PRIOR_ROUND_CHARS, max(1, fit - used))
+                runner_ledger = FileLedger(
+                    _state_dir(args, env) / "runners.ledger",
+                    backend=_sprites_backend(env),
+                )
                 review = review_lenses(
                     event,
                     names,
@@ -1599,9 +1604,14 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     limits=limits,
                     ledger=ledger,
                     sprites=sprites,
-                    runner_ledger=FileLedger(
-                        _state_dir(args, env) / "runners.ledger",
-                        backend=_sprites_backend(env),
+                    runner_ledger=runner_ledger,
+                    fleet=_fleet_for(
+                        env,
+                        sprites,
+                        clock,
+                        event,
+                        telemetry,
+                        runner_ledger,
                     ),
                     redactor=redactor,
                     clock=clock,
@@ -2191,6 +2201,29 @@ def _live_sprites(env: Mapping[str, str]) -> SpritesApi:
             ram_gb=MEMORY_LIMIT_MB / 1024,
         )
     return SpritesClient(UrllibStreamingTransport(), _require_sprites_token(env))
+
+
+def _fleet_for(
+    env: Mapping[str, str],
+    sprites: SpritesApi,
+    clock: SystemClock,
+    event: PrEvent,
+    telemetry: Telemetry,
+    runner_ledger: FileLedger,
+) -> ReviewFleet | None:
+    """The review's fork fleet, when the selected backend is the one the
+    fork flow runs on: `sprites2` prepares one base Sprite per review and
+    forks every lens from it; any other selection runs the per-lens
+    provisioning path, unchanged."""
+    if _sprites_backend(env) != BACKEND_SPRITES2:
+        return None
+    return ReviewFleet(
+        sprites,
+        runner_ledger,
+        clock=clock,
+        base_name=f"{event_runner_name(event)}-base",
+        telemetry=telemetry,
+    )
 
 
 def _cmd_sweep(args: argparse.Namespace, run: _Run) -> int:

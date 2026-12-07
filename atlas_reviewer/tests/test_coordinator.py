@@ -4241,6 +4241,140 @@ def test_a_plan_the_pool_covers_creates_all_its_lenses_at_once(tmp_path):
     assert len(created) == len(PLAN)
 
 
+def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
+    """The fork-based flow: the review prepares one base -- created,
+    provisioned and staged once -- and every lens's runner is forked from
+    its checkpoint: no per-lens create, no per-lens staging upload, every
+    exec under the inherited deny-all, and the base deleted when the
+    review ends. What the lenses review does not move: the fork's disk is
+    the staged state a per-lens runner would have been given."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    base_name = _sprite_name("fleet-base")
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) == 1, creates
+    forks = [c for c in sprites.calls if c[0] == "fork"]
+    assert len(forks) == len(PLAN), forks
+    # The forks all name one base, and the staging's own writes all carry
+    # that base's name: no lens staged anything of its own.
+    base_used = forks[0][1]
+    assert all(fork[1] == base_used for fork in forks)
+    writes = [c[1] for c in sprites.calls if c[0] == "write_file"]
+    assert writes
+    assert set(writes) == {base_used}, writes
+    # The review's own end is what deletes the base.
+    assert not any(name.startswith(base_name) for name in sprites.live_names())
+
+
+def test_a_fleet_whose_base_fails_falls_back_to_per_lens_provisioning(tmp_path):
+    """A base that cannot be prepared is not a review that cannot run:
+    every lens provisions its own Sprite the way it always has, the
+    review completes, and nothing of the base is left behind."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class NoCheckpoint(LocalSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            self._record("checkpoint", name, checkpoint_id)
+            raise BoundaryError("the checkpoint refused")
+
+    api = NoCheckpoint()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    forks = [c for c in sprites.calls if c[0] == "fork"]
+    assert forks == []
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) >= len(PLAN)
+
+
+def test_a_refused_fork_falls_back_to_the_lens_own_runner(tmp_path):
+    """One lens whose fork the API refuses falls back to provisioning its
+    own Sprite -- the same typed refusal the lens's re-provision already
+    answers -- while the other lenses still fork; the review completes."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class OneForkRefused(LocalSprites):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refusals_left = 1
+
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            if self.refusals_left > 0:
+                self.refusals_left -= 1
+                self._record("fork", name, checkpoint_id, new_name)
+                raise RefusedError("Sprites HTTP 403 for POST fork")
+            return super().fork(name, checkpoint_id, new_name, timeout_s)
+
+    api = OneForkRefused()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    assert len([c for c in sprites.calls if c[0] == "fork"]) == len(PLAN)
+    # The refused lens's own runner: one per-lens create beside the base's.
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) == 2, creates
+
+
+def test_the_base_does_not_outlive_a_review_whose_lens_failed(tmp_path):
+    """A lens that fails does not keep the base alive: the review ends,
+    the base is disposed, and the draft still names the failed lens."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    base_name = _sprite_name("fleet-base")
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    models[0] = ScriptedLensModel([READ_ALL])  # past the script's end: fails
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    failed = [lens for lens in result.lenses if lens.state is LensState.FAILED]
+    assert len(failed) == 1
+    assert not any(name.startswith(base_name) for name in sprites.live_names())
+
+
 def test_a_plan_the_pool_covers_starts_every_first_turn_together(tmp_path):
     """The all-at-once decision at the model: with the pool covering the
     plan, every planned lens's first model call is in flight before any

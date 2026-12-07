@@ -5675,3 +5675,70 @@ def test_the_mirror_uses_the_trace_views_scrub_not_the_bare_credentials(monkeypa
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     assert "[REDACTED:" in span.attributes["atlas.note"]
+def test_the_fleet_shares_the_runners_ledger_instance():
+    """The fleet records its base in the review's own runner-ledger
+    instance, not a second one on the same file: the ledger's lock is per
+    instance, and two instances writing one runners.ledger can drop an
+    entry between one read and the next."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class _Clock:
+        def monotonic(self):
+            return 0.0
+
+    class _Ledger:
+        pass
+
+    env2 = {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES2_TOKEN": "t2"}
+    ledger = _Ledger()
+    fleet = cli._fleet_for(
+        env2,
+        cli._live_sprites(env2),
+        _Clock(),
+        PrEvent("o/r", 1, "a" * 40),
+        None,
+        ledger,  # type: ignore[arg-type]
+    )
+    assert isinstance(fleet, ReviewFleet)
+    assert fleet.ledger is ledger
+
+
+def test_the_fleet_is_built_only_for_the_backend_that_forks():
+    """The fork-based review runs on the backend that has the operation:
+    a `sprites2` selection builds the fleet over that adapter, and any
+    other selection builds none -- the per-lens provisioning path, byte
+    for byte the review that always ran."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class _Clock:
+        def monotonic(self):
+            return 0.0
+
+    env2 = {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES2_TOKEN": "t2"}
+    sprites2 = cli._live_sprites(env2)
+    fleet = cli._fleet_for(
+        env2,
+        sprites2,
+        _Clock(),
+        PrEvent("o/r", 1, "a" * 40),
+        None,
+        None,  # type: ignore[arg-type]
+    )
+    assert isinstance(fleet, ReviewFleet)
+    assert fleet.base_name == f"{event_runner_name(PrEvent('o/r', 1, 'a' * 40))}-base"
+    assert (
+        cli._fleet_for(
+            {},
+            SpritesClient(_NoTransport(), "t1"),
+            _Clock(),
+            PrEvent("o/r", 1, "a" * 40),
+            None,
+            None,  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+
+class _NoTransport:
+    def stream(self, *a, **k):  # pragma: no cover - never called
+        raise AssertionError("no request is made here")
