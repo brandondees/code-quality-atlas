@@ -139,9 +139,15 @@ def split_body_detail(detail: str) -> tuple[str, str | None]:
     if length is None:
         return head, None
     start = length.end()
-    excerpt = rest[start : start + int(length.group(1))]
-    after = rest[start + int(length.group(1)) :].removeprefix(")")
-    return head + after, excerpt
+    declared = int(length.group(1))
+    excerpt = rest[start : start + declared]
+    after = rest[start + declared :]
+    if not after.startswith(")"):
+        # A declared length that does not land on the envelope's closing
+        # paren is not our envelope: fail closed to the whole detail as
+        # message, never fabricating an excerpt boundary.
+        return detail, None
+    return head + after[1:], excerpt
 
 
 def controller_detail(detail: str) -> str:

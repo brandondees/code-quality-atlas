@@ -2611,6 +2611,29 @@ def test_a_joined_failure_consolidates_its_excerpts_after_the_messages(tmp_path)
     assert "output-token limit" in controller_detail(outcome.detail)
 
 
+def test_an_over_long_declared_length_fails_closed():
+    """Fix round 2 on #1051: the envelope's declared length must land on
+    its closing paren. A length that does not -- over-long or short -- is
+    not our envelope: the parser fails closed to the whole detail as
+    message and no excerpt, never fabricating a boundary inside text it
+    cannot measure."""
+    from atlas_reviewer.ports import controller_detail, split_body_detail
+
+    excerpt = '{"error": "overloaded"}'
+    over_long = "OpenRouter HTTP 503 for https://x (body: [999]overloaded)"
+    assert split_body_detail(over_long) == (over_long, None)
+    assert controller_detail(over_long) == over_long
+    under_long = "OpenRouter HTTP 503 for https://x (body: [3]overloaded)"
+    assert split_body_detail(under_long) == (under_long, None)
+    assert controller_detail(under_long) == under_long
+    # A well-formed envelope still parses beside them.
+    well_formed = f"OpenRouter HTTP 503 for https://x (body: [{len(excerpt)}]{excerpt})"
+    assert split_body_detail(well_formed) == (
+        "OpenRouter HTTP 503 for https://x",
+        excerpt,
+    )
+
+
 def test_a_retry_still_needs_a_reservation(tmp_path):
     one_call = replace(LIMITS, max_calls=1, max_turns=1)
     outcome, model, _ = attempt(
