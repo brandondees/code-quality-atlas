@@ -60,6 +60,11 @@ ATLAS_GITHUB_APP_SLUG=
 ATLAS_GITHUB_WEBHOOK_SECRET=
 ATLAS_SPRITES_TOKEN=
 ATLAS_OPENROUTER_API_KEY=
+# Sprites 2 beta (optional): setting the backend selects the beta
+# organization's adapter; its token is that organization's own, never the
+# Sprites 1 one above.
+ATLAS_SPRITES_BACKEND=
+ATLAS_SPRITES2_TOKEN=
 ATLAS_ALLOW_LIVE_INFERENCE=1
 ATLAS_SERVICE_PROVIDER=openrouter
 ATLAS_HEAD_CHANGE_POLICY=keep

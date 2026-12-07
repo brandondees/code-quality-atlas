@@ -2969,6 +2969,7 @@ def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str
     values = [config.secret]
     for name in (
         "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         ENV_STORE_KEY,
     ):
@@ -3731,6 +3732,7 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
     scrub them, because the child's stderr is recorded here."""
     names = (
         "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         "ATLAS_GITHUB_INSTALLATION_TOKEN",
         # The OpenInference export's headers value (D105's stack): the

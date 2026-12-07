@@ -813,6 +813,26 @@ def test_the_key_probe_classifies_401_and_402_and_never_echoes_the_body(monkeypa
         )
 
 
+def test_the_sprites2_token_is_a_scrubbed_child_secret():
+    """The beta organization's token rides the review child like the
+    Sprites 1 token does: the child may hold it, and the service log
+    scrubs it wherever the child's stderr or a run record quotes it --
+    a second Fly organization's credential is as loud a leak as the
+    first."""
+    from atlas_reviewer.service import (
+        ServiceConfig,
+        _child_secrets,
+        _service_secrets,
+    )
+
+    env = _env(_source())
+    env["ATLAS_SPRITES2_TOKEN"] = "org2/secret"
+    assert "org2/secret" in _child_secrets(env)
+    assert "org2/secret" in _service_secrets(
+        ServiceConfig(secret=SECRET, allowlist=frozenset({"o/r"})), env
+    )
+
+
 def test_a_funding_key_is_scrubbed_and_boot_does_not_probe(tmp_path, monkeypatch):
     """The subscription key is a secret the service log scrubs, and
     building the service does not call the key endpoint. Kills scrubbing

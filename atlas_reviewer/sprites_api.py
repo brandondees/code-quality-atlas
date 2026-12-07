@@ -187,14 +187,16 @@ def _describe(method: str, url: str, resp: HttpResponse) -> str:
     return f"{message}; request id {request_id}" if request_id else message
 
 
-def _mark(
+def mark_failure(
     exc: BoundaryError, method: str, url: str, resp: HttpResponse | None
 ) -> BoundaryError:
     """Attaches the failure's evidence to the error it raises: the
     endpoint, the HTTP status when a response arrived, the request id
     that response named, and the body's own `retryable` verdict when it
     carried one. The telemetry reads these off the raised error,
-    so every Sprites failure is logged with what it can be traced by."""
+    so every Sprites failure is logged with what it can be traced by.
+    Shared with the Sprites 2 adapter, which raises through the same
+    mapping so both backends' failures carry the same evidence."""
     exc.endpoint = f"{method} {safe_url(url)}"
     if resp is not None:
         exc.http_status = resp.status
@@ -257,15 +259,22 @@ def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
     return readable_code, readable_seconds
 
 
-def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:
+def checked_response(method: str, url: str, resp: HttpResponse) -> HttpResponse:
+    """The status mapping every Sprites response of either backend goes
+    through: 404 is a `NotFoundError`, 429 a `RateLimitedError` carrying
+    its Retry-After, any other 4xx a `RefusedError`, and anything else
+    non-2xx a `BoundaryError`, each marked with its evidence. Shared with
+    the Sprites 2 adapter (`sprites2.Sprites2Client`)."""
     if resp.status == 404:
-        raise _mark(NotFoundError(_describe(method, url, resp)), method, url, resp)
+        raise mark_failure(
+            NotFoundError(_describe(method, url, resp)), method, url, resp
+        )
     if resp.status == 429:
         code, body_wait = _rate_limit_body(resp)
         retry_after = parse_retry_after(resp.header("Retry-After"))
         if retry_after is None:
             retry_after = body_wait
-        raise _mark(
+        raise mark_failure(
             RateLimitedError(
                 _describe(method, url, resp),
                 retry_after=retry_after,
@@ -276,9 +285,13 @@ def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:
             resp,
         )
     if 400 <= resp.status < 500:
-        raise _mark(RefusedError(_describe(method, url, resp)), method, url, resp)
+        raise mark_failure(
+            RefusedError(_describe(method, url, resp)), method, url, resp
+        )
     if not 200 <= resp.status < 300:
-        raise _mark(BoundaryError(_describe(method, url, resp)), method, url, resp)
+        raise mark_failure(
+            BoundaryError(_describe(method, url, resp)), method, url, resp
+        )
     return resp
 
 
@@ -333,9 +346,9 @@ class SpritesClient:
             # short, a stall -- raised before any response arrived: it
             # still names its endpoint, so the failure telemetry carries
             # what the request was even when the server never answered.
-            _mark(exc, method, url, None)
+            mark_failure(exc, method, url, None)
             raise
-        return _checked(method, url, resp)
+        return checked_response(method, url, resp)
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -410,9 +423,9 @@ class SpritesClient:
                 StreamWindow(timeout_s, first_byte_s),
             )
         except BoundaryError as exc:
-            _mark(exc, "POST", request.url, None)
+            mark_failure(exc, "POST", request.url, None)
             raise
-        return _checked("POST", request.url, resp).body
+        return checked_response("POST", request.url, resp).body
 
     def write_file(
         self, name: str, path: str, data: bytes, timeout_s: float | None = None
@@ -445,9 +458,9 @@ class SpritesClient:
                 "PUT", url, headers, data, StreamWindow(window)
             )
         except BoundaryError as exc:
-            _mark(exc, "PUT", url, None)
+            mark_failure(exc, "PUT", url, None)
             raise
-        return _write_response_size(_checked("PUT", url, resp))
+        return _write_response_size(checked_response("PUT", url, resp))
 
     def delete(self, name: str) -> None:
         self._call("DELETE", self._path(name))

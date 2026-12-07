@@ -268,6 +268,7 @@ from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
     FIRST_FRAME_BUDGET_S,
+    MEMORY_LIMIT_MB,
     SETUP_FILE_MAX_BYTES,
     TOOLCHAIN_ROOT,
     TRIVIAL_TOOL,
@@ -307,6 +308,7 @@ from atlas_reviewer.snapshot import (
 )
 from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.source_limits import source_limits
+from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
 from atlas_reviewer.telemetry import (
@@ -353,6 +355,15 @@ ENV_INSTALLATION_ID = "ATLAS_GITHUB_INSTALLATION_ID"
 # set, the review does not read the App private key.
 ENV_INSTALLATION_TOKEN = "ATLAS_GITHUB_INSTALLATION_TOKEN"
 ENV_SPRITES_TOKEN = "ATLAS_SPRITES_TOKEN"
+ENV_SPRITES2_TOKEN = "ATLAS_SPRITES2_TOKEN"
+ENV_SPRITES_BACKEND = "ATLAS_SPRITES_BACKEND"
+# The adapter families behind the one `SpritesApi` port. The default is
+# the Sprites 1 organization the service has always run on; `sprites2`
+# selects the beta organization's adapter (the fork-based review flow
+# selects on the same variable), so switching back is configuration,
+# not a code deploy.
+BACKEND_SPRITES1 = "sprites1"
+BACKEND_SPRITES2 = "sprites2"
 ENV_OPENROUTER_KEY = "ATLAS_OPENROUTER_API_KEY"
 ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 # The baked toolchain archive's path on the controller host (issue #819,
@@ -832,7 +843,7 @@ def _live_wiring(
     runner: str,
     credentials: _Credentials,
 ) -> _Wiring:
-    _require_env(env, ENV_SPRITES_TOKEN)
+    _require_sprites_token(env)
     clock = SystemClock()
     # The transport's response ceiling is the configured archive cap: the
     # tarball read passes the same bound explicitly, and no GitHub reply
@@ -2132,10 +2143,43 @@ def _emit(draft: str, out_path: str | None, out: TextIO, err: TextIO) -> bool:
     return True
 
 
+def _require_sprites_token(env: Mapping[str, str]) -> str:
+    """The selected backend's own token: `sprites2` runs on the beta Fly
+    organization and takes `ATLAS_SPRITES2_TOKEN`; the Sprites 1 default
+    takes `ATLAS_SPRITES_TOKEN`. A v2-only deployment holds no Sprites 1
+    secret, so the requirement follows the selection, not the other way
+    round."""
+    if _sprites_backend(env) == BACKEND_SPRITES2:
+        return _require_env(env, ENV_SPRITES2_TOKEN)
+    return _require_env(env, ENV_SPRITES_TOKEN)
+
+
+def _sprites_backend(env: Mapping[str, str]) -> str:
+    """The configured backend's value, validated: only the two adapter
+    families this deployment ships are accepted, so a misspelling stops
+    the command instead of silently selecting whichever backend the typo
+    falls nearest."""
+    value = env.get(ENV_SPRITES_BACKEND, BACKEND_SPRITES1)
+    if value not in (BACKEND_SPRITES1, BACKEND_SPRITES2):
+        raise UsageError(
+            f"{ENV_SPRITES_BACKEND} must be {BACKEND_SPRITES1} or "
+            f"{BACKEND_SPRITES2}, not {value!r}"
+        )
+    return value
+
+
 def _live_sprites(env: Mapping[str, str]) -> SpritesApi:
-    return SpritesClient(
-        UrllibStreamingTransport(), _require_env(env, ENV_SPRITES_TOKEN)
-    )
+    """The Sprites adapter the command runs on, selected by
+    configuration (`ATLAS_SPRITES_BACKEND`) so a deployment moves between
+    the Sprites 1 organization and the Sprites 2 beta without a code
+    deploy. Each backend requires its own organization's token."""
+    if _sprites_backend(env) == BACKEND_SPRITES2:
+        return Sprites2Client(
+            UrllibStreamingTransport(),
+            _require_sprites_token(env),
+            ram_gb=MEMORY_LIMIT_MB / 1024,
+        )
+    return SpritesClient(UrllibStreamingTransport(), _require_sprites_token(env))
 
 
 def _cmd_sweep(args: argparse.Namespace, run: _Run) -> int:
