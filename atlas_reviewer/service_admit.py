@@ -284,6 +284,7 @@ _ADMISSION_KEYS = (
     "review_base_include",
     "review_base_exclude",
     "review_skip_events",
+    "review_requesters",
 )
 _KEY_LINES = {
     key: re.compile(rf"^{key}:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
@@ -344,13 +345,18 @@ class RepoAdmission:
     reviewed. The draft state and the
     head branch are never narrowable here: the PR author controls both,
     and a rule on either would let an author opt their own PR out of
-    review. ``notes`` names the unusable lines, non-empty only when some
+    review. ``requesters`` is the ``review_requesters`` entries -- the
+    requester policy's raw entries, which widen rather than narrow and
+    so are never read by ``narrow``; the handler turns them into a
+    policy and falls back to the default when the line is unusable.
+    ``notes`` names the unusable lines, non-empty only when some
     line was seen and ignored, so "line present but unusable" can be
     told apart from "no line"."""
 
     base_include: tuple[str, ...] = ()
     base_exclude: tuple[str, ...] = ()
     skip_events: frozenset[str] = frozenset()
+    requesters: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
 
@@ -395,6 +401,7 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
         base_include=values.get("review_base_include", ()),
         base_exclude=values.get("review_base_exclude", ()),
         skip_events=frozenset(values.get("review_skip_events", ())),
+        requesters=values.get("review_requesters", ()),
         notes=tuple(notes),
     )
 
@@ -411,11 +418,20 @@ def _matching_key(line: str) -> tuple[str, str | None] | None:
     return None
 
 
+_KEY_DEFAULTS = {
+    "review_base_include": "no base-branch include",
+    "review_base_exclude": "no base-branch exclude",
+    "review_skip_events": "no skipped event",
+    "review_requesters": "the repository's owner as the requester",
+}
+
+
 def _unusable_note(key: str) -> str:
     return (
         f"the reviewed repo's default-branch {REVIEW_MD} carries a {key}: line "
         "that is present but not usable; it is ignored and the default "
-        f"(no {key.removeprefix('review_').replace('_', ' ')}) stands"
+        f"({_KEY_DEFAULTS.get(key, 'no ' + key.removeprefix('review_').replace('_', ' '))})"
+        " stands"
     )
 
 
@@ -438,6 +454,8 @@ def _entry_ok(key: str, entry: str) -> bool:
         return False
     if key == "review_skip_events":
         return entry in SKIPPABLE_EVENTS
+    if key == "review_requesters":
+        return _requester_entry_ok(entry)
     return _BRANCH_PATTERN.fullmatch(entry) is not None
 
 
@@ -513,3 +531,196 @@ def _pattern_matches(pattern: str, name: str) -> bool:
     if pattern.endswith("*"):
         return name.startswith(pattern[:-1])
     return name == pattern
+
+
+# The requester policy (issue #1052): who may ask the service for a
+# review. One more admission key in the default-branch ``REVIEW.md``,
+# ``review_requesters``, whose entries are the grammar below. It is a
+# *widening* of the operator's envelope -- today only the repository's
+# owner can trigger a review -- so it is bounded twice: only someone who
+# can merge to the default branch can widen it, and the operator's spend
+# bounds still apply before any read. Because it widens, it fails closed
+# the opposite way the narrowing keys above do: an unusable line falls
+# back to the *default policy*, never to a partial list -- keeping
+# ``owner`` while dropping an unknown entry would be exactly the
+# widening a typo must not produce.
+#
+# The default keeps today's behavior: the repository's owner. When the
+# operator set ``ATLAS_REVIEW_COMMAND_LOGIN``, the default is that one
+# login instead, as the comment trigger already works. A repo's key,
+# when present and usable, replaces the default. The env var stays the
+# operator default for now; a later cleanup can retire it once repos
+# carry the key.
+#
+# Deliberately absent: a ``read``, ``triage`` or "anyone" level. Every
+# request costs money, so ``permission:write`` is the floor, and the
+# operator's allowlist and the per-tenant spend bounds still gate before
+# any read.
+REQUESTER_OWNER_ENTRY = "owner"
+REQUESTER_PERMISSION_PREFIX = "permission:"
+REQUESTER_USER_PREFIX = "user:"
+REQUESTER_TEAM_PREFIX = "team:"
+REQUESTER_PERMISSION_LEVELS = ("write", "maintain", "admin")
+# A GitHub login: alphanumerics and single inner hyphens, at most 39
+# characters. A team spec is ``<org>/<slug>``, the org a login-shaped
+# name and the slug letters, digits, hyphens and underscores.
+_LOGIN_PATTERN = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}")
+_ORG_PATTERN = r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}"
+_TEAM_SLUG_PATTERN = r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?"
+_TEAM_PATTERN = re.compile(rf"{_ORG_PATTERN}/{_TEAM_SLUG_PATTERN}")
+# The effective repo roles, lowest first. A permission entry is a floor:
+# the requester's effective role must be at least the entry's level.
+_ROLE_RANK = {
+    "none": 0,
+    "read": 1,
+    "triage": 2,
+    "write": 3,
+    "maintain": 4,
+    "admin": 5,
+}
+
+
+@dataclass(frozen=True)
+class RequesterPolicy:
+    """One repo's requester policy, parsed from its default-branch
+    ``REVIEW.md``. ``users`` holds the ``user:`` logins lowercased;
+    ``permissions`` the ``permission:`` floors as written; ``teams`` the
+    ``team:`` specs as ``(org, slug)`` pairs, lowercased. The owner and
+    org comparisons are case-insensitive because GitHub logins are."""
+
+    owner: bool = False
+    users: frozenset[str] = frozenset()
+    permissions: tuple[str, ...] = ()
+    teams: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class RequesterFacts:
+    """What the payload and the API lookups establish about one
+    requester. Everything unknown -- a lookup that failed, timed out or
+    was refused, a permission never read -- reads as its no-match value,
+    so the pure decision cannot widen on missing evidence.
+
+    ``repo_owner_is_user`` is False for an org-owned repo and for a
+    payload that does not name the owner's type, so the ``owner`` entry
+    can only match on a user-owned repo from the payload alone. The
+    org-owner and team-membership lookups need the Organization
+    **Members: read** permission the App does not hold yet, so
+    ``org_owner`` and ``teams`` stay at their empty defaults until that
+    permission exists (issue #1052, slice 5) -- which is today's
+    behavior on an org repo, not a widening."""
+
+    repo_owner_login: str = ""
+    repo_owner_is_user: bool = False
+    permission: str | None = None
+    teams: tuple[tuple[str, str], ...] = ()
+    org_owner: bool = False
+
+
+def _requester_entry_ok(entry: str) -> bool:
+    if entry == REQUESTER_OWNER_ENTRY:
+        return True
+    for prefix, pattern in (
+        (REQUESTER_PERMISSION_PREFIX, None),
+        (REQUESTER_USER_PREFIX, _LOGIN_PATTERN),
+        (REQUESTER_TEAM_PREFIX, _TEAM_PATTERN),
+    ):
+        if entry.startswith(prefix):
+            rest = entry.removeprefix(prefix)
+            if pattern is None:
+                return rest.lower() in REQUESTER_PERMISSION_LEVELS
+            return pattern.fullmatch(rest) is not None
+    return False
+
+
+def parse_requester_policy(entries: tuple[str, ...]) -> RequesterPolicy | None:
+    """The policy one line's entries name, or None when any entry is
+    outside the grammar. The whole line falls together: one unknown
+    entry makes every entry of it unusable, so a malformed line can
+    never leave a widened fragment behind."""
+    owner = False
+    users: set[str] = set()
+    permissions: list[str] = []
+    teams: list[tuple[str, str]] = []
+    for entry in entries:
+        if not _requester_entry_ok(entry):
+            return None
+        if entry == REQUESTER_OWNER_ENTRY:
+            owner = True
+        elif entry.startswith(REQUESTER_PERMISSION_PREFIX):
+            permissions.append(entry.removeprefix(REQUESTER_PERMISSION_PREFIX).lower())
+        elif entry.startswith(REQUESTER_USER_PREFIX):
+            users.add(entry.removeprefix(REQUESTER_USER_PREFIX).lower())
+        else:
+            org, _, slug = entry.removeprefix(REQUESTER_TEAM_PREFIX).partition("/")
+            teams.append((org.lower(), slug.lower()))
+    return RequesterPolicy(
+        owner=owner,
+        users=frozenset(users),
+        permissions=tuple(permissions),
+        teams=tuple(teams),
+    )
+
+
+def default_requester_policy(command_login: str) -> RequesterPolicy:
+    """The policy when the repo's key is absent or unusable: the
+    repository's owner, or the operator's one command login when the
+    deployment named one -- today's comment trigger, unchanged."""
+    if command_login:
+        return RequesterPolicy(users=frozenset({command_login.lower()}))
+    return RequesterPolicy(owner=True)
+
+
+def requester_policy(admission: RepoAdmission, command_login: str) -> RequesterPolicy:
+    """The repo's policy as the handler sees it: the default-branch
+    ``review_requesters`` line when it is present and usable, the
+    default otherwise. An unusable line and an absent line land in the
+    same place on purpose -- the default -- so a typo cannot leave a
+    widened fragment standing."""
+    if admission.requesters:
+        parsed = parse_requester_policy(admission.requesters)
+        if parsed is not None:
+            return parsed
+    return default_requester_policy(command_login)
+
+
+def requester_allowed(
+    policy: RequesterPolicy, login: str, facts: RequesterFacts
+) -> bool:
+    """The pure allow-or-deny decision: does ``login`` pass ``policy``?
+
+    Any one matching entry allows. The comparisons are case-insensitive;
+    a permission entry is a floor over the requester's effective role,
+    and a permission that was never read -- or one the role table does
+    not name -- matches nothing. A ``team:`` entry matches only the team
+    memberships ``facts`` carries, which no lookup fills yet, so it
+    matches no one until slice 5."""
+    name = login.lower()
+    if not name:
+        return False
+    if name in policy.users:
+        return True
+    if policy.owner and _owner_match(name, facts):
+        return True
+    if _permission_match(policy.permissions, facts.permission):
+        return True
+    return any(team in facts.teams for team in policy.teams)
+
+
+def _owner_match(name: str, facts: RequesterFacts) -> bool:
+    """The ``owner`` entry: the account that owns a user-owned repo, or
+    an org owner. The org side needs the Members: read lookup, so on an
+    org repo ``facts.org_owner`` is the only word; absent it, no one
+    matches -- today's behavior."""
+    if facts.repo_owner_is_user and facts.repo_owner_login.lower() == name:
+        return True
+    return facts.org_owner
+
+
+def _permission_match(floors: tuple[str, ...], permission: str | None) -> bool:
+    if not floors or not isinstance(permission, str):
+        return False
+    rank = _ROLE_RANK.get(permission.strip().lower())
+    if rank is None:
+        return False
+    return any(rank >= _ROLE_RANK[level] for level in floors)
