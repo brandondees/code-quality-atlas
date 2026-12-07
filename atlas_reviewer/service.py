@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -113,12 +113,16 @@ from atlas_reviewer.service_admit import (
     Admitted,
     Ignored,
     RepoAdmission,
+    RequesterFacts,
     admit,
     admit_comment,
     default_branch,
     narrow,
     parse_delivery,
     parse_repo_admission,
+    requester_allowed,
+    requester_policy,
+    role_rank,
     signature_matches,
 )
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
@@ -293,10 +297,21 @@ class ServiceConfig:
     # being `OWNER`; the setting exists for a deployment whose review
     # commands come from an account that is not the owner.
     review_command_login: str = ""
+    # The App's slug (issue #1052): the service's own bot login,
+    # `{slug}[bot]`, is the one identity the self-loop guard blocks
+    # before any policy check, on every requester-driven trigger. Empty
+    # -- a deployment that names no slug -- derives no bot login, and
+    # the guard blocks nothing; the deployment is then one that never
+    # said who it is.
+    app_slug: str = ""
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
             raise ServiceError("the webhook secret must be at least 16 characters")
+        if self.app_slug and not (
+            self.app_slug.isascii() and self.app_slug.replace("-", "").isalnum()
+        ):
+            raise ServiceError("ATLAS_GITHUB_APP_SLUG must be an App slug")
         if not self.allowlist:
             raise ServiceError("the repository allowlist is empty")
         if (
@@ -377,6 +392,12 @@ class HttpResult:
 # against them.
 CommentHeadReader = Callable[[str, int], "CommentHead"]
 
+# The collaborator-permission lookup behind the requester policy's
+# ``permission:`` entries (#1052): a repository and a login in, the
+# user's effective role name out -- or an exception, which the caller
+# treats as the gap and as "doesn't match", never as a widened allow.
+PermissionReader = Callable[[str, str], str]
+
 
 @dataclass(frozen=True)
 class CommentHead:
@@ -407,6 +428,7 @@ def handle_delivery(
     telemetry: Telemetry | None = None,
     admission_reader: AdmissionReader | None = None,
     comment_head_reader: CommentHeadReader | None = None,
+    permission_reader: PermissionReader | None = None,
     spend: DailySpend | None = None,
     installations: InstallationStore | None = None,
 ) -> HttpResult:
@@ -442,6 +464,8 @@ def handle_delivery(
             classifier=classifier,
             telemetry=telemetry,
             head_reader=comment_head_reader,
+            admission_reader=admission_reader,
+            permission_reader=permission_reader,
             spend=spend,
         )
     if event_name != "pull_request":
@@ -481,7 +505,11 @@ def handle_delivery(
             # delivery that would otherwise be queued, and a repo can
             # only ever narrow what the operator already admits.
             admission = _repo_admission(
-                admission_reader, payload, decision.event, telemetry
+                admission_reader,
+                decision.event.repo,
+                default_branch(payload),
+                _fields(decision.event),
+                telemetry,
             )
             skipped = narrow(payload, admission)
             if isinstance(skipped, Ignored):
@@ -512,6 +540,8 @@ def _comment_delivery(
     classifier: PushClassifier | None,
     telemetry: Telemetry | None,
     head_reader: CommentHeadReader | None,
+    admission_reader: AdmissionReader | None,
+    permission_reader: PermissionReader | None,
     spend: DailySpend | None,
 ) -> HttpResult:
     """The comment trigger's dispatch: parse, then decide. An
@@ -527,6 +557,8 @@ def _comment_delivery(
         classifier=classifier,
         telemetry=telemetry,
         head_reader=head_reader,
+        admission_reader=admission_reader,
+        permission_reader=permission_reader,
         spend=spend,
     )
 
@@ -540,20 +572,26 @@ def _comment_command(
     classifier: PushClassifier | None,
     telemetry: Telemetry | None,
     head_reader: CommentHeadReader | None,
+    admission_reader: AdmissionReader | None,
+    permission_reader: PermissionReader | None,
     spend: DailySpend | None,
 ) -> HttpResult:
     """The comment trigger (D105): one admitted `/atlas review` comment
     queues the usual review of the pull request's current head.
 
-    The operator's envelope -- the allowlist, the trigger identity, the
-    exact command, an open non-draft PR -- is all admission's, checked
-    before anything is read. The repo's own narrowing is deliberately
-    not applied here: it narrows *event-driven* admission by the
-    delivery's pull-request fields, which an ``issue_comment`` payload
-    does not carry, and a review the repo's owner explicitly asked for
-    is the request itself, not an event to skip. The spend bounds apply
-    as on any delivery, before the read: a repo over its day's budget
-    costs no read and no review.
+    The operator's envelope -- the allowlist, the exact command, an open
+    non-draft PR -- is all admission's, checked before anything is read.
+    Who may ask is the repo's own requester policy (#1052), read from
+    the ``REVIEW.md`` on the repository's **default branch** and decided
+    through one gate with the native trigger's: the comment's
+    ``user.login`` against the policy, with the collaborator-permission
+    lookup the policy's ``permission:`` entries need. The repo's own
+    narrowing is deliberately not applied here -- it narrows
+    *event-driven* admission by the delivery's pull-request fields,
+    which an ``issue_comment`` payload does not carry, and a review the
+    requester explicitly asked for is the request itself, not an event
+    to skip. The spend bounds apply as on any delivery, before any
+    read: a repo over its day's budget costs no read and no review.
 
     The head is resolved with one bounded read -- the payload does not
     carry it -- and the read's own authoritative answer is what the
@@ -561,12 +599,13 @@ def _comment_command(
     and a pull request that closed or turned draft in between, or whose
     payload carried no draft flag at all, must not queue a paid review.
     A read that fails, times out, or names no head ignores the comment
-    with the fixed reason and the gap on the telemetry. The queue's own
-    dedupe then decides, exactly as a ``pull_request`` delivery would:
-    a head already settled is a duplicate, a newer head decides
-    keep-or-cancel under the configured policy."""
+    with the fixed reason and the gap on the telemetry. The policy's
+    reads and the head read share the handler's one read budget. The
+    queue's own dedupe then decides, exactly as a ``pull_request``
+    delivery would: a head already settled is a duplicate, a newer head
+    decides keep-or-cancel under the configured policy."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
-    trigger = admit_comment(payload, config.allowlist, config.review_command_login)
+    trigger = admit_comment(payload, config.allowlist, _bot_logins(config))
     if isinstance(trigger, Ignored):
         return HttpResult(202, b"ignored\n", f"ignored:{trigger.reason}")
     fields: dict[str, str | int] = {"repo": trigger.repo, "pr": trigger.pr_number}
@@ -581,6 +620,20 @@ def _comment_command(
                 error=f"{refusal} ({gap})" if gap else refusal,
             )
             return HttpResult(202, b"ignored\n", f"ignored:{skip_reason(refusal)}")
+    read_started = _monotonic()
+    denied = _requester_gate(
+        config,
+        payload,
+        trigger.repo,
+        trigger.requester,
+        fields,
+        admission_reader=admission_reader,
+        permission_reader=permission_reader,
+        telemetry=telemetry,
+        read_started=read_started,
+    )
+    if denied is not None:
+        return HttpResult(202, b"ignored\n", f"ignored:{denied.reason}")
     if head_reader is None:
         gap = (
             "no head reader is configured; the App credentials are absent"
@@ -594,7 +647,7 @@ def _comment_command(
             head_reader,
             trigger.repo,
             trigger.pr_number,
-            budget_s=_READ_BUDGET_S,
+            budget_s=_budget_left(read_started),
             what="head read",
         )
     if not isinstance(head, CommentHead) or not head.head_sha:
@@ -639,17 +692,20 @@ def _comment_command(
 
 
 def _repo_admission(
-    reader: AdmissionReader,
-    payload: Mapping[str, Any],
-    event: PrEvent,
+    reader: AdmissionReader | None,
+    repo: str,
+    branch: str,
+    fields: dict[str, str | int],
     telemetry: Telemetry | None,
 ) -> RepoAdmission:
     """The reviewed repo's own narrowing, read from the ``REVIEW.md`` on
     the repository's **default branch** -- the branch that changes only
     through reviewed merges, never the PR head and never the PR's own
     base branch, both of which a same-repo PR's author controls
-    (round-1 review of #756, Major 1). An empty default branch in the
-    payload is recovered by the reader's own read-only lookup.
+    (round-1 review of #756, Major 1). An empty ``branch`` is recovered
+    by the reader's own read-only lookup. ``fields`` names the delivery
+    on the telemetry record, with or without the head SHA the comment
+    trigger's caller does not have yet.
 
     The read runs under the handler's shared read budget, in a helper
     thread, the way the head-change classification does. A read that
@@ -657,12 +713,15 @@ def _repo_admission(
     to the default -- which narrows nothing, so the operator's envelope
     stands and nothing is widened -- and the gap is on the telemetry.
     No file at all is the ordinary unconfigured repo: the default
-    stands, silently."""
+    stands, silently. A reader the deployment cannot build -- no App
+    credentials -- stands on the default the same way."""
+    if reader is None:
+        return NO_NARROWING
     started = telemetry.elapsed() if telemetry is not None else 0.0
     raw, gap, timed_out = _call_bounded(
         reader,
-        event.repo,
-        default_branch(payload),
+        repo,
+        branch,
         budget_s=_READ_BUDGET_S,
         what="admission read",
     )
@@ -671,7 +730,7 @@ def _repo_admission(
             _record(
                 telemetry,
                 "repo admission",
-                _fields(event),
+                fields,
                 start_s=started,
                 error=gap,
                 timed_out=timed_out,
@@ -682,11 +741,126 @@ def _repo_admission(
         _record(
             telemetry,
             "repo admission",
-            _fields(event),
+            fields,
             start_s=started,
             error="; ".join(admission.notes),
         )
     return admission
+
+
+def _bot_logins(config: ServiceConfig) -> frozenset[str]:
+    """The identities the self-loop guard blocks on every
+    requester-driven trigger: the service's own bot login derived from
+    the App slug, and -- once slice 3 lands -- every configured decoy
+    login. A delivery from any of them is the service talking to
+    itself, never a request to serve, and the block stands even when a
+    repo's policy names the login."""
+    if not config.app_slug:
+        return frozenset()
+    return frozenset({f"{config.app_slug}[bot]"})
+
+
+def _budget_left(read_started: float | None) -> float:
+    """What is left of the handler's shared read budget: the full budget
+    when no read has run yet, else the budget minus what the reads so
+    far spent. A caller that has none left gets zero, and its read is
+    given up on immediately."""
+    if read_started is None:
+        return _READ_BUDGET_S
+    return max(_READ_BUDGET_S - (_monotonic() - read_started), 0.0)
+
+
+def _requester_gate(
+    config: ServiceConfig,
+    payload: Mapping[str, Any],
+    repo: str,
+    requester: str,
+    fields: dict[str, str | int],
+    *,
+    admission_reader: AdmissionReader | None,
+    permission_reader: PermissionReader | None,
+    telemetry: Telemetry | None,
+    read_started: float,
+) -> Ignored | None:
+    """Who may ask (#1052): the requester against the repo's policy, the
+    one gate every requester-driven trigger passes.
+
+    The policy is read from the ``REVIEW.md`` on the repository's
+    **default branch** -- the branch that changes only through reviewed
+    merges, never the PR head or the PR's own base branch, either of
+    which the requester could control. A read that fails or names no
+    file stands on the default policy, which is today's behavior, and
+    the gap is on the telemetry only. The collaborator-permission
+    lookup runs only when the parsed policy carries a ``permission:``
+    entry -- one read, not one per entry -- and a lookup that fails,
+    times out or is refused counts as "doesn't match". A denial is the
+    fixed ``commenter`` reason, with the gap that caused it recorded and
+    nothing posted to GitHub."""
+    started = telemetry.elapsed() if telemetry is not None else 0.0
+    admission = _repo_admission(
+        admission_reader, repo, default_branch(payload), fields, telemetry
+    )
+    policy = requester_policy(admission, config.review_command_login)
+    facts = _requester_facts(payload)
+    if requester_allowed(policy, requester, facts):
+        # The payload's own facts already admit the requester -- an
+        # ``owner`` match on a user-owned repo, a named ``user:`` entry
+        # -- so no lookup runs: the gate costs no read for a requester
+        # the policy decides without one.
+        return None
+    if not policy.permissions:
+        return Ignored("commenter")
+    if permission_reader is None:
+        gap = (
+            "no collaborator-permission reader is configured; the App"
+            " credentials are absent or malformed, so the requester's"
+            " repo role cannot be looked up"
+        )
+        _record(
+            telemetry,
+            "review skipped",
+            {**fields, "reason": "commenter"},
+            start_s=started,
+            error=gap,
+        )
+        return Ignored("commenter")
+    permission, gap, timed_out = _call_bounded(
+        permission_reader,
+        repo,
+        requester,
+        budget_s=_budget_left(read_started),
+        what="collaborator permission read",
+    )
+    if gap:
+        _record(
+            telemetry,
+            "review skipped",
+            {**fields, "reason": "commenter"},
+            start_s=started,
+            error=gap,
+            timed_out=timed_out,
+        )
+        return Ignored("commenter")
+    facts = replace(facts, permission=permission)
+    if not requester_allowed(policy, requester, facts):
+        return Ignored("commenter")
+    return None
+
+
+def _requester_facts(payload: Mapping[str, Any]) -> RequesterFacts:
+    """The payload's own facts about the repository's owner, the
+    ``owner`` entry's user-repo side. An owner the payload does not name,
+    or names with no ``User`` type, matches nothing: the org side needs
+    the Members: read lookup the App does not hold yet, and a payload
+    that omits the type cannot prove a user-owned repo."""
+    repository = payload.get("repository")
+    owner = repository.get("owner") if isinstance(repository, dict) else None
+    login = owner.get("login") if isinstance(owner, dict) else None
+    owner_type = owner.get("type") if isinstance(owner, dict) else None
+    return RequesterFacts(
+        repo_owner_login=login if isinstance(login, str) else "",
+        repo_owner_is_user=isinstance(owner_type, str) and owner_type == "User",
+    )
 
 
 PushClassifier = Callable[[PrEvent, PrEvent], PushClass]
@@ -2157,6 +2331,7 @@ class _Handler(BaseHTTPRequestHandler):
             telemetry=getattr(self.server, "telemetry", None),
             admission_reader=getattr(self.server, "admission_reader", None),
             comment_head_reader=getattr(self.server, "comment_head_reader", None),
+            permission_reader=getattr(self.server, "permission_reader", None),
             spend=getattr(self.server, "spend", None),
             installations=getattr(self.server, "installations", None),
         )
@@ -2221,6 +2396,7 @@ class ReviewServer(ThreadingHTTPServer):
     telemetry: Telemetry | None = None
     admission_reader: AdmissionReader | None = None
     comment_head_reader: CommentHeadReader | None = None
+    permission_reader: PermissionReader | None = None
     spend: DailySpend | None = None
     installations: InstallationStore | None = None
 
@@ -2285,6 +2461,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         budget = repo_daily_budget_usd(env)
         retention = retention_days(env)
         command_login = env.get("ATLAS_REVIEW_COMMAND_LOGIN", "").strip()
+        app_slug = env.get("ATLAS_GITHUB_APP_SLUG", "").strip()
         # Validated here so a mistyped per-tenant bound stops the service
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
@@ -2309,6 +2486,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         repo_daily_budget_usd=budget,
         installation_retention_days=retention,
         review_command_login=command_login,
+        app_slug=app_slug,
     )
 
 
@@ -2492,6 +2670,8 @@ def serve(
     admission_reason: str = "",
     comment_head_reader: CommentHeadReader | None = None,
     comment_head_reason: str = "",
+    permission_reader: PermissionReader | None = None,
+    permission_reason: str = "",
     post_config_fetcher: PostConfigFetcher | None = None,
     post_config_reason: str = "",
     spend: DailySpend | None = None,
@@ -2589,6 +2769,7 @@ def serve(
         server.telemetry = telemetry
         server.admission_reader = admission_reader
         server.comment_head_reader = comment_head_reader
+        server.permission_reader = permission_reader
         server.spend = spend
         server.installations = store
         # A pending head stranded by a crash or a failed save (round-1
@@ -2626,6 +2807,19 @@ def serve(
                 "atlas-reviewer: the comment trigger is off: a"
                 f" `{REVIEW_COMMAND}` comment cannot resolve the pull"
                 f" request's head ({comment_head_reason})"
+            )
+        if permission_reader is None and permission_reason:
+            # The requester policy's `permission:` entries (#1052)
+            # cannot be decided without the collaborator-permission
+            # lookup; that is a gap named at boot, and a policy that
+            # names one then denies every requester it would admit --
+            # fail closed -- while the owner and `user:` entries still
+            # work off the payload alone.
+            log(
+                "atlas-reviewer: the collaborator-permission lookup is"
+                f" off: `permission:` entries in a repo's"
+                f" review_requesters policy match no one"
+                f" ({permission_reason})"
             )
         if post_config_fetcher is None and post_config_reason:
             # The repo's own post settings -- the severity floor and the
@@ -2889,6 +3083,41 @@ def _comment_head_reader(
     return read, ""
 
 
+def _permission_reader(
+    config: ServiceConfig, env: Mapping[str, str]
+) -> tuple[PermissionReader | None, str]:
+    """The collaborator-permission reader behind the requester policy's
+    ``permission:`` entries (issue #1052), built from the same read-only
+    App client the other parent reads use, and the reason there is none.
+
+    The reader answers the requester's effective role on the repository
+    -- the reply's ``role_name`` when it names a role the policy's floor
+    table ranks, else the reply's base ``permission`` -- and raises on
+    anything it cannot name a role from: a failed, refused or
+    unanswerable lookup is the gap the gate records, and \"doesn't
+    match\", never a widened allow. The read needs the repository's
+    Metadata read permission, which every App installation holds, so
+    the read-only mint the other readers use covers it."""
+    client, reason = _read_client(config, env)
+    if client is None:
+        return None, reason
+
+    def read(repo: str, login: str) -> str:
+        reply = client.get_collaborator_permission(repo, login)
+        role_name = reply.get("role_name") if isinstance(reply, dict) else None
+        if role_rank(role_name) is not None and isinstance(role_name, str):
+            return role_name
+        permission = reply.get("permission") if isinstance(reply, dict) else None
+        if role_rank(permission) is not None and isinstance(permission, str):
+            return permission
+        raise BoundaryError(
+            f"the collaborator-permission reply for {login} on {repo}"
+            " names no role the policy's floor table ranks"
+        )
+
+    return read, ""
+
+
 def _post_config_fetcher(
     config: ServiceConfig, env: Mapping[str, str]
 ) -> tuple[PostConfigFetcher | None, str]:
@@ -3093,6 +3322,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     classifier, classifier_reason = _head_change_classifier(config, env)
     admission_reader, admission_reason = _repo_admission_reader(config, env)
     comment_head_reader, comment_head_reason = _comment_head_reader(config, env)
+    permission_reader, permission_reason = _permission_reader(config, env)
     post_config_fetcher, post_config_reason = _post_config_fetcher(config, env)
     try:
         return serve(
@@ -3105,6 +3335,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             admission_reason=admission_reason,
             comment_head_reader=comment_head_reader,
             comment_head_reason=comment_head_reason,
+            permission_reader=permission_reader,
+            permission_reason=permission_reason,
             post_config_fetcher=post_config_fetcher,
             post_config_reason=post_config_reason,
             secret_sources=(
