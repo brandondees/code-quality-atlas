@@ -404,11 +404,21 @@ def test_the_admission_class_keys_draw_no_unsupported_note():
 
 
 def test_the_requester_policy_key_draws_no_unsupported_note():
-    """The requester policy key (issue #1052) is carried by the build and
-    honored by `service_admit.py` from the default branch, like the S4
-    admission keys above: a repo configuring it must not draw a false
-    "unsupported key" note on the review side."""
-    config = read_repo_config(_tarball({"REVIEW.md": b"review_requesters: owner\n"}))
+    """The requester policy keys (issue #1052) are carried by the build
+    and honored by `service_admit.py` from the default branch, like the
+    S4 admission keys above: a repo configuring them must not draw a
+    false "unsupported key" note on the review side."""
+    config = read_repo_config(
+        _tarball(
+            {
+                "REVIEW.md": (
+                    b"review_requesters: owner\n"
+                    b"review_request_actions: review_requested\n"
+                    b"review_request_teams: my-org/atlas-review\n"
+                )
+            }
+        )
+    )
     assert config.unsupported_notes == ()
 
 
