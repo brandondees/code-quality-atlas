@@ -884,6 +884,11 @@ def test_a_ci_fetch_failure_is_an_omission_and_holds_the_review_at_comment(
     lines = "\n".join(_context_omission_lines(draft))
     assert "CI evidence" in lines
     assert "fetch failed" in lines
+    # Fix round 2 on #1042: the omission's detail is controller text -- the
+    # fetch failure's own reason (exception text, URL) stays on the Missing
+    # item in the evidence, never in the omission the post renders.
+    assert "https://" not in lines
+    assert "could not fetch" not in lines
     assert Recording.first_turns
     for turn in Recording.first_turns:
         fenced = _ci_fence(turn)

@@ -51,7 +51,7 @@ from __future__ import annotations
 
 from atlas_reviewer.ci_citations import run_ids_held, section_text, unbacked_citations
 from atlas_reviewer.classify import classify
-from atlas_reviewer.domain import Omission, PrEvent
+from atlas_reviewer.domain import Missing, Omission, PrEvent
 from atlas_reviewer.draft import render_evidence
 from atlas_reviewer.gather import Collected, IngestConfig, gather_ci
 from atlas_reviewer.ports import Clock, GitHubReader
@@ -65,6 +65,25 @@ from atlas_reviewer.redact import (
 
 SOURCE = "CI evidence"
 LABEL = "ci-evidence"
+# The reason prefixes whose text is the adapter exception's own -- a URL,
+# an error message -- and map to the fixed omission detail (issue #926).
+# A cap or page cut's reason ("not read: ...") is controller text and
+# stays.
+_UNUSABLE_PREFIXES = ("could not fetch: ", "malformed: ")
+_UNUSABLE_DETAIL = (
+    "the response could not be used; what it would have held is UNKNOWN "
+    "in the evidence above"
+)
+
+
+def _omission_detail(failure: Missing) -> str:
+    """The omission's detail, for the post: a cap or page cut's reason is
+    controller text and stays; a fetch or parse failure's reason carries
+    the adapter exception's own text and maps to the fixed detail. The
+    full reason stays on the Missing item, UNKNOWN in the evidence."""
+    if failure.reason.startswith(_UNUSABLE_PREFIXES):
+        return _UNUSABLE_DETAIL
+    return failure.reason
 
 
 def ci_block(
@@ -125,8 +144,12 @@ def ci_block(
     # Every gather failure is an omission (D42), whatever else was read:
     # a check-run listing that could not be fetched is CI evidence nobody
     # saw, and the review cannot approve on a partial picture of the head.
+    # The omission's detail is controller text (issue #926's posting rule):
+    # a fetch or parse failure's own reason carries the adapter exception's
+    # text -- a URL, an error message -- and maps to the fixed detail; the
+    # full reason stays on the Missing item, UNKNOWN in the evidence.
     failures = tuple(
-        Omission(SOURCE, "fetch failed", failure.reason)
+        Omission(SOURCE, "fetch failed", _omission_detail(failure))
         for failure in collected.failures
     )
     if room is not None and room < MIN_FIT_CHARS:

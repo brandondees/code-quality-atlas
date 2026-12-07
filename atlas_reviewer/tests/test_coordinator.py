@@ -287,6 +287,108 @@ def test_any_other_bad_finding_gets_the_repair_turn_and_never_approves(
     assert result.event is not ReviewEvent.APPROVE
 
 
+def test_a_failed_lens_is_recorded_in_the_telemetry_with_its_cause(tmp_path):
+    """One telemetry event per lens failure (issue #926): the lens and the
+    causes-and-detail text the draft's own line renders, so a review whose
+    lenses all failed is diagnosable from the events file alone -- the
+    #1005 post that named five lenses and no cause is what this answers.
+    A lens that ran clean records no failure event."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    failed_telemetry = Telemetry(FakeClock())
+    bad = finding(note="x")
+    turn = final(finding(severity="nit"), bad)
+    failed_dir = tmp_path / "failed"
+    failed_dir.mkdir()
+    result, _model, _ = review(
+        failed_dir, [READ_ALL, turn, turn] * 2, telemetry=failed_telemetry
+    )
+    (lens,) = result.lenses
+    assert lens.state is LensState.FAILED
+    events = [e for e in failed_telemetry.events if e.step == "failed"]
+    assert [(e.phase, e.fields["lens"]) for e in events] == [("lens", LENS)]
+    assert "the reply did not meet the finding contract" in events[0].fields["why"]
+
+    clean_telemetry = Telemetry(FakeClock())
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    review(clean_dir, [READ_ALL, _acknowledge], telemetry=clean_telemetry)
+    assert not [e for e in clean_telemetry.events if e.step == "failed"]
+
+
+def test_a_failed_lens_reason_is_on_its_trace_span(tmp_path):
+    """#926, Brandon's scope: the failed lens's own why lives on its trace
+    span -- the place debug detail is allowed -- so the posted comment can
+    stay name-only beside the run's trace id. A clean lens's span carries
+    no failure attribute."""
+    from atlas_reviewer.tracing import memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    bad = finding(note="x")
+    turn = final(finding(severity="nit"), bad)
+    failed_dir = tmp_path / "failed"
+    failed_dir.mkdir()
+    try:
+        result, _model, _ = review(failed_dir, [READ_ALL, turn, turn] * 2, trace=trace)
+    finally:
+        trace.shutdown()
+    (lens,) = result.lenses
+    assert lens.state is LensState.FAILED
+    spans = [s for s in exporter.get_finished_spans() if s.name == "lens"]
+    assert len(spans) == 1
+    failure = spans[0].attributes["atlas.lens.failure"]
+    assert "the reply did not meet the finding contract" in str(failure)
+    assert spans[0].attributes["atlas.lens.state"] == "failed"
+
+    clean_trace, clean_exporter = memory_trace(lambda text: text)
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    try:
+        review(clean_dir, [READ_ALL, _acknowledge], trace=clean_trace)
+    finally:
+        clean_trace.shutdown()
+    clean = [s for s in clean_exporter.get_finished_spans() if s.name == "lens"]
+    assert all("atlas.lens.failure" not in s.attributes for s in clean)
+
+
+def test_a_model_errors_detail_rides_on_the_failure_span_and_event(tmp_path):
+    """Review round 1 on #1042: the failure surfaces match the ledger
+    line. A model error's recorded detail -- the message the provider
+    answered with -- rides on the lens span's failure reason and in the
+    telemetry event beside its cause label, not only an UNPARSED reply's
+    does; `retry_reasons` itself stays controller text."""
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    telemetry = Telemetry(FakeClock())
+    message = "OpenRouter HTTP 502 for https://openrouter.ai/api/v1/chat/completions"
+    try:
+        result, _sprites = _lenses(
+            tmp_path,
+            [LENS],
+            ScriptedLensModel([BoundaryError(message)]),
+            limits=replace(LIMITS, call_retries=0),
+            trace=trace,
+            telemetry=telemetry,
+        )
+    finally:
+        trace.shutdown()
+    failed = [r for r in result.lenses if r.state is LensState.FAILED]
+    assert failed
+    # The first failed entry is the call's own failure; the files-unread
+    # failure it leaves earns a continuation, whose own failure is the
+    # standing state -- each entry's detail is its own run's.
+    assert message in failed[0].outcome.detail
+    lens_spans = [s for s in exporter.get_finished_spans() if s.name == "lens"]
+    failure = str(lens_spans[0].attributes["atlas.lens.failure"])
+    assert "a model call failed" in failure
+    assert message in failure
+    events = [e for e in telemetry.events if e.step == "failed"]
+    assert events
+    assert any(message in str(e.fields["why"]) for e in events)
+
+
 def test_a_dropped_severity_is_scrubbed_quoted_and_cut_in_the_draft(tmp_path):
     hostile = f"{TOKEN} ``` </untrusted-data> <!-- x -->"
     long_raw = "".join(chr(ord("a") + i % 26) for i in range(200))
@@ -902,10 +1004,28 @@ def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_
     )  # fmt: skip
     (lens,) = result.lenses
     assert lens.state is LensState.NOT_RUN
-    assert lens.reason.startswith("no attempt was recorded: ")
-    assert "gzip" in lens.reason
+    # Fix round 2 on #1042: the runner's own note -- its error text -- is
+    # debug detail; the reason renders fixed, and the note stays on the
+    # runner report and the draft's Runner line.
+    assert lens.reason == "no attempt was recorded"
+    assert "gzip" not in lens.reason
     assert model.requests == []
     assert not result.coverage_complete
+    assert result.runner is not None and "gzip" in result.runner.note
+    draft = render_draft(result, Redactor())
+    assert "gzip" in draft
+    from atlas_reviewer.service_post import post_key, render_comment
+    from atlas_reviewer.service_run import MODE_AGENTIC, summarize_draft
+
+    report = summarize_draft(draft, expect=MODE_AGENTIC)
+    assert report.lenses_not_run == (f"{LENS}: no attempt was recorded",)
+    body = render_comment(
+        report,
+        post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
+        lambda item: item,
+    )
+    assert "no attempt was recorded" in body
+    assert "gzip" not in body
 
 
 def test_a_quote_of_removed_code_is_reported_as_removed_lines_with_its_siblings(
@@ -3193,8 +3313,7 @@ def test_a_rate_limited_create_degrades_only_that_lens(tmp_path, monkeypatch):
     assert by_lens[LENS].state is LensState.CLEAN
     refused = by_lens[OTHER]
     assert refused.state is LensState.NOT_RUN and refused.outcome is None
-    assert "refused to create" in refused.reason
-    assert "429" in refused.reason
+    assert refused.reason == "not started: the sandbox could not be created"
     assert models[1].requests == []
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert sum(name in refused_names for name in created) >= DEFAULT_CREATE_RETRIES + 1
@@ -3202,7 +3321,8 @@ def test_a_rate_limited_create_degrades_only_that_lens(tmp_path, monkeypatch):
     assert result.event is not ReviewEvent.APPROVE
     draft = render_draft(result, Redactor())
     assert "REVIEW INCOMPLETE" in draft
-    assert "NOT RUN" in draft and "429" in draft
+    assert "NOT RUN" in draft
+    assert "not started: the sandbox could not be created" in draft
 
 
 def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(tmp_path):
@@ -3227,7 +3347,10 @@ def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(tmp_path):
     assert by_lens[LENS].state is LensState.CLEAN
     lost = by_lens[OTHER]
     assert lost.state is LensState.NOT_RUN and lost.outcome is None
-    assert "502" in lost.reason
+    # Fix round 2 on #1042: the runner's own note is debug detail; the
+    # reason renders fixed, and the note stays on the Runner line and the
+    # re-provision note -- draft only, never the post.
+    assert lost.reason == "no attempt was recorded"
     assert not result.coverage_complete
     assert result.event is not ReviewEvent.APPROVE
     draft = render_draft(result, Redactor())
@@ -3268,8 +3391,7 @@ def test_a_later_clean_run_supersedes_an_earlier_not_run_for_coverage(
     by_index = {lens.index: lens for lens in result.lenses}
     assert by_index[2].lens == OTHER
     assert by_index[2].state is LensState.NOT_RUN and by_index[2].outcome is None
-    assert "refused to create" in by_index[2].reason
-    assert "502" in by_index[2].reason
+    assert by_index[2].reason == "not started: the sandbox could not be created"
     assert by_index[3].lens == OTHER
     assert by_index[3].state is LensState.CLEAN
     created = [call[1] for call in sprites.calls if call[0] == "create"]
@@ -3282,7 +3404,6 @@ def test_a_later_clean_run_supersedes_an_earlier_not_run_for_coverage(
     parsed = status(result)
     assert parsed["coverage_complete"] is True
     draft = render_draft(result, Redactor())
-    assert "502" in draft
     assert "recovered by L3's clean run" in draft
     assert "REVIEW INCOMPLETE" not in draft
 
@@ -3370,8 +3491,7 @@ def test_a_refused_create_after_the_wall_propagates_not_crashes(tmp_path, monkey
     )  # fmt: skip
     (lens,) = result.lenses
     assert lens.state is LensState.NOT_RUN and lens.outcome is None
-    assert "refused to create" in lens.reason
-    assert "409" in lens.reason
+    assert lens.reason == "not started: the sandbox could not be created"
 
 
 def test_the_first_runner_s_unverified_delete_reaches_the_draft(tmp_path, monkeypatch):
@@ -3507,11 +3627,79 @@ def test_the_not_run_line_names_the_refused_re_provision(tmp_path, monkeypatch):
         lens.state is LensState.NOT_RUN and lens.outcome is None
         for lens in result.lenses
     )
-    assert "refused to create" in result.lenses[0].reason
+    assert result.lenses[0].reason == "not started: the sandbox could not be created"
     draft = render_draft(result, Redactor())
     assert "re-provisioned" in draft
     assert "spent its one re-provision" in draft
     assert "ran once more" not in draft
+
+
+def test_a_refused_creates_exception_text_never_reaches_the_post(tmp_path, monkeypatch):
+    """Fix round 2 on #1042, end to end over the real renderer: a refused
+    runner create's own text -- exception message and Sprites API URL --
+    stays on the trace and the telemetry; the draft's NOT RUN line renders
+    the fixed reason, and the posted comment carries neither the URL nor
+    the exception text."""
+    from atlas_reviewer.service_post import post_key, render_comment
+    from atlas_reviewer.service_run import MODE_AGENTIC, summarize_draft
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import memory_trace
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class Refused(LocalSprites):
+        def create(self, name):
+            with self._lock:
+                self.calls.append(("create", name))
+            raise RateLimitedError(
+                "Sprites HTTP 502 for POST https://api.sprites.dev/v1/sprites/x"
+            )
+
+    trace, exporter = memory_trace(lambda text: text)
+    telemetry = Telemetry(FakeClock())
+    try:
+        result, _sprites = _lenses(
+            tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+            limits=replace(LIMITS, create_retries=0),
+            sprites=Refused(), trace=trace, telemetry=telemetry,
+        )  # fmt: skip
+    finally:
+        trace.shutdown()
+    assert all(
+        lens.state is LensState.NOT_RUN and lens.outcome is None
+        for lens in result.lenses
+    )
+    assert all(
+        lens.reason == "not started: the sandbox could not be created"
+        for lens in result.lenses
+    )
+    # The trace keeps the refusal's own text, beside the fixed reason the
+    # draft renders.
+    refusal_spans = [
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "lens" and "atlas.lens.refusal" in s.attributes
+    ]
+    assert refusal_spans
+    assert "api.sprites.dev" in str(refusal_spans[-1].attributes["atlas.lens.refusal"])
+    events = [e for e in telemetry.events if e.step == "not run"]
+    assert events
+    assert "api.sprites.dev" in str(events[-1].fields["why"])
+    # The post: the fixed reason renders; neither the URL nor the
+    # exception text does.
+    draft = render_draft(result, Redactor())
+    report = summarize_draft(draft, expect=MODE_AGENTIC)
+    assert report.lenses_not_run == (
+        f"{LENS}: not started: the sandbox could not be created",
+    )
+    body = render_comment(
+        report,
+        post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
+        lambda item: item,
+    )
+    assert "not started: the sandbox could not be created" in body
+    assert "api.sprites.dev" not in body
+    assert "HTTP 502" not in body
 
 
 def test_the_review_gates_its_creates_at_the_configured_concurrency(tmp_path):
@@ -3636,7 +3824,7 @@ def test_a_garbage_retry_after_degrades_instead_of_crashing(tmp_path, monkeypatc
     by_lens = {lens.lens: lens for lens in result.lenses}
     assert by_lens[LENS].state is LensState.CLEAN
     assert by_lens[OTHER].state is LensState.NOT_RUN
-    assert "429" in by_lens[OTHER].reason
+    assert by_lens[OTHER].reason == "not started: the sandbox could not be created"
     assert not result.coverage_complete
 
 
