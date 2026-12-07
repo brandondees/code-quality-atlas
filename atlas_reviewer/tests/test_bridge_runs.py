@@ -5852,3 +5852,55 @@ def test_a_command_the_remaining_wall_cannot_fit_is_named_not_clamped(tmp_path):
         for r in results
     )
     assert all(r.exit is None for r in results)
+
+
+def test_sweep_groups_prefer_the_tests_the_pull_request_changed_and_cap():
+    """Speed item 1 (2026-12-07): a widely imported module's importer set
+    is most of the suite, and the sweep's wall budget died on its first
+    chunks' whole-suite runs. A group's selectors are now the test files
+    the pull request changed first, then the importers, bounded to the
+    selector cap -- and the cut is carried on the group, so the evidence
+    names what did not run instead of reading as the whole importer set."""
+    from atlas_reviewer.bridge import SWEEP_SELECTOR_CAP
+
+    specs = sweep_specs(SWEEP_DIFF, {"clamp.py": SWEEP_MODULE})
+    contents = {
+        "clamp.py": SWEEP_MODULE,
+        "test_clamp.py": SWEEP_TEST,
+        **{f"test_other_{index}.py": SWEEP_TEST for index in range(20)},
+    }
+    (group,) = sweep_groups(specs, contents, frozenset({"test_other_0.py"}))
+    assert group.selectors[0] == "test_other_0.py"
+    assert len(group.selectors) == SWEEP_SELECTOR_CAP
+    assert group.cut == 21 - SWEEP_SELECTOR_CAP
+    # No cut, and no reordering, when the importer set fits the cap.
+    (small,) = sweep_groups(
+        specs,
+        {"clamp.py": SWEEP_MODULE, "test_clamp.py": SWEEP_TEST},
+        frozenset({"test_clamp.py"}),
+    )
+    assert small.selectors == ("test_clamp.py",)
+    assert small.cut == 0
+
+
+def test_the_selector_cut_reaches_the_verdicts_notes(tmp_path):
+    """The cut is not silent: every verdict the cut group produced names
+    the bounded slice the sweep ran, so a survivor is never read as swept
+    against the whole importer set."""
+    files = {
+        "clamp.py": SWEEP_MODULE,
+        **{f"test_other_{index}.py": SWEEP_TEST for index in range(20)},
+    }
+    source = SourceTrees(source_tarball(files), source_tarball(files), OLD, HEAD)
+    sprites = _sweep_sprites("atlas-baseline:clamp.py:0:\n", "atlas-sweep:0:0:\n")
+    results = []
+
+    def body(bridge):
+        results.append(bridge.sweep(bridge.sweep_plan(SWEEP_DIFF), clock=FakeClock()))
+        return "done"
+
+    report, *_ = bridge_run(tmp_path, body, source=source, sprites=sprites)
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    (verdicts,) = results
+    assert verdicts
+    assert all("ran a bounded slice" in verdict.note for verdict in verdicts)

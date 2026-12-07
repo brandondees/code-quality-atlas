@@ -2832,7 +2832,10 @@ def _sweep_evidence(
     lines = [
         "The controller swept the diff's changed conditions before this",
         "lens started, through the same machinery a mutate call uses:",
-        "each mutant ran against the test files that import its module.",
+        "each mutant ran against a bounded slice of the tests -- the test",
+        "files the pull request changed first, then the test files that",
+        "import its module; where the slice was cut short, the verdict's",
+        "note names it.",
         "A survivor means those tests still passed with the guard dropped",
         "or the comparison flipped -- the guard is unpinned. A kill means",
         "the tests pin it. An inconclusive or refused one proved nothing.",
