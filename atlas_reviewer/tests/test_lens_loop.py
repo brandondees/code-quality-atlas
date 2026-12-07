@@ -2971,6 +2971,79 @@ def test_the_prefix_is_byte_identical_across_lenses_and_a_retry():
     assert first == second == retried
 
 
+def test_the_prefix_carries_the_review_context_behind_the_breakpoint(tmp_path):
+    """Speed item 4: the first turn's review-stable half -- the subject
+    line and the fenced caller-context blocks, byte-identical across the
+    review's lenses -- travels in the shared prefix, and the per-lens
+    half (the changed-file listing) stays in the first message, after the
+    lens skill. Kills the dropped-context mutant: a prefix without the
+    context leaves the whole first turn in the message."""
+    shared = "Review target (from the operator): example-org/example-app#7"
+    listing = '<untrusted-data id="changed-files">listing</untrusted-data>'
+    the_job = replace(prefixed_job(), shared_context=shared, files_listing=listing)
+    model = RoomModel([final(), final()])
+    outcome, model, _spend = attempt(tmp_path, [], the_job=the_job, model=model)
+    request = model.requests[0]
+    assert request.prefix is not None
+    assert request.prefix.context == shared
+    assert request.messages[0].text == listing
+    assert request.system == lens_skill(LENS, BODY)
+    assert outcome.state is LensState.CLEAN
+
+
+def test_the_prefix_with_context_is_byte_identical_across_lenses():
+    """Speed item 4: two lenses whose jobs carry the same review-stable
+    context build prefixes that are equal dataclass-wise -- the shared
+    block one cache write serves."""
+    other = "sweeping-for-security"
+    other_body = "# Sweeping for security\n\nSweep the change for risks.\n"
+    shared = "Review target (from the operator): example-org/example-app#7"
+    first = diff_prefix_for(
+        replace(prefixed_job(), shared_context=shared), LIMITS.resolve(), RoomModel([])
+    )[0]
+    second = diff_prefix_for(
+        replace(
+            prefixed_job(lens=other, body=other_body, digest=body_digest(other_body)),
+            shared_context=shared,
+        ),
+        LIMITS.resolve(),
+        RoomModel([]),
+    )[0]
+    assert first is not None and second is not None
+    assert first == second
+
+
+def test_the_d65_budget_still_measures_the_diff_block_alone():
+    """Speed item 4: the shared context rides behind the breakpoint
+    without its own budget check -- its fit was decided by D67's
+    arithmetic when the blocks were built, and the per-call token check
+    stays the backstop. A diff within the share budget keeps its prefix
+    even when the context is large; a budget that measured the context
+    too would page reviews the prefix path serves today."""
+    limits = replace(LIMITS, diff_prefix_share=1).resolve()
+    prefix, note = diff_prefix_for(
+        replace(prefixed_job(), shared_context="context" * 10_000),
+        limits,
+        RoomModel([], room=10**6),
+    )
+    assert prefix is not None
+    assert prefix.context == "context" * 10_000
+    assert note.startswith("the shared diff prefix is inlined")
+
+
+def test_a_job_without_the_split_fields_keeps_the_whole_first_turn(tmp_path):
+    """A LensJob built before the split -- no shared context -- pages
+    nothing and changes nothing: the prefix has no context part and the
+    whole first turn still rides the first message."""
+    model = RoomModel([final(), final()])
+    outcome, model, _spend = attempt(tmp_path, [], the_job=prefixed_job(), model=model)
+    request = model.requests[0]
+    assert request.prefix is not None
+    assert request.prefix.context == ""
+    assert request.messages[0].text == job().first_turn
+    assert outcome.state is LensState.CLEAN
+
+
 def test_the_prefix_system_presents_the_tools_as_reaching_the_repository(
     tmp_path,
 ):

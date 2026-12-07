@@ -1568,6 +1568,43 @@ def test_the_first_turn_lists_every_changed_file_and_a_scope_is_a_continuation(
     assert result.coverage_complete
 
 
+def test_first_turn_is_its_context_and_listing_halves_composed():
+    """Speed item 4: `first_turn` is exactly its two halves joined, so
+    composing it in `review_lens` from the halves changes no byte -- the
+    paged path's first turn is what it always was."""
+    from atlas_reviewer.coordinator import context_turn, files_turn, first_turn
+    from atlas_reviewer.prompt import RepoText, UntrustedBlock
+
+    blocks = [UntrustedBlock("conversation", RepoText("hello"))]
+    nonce = "f00dfeedf00dfeed"
+    assert first_turn(EVENT, DIFF, blocks, nonce) == (
+        f"{context_turn(EVENT, blocks, nonce)}\n\n{files_turn(DIFF, None, None, nonce)}"
+    )
+    scope = frozenset({"calc.py"})
+    assert first_turn(EVENT, DIFF, blocks, nonce, only=scope) == (
+        f"{context_turn(EVENT, blocks, nonce)}\n\n"
+        f"{files_turn(DIFF, scope, None, nonce)}"
+    )
+
+
+def test_the_review_builds_the_job_with_the_first_turns_two_halves(tmp_path):
+    """Speed item 4: a lens job built by the review carries the split --
+    the review-stable context half the shared prefix will carry, and the
+    per-lens listing half that stays in the message -- and the prefix
+    path's first message holds the listing, not the whole first turn."""
+    from .test_lens_loop import RoomModel
+
+    model = RoomModel([final(), final()])
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    request = model.requests[0]
+    prefix = request.prefix
+    assert prefix is not None
+    assert prefix.context.startswith("Review target (from the operator):")
+    assert "changed file(s)" not in prefix.context
+    assert 'label="changed-files"' in request.messages[0].text
+    assert result.lenses[0].state is LensState.CLEAN
+
+
 def test_a_prior_round_that_does_not_fit_is_omitted_and_a_new_head_can_approve(
     tmp_path,
 ):

@@ -68,14 +68,23 @@ SECOND_LENS = "sweeping-for-security"
 SECOND_BODY = "# Sweeping for security\n\nSweep the change for risks.\n"
 
 
-def prefixed_request(*messages, lens=LENS, body=None, retry_of=None) -> TurnRequest:
+def prefixed_request(
+    *messages: object,
+    lens: str = LENS,
+    body: str | None = None,
+    retry_of: AttemptOutcome | None = None,
+    context: str | None = None,
+) -> TurnRequest:
     """A turn request shaped the way the loop builds one on the shared
     prefix path (D65): the lens skill in `system`, the shared prefix in
-    `prefix`. `lens` and `body` select which lens's skill it carries."""
+    `prefix`. `lens` and `body` select which lens's skill it carries;
+    `context` is the first turn's review-stable half the prefix carries
+    behind the breakpoint."""
     text = body if body is not None else BODY
     prefix = SharedPrefix(
         shared_system(CONTRACT, nonce=NONCE),
         fence(UntrustedBlock("pull-request-diff", RepoText(DIFF)), NONCE),
+        context if context is not None else "",
     )
     history = messages or (UserText(job().first_turn),)
     return TurnRequest(
@@ -1777,6 +1786,78 @@ def test_a_route_without_cache_control_support_gets_no_marker():
     assert all("cache_control" not in part for part in parts)
     assert parts[0]["text"].startswith('<untrusted-data id="')
     assert body["messages"][0]["content"] == shared_system(CONTRACT, nonce=NONCE)
+
+
+def test_a_route_without_cache_control_support_gets_no_marker_with_a_context():
+    """Mutant M3's context half: the shared context rides the same layout
+    on a route without `cache_control` support, and no part is marked."""
+    from atlas_reviewer.openrouter import model_route
+
+    other = "z-ai/glm-5.3"
+    catalog_row = catalog()
+    catalog_row["data"]["id"] = other
+    rows = zdr_payload(other, parameters=["max_tokens", "tools"])
+    lens, fake = model(
+        reply(completion("ok", model=other)),
+        catalog_reply=reply(catalog_row),
+        zdr=reply(rows),
+        route=model_route({}, model=other),
+    )
+    lens.turn(prefixed_request(context="shared context"))
+    body = sent(fake)
+    assert "cache_control" not in body
+    parts = body["messages"][1]["content"]
+    assert all("cache_control" not in part for part in parts)
+    assert [part["text"] for part in parts[:3]] == [
+        fence(UntrustedBlock("pull-request-diff", RepoText(DIFF)), NONCE),
+        "shared context",
+        lens_skill(LENS, BODY),
+    ]
+
+
+def test_the_breakpoint_sits_on_the_context_part_when_the_prefix_carries_one():
+    """Speed item 4: the shared context -- the first turn's review-stable
+    half -- rides behind the breakpoint with the diff, so the cached block
+    covers it; the lens skill after it stays outside. The breakpoint is on
+    the last shared part, the context, not on the diff."""
+    lens, fake = model(reply(completion("ok")))
+    lens.turn(prefixed_request(context="shared context"))
+    parts = sent(fake)["messages"][1]["content"]
+    assert "cache_control" not in parts[0]
+    assert parts[1]["cache_control"] == {"type": "ephemeral"}
+    assert parts[1]["text"] == "shared context"
+    assert "cache_control" not in parts[2]
+    assert parts[2]["text"] == lens_skill(LENS, BODY)
+    assert parts[3]["text"] == job().first_turn
+
+
+def test_the_shared_block_including_the_context_is_byte_identical_across_lenses():
+    """Speed item 4: two lenses whose prefixes carry the same shared
+    context match byte for byte through the breakpoint, so one cache
+    write serves both; the lens skill stays after it, per lens."""
+    first, first_fake = model(reply(completion("ok")))
+    second, second_fake = model(reply(completion("ok")))
+    first.turn(prefixed_request(context="shared context"))
+    second.turn(
+        prefixed_request(lens=SECOND_LENS, body=SECOND_BODY, context="shared context")
+    )
+    a = cached_prefix_bytes(json.loads(first_fake.chat_requests()[0][3]))
+    b = cached_prefix_bytes(json.loads(second_fake.chat_requests()[0][3]))
+    assert a == b
+    assert body_markers(LENS, body_digest(BODY))[0].encode() not in a
+    assert body_markers(SECOND_LENS, body_digest(SECOND_BODY))[0].encode() not in a
+
+
+def test_a_context_free_prefix_keeps_the_breakpoint_on_the_diff_part():
+    """A prefix with no shared context -- the split fields unset -- keeps
+    today's layout exactly: the diff is the only shared part and carries
+    the breakpoint."""
+    lens, fake = model(reply(completion("ok")))
+    lens.turn(prefixed_request())
+    parts = sent(fake)["messages"][1]["content"]
+    assert parts[0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in parts[1]
+    assert len(parts) == 3
 
 
 def test_the_prefix_priced_turn_still_bounds_the_input_from_the_meter():

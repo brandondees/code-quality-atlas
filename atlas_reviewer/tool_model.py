@@ -39,10 +39,12 @@ and $3).
 
 When the loop hands the adapter a shared prefix (D65), the request opens
 with it: the prefix's system text, then one user message whose first
-part is the fenced whole diff and carries the explicit `cache_control`
-breakpoint where the route takes one, then the lens skill and the first
-turn as further parts of that message. A route without `cache_control`
-support gets the same layout with no marker on any part.
+parts are the fenced whole diff and the prefix's shared context -- the
+first turn's review-stable half (speed item 4) -- with the explicit
+`cache_control` breakpoint on the last of them where the route takes one,
+then the lens skill and the first turn as further parts of that message.
+A route without `cache_control` support gets the same layout with no
+marker on any part.
 
 Tool calls are parsed and handed back. The loop runs them through the
 bridge, which rejects an unknown tool or bad arguments before anything
@@ -639,13 +641,14 @@ def _messages(request: TurnRequest, caching: bool) -> list[dict[str, Any]]:
     unchanged, fence included.
 
     With a shared prefix, the request opens with the prefix's system text,
-    then one user message whose first part is the fenced whole diff and
-    carries the explicit `cache_control` breakpoint when the route takes
-    one, then the lens skill and the first turn as further parts of that
-    same message, so the shared block is a byte-identical prefix across
-    the review's lenses and across a lens's retry (issue #696, D65). A
-    route without `cache_control` support gets the same layout with no
-    marker on any part."""
+    then one user message whose first parts are the fenced whole diff and
+    the prefix's shared context -- the first turn's review-stable half
+    (speed item 4) -- with the explicit `cache_control` breakpoint on the
+    last of them when the route takes one, then the lens skill and the
+    first turn as further parts of that same message, so the shared block
+    is a byte-identical prefix across the review's lenses and across a
+    lens's retry (issue #696, D65). A route without `cache_control`
+    support gets the same layout with no marker on any part."""
     if request.prefix is not None:
         return _prefixed_messages(request, caching)
     out: list[dict[str, Any]] = [{"role": "system", "content": request.system}]
@@ -660,7 +663,14 @@ def _messages(request: TurnRequest, caching: bool) -> list[dict[str, Any]]:
 def _prefixed_messages(request: TurnRequest, caching: bool) -> list[dict[str, Any]]:
     prefix = request.prefix
     assert prefix is not None
-    parts = [_diff_part(prefix.diff, caching)]
+    parts: list[dict[str, Any]] = [{"type": "text", "text": prefix.diff}]
+    if prefix.context:
+        # The first turn's review-stable half rides behind the same
+        # breakpoint as the diff (speed item 4); the breakpoint sits on
+        # the last shared part.
+        parts.append({"type": "text", "text": prefix.context})
+    if caching:
+        parts[-1]["cache_control"] = {"type": "ephemeral"}
     head = request.messages[0] if request.messages else None
     parts.append({"type": "text", "text": request.system})
     rest = request.messages
@@ -677,16 +687,6 @@ def _prefixed_messages(request: TurnRequest, caching: bool) -> list[dict[str, An
     if pending is not None:
         raise BoundaryError("a tool result is missing")
     return out
-
-
-def _diff_part(diff: str, caching: bool) -> dict[str, Any]:
-    """The fenced diff as the prefix's first content part. The breakpoint
-    sits on this part, so everything before it -- the tools, the shared
-    system text and the diff itself -- is the cached prefix."""
-    part: dict[str, Any] = {"type": "text", "text": diff}
-    if caching:
-        part["cache_control"] = {"type": "ephemeral"}
-    return part
 
 
 def _one_message(

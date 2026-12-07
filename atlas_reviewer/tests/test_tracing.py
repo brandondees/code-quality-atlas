@@ -1241,6 +1241,49 @@ def test_cache_counts_are_omitted_when_the_reply_does_not_report_them():
     assert "llm.token_count.prompt_details.cache_write" not in omitted
 
 
+def test_the_lens_span_totals_the_calls_cache_reads_and_writes():
+    """Speed item 4: a Phoenix query shows one lens's cache reads and
+    writes from the lens span itself -- the calls' reported counts sum
+    onto `atlas.cache_read_tokens` and `atlas.cache_write_tokens` -- so
+    the per-lens totals need no join over the completion spans."""
+    first = CallFacts(
+        "m", 10, 4, None, "stop", None, cache_read_tokens=6, cache_write_tokens=2
+    )
+    second = CallFacts(
+        "m", 10, 4, None, "stop", None, cache_read_tokens=7, cache_write_tokens=0
+    )
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            wrapped = trace.wrap_model(_Model(FinalReply("a", Decimal("0.01")), first))
+            wrapped.turn(TurnRequest("p", (), ()))
+            wrapped = trace.wrap_model(_Model(FinalReply("b", Decimal("0.01")), second))
+            wrapped.turn(TurnRequest("p", (), ()))
+    finally:
+        trace.shutdown()
+    lens_span = next(s for s in exporter.get_finished_spans() if s.name == "lens")
+    attrs = _attrs(lens_span)
+    assert attrs["atlas.cache_read_tokens"] == 13
+    assert attrs["atlas.cache_write_tokens"] == 2
+
+
+def test_a_lens_whose_calls_report_no_cache_counts_carries_no_totals():
+    """A scripted model records no facts, so the lens span names no cache
+    totals -- the attributes are absent, not zero."""
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            trace.wrap_model(_Model(FinalReply("a", Decimal("0.01")))).turn(
+                TurnRequest("p", (), ())
+            )
+    finally:
+        trace.shutdown()
+    lens_span = next(s for s in exporter.get_finished_spans() if s.name == "lens")
+    attrs = _attrs(lens_span)
+    assert "atlas.cache_read_tokens" not in attrs
+    assert "atlas.cache_write_tokens" not in attrs
+
+
 def test_the_serving_host_is_scrubbed_and_capped():
     secret = fake_token("zq", 24)
     host = secret + ("x" * 200)
