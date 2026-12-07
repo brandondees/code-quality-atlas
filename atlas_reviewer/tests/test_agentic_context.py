@@ -79,7 +79,17 @@ class Recording(LensScriptModel):
 
     def turn(self, request):
         if len(request.messages) == 1 and _BODY_MARKER.search(request.system):
-            type(self).first_turns.append(request.messages[0].text)
+            # On the shared-prefix path the first turn's review-stable half
+            # rides in `prefix.context`, behind the breakpoint (speed item
+            # 4); the message carries the per-lens half. The recorded turn
+            # is both, in the order the model reads them.
+            prefix = request.prefix
+            shared = prefix.context if prefix is not None else ""
+            type(self).first_turns.append(
+                f"{shared}\n\n{request.messages[0].text}"
+                if shared
+                else request.messages[0].text
+            )
             type(self).systems.append(request.system)
         return super().turn(request)
 
