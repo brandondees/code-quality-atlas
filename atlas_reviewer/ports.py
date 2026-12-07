@@ -7,6 +7,7 @@ Each port has one fake/offline implementation (used by tests and
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -65,11 +66,17 @@ ERROR_BODY_CHARS = 200
 """The bound on an error response's body excerpt: enough to name the
 failure, never a transcript."""
 
+_TOKEN_TAIL = re.compile(r"[A-Za-z0-9_-]+$")
+"""A token-like run at a cut's end: the shape a credential wears, which
+the later scrub's patterns match whole and cannot match split."""
+
 BODY_DETAIL_MARKER = " (body: "
 """The separator a failure detail writes before the error's body excerpt
 (`lens_loop._failure_detail`). The controller part of a detail -- the
 message, status and safe URL -- never contains it, so any check that
-must not read provider text cuts here."""
+must not read provider text cuts here. The excerpt inside is
+length-prefixed (`[n]`), so the cut is exact even in a detail that joins
+several failures' texts around one consolidated excerpt."""
 
 
 def body_excerpt(body: bytes | None) -> str:
@@ -78,10 +85,22 @@ def body_excerpt(body: bytes | None) -> str:
     #926). Empty when the failure carried no body. The text is
     provider-written and kept raw here: every surface that renders it
     scrubs it first, and the posted comment renders no lens failure text
-    at all."""
+    at all. The bound backs out of any token-like run it would split: a
+    credential the later scrub's patterns match whole is invisible cut in
+    two, so the cut lands before the run -- or, when the whole cut is one
+    run, the excerpt is dropped rather than shipped split."""
     if not body:
         return ""
-    return " ".join(body.decode("utf-8", errors="replace").split())[:ERROR_BODY_CHARS]
+    text = " ".join(body.decode("utf-8", errors="replace").split())
+    if len(text) <= ERROR_BODY_CHARS:
+        return text
+    cut = text[:ERROR_BODY_CHARS]
+    run = _TOKEN_TAIL.search(cut)
+    if run is None:
+        return cut
+    if run.start() == 0:
+        return ""
+    return cut[: run.start()].rstrip()
 
 
 def with_body_excerpt(error: BoundaryError, excerpt: str) -> BoundaryError:
@@ -91,15 +110,27 @@ def with_body_excerpt(error: BoundaryError, excerpt: str) -> BoundaryError:
 
 
 def controller_detail(detail: str) -> str:
-    """The detail's controller part: a failure detail carries the
-    error's message first and the body excerpt after `BODY_DETAIL_MARKER`,
-    and any check that must not read provider text -- a limit-stop
-    label, say -- reads only what comes before the marker. A body whose
-    own text carries the marker only moves the cut earlier, never feeds
-    provider text past it; a detail with no marker is all controller
-    text and returns whole."""
+    """The detail's controller part: a failure detail carries the error's
+    message first and the body excerpt after `BODY_DETAIL_MARKER`, and any
+    check that must not read provider text -- a limit-stop label, say --
+    reads only what comes before it. The excerpt is length-prefixed, so
+    the cut is exact whatever the excerpt contains; a detail with no
+    marker is all controller text and returns whole, and an envelope that
+    does not parse fails closed to the text before the marker."""
     cut = detail.find(BODY_DETAIL_MARKER)
-    return detail if cut < 0 else detail[:cut]
+    if cut < 0:
+        return detail
+    head = detail[:cut]
+    rest = detail[cut + len(BODY_DETAIL_MARKER) :]
+    length = _ENVELOPE_LENGTH.match(rest)
+    if length is None:
+        return head
+    after = rest[length.end() + int(length.group(1)) :]
+    after = after.removeprefix(")")
+    return head + after
+
+
+_ENVELOPE_LENGTH = re.compile(r"\[(\d+)\]")
 
 
 class KeyRefusedError(BoundaryError):

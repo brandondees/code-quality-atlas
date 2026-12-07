@@ -484,6 +484,47 @@ def test_a_bodys_limit_wording_never_marks_the_lens_span(tmp_path):
     assert "output-token limit" in failed[-1].outcome.detail
 
 
+def test_a_limit_after_a_body_excerpt_keeps_its_label(tmp_path):
+    """Fix round on #1044: a real output-token limit that follows an
+    excerpt-bearing failure still sets the lens span's limit stop -- the
+    join consolidates the excerpts after the messages, so the label's
+    controller-text check sees every call's message, not only the first
+    failure's."""
+    from atlas_reviewer.tracing import memory_trace
+
+    message = "OpenRouter HTTP 503 for https://openrouter.ai/api/v1/chat/completions"
+    excerpt = '{"error": "overloaded"}'
+    limit = "model review stopped at the output-token limit"
+
+    class _Two(ScriptedLensModel):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.failed_once = False
+
+        def turn(self, request):
+            if not self.failed_once:
+                self.failed_once = True
+                exc = BoundaryError(message)
+                exc.body_excerpt = excerpt
+                raise exc
+            raise BoundaryError(limit)
+
+    trace, exporter = memory_trace(lambda text: text)
+    try:
+        result, _sprites = _lenses(tmp_path, [LENS], _Two(), trace=trace)
+    finally:
+        trace.shutdown()
+    # The first lens span is the original attempt's: its detail joins the
+    # two failures -- an excerpt-bearing 503, then the limit -- and the
+    # label must survive that join (the mutant that cuts at the first
+    # excerpt marker loses it here).
+    lens_spans = [s for s in exporter.get_finished_spans() if s.name == "lens"]
+    assert lens_spans[0].attributes["atlas.limit_stop"] == "output-token limit"
+    failed = [r for r in result.lenses if r.state is LensState.FAILED]
+    assert failed
+    assert limit in failed[0].outcome.detail
+
+
 def test_a_dropped_severity_is_scrubbed_quoted_and_cut_in_the_draft(tmp_path):
     hostile = f"{TOKEN} ``` </untrusted-data> <!-- x -->"
     long_raw = "".join(chr(ord("a") + i % 26) for i in range(200))

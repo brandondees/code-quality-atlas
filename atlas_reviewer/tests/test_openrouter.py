@@ -1007,14 +1007,30 @@ def test_a_key_refusals_body_rides_as_the_excerpt_too():
     assert "insufficient" not in str(refused)
 
 
-def test_the_excerpt_is_bounded_and_absent_without_a_body():
+def test_the_excerpt_is_bounded_and_backs_out_of_a_split_token():
     from atlas_reviewer.openrouter import key_refusal_or_boundary
     from atlas_reviewer.ports import ERROR_BODY_CHARS
 
+    words = "lorem ipsum dolor sit amet " * 20
     long = key_refusal_or_boundary(
-        500, "OpenRouter HTTP 500 for https://x", body=b"x" * 1000
+        500, "OpenRouter HTTP 500 for https://x", body=words.encode()
     )
-    assert len(long.body_excerpt) == ERROR_BODY_CHARS
+    assert len(long.body_excerpt) <= ERROR_BODY_CHARS
+    # The cut backs out of any token-like run it would split: a
+    # credential the later scrub's patterns match whole is invisible cut
+    # in two, so a cut landing inside one drops the run's tail...
+    keyed = key_refusal_or_boundary(
+        500,
+        "OpenRouter HTTP 500 for https://x",
+        body=(f"{'lorem ' * 35}sk-or-v1-{'a' * 64} tail").encode(),
+    )
+    assert "sk-or-v1" not in keyed.body_excerpt
+    # ...and a body whose whole cut is one run is dropped rather than
+    # shipped split.
+    blob = key_refusal_or_boundary(
+        500, "OpenRouter HTTP 500 for https://x", body=b"a" * 1000
+    )
+    assert blob.body_excerpt == ""
     no_body = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x")
     assert no_body.body_excerpt == ""
     blank = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=b"")

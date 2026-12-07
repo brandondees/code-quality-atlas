@@ -395,6 +395,25 @@ def test_the_adapters_refusal_path_classifies_the_key_refusals(status, cause):
     with pytest.raises(KeyRefusedError) as caught:
         model.turn(_request(UserText("go")))
     assert caught.value.review_error == cause
+    # The refusal's body rides as the bounded excerpt on the agentic
+    # path's own refusal too (fix round on #1044).
+    assert caught.value.body_excerpt == '{"error": "refused"}'
+
+
+def test_the_adapters_status_refusal_keeps_the_body_excerpt():
+    """The agentic path's non-200 (`_refuse_status`, which
+    `TenantLensModel.turn` calls) keeps the response body's bounded
+    excerpt -- the 503 the round-1 review named included -- the same
+    attachment the one-shot `_response` makes. The message stays
+    controller text; the excerpt is raw here and scrubbed wherever it
+    renders, never posted."""
+    provider, _transport = _provider([(503, b'{"error": "overloaded\n  upstream"}')])
+    provider.preflight()
+    model = TenantLensModel(provider, per_call=_resolved())
+    with pytest.raises(BoundaryError) as caught:
+        model.turn(_request(UserText("go")))
+    assert caught.value.body_excerpt == '{"error": "overloaded upstream"}'
+    assert "overloaded" not in str(caught.value)
 
 
 def test_a_403_is_a_plain_per_call_error_on_both_tenant_paths():
