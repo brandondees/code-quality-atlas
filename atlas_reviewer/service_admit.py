@@ -148,7 +148,7 @@ def admit(
     *,
     request_logins: frozenset[str] = frozenset(),
     request_teams: tuple[tuple[str, str], ...] = (),
-    blocked_logins: frozenset[str] = frozenset(),
+    blocked_logins: frozenset[str],
 ) -> Admitted | Ignored:
     """Admit one already-authenticated ``pull_request`` payload.
 
@@ -162,15 +162,20 @@ def admit(
     The native trigger's two actions (issue #1052) are admitted on the
     same envelope when the identity they name is one the deployment
     listens on: a ``review_requested`` whose ``requested_reviewer.login``
-    is one of ``request_logins``, or whose ``requested_team.slug``
-    matches one of ``request_teams`` (payload-only, no membership
-    lookup), or an ``assigned`` whose ``assignee.login`` is one of
-    ``request_logins``. Anything else is ``ignored:reviewer``. The
-    delivery's ``sender`` -- who clicked the control -- is carried out
-    as the ``requester`` for the handler's requester policy, behind the
-    same self-loop guard as the comment trigger, and the requested
-    identity rides out as ``cleanup`` for the pending-request removal
-    after a successful post (an assignment carries none)."""
+    is one of ``request_logins`` -- lowercased by the env parse, GitHub
+    logins being case-insensitive -- or whose ``requested_team.slug``
+    matches one of ``request_teams`` under the repository's own org
+    (payload-only, no membership lookup), or an ``assigned`` whose
+    ``assignee.login`` is one of ``request_logins``. A payload may name
+    both a reviewer and a team; either configured identity admits.
+    Anything else is ``ignored:reviewer``. The delivery's ``sender`` --
+    who clicked the control -- is carried out as the ``requester`` for
+    the handler's requester policy, behind the self-loop guard
+    ``blocked_logins`` -- the App's own bot login and the configured
+    decoys, which the caller derives; the guard is not opt-in -- and
+    the requested identity rides out as ``cleanup`` for the
+    pending-request removal after a successful post (an assignment
+    carries none)."""
     action = payload.get("action")
     native = action in REQUEST_ACTIONS
     if action == RETARGET_ACTION:
@@ -221,7 +226,15 @@ def admit(
         return Ignored("shape")
     if requester.lower() in blocked_logins:
         return Ignored(SELF_REASON)
-    cleanup = _requested_identity(payload, action, request_logins, request_teams)
+    owner = repository.get("owner")
+    owner_login = owner.get("login") if isinstance(owner, dict) else ""
+    cleanup = _requested_identity(
+        payload,
+        action,
+        request_logins,
+        request_teams,
+        owner_login if isinstance(owner_login, str) else "",
+    )
     if cleanup is None:
         return Ignored("reviewer")
     return Admitted(event, _updated_at(pull.get("updated_at")), requester, cleanup)
@@ -232,27 +245,42 @@ def _requested_identity(
     action: object,
     request_logins: frozenset[str],
     request_teams: tuple[tuple[str, str], ...],
+    repo_owner: str,
 ) -> str | None:
     """The identity the delivery names, as the pending-request cleanup
     will want it, or None when the delivery names no identity the
-    deployment listens on. A login is the login itself; a team is
-    ``team:<org>/<slug>`` for the configured entry the payload's team
-    slug matches -- a slug is unique inside its org, so the match is on
-    the slug alone. An assignment never carries a cleanup: removing one
-    needs an ``issues: write`` mint the posting token does not make,
-    and an assignment is not a pending state."""
+    deployment listens on. A login is the login itself, compared
+    without case against the lowercased configured logins. A team is
+    ``team:<org>/<slug>`` for the configured entry whose slug and org
+    both match the payload's team -- the repository's own owner is the
+    only org a team request can come from, so a same-slug team under
+    another org matches nothing, and a payload that names no owner
+    cannot prove the org and matches nothing either. A payload may name
+    both a reviewer and a team, so an unconfigured reviewer does not
+    end the check before the team's look. An assignment never carries a
+    cleanup: removing one needs an ``issues: write`` mint the posting
+    token does not make, and an assignment is not a pending state."""
     if action == REVIEW_REQUESTED_ACTION:
         reviewer = _login_of(payload.get("requested_reviewer"))
-        if reviewer is not None:
-            return reviewer if reviewer.lower() in request_logins else None
+        if reviewer is not None and reviewer.lower() in request_logins:
+            return reviewer
         team = payload.get("requested_team")
         slug = team.get("slug") if isinstance(team, dict) else None
-        if isinstance(slug, str) and slug:
-            lowered = slug.lower()
-            for org, team_slug in request_teams:
-                if team_slug == lowered:
-                    return f"team:{org}/{team_slug}"
-        return None
+        if not isinstance(slug, str) or not slug:
+            return None
+        org = repo_owner.lower()
+        if not org:
+            return None
+        lowered = slug.lower()
+        match = next(
+            (
+                entry
+                for entry in request_teams
+                if entry[1] == lowered and entry[0] == org
+            ),
+            None,
+        )
+        return None if match is None else f"team:{match[0]}/{match[1]}"
     assignee = _login_of(payload.get("assignee"))
     if assignee is not None and assignee.lower() in request_logins:
         return ""

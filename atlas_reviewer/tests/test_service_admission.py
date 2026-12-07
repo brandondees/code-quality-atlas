@@ -256,7 +256,7 @@ def _delivery(
 
 def test_a_base_change_edit_is_admitted():
     retarget = _delivery("edited", changes={"base": {"ref": {"from": "old"}}})
-    decision = admit(retarget, frozenset({"o/r"}))
+    decision = admit(retarget, frozenset({"o/r"}), blocked_logins=frozenset())
     assert isinstance(decision, Admitted)
 
 
@@ -276,18 +276,26 @@ def test_a_title_or_body_edit_is_ignored():
         {"base": 7},
         {"base": {}},
     ):
-        assert admit(_delivery("edited", changes=changes), frozenset({"o/r"})) == (
-            Ignored("action")
-        )
-    assert admit(_delivery("edited"), frozenset({"o/r"})) == Ignored("action")
+        assert admit(
+            _delivery("edited", changes=changes),
+            frozenset({"o/r"}),
+            blocked_logins=frozenset(),
+        ) == (Ignored("action"))
+    assert admit(
+        _delivery("edited"), frozenset({"o/r"}), blocked_logins=frozenset()
+    ) == Ignored("action")
 
 
 def test_a_base_change_edit_still_runs_the_rest_of_the_envelope():
     draft = _delivery("edited", changes={"base": {"ref": {"from": "old"}}}, draft=True)
-    assert admit(draft, frozenset({"o/r"})) == Ignored("draft")
+    assert admit(draft, frozenset({"o/r"}), blocked_logins=frozenset()) == Ignored(
+        "draft"
+    )
     forked = _delivery("edited", changes={"base": {"ref": {"from": "old"}}})
     forked["pull_request"]["base"]["repo"]["full_name"] = "other/r"
-    assert admit(forked, frozenset({"o/r"})) == Ignored("repository")
+    assert admit(forked, frozenset({"o/r"}), blocked_logins=frozenset()) == Ignored(
+        "repository"
+    )
 
 
 def test_a_retarget_is_evaluated_against_the_new_base():
@@ -331,7 +339,9 @@ def test_a_retarget_of_a_closed_pr_is_ignored():
     anomalous one costs no review and posts no comment."""
     closed = _delivery("edited", changes={"base": {"ref": {"from": "old"}}})
     closed["pull_request"]["state"] = "closed"
-    assert admit(closed, frozenset({"o/r"})) == Ignored("state")
+    assert admit(closed, frozenset({"o/r"}), blocked_logins=frozenset()) == Ignored(
+        "state"
+    )
 
 
 def test_this_repos_own_review_md_parses_to_skippable_events_only():

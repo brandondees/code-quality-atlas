@@ -40,6 +40,7 @@ SECRET = "webhook-secret-value"
 SHA_B = "b" * 40
 SHA_C = "c" * 40
 REPO = "brandondees/code-quality-atlas"
+ORG_REPO = "my-org/project"
 DECOY = "code-quality-atlas"
 APP_SLUG = "code-quality-atlas"
 BOT = "code-quality-atlas[bot]"
@@ -59,6 +60,9 @@ def _pr_body(
     draft=False,
     sha=SHA_B,
     repo=REPO,
+    owner_login="brandondees",
+    owner_type="User",
+    include_owner=True,
     updated_at="2026-12-02T20:00:00Z",
 ) -> bytes:
     pull = {
@@ -75,11 +79,12 @@ def _pr_body(
         "repository": {
             "full_name": repo,
             "default_branch": "main",
-            "owner": {"login": "brandondees", "type": "User"},
         },
         "sender": {"login": sender},
         "installation": {"id": 42},
     }
+    if include_owner:
+        payload["repository"]["owner"] = {"login": owner_login, "type": owner_type}
     if reviewer is not None:
         payload["requested_reviewer"] = {"login": reviewer}
     if team is not None:
@@ -507,18 +512,27 @@ def test_review_request_actions_narrows_which_actions_apply(tmp_path):
     assert fallback.body == b"queued\n"
 
 
-def test_a_configured_team_request_matches_payload_only(tmp_path):
+def test_a_configured_team_request_matches_its_own_org(tmp_path):
     """A repo's ``review_request_teams`` entry matches the payload's
     ``requested_team`` -- no Members: read, no membership lookup -- and
-    a team the repo does not name matches nothing."""
-    config = _config(tmp_path)
+    the match is on the payload team's slug *and* its org: the
+    repository's owner is the only org a team request can come from, so
+    a same-slug team under another org matches nothing."""
+    config = _config(tmp_path, allowlist=frozenset({ORG_REPO, "otherorg/project"}))
     board = Board(tmp_path / "queue.json")
     teams_md = "review_request_teams: my-org/atlas-review\n"
     team = {"slug": "atlas-review", "name": "Atlas Review"}
     result = _deliver(
         config,
         board,
-        _pr_body(reviewer=None, team=team, sender="maintainer-1"),
+        _pr_body(
+            reviewer=None,
+            team=team,
+            sender="maintainer-1",
+            repo=ORG_REPO,
+            owner_login="my-org",
+            owner_type="Organization",
+        ),
         head_reader=_head_reader(),
         admission_reader=_reader(teams_md + POLICY_MD),
         permission_reader=_permissions(),
@@ -531,12 +545,31 @@ def test_a_configured_team_request_matches_payload_only(tmp_path):
             reviewer=None,
             team={"slug": "some-other-team"},
             sha=SHA_C,
+            repo=ORG_REPO,
+            owner_login="my-org",
+            owner_type="Organization",
         ),
         head_reader=_head_reader(),
         admission_reader=_reader(teams_md + POLICY_MD),
         permission_reader=_permissions(),
     )
     assert other.detail == "ignored:reviewer"
+    cross = _deliver(
+        config,
+        board,
+        _pr_body(
+            reviewer=None,
+            team={"slug": "atlas-review"},
+            sha="d" * 40,
+            repo="otherorg/project",
+            owner_login="otherorg",
+            owner_type="Organization",
+        ),
+        head_reader=_head_reader(),
+        admission_reader=_reader(teams_md + POLICY_MD),
+        permission_reader=_permissions(),
+    )
+    assert cross.detail == "ignored:reviewer"
     assert board.states() == ((SHA_B, JobState.QUEUED),)
 
 
@@ -581,17 +614,70 @@ def test_the_request_identity_survives_to_the_admitted_decision():
         assigned,
         frozenset({REPO}),
         request_logins=frozenset({DECOY}),
+        blocked_logins=frozenset(),
     )
     assert decision.requester == "brandondees"
     assert decision.cleanup == ""
     team_decision = admit(
-        json.loads(_pr_body(reviewer=None, team={"slug": "atlas-review"})),
-        frozenset({REPO}),
+        json.loads(
+            _pr_body(
+                reviewer=None,
+                team={"slug": "atlas-review"},
+                repo=ORG_REPO,
+                owner_login="my-org",
+                owner_type="Organization",
+            )
+        ),
+        frozenset({ORG_REPO}),
         request_logins=frozenset(),
         request_teams=(("my-org", "atlas-review"),),
+        blocked_logins=frozenset(),
     )
     assert team_decision.requester == "brandondees"
     assert team_decision.cleanup == "team:my-org/atlas-review"
+
+
+def test_a_team_request_from_another_org_matches_nothing():
+    """A configured team belongs to one org, and the payload's own
+    repository names the org a team request can come from: a same-slug
+    team under another org matches nothing, so the cleanup can never
+    name an org the repo's config did not. Mutant: the match on the
+    slug alone, which admits ``otherorg``'s team request under
+    ``my-org``'s entry and removes a reviewer the config never named."""
+    payload = json.loads(
+        _pr_body(
+            reviewer=None,
+            team={"slug": "atlas-review"},
+            repo="otherorg/project",
+            owner_login="otherorg",
+            owner_type="Organization",
+        )
+    )
+    decision = admit(
+        payload,
+        frozenset({"otherorg/project"}),
+        request_logins=frozenset(),
+        request_teams=(("my-org", "atlas-review"),),
+        blocked_logins=frozenset(),
+    )
+    assert decision.reason == "reviewer"
+
+
+def test_a_team_request_on_a_repo_with_no_owner_matches_nothing():
+    """The org comparison needs the payload's repository owner; a shape
+    that omits it cannot prove the team belongs to the repo's org, and
+    the match fails closed."""
+    payload = json.loads(
+        _pr_body(reviewer=None, team={"slug": "atlas-review"}, include_owner=False)
+    )
+    decision = admit(
+        payload,
+        frozenset({REPO}),
+        request_logins=frozenset(),
+        request_teams=(("my-org", "atlas-review"),),
+        blocked_logins=frozenset(),
+    )
+    assert decision.reason == "reviewer"
 
 
 def test_an_ordinary_action_carries_no_requester_and_no_cleanup():
@@ -600,6 +686,7 @@ def test_an_ordinary_action_carries_no_requester_and_no_cleanup():
         payload,
         frozenset({REPO}),
         request_logins=frozenset({DECOY}),
+        blocked_logins=frozenset(),
     )
     assert decision.requester == ""
     assert decision.cleanup == ""
@@ -610,18 +697,80 @@ def test_the_native_actions_stay_ignored_without_configuration():
     actions are ignored by identity -- the default deployment's native
     trigger is off, and its ordinary events behave exactly as before."""
     payload = json.loads(_pr_body())
-    decision = admit(payload, frozenset({REPO}))
+    decision = admit(payload, frozenset({REPO}), blocked_logins=frozenset())
     assert decision.reason == "reviewer"
 
 
+def test_a_payload_carrying_a_reviewer_and_a_team_admits_on_either():
+    """A delivery can name both identities: an unconfigured requested
+    reviewer does not end the identity check before the configured team
+    gets its look. Mutant: the reviewer branch returning early, which
+    drops a team request whose payload also names a user."""
+    payload = json.loads(
+        _pr_body(
+            reviewer="someone-else",
+            team={"slug": "atlas-review"},
+            repo=ORG_REPO,
+            owner_login="my-org",
+            owner_type="Organization",
+        )
+    )
+    decision = admit(
+        payload,
+        frozenset({ORG_REPO}),
+        request_logins=frozenset({DECOY}),
+        request_teams=(("my-org", "atlas-review"),),
+        blocked_logins=frozenset(),
+    )
+    assert decision.cleanup == "team:my-org/atlas-review"
+
+
+def test_a_mixed_case_setting_matches_a_mixed_case_payload_login(
+    tmp_path,
+):
+    """GitHub logins are case-insensitive, and the configured identities
+    are lowercased where every other login path lowercases them -- at
+    the env parse. Mutant: the operator's casing kept, so a mixed-case
+    entry never matches its own login. Mutant: the payload's casing
+    kept, which breaks on the same comparison from the other side."""
+    env = {
+        "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REVIEW_REQUEST_LOGINS": "Atlas-Review-Bot",
+    }
+    assert config_from_env(env).request_logins == frozenset({"atlas-review-bot"})
+    config = config_from_env(
+        {
+            "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+            "ATLAS_SERVICE_PROVIDER": "offline",
+            "ATLAS_REVIEW_REPOS": REPO,
+            "ATLAS_REVIEW_REQUEST_LOGINS": "Atlas-Review-Bot",
+            "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        }
+    )
+    board = Board(tmp_path / "queue.json")
+    result = _deliver(
+        config,
+        board,
+        _pr_body(reviewer="ATLAS-Review-Bot", sender="maintainer-1"),
+        head_reader=_head_reader(),
+        admission_reader=_reader(POLICY_MD),
+        permission_reader=_permissions("write"),
+    )
+    assert result.body == b"queued\n"
+
+
 def test_config_from_env_reads_and_validates_the_request_logins():
+    """The configured identities are lowercased at the parse, the way
+    the trigger identity is: the comparisons downstream are
+    case-insensitive, so the setting's casing is not behavior."""
     env = {
         "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
         "ATLAS_SERVICE_PROVIDER": "offline",
         "ATLAS_REVIEW_REQUEST_LOGINS": " code-quality-atlas , ReleaseBot ",
     }
     assert config_from_env(env).request_logins == frozenset(
-        {"code-quality-atlas", "ReleaseBot"}
+        {"code-quality-atlas", "releasebot"}
     )
     with pytest.raises(ServiceError):
         config_from_env(

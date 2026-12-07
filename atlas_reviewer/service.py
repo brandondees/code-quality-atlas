@@ -477,21 +477,8 @@ def handle_delivery(
             permission_reader=permission_reader,
             spend=spend,
         )
-    if event_name != COMMENT_EVENT and event_name != "pull_request":
+    if event_name != "pull_request":
         return HttpResult(202, b"ignored\n", "ignored:event")
-    if event_name == COMMENT_EVENT:
-        return _comment_delivery(
-            body,
-            config,
-            board,
-            worker=worker,
-            classifier=classifier,
-            telemetry=telemetry,
-            head_reader=comment_head_reader,
-            admission_reader=admission_reader,
-            permission_reader=permission_reader,
-            spend=spend,
-        )
     return _pull_request_delivery(
         body,
         config,
@@ -538,7 +525,9 @@ def _pull_request_delivery(
             permission_reader=permission_reader,
             spend=spend,
         )
-    decision = admit(payload, config.allowlist)
+    # The ordinary path has no requester to guard: the self-loop guard
+    # belongs to the requester-driven triggers, which route above.
+    decision = admit(payload, config.allowlist, blocked_logins=frozenset())
     if isinstance(decision, Admitted):
         # The per-tenant daily bounds (config slice S9, D81) refuse before
         # any GitHub read: a repo over its day's budget -- or over its
@@ -2758,7 +2747,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         command_login = env.get("ATLAS_REVIEW_COMMAND_LOGIN", "").strip()
         app_slug = env.get("ATLAS_GITHUB_APP_SLUG", "").strip()
         request_logins = frozenset(
-            part.strip()
+            part.strip().lower()
             for part in env.get("ATLAS_REVIEW_REQUEST_LOGINS", "").split(",")
             if part.strip()
         )
