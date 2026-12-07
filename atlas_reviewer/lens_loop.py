@@ -194,6 +194,7 @@ from atlas_reviewer.lenses import BUNDLE_ROOT
 from atlas_reviewer.limit_stop import SETTINGS, LimitHit, LimitRefused, hit
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import (
+    _ENVELOPE_LENGTH,
     BODY_DETAIL_MARKER,
     BoundaryError,
     ByokRefusedError,
@@ -2032,9 +2033,15 @@ def _fit_stopped(refused: LimitHit, left: Decimal, detail: str) -> LimitHit:
 
 
 def _failed_calls(failures: list[str]) -> str:
+    parts = [_failure_split(text) for text in failures]
+    controller = "; ".join(head for head, _ in parts)
+    excerpts = "; ".join(excerpt for _, excerpt in parts if excerpt is not None)
     if len(failures) == 1:
         return failures[0]
-    return f"{len(failures)} calls failed: " + "; ".join(failures)
+    body = (
+        f"{BODY_DETAIL_MARKER}[{len(excerpts)}]{excerpts})" if excerpts else ""
+    )  # fmt: skip
+    return f"{len(failures)} calls failed: {controller}{body}"
 
 
 @dataclass(frozen=True)
@@ -2057,13 +2064,35 @@ class _TimeoutRetry:
 def _failure_detail(exc: BoundaryError) -> str:
     """A failed model call's detail, as the attempt records it: the
     error's message and, when the adapter attached one, the response
-    body's short excerpt after the ports marker -- the split
-    `controller_detail` reads back. Internal detail only -- the draft
-    quotes it scrubbed, the trace span carries it scrubbed, and the
-    posted comment renders no lens failure text at all."""
+    body's short excerpt after the ports marker, length-prefixed so the
+    split `controller_detail` reads back is exact. Internal detail only --
+    the draft quotes it scrubbed, the trace span carries it scrubbed, and
+    the posted comment renders no lens failure text at all."""
     if not exc.body_excerpt:
         return str(exc)
-    return f"{exc}{BODY_DETAIL_MARKER}{exc.body_excerpt})"
+    return (
+        f"{exc}{BODY_DETAIL_MARKER}[{len(exc.body_excerpt)}]"
+        f"{exc.body_excerpt})"
+    )  # fmt: skip
+
+
+def _failure_split(text: str) -> tuple[str, str | None]:
+    """One failure text's controller part and body excerpt, by the ports
+    envelope. A text without the envelope is all controller text; an
+    envelope that does not parse fails closed to the controller head."""
+    cut = text.find(BODY_DETAIL_MARKER)
+    if cut < 0:
+        return text, None
+    head = text[:cut]
+    rest = text[cut + len(BODY_DETAIL_MARKER) :]
+    length = _ENVELOPE_LENGTH.match(rest)
+    if length is None:
+        return head, None
+    start = length.end()
+    excerpt = rest[start : start + int(length.group(1))]
+    tail = rest[start + int(length.group(1)) :]
+    tail = tail.removeprefix(")")
+    return head + tail, excerpt
 
 
 def _place_call(

@@ -2562,7 +2562,7 @@ def test_an_error_bodys_excerpt_rides_into_the_failure_details_and_the_span(tmp_
     no_retry = replace(LIMITS, call_retries=0)
     outcome, _, _ = attempt(tmp_path, [], model=_BodyError([]), limits=no_retry)
     assert Cause.MODEL_ERROR in outcome.causes
-    assert outcome.detail == f"{message} (body: {excerpt})"
+    assert outcome.detail == (f"{message} (body: [{len(excerpt)}]{excerpt})")
 
     trace, exporter = memory_trace(lambda text: text)
     try:
@@ -2573,6 +2573,42 @@ def test_an_error_bodys_excerpt_rides_into_the_failure_details_and_the_span(tmp_
         trace.shutdown()
     (span,) = [s for s in exporter.get_finished_spans() if s.name == "completion"]
     assert span.attributes["atlas.error_body"] == excerpt
+
+
+def test_a_joined_failure_consolidates_its_excerpts_after_the_messages(tmp_path):
+    """Fix round on #1044: the failed calls' texts join with the excerpts
+    consolidated after the messages, under one envelope -- so the limit
+    label's controller-text check sees every call's message, and a real
+    output-token limit that follows an excerpt-bearing failure still
+    reads. The excerpts ride whole, after the messages they belong to."""
+    from atlas_reviewer.ports import controller_detail
+
+    message = "OpenRouter HTTP 503 for https://openrouter.ai/api/v1/chat/completions"
+    excerpt = '{"error": "overloaded"}'
+    limit = "model review stopped at the output-token limit"
+
+    class _Two(ScriptedLensModel):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.failed_once = False
+
+        def turn(self, request):
+            if not self.failed_once:
+                self.failed_once = True
+                exc = BoundaryError(message)
+                exc.body_excerpt = excerpt
+                raise exc
+            raise BoundaryError(limit)
+
+    outcome, _, _ = attempt(
+        tmp_path, [], model=_Two(), limits=replace(LIMITS, call_retries=1)
+    )
+    assert Cause.MODEL_ERROR in outcome.causes
+    assert (
+        outcome.detail
+        == f"2 calls failed: {message}; {limit} (body: [{len(excerpt)}]{excerpt})"
+    )
+    assert "output-token limit" in controller_detail(outcome.detail)
 
 
 def test_a_retry_still_needs_a_reservation(tmp_path):
