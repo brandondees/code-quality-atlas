@@ -210,6 +210,8 @@ class _Sprite:
     memory_mb: int | None = None
     destroyed: threading.Event = field(default_factory=threading.Event)
     files: dict[str, bytes] = field(default_factory=dict)
+    # Checkpoint ids the fork flow's base operation recorded.
+    checkpoints: set[str] = field(default_factory=set)
     # A detached run per directory: the payload script it will run and
     # the polls that must pass before it answers done.
     detached: dict[str, tuple[str, int]] = field(default_factory=dict)
@@ -566,6 +568,46 @@ class FakeSprites:
         self._record("exists", name)
         with self._lock:
             return name in self._sprites
+
+    def checkpoint(self, name: str, checkpoint_id: str, timeout_s: float) -> str:
+        """The fork flow's base operation, on the fake: the checkpoint is
+        recorded per Sprite and its id read back the way the adapter's
+        read-back asks. A Sprite that does not exist answers 404 like the
+        live API."""
+        self._record("checkpoint", name, checkpoint_id)
+        sprite = self._get(name)
+        with self._lock:
+            sprite.checkpoints.add(checkpoint_id)
+        return checkpoint_id
+
+    def fork(
+        self, name: str, checkpoint_id: str, new_name: str, timeout_s: float
+    ) -> str:
+        """The fork: a new Sprite whose state is the source's at the
+        checkpoint -- network rules copied, memory limit copied, disk
+        content the same paths the source holds. A missing source or
+        checkpoint is a 404 like the live API; an existing target name is
+        a 409."""
+        self._record("fork", name, checkpoint_id, new_name)
+        source = self._get(name)
+        if checkpoint_id not in source.checkpoints:
+            raise NotFoundError(f"sprite {name} has no checkpoint {checkpoint_id}")
+        with self._lock:
+            if new_name in self._sprites:
+                raise RefusedError(
+                    f"Sprites HTTP 409: sprite {new_name} already exists"
+                )
+            forked = _Sprite(
+                network_rules=list(source.network_rules),
+                memory_mb=source.memory_mb,
+                files=dict(source.files),
+            )
+            self._sprites[new_name] = forked
+        return new_name
+
+    def keep_awake(self, name: str, duration_ms: int) -> None:
+        self._record("keep_awake", name, str(duration_ms))
+        self._get(name)
 
 
 @dataclass

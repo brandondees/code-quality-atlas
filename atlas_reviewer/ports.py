@@ -405,6 +405,26 @@ class SpritesApi(Protocol):
 
     def set_memory_limit(self, name: str, limit_mb: int) -> None: ...
 
+    def checkpoint(self, name: str, checkpoint_id: str, timeout_s: float) -> str:
+        """The Sprites 2 beta's checkpoint of a prepared runner's disk
+        (the fork flow's source). A backend without the operation raises:
+        the fork-based flow is a backend's own capability, and a
+        deployment selects it by configuration."""
+        ...
+
+    def fork(
+        self, name: str, checkpoint_id: str, new_name: str, timeout_s: float
+    ) -> str:
+        """Fork `new_name` from `name`'s checkpoint; returns the new
+        Sprite's name. A backend without the operation raises."""
+        ...
+
+    def keep_awake(self, name: str, duration_ms: int) -> None:
+        """The lease that holds a runner awake across the model turns
+        between its execs, at most the documented hour. A backend without
+        the operation raises."""
+        ...
+
     def exec(
         self,
         name: str,
