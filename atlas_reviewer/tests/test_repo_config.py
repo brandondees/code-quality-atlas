@@ -403,7 +403,13 @@ def test_the_admission_class_keys_draw_no_unsupported_note():
     assert config.ceiling.value is None and config.ceiling.note == ""
 
 
-def test_a_markup_bearing_key_is_never_named():
+def test_the_requester_policy_key_draws_no_unsupported_note():
+    """The requester policy key (issue #1052) is carried by the build and
+    honored by `service_admit.py` from the default branch, like the S4
+    admission keys above: a repo configuring it must not draw a false
+    "unsupported key" note on the review side."""
+    config = read_repo_config(_tarball({"REVIEW.md": b"review_requesters: owner\n"}))
+    assert config.unsupported_notes == ()
     """The key a note names is validated markup-free at parse -- the same
     trust boundary D69's lens-shaped validation draws (r1 review of
     #769, Minor 1): a key outside the `[a-z0-9_]` shape is ignored

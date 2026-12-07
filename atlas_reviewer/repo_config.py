@@ -989,6 +989,7 @@ _KNOWN_KEYS = frozenset(
         "review_base_include",
         "review_base_exclude",
         "review_skip_events",
+        "review_requesters",
         "review_test_commands",
         "review_setup_commands",
         "review_setup_files",
