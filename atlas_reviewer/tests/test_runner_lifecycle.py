@@ -1520,6 +1520,9 @@ def test_a_create_gate_limits_how_many_creates_run_at_once():
         if e.phase == "create" and e.step == "waited for a create slot"
     ]
     assert len(queued) == 1 and queued[0].fields["waited_s"] >= 0.1
+    # The wait is the event's own span: its duration is the queued time
+    # the field records, so the mirrored trace span is timed for it.
+    assert queued[0].duration_s >= 0.1
 
 
 def test_a_create_slot_that_never_frees_degrades_before_any_create():

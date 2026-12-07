@@ -1825,6 +1825,7 @@ def _create_with_backoff(run: _Run) -> None:
         return
     left = run.deadline.check("create")
     queued_at = run.deadline.clock.monotonic()
+    queued_s = run.telemetry.elapsed()
     if not gate.acquire(timeout=max(left, 0.0)):
         raise DeadlineExceededError(
             f"deadline of {run.deadline.seconds:g}s reached waiting for a create slot"
@@ -1832,8 +1833,14 @@ def _create_with_backoff(run: _Run) -> None:
     try:
         waited = run.deadline.clock.monotonic() - queued_at
         if waited >= _QUEUED_NOTE_S:
+            # The wait is the event's own span: `start_s` puts its start at
+            # the moment the runner queued, so the mirrored span is timed
+            # for the wait the field records.
             run.telemetry.record(
-                "create", "waited for a create slot", {"waited_s": round(waited, 1)}
+                "create",
+                "waited for a create slot",
+                {"waited_s": round(waited, 1)},
+                start_s=queued_s,
             )
         _create_attempts(run)
     finally:

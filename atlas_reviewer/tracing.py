@@ -28,7 +28,12 @@ service's own, including ``atlas.provider_endpoint``, ``atlas.cost_usd``,
 ``atlas.cache_control``. The lens span carries the lens's totals over its
 calls' reported cache counts -- ``atlas.cache_read_tokens`` and
 ``atlas.cache_write_tokens`` -- so a query reads one lens's prompt-cache
-behavior from its own span (speed item 4).
+behavior from its own span (speed item 4). ``TelemetrySpanSink`` mirrors
+the runner's telemetry events into spans of their own -- ``atlas.phase``
+names the lifecycle phase a step belongs to, ``atlas.lens`` the lens
+whose runner recorded it, and ``atlas.<field>`` carries the event's own
+fields -- so a Phoenix trace shows where the time before a lens's first
+model call goes.
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ from functools import partial
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -76,6 +82,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.ports import controller_detail
 from atlas_reviewer.redact import redact
+from atlas_reviewer.telemetry import Event
 
 ENDPOINT = "ATLAS_OTEL_ENDPOINT"
 HEADERS = "ATLAS_OTEL_HEADERS"
@@ -251,6 +258,11 @@ class ReviewTrace:
     @property
     def enabled(self) -> bool:
         return self._tracer is not None
+
+    @property
+    def tracer(self) -> Tracer | None:
+        """The raw tracer, for a sink that turns finished events into spans."""
+        return self._tracer
 
     def __repr__(self) -> str:
         return f"ReviewTrace(enabled={self.enabled}, bodies={self._bodies})"
@@ -430,6 +442,71 @@ def memory_trace(
         provider.get_tracer("atlas_reviewer"), scrub, bodies, provider, clock
     )
     return trace, exporter
+
+
+class TelemetrySpanSink:
+    """A telemetry mirror that turns every recorded event into an
+    OpenInference span, so a Phoenix trace shows where a review's time
+    goes -- per lens: the create gate's wait, the Sprite create and its
+    retries, the policies, the toolchain and setup phases, the uploads
+    and the unpack, the staging, the pre-passes' command runs, the CI
+    evidence the fetches recorded, the review body's execs and tools, and
+    the teardown. One span per event, named the event's step, timed for
+    the duration the event recorded, carrying ``atlas.phase``, the event's
+    own fields as ``atlas.<field>`` attributes, and ``atlas.lens`` when
+    the event was recorded under a lens span (the lens span's own
+    ``agent.name``). A failed event is an errored span.
+
+    The events arrive already scrubbed -- ``Telemetry.record`` cleans every
+    field before any sink sees it -- and this sink scrubs again, because a
+    span value's redaction is the rule every surface the trace shows runs.
+    The span's timestamps are wall clock at emit minus the recorded
+    duration: the mirror is called as the step ends, so the span lands
+    where the step happened, under whatever span was current on the
+    emitting thread."""
+
+    def __init__(self, tracer: Tracer | None, scrub: Scrub) -> None:
+        self._tracer = tracer
+        self._scrub = scrub
+
+    def emit(self, event: Event) -> None:
+        if self._tracer is None:
+            return
+        end = time.time_ns()
+        span = self._tracer.start_span(
+            event.step, start_time=end - max(int(event.duration_s * 1e9), 0)
+        )
+        try:
+            span.set_attribute(_KIND, "CHAIN")
+            span.set_attribute("atlas.phase", self._scrub(event.phase))
+            lens = _current_lens()
+            if lens:
+                span.set_attribute("atlas.lens", lens)
+            for key, value in event.fields.items():
+                if value is None:
+                    continue
+                span.set_attribute(
+                    f"atlas.{key}",
+                    self._scrub(value) if isinstance(value, str) else value,
+                )
+            if event.error:
+                span.set_status(
+                    Status(StatusCode.ERROR, self._scrub(event.error)[:_ERROR_CHARS])
+                )
+        finally:
+            span.end(end_time=end)
+
+
+def _current_lens() -> str:
+    """The lens whose span was current when this event was recorded, read
+    off that span's own ``agent.name``; "" when the caller recorded under
+    no span, or under one that names no lens."""
+    span = otel_trace.get_current_span()
+    attributes = getattr(span, "attributes", None)
+    if not isinstance(attributes, Mapping):
+        return ""
+    name = attributes.get("agent.name")
+    return name if isinstance(name, str) else ""
 
 
 class _TracedModel:

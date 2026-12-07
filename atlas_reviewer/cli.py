@@ -258,7 +258,14 @@ from atlas_reviewer.snapshot import (
 )
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
-from atlas_reviewer.telemetry import ERROR, OK, Event, JsonlSink, Telemetry
+from atlas_reviewer.telemetry import (
+    ERROR,
+    OK,
+    Event,
+    EventSink,
+    JsonlSink,
+    Telemetry,
+)
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
     ENV_TENANT_MODEL,
@@ -276,7 +283,9 @@ from atlas_reviewer.toolchain import (
     decide_toolchain,
 )
 from atlas_reviewer.tracing import (
+    TelemetrySpanSink,
     acquire_shared,
+    export_plan,
     header_values,
     opening_trace,
     release_shared,
@@ -525,6 +534,20 @@ def _review_lock(
     return single_review_lock(state_dir / "review.lock")
 
 
+def _telemetry_mirror(run: _Run) -> EventSink | None:
+    """Every recorded event, mirrored into the trace as a span of its own:
+    the pre-model phases a lens span otherwise hides -- the create gate's
+    wait, the Sprite create and its retries, the policies, the toolchain
+    and setup phases, the uploads and the unpack, the staging and the
+    pre-passes -- become children of the lens span, each carrying
+    `atlas.phase` and, under a lens, the lens's own name. None when export
+    is off; the JSONL telemetry is unchanged either way."""
+    if export_plan(run.env) is None:
+        return None
+    tracer = shared_trace(run.env, run.credentials.scrub).tracer
+    return None if tracer is None else TelemetrySpanSink(tracer, run.credentials.scrub)
+
+
 def _telemetry(
     args: argparse.Namespace,
     run: _Run,
@@ -541,15 +564,16 @@ def _telemetry(
     stamp = f"{clock.now():%Y%m%dT%H%M%S.%fZ}-{secrets.token_hex(4)}"
     default = _state_dir(args, run.env) / "telemetry" / f"{command}-{stamp}.jsonl"
     path = Path(args.events) if args.events else (default if default_file else None)
+    mirror = _telemetry_mirror(run)
     if path is None:
-        return Telemetry(clock, None, scrub=run.credentials.scrub)
+        return Telemetry(clock, None, scrub=run.credentials.scrub, mirror=mirror)
     if args.events:
         claims.enter_context(_claimed(path))
     try:
         sink = claims.enter_context(JsonlSink(path))
     except OSError as exc:
         raise UsageError(f"telemetry file {path}: {exc}") from exc
-    return Telemetry(clock, sink, scrub=run.credentials.scrub)
+    return Telemetry(clock, sink, scrub=run.credentials.scrub, mirror=mirror)
 
 
 @contextmanager
@@ -2344,7 +2368,9 @@ def _setup_timing_runner(
     telemetry carries the extraction -- it writes to the probe's shared
     sink, the runners' events interleaving in the order they happened,
     as the protocol probe's shared telemetry does."""
-    child = Telemetry(clock, telemetry.sink, scrub=telemetry.scrub)
+    child = Telemetry(
+        clock, telemetry.sink, scrub=telemetry.scrub, mirror=telemetry.mirror
+    )
     report = run_session(
         args.sprites_factory(run.env),
         ledger,

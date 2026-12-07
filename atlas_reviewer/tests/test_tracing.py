@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import StatusCode
 
 from atlas_reviewer.bridge import BridgeResult, Status
 from atlas_reviewer.call_facts import (
@@ -30,6 +31,7 @@ from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.pricing import ModelTerms
 from atlas_reviewer.prompt import RepoText
 from atlas_reviewer.redact import Redactor, redact
+from atlas_reviewer.telemetry import Event
 from atlas_reviewer.tool_model import _turn
 from atlas_reviewer.tracing import (
     export_plan,
@@ -1965,3 +1967,125 @@ def test_two_callers_share_one_provider_and_a_hold_blocks_shutdown(monkeypatch):
     finally:
         tracing._SHARED, tracing._SHARED_ENDPOINT, tracing._HOLDERS = saved[:3]
         tracing._RETIRED[:] = saved[3]
+
+
+# ------------------------------------------------- Sprite setup spans
+
+
+def _setup_event(
+    phase: str,
+    step: str,
+    *,
+    duration: float = 1.0,
+    fields: dict[str, object] | None = None,
+    status: str = "ok",
+    error: str = "",
+):
+    return Event(1, phase, step, status, 0.0, duration, fields or {}, error)
+
+
+def _setup_sink(trace):
+    from atlas_reviewer.tracing import TelemetrySpanSink
+
+    return TelemetrySpanSink(trace.tracer, scrub)
+
+
+def test_setup_events_become_spans_with_their_timings_and_fields():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("create", "create sprite", fields={"attempt": 1}))
+    sink.emit(_setup_event("egress", "set deny-all", fields={"rules": 1}))
+    sink.emit(_setup_event("exec", "toolchain extract", fields={"stage": "toolchain"}))
+    sink.emit(_setup_event("unpack", "tar -xzf", duration=2.0))
+    trace.shutdown()
+    by_name = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(by_name) == {
+        "create sprite",
+        "set deny-all",
+        "toolchain extract",
+        "tar -xzf",
+    }
+    create = by_name["create sprite"]
+    attrs = _attrs(create)
+    assert attrs["openinference.span.kind"] == "CHAIN"
+    assert attrs["atlas.phase"] == "create"
+    assert attrs["atlas.attempt"] == 1
+    assert by_name["tar -xzf"].end_time - by_name["tar -xzf"].start_time == 2 * 10**9
+
+
+def test_setup_exec_stages_bridge_staging_and_probe_become_spans():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event("exec", "collection probe", fields={"stage": "bridge staging"})
+    )
+    sink.emit(_setup_event("exec", "stdin round-trip", fields={"stage": "probe"}))
+    trace.shutdown()
+    names = {span.name for span in exporter.get_finished_spans()}
+    assert names == {"collection probe", "stdin round-trip"}
+
+
+def test_events_beyond_setup_mirror_too():
+    """The pre-model phases a lens span otherwise hides are not only the
+    runner's setup: the body's execs and tools and the teardown mirror
+    too, so nothing on the critical path is unnamed."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("model", "diff part 1 of 1"))
+    sink.emit(_setup_event("tool", "python-compileall"))
+    sink.emit(_setup_event("exec", "tool run", fields={"stage": "bridge"}))
+    sink.emit(_setup_event("exec", "poll", fields={"stage": "session"}))
+    sink.emit(_setup_event("lens", "not run"))
+    sink.emit(_setup_event("destroy", "outcome"))
+    trace.shutdown()
+    names = {span.name for span in exporter.get_finished_spans()}
+    assert names == {
+        "diff part 1 of 1",
+        "python-compileall",
+        "tool run",
+        "poll",
+        "not run",
+        "outcome",
+    }
+
+
+def test_a_failed_setup_event_makes_an_errored_span():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "create",
+            "create sprite",
+            status="error",
+            error="create / create sprite failed: Sprites HTTP 500",
+        )
+    )
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == (
+        "create / create sprite failed: Sprites HTTP 500"
+    )
+
+
+def test_a_span_mirrored_under_a_lens_span_carries_the_lens_name():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    try:
+        with trace.review("example-org/example-app", 7, "abc"), trace.lens(LENS):
+            sink.emit(_setup_event("create", "create sprite"))
+    finally:
+        trace.shutdown()
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert spans["create sprite"].parent.span_id == spans["lens"].context.span_id
+    assert spans["lens"].parent.span_id == spans["review"].context.span_id
+    assert _attrs(spans["create sprite"])["atlas.lens"] == LENS
+
+
+def test_a_setup_span_secret_shaped_field_value_is_scrubbed():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("create", "create sprite", fields={"note": SECRET}))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "[REDACTED:" in _attrs(span)["atlas.note"]
