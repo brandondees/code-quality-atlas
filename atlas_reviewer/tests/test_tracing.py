@@ -27,7 +27,7 @@ from atlas_reviewer.lens_loop import (
     UserText,
 )
 from atlas_reviewer.limit_stop import LimitRefused
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import BoundaryError, context_target
 from atlas_reviewer.pricing import ModelTerms
 from atlas_reviewer.prompt import RepoText
 from atlas_reviewer.redact import Redactor, redact
@@ -2089,3 +2089,73 @@ def test_a_setup_span_secret_shaped_field_value_is_scrubbed():
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     assert "[REDACTED:" in _attrs(span)["atlas.note"]
+
+
+def test_a_thread_started_from_a_context_target_shares_the_reviews_trace():
+    """A thread inherits no span context, so an event recorded on one used
+    to land in an orphan one-span trace. A target built through
+    `context_target` runs under the context the creating thread held --
+    the probe threads' shape."""
+    import threading
+
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    seen: list[str] = []
+
+    def record() -> None:
+        sink.emit(_setup_event("destroy", "outcome"))
+        seen.append("done")
+
+    try:
+        with trace.review("example-org/example-app", 7, "abc") as review:
+            review_id = review.trace_id()
+            thread = threading.Thread(target=context_target(record))
+            thread.start()
+            thread.join(5)
+    finally:
+        trace.shutdown()
+    assert seen == ["done"]
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "outcome"]
+    assert format(span.context.trace_id, "032x") == review_id
+
+
+def test_a_field_named_phase_or_lens_cannot_overwrite_the_phase_or_lens():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    try:
+        with trace.review("example-org/example-app", 7, "abc"), trace.lens(LENS):
+            sink.emit(
+                _setup_event("create", "create sprite", fields={"phase": "spoof", "lens": "spoof"})
+            )  # fmt: skip
+    finally:
+        trace.shutdown()
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "create sprite"]
+    attrs = _attrs(span)
+    assert attrs["atlas.phase"] == "create"
+    assert attrs["atlas.lens"] == LENS
+
+
+def test_an_endpoint_field_value_drops_its_userinfo():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "create",
+            "create sprite",
+            fields={"endpoint": "https://user:secret@host.example/v1/sprites"},
+        )
+    )
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert _attrs(span)["atlas.endpoint"] == "https://host.example/v1/sprites"
+
+
+def test_a_tool_phase_event_is_a_tool_span():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("tool", "python-compileall"))
+    sink.emit(_setup_event("exec", "toolchain extract", fields={"stage": "toolchain"}))
+    trace.shutdown()
+    by_name = {span.name: span for span in exporter.get_finished_spans()}
+    assert _attrs(by_name["python-compileall"])["openinference.span.kind"] == "TOOL"
+    assert _attrs(by_name["toolchain extract"])["openinference.span.kind"] == "CHAIN"

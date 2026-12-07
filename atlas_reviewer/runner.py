@@ -132,6 +132,7 @@ from atlas_reviewer.ports import (
     SpritesApi,
     StreamTimeoutError,
     TransportTimeoutError,
+    context_target,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprite_hold import (
@@ -1110,7 +1111,7 @@ def _disposable(
         deadline.expired.set()
         destroyer.destroy("watchdog")
 
-    watchdog = threading.Timer(max(deadline_s, 0.0), on_deadline)
+    watchdog = threading.Timer(max(deadline_s, 0.0), context_target(on_deadline))
     watchdog.daemon = True
     watchdog.start()
     try:
@@ -1392,7 +1393,7 @@ def probe_concurrently(
 
     threads = [
         threading.Thread(
-            target=probe_one, args=(index, name), name=f"atlas-probe-{name}"
+            target=context_target(probe_one, index, name), name=f"atlas-probe-{name}"
         )
         for index, name in enumerate(names)
     ]

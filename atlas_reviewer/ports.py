@@ -8,16 +8,37 @@ Each port has one fake/offline implementation (used by tests and
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from typing import Any, Protocol
 
 from atlas_reviewer.prompt import LoadedLens, Prompt, UntrustedBlock
 from atlas_reviewer.redact import RedactedText, redact
 
 Json = Mapping[str, Any]
+
+
+def context_target(
+    fn: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Callable[[], Any]:
+    """A thread target that runs ``fn`` under the context this thread held
+    when the target was built.
+
+    A thread inherits no span context, so an event recorded on one -- the
+    runner's watchdog timer, a probe's concurrent runners -- would land in
+    an orphan one-span trace instead of under the span that was open when
+    the thread was created. The same capture
+    ``tracing.submit_with_review_context`` does for pool workers; this
+    lives in ``ports`` because the runner builds threads and must not
+    import the trace module (``tracing`` imports ``bridge``, which imports
+    ``runner``).
+    """
+    ctx = copy_context()
+    return partial(ctx.run, partial(fn, *args, **kwargs))
 
 
 class BoundaryError(RuntimeError):

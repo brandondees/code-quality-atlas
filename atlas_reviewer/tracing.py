@@ -82,7 +82,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.ports import controller_detail
 from atlas_reviewer.redact import redact
-from atlas_reviewer.telemetry import Event
+from atlas_reviewer.telemetry import Event, FieldValue
 
 ENDPOINT = "ATLAS_OTEL_ENDPOINT"
 HEADERS = "ATLAS_OTEL_HEADERS"
@@ -455,7 +455,9 @@ class TelemetrySpanSink:
     the duration the event recorded, carrying ``atlas.phase``, the event's
     own fields as ``atlas.<field>`` attributes, and ``atlas.lens`` when
     the event was recorded under a lens span (the lens span's own
-    ``agent.name``). A failed event is an errored span.
+    ``agent.name``). A failed event is an errored span. A ``tool``-phase
+    event is a TOOL span, every other a CHAIN, and an ``endpoint`` field
+    value's userinfo is dropped before it is set.
 
     The events arrive already scrubbed -- ``Telemetry.record`` cleans every
     field before any sink sees it -- and this sink scrubs again, because a
@@ -477,24 +479,34 @@ class TelemetrySpanSink:
             event.step, start_time=end - max(int(event.duration_s * 1e9), 0)
         )
         try:
-            span.set_attribute(_KIND, "CHAIN")
+            span.set_attribute(_KIND, "TOOL" if event.phase == "tool" else "CHAIN")
+            for key, value in event.fields.items():
+                if value is None:
+                    continue
+                span.set_attribute(f"atlas.{key}", self._field(key, value))
+            # After the field loop, so an event field named `phase` or
+            # `lens` cannot overwrite the phase or the lens this span is
+            # for.
             span.set_attribute("atlas.phase", self._scrub(event.phase))
             lens = _current_lens()
             if lens:
                 span.set_attribute("atlas.lens", lens)
-            for key, value in event.fields.items():
-                if value is None:
-                    continue
-                span.set_attribute(
-                    f"atlas.{key}",
-                    self._scrub(value) if isinstance(value, str) else value,
-                )
             if event.error:
                 span.set_status(
                     Status(StatusCode.ERROR, self._scrub(event.error)[:_ERROR_CHARS])
                 )
         finally:
             span.end(end_time=end)
+
+    def _field(self, key: str, value: FieldValue) -> FieldValue:
+        """One event field as a span attribute. An ``endpoint`` value is a
+        URL the failure evidence built; its userinfo is dropped through the
+        last ``@`` before it is set, the same rule the provider endpoint's
+        attribute runs."""
+        if not isinstance(value, str):
+            return value
+        text = self._scrub(value)
+        return _strip_userinfo(text) if key == "endpoint" else text
 
 
 def _current_lens() -> str:

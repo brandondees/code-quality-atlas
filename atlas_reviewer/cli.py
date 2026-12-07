@@ -200,6 +200,7 @@ from atlas_reviewer.ports import (
     PickRequest,
     ResponseTooLargeError,
     SpritesApi,
+    context_target,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
@@ -541,11 +542,15 @@ def _telemetry_mirror(run: _Run) -> EventSink | None:
     and setup phases, the uploads and the unpack, the staging and the
     pre-passes -- become children of the lens span, each carrying
     `atlas.phase` and, under a lens, the lens's own name. None when export
-    is off; the JSONL telemetry is unchanged either way."""
+    is off; the JSONL telemetry is unchanged either way. The sink's scrub
+    is the trace view's -- the layer that also redacts the collector's own
+    `ATLAS_OTEL_HEADERS` values and their bearer/basic/token shapes -- not
+    the bare credentials scrub."""
     if export_plan(run.env) is None:
         return None
-    tracer = shared_trace(run.env, run.credentials.scrub).tracer
-    return None if tracer is None else TelemetrySpanSink(tracer, run.credentials.scrub)
+    trace = shared_trace(run.env, run.credentials.scrub)
+    tracer = trace.tracer
+    return None if tracer is None else TelemetrySpanSink(tracer, trace.scrub)
 
 
 def _telemetry(
@@ -2412,7 +2417,9 @@ def _setup_timing_concurrently(
             failures.append(exc)
 
     threads = [
-        threading.Thread(target=one, args=(index, name), name=f"atlas-probe-{name}")
+        threading.Thread(
+            target=context_target(one, index, name), name=f"atlas-probe-{name}"
+        )
         for index, name in enumerate(names)
     ]
     started: list[threading.Thread] = []
