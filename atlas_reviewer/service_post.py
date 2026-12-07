@@ -1253,6 +1253,36 @@ class ReviewPoster:
             f"{event.pr_number}/reviews?per_page=100"
         )
 
+    def remove_requested_reviewer(self, repo: str, number: int, identity: str) -> None:
+        """Remove the pending review request a native trigger left
+        (issue #1052): ``DELETE /repos/{repo}/pulls/{number}/requested_
+        reviewers`` with the posting token -- the token's pull_requests:
+        write is the only write it holds, and the only one the removal
+        needs. ``identity`` is the login requested, or
+        ``team:<org>/<slug>`` for a configured team, whose slug goes in
+        the body's ``team_reviewers``.
+
+        A 404 or 422 is the request already gone -- the ordinary race
+        with the requester's own undo, or a GitHub that never pinned it
+        -- and reads as done, not as a failure. Any other refusal or
+        error raises, and the worker records it on the telemetry only:
+        nothing here undoes the review the post just landed."""
+        owner, name = repo.split("/", 1)
+        url = (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+            f"/pulls/{number}/requested_reviewers"
+        )
+        slug = identity.removeprefix("team:").partition("/")[2]
+        body = (
+            {"team_reviewers": [slug]}
+            if identity.startswith("team:")
+            else {"reviewers": [identity]}
+        )
+        response = self._request("DELETE", url, json.dumps(body).encode())
+        if response.status in {404, 422}:
+            return
+        _raise_for_status(response, "GitHub review-request removal")
+
     def _remaining(self) -> float | None:
         deadline = getattr(self._attempt, "deadline", None)
         if deadline is None:

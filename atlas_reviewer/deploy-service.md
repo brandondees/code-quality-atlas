@@ -113,7 +113,15 @@ draft flag with the read's answer authoritative, and dedupes with the
 comment trigger through the same queue, so a comment and a request on
 the same head produce one review. The App's own bot login and every
 configured decoy login are dropped before any policy check, on either
-trigger.
+trigger. After a successful post on the head a native request
+triggered, the service removes the pending reviewer request with the
+posting token (`DELETE` on the requested reviewers, the decoy login or
+the configured team slug) -- best effort: a 404 or 422 is the request
+already gone, any other failure is recorded on the telemetry only, and
+a refused or failed review removes nothing, so the pull request keeps
+showing the request was not served. Assignments are left alone:
+removing one needs an `issues: write` grant the posting token does not
+hold, and an assignment is not a pending state.
 
 The OpenInference export settings ride the same non-secret route into
 the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with

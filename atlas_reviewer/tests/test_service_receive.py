@@ -1824,6 +1824,9 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
             def credential_secrets(self):
                 return ("minted-app-credential",)
 
+            def remove_requested_reviewer(self, repo, number, identity):
+                return None
+
         monkeypatch.setattr(
             post_mod, "publisher_from_env", lambda *args, **kwargs: _Poster()
         )
@@ -2198,6 +2201,9 @@ def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
 
             def credential_secrets(self):
                 return ()
+
+            def remove_requested_reviewer(self, repo, number, identity):
+                return None
 
         monkeypatch.setattr(
             post_mod, "publisher_from_env", lambda *args, **kwargs: _Poster()

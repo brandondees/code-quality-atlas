@@ -968,6 +968,7 @@ def _queue_native(
         classifier=classifier,
         telemetry=telemetry,
         read_started=read_started,
+        requested_reviewer=decision.cleanup,
     )
 
 
@@ -1237,6 +1238,7 @@ def _admit_to_queue(
     classifier: PushClassifier | None,
     telemetry: Telemetry | None,
     read_started: float | None = None,
+    requested_reviewer: str = "",
 ) -> HttpResult:
     """Queue an admitted delivery, deciding keep-or-cancel first (#702).
 
@@ -1248,7 +1250,11 @@ def _admit_to_queue(
     supersede is decided by the queue alone, exactly as before this
     policy existed. `read_started` is when the handler began its GitHub
     reads; the classification gets what is left of the one shared read
-    budget after the admission read (round-1 review of #756, Minor 2)."""
+    budget after the admission read (round-1 review of #756, Minor 2).
+    `requested_reviewer` is the pending review-request identity a native
+    trigger named (#1052), recorded on the job for the post's cleanup;
+    a head kept as a pending follow-up does not carry it -- the follow-up
+    is the keep policy's own review, not the requested one."""
     settled: list[Job] = []
     candidate = (
         board.head_change_candidate(decision.event, at=decision.updated_at)
@@ -1257,7 +1263,10 @@ def _admit_to_queue(
     )
     if candidate is None:
         result = board.enqueue(
-            decision.event, at=decision.updated_at, superseded=settled
+            decision.event,
+            at=decision.updated_at,
+            superseded=settled,
+            requested_reviewer=requested_reviewer,
         )
     else:
         budget = (
@@ -1270,7 +1279,10 @@ def _admit_to_queue(
         )
         if verdict.cancel:
             result = board.enqueue(
-                decision.event, at=decision.updated_at, superseded=settled
+                decision.event,
+                at=decision.updated_at,
+                superseded=settled,
+                requested_reviewer=requested_reviewer,
             )
         else:
             result = board.keep_head(
@@ -1557,6 +1569,7 @@ class Worker:
         funding: FundingSelector | None = None,
         tenant_active: Callable[[], bool] | None = None,
         status: service_status.StatusSink | None = None,
+        request_cleaner: Callable[[str, int, str], None] | None = None,
     ) -> None:
         self._board = board
         self._runner = runner
@@ -1592,6 +1605,12 @@ class Worker:
         # constructions, and a deployment without the App credentials --
         # publishes no status, exactly as it posts no review.
         self._status = status
+        # The pending-request cleanup (issue #1052): the poster's own
+        # removal of the reviewer request a native trigger left pending,
+        # run best-effort after a successful post. None -- the tests'
+        # direct constructions, and a deployment that publishes nothing
+        # -- removes nothing.
+        self._request_cleaner = request_cleaner
 
     def _status_update(
         self,
@@ -2279,6 +2298,14 @@ class Worker:
         else:
             step = "review posted"
         self._telemetry.record("service", step, fields)
+        # The pending request a native trigger left on the pull request
+        # (#1052) is removed once the head's review is on it: after this
+        # run's post, or when the retry finds the review already there.
+        # A refused review's error post is not the served review, so its
+        # request stays pending -- the pull request keeps showing the
+        # request was not answered.
+        if job.requested_reviewer and not report.review_error:
+            self._remove_request(job, fields)
         # A settle that stored SUPERSEDED here means the post landed and a
         # newer head took over while it did: the review of this head did
         # finish and is on the pull request, so the status says completed
@@ -2299,6 +2326,34 @@ class Worker:
         else:
             # Completion is tied to the posted review (issue #910).
             self._status_update(job.event, service_status.COMPLETED)
+
+    def _remove_request(self, job: Job, fields: dict[str, str | int]) -> None:
+        """The best-effort removal of the pending review request the
+        native trigger left (issue #1052): the poster's own DELETE, with
+        the posting token. A failure -- a permission loss, a network
+        error -- is the telemetry's record and nothing else: the review
+        is already on the pull request, and nothing about it may be
+        undone or retried into a second post. The identity rides the
+        record, so an operator can see which pin failed to come off. A
+        worker built with no cleaner -- the tests' direct constructions,
+        and a deployment that publishes nothing -- removes nothing."""
+        if self._request_cleaner is None:
+            return
+        detail = {**fields, "reviewer": job.requested_reviewer}
+        try:
+            self._request_cleaner(
+                job.event.repo, job.event.pr_number, job.requested_reviewer
+            )
+        except Exception as exc:  # noqa: BLE001 -- the post is already committed
+            self._telemetry.record(
+                "service",
+                "review request removal failed",
+                detail,
+                status=ERROR,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        self._telemetry.record("service", "review request removed", detail)
 
     def _record_post_refusal(
         self, job: Job, fields: dict[str, str | int], error: str
@@ -2972,6 +3027,7 @@ def serve(
     post_config_reason: str = "",
     spend: DailySpend | None = None,
     status: service_status.StatusSink | None = None,
+    request_cleaner: Callable[[str, int, str], None] | None = None,
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
@@ -3058,6 +3114,7 @@ def serve(
             funding=selector,
             tenant_active=_installation_has_credentials(tenant_source),
             status=status,
+            request_cleaner=request_cleaner,
         )
         server = ReviewServer(config, board, log)
         server.worker = worker
@@ -3664,6 +3721,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             ),
             run_secrets=run_secrets,
             status=status,
+            request_cleaner=publisher.remove_requested_reviewer,
         )
     except KeyboardInterrupt:
         return 0

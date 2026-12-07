@@ -75,6 +75,12 @@ class Job:
     attempts: int = 0
     retry_at: float = 0.0
     cancel: threading.Event = field(default_factory=threading.Event)
+    # The pending review-request identity a native trigger named for
+    # this head (issue #1052): the decoy login, or ``team:<org>/<slug>``
+    # for a configured team. Empty -- the event-driven and
+    # comment-triggered reviews -- means there is no pending request to
+    # remove after a successful post.
+    requested_reviewer: str = ""
 
     def key(self) -> tuple[str, int, str]:
         return (self.event.repo, self.event.pr_number, self.event.head_sha)
@@ -89,6 +95,7 @@ class Job:
             "attempts": self.attempts,
             "retry_at": self.retry_at,
             "delta_from": self.event.delta_from,
+            "requested_reviewer": self.requested_reviewer,
         }
 
 
@@ -160,6 +167,7 @@ class Board:
         at: datetime | None = None,
         superseded: list[Job] | None = None,
         delta_from: str = "",
+        requested_reviewer: str = "",
     ) -> Enqueue:
         """``at`` is the pull request's ``updated_at`` on this delivery.
         A different head cancels the current review only when ``at`` is
@@ -216,7 +224,9 @@ class Board:
             if active >= self._max_remembered and not replaces:
                 return Enqueue.FULL
             inherited = delta_from or self._queued_delta_from(event)
-            settled = self._install(event, at, failed_job, inherited)
+            settled = self._install(
+                event, at, failed_job, inherited, requested_reviewer
+            )
             if superseded is not None:
                 superseded.extend(settled)
             self._cv.notify()
@@ -548,8 +558,12 @@ class Board:
         at: datetime | None,
         failed_job: Job | None,
         delta_from: str = "",
+        requested_reviewer: str = "",
     ) -> tuple[Job, ...]:
-        """Swap in ``event`` and save. A failed save puts the memory back."""
+        """Swap in ``event`` and save. A failed save puts the memory back.
+        ``requested_reviewer`` is the pending review-request identity the
+        triggering delivery named (#1052), recorded on the job so the
+        post that serves this head can remove it."""
         head_key = (event.repo, event.pr_number)
         previous_head = self._heads.get(head_key)
         if failed_job is not None:
@@ -572,7 +586,9 @@ class Board:
                 settled.append(job)
                 job.state = JobState.SUPERSEDED
         installed = replace(event, delta_from=delta_from or event.delta_from)
-        self._jobs.append(Job(installed, JobState.QUEUED))
+        self._jobs.append(
+            Job(installed, JobState.QUEUED, requested_reviewer=requested_reviewer)
+        )
         self._heads[head_key] = (event.head_sha, at)
         try:
             self._save()
@@ -1003,14 +1019,23 @@ def _job(item: object, path: Path) -> Job:
         raise QueueError(f"review queue {path} holds a job with no superseded flag")
     attempts = item.get("attempts", 0)
     retry_at = item.get("retry_at", 0)
+    requested_reviewer = item.get("requested_reviewer", "")
     if (
         isinstance(attempts, bool)
         or not isinstance(attempts, int)
         or isinstance(retry_at, bool)
         or not isinstance(retry_at, (int, float))
+        or not isinstance(requested_reviewer, str)
     ):
         raise QueueError(f"review queue {path} holds a job with a bad retry record")
-    return Job(event, state, superseded, attempts, float(retry_at))
+    return Job(
+        event,
+        state,
+        superseded,
+        attempts,
+        float(retry_at),
+        requested_reviewer=requested_reviewer,
+    )
 
 
 def _seen(raw: object, path: Path) -> list[tuple[str, int, str]]:
