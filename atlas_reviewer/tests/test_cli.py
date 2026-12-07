@@ -3788,17 +3788,22 @@ def test_agentic_review_validates_the_page_mask_share_flag(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
 
 
-def test_the_agentic_command_default_pool_stays_four():
-    """Minor 1 (review round 1 of #704): D65's first-wave cost is priced
-    at this default -- the command replaces an unset pool with 4, so a
-    flagless first wave starts its lenses together and each may write the
-    shared prefix. A change to this default must revisit that claim and
-    the decision's cost sentence. Round 2, N1: the replace itself is the
-    pin -- deleting it would leave an unset pool at the dataclass default
-    of 1, and the resolved limits below would say so."""
-    assert cli.AGENTIC_POOL == 4
+def test_the_agentic_command_default_pool_covers_the_plan():
+    """The review starts every planned lens at once (the all-at-once
+    decision): the command replaces an unset pool with the pool ceiling,
+    16, so a flagless review's planned lenses all provision and run
+    together instead of waiting for a wave slot -- each lens still
+    provisions its own Sprite, so nothing about what a lens reviews or
+    how a finding is judged moves. `--pool-size` / `ATLAS_POOL_SIZE` stay
+    the operator's cap for a deployment that wants waves. Round 2, N1
+    (review round 1 of #704): the replace itself is the pin -- deleting
+    it would leave an unset pool at the dataclass default of 1, and the
+    resolved limits below would say so. D65's first-wave cost sentence
+    was priced at the old default; the decision record names the
+    revisit."""
+    assert cli.AGENTIC_POOL == 16
     limits = cli._agentic_limits(argparse.Namespace(), {})
-    assert limits.pool_size == 4
+    assert limits.pool_size == 16
 
 
 # --------------------------------------------------- the delta review (#702)

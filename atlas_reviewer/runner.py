@@ -305,11 +305,15 @@ CONTROL_RETRY_MAX_S = 8.0
 VERDICT_RETRIES = 6
 VERDICT_BACKOFF_BASE_S = 1.0
 VERDICT_BACKOFF_CAP_S = 15.0
-# How many creates one review may have in flight at once. The 2026-11-14
-# trials saw about 12 Sprites starting together draw 429s the short backoff
-# could not wait out; the coordinator passes a gate of this size
-# (`ATLAS_CREATE_CONCURRENCY`), so the burst is spread instead.
-DEFAULT_CREATE_CONCURRENCY = 4
+# How many creates one review may have in flight at once, and how many
+# lenses the `agentic-review` command runs at once (the pool ceiling the
+# validation accepts): a review starts every planned lens together, so
+# the gate's remaining job is to keep the create burst finite while the
+# 429 backoff (D62) waits a refused create out -- a rate-limited create
+# holds its gate slot through those waits, so a gate smaller than the
+# pool re-queues the review's own lenses and becomes the wave-maker the
+# all-at-once fan-out removed (`ATLAS_CREATE_CONCURRENCY` lowers it).
+DEFAULT_CREATE_CONCURRENCY = 16
 # The Sprites gateway answered a long exec's POST with a 502 at about 120
 # seconds (2026-12-02: a tool run and a setup-phase exec each lost at
 # about that mark, and an earlier probe saw the same shape on a tree
