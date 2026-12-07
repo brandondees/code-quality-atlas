@@ -1528,7 +1528,11 @@ def publisher_from_env(
         raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
     secret = env.get("ATLAS_GITHUB_WEBHOOK_SECRET", "")
     known = [secret, private_key]
-    for name in ("ATLAS_SPRITES_TOKEN", "ATLAS_OPENROUTER_API_KEY"):
+    for name in (
+        "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
+        "ATLAS_OPENROUTER_API_KEY",
+    ):
         value = env.get(name, "")
         if value:
             known.append(value)

@@ -63,6 +63,7 @@ from collections.abc import Sequence
 
 from atlas_reviewer.http import StreamWindow
 from atlas_reviewer.ports import BoundaryError, Json
+from atlas_reviewer.runner import EXIT_MARKER
 from atlas_reviewer.sprites_api import (
     SpritesClient,
     checked_response,
@@ -275,7 +276,7 @@ def _assembled_output(body: bytes) -> bytes:
     if isinstance(exit_status, int) and not isinstance(exit_status, bool):
         if raw and not raw.endswith(b"\n"):
             raw += b"\n"
-        raw += f"__ATLAS_EXIT__={exit_status}\n".encode()
+        raw += f"{EXIT_MARKER}{exit_status}\n".encode()
     return raw
 
 

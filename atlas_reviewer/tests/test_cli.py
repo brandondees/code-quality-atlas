@@ -4287,6 +4287,12 @@ def test_the_tenant_key_is_a_scrubbed_secret():
     assert "ATLAS_TENANT_MODEL_KEY" in cli.SECRET_ENV
 
 
+def test_the_sprites2_token_is_a_scrubbed_secret():
+    """The beta organization's token is a credential the command's own
+    output scrub covers, the way the Sprites 1 token is."""
+    assert "ATLAS_SPRITES2_TOKEN" in cli.SECRET_ENV
+
+
 def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     """`eval-run` runs the product's own review path over the fixture
     snapshot, writes the draft and an eval-parity run file (issue #713's

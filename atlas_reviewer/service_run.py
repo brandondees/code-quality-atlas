@@ -128,6 +128,12 @@ _CHILD_ALLOWED = frozenset(
         "CURL_CA_BUNDLE",
         MODEL_KEY_ENV,
         "ATLAS_SPRITES_TOKEN",
+        # The Sprites 2 beta selection (D1070): the backend is a setting,
+        # the beta organization's token its credential -- both must reach
+        # the child, or a sprites2 deployment's reviews fall back to
+        # Sprites 1 and fail demanding a token it does not hold.
+        "ATLAS_SPRITES_BACKEND",
+        "ATLAS_SPRITES2_TOKEN",
         READ_TOKEN_ENV,
         ENV_MODEL,
         ENV_PROVIDERS,
