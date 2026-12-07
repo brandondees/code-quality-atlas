@@ -1637,6 +1637,34 @@ def test_the_lenses_first_requests_share_the_cached_block_byte_for_byte(tmp_path
     assert result.lenses[1].state is LensState.CLEAN
 
 
+def test_the_pools_lenses_share_one_cache_write_barrier(tmp_path, monkeypatch):
+    """Speed item 4: the review builds one barrier and hands it to every
+    lens run, so the lenses' first calls claim and land on the same
+    object -- the mechanism that turns each lens's own prefix write into
+    a read of the first one's."""
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.lens_loop import SharedCacheWrite
+
+    from .test_lens_loop import RoomModel
+
+    claims: list[float] = []
+
+    class Recording(SharedCacheWrite):
+        def claim(self, wait_s: float) -> bool:
+            claims.append(wait_s)
+            return super().claim(wait_s)
+
+    monkeypatch.setattr(coordinator, "SharedCacheWrite", Recording)
+    models = [
+        RoomModel([final(), final()]),
+        RoomModel([READ_ALL, _acknowledge]),
+    ]
+    result, _sprites = _lenses(tmp_path, [LENS, OTHER], models[0], models=models)
+    assert len(claims) == 2
+    assert result.lenses[0].state is LensState.CLEAN
+    assert result.lenses[1].state is LensState.CLEAN
+
+
 def test_a_prior_round_that_does_not_fit_is_omitted_and_a_new_head_can_approve(
     tmp_path,
 ):

@@ -132,7 +132,8 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal
 from pathlib import Path
@@ -173,6 +174,7 @@ from atlas_reviewer.bridge_args import (
 )
 from atlas_reviewer.budget import BudgetRefusedError, refused_bill, valid_cost
 from atlas_reviewer.call_facts import (
+    note_cache_wait,
     note_call_retry,
     note_nudge,
     note_page_mask,
@@ -2452,6 +2454,87 @@ class SharedSweep:
         return entry.verdicts
 
 
+CACHE_WRITE_WAIT_S = 120.0
+"""The bound on one attempt's wait for the review's first prompt-cache
+write to land (speed item 4). A first call resolves in the low seconds on
+the live evidence, so the cap is generous headroom, and like the other
+working defaults it is pending the owner: a waiter the cap expires on
+proceeds and writes its own prefix, the behavior the barrier replaces."""
+
+
+@dataclass
+class SharedCacheWrite:
+    """One review's prompt-cache write barrier (speed item 4): the
+    review's lens attempts share one byte-identical prefix, and every
+    first call that goes out before the first one lands writes its own
+    copy of it. The first attempt to reach its first model call claims
+    the write and proceeds; the attempts that arrive while it is in
+    flight wait -- bounded, never unbounded -- then send their identical
+    prefix at the cache-read price. The claim lands when the writer's
+    first call resolves, whatever it resolved with: a served response
+    carried the write, and a call that never reached the provider
+    releases the waiters to their own writes, so the barrier costs a
+    wait, never a stuck review. After the land, every arrival passes
+    instantly, so the review's retries and continuations wait for
+    nothing."""
+
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _claimed: bool = False
+    _landed: threading.Event = field(default_factory=threading.Event)
+
+    def claim(self, wait_s: float) -> bool:
+        """Claim the review's first cache write for the caller's first
+        model call, or wait for the claim that is already in flight.
+        True: the caller is the writer and must `land()` when its first
+        call resolves. False: the caller waited for the writer's claim to
+        land, or for its own wait to expire, and may send its identical
+        prefix at the cache-read price."""
+        if self._landed.is_set():
+            return False
+        with self._lock:
+            if self._landed.is_set():
+                return False
+            writer = not self._claimed
+            self._claimed = True
+        if not writer:
+            self._landed.wait(wait_s)
+        return writer
+
+    def land(self) -> None:
+        """Release the waiters: the writer's first call resolved."""
+        self._landed.set()
+
+
+@contextmanager
+def _cache_write_claim(
+    prefix: SharedPrefix | None,
+    shared: SharedCacheWrite | None,
+    clock: Clock,
+    wait_until: float,
+    first_call: bool,
+) -> Iterator[float]:
+    """The barrier around an attempt's first model call (speed item 4):
+    the call inside the block waits, when it is not the writer, for the
+    review's first cache write to land -- zero wait for the writer, which
+    lands the claim when the call resolves, and zero whenever there is no
+    shared prefix, no barrier, or this is not the attempt's first call.
+    A non-zero wait is noted for the completion span that follows it."""
+    if prefix is None or shared is None or not first_call:
+        yield 0.0
+        return
+    room = wait_until - clock.monotonic()
+    started = clock.monotonic()
+    writer = shared.claim(max(0.0, min(CACHE_WRITE_WAIT_S, room)))
+    waited = 0.0 if writer else clock.monotonic() - started
+    try:
+        if waited:
+            note_cache_wait(waited)
+        yield waited
+    finally:
+        if writer:
+            shared.land()
+
+
 @dataclass
 class SharedGrounding:
     """One review's shared grounding pre-pass: the declared CI tooling
@@ -2677,6 +2760,7 @@ def run_attempt(
     sleep: Callable[[float], None] = time.sleep,
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
+    shared_cache_write: SharedCacheWrite | None = None,
 ) -> AttemptOutcome:
     """Run one attempt to its end. `review_deadline` and `review_started`
     are on `clock.monotonic`; `attempt` is the attempt's number in its
@@ -2740,6 +2824,7 @@ def run_attempt(
     # The request without its conversation: what the page mask (D1085)
     # and the page deferral (D1091) price a tentative conversation on.
     frame = TurnRequest(system, (), tools, prefix)
+    first_call = True
     clocks = _AttemptClocks(
         attempt_start, review_started, lens_deadline, review_deadline
     )
@@ -2766,6 +2851,7 @@ def run_attempt(
         timeout_retry = False
         # The call now being placed answers whatever nudge waited for it.
         p.nudge_awaited = False
+        wait_until = min(lens_deadline, review_deadline)
         while True:
             # Every call prices and reserves its own worst case and counts
             # toward max_calls (D49). A failed call settles by what the
@@ -2776,11 +2862,20 @@ def run_attempt(
             # (D58 item 5), and a definite refusal -- the key's own, or a
             # status that refused the request -- releases at $0, billed
             # nothing.
-            placed = _place_call(
-                request, model, spend, p, clock,
-                min(lens_deadline, review_deadline), retried_request,
-                lens_deadline, review_deadline, job, attempt,
-            )  # fmt: skip
+            #
+            # The attempt's first call sits behind the review's cache-write
+            # barrier (speed item 4): the writer's claim lands when this
+            # call resolves, and the waiters' identical prefix reads its
+            # cache. Only the first call claims.
+            with _cache_write_claim(
+                prefix, shared_cache_write, clock, wait_until, first_call
+            ):  # fmt: skip
+                placed = _place_call(
+                    request, model, spend, p, clock,
+                    wait_until, retried_request,
+                    lens_deadline, review_deadline, job, attempt,
+                )  # fmt: skip
+            first_call = False
             if isinstance(placed, _TimeoutRetry):
                 retried_request = request
                 retry_request = request

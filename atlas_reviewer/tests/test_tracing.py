@@ -10,6 +10,7 @@ from opentelemetry.sdk.trace.export import SpanExportResult
 from atlas_reviewer.bridge import BridgeResult, Status
 from atlas_reviewer.call_facts import (
     CallFacts,
+    note_cache_wait,
     note_call,
     note_nudge,
     note_page_mask,
@@ -1355,6 +1356,27 @@ def test_unreported_cache_counts_stay_absent_from_the_totals():
     attrs = _attrs(lens_span)
     assert "atlas.cache_read_tokens" not in attrs
     assert "atlas.cache_write_tokens" not in attrs
+
+
+def test_the_warm_wait_rides_the_completion_span_that_followed_it():
+    """Speed item 4: the seconds a first call waited for the review's
+    cache write to land are on the completion span that call produced --
+    the measurement the decision record reads -- and only on it."""
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            note_cache_wait(1.5)
+            trace.wrap_model(_Model(FinalReply("a", Decimal("0.01")))).turn(
+                TurnRequest("p", (), ())
+            )
+            trace.wrap_model(_Model(FinalReply("b", Decimal("0.01")))).turn(
+                TurnRequest("p", (), ())
+            )
+    finally:
+        trace.shutdown()
+    spans = [s for s in exporter.get_finished_spans() if s.name == "completion"]
+    assert _attrs(spans[0])["atlas.cache_warm_wait_s"] == 1.5
+    assert "atlas.cache_warm_wait_s" not in _attrs(spans[1])
 
 
 def test_the_serving_host_is_scrubbed_and_capped():

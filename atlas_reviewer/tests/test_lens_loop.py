@@ -46,6 +46,7 @@ from atlas_reviewer.lens_loop import (
     LensJob,
     LimitsUnsetError,
     ModelTurn,
+    SharedCacheWrite,
     SharedGrounding,
     SharedSweep,
     Spend,
@@ -3062,6 +3063,117 @@ def test_a_job_without_the_split_fields_keeps_the_whole_first_turn(tmp_path):
     assert request.prefix is not None
     assert request.prefix.context == ""
     assert request.messages[0].text == job().first_turn
+    assert outcome.state is LensState.CLEAN
+
+
+# ------------------------------------------------------- the write barrier
+
+
+def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
+    """Speed item 4: the first attempt to reach its first model call is
+    the writer; the attempts that arrive while it is in flight wait for
+    the claim to land, so their identical prefix reads the writer's cache
+    instead of writing its own."""
+    barrier = SharedCacheWrite()
+    assert barrier.claim(5.0) is True
+    done = threading.Event()
+    waited = {}
+
+    def waiter() -> None:
+        waited["writer"] = barrier.claim(30.0)
+        done.set()
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert not done.wait(0.2), "the waiter returned before the write landed"
+    barrier.land()
+    assert done.wait(5.0)
+    thread.join()
+    assert waited["writer"] is False
+
+
+def test_a_waiter_whose_wait_expires_proceeds():
+    """The barrier costs a wait, never a stuck review: a waiter whose
+    bound expires proceeds, the behavior the barrier replaces."""
+    barrier = SharedCacheWrite()
+    assert barrier.claim(5.0) is True
+    assert barrier.claim(0.0) is False
+
+
+def test_after_the_land_every_arrival_is_instant():
+    """Once the write has landed, no later attempt waits: the review's
+    retries and continuations pass through the barrier for nothing."""
+    barrier = SharedCacheWrite()
+    barrier.land()
+    assert barrier.claim(5.0) is False
+    assert barrier.claim(5.0) is False
+
+
+def test_the_first_call_claims_before_it_is_placed_and_lands_after_it_resolves(
+    tmp_path,
+):
+    """Speed item 4: the attempt's first model call sits between its own
+    claim and the claim's land, so the waiters' wait covers exactly the
+    writer's first call -- and only the first call claims: a later turn
+    or a timeout retry claims nothing."""
+    events: list[str] = []
+
+    class Ordering(RoomModel):
+        def turn(self, request):
+            events.append("call")
+            return super().turn(request)
+
+    class Recording(SharedCacheWrite):
+        def claim(self, wait_s: float) -> bool:
+            events.append("claim")
+            return super().claim(wait_s)
+
+        def land(self) -> None:
+            events.append("land")
+            super().land()
+
+    barrier = Recording()
+    first = Ordering([final(), final()])
+    attempt(tmp_path, [], the_job=prefixed_job(), model=first,
+            shared_cache_write=barrier)  # fmt: skip
+    second = Ordering([final(), final()])
+    attempt(tmp_path, [], the_job=prefixed_job(), model=second,
+            shared_cache_write=barrier)  # fmt: skip
+    # Each attempt's first call claims around itself; the same attempt's
+    # later turns claim nothing, the second attempt's claim passes
+    # instantly over the landed barrier, and the land happens once.
+    assert events == [
+        "claim", "call", "land", "call",
+        "claim", "call", "call",
+    ]  # fmt: skip
+
+
+def test_a_paged_attempt_claims_nothing(tmp_path):
+    """The barrier warms the shared prefix's cache; an attempt on the
+    paged path shares no byte-identical block, so it neither claims the
+    write nor waits for one."""
+    claims: list[float] = []
+
+    class Recording(SharedCacheWrite):
+        def claim(self, wait_s: float) -> bool:
+            claims.append(wait_s)
+            return super().claim(wait_s)
+
+    limits = replace(LIMITS, diff_prefix_share=0)
+    attempt(
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()]),
+        limits=limits, shared_cache_write=Recording(),
+    )  # fmt: skip
+    assert claims == []
+
+
+def test_an_attempt_without_a_barrier_claims_nothing(tmp_path):
+    """A review that runs no barrier -- the single-lens path -- behaves
+    exactly as before: no claim, no wait."""
+    attempt(tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()]))
+    outcome, _model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()])
+    )
     assert outcome.state is LensState.CLEAN
 
 
