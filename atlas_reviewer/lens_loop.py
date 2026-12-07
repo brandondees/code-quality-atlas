@@ -2581,8 +2581,10 @@ def run_attempt(
     # no shared context -- keeps the whole first turn in the message.
     rides_prefix = prefix is not None and bool(job.shared_context)
     first_turn_text = (
-        job.files_listing if rides_prefix else job.first_turn
-    ) + grounding_text + sweep_text
+        (job.files_listing if rides_prefix else job.first_turn)
+        + grounding_text
+        + sweep_text
+    )
     messages: list[Message] = [UserText(first_turn_text)]
     tools = tool_schemas()
     reset_events()
