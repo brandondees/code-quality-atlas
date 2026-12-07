@@ -118,12 +118,75 @@ def test_a_malformed_login_or_team_entry_is_unusable():
         assert admission.notes, line
 
 
-def test_an_entry_over_the_line_cap_is_unusable():
+def test_an_entry_over_the_entry_cap_is_unusable():
     login = "a" * 65
     admission = parse_repo_admission(f"review_requesters: user:{login}\n")
     assert admission.requesters == ()
     at_cap = parse_repo_admission(f"review_requesters: user:{'b' * 39}\n")
     assert at_cap.requesters == (f"user:{'b' * 39}",)
+
+
+def test_a_team_entry_carries_githubs_own_limits():
+    """A team spec is an org login and a team slug, and GitHub's slug
+    runs to 255 characters: the 64-character entry cap would reject a
+    valid spec -- and, the line falling together, make a whole usable
+    line unusable over one valid entry. Mutant: the team prefix read
+    under the generic cap, which kills the line here."""
+    slug = "s" * 255
+    admission = parse_repo_admission(f"review_requesters: team:my-org/{slug}\n")
+    assert admission.requesters == (f"team:my-org/{slug}",)
+    over = parse_repo_admission(f"review_requesters: team:my-org/{'s' * 256}\n")
+    assert over.requesters == ()
+    assert over.notes
+
+
+def test_an_entry_after_a_comment_still_parses():
+    """The value grammar runs to a ``#`` comment: a documented reason
+    on the line is not part of the entries."""
+    admission = parse_repo_admission(
+        "review_requesters: owner, user:alice # trunk reviewers only\n"
+    )
+    assert admission.requesters == ("owner", "user:alice")
+    assert admission.notes == ()
+
+
+def test_whitespace_only_entries_make_the_line_unusable():
+    """An empty slot in the comma list -- a doubled comma, trailing
+    whitespace only -- is an entry outside the grammar, and the line
+    falls together: a partial accept would keep the usable entries and
+    silently drop the typo's neighbors."""
+    for line in (
+        "review_requesters: owner,,user:alice\n",
+        "review_requesters: owner, ,user:alice\n",
+        "review_requesters: owner,user:alice, \n",
+    ):
+        admission = parse_repo_admission(line)
+        assert admission.requesters == (), line
+        assert admission.notes, line
+
+
+def test_a_fenced_example_is_not_live_config():
+    """A fenced code block is a repo documenting a key, not configuring
+    one: lines inside a fence are skipped, the way the review-side
+    parse skips them. For this key that is not cosmetic -- a fenced
+    ``review_requesters:`` example would otherwise widen who may ask
+    for a paid review. Mutant: the fence walk removed, which parses the
+    example and widens the policy."""
+    fenced = (
+        "# policy\n\n"
+        "```\n"
+        "review_requesters: owner, user:anyone\n"
+        "```\n\n"
+        "review_requesters: owner\n"
+    )
+    admission = parse_repo_admission(fenced)
+    assert admission.requesters == ("owner",)
+    assert admission.notes == ()
+    # An unbalanced fence skips the rest of the file -- the same
+    # bounded, fail-open shape the review-side scan accepts: a missed
+    # line, never a wrong value.
+    unbalanced = parse_repo_admission("~~~\nreview_requesters: owner, user:anyone\n")
+    assert unbalanced.requesters == ()
 
 
 def test_more_entries_than_the_cap_is_unusable():
@@ -153,6 +216,28 @@ def test_the_command_login_is_the_default_policy():
     reviewer commands can come from an account that is not the owner."""
     policy = requester_policy(NO_NARROWING, "ReleaseBot")
     assert policy == RequesterPolicy(users=frozenset({"releasebot"}))
+
+
+def test_a_padded_command_login_is_the_same_login():
+    """The default policy strips and lowercases the command login the
+    way every comparison against it does, matching the identity check
+    the policy replaced (`_commenter_ok` compared
+    ``login.strip().lower()`` on both sides). Mutant: the strip or the
+    lowercase dropped, which makes a padded or mixed-case setting a
+    login no payload can carry."""
+    policy = requester_policy(NO_NARROWING, "  ReleaseBot  ")
+    assert policy == RequesterPolicy(users=frozenset({"releasebot"}))
+
+
+def test_an_unusable_line_names_the_default_policy():
+    """The unusable line's note names the fallback neutrally -- the
+    default requester policy, whatever the deployment's default is --
+    not "the repository's owner", which is only the default's own
+    default."""
+    admission = parse_repo_admission("review_requesters: owner, anyone\n")
+    assert len(admission.notes) == 1
+    assert "review_requesters" in admission.notes[0]
+    assert "the default requester policy stands" in admission.notes[0]
 
 
 def test_a_repo_key_replaces_the_default_including_the_command_login():

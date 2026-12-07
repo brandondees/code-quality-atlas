@@ -48,18 +48,32 @@ SKIPPABLE_EVENTS = ACCEPTED_ACTIONS | {RETARGET_ACTION}
 # through reviewed merges, so a PR cannot move its own admission. The
 # include/exclude match still runs against the delivery's base branch --
 # which the author chose -- but the patterns it matches come from the
-# default branch. A repo may only narrow the operator's admission
-# envelope (non-draft, the skippable events, the allowlisted repos),
-# never widen it: every check below can only remove a review, and a
-# value
-# that is unusable falls back to the default -- no narrowing of that
-# kind -- with a named note. "Only removes" is not "safe": an event
-# skip is a coverage-reducing opt-out the repo owner chooses, and what
-# it removes can land unreviewed (see `RepoAdmission`). The parse and
-# the narrowing are local and minimal here so the shared config parser
-# (slice S1) can absorb them later.
+# default branch. Every key here but one narrows the operator's
+# admission envelope (non-draft, the skippable events, the allowlisted
+# repos): its checks can only remove a review, and a value that is
+# unusable falls back to the default -- no narrowing of that kind --
+# with a named note. The one exception is ``review_requesters``
+# (issue #1052), which widens the envelope -- it decides who may *ask*
+# for a review -- so it fails closed the opposite way: an unusable line
+# falls back to the default requester policy whole, never to a partial
+# or widened list. "Only removes" is not "safe": an event skip is a
+# coverage-reducing opt-out the repo owner chooses, and what it removes
+# can land unreviewed (see `RepoAdmission`). The parse and the narrowing
+# are local and minimal here so the shared config parser (slice S1) can
+# absorb them later.
 SIGNATURE_HEADER = "X-Hub-Signature-256"
 EVENT_HEADER = "X-GitHub-Event"
+# A fenced code block's edge, the simple CommonMark subset the
+# review-side parse's unsupported scan walks (`repo_config._FENCE_MARKER`,
+# the same shape): up to three leading spaces, then at least three
+# backticks or tildes. A closing fence is the same character at at
+# least the open fence's length and carries no info string; a
+# 4-space-indented marker is an indented code block, not a fence. The
+# admission parse skips fenced lines so a documented example of a key
+# is never live config -- for ``review_requesters`` that is not a
+# cosmetic difference: a fenced example would otherwise widen who may
+# ask for a paid review.
+_FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _SHA256_PREFIX = "sha256="
 _DIGEST_CHARS = 64
 
@@ -291,12 +305,22 @@ _KEY_LINES = {
     for key in _ADMISSION_KEYS
 }
 
-# This schema's own bounds, not GitHub's: a branch entry is at most 64
-# characters, and a line carries at most 32 entries. One key can be
-# named unusable at most once, so with three keys the notes never
-# exceed three and need no cap of their own.
+# This schema's own bounds, not GitHub's: a branch or login entry is at
+# most 64 characters, and a line carries at most 32 entries. Team
+# entries carry GitHub's own limits instead (see
+# ``_MAX_TEAM_ENTRY_CHARS``). One key can be named unusable at most
+# once, so the notes never grow with the file, and need no cap of
+# their own.
 _MAX_ENTRY_CHARS = 64
 _MAX_ENTRIES = 32
+# A team entry carries GitHub's own limits, not this schema's: an org
+# login of at most 39 characters and a team slug of at most 255, both
+# bounded by the entry's own grammar (`_LOGIN_PATTERN` and the slug
+# bound in `_TEAM_SLUG_PATTERN`). The outer cap below is the defense
+# in depth over the pair; the 64-character entry cap alone would reject
+# valid team specs -- and, the line falling together, make a whole
+# usable line unusable over one valid entry.
+_MAX_TEAM_ENTRY_CHARS = 39 + 1 + 255
 # A base-branch entry is a branch name, optionally with one trailing
 # ``*`` that matches any branch with the prefix before it. Anything else
 # a glob could do stays out of the grammar.
@@ -364,23 +388,44 @@ NO_NARROWING = RepoAdmission()
 
 
 def parse_repo_admission(text: str | None) -> RepoAdmission:
-    """The narrowing lines of one ``REVIEW.md`` text.
+    """The admission lines of one ``REVIEW.md`` text.
 
     No lines, or no text at all, read as ``NO_NARROWING``, exactly as no
     file. A line that is present but not usable -- no value, an entry
     outside its key's grammar, more entries than the cap, or a key that
     appears twice -- falls back to that key's default, which narrows
-    nothing, and is named in ``notes``. A key's default can only narrow
-    less than what was written, so fail-open here cannot widen the
-    operator's envelope. A leading byte-order mark is not prose: it is
+    nothing, and is named in ``notes``. Every key's default but
+    ``review_requesters`` can only narrow less than what was written, so
+    fail-open there cannot widen the operator's envelope;
+    ``review_requesters`` widens, so its unusable line falls back to the
+    default requester policy whole -- the fail-closed direction a
+    widening has. A leading byte-order mark is not prose: it is
     stripped before the first line is read, so a BOM'd first key line
-    still parses or is still named, not silently swallowed."""
+    still parses or is still named, not silently swallowed. A fenced
+    code block is a repo documenting a key, not configuring one: lines
+    inside a fence are skipped, the way the review-side parse skips
+    them, so a fenced ``review_requesters:`` example cannot widen who
+    may ask for a paid review."""
     if text is None:
         return NO_NARROWING
     values: dict[str, tuple[str, ...]] = {}
     unusable: set[str] = set()
     notes: list[str] = []
+    fence: str | None = None
     for line in text.removeprefix("\ufeff").splitlines():
+        marker = _FENCE_MARKER.match(line)
+        if fence is not None:
+            if (
+                marker is not None
+                and marker.group(1)[0] == fence[0]
+                and len(marker.group(1)) >= len(fence)
+                and not line[marker.end() :].strip()
+            ):
+                fence = None
+            continue
+        if marker is not None:
+            fence = marker.group(1)
+            continue
         found = _matching_key(line)
         if found is None:
             continue
@@ -418,20 +463,22 @@ def _matching_key(line: str) -> tuple[str, str | None] | None:
     return None
 
 
-_KEY_DEFAULTS = {
-    "review_base_include": "no base-branch include",
-    "review_base_exclude": "no base-branch exclude",
-    "review_skip_events": "no skipped event",
-    "review_requesters": "the repository's owner as the requester",
-}
-
-
 def _unusable_note(key: str) -> str:
+    if key == "review_requesters":
+        # The requester policy's default is not "no requester policy":
+        # the line's fallback is the default requester policy -- the
+        # repository's owner, or the operator's command login -- so the
+        # note names that, neutrally, rather than the generated
+        # "no requesters" the other keys' template would produce.
+        return (
+            f"the reviewed repo's default-branch {REVIEW_MD} carries a {key}: line "
+            "that is present but not usable; it is ignored and the default "
+            "requester policy stands"
+        )
     return (
         f"the reviewed repo's default-branch {REVIEW_MD} carries a {key}: line "
         "that is present but not usable; it is ignored and the default "
-        f"({_KEY_DEFAULTS.get(key, 'no ' + key.removeprefix('review_').replace('_', ' '))})"
-        " stands"
+        f"(no {key.removeprefix('review_').replace('_', ' ')}) stands"
     )
 
 
@@ -450,7 +497,14 @@ def _entries(key: str, raw: str | None) -> tuple[str, ...] | None:
 
 
 def _entry_ok(key: str, entry: str) -> bool:
-    if not entry or len(entry) > _MAX_ENTRY_CHARS or not entry.isprintable():
+    if not entry or not entry.isprintable():
+        return False
+    limit = (
+        _MAX_TEAM_ENTRY_CHARS
+        if entry.startswith(REQUESTER_TEAM_PREFIX)
+        else _MAX_ENTRY_CHARS
+    )
+    if len(entry) > limit:
         return False
     if key == "review_skip_events":
         return entry in SKIPPABLE_EVENTS
@@ -563,10 +617,12 @@ REQUESTER_TEAM_PREFIX = "team:"
 REQUESTER_PERMISSION_LEVELS = ("write", "maintain", "admin")
 # A GitHub login: alphanumerics and single inner hyphens, at most 39
 # characters. A team spec is ``<org>/<slug>``, the org a login-shaped
-# name and the slug letters, digits, hyphens and underscores.
+# name and the slug letters, digits, hyphens and underscores -- the
+# slug bounded to GitHub's 255, so a valid spec never trips the entry
+# cap and an over-long one is unusable on its grammar.
 _LOGIN_PATTERN = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}")
 _ORG_PATTERN = r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}"
-_TEAM_SLUG_PATTERN = r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?"
+_TEAM_SLUG_PATTERN = r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,253}[A-Za-z0-9])?"
 _TEAM_PATTERN = re.compile(rf"{_ORG_PATTERN}/{_TEAM_SLUG_PATTERN}")
 # The effective repo roles, lowest first. A permission entry is a floor:
 # the requester's effective role must be at least the entry's level.
@@ -665,9 +721,11 @@ def parse_requester_policy(entries: tuple[str, ...]) -> RequesterPolicy | None:
 def default_requester_policy(command_login: str) -> RequesterPolicy:
     """The policy when the repo's key is absent or unusable: the
     repository's owner, or the operator's one command login when the
-    deployment named one -- today's comment trigger, unchanged."""
+    deployment named one -- today's comment trigger, unchanged. The
+    login is stripped and lowercased like every comparison against it,
+    so a padded or mixed-case setting behaves as its own login."""
     if command_login:
-        return RequesterPolicy(users=frozenset({command_login.lower()}))
+        return RequesterPolicy(users=frozenset({command_login.strip().lower()}))
     return RequesterPolicy(owner=True)
 
 

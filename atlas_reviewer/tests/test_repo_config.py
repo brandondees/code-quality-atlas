@@ -410,6 +410,9 @@ def test_the_requester_policy_key_draws_no_unsupported_note():
     "unsupported key" note on the review side."""
     config = read_repo_config(_tarball({"REVIEW.md": b"review_requesters: owner\n"}))
     assert config.unsupported_notes == ()
+
+
+def test_a_markup_bearing_key_is_never_named():
     """The key a note names is validated markup-free at parse -- the same
     trust boundary D69's lens-shaped validation draws (r1 review of
     #769, Minor 1): a key outside the `[a-z0-9_]` shape is ignored
