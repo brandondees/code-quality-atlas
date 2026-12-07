@@ -208,6 +208,7 @@ from atlas_reviewer.ports import (
     SpritesApi,
     TransportError,
     controller_detail,
+    readable_detail,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.quotes import QuoteSource, drift_label, read_sources
@@ -5214,7 +5215,9 @@ def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
     if o.diff_prefix:
         parts.append(o.diff_prefix)
     if o.detail:
-        parts.append(f"detail {quote_untrusted(o.detail, QUOTED_CHARS, scrub=scrub)}")
+        parts.append(
+            f"detail {quote_untrusted(readable_detail(o.detail), QUOTED_CHARS, scrub=scrub)}"
+        )
     return parts
 
 

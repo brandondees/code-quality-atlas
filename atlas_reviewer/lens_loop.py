@@ -202,6 +202,7 @@ from atlas_reviewer.ports import (
     StreamTimeoutError,
     TransportError,
     TransportTimeoutError,
+    split_body_detail,
 )
 from atlas_reviewer.pricing import ModelTerms, PricingUnknownError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
@@ -2034,7 +2035,13 @@ def _fit_stopped(refused: LimitHit, left: Decimal, detail: str) -> LimitHit:
 def _failed_calls(failures: list[str]) -> str:
     if len(failures) == 1:
         return failures[0]
-    return f"{len(failures)} calls failed: " + "; ".join(failures)
+    parts = [split_body_detail(text) for text in failures]
+    controller = "; ".join(head for head, _ in parts)
+    excerpts = "; ".join(excerpt for _, excerpt in parts if excerpt is not None)
+    body = (
+        f"{BODY_DETAIL_MARKER}[{len(excerpts)}]{excerpts})" if excerpts else ""
+    )  # fmt: skip
+    return f"{len(failures)} calls failed: {controller}{body}"
 
 
 @dataclass(frozen=True)
@@ -2057,13 +2064,16 @@ class _TimeoutRetry:
 def _failure_detail(exc: BoundaryError) -> str:
     """A failed model call's detail, as the attempt records it: the
     error's message and, when the adapter attached one, the response
-    body's short excerpt after the ports marker -- the split
-    `controller_detail` reads back. Internal detail only -- the draft
-    quotes it scrubbed, the trace span carries it scrubbed, and the
-    posted comment renders no lens failure text at all."""
+    body's short excerpt after the ports marker, length-prefixed so the
+    split `controller_detail` reads back is exact. Internal detail only --
+    the draft quotes it scrubbed, the trace span carries it scrubbed, and
+    the posted comment renders no lens failure text at all."""
     if not exc.body_excerpt:
         return str(exc)
-    return f"{exc}{BODY_DETAIL_MARKER}{exc.body_excerpt})"
+    return (
+        f"{exc}{BODY_DETAIL_MARKER}[{len(exc.body_excerpt)}]"
+        f"{exc.body_excerpt})"
+    )  # fmt: skip
 
 
 def _place_call(

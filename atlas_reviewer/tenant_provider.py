@@ -556,26 +556,41 @@ def _refuse_status(resp: HttpResponse, model_id: str) -> None:
     """A non-200 response is the named failure it is: a redirect is
     refused (the transport never followed it), an auth status names the
     key refusal, a quota status names the quota, and anything else names
-    the endpoint's failure. The key is never in any message."""
+    the endpoint's failure. The key is never in any message. The
+    response's body rides as the bounded excerpt on each refusal (issue
+    #926) -- the same attachment `_response` makes on the one-shot path:
+    raw here, scrubbed wherever rendered, never posted."""
     if resp.status == 200:
         return
     if resp.status in REDIRECT_STATUSES:
-        raise BoundaryError(
-            "the tenant endpoint redirected "
-            f"(HTTP {resp.status}); redirects are refused"
+        raise with_body_excerpt(
+            BoundaryError(
+                "the tenant endpoint redirected "
+                f"(HTTP {resp.status}); redirects are refused"
+            ),
+            body_excerpt(resp.body),
         )
     if resp.status in AUTH_STATUSES:
-        raise KeyRefusedError(
-            f"the tenant endpoint refused the key: auth error (HTTP {resp.status})",
-            review_error=KEY_AUTH_REFUSED,
+        raise with_body_excerpt(
+            KeyRefusedError(
+                f"the tenant endpoint refused the key: auth error (HTTP {resp.status})",
+                review_error=KEY_AUTH_REFUSED,
+            ),
+            body_excerpt(resp.body),
         )
     if resp.status in QUOTA_STATUSES:
-        raise KeyRefusedError(
-            f"the tenant endpoint refused the call: quota error (HTTP {resp.status})",
-            review_error=KEY_OUT_OF_CREDIT,
+        raise with_body_excerpt(
+            KeyRefusedError(
+                f"the tenant endpoint refused the call: quota error (HTTP {resp.status})",
+                review_error=KEY_OUT_OF_CREDIT,
+            ),
+            body_excerpt(resp.body),
         )
-    raise BoundaryError(
-        f"the tenant endpoint failed: HTTP {resp.status} for model {model_id}"
+    raise with_body_excerpt(
+        BoundaryError(
+            f"the tenant endpoint failed: HTTP {resp.status} for model {model_id}"
+        ),
+        body_excerpt(resp.body),
     )
 
 
