@@ -913,6 +913,32 @@ def test_a_failed_lens_error_text_never_reaches_the_posted_comment():
     assert "exploded" not in body
 
 
+def test_the_error_bodys_excerpt_never_reaches_the_posted_comment():
+    """Slice D end to end over the real renderer: the failure detail now
+    carries the error body's excerpt beside the message, and the posted
+    comment carries the lens name and the trace id and neither the URL
+    nor the excerpt (issue #926)."""
+    outcome = AttemptOutcome(
+        Attestation.NOT_DELIVERED,
+        causes=frozenset({Cause.MODEL_ERROR}),
+        detail=(
+            "OpenRouter HTTP 400 for https://openrouter.ai/api/v1/chat/completions"
+            ' (body: {"error": "upstream exploded"})'
+        ),
+    )
+    report = summarize_draft(
+        _failed_lens_draft(outcome, trace_id="c" * 32), expect=MODE_AGENTIC
+    )
+    body = render_comment(
+        report,
+        post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
+        lambda item: item,
+    )
+    assert f"Trace id: `{'c' * 32}`" in body
+    assert "openrouter.ai" not in body
+    assert "upstream exploded" not in body
+
+
 def _error_draft():
     """A draft from the real `coordinator.render_draft` in D92's state:
     the review a refused key stopped before it could run, rendered as the

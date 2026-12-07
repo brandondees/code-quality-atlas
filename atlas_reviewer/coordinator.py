@@ -207,6 +207,7 @@ from atlas_reviewer.ports import (
     RunnerLedger,
     SpritesApi,
     TransportError,
+    controller_detail,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.quotes import QuoteSource, drift_label, read_sources
@@ -1648,7 +1649,7 @@ def _traced_lens(
         if ran.result.outcome is not None:
             label = limit_label(
                 [cause.value for cause in ran.result.outcome.causes],
-                ran.result.outcome.detail,
+                controller_detail(ran.result.outcome.detail),
             )
             if label:
                 lens_span.set("atlas.limit_stop", label)

@@ -2542,6 +2542,39 @@ def test_with_no_call_retries_one_failed_call_fails_the_lens(tmp_path):
     assert (len(model.requests), spend.calls) == (1, 1)
 
 
+def test_an_error_bodys_excerpt_rides_into_the_failure_details_and_the_span(tmp_path):
+    """Issue #926, slice D: a non-200 chat response's body rides as a
+    short excerpt on the raised error, and the attempt's recorded detail
+    carries it beside the message. The detail is the internal record --
+    the draft quotes it scrubbed, the span carries it scrubbed, and the
+    posted comment renders no lens failure text at all."""
+    from atlas_reviewer.tracing import memory_trace
+
+    excerpt = '{"error": {"message": "upstream exploded"}}'
+    message = "OpenRouter HTTP 400 for https://openrouter.ai/api/v1/chat/completions"
+
+    class _BodyError(ScriptedLensModel):
+        def turn(self, request):
+            exc = BoundaryError(message)
+            exc.body_excerpt = excerpt
+            raise exc
+
+    no_retry = replace(LIMITS, call_retries=0)
+    outcome, _, _ = attempt(tmp_path, [], model=_BodyError([]), limits=no_retry)
+    assert Cause.MODEL_ERROR in outcome.causes
+    assert outcome.detail == f"{message} (body: {excerpt})"
+
+    trace, exporter = memory_trace(lambda text: text)
+    try:
+        outcome, _, _ = attempt(
+            tmp_path, [], model=trace.wrap_model(_BodyError([])), limits=no_retry
+        )
+    finally:
+        trace.shutdown()
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "completion"]
+    assert span.attributes["atlas.error_body"] == excerpt
+
+
 def test_a_retry_still_needs_a_reservation(tmp_path):
     one_call = replace(LIMITS, max_calls=1, max_turns=1)
     outcome, model, _ = attempt(
