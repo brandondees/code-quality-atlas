@@ -431,6 +431,11 @@ def test_an_error_bodys_excerpt_is_scrubbed_wherever_it_renders(tmp_path):
     assert "upstream exploded" in draft
     assert secret not in draft
     assert "[REDACTED" in draft
+    # Fix round 1 on #1051: the envelope's length prefix is the parser's
+    # bookkeeping, not ledger text -- the draft's detail reads
+    # `message (body: excerpt)` with no prefix.
+    assert f"[{len(excerpt)}]" not in draft
+    assert "(body: " in draft
     spans = {s.name: s for s in exporter.get_finished_spans()}
     failure = str(spans["lens"].attributes["atlas.lens.failure"])
     assert "a model call failed" in failure and secret not in failure

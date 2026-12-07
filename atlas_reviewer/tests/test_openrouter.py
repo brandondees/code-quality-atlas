@@ -1007,6 +1007,82 @@ def test_a_key_refusals_body_rides_as_the_excerpt_too():
     assert "insufficient" not in str(refused)
 
 
+def test_the_cut_backs_out_of_a_credential_the_scrubber_knows():
+    """Fix round 1 on #1051: the flattened body is scrubbed of its known
+    credential shapes before the cut, so no cut can split one. The cut
+    lands inside a later run of a bearer token -- the round-1 review's
+    own repro, whose `+` separators the old backoff's class stopped at --
+    inside a JWT's third segment, Brandon's Claude routine's repro
+    exactly, and inside a Sprites token's segments -- and no fragment of
+    any of them survives."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import ERROR_BODY_CHARS
+    from atlas_reviewer.redact import redact
+
+    bearer_prefix = "lorem " * 30
+    bearer_error = key_refusal_or_boundary(
+        500,
+        "OpenRouter HTTP 500 for https://x",
+        body=(bearer_prefix + "Bearer AbCd+EfGh+IjKlMnOpQrSt").encode(),
+    )  # fmt: skip
+    assert len(bearer_error.body_excerpt) <= ERROR_BODY_CHARS
+    assert "AbCd+EfGh" not in bearer_error.body_excerpt
+    assert "Bearer" not in bearer_error.body_excerpt
+    jwt = "eyJ" + "a" * 30 + "." + "b" * 30 + "." + "c" * 40
+    jwt_error = key_refusal_or_boundary(
+        500, "OpenRouter HTTP 500 for https://x", body=("lorem " * 22 + jwt).encode()
+    )
+    assert len(jwt_error.body_excerpt) <= ERROR_BODY_CHARS
+    # The cut lands inside the JWT's third segment, and the shape scrubber
+    # knows the whole token: the probe pins that redact() redacts it
+    # unsplit, so no `eyJ<header>.<payload>.` fragment can survive.
+    assert redact(jwt).text != jwt
+    assert "eyJ" not in jwt_error.body_excerpt
+    assert "eyJ" not in redact(jwt_error.body_excerpt).text
+    # The Sprites token's slash-separated segments are inside the union
+    # class too: a cut inside a later segment backs out of the whole
+    # token, and the shape scrubber redacts it before the cut anyway.
+    sprites_error = key_refusal_or_boundary(
+        500,
+        "OpenRouter HTTP 500 for https://x",
+        body=(f"{'lorem ' * 31}my-org/12345/tokenid/secret9999").encode(),
+    )  # fmt: skip
+    assert "tokenid" not in sprites_error.body_excerpt
+    assert "secret9999" not in sprites_error.body_excerpt
+
+
+def test_the_cut_lands_inside_a_model_key_and_no_fragment_survives():
+    """Fix round 1 on #1051: the body is sized so the 200-character cut
+    lands inside the `sk-or-v1-` run itself -- the placement the old
+    test's 210-character prose prefix never reached, which let it pass on
+    unfixed code -- and no prefix fragment survives the scrub-then-cut."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import ERROR_BODY_CHARS
+
+    prefix = "lorem " * 31
+    error = key_refusal_or_boundary(
+        500,
+        "OpenRouter HTTP 500 for https://x",
+        body=(prefix + "sk-or-v1-" + "a" * 64).encode(),
+    )  # fmt: skip
+    assert len(error.body_excerpt) <= ERROR_BODY_CHARS
+    assert "sk-or-v1" not in error.body_excerpt
+
+
+def test_a_cut_on_a_token_boundary_keeps_the_final_word():
+    """The cut ends exactly on a token boundary -- the next character is
+    whitespace -- so nothing is split and the final word is kept, not
+    backed out."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import ERROR_BODY_CHARS
+
+    error = key_refusal_or_boundary(
+        500, "OpenRouter HTTP 500 for https://x", body=("ab " * 80).encode()
+    )
+    assert len(error.body_excerpt) == ERROR_BODY_CHARS
+    assert error.body_excerpt.endswith("ab")
+
+
 def test_the_excerpt_is_bounded_and_backs_out_of_a_split_token():
     from atlas_reviewer.openrouter import key_refusal_or_boundary
     from atlas_reviewer.ports import ERROR_BODY_CHARS
@@ -1018,12 +1094,20 @@ def test_the_excerpt_is_bounded_and_backs_out_of_a_split_token():
     assert len(long.body_excerpt) <= ERROR_BODY_CHARS
     # The cut backs out of any token-like run it would split: a
     # credential the later scrub's patterns match whole is invisible cut
-    # in two, so a cut landing inside one drops the run's tail...
+    # in two, so a cut landing inside one drops the run's tail. The body
+    # is sized so the cut lands inside the `sk-or-v1-` run itself -- the
+    # placement an earlier draft's 210-character prose prefix never
+    # reached, which let this case pass on unfixed code.
     keyed = key_refusal_or_boundary(
         500,
         "OpenRouter HTTP 500 for https://x",
-        body=(f"{'lorem ' * 35}sk-or-v1-{'a' * 64} tail").encode(),
+        body=(f"{'lorem ' * 31}sk-or-v1-{'a' * 64}").encode(),
     )
+    # The credential sits inside the window: the excerpt is non-empty,
+    # within the cap, and ends before the run's start -- no prefix
+    # fragment survives.
+    assert keyed.body_excerpt
+    assert len(keyed.body_excerpt) <= ERROR_BODY_CHARS
     assert "sk-or-v1" not in keyed.body_excerpt
     # ...and a body whose whole cut is one run is dropped rather than
     # shipped split.

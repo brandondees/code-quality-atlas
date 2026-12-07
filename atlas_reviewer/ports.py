@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from atlas_reviewer.prompt import LoadedLens, Prompt, UntrustedBlock
-from atlas_reviewer.redact import RedactedText
+from atlas_reviewer.redact import RedactedText, redact
 
 Json = Mapping[str, Any]
 
@@ -66,9 +66,12 @@ ERROR_BODY_CHARS = 200
 """The bound on an error response's body excerpt: enough to name the
 failure, never a transcript."""
 
-_TOKEN_TAIL = re.compile(r"[A-Za-z0-9_-]+$")
-"""A token-like run at a cut's end: the shape a credential wears, which
-the later scrub's patterns match whole and cannot match split."""
+_TOKEN_TAIL = re.compile(r"[A-Za-z0-9._~+/=-]+$")
+"""A token-like run at a cut's end: the union of the credential character
+classes the shape scrubber's patterns know -- the bearer token's
+`._~+/=`, the JWT's dot segments, the model key's `_-`, the Sprites
+token's slash-separated segments -- so a cut can never leave a fragment
+of any shape the scrubber knows."""
 
 BODY_DETAIL_MARKER = " (body: "
 """The separator a failure detail writes before the error's body excerpt
@@ -82,19 +85,26 @@ several failures' texts around one consolidated excerpt."""
 def body_excerpt(body: bytes | None) -> str:
     """The error response's first characters, whitespace-flattened and
     bounded, for the trace span and the internal failure details (issue
-    #926). Empty when the failure carried no body. The text is
-    provider-written and kept raw here: every surface that renders it
-    scrubs it first, and the posted comment renders no lens failure text
-    at all. The bound backs out of any token-like run it would split: a
-    credential the later scrub's patterns match whole is invisible cut in
-    two, so the cut lands before the run -- or, when the whole cut is one
-    run, the excerpt is dropped rather than shipped split."""
+    #926). Empty when the failure carried no body. The flattened body is
+    scrubbed of its known credential shapes before the cut (issue #1047):
+    a secret the shape scrubber knows is redacted whole, so no cut can
+    split it, and the rest stays raw for the surfaces to scrub again. The
+    bound then backs out of any token-like run it would split -- unless
+    the cut already ends on a boundary, where nothing is split and the
+    final word stands -- or, when the whole cut is one run, the excerpt is
+    dropped rather than shipped split."""
     if not body:
         return ""
     text = " ".join(body.decode("utf-8", errors="replace").split())
+    text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
     cut = text[:ERROR_BODY_CHARS]
+    following = text[ERROR_BODY_CHARS : ERROR_BODY_CHARS + 1]
+    if following and _TOKEN_TAIL.match(following) is None:
+        # The next character already ends the run: the cut sits on a
+        # boundary and backs out of nothing.
+        return cut
     run = _TOKEN_TAIL.search(cut)
     if run is None:
         return cut
@@ -109,28 +119,49 @@ def with_body_excerpt(error: BoundaryError, excerpt: str) -> BoundaryError:
     return error
 
 
+_ENVELOPE_LENGTH = re.compile(r"\[(\d+)\]")
+
+
+def split_body_detail(detail: str) -> tuple[str, str | None]:
+    """A failure detail's controller part and its body excerpt, by the
+    envelope `lens_loop._failure_detail` writes: the message first, then
+    the excerpt length-prefixed. One parser serves every reader -- the
+    limit label's controller-text check here, and the failed-calls join's
+    excerpt consolidation in `lens_loop`. A detail without the envelope
+    is all controller text; an envelope that does not parse fails closed
+    to the controller head."""
+    cut = detail.find(BODY_DETAIL_MARKER)
+    if cut < 0:
+        return detail, None
+    head = detail[:cut]
+    rest = detail[cut + len(BODY_DETAIL_MARKER) :]
+    length = _ENVELOPE_LENGTH.match(rest)
+    if length is None:
+        return head, None
+    start = length.end()
+    excerpt = rest[start : start + int(length.group(1))]
+    after = rest[start + int(length.group(1)) :].removeprefix(")")
+    return head + after, excerpt
+
+
 def controller_detail(detail: str) -> str:
     """The detail's controller part: a failure detail carries the error's
     message first and the body excerpt after `BODY_DETAIL_MARKER`, and any
     check that must not read provider text -- a limit-stop label, say --
     reads only what comes before it. The excerpt is length-prefixed, so
-    the cut is exact whatever the excerpt contains; a detail with no
-    marker is all controller text and returns whole, and an envelope that
-    does not parse fails closed to the text before the marker."""
-    cut = detail.find(BODY_DETAIL_MARKER)
-    if cut < 0:
-        return detail
-    head = detail[:cut]
-    rest = detail[cut + len(BODY_DETAIL_MARKER) :]
-    length = _ENVELOPE_LENGTH.match(rest)
-    if length is None:
-        return head
-    after = rest[length.end() + int(length.group(1)) :]
-    after = after.removeprefix(")")
-    return head + after
+    the cut is exact whatever the excerpt contains."""
+    controller, _ = split_body_detail(detail)
+    return controller
 
 
-_ENVELOPE_LENGTH = re.compile(r"\[(\d+)\]")
+def readable_detail(detail: str) -> str:
+    """The detail as the ledger renders it: the envelope's length prefix
+    is the parser's bookkeeping, not text a reader needs, so the rendered
+    detail reads `message (body: excerpt)` with no prefix."""
+    return _ENVELOPE_IN_DETAIL.sub(r"\1", detail)
+
+
+_ENVELOPE_IN_DETAIL = re.compile(r"( \(body: )\[\d+\]")
 
 
 class KeyRefusedError(BoundaryError):
