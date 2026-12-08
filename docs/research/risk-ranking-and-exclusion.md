@@ -10,7 +10,10 @@
 > was read; where that was an abstract or a vendor summary only, the
 > entry says so. A claim marked `(verify)` could not be checked against
 > a primary source. The Atlas statements are read from `atlas_reviewer/`
-> at main `c25bcc30`, not run live. Nothing here is built, and the Q25
+> at main `e61a944f`, not run live: the ranking, scope and coverage
+> statements were read at `c25bcc30`, and the only change to
+> `atlas_reviewer/` between the two is the D1105 summary line, which
+> touches none of them. Nothing here is built, and the Q25
 > section is a recommendation for the owner, not a decision.
 
 ## The short version
@@ -28,8 +31,8 @@
   behind fixed eligibility gates, inside one company.
 - **Every product that excludes files does it by fixed path rules, and
   that class has been used as a hiding place.** A June 2026 disclosure
-  put an injection in an image file that two review products skip by
-  default.
+  put an injection in an image file. One review product excludes
+  images by default, and a second returned no findings on it.
 - **Recommendation: risk ranks, it never excludes.** Keep the rule the
   code already follows for repo config, state it as the decision, and
   spend the next work on crowd-out tests and on what a lens reads
