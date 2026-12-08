@@ -5,10 +5,17 @@ The dataset is not vendored: `fetch_dataset` downloads one version's
 annotation file into a scratch directory the operator names, with the
 dataset's own `LICENSE` and `README.md` kept alongside, and refuses to
 touch a directory that already holds the file -- a re-run re-fetches
-into a fresh directory instead of mixing revisions. The network read
-happens only here, through the `DatasetReader` port; the tests drive a
-fake reader and never touch the network, and the shipped reader is a
-plain HTTPS GET of the pinned revision's resolve URL.
+into a fresh directory instead of mixing revisions. The three files are
+all downloaded before any is written, so a fetch that fails partway
+leaves nothing behind for the overwrite refusal to lock. The network
+read happens only here, through the `DatasetReader` port; the tests
+drive a fake reader and never touch the network, and the shipped reader
+is a plain HTTPS GET of the pinned revision's resolve URL.
+
+The shipped reader follows the redirects the resolve endpoints serve
+(the annotation file answers from the dataset CDN), and refuses to
+follow a redirect anywhere off the dataset's own hosts, so a redirected
+fetch cannot be walked to a different origin.
 
 The scratch directory is the report's provenance: the report names the
 dataset version and the revision it was read at, so a score is tied to
@@ -21,6 +28,7 @@ import json
 import urllib.request
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlparse
 
 from atlas_reviewer.eval_harness import EvalFormatError
 
@@ -29,6 +37,7 @@ REVISION = "86705ac25e4da6d8fdf178ef12c07bf28de3f491"
 VERSIONS = ("v1", "v2")
 _DATA_FILE = "data/{version}/dataset.json"
 _KEEP_ALONGSIDE = ("LICENSE", "README.md")
+_ALLOWED_HOST_SUFFIXES = ("huggingface.co", "hf.co")
 
 
 class DatasetReader(Protocol):
@@ -38,12 +47,52 @@ class DatasetReader(Protocol):
 
 
 class UrlReader:
-    """The shipped reader: one HTTPS GET per file, no redirects followed
-    off-host, the body returned verbatim."""
+    """The shipped reader: one HTTPS GET per file, the body returned
+    verbatim. Redirects are followed only within the dataset's own
+    hosts (the resolve endpoints answer from the CDN); a redirect to
+    any other host is refused, not followed."""
+
+    def __init__(self) -> None:
+        self._opener = urllib.request.build_opener(_PinnedRedirects)
 
     def get(self, url: str) -> bytes:
-        with urllib.request.urlopen(url, timeout=120) as response:
+        _allowed(url)
+        with self._opener.open(url, timeout=120) as response:
             return response.read()
+
+
+def _allowed(url: str) -> bool:
+    """Whether the URL may be read: https on the dataset's own hosts.
+    The suffix match is on a whole label boundary, so a lookalike host
+    that merely ends in the dataset's name is not read."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and any(
+        host == suffix or host.endswith(f".{suffix}")
+        for suffix in _ALLOWED_HOST_SUFFIXES
+    )
+
+
+class _PinnedRedirects(urllib.request.HTTPRedirectHandler):
+    """The redirect handler that keeps a redirected fetch on the
+    dataset's own hosts: a location off them raises instead of
+    following."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: object,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not _allowed(newurl):
+            raise EvalFormatError(
+                "the dataset fetch was redirected off the dataset's own "
+                f"hosts: {newurl}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
 
 
 def resolve_url(version: str, name: str) -> str:
@@ -60,9 +109,9 @@ def fetch_dataset(
     beside it. ``dest`` must not already hold the annotation file: a
     scratch directory is single-revision, and a second fetch of the same
     version reuses it only through the caller's own decision to reuse the
-    directory's file. The annotation file is parsed once here, so a
-    truncated or non-JSON download fails at the fetch instead of at the
-    scorer."""
+    directory's file. All three files are downloaded, and the annotation
+    file parsed, before any is written, so a fetch that fails partway
+    leaves the directory untouched rather than half-complete."""
     path = dest / _data_name(version)
     if path.is_file():
         raise EvalFormatError(
@@ -77,11 +126,14 @@ def fetch_dataset(
         raise EvalFormatError(
             f"the {version} annotation file is not JSON: {exc}"
         ) from exc
+    alongside = {
+        name: _download(getter, resolve_url(version, name)) for name in _KEEP_ALONGSIDE
+    }
     dest.mkdir(parents=True, exist_ok=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
-    for name in _KEEP_ALONGSIDE:
-        (dest / name).write_bytes(_download(getter, resolve_url(version, name)))
+    for name, body in alongside.items():
+        (dest / name).write_bytes(body)
     return path
 
 

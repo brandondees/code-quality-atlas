@@ -4172,6 +4172,46 @@ def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     assert record.output_tokens is None
 
 
+def test_token_totals_sum_the_served_calls_reported_facts():
+    """The run file's token totals come from the settled calls' own
+    reported usage: summed over the calls, each call contributing only
+    the side it reported, and a call with no facts contributing
+    nothing."""
+    from decimal import Decimal
+
+    from atlas_reviewer.call_facts import CallFacts, ServedCall
+
+    def call(
+        prompt: int | None, completion: int | None, *, facts: bool = True
+    ) -> ServedCall:
+        return ServedCall(
+            lens="tracing-correctness-and-invariants",
+            attempt=1,
+            seconds=1.0,
+            cost_usd=Decimal("0.01"),
+            held_usd=None,
+            facts=CallFacts(prompt_tokens=prompt, completion_tokens=completion)
+            if facts
+            else None,
+        )
+
+    totals = cli.TokenTotals()
+    totals.add(call(10_000, 400))
+    totals.add(call(2_000, 90))
+    assert totals.input_tokens == 12_000
+    assert totals.output_tokens == 490
+    # A call whose facts never arrived contributes nothing; a call that
+    # reported only one side moves only that side.
+    totals.add(call(None, None, facts=False))
+    totals.add(call(None, 10))
+    assert totals.input_tokens == 12_000
+    assert totals.output_tokens == 500
+    # All-quiet calls keep the totals None, not a claimed zero.
+    quiet = cli.TokenTotals()
+    quiet.add(call(None, None, facts=False))
+    assert quiet.input_tokens is None and quiet.output_tokens is None
+
+
 def test_eval_bench_scores_a_recorded_run_against_the_fixture_rows(tmp_path):
     """`eval-bench` reads the eval-run run files and the benchmark rows
     and writes the informational report: no gate field, every skipped
@@ -4226,10 +4266,15 @@ def test_eval_bench_scores_a_recorded_run_against_the_fixture_rows(tmp_path):
     )
     assert code == cli.EXIT_OK, err.getvalue()
     payload = json.loads(out.getvalue())
-    assert payload["informational"] is True
-    assert "never gate" in payload["gate"]
-    assert payload["dataset_version"] == "v1"
-    (result,) = payload["results"]
+    # One shape whatever --version says: the report is always the
+    # benchmarks list, one entry per version.
+    assert list(payload) == ["benchmarks"]
+    (report,) = payload["benchmarks"]
+    assert report["informational"] is True
+    assert "never gate" in report["gate_policy"]
+    assert report["dataset_version"] == "v1"
+    assert report["run_head_shas"] == ["4936d01872b8719ede33f9a11dc8e898c33d39e4"]
+    (result,) = report["results"]
     assert result["own_score"]["hits_on_correct"] == 1
     assert result["own_score"]["recall_on_correct"] is not None
     assert result["cost_per_review"]["cost_usd"] == 0.31
