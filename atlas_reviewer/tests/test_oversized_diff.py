@@ -16,6 +16,10 @@ each, so a reader that batches pages on a narrow window is refused
 before any file is whole and nothing is maskable yet.
 """
 
+import json
+from dataclasses import replace
+from decimal import Decimal
+
 import pytest
 
 from atlas_reviewer.attestation import Attestation, Cause
@@ -28,6 +32,7 @@ from atlas_reviewer.bridge import (
 )
 from atlas_reviewer.fakes import MemoryLedger
 from atlas_reviewer.lens_loop import (
+    DEFERRED_PAGE_NOTE,
     PAGE_MASK_KEEP_RECENT,
     AgenticLimits,
     AssistantCalls,
@@ -203,35 +208,174 @@ def test_a_wide_window_reads_a_diff_larger_than_itself_in_batches(tmp_path):
     assert outcome.page_masks
 
 
-def test_a_batching_reader_on_a_narrow_window_still_stops_on_the_input_cap(tmp_path):
-    """What masking does not reach. The meter bounds a turn's new bytes
-    at one token each until a response reports them, so four pages in
-    one turn are bounded at about two and a half times what they cost;
-    on a diff one and a half windows long the third request is refused
-    while every file is still mid-chain, and a page is masked only once
-    its file is whole."""
+def test_a_batching_reader_on_a_narrow_window_is_slowed_not_refused(tmp_path):
+    """The meter bounds a turn's new bytes at one token each until a
+    response reports them, so four pages in one turn are bounded at about
+    two and a half times what they cost, and on a diff one and a half
+    windows long the third request was refused with every file still
+    mid-chain (D1085's first limit). The controller now answers the
+    calls past the room with a note asking for the page next turn
+    (D1091): no request passes the cap and the read finishes."""
     pr = diff_of(NARROW, 1.5)
-    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=4)
-    assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
-    assert outcome.page_masks == ""
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=4)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert model.peak_bound <= model.input_cap
+    assert "diff_file call(s) were answered with a note" in outcome.page_masks
+    deferred = [
+        text
+        for request in model.requests
+        for message in request.messages
+        if isinstance(message, ToolResults)
+        for text in message.results
+        if text == DEFERRED_PAGE_NOTE
+    ]
+    assert deferred
+    # The note is controller text: nothing from the pull request.
+    assert "ledger" not in DEFERRED_PAGE_NOTE
 
 
-def test_masking_lets_a_batching_reader_finish_what_the_meter_refused(tmp_path):
+def test_the_first_page_of_a_turn_is_never_deferred(tmp_path):
+    """A deferral needs a page already fetched in the same turn. Every
+    tool turn the model was served therefore brought at least one page,
+    so a lens that asks one page at a time is never slowed, and a
+    conversation with no room for even one page stops on the input cap
+    as before instead of looping on notes."""
+    pr = diff_of(NARROW, 1.5)
+    _outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=4)
+    turns = [
+        message.results
+        for message in model.requests[-1].messages
+        if isinstance(message, ToolResults)
+    ]
+    assert turns
+    for results in turns:
+        assert results[0] != DEFERRED_PAGE_NOTE
+    _serial, one = read(tmp_path / "serial", pr, NARROW, pages_per_turn=1)
+    assert DEFERRED_PAGE_NOTE not in json.dumps(
+        [m.results for m in one.requests[-1].messages if isinstance(m, ToolResults)]
+    )
+
+
+def test_a_page_a_turn_read_longer_than_the_turn_cap_finishes(tmp_path):
+    """A turn that brings a new later page of a file's diff is not
+    counted against the turn cap (D1091): 3.7 MB a page a turn is 120
+    reading turns on a 50-turn cap, 112 of them past a file's first
+    page, and before this the attempt stopped at turn 50 with five of
+    eight files unread."""
+    pr = diff_of(WIDE, 1.5)
+    outcome, model = read(tmp_path, pr, WIDE, pages_per_turn=1)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert model.turns > AgenticLimits().resolve().max_turns
+
+
+def test_only_a_page_the_chain_takes_past_a_files_first_is_left_out_of_the_caps():
+    """A file's first page is the reading the caps were set with, so a
+    turn that brings only first pages is counted, and a diff whose files
+    each fit one page counts as it always did. A later page is left out
+    when it is the one the page before it named, once. The same page
+    again, or an offset no page named, is counted like any other turn,
+    so neither a re-read loop nor a walk over made-up offsets gets past
+    the caps."""
+    from atlas_reviewer.bridge import BridgeResult, Status
+    from atlas_reviewer.lens_loop import _count_read_turn, _Progress
+
+    changed = frozenset({"a.py"})
+    spend = Spend(AgenticLimits().resolve())
+    p = _Progress(changed=changed)
+
+    def turn(offset, next_offset):
+        args = json.dumps({"offset": offset, "path": "a.py"})
+        result = BridgeResult(
+            "diff_file", args, Status.OK, "x", None, 1, 1, 1,
+            next_offset is not None, 0.0, next_offset=next_offset,
+        )  # fmt: skip
+        p.pages.note(result, changed)
+        _count_read_turn(p, spend)
+        return p.read_turns, spend.read_calls
+
+    assert turn(0, 100) == (0, 0)
+    assert turn(1, 2) == (0, 0)  # an offset no page named
+    assert turn(100, 200) == (1, 1)
+    assert turn(100, 200) == (1, 1)  # the same page again
+    assert turn(200, None) == (2, 2)
+    assert turn(300, 400) == (2, 2)  # past the end of a finished file
+
+
+def test_a_cut_page_that_names_no_later_offset_is_not_a_page_taken():
+    """The chain counts a later page only when it moves: a truncated
+    result whose next offset is not past its own leaves the chain where
+    it was, so repeating it is never a new page."""
+    from atlas_reviewer.bridge import BridgeResult, Status
+    from atlas_reviewer.lens_loop import _DiffPages
+
+    changed = frozenset({"a.py"})
+    pages = _DiffPages()
+
+    def note(offset, next_offset):
+        args = json.dumps({"offset": offset, "path": "a.py"})
+        pages.note(
+            BridgeResult(
+                "diff_file",
+                args,
+                Status.OK,
+                "x",
+                None,
+                1,
+                1,
+                1,
+                True,
+                0.0,
+                next_offset=next_offset,
+            ),
+            changed,
+        )
+
+    note(0, 100)
+    for _ in range(3):
+        note(100, 100)
+    assert (pages.later_pages, pages.need["a.py"]) == (0, 100)
+    note(100, 200)
+    assert (pages.later_pages, pages.need["a.py"]) == (1, 200)
+
+
+def test_the_call_cap_counts_every_call_but_the_diff_reading_ones():
+    """`max_calls` refuses on the calls made less the diff-reading ones,
+    and its stop says how many were left out; the calls themselves stay
+    in the total the review reports."""
+    spend = Spend(replace(AgenticLimits().resolve(), max_calls=2))
+    assert spend.reserve(Decimal("0.01")) is None
+    assert spend.reserve(Decimal("0.01")) is None
+    refused = spend.reserve(Decimal("0.01"))
+    assert refused is not None and refused.limit == "max_calls"
+    spend.exempt_read_call()
+    assert spend.reserve(Decimal("0.01")) is None
+    assert (spend.calls, spend.counted_calls) == (3, 2)
+    refused = spend.reserve(Decimal("0.01"))
+    assert refused is not None
+    assert "1 diff-reading call(s) not counted" in refused.observed
+
+
+def test_a_batched_read_the_window_has_room_for_finishes_with_or_without_masking(
+    tmp_path,
+):
     """On a diff 0.6 of the window, four pages a turn was refused where a
     page a turn finished: the reported baseline kept counting every page
     at its measured cost while the new batch was bounded at a token a
-    byte. With the files' pages masked as their chains complete the
-    batched read finishes; with masking off it is refused as before."""
+    byte. The diff fits the window, so masking is not what it needs: with
+    the calls past the room deferred a turn (D1091) the batched read
+    finishes with masking off as well as on."""
     pr = diff_of(NARROW, 0.6)
     masked, _ = read(tmp_path / "masked", pr, NARROW, pages_per_turn=4)
-    unmasked, _ = read(
+    unmasked, model = read(
         tmp_path / "unmasked", pr, NARROW, pages_per_turn=4, limits=UNMASKED
     )
-    serial, _ = read(tmp_path / "serial", pr, NARROW, pages_per_turn=1, limits=UNMASKED)
-    assert masked.attestation is Attestation.ATTESTED
-    assert masked.unread == ()
-    assert unmasked.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
-    assert serial.attestation is Attestation.ATTESTED
+    for outcome in (masked, unmasked):
+        assert outcome.attestation is Attestation.ATTESTED
+        assert outcome.unread == ()
+    assert model.peak_bound <= model.input_cap
+    assert unmasked.page_masks.startswith("1 diff_file call(s) were answered")
 
 
 # ------------------------------------------------------ what a mask may touch

@@ -200,6 +200,12 @@ class WindowedReader:
                 for call, result in zip(calls, message.results, strict=True):
                     # The controller's own line: the result's first, or
                     # its second when the result is fenced.
+                    if result.startswith(
+                        "[controller] This diff_file call was not run"
+                    ):
+                        # Deferred (D1091): nothing was read, so the
+                        # chain stays where it was and is asked again.
+                        continue
                     head = "\n".join(result.split("\n", 2)[:2])
                     page = _NEXT_PAGE.search(head) if ": ok" in head else None
                     self._next[call.args["path"]] = (

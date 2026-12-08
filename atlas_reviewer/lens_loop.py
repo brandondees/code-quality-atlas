@@ -153,6 +153,7 @@ from atlas_reviewer.attestation import (
     inject_body,
 )
 from atlas_reviewer.bridge import (
+    DEFAULT_LIMITS,
     Bridge,
     BridgeResult,
     BridgeSecret,
@@ -247,6 +248,11 @@ DIFF_PREFIX_LABEL = "pull-request-diff"
 # the model itself names, so nothing here is sized for one model. 0
 # turns masking off and the conversation only grows, as before.
 DEFAULT_PAGE_MASK_SHARE = 0.5
+# D1091: the room a further `diff_file` call in a turn must leave in the
+# next request before the controller runs it: one whole page, plus the
+# fence and header a result is wrapped in. A call that would not leave it
+# is answered with a note asking for the page again next turn.
+PAGE_DEFER_BYTES = DEFAULT_LIMITS["diff_file"].max_bytes + 1024
 # The newest diff pages in the conversation are never masked, whatever
 # their file's state: a page is masked only after the lens has had turns
 # to work with it. Three is the Anthropic API's own default for the tool
@@ -373,8 +379,10 @@ class Limits:
 class AgenticLimits:
     """`reservation_usd`: the most a review may commit across every model
     call. `max_calls`: model calls per review. `max_turns`: model turns per
-    lens attempt. `lens_wall_s` and `review_wall_s`: wall clocks, per lens
-    attempt and for the whole review (the runner's deadline). The five
+    lens attempt. A turn that brings a new page of a file's diff past
+    the file's first is counted in neither (D1091). `lens_wall_s` and
+    `review_wall_s`: wall clocks, per lens attempt and for the whole
+    review (the runner's deadline). The five
     defaults are Brandon's headroom (2026-11-11); pass a value to override
     one, or None to clear it, which `resolve` refuses. `retries` is 0 or
     1. `pool_size` is how many lenses run at once (1 to 16; the default
@@ -1412,6 +1420,10 @@ class Spend:
     calls: int = 0
     committed_usd: Decimal = Decimal(0)
     derivation: Derivation | None = None
+    read_calls: int = 0
+    """Calls whose turn read a new later page of a file's diff (D1091): made, billed
+    and counted in `calls`, and not counted against `max_calls`, so the
+    call cap bounds the work around a read and not the read's length."""
     settled_usd: Decimal = Decimal(0)
     held_usd: Decimal = Decimal(0)
     """Reservations kept because the request was written and never
@@ -1480,7 +1492,7 @@ class Spend:
         clock: Clock | None,
         wait_until: float | None,
     ) -> LimitHit | None:
-        if self.calls >= self.limits.max_calls:
+        if self.counted_calls >= self.limits.max_calls:
             return self._calls_stop()
         cap = self.limits.reservation_usd
         if self._halted.is_set():
@@ -1545,11 +1557,26 @@ class Spend:
                 return
             self._settled.wait(BACKPRESSURE_SLICE_S)
 
+    @property
+    def counted_calls(self) -> int:
+        """The calls `max_calls` counts: every call made, less the ones
+        whose turn read a new later page of a file's diff (D1091)."""
+        return self.calls - self.read_calls
+
+    def exempt_read_call(self) -> None:
+        """Take the call just answered off the call cap's count: its turn
+        read a new later page of a file's diff (D1091). The call stays in `calls`
+        and in the dollars."""
+        with self._lock:
+            self.read_calls += 1
+
     def _calls_stop(self) -> LimitHit:
         """The call cap's stop. With D68's derivation the configured value
         names the formula it came from and the knob is the per-lens
         budget; without it both are the plain review-wide cap."""
         observed = f"next call {self.calls + 1}"
+        if self.read_calls:
+            observed += f", {self.read_calls} diff-reading call(s) not counted"
         if self.derivation is None:
             return hit("max_calls", self.limits.max_calls, observed)
         return LimitHit(
@@ -1793,6 +1820,10 @@ class _DiffPages:
     not cut. A head `read_file` is not a page of the diff."""
 
     need: dict[str, int | None] = field(default_factory=dict)
+    # How many pages past a file's first the chains have taken (D1091):
+    # each the offset the page before it named, so their number is
+    # bounded by the diff, whatever offsets a lens asks for.
+    later_pages: int = 0
 
     def note(self, result: BridgeResult, changed: frozenset[str]) -> None:
         if result.status is not Status.OK or result.tool != "diff_file":
@@ -1807,12 +1838,17 @@ class _DiffPages:
         needed = self.need.get(path, 0)
         if needed is None or offset != needed:
             return
+        nxt = result.next_offset
         if not result.truncated:
             self.need[path] = None
-            return
-        nxt = result.next_offset
-        if isinstance(nxt, int) and nxt > offset:
+        elif isinstance(nxt, int) and nxt > offset:
             self.need[path] = nxt
+        else:
+            # A cut page that names no later offset moves nothing: the
+            # chain still needs this offset, and a repeat is not a page.
+            return
+        if offset:
+            self.later_pages += 1
 
     def unread(self, changed: frozenset[str]) -> tuple[str, ...]:
         return tuple(
@@ -1857,6 +1893,15 @@ class _Progress:
     # before the mask still counts.
     page_slots: list[_PageSlot] = field(default_factory=list)
     turn_pages: list[_PageSlot] = field(default_factory=list)
+    # D1091. `read_turns` is the turns that moved a file's diff chain
+    # past its first page, `later_pages_seen` the chain count the last
+    # such turn left: those turns are not counted against the turn cap.
+    # `deferred_pages` counts the `diff_file` calls answered with a note
+    # instead of a page, because the turn's earlier results left the
+    # next request no room.
+    later_pages_seen: int = 0
+    read_turns: int = 0
+    deferred_pages: int = 0
     sent_messages: int = 0
     reread_credit: dict[tuple[str, str], int] = field(default_factory=dict)
     masked_pages: int = 0
@@ -2692,6 +2737,9 @@ def run_attempt(
     )
     retry_request: TurnRequest | None = None
     retried_request: TurnRequest | None = None
+    # The request without its conversation: what the page mask (D1085)
+    # and the page deferral (D1091) price a tentative conversation on.
+    frame = TurnRequest(system, (), tools, prefix)
     clocks = _AttemptClocks(
         attempt_start, review_started, lens_deadline, review_deadline
     )
@@ -2703,9 +2751,7 @@ def run_attempt(
         if stopped is not None:
             return _finish(stopped, p)
         if retry_request is None:
-            _mask_read_pages(
-                p, limits, messages, model, TurnRequest(system, (), tools, prefix)
-            )
+            _mask_read_pages(p, limits, messages, model, frame)
             _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
@@ -2774,10 +2820,12 @@ def run_attempt(
             continue
         p.new_content = False
         turn_tools = _run_turn_tools(
-            job, bridge, reply, p, clock, limits, review_started
-        )
+            job, bridge, reply, p, clock, limits, review_started,
+            _page_room(p, model, frame, messages, reply),
+        )  # fmt: skip
         if isinstance(turn_tools, AttemptOutcome):
             return _finish(turn_tools, p)
+        _count_read_turn(p, spend)
         messages += [
             AssistantCalls(reply.calls, reply.reasoning_details),
             ToolResults(turn_tools),
@@ -2793,16 +2841,31 @@ def _run_turn_tools(
     clock: Clock,
     limits: Limits,
     review_started: float,
+    page_room: Callable[[list[str]], bool] | None = None,
 ) -> tuple[str, ...] | AttemptOutcome:
     """Run a tool turn's calls in order, every one of them answered, so
     the conversation the next request carries stays call-for-result whole
     even when the batch straddles the attempt's bridge budget: the
     refusals the model never saw are also the findings it never got to
-    deliver. A runner deadline inside a call ends the attempt."""
+    deliver. A runner deadline inside a call ends the attempt.
+
+    Once the turn has fetched a diff page, a further `diff_file` call
+    runs only while `page_room` says the next request still has room for
+    a whole page (D1091); otherwise it is answered with a note asking for
+    the page next turn, and the bridge is not called."""
     results: list[str] = []
     p.turn_pages = []
     try:
         for call in reply.calls:
+            if (
+                page_room is not None
+                and call.tool == "diff_file"
+                and p.turn_pages
+                and not page_room(results)
+            ):
+                p.deferred_pages += 1
+                results.append(DEFERRED_PAGE_NOTE)
+                continue
             placed = len(p.turn_pages)
             results.append(_tool(job, bridge, call, p))
             for slot in p.turn_pages[placed:]:
@@ -2812,6 +2875,69 @@ def _run_turn_tools(
         found = hit("review_wall_s", limits.review_wall_s, f"{elapsed:.3f}s")
         return p.cut(_cause_for(found), f"{found.message()} ({exc})", found)
     return tuple(results)
+
+
+DEFERRED_PAGE_NOTE = (
+    "[controller] This diff_file call was not run: the pages this turn "
+    "already fetched leave the next request no room for another. Nothing "
+    "was read. Call diff_file again with the same arguments in your next "
+    "turn, and ask for fewer pages in one turn."
+)
+
+
+def _page_room(
+    p: _Progress,
+    model: LensModel,
+    frame: TurnRequest,
+    messages: list[Message],
+    reply: ToolCalls,
+) -> Callable[[list[str]], bool] | None:
+    """The test `_run_turn_tools` asks before a further `diff_file` call
+    in a turn: whether the next request -- the conversation, this turn's
+    calls and the results fetched so far -- still leaves room for a whole
+    page inside the input room the model names (D1091). None on the
+    shared-prefix path, which pages nothing, and for a model that names
+    no room; a model that names no bound for a request never defers.
+
+    A request's new bytes are bounded at a token each until a response
+    reports them, so a turn that asks for many pages can pass the input
+    cap on pages that would have fit one turn later. Deferring the calls
+    past the room turns that refusal, which ends the attempt, into a
+    shorter turn."""
+    if p.prefixed:
+        return None
+    room = input_room_tokens(model)
+    if room is None:
+        return None
+
+    def fits(results: list[str]) -> bool:
+        blank = ("",) * (len(reply.calls) - len(results))
+        pending: list[Message] = [
+            AssistantCalls(reply.calls, reply.reasoning_details),
+            ToolResults((*results, *blank)),
+        ]
+        bound = _input_bound_tokens(
+            model, replace(frame, messages=(*messages, *pending))
+        )
+        return bound is None or bound + PAGE_DEFER_BYTES <= room
+
+    return fits
+
+
+def _count_read_turn(p: _Progress, spend: Spend) -> None:
+    """Take the turn just run off the turn cap's count, and its call off
+    the review's call cap, when it moved a changed file's diff chain past
+    the file's first page (D1091): a page at the offset the page before
+    it named, as `_DiffPages` records it. A file's first page is the
+    reading the caps were set with, so a diff whose files each fit one
+    page counts exactly as it did. Later pages exist only because a
+    file's diff is long, and the chain takes each one once, so their
+    number is bounded by the diff: a page read again, or asked at an
+    offset no page named, is counted like any other turn."""
+    if p.pages.later_pages > p.later_pages_seen:
+        p.later_pages_seen = p.pages.later_pages
+        p.read_turns += 1
+        spend.exempt_read_call()
 
 
 def _after_tool_turn(
@@ -2912,9 +3038,23 @@ def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
     masked, the controller's record of it (D1085), so the ledger and the
     draft say how much of the conversation was replaced."""
     done = _with_session_stop(done, p)
-    if not p.mask_passes:
-        return done
-    return replace(done, page_masks=_page_mask_record(p))
+    record = "; ".join(
+        part
+        for part in (
+            _page_mask_record(p) if p.mask_passes else "",
+            _deferred_record(p) if p.deferred_pages else "",
+        )
+        if part
+    )
+    return replace(done, page_masks=record) if record else done
+
+
+def _deferred_record(p: _Progress) -> str:
+    return (
+        f"{p.deferred_pages} diff_file call(s) were answered with a note "
+        "asking for the page next turn, because the turn's earlier pages "
+        "left the next request no room for another"
+    )
 
 
 def _page_mask_record(p: _Progress) -> str:
@@ -3202,9 +3342,21 @@ def _time_up(
         return p.cut(
             *_stopped(hit("lens_wall_s", limits.lens_wall_s, f"{elapsed:.3f}s"))
         )
-    if p.turns >= limits.max_turns:
-        return p.cut(*_stopped(hit("max_turns", limits.max_turns, f"{p.turns} used")))
+    if p.turns - p.read_turns >= limits.max_turns:
+        return p.cut(*_stopped(hit("max_turns", limits.max_turns, _turns_used(p))))
     return None
+
+
+def _turns_used(p: _Progress) -> str:
+    """The turn cap's observed value: the turns counted, and beside them
+    the ones that read a new later page of a file's diff and are not
+    (D1091)."""
+    counted = p.turns - p.read_turns
+    if not p.read_turns:
+        return f"{counted} used"
+    return (
+        f"{counted} used, {p.read_turns} more read later diff pages and are not counted"
+    )
 
 
 # The finalize-now turn's shared instruction (D58, issue #693, #906):
@@ -3229,7 +3381,8 @@ def _turn_cap_hit(p: _Progress, limits: Limits) -> LimitHit:
     return hit(
         "max_turns",
         limits.max_turns,
-        f"next turn {p.turns + 1} of {limits.max_turns}, held for the finalize",
+        f"next turn {p.turns - p.read_turns + 1} of {limits.max_turns}, "
+        "held for the finalize",
     )
 
 
@@ -3307,7 +3460,7 @@ def _finalize_reserve(
         # hand would spend the last room on an empty reply instead of the
         # read that could fill it.
         return None
-    if p.turns + 1 >= limits.max_turns:
+    if p.turns - p.read_turns + 1 >= limits.max_turns:
         return _turn_cap_hit(p, limits)
     timeout_s = getattr(model, "timeout_s", None)
     if timeout_s is not None:
