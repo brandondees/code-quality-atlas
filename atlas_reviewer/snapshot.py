@@ -488,7 +488,7 @@ def _default_branch_file(
             accept=_RAW_ACCEPT,
         )
     except SnapshotFetchError as exc:
-        if getattr(exc, "status", None) == 404:
+        if exc.status == 404:
             return None
         raise
 
@@ -766,14 +766,16 @@ class GhApiReader:
         return result.stdout
 
 
-_HTTP_STATUS = re.compile(r"HTTP (\d{3})")
+_HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)\s*$")
 
 
 def _raise_fetch_error(path: str, stderr: bytes) -> None:
     """The shipped reader's named failure, carrying the HTTP status gh's
-    stderr names when it names one: the default-branch guidance reads
-    need the status to tell a file's 404 -- the file being absent -- from
-    every other failure, which stays the abort it is."""
+    stderr names in its trailing ``(HTTP <code>)`` -- the default-branch
+    guidance reads need that status to tell a file's 404 -- the file
+    being absent -- from every other failure, which stays the abort it
+    is. Anchored to the trailing code, so a failure whose message merely
+    mentions another status in its body keeps the failure it is."""
     stderr_text = stderr.decode(errors="replace").strip()
     matched = _HTTP_STATUS.search(stderr_text)
     status = int(matched.group(1)) if matched is not None else None

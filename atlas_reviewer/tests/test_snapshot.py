@@ -644,6 +644,32 @@ def test_the_snapshot_build_command_writes_the_fixture_offline(tmp_path, monkeyp
     assert (out / f"source-{base[:7]}.tar.gz").read_bytes() == b"base tarball bytes"
 
 
+def _snapshot_build_argv(
+    spec_repo: str, head: str, base: str, out: Path, seed: Path
+) -> list[str]:
+    """The `snapshot-build` argv the guidance tests share: one command,
+    one repo, one anchor."""
+    return [
+        "snapshot-build",
+        "--repo",
+        spec_repo,
+        "--pr",
+        "9",
+        "--head-sha",
+        head,
+        "--base-sha",
+        base,
+        "--branch",
+        "branch",
+        "--cutoff",
+        "2026-01-01T00:00:00Z",
+        "--out",
+        str(out),
+        "--repo-root",
+        str(seed),
+    ]
+
+
 class _MissingGuidanceReader(_FakeRouteReader):
     """The shipped reader's 404 shape: a guidance file's read fails with
     the HTTP status the shipped reader attaches, so the fixture's build
@@ -701,25 +727,7 @@ def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
     out = tmp_path / "fixture"
     out_io, out_err = io.StringIO(), io.StringIO()
     code = cli.main(
-        [
-            "snapshot-build",
-            "--repo",
-            spec_repo,
-            "--pr",
-            "9",
-            "--head-sha",
-            head,
-            "--base-sha",
-            base,
-            "--branch",
-            "branch",
-            "--cutoff",
-            "2026-01-01T00:00:00Z",
-            "--out",
-            str(out),
-            "--repo-root",
-            str(tmp_path / "seed"),
-        ],
+        _snapshot_build_argv(spec_repo, head, base, out, tmp_path / "seed"),
         env={},
         out=out_io,
         err=out_err,
@@ -754,7 +762,6 @@ def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
     spec_repo = "o/r"
     routes = _guidance_routes(spec_repo, base, head)
     routes[f"repos/{spec_repo}/contents/REVIEW.md?ref=main"] = b"setup"
-    monkeypatch.setattr(cli, "GhApiReader", lambda: _FakeRouteReader(routes))
 
     class _Denied(_FakeRouteReader):
         def raw(self, path: str, *, accept: str | None = None) -> bytes:
@@ -766,25 +773,7 @@ def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
     out = tmp_path / "fixture"
     out_io, out_err = io.StringIO(), io.StringIO()
     code = cli.main(
-        [
-            "snapshot-build",
-            "--repo",
-            spec_repo,
-            "--pr",
-            "9",
-            "--head-sha",
-            head,
-            "--base-sha",
-            base,
-            "--branch",
-            "branch",
-            "--cutoff",
-            "2026-01-01T00:00:00Z",
-            "--out",
-            str(out),
-            "--repo-root",
-            str(tmp_path / "seed"),
-        ],
+        _snapshot_build_argv(spec_repo, head, base, out, tmp_path / "seed"),
         env={},
         out=out_io,
         err=out_err,
@@ -806,31 +795,44 @@ def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
     out2 = tmp_path / "fixture-2"
     out_io, out_err = io.StringIO(), io.StringIO()
     code = cli.main(
-        [
-            "snapshot-build",
-            "--repo",
-            spec_repo,
-            "--pr",
-            "9",
-            "--head-sha",
-            head,
-            "--base-sha",
-            base,
-            "--branch",
-            "branch",
-            "--cutoff",
-            "2026-01-01T00:00:00Z",
-            "--out",
-            str(out2),
-            "--repo-root",
-            str(tmp_path / "seed"),
-        ],
+        _snapshot_build_argv(spec_repo, head, base, out2, tmp_path / "seed"),
         env={},
         out=out_io,
         err=out_err,
     )
     assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
     assert not (out2 / "REVIEW.md").exists()
+
+
+def test_the_reader_parses_the_trailing_status_not_the_first_mention():
+    """gh's stderr carries the code in its trailing ``(HTTP <code>)``; a
+    failure whose text merely mentions another status earlier -- a docs
+    link, a related issue -- keeps the trailing one. Fails on the
+    first-match reading, which would take the mentioned 404 and read the
+    file as absent."""
+    import subprocess
+
+    from atlas_reviewer.snapshot import _raise_fetch_error
+
+    reader = GhApiReader()
+    reader._run = lambda argv: subprocess.CompletedProcess(
+        argv, 1, b"", b"gh api p: the status page mentions HTTP 404 (HTTP 502)"
+    )
+    with pytest.raises(SnapshotFetchError) as raised:
+        reader.raw("repos/o/r/contents/REVIEW.md?ref=main")
+    assert raised.value.status == 502
+
+    with pytest.raises(SnapshotFetchError) as raised:
+        _raise_fetch_error("p", b"gh api p: mentions HTTP 404 (HTTP 502)")
+    assert raised.value.status == 502
+
+    with pytest.raises(SnapshotFetchError) as raised:
+        _raise_fetch_error("p", b"gh api p: Forbidden (HTTP 403)")
+    assert raised.value.status == 403
+
+    with pytest.raises(SnapshotFetchError) as raised:
+        _raise_fetch_error("p", b"gh api p: no status named here")
+    assert raised.value.status is None
 
 
 # --- the stage-0 runs: the real driver over the committed anchors ---
