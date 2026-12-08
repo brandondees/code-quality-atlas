@@ -5598,3 +5598,80 @@ def test_the_tool_log_appends_parseable_jsonl_lines(tmp_path):
     lines = tool_log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert [json.loads(line)["tool"] for line in lines] == ["read_file", "grep"]
+
+
+def _mirror_run(env):
+    return cli._Run(env, io.StringIO(), io.StringIO(), cli._Credentials(env))
+
+
+def test_the_telemetry_mirror_is_off_without_an_export_endpoint():
+    assert cli._telemetry_mirror(_mirror_run({})) is None
+
+
+def test_the_telemetry_mirror_serves_the_shared_traces_tracer(monkeypatch):
+    from atlas_reviewer.telemetry import Event
+    from atlas_reviewer.tracing import TelemetrySpanSink, memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    monkeypatch.setattr(cli, "shared_trace", lambda env, scrub: trace)
+    mirror = cli._telemetry_mirror(
+        _mirror_run({"ATLAS_OTEL_ENDPOINT": "https://phoenix.internal:6006"})
+    )
+    assert isinstance(mirror, TelemetrySpanSink)
+    mirror.emit(Event(1, "create", "create sprite", "ok", 0.0, 1.0, {}, ""))
+    trace.shutdown()
+    assert [span.name for span in exporter.get_finished_spans()] == ["create sprite"]
+
+
+def test_the_review_telemetry_carries_the_mirror_when_export_is_on(
+    monkeypatch, tmp_path
+):
+    from atlas_reviewer.tracing import memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    monkeypatch.setattr(cli, "shared_trace", lambda env, scrub: trace)
+    run = _mirror_run({"ATLAS_OTEL_ENDPOINT": "https://phoenix.internal:6006"})
+    telemetry = cli._telemetry(
+        SimpleNamespace(events=None, state_dir=str(tmp_path)),
+        run,
+        "agentic-review",
+        ExitStack(),
+        default_file=False,
+    )  # fmt: skip
+    telemetry.record("create", "create sprite")
+    telemetry.record("model", "diff part 1 of 1")
+    trace.shutdown()
+    assert [span.name for span in exporter.get_finished_spans()] == [
+        "create sprite",
+        "diff part 1 of 1",
+    ]
+
+
+def test_the_mirror_uses_the_trace_views_scrub_not_the_bare_credentials(monkeypatch):
+    """The sink's scrub is the trace view's -- the layer that also redacts
+    the collector's own header values and their bearer/basic/token
+    shapes -- so a value only the header layer knows cannot reach a span
+    attribute because the run's credential scrub looked past it."""
+    from atlas_reviewer.redact import redact
+    from atlas_reviewer.telemetry import Event
+    from atlas_reviewer.tracing import memory_trace
+
+    collector_secret = fake_token("sk-or-v1-")
+    trace, exporter = memory_trace(lambda text: redact(text, (collector_secret,)).text)
+    monkeypatch.setattr(cli, "shared_trace", lambda env, scrub: trace)
+    run = cli._Run(
+        {"ATLAS_OTEL_ENDPOINT": "https://phoenix.internal:6006"},
+        io.StringIO(),
+        io.StringIO(),
+        SimpleNamespace(scrub=lambda text: text),
+    )
+    mirror = cli._telemetry_mirror(run)
+    mirror.emit(
+        Event(
+            1, "create", "create sprite", "ok", 0.0, 1.0,
+            {"note": f"saw {collector_secret}"}, "",
+        )
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "[REDACTED:" in span.attributes["atlas.note"]
