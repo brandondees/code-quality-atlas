@@ -6,9 +6,10 @@
 > Code only) to the provider APIs, other agent harnesses, review
 > products, and the measured evidence, then maps all of it onto the
 > agentic lens loop. Every external claim was read on 2026-12-08 from the
-> page or source file it cites. A claim marked `(verify)` came through a
-> summarizing fetch or a search snippet and its wording was not read
-> raw. The Atlas statements are read from `atlas_reviewer/` at main
+> page or source file it cites. A claim marked `(verify)` could not be
+> checked against a raw source: it came through a summarizing fetch or a
+> search snippet, or the address of the file it was read from was not
+> recorded and was not found again. The Atlas statements are read from `atlas_reviewer/` at main
 > `4fdff541`, not run live. Nothing here is built, and the last section
 > is a recommendation for the owner, not a decision.
 
@@ -218,10 +219,11 @@ non-finding, not a confirmed negative.
 ## What other harnesses do
 
 Source read at each repository's head on 2026-12-08 unless a tag is
-named. Where the page or file read has a stable address it is linked
-after the table; the Goose, Cline, Codex CLI and Aider rows were read
-from files in those projects' repositories whose addresses were not
-recorded, so those rows are `(verify)`.
+named. The page or file read is linked after the table, with one
+exception: the Cline row was read from a file in that project's
+repository whose address was not recorded, and a second search on
+2026-12-08 did not find its quoted wording again (the repository's
+source has since moved under `sdk/`), so that row is `(verify)`.
 
 | Harness | Prunes tool output separately from summarizing? | What stays verbatim, and the way back |
 |---|---|---|
@@ -231,7 +233,7 @@ recorded, so those rows are `(verify)`.
 | Gemini CLI | Yes: tool-output masking with a protected recent budget, then summary at 0.5 of the window | Last 30% of history; older outputs "truncated to their last 30 lines and saved to a temporary file", which is the way back |
 | Goose | Yes: "summarizes older tool call outputs in the background while keeping recent calls in full detail" | Recent calls |
 | opencode | Did at v1.0.0 (erase tool output beyond the most recent 40,000 tokens); not at head | About 15,000 recent tokens; its docs say "Compaction is lossy" |
-| Cline | Deterministic fallback keeps a record of files read and edited "with line ranges when known" | 20,000 recent tokens. Overflow recovery avoids the LLM summary because "recovery must not depend on another successful LLM request" |
+| Cline `(verify)` | Deterministic fallback keeps a record of files read and edited "with line ranges when known" | 20,000 recent tokens. Overflow recovery avoids the LLM summary because "recovery must not depend on another successful LLM request" |
 | Codex CLI | Summary ("CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM") | Recent user messages up to 20,000 tokens |
 | OpenHands | Both exist as condensers; the SDK default is the LLM summary | The first `keep_first` events |
 | Aider | Not applicable: file contents live outside chat history | The summary prompt forbids fenced code blocks |
@@ -242,7 +244,11 @@ and its paper ([arXiv 2405.15793](https://arxiv.org/abs/2405.15793));
 Gemini CLI, [`configuration.md`](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md);
 opencode v1.0.0, [`compaction.ts`](https://raw.githubusercontent.com/sst/opencode/v1.0.0/packages/opencode/src/session/compaction.ts);
 OpenHands, [`context-condenser.mdx`](https://raw.githubusercontent.com/OpenHands/docs/main/sdk/guides/context-condenser.mdx);
-Codex CLI settings, [config reference](https://developers.openai.com/codex/config-reference);
+Codex CLI settings, [config reference](https://developers.openai.com/codex/config-reference),
+its summary prompt, [`prompt.md`](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/compact/prompt.md),
+and the 20,000-token constant, [`compact.rs`](https://github.com/openai/codex/blob/main/codex-rs/core/src/compact.rs);
+Goose, [`smart-context-management.md`](https://github.com/block/goose/blob/main/documentation/docs/guides/sessions/smart-context-management.md);
+Aider, [`prompts.py`](https://github.com/Aider-AI/aider/blob/main/aider/prompts.py);
 Claude Code and the Anthropic API, the pages cited in the sections
 above and in the companion note.
 
