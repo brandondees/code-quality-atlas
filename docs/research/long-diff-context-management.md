@@ -383,19 +383,55 @@ above:
 - The 1 MiB session budget. Without a change there, masking cannot
   help the wide-window case at all. A budget that scales with the diff,
   or that does not charge a masked page's first read against re-reads,
-  are the two obvious forms.
+  are the two obvious forms. (Decided the same day as the first form:
+  [D1084](../decisions/d1084.md).)
 - Whether the lens needs a place to write down what it concluded before
   a page is masked (the pattern Anthropic pairs with clearing). Unknown
   until measured.
 - A single file whose diff exceeds the window (option 3's case).
 
-**Measure before building.** The gap this research cannot close is
-that nothing was measured on review. The cheapest first step is the
-fixture the parity gate already asks for: a diff larger than the pinned
+**Measure before building** (done the same day; see the next
+section). The gap this research cannot close is that nothing was
+measured on review. The cheapest first step is the fixture the parity
+gate already asks for: a diff larger than the pinned
 model's window, run offline against a scripted model, recording which
 limit stops it first. That settles whether the session budget or the
 window is the binding constraint, and gives option 1 a red test to turn
 green.
+
+## Measured 2026-12-08, after filing
+
+The fixture the last section asks for now exists
+(`atlas_reviewer/tests/oversized.py`, `test_oversized_diff.py`): a pull
+request generated to a multiple of a named window, read by a paging
+reader behind the production input-token meter, through the real
+bridge. Offline; the tokenizer is a fixed 2.47 bytes per token. On the
+default review limits:
+
+| Window (tokens) | Diff | Pages a turn | Fixed 1 MiB budget | Budget that follows the diff (D1084) |
+|---|---|---|---|---|
+| 200,000 | 298 KB (0.6 window) | 4 | input cap, 4 of 8 files unread | the same |
+| 200,000 | 298 KB (0.6 window) | 1 | read in full | read in full |
+| 200,000 | 742 KB (1.5 windows) | 4 | input cap, nothing read in full | the same |
+| 1,000,000 | 1.48 MB (0.6 window) | 4 | session budget at 34 pages, bound 504K of 984K | read in full, 13 turns |
+| 1,000,000 | 1.48 MB (0.6 window) | 1 | session budget | read in full, 49 turns |
+| 1,000,000 | 3.7 MB (1.5 windows) | 4 | session budget at 32 pages | input cap, 4 of 8 files unread |
+
+What it settles: the session budget was the first limit for a
+wide-window model, as predicted, and [D1084](../decisions/d1084.md)
+replaces it with one that follows the diff. What it adds to the list
+above:
+
+- **An input-cap stop discards the attempt.** The refused attempt ends
+  with no findings. The finalize reserve covers the other limits, and
+  no finalize turn fits a history that is already over the cap. Masking
+  is what would leave room for one.
+- **Batching reaches the cap sooner.** The meter bounds a turn's new
+  bytes at one token each until a response reports them, about two and
+  a half times their cost at this density. Four pages in one turn were
+  refused on a diff that a page a turn finished.
+- **The turn cap is close behind.** A page-a-turn read of the 1.48 MB
+  diff took 49 of the default 50 turns.
 
 ## Not confirmed
 

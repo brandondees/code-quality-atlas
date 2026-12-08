@@ -510,8 +510,9 @@ own `### Q<N>` section further down with full context.)*
   [`research/claude-code-long-sessions.md`](research/claude-code-long-sessions.md).
   Research refreshed 2026-12-08:
   [`research/long-diff-context-management.md`](research/long-diff-context-management.md)
-  recommends masking already-read pages first and measuring on an
-  oversized fixture before building; awaiting the owner's call.
+  recommends masking already-read pages first. The oversized fixture
+  is built and the session budget follows the diff (D1084); masking
+  itself awaits the owner's call.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -640,6 +641,17 @@ measured evidence. What it changes about this question:
 larger than the pinned model's window (the parity gate's requirement 2
 already asks for one), recording which limit stops it first, before
 any change to the loop.
+
+**Update (2026-12-08, later) — the fixture is built and the session
+budget follows the diff ([D1084](decisions/d1084.md)); the history
+question itself is still open.** With the budget out of the way, a diff
+larger than the window stops on the input cap and the attempt ends with
+no findings; `test_a_diff_larger_than_the_window_stops_on_the_input_cap`
+pins that, as the test the masking change would turn. The run also
+showed that a batch of pages in one turn reaches the cap about two and
+a half times sooner than its tokens warrant, and that a page-a-turn
+read of a 1.48 MB diff uses 49 of the 50 default turns. The table is in
+the research note.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 

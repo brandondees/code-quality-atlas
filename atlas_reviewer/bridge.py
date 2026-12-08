@@ -340,6 +340,43 @@ DEFAULT_LIMITS: Mapping[str, ToolLimits] = MappingProxyType(
     }
 )
 
+
+def session_for_diff(
+    diff_bytes: int,
+    files: int,
+    *,
+    base: SessionLimits = DEFAULT_SESSION,
+    page_bytes: int = DEFAULT_LIMITS["diff_file"].max_bytes,
+) -> SessionLimits:
+    """`base` with room added for one whole read of the diff (D1084): the
+    diff's own bytes on top of the output budget, and on top of the call
+    budget the `diff_file` pages that read takes -- `diff_bytes` over
+    `page_bytes`, rounded up, plus one per file for each file's last,
+    partly filled page. The execution caps are `base`'s own.
+
+    A fixed budget made the largest diff a lens could finish a constant
+    of this module, whatever model read it. Scaled this way the budget
+    follows the pull request and names no model or window: a lens that
+    reads every page once is left about the working room `base` gives a
+    lens on a small diff, and what bounds a large read is the review's
+    own limits -- the turn and call caps, the dollar reservation, the
+    clocks and the model's input cap -- each of which names itself when
+    it stops one. `diff_bytes` is the controller's diff of the lens's
+    scope; the bridge's own `git diff` of the same trees can differ from
+    it by a header line per file, which `base`'s room absorbs."""
+    sizes = (diff_bytes, files, page_bytes)
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in sizes):
+        raise ValueError("a diff's size and file count must be non-negative integers")
+    if page_bytes < 1:
+        raise ValueError("a diff page must hold at least one byte")
+    pages = -(-diff_bytes // page_bytes) + files
+    return replace(
+        base,
+        max_calls=base.max_calls + pages,
+        max_output_bytes=base.max_output_bytes + diff_bytes,
+    )
+
+
 # The operator's override for one test process's wall clock
 # (`run_tool_limits`): a setting, not a credential, so the service child
 # is allowed to receive it (service_run._CHILD_ALLOWED).
