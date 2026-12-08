@@ -5071,7 +5071,7 @@ def test_the_watchdog_timer_captures_the_runners_span_context(monkeypatch):
                 name=NAME,
                 deadline_s=600.0,
                 clock=FakeClock(),
-                telemetry=Telemetry(FakeClock(), None, mirror=sink),
+                telemetry=Telemetry(FakeClock(), None, scrub=str, mirror=sink),
             )  # fmt: skip
         assert report.status is RunnerStatus.DEADLINE_EXCEEDED, report.note
         assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED

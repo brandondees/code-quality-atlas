@@ -953,7 +953,7 @@ def test_the_setup_events_mirror_into_trace_spans():
         name=NAME,
         deadline_s=120.0,
         clock=clock,
-        telemetry=Telemetry(clock, None, mirror=sink),
+        telemetry=Telemetry(clock, None, scrub=str, mirror=sink),
         setup=SetupSpec((SETUP_ECHO,)),
     )  # fmt: skip
     assert report.status is RunnerStatus.COMPLETED, report.note
