@@ -3158,8 +3158,21 @@ def test_a_finished_review_logs_one_summary_line_per_lens(tmp_path):
     assert lines[0].fields["nudges"] == "input-room"
     assert lines[0].fields["pr"] == 7
     assert lines[0].fields["trace_id"] == "c" * 32
-    # A report with no records logs no line.
-    assert REPORT_COST.lens_summaries == ()
+
+
+def test_a_report_with_no_lens_records_logs_no_summary_line(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    telemetry = Telemetry(SystemClock())
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT_COST),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    assert [e for e in telemetry.events if e.step == "lens summary"] == []
+    assert [e for e in telemetry.events if e.step == "review cost"] != []
 
 
 def test_a_finished_review_logs_its_cost(tmp_path):
