@@ -18,8 +18,8 @@ Two numbers sit side by side (Brandon, 2026-12-07):
   least one verified finding sat inside.
 - **The benchmark's own published metric** is computed by the
   benchmark's own judge prompt and model at a pinned dataset and judge
-  version; the judge sits behind a port and is wired with the
-  verification-only mode, and the vendor's metric is never recomputed
+  version -- the judge port itself arrives with the verification-only
+  slice -- and the vendor's metric is never recomputed
   with a different judge.
 
 External benchmark results are informational and never gate a merge:
@@ -218,8 +218,11 @@ def _grade(
     any of the label's golden spans is a hit on that label -- several
     findings inside one golden are several hits, not one -- and a
     golden with at least one hit is covered, which is what recall
-    counts. Returns the hit findings' indexes, once each, and the
-    covered goldens' count."""
+    counts. Each call grades one label's rows on its own, so a finding
+    that sits inside overlapping goldens of different labels counts for
+    both: the two labels' hit counts are kept separate, never summed
+    into one attribution. Returns the hit findings' indexes, once each,
+    and the covered goldens' count."""
     hit: list[int] = []
     covered = 0
     for row in rows:
