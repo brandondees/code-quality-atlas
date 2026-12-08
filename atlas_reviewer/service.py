@@ -2360,20 +2360,24 @@ class Worker:
         install with the identity, so the pin comes off when the re-run
         posts. A job already carrying a different identity keeps it --
         its post removes that one -- and the refused identity is named
-        on the telemetry beside the decision. Best-effort end to end: a
-        failure is the telemetry's record and nothing else."""
+        on the telemetry beside the one that was kept. Best-effort end
+        to end: a failure is the telemetry's record and nothing else."""
         if self._request_cleaner is None:
             return
         fields = {**_fields(event), "reviewer": requested_reviewer}
-        outcome = self._board.attach_requested_reviewer(event, requested_reviewer)
+        outcome, held = self._board.attach_requested_reviewer(event, requested_reviewer)
         if outcome == "attached":
             self._telemetry.record("service", "review request attached", fields)
             return
         if outcome == "conflict":
             # The job keeps the identity its post will remove; this
             # request's own identity is the one dropped, and the record
-            # names it so the surviving pin is traceable.
-            self._telemetry.record("service", "review request conflict", fields)
+            # names both, so the surviving pin is traceable.
+            self._telemetry.record(
+                "service",
+                "review request conflict",
+                {**fields, "held": held},
+            )
             return
         self._request_removal(event, requested_reviewer, _fields(event))
 

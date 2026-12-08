@@ -570,7 +570,7 @@ def test_an_attach_refuses_a_job_already_posting(tmp_path):
     job = board.claim()
     assert job is not None
     assert board.begin_post(job) is True
-    assert board.attach_requested_reviewer(EVENT, DECOY) == "none"
+    assert board.attach_requested_reviewer(EVENT, DECOY) == ("none", "")
     assert job.requested_reviewer == ""
 
 
@@ -585,7 +585,10 @@ def test_an_attach_does_not_overwrite_a_different_identity(tmp_path):
     board.enqueue(EVENT, requested_reviewer="first-decoy")
     job = board.claim()
     assert job is not None
-    assert board.attach_requested_reviewer(EVENT, DECOY) == "conflict"
+    assert board.attach_requested_reviewer(EVENT, DECOY) == (
+        "conflict",
+        "first-decoy",
+    )
     assert job.requested_reviewer == "first-decoy"
 
 
@@ -597,7 +600,7 @@ def test_an_attach_of_the_carried_identity_still_attaches(tmp_path):
     board.enqueue(EVENT, requested_reviewer=DECOY)
     job = board.claim()
     assert job is not None
-    assert board.attach_requested_reviewer(EVENT, DECOY) == "attached"
+    assert board.attach_requested_reviewer(EVENT, DECOY) == ("attached", "")
     assert job.requested_reviewer == DECOY
 
 
@@ -626,6 +629,7 @@ def test_a_conflicting_request_names_the_identity_it_drops(tmp_path):
     conflicts = [e for e in telemetry.events if e.step == "review request conflict"]
     assert len(conflicts) == 1
     assert conflicts[0].fields.get("reviewer") == DECOY
+    assert conflicts[0].fields.get("held") == "first-decoy"
 
 
 def test_a_duplicate_on_a_posting_job_falls_to_the_remover(tmp_path):

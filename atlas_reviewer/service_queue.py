@@ -447,21 +447,28 @@ class Board:
         self._jobs.append(Job(event, JobState.QUEUED))
         return _TakePlan(event, pending)
 
-    def attach_requested_reviewer(self, event: PrEvent, requested_reviewer: str) -> str:
+    def attach_requested_reviewer(
+        self, event: PrEvent, requested_reviewer: str
+    ) -> tuple[str, str]:
         """Attach the pending review-request identity to the still-active
         job of this head (#1052), under one lock and one save, and say
-        what happened: ``attached`` when an active job took it;
-        ``conflict`` when the job already carries a different identity --
-        the job's post removes the one it carries, so an overwrite would
-        trade a surviving pin for another silently, and the refused
-        identity is the caller's to name on the telemetry; ``none`` when
-        no active job carries the key -- the head is settled, failed or
-        pending -- or when the job is inside its send, where the
-        post-path cleanup check has already read the identity it will
-        remove and an attach would over-promise, so the caller falls
-        through to the remover, whose ledger gate matches the send's own
-        state. A re-request of the identity the job already carries
-        attaches cleanly: it is the same request delivered twice."""
+        what happened: ``(attached, "")`` when an active job took it;
+        ``(conflict, held)`` when the job already carries a different
+        identity -- the job's post removes the one it carries, so an
+        overwrite would trade a surviving pin for another silently, and
+        the refused identity is the caller's to name on the telemetry
+        beside the one that was kept; ``(none, "")`` when no active job
+        carries the key -- the head is settled, failed or pending -- or
+        when the job is inside its send. That refusal is safe in both
+        windows of the send: after the publisher has returned, the
+        remover the caller falls through to sees the head in the posted
+        ledger and removes the pin; mid-publisher, the ledger does not
+        carry the head yet and the remover records ``review request
+        kept`` -- the truthful answer for a send whose cleanup check has
+        not yet read the identity it will remove, or has already read it
+        without one. A re-request of the identity the job already
+        carries attaches cleanly: it is the same request delivered
+        twice."""
         with self._cv:
             for job in self._jobs:
                 if (
@@ -470,12 +477,12 @@ class Board:
                     and not job.superseded
                 ):
                     if job.state is JobState.POSTING:
-                        return "none"
+                        return "none", ""
                     if (
                         job.requested_reviewer
                         and job.requested_reviewer.lower() != requested_reviewer.lower()
                     ):
-                        return "conflict"
+                        return "conflict", job.requested_reviewer
                     previous = job.requested_reviewer
                     job.requested_reviewer = requested_reviewer
                     try:
@@ -484,8 +491,8 @@ class Board:
                         job.requested_reviewer = previous
                         raise
                     self._cv.notify()
-                    return "attached"
-            return "none"
+                    return "attached", ""
+            return "none", ""
 
     def settle(
         self, job: Job, state: JobState, *, covered: bool = True
