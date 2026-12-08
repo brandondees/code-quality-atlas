@@ -379,8 +379,8 @@ class Limits:
 class AgenticLimits:
     """`reservation_usd`: the most a review may commit across every model
     call. `max_calls`: model calls per review. `max_turns`: model turns per
-    lens attempt. A turn that brings a new page of the diff is counted
-    in neither (D1091). `lens_wall_s` and `review_wall_s`: wall clocks,
+    lens attempt. A turn that brings a new page of a file's diff past
+    the file's first is counted in neither (D1091). `lens_wall_s` and `review_wall_s`: wall clocks,
     per lens attempt and for the whole review (the runner's deadline). The five
     defaults are Brandon's headroom (2026-11-11); pass a value to override
     one, or None to clear it, which `resolve` refuses. `retries` is 0 or
@@ -1420,7 +1420,7 @@ class Spend:
     committed_usd: Decimal = Decimal(0)
     derivation: Derivation | None = None
     read_calls: int = 0
-    """Calls whose turn read a new page of the diff (D1091): made, billed
+    """Calls whose turn read a new later page of a file's diff (D1091): made, billed
     and counted in `calls`, and not counted against `max_calls`, so the
     call cap bounds the work around a read and not the read's length."""
     settled_usd: Decimal = Decimal(0)
@@ -1559,12 +1559,12 @@ class Spend:
     @property
     def counted_calls(self) -> int:
         """The calls `max_calls` counts: every call made, less the ones
-        whose turn read a new page of the diff (D1091)."""
+        whose turn read a new later page of a file's diff (D1091)."""
         return self.calls - self.read_calls
 
     def exempt_read_call(self) -> None:
         """Take the call just answered off the call cap's count: its turn
-        read a new page of the diff (D1091). The call stays in `calls`
+        read a new later page of a file's diff (D1091). The call stays in `calls`
         and in the dollars."""
         with self._lock:
             self.read_calls += 1
@@ -1884,8 +1884,9 @@ class _Progress:
     page_slots: list[_PageSlot] = field(default_factory=list)
     turn_pages: list[_PageSlot] = field(default_factory=list)
     # D1091. `page_keys` is every diff page call this attempt has been
-    # answered, and `read_turns` the turns that brought a new one: those
-    # turns are not counted against the turn cap. `deferred_pages` counts
+    # answered, and `read_turns` the turns that brought a new one past
+    # its file's first page: those turns are not counted against the
+    # turn cap. `deferred_pages` counts
     # the `diff_file` calls answered with a note instead of a page,
     # because the turn's earlier results left the next request no room.
     page_keys: set[tuple[str, str]] = field(default_factory=set)
@@ -2915,15 +2916,18 @@ def _page_room(
 
 def _count_read_turn(p: _Progress, spend: Spend) -> None:
     """Take the turn just run off the turn cap's count, and its call off
-    the review's call cap, when it brought a page of a changed file's
-    diff this attempt had not been answered before (D1091). Those caps
-    bound the work around a read; the read's own length is bounded by
-    the diff, the bridge budget, the dollars and the clocks. A page read
-    a second time is not new, so a re-read loop still counts."""
+    the review's call cap, when it brought a later page of a changed
+    file's diff -- one past the file's first -- that this attempt had not
+    been answered before (D1091). A file's first page is the reading the
+    caps were set with, so a diff whose files each fit one page counts
+    exactly as it did. Later pages exist only because a file's diff is
+    long, and their number is bounded by the diff, the bridge budget,
+    the dollars and the clocks. A page read a second time is not new, so
+    a re-read loop still counts."""
     keys = {slot.key for slot in p.turn_pages}
-    fresh = not keys <= p.page_keys
+    fresh = keys - p.page_keys
     p.page_keys |= keys
-    if fresh:
+    if any(json.loads(args).get("offset") for _tool_name, args in fresh):
         p.read_turns += 1
         spend.exempt_read_call()
 
@@ -3337,12 +3341,13 @@ def _time_up(
 
 def _turns_used(p: _Progress) -> str:
     """The turn cap's observed value: the turns counted, and beside them
-    the ones that read a new diff page and are not (D1091)."""
+    the ones that read a new later page of a file's diff and are not
+    (D1091)."""
     counted = p.turns - p.read_turns
     if not p.read_turns:
         return f"{counted} used"
     return (
-        f"{counted} used, {p.read_turns} more read new diff pages and are not counted"
+        f"{counted} used, {p.read_turns} more read later diff pages and are not counted"
     )
 
 

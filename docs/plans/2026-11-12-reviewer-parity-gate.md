@@ -145,7 +145,8 @@ reader now reads a diff one and a half windows long in full. That is
 not a recorded candidate run, so the gate stays red on this
 requirement. [D1091](../decisions/d1091.md) adds, also offline, that
 a batched read on a narrow window is slowed instead of refused and
-that turns reading new diff pages are outside the turn cap.
+that turns reading a file's later diff pages are outside the turn
+cap.
 
 ### 3. Per-lens fan-out, synthesis, and verification
 

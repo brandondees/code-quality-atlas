@@ -258,10 +258,11 @@ def test_the_first_page_of_a_turn_is_never_deferred(tmp_path):
 
 
 def test_a_page_a_turn_read_longer_than_the_turn_cap_finishes(tmp_path):
-    """A turn that brings a new page of the diff is not counted against
-    the turn cap (D1091): 3.7 MB a page a turn is 120 reading turns on a
-    50-turn cap, and before this the attempt stopped at turn 50 with five
-    of eight files unread."""
+    """A turn that brings a new later page of a file's diff is not
+    counted against the turn cap (D1091): 3.7 MB a page a turn is 120
+    reading turns on a 50-turn cap, 112 of them past a file's first
+    page, and before this the attempt stopped at turn 50 with five of
+    eight files unread."""
     pr = diff_of(WIDE, 1.5)
     outcome, model = read(tmp_path, pr, WIDE, pages_per_turn=1)
     assert outcome.attestation is Attestation.ATTESTED
@@ -269,20 +270,27 @@ def test_a_page_a_turn_read_longer_than_the_turn_cap_finishes(tmp_path):
     assert model.turns > AgenticLimits().resolve().max_turns
 
 
-def test_a_turn_that_rereads_a_page_still_counts_against_the_caps():
-    """Only a page this attempt had not been answered before is a read.
-    A turn that fetches the same page again is counted like any other
-    turn, and so is its call, so a re-read loop still meets the turn cap
-    and the call cap."""
+def test_only_a_new_page_past_a_files_first_is_left_out_of_the_caps():
+    """A file's first page is the reading the caps were set with, so a
+    turn that brings only first pages is counted, and a diff whose files
+    each fit one page counts as it always did. A new later page is left
+    out, once: fetching the same page again is counted like any other
+    turn, and so is its call, so a re-read loop still meets both caps."""
     from atlas_reviewer.lens_loop import _count_read_turn, _PageSlot, _Progress
+
+    def page(offset):
+        args = json.dumps({"offset": offset, "path": "a.py"})
+        return _PageSlot("a.py", ("diff_file", args), 10)
 
     spend = Spend(AgenticLimits().resolve())
     p = _Progress()
-    first = _PageSlot("a.py", ("diff_file", '{"offset": 0, "path": "a.py"}'), 10)
-    p.turn_pages = [first]
+    p.turn_pages = [page(0)]
+    _count_read_turn(p, spend)
+    assert (p.read_turns, spend.read_calls) == (0, 0)
+    p.turn_pages = [page(0), page(32768)]
     _count_read_turn(p, spend)
     assert (p.read_turns, spend.read_calls) == (1, 1)
-    p.turn_pages = [first]
+    p.turn_pages = [page(32768)]
     _count_read_turn(p, spend)
     p.turn_pages = []
     _count_read_turn(p, spend)

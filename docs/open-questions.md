@@ -698,11 +698,12 @@ request still has room for a whole page; a call past that is answered
 with a controller note asking for the page next turn. A lens that asks
 for four pages a turn on a 200,000-token window is no longer refused
 on the input cap: in the fixture the diff one and a half windows long
-is read in full in 11 turns. Second, a turn that brings a new page of
-the diff is not counted against the turn cap, nor its call against the
+is read in full in 11 turns. Second, a turn that brings a new later
+page of a file's diff is not counted against the turn cap, nor its call against the
 review's call cap, so the 3.7 MB page-a-turn read that stopped at turn
-50 finishes in 121. Both caps keep their configured values for every
-other turn. What is still open: a single file larger than the window
+50 finishes in 121. Only a new page past a file's first is left out,
+so a diff whose files each fit one page is counted as before, and
+both caps keep their configured values for every other turn. What is still open: a single file larger than the window
 (Q25's fan-out); several large files read side by side; an input-cap
 stop still discards the attempt; and nothing was measured live. The
 fixture prices every call at a fixed cent, so it says nothing about
