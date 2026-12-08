@@ -39,8 +39,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from atlas_reviewer.aacr import skip_reason
-from atlas_reviewer.bench_key import CORRECT, BenchRow
-from atlas_reviewer.parity_key import CitedFinding, ParityRun, Span, span_contains
+from atlas_reviewer.bench_key import CORRECT, BenchRow, hits
+from atlas_reviewer.parity_key import CitedFinding, ParityRun
 
 
 @dataclass(frozen=True)
@@ -195,17 +195,10 @@ def _attributions(
     taken: set[int] = set()
     attributed: list[int] = []
     for row in rows:
-        if row.line_start is None:
-            continue
         for index, finding in enumerate(findings):
             if index in taken or not finding.verified:
                 continue
-            if span_contains(
-                Span(row.path, row.line_start, row.line_end),
-                finding.path,
-                finding.line,
-                finding.end_line,
-            ):
+            if hits(row, finding.path, finding.line, finding.end_line):
                 taken.add(index)
                 attributed.append(index)
                 break
