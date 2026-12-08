@@ -233,16 +233,20 @@ def vendor_metric(
     generated: Sequence[CitedFinding],
     judge: JudgePort,
 ) -> dict[str, Any]:
-    """The published metric over the in-scope rows and the run's
-    findings, computed with the vendor's own procedure and denominators.
+    """The published metric over the rows and generated findings the
+    caller passes, computed with the vendor's own procedure and
+    denominators.
 
-    The labels are not consulted here -- the vendor's procedure grades
-    semantic coverage, and its reference side is every row of the sample
-    (the scope skips are our own score's accounting, not the vendor's).
-    Our own span-graded score is where the labels act; the report
-    carries the two numbers side by side. A generated finding's note is
-    its quoted evidence (the run file's own text), and its lines the
-    span the finding carries.
+    The metric itself applies no scope: its reference side is every row
+    the caller passes, unfiltered, and the labels are not consulted --
+    the vendor's procedure grades semantic coverage. The scope skips and
+    the labels are the caller's own accounting (the span-graded score's
+    and the report's), and a caller that wants the vendor's number to
+    cover a filtered sample passes the filtered rows. Our own
+    span-graded score is where the labels act; the report carries the
+    two numbers side by side. A generated finding's note is its quoted
+    evidence (the run file's own text), and its lines the span the
+    finding carries.
 
     The denominators are the vendor's own reading: `generated_notes`
     counts every raw non-empty note -- before the `<details>` cleaning,
