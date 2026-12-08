@@ -2305,8 +2305,8 @@ def _secrets(scan: SecretScan, places: Sequence[_Where]) -> tuple[BridgeSecret, 
 
 SWEEP_CAP = 24
 # The selector bound per sweep group (speed item 1, 2026-12-07): the
-# group's run executes the pull request's changed test files first, then
-# importing test files in path order, up to this many. Provisional
+# group's run executes the importing test files -- the pull request's own
+# changed test files among them first -- up to this many. Provisional
 # default pending the owner (D39's standing rule); the cut is named on
 # the group's verdicts, never silent.
 SWEEP_SELECTOR_CAP = 12
@@ -2486,9 +2486,10 @@ class Bridge:
         because this is the controller's evidence gathering, not the
         model's. Memoized on the bridge: a retry attempt reads the cached
         verdicts instead of re-running the mutants. A group's selector run
-        takes this bridge's own changed test paths -- the diff's test
-        files -- first, before the importing test files, under the
-        selector cap whose cut is named on the group's verdicts. Specs no
+        orders this bridge's own changed test paths -- the diff's test
+        files that import the mutated module -- first among the importing
+        test files, under the selector cap whose cut, and the changed
+        tests' share of it, is named on the group's verdicts. Specs no
         test file imports report inconclusive with that reason -- the
         sweep could not aim a run at them, and a lens must not read their
         absence as "swept clean". Groups whose baseline does not pass report
@@ -4038,15 +4039,22 @@ class SweepVerdict:
 class SweepGroup:
     """The mutants one sweep exec serves: the module they mutate and the
     test files the run executes -- the scoped selector, in place of the
-    whole suite: the tests the pull request changed first, then the test
-    files that import the module, bounded to the selector cap. `cut` is
-    the importing test files the bound left out, named on the group's
-    verdicts so a survivor is never read as swept against the whole set."""
+    whole suite: the test files that import the module, with the pull
+    request's own changed test files among them running first, bounded to
+    the selector cap. `cut` is the importing test files the bound left
+    out, and `changed_cut` how many of those were the pull request's own
+    changed test files -- both named on the group's verdicts, so a
+    survivor is never read as swept against the whole set."""
 
     module: str
     selectors: tuple[str, ...]
     specs: tuple[SweepSpec, ...]
     cut: int = 0
+    # How many of the cut test files were the pull request's own changed
+    # test files -- named beside the slice's bounds, because a survivor
+    # against a slice missing changed tests reads differently than one
+    # against a slice missing only other importers.
+    changed_cut: int = 0
 
 
 def added_lines(diff_text: str) -> frozenset[int]:
@@ -4350,13 +4358,18 @@ def sweep_groups(
     changed_tests: frozenset[str] = frozenset(),
 ) -> tuple[SweepGroup, ...]:
     """Groups the specs by the module they mutate, with each group's
-    scoped selector: the test files the pull request changed first (speed
-    item 1, 2026-12-07 -- the review's own evidence targets), then the
-    test files that import the module, deduplicated and bounded to the
-    selector cap in path order. The bound keeps a widely imported
+    scoped selector: the test files that import the module, ordered so
+    the pull request's own changed test files among them run first
+    (speed item 1, 2026-12-07 -- the review's own evidence targets),
+    bounded to the selector cap in path order. The selector set stays
+    the importer set -- a changed test file that does not import the
+    module is not the sweep's evidence for its mutants, and the
+    preference only reorders the importers -- so the cap cannot grow a
+    group's run, only bound it. The bound keeps a widely imported
     module's group -- an importer set that is most of a suite -- from
-    spending the sweep's whole wall on its first chunks' runs; the cut is
-    carried on the group and named on its verdicts, never silent. In the
+    spending the sweep's whole wall on its first chunks' runs; the cut
+    is carried on the group, with the changed tests' share of it, and
+    named on its verdicts, never silent. In the
     plan's own rank order: a group's place is its best spec's place in
     the plan, so the sweep's shared wall budget spends on the most
     relevant module's runs before a lower-ranked one, and an alphabetical
@@ -4383,11 +4396,15 @@ def sweep_groups(
         ]
         if importers:
             selectors = _sweep_selectors(importers, changed_tests)
+            changed_cut = sum(1 for path in importers if path in changed_tests) - sum(
+                1 for path in selectors if path in changed_tests
+            )
             group = SweepGroup(
                 module,
                 selectors,
                 tuple(by_module[module]),
                 cut=len(importers) - len(selectors),
+                changed_cut=changed_cut,
             )
             best = min(specs.index(spec) for spec in group.specs)
             built.append((best, group))
@@ -4398,23 +4415,37 @@ def sweep_groups(
 def _sweep_selectors(
     importers: Sequence[str], changed_tests: frozenset[str]
 ) -> tuple[str, ...]:
-    """One group's scoped selector in run order: the pull request's own
-    changed test files first, then the rest of the importers in path
-    order, bounded to the selector cap."""
+    """One group's scoped selector in run order, still the importer set:
+    the importing test files that are also the pull request's own changed
+    test files first, then the rest of the importers in path order,
+    bounded to the selector cap. A changed test file that does not import
+    the module is not this group's evidence and runs nowhere in the
+    sweep."""
     ordered = sorted(importers, key=lambda path: (path not in changed_tests, path))
     return tuple(ordered[:SWEEP_SELECTOR_CAP])
 
 
 def _with_cut_note(verdict: SweepVerdict, group: SweepGroup) -> SweepVerdict:
-    """A cut group's verdicts name the bounded slice the run executed, so
-    a survivor is never read as swept against the whole importer set."""
+    """A cut group's verdicts name the bounded slice the group's runs
+    used, so a survivor is never read as swept against the whole importer
+    set -- the clause is the group's, never a fact about this mutant's
+    own run -- and, when the cap reached the pull request's own changed
+    test files, says how many of them it cut."""
     if group.cut <= 0:
         return verdict
-    cut = (
-        "the sweep ran a bounded slice of the importing test files: the "
-        f"first {len(group.selectors)} of {len(group.selectors) + group.cut}"
+    clause = (
+        "the group's runs used a bounded slice of the importing test "
+        f"files (the first {len(group.selectors)} of "
+        f"{len(group.selectors) + group.cut}"
     )
-    return replace(verdict, note=f"{verdict.note}; {cut}" if verdict.note else cut)
+    if group.changed_cut:
+        clause += (
+            f", {group.changed_cut} of them the pull request's own changed test files"
+        )
+    clause += ")"
+    return replace(
+        verdict, note=f"{verdict.note}; {clause}" if verdict.note else clause
+    )
 
 
 def _sweep_run_line(

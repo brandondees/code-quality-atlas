@@ -135,7 +135,7 @@ def trees(head, base=None):
     )
 
 
-def bridge_run(tmp_path, body, source=None, sprites=None, **kw):
+def bridge_run(tmp_path, body, source=None, sprites=None, changed=None, **kw):
     sprites = sprites if sprites is not None else LocalSprites()
     clock = FakeClock()
     telemetry = Telemetry(clock)
@@ -145,7 +145,7 @@ def bridge_run(tmp_path, body, source=None, sprites=None, **kw):
         source or trees(SUITE),
         body,
         redactor=Redactor(),
-        changed=frozenset({"calc.py"}),
+        changed=changed if changed is not None else frozenset({"calc.py"}),
         name="cqa-run-tools-test",
         deadline_s=300,
         clock=clock,
@@ -5903,4 +5903,73 @@ def test_the_selector_cut_reaches_the_verdicts_notes(tmp_path):
     assert report.status is RunnerStatus.COMPLETED, report.note
     (verdicts,) = results
     assert verdicts
-    assert all("ran a bounded slice" in verdict.note for verdict in verdicts)
+    assert all(
+        "bounded slice of the importing test files" in verdict.note
+        for verdict in verdicts
+    )
+
+
+def test_a_changed_test_that_does_not_import_the_module_runs_nowhere():
+    """The selector set stays the importer set: the pull request's changed
+    test files are a preference inside it, not an addition to it. A
+    changed test file that does not import the mutated module is not the
+    sweep's evidence for that module's mutants -- it runs nowhere in the
+    sweep -- and a changed test cannot conjure a group for a module
+    nothing imports."""
+    specs = sweep_specs(SWEEP_DIFF, {"clamp.py": SWEEP_MODULE})
+    unrelated = b"def test_standalone():\n    assert True\n"
+    contents = {
+        "clamp.py": SWEEP_MODULE,
+        "test_clamp.py": SWEEP_TEST,
+        "test_unrelated.py": unrelated,
+    }
+    (group,) = sweep_groups(specs, contents, frozenset({"test_unrelated.py"}))
+    assert group.selectors == ("test_clamp.py",)
+    assert group.cut == 0
+    assert (
+        sweep_groups(
+            sweep_specs(SWEEP_DIFF, {"clamp.py": SWEEP_MODULE}),
+            {"clamp.py": SWEEP_MODULE, "test_unrelated.py": unrelated},
+            frozenset({"test_unrelated.py"}),
+        )
+        == ()
+    )
+
+
+def test_the_cut_note_names_the_pull_request_s_own_changed_tests_cut(tmp_path):
+    """When the cap cuts the pull request's own changed test files, the
+    verdicts' note says how many of them were cut, not only the slice's
+    bounds: a survivor against a slice missing changed tests reads
+    differently than one against a slice missing only other importers."""
+    from atlas_reviewer.bridge import SWEEP_SELECTOR_CAP
+
+    files = {
+        "clamp.py": SWEEP_MODULE,
+        **{f"test_c{index:02d}.py": SWEEP_TEST for index in range(15)},
+    }
+    changed = frozenset(f"test_c{index:02d}.py" for index in range(15))
+    specs = sweep_specs(SWEEP_DIFF, {"clamp.py": SWEEP_MODULE})
+    (group,) = sweep_groups(specs, files, changed)
+    assert len(group.selectors) == SWEEP_SELECTOR_CAP
+    assert group.cut == len(changed) - SWEEP_SELECTOR_CAP
+    assert group.changed_cut == group.cut
+
+    source = SourceTrees(source_tarball(files), source_tarball(files), OLD, HEAD)
+    sprites = _sweep_sprites("atlas-baseline:clamp.py:0:\n", "atlas-sweep:0:0:\n")
+    results = []
+
+    def body(bridge):
+        results.append(bridge.sweep(bridge.sweep_plan(SWEEP_DIFF), clock=FakeClock()))
+        return "done"
+
+    report, *_ = bridge_run(
+        tmp_path, body, source=source, sprites=sprites, changed=changed
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    (verdicts,) = results
+    assert verdicts
+    assert all(
+        f"{group.changed_cut} of them the pull request's own changed test files"
+        in verdict.note
+        for verdict in verdicts
+    )

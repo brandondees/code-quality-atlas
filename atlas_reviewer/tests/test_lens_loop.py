@@ -5480,3 +5480,59 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
     # what a rerun entry would carry; the not-run result must not be
     # listed in either form.
     assert "ruff check --force-exclude" not in rerun
+def test_the_sweep_evidence_intro_names_the_bounded_slice():
+    """The intro sentence is what tells the lens its verdicts were read
+    against a bounded slice of the importing tests and that the cut is
+    named -- the decision record pins this sentence, so a test pins it
+    too."""
+    runs: list[int] = []
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, LENS)
+        run_attempt(
+            job(), _sweep_bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+        )  # fmt: skip
+    flat = " ".join(model.requests[0].messages[0].text.split())
+    assert "bounded slice of the tests that import its module" in flat
+    assert "the test files the pull request changed among them run first" in flat
+    assert "the verdict's note names it" in flat
+
+
+def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
+    """The block's cap spends its room on whole verdict lines and names
+    the cut with the block's own marker -- a cut note never loses its
+    tail mid-line, because the intro promises the note and a truncated
+    note is the one thing a survivor must not be read without."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    note = (
+        "the group's runs used a bounded slice of the importing test "
+        "files (the first 12 of 40); the survivor's own circumstance is "
+        "that its guard is unpinned by the slice"
+    )
+
+    class LongSweepBridge:
+        def sweep_plan(self, diff):
+            return tuple(
+                SweepSpec("calc.py", line, "negate-condition") for line in range(2, 42)
+            )
+
+        def grounding_plan(self):
+            return GroundingPlan((), ())
+
+        def sweep(self, specs, *, clock, budget_s=None):
+            return tuple(SweepVerdict(spec, "survived", note=note) for spec in specs)
+
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, LENS)
+        run_attempt(
+            job(), LongSweepBridge(), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+        )  # fmt: skip
+    text = model.requests[0].messages[0].text
+    rendered = [line for line in text.split("\n") if line.startswith("- calc.py:")]
+    assert len(rendered) < 40
+    assert all(line.endswith(f"survived ({note})") for line in rendered)
+    assert "[... truncated by atlas_reviewer ...]" in text
