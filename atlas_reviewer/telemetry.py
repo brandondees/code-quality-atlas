@@ -18,6 +18,10 @@ as a bare "The read operation timed out". The innermost span labels the
 error; any enclosing span records its own event but keeps that label.
 Raising the same object again later labels it afresh, never stacking
 labels.
+
+An optional second sink, `mirror`, receives every event the primary one
+does, unchanged -- the setup spans the trace exports are fed from the
+same events the JSONL file holds, never from a parallel record.
 """
 
 from __future__ import annotations
@@ -207,8 +211,9 @@ class Telemetry:
         sink: EventSink | None = None,
         scrub: Callable[[str], str] | None = None,
         max_kept: int = 500,
+        mirror: EventSink | None = None,
     ) -> None:
-        if sink is not None and scrub is None:
+        if (sink is not None or mirror is not None) and scrub is None:
             raise TypeError(
                 "a telemetry sink needs scrub, the controller's redactor bound "
                 "to its credentials"
@@ -216,6 +221,7 @@ class Telemetry:
         self._clock = clock
         self._sink = sink or NullSink()
         self._scrub = scrub or _redact_shapes
+        self._mirror = mirror
         self._start = clock.monotonic()
         self._events: list[Event] = []
         self._seq = 0
@@ -227,6 +233,10 @@ class Telemetry:
     @property
     def sink(self) -> EventSink:
         return self._sink
+
+    @property
+    def mirror(self) -> EventSink | None:
+        return self._mirror
 
     @property
     def events(self) -> tuple[Event, ...]:
@@ -270,6 +280,8 @@ class Telemetry:
             if len(self._events) > self._max_kept:
                 del self._events[: len(self._events) - self._max_kept]
             self._sink.emit(event)
+            if self._mirror is not None:
+                self._mirror.emit(event)
         return event
 
     def span[T](

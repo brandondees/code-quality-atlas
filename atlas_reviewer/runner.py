@@ -132,6 +132,7 @@ from atlas_reviewer.ports import (
     SpritesApi,
     StreamTimeoutError,
     TransportTimeoutError,
+    context_target,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
 from atlas_reviewer.sprite_hold import (
@@ -1110,7 +1111,7 @@ def _disposable(
         deadline.expired.set()
         destroyer.destroy("watchdog")
 
-    watchdog = threading.Timer(max(deadline_s, 0.0), on_deadline)
+    watchdog = threading.Timer(max(deadline_s, 0.0), context_target(on_deadline))
     watchdog.daemon = True
     watchdog.start()
     try:
@@ -1392,7 +1393,7 @@ def probe_concurrently(
 
     threads = [
         threading.Thread(
-            target=probe_one, args=(index, name), name=f"atlas-probe-{name}"
+            target=context_target(probe_one, index, name), name=f"atlas-probe-{name}"
         )
         for index, name in enumerate(names)
     ]
@@ -1825,6 +1826,7 @@ def _create_with_backoff(run: _Run) -> None:
         return
     left = run.deadline.check("create")
     queued_at = run.deadline.clock.monotonic()
+    queued_s = run.telemetry.elapsed()
     if not gate.acquire(timeout=max(left, 0.0)):
         raise DeadlineExceededError(
             f"deadline of {run.deadline.seconds:g}s reached waiting for a create slot"
@@ -1832,8 +1834,14 @@ def _create_with_backoff(run: _Run) -> None:
     try:
         waited = run.deadline.clock.monotonic() - queued_at
         if waited >= _QUEUED_NOTE_S:
+            # The wait is the event's own span: `start_s` puts its start at
+            # the moment the runner queued, so the mirrored span is timed
+            # for the wait the field records.
             run.telemetry.record(
-                "create", "waited for a create slot", {"waited_s": round(waited, 1)}
+                "create",
+                "waited for a create slot",
+                {"waited_s": round(waited, 1)},
+                start_s=queued_s,
             )
         _create_attempts(run)
     finally:
