@@ -270,6 +270,7 @@ class Board:
         *,
         at: datetime | None = None,
         superseded: list[Job] | None = None,
+        requested_reviewer: str = "",
     ) -> Enqueue:
         """Hold a pushed head back while an earlier review of this pull
         request keeps running (#702, D79).
@@ -319,7 +320,7 @@ class Board:
                 )
                 if active >= self._max_remembered and not replaces:
                     return Enqueue.FULL
-                installed = self._install(event, at, None, "")
+                installed = self._install(event, at, None, "", requested_reviewer)
                 if superseded is not None:
                     superseded.extend(installed)
                 self._cv.notify()
@@ -444,6 +445,38 @@ class Board:
         self._pending.pop(head_key, None)
         self._jobs.append(Job(event, JobState.QUEUED))
         return _TakePlan(event, pending)
+
+    def attach_requested_reviewer(
+        self, event: PrEvent, requested_reviewer: str
+    ) -> bool:
+        """Attach the pending review-request identity to the still-active
+        job of this head (#1052), under one lock and one save.
+
+        A native re-request of a head the queue already holds -- a
+        comment-triggered or event-driven job of the same commit -- is a
+        duplicate delivery, and the identity it named would otherwise be
+        dropped: the active job would post without removing the pin the
+        request left. Attached, the job's own post cleans up. False when
+        no active job carries the key -- the head is settled, failed or
+        pending -- and the caller decides what a settled head means; the
+        queue does not guess."""
+        with self._cv:
+            for job in self._jobs:
+                if (
+                    job.key() == (event.repo, event.pr_number, event.head_sha)
+                    and job.state in _ACTIVE
+                    and not job.superseded
+                ):
+                    previous = job.requested_reviewer
+                    job.requested_reviewer = requested_reviewer
+                    try:
+                        self._save()
+                    except Exception:
+                        job.requested_reviewer = previous
+                        raise
+                    self._cv.notify()
+                    return True
+            return False
 
     def settle(
         self, job: Job, state: JobState, *, covered: bool = True
@@ -1025,9 +1058,12 @@ def _job(item: object, path: Path) -> Job:
         or not isinstance(attempts, int)
         or isinstance(retry_at, bool)
         or not isinstance(retry_at, (int, float))
-        or not isinstance(requested_reviewer, str)
     ):
         raise QueueError(f"review queue {path} holds a job with a bad retry record")
+    if not isinstance(requested_reviewer, str):
+        raise QueueError(
+            f"review queue {path} holds a job with a bad requested-reviewer record"
+        )
     return Job(
         event,
         state,

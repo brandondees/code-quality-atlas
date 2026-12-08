@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+
 # SPDX-License-Identifier: MIT
 """The pending-request cleanup (issue #1052, slice 4): a native request
 leaves the decoy or team pinned as \"review requested\" on GitHub, and
@@ -10,13 +13,22 @@ pull request keeps showing the request was not served."""
 import json
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.http import HttpResponse
-from atlas_reviewer.service import PostAuthError, Worker
-from atlas_reviewer.service_post import PostLedger, ReviewPoster
-from atlas_reviewer.service_queue import Board, JobState
+from atlas_reviewer.service import (
+    CommentHead,
+    PostAuthError,
+    ServiceConfig,
+    Worker,
+    handle_delivery,
+)
+from atlas_reviewer.service_post import PostLedger, ReviewPoster, post_key
+from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
 from atlas_reviewer.service_run import ReviewReport, ReviewRun, run_dir
 from atlas_reviewer.telemetry import ERROR, Telemetry
 
@@ -24,6 +36,7 @@ SECRET = "webhook-secret-value"
 SHA = "b" * 40
 REPO = "brandondees/code-quality-atlas"
 DECOY = "code-quality-atlas"
+APP_SLUG = "code-quality-atlas"
 EVENT = PrEvent(REPO, 7, SHA)
 REPORT = ReviewReport(
     ("tracing-correctness-and-invariants",),
@@ -79,6 +92,73 @@ def _worker(board, tmp_path, *, publisher=None, cleaner=None, telemetry=None):
     )
 
 
+def _poster(tmp_path, transport, *, posted: bool = True):
+    """A poster over a fake transport, whose ledger records the head's
+    review as posted when ``posted`` is set -- the state the cleanup's
+    own gate reads."""
+    poster = ReviewPoster(
+        transport,
+        _Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+    )
+    if posted:
+        poster._ledger.record(post_key(EVENT), 9)
+    return poster
+
+
+def _native_headers(body: bytes) -> dict[str, str]:
+    digest = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    return {
+        "X-GitHub-Event": "pull_request",
+        "X-Hub-Signature-256": f"sha256={digest}",
+    }
+
+
+def _deliver_native(
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker,
+    telemetry: Telemetry,
+    sha: str = SHA,
+):
+    """One native ``review_requested`` delivery for the test's head,
+    whose sender passes a policy line that needs no lookup."""
+    payload = {
+        "action": "review_requested",
+        "pull_request": {
+            "number": 7,
+            "state": "open",
+            "draft": False,
+            "head": {"sha": sha},
+            "base": {"ref": "main", "repo": {"full_name": REPO}},
+            "updated_at": "2026-12-02T20:00:00Z",
+        },
+        "repository": {
+            "full_name": REPO,
+            "default_branch": "main",
+            "owner": {"login": "brandondees", "type": "User"},
+        },
+        "sender": {"login": "maintainer-1"},
+        "requested_reviewer": {"login": DECOY},
+        "installation": {"id": 42},
+    }
+    body = json.dumps(payload).encode()
+    return handle_delivery(
+        "POST",
+        "/webhook",
+        _native_headers(body),
+        body,
+        config,
+        board,
+        worker=worker,
+        comment_head_reader=lambda repo, number: CommentHead(SHA, "open", False),
+        admission_reader=lambda repo, branch: b"review_requesters: user:maintainer-1\n",
+        telemetry=telemetry,
+    )
+
+
 def _queued_job(board, *, requested_reviewer: str | None = DECOY):
     board.enqueue(EVENT, requested_reviewer=requested_reviewer or "")
     job = board.claim()
@@ -89,18 +169,31 @@ def _queued_job(board, *, requested_reviewer: str | None = DECOY):
 def test_a_successful_post_removes_the_pending_request(tmp_path):
     """The head the native request triggered is served: the decoy's
     pending review request is removed with the posting token, best
-    effort, and the removal is recorded. Mutant: no cleanup call, which
-    leaves the decoy pinned as \"review requested\" forever."""
+    effort, and the removal is recorded. The removal runs before the
+    settle: a crash between the two leaves the job posting, and the
+    already-posted retry heals it -- the reverse order would lose the
+    identity to the trimmed job and leave the pin forever. Mutant: no
+    cleanup call, which leaves the decoy pinned as \"review
+    requested\" forever; the cleanup after the settle, which the state
+    snapshot catches."""
     board = Board(tmp_path / "queue.json")
-    seen: list[tuple[str, int, str]] = []
+    seen: list[tuple[PrEvent, str]] = []
+    states: list[tuple] = []
     telemetry = Telemetry(SystemClock())
+
+    def cleaner(event, identity):
+        seen.append((event, identity))
+        states.append(board.states())
+        return True
+
     job = _queued_job(board)
-    worker = _worker(
-        board, tmp_path, cleaner=lambda *call: seen.append(call), telemetry=telemetry
-    )
+    worker = _worker(board, tmp_path, cleaner=cleaner, telemetry=telemetry)
     worker._publish(job, REPORT)
     assert job.state is JobState.DONE
-    assert seen == [(REPO, 7, DECOY)]
+    assert seen == [(EVENT, DECOY)]
+    # The pin came off while the job was still posting -- before the
+    # settle that would otherwise lose the identity on a crash.
+    assert states == [((SHA, JobState.POSTING),)]
     records = [e for e in telemetry.events if e.step == "review request removed"]
     assert len(records) == 1
     assert records[0].fields.get("reviewer") == DECOY
@@ -133,7 +226,7 @@ def test_a_cleanup_failure_is_recorded_and_settles_nothing_else(tmp_path):
     board = Board(tmp_path / "queue.json")
     telemetry = Telemetry(SystemClock())
 
-    def broken(repo: str, number: int, identity: str) -> None:
+    def broken(event: PrEvent, identity: str) -> None:
         raise RuntimeError("github down")
 
     job = _queued_job(board)
@@ -152,11 +245,15 @@ def test_a_job_without_a_request_removes_nothing(tmp_path):
     """The event-driven reviews and the comment-triggered ones carry no
     pending review request: no removal call, no record."""
     board = Board(tmp_path / "queue.json")
-    seen: list[tuple[str, int, str]] = []
+    seen: list[tuple[PrEvent, str]] = []
     board.enqueue(EVENT)
     job = board.claim()
     assert job is not None
-    worker = _worker(board, tmp_path, cleaner=lambda *call: seen.append(call))
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+    )
     worker._publish(job, REPORT)
     assert seen == []
 
@@ -167,16 +264,16 @@ def test_an_already_posted_head_still_removes_the_request(tmp_path):
     removed when the retry finds the review already there: the request
     has been served."""
     board = Board(tmp_path / "queue.json")
-    seen: list[tuple[str, int, str]] = []
+    seen: list[tuple[PrEvent, str]] = []
     job = _queued_job(board)
     worker = _worker(
         board,
         tmp_path,
         publisher=lambda event, report: True,
-        cleaner=lambda *call: seen.append(call),
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
     )
     worker._publish(job, REPORT)
-    assert seen == [(REPO, 7, DECOY)]
+    assert seen == [(EVENT, DECOY)]
 
 
 def test_no_cleaner_configured_removes_nothing(tmp_path):
@@ -209,13 +306,8 @@ def test_the_poster_removes_a_login_request_with_the_posting_token(tmp_path):
     posting token's pull_requests: write -- the only write the token
     holds, and the only one the removal needs."""
     transport = _Transport()
-    poster = ReviewPoster(
-        transport,
-        _Tokens(),
-        PostLedger(tmp_path / "posted.json"),
-        lambda text: text,
-    )
-    poster.remove_requested_reviewer(REPO, 7, DECOY)
+    poster = _poster(tmp_path, transport)
+    assert poster.remove_requested_reviewer(EVENT, DECOY) is True
     deletes = [call for call in transport.calls if call[0] == "DELETE"]
     assert len(deletes) == 1
     delete = deletes[0]
@@ -227,13 +319,8 @@ def test_the_poster_removes_a_login_request_with_the_posting_token(tmp_path):
 
 def test_the_poster_removes_a_team_request_by_slug(tmp_path):
     transport = _Transport()
-    poster = ReviewPoster(
-        transport,
-        _Tokens(),
-        PostLedger(tmp_path / "posted.json"),
-        lambda text: text,
-    )
-    poster.remove_requested_reviewer(REPO, 7, "team:my-org/atlas-review")
+    poster = _poster(tmp_path, transport)
+    assert poster.remove_requested_reviewer(EVENT, "team:my-org/atlas-review") is True
     delete = next(call for call in transport.calls if call[0] == "DELETE")
     body = json.loads(delete[2] or "{}")
     assert body == {"team_reviewers": ["atlas-review"]}
@@ -246,22 +333,12 @@ def test_a_request_already_gone_is_silence_and_a_real_failure_raises(tmp_path):
     a permission loss behind success-looking silence."""
     for status in (404, 422):
         transport = _Transport(status=status)
-        poster = ReviewPoster(
-            transport,
-            _Tokens(),
-            PostLedger(tmp_path / f"posted-{status}.json"),
-            lambda text: text,
-        )
-        poster.remove_requested_reviewer(REPO, 7, DECOY)
+        poster = _poster(tmp_path, transport)
+        assert poster.remove_requested_reviewer(EVENT, DECOY) is True
     transport = _Transport(status=403)
-    poster = ReviewPoster(
-        transport,
-        _Tokens(),
-        PostLedger(tmp_path / "posted-403.json"),
-        lambda text: text,
-    )
+    poster = _poster(tmp_path, transport)
     try:
-        poster.remove_requested_reviewer(REPO, 7, DECOY)
+        poster.remove_requested_reviewer(EVENT, DECOY)
     except PostAuthError:
         pass
     else:
@@ -289,8 +366,8 @@ def test_main_hands_the_serve_the_posters_cleanup(tmp_path, monkeypatch):
         def credential_secrets(self):
             return ()
 
-        def remove_requested_reviewer(self, repo, number, identity):
-            return None
+        def remove_requested_reviewer(self, event, identity):
+            return True
 
     monkeypatch.setattr(service_mod, "serve", serve_stub)
     monkeypatch.setattr(post_mod, "publisher_from_env", lambda *a, **k: _Poster())
@@ -315,3 +392,166 @@ def test_main_hands_the_serve_the_posters_cleanup(tmp_path, monkeypatch):
     cleaner = seen.get("request_cleaner")
     assert cleaner is not None
     assert cleaner.__name__ == "remove_requested_reviewer"
+
+
+def test_the_removal_fires_only_for_a_posted_head(tmp_path):
+    """The remover's own gate: a head whose review the poster has not
+    recorded as posted -- a duplicate re-request of a superseded or
+    failed head, a retry that never landed -- removes nothing and says
+    so, so the caller cannot un-pin a request nobody answered. Mutant:
+    the gate removed, which deletes a reviewer request for a head the
+    service never reviewed."""
+    transport = _Transport()
+    poster = _poster(tmp_path, transport, posted=False)
+    assert poster.remove_requested_reviewer(EVENT, DECOY) is False
+    assert [c for c in transport.calls if c[0] == "DELETE"] == []
+
+
+def test_a_duplicate_request_attaches_to_the_active_job(tmp_path):
+    """A native re-request of a head the queue already holds -- the
+    comment-triggered job that is queued for the same commit -- is a
+    duplicate delivery, and the identity it named rides to the active
+    job: that job's own post removes the pin. Mutant: the identity
+    dropped on the duplicate path, which leaves the pin on a head the
+    service is about to review anyway."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    telemetry = Telemetry(SystemClock())
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: True,
+        telemetry=telemetry,
+    )
+    config = ServiceConfig(
+        secret=SECRET,
+        allowlist=frozenset({REPO}),
+        state_dir=tmp_path,
+        host="127.0.0.1",
+        port=0,
+        app_slug=APP_SLUG,
+        request_logins=frozenset({DECOY}),
+    )
+    result = _deliver_native(config, board, worker=worker, telemetry=telemetry)
+    assert result.body == b"duplicate\n"
+    assert job.requested_reviewer == DECOY
+    records = [e for e in telemetry.events if e.step == "review request attached"]
+    assert len(records) == 1
+
+
+def test_a_re_request_of_a_settled_head_goes_to_the_cleaner(tmp_path):
+    """A native re-request of a head with no active job -- its review
+    already settled -- goes straight to the remover, which fires only
+    when the poster has the head's review recorded as posted. The
+    remover's own ledger gate decides; this test pins that the handler
+    hands the settled head to it instead of dropping the identity."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    assert board.settle(job, JobState.DONE)[0] is JobState.DONE
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    config = ServiceConfig(
+        secret=SECRET,
+        allowlist=frozenset({REPO}),
+        state_dir=tmp_path,
+        host="127.0.0.1",
+        port=0,
+        app_slug=APP_SLUG,
+        request_logins=frozenset({DECOY}),
+    )
+    result = _deliver_native(config, board, worker=worker, telemetry=telemetry)
+    assert result.body == b"duplicate\n"
+    assert seen == [(EVENT, DECOY)]
+    records = [e for e in telemetry.events if e.step == "review request removed"]
+    assert len(records) == 1
+
+
+def test_a_stale_re_request_leaves_the_request_alone(tmp_path):
+    """A native re-request of a superseded head is stale: a newer head
+    owns the pull request's review queue, and the pin is that head's
+    question -- the identity is deliberately not attached and the
+    remover is not called. The case is named in the decision record and
+    the runbook rather than plumbed."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    newer = PrEvent(REPO, 7, "c" * 40)
+    assert board.enqueue(newer, at=datetime.now(UTC) + timedelta(seconds=1)) is (
+        Enqueue.QUEUED
+    )
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    config = ServiceConfig(
+        secret=SECRET,
+        allowlist=frozenset({REPO}),
+        state_dir=tmp_path,
+        host="127.0.0.1",
+        port=0,
+        app_slug=APP_SLUG,
+        request_logins=frozenset({DECOY}),
+    )
+    result = _deliver_native(config, board, worker=worker, telemetry=telemetry)
+    assert result.body == b"stale\n"
+    assert seen == []
+
+
+def test_the_kept_heads_race_install_carries_the_identity(tmp_path):
+    """When the keep decision races a review that settled first, the
+    head is installed on the spot -- and the identity the native
+    request named rides into that install, so the post that serves the
+    head removes the pin. Mutant: the race branch installing without
+    the identity, which posts for the requested head and leaves the
+    request pinned."""
+    board = Board(tmp_path / "queue.json")
+    assert board.keep_head(EVENT, requested_reviewer=DECOY) is Enqueue.QUEUED
+    job = board.claim()
+    assert job is not None
+    assert job.requested_reviewer == DECOY
+
+
+def test_a_bad_requested_reviewer_record_names_itself(tmp_path):
+    """A queue file whose job carries a non-string pending-reviewer
+    field is refused with its own message, not the retry record's: the
+    operator reading the error should see which field is bad."""
+    path = tmp_path / "queue.json"
+    path.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "repo": REPO,
+                        "pr": 7,
+                        "sha": SHA,
+                        "state": "queued",
+                        "superseded": False,
+                        "attempts": 0,
+                        "retry_at": 0,
+                        "delta_from": "",
+                        "requested_reviewer": 42,
+                    }
+                ],
+                "seen": [],
+                "heads": [],
+                "pending": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(QueueError) as excinfo:
+        Board(path)
+    assert "requested-reviewer" in str(excinfo.value)

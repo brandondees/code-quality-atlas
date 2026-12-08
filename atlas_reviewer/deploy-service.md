@@ -121,7 +121,16 @@ already gone, any other failure is recorded on the telemetry only, and
 a refused or failed review removes nothing, so the pull request keeps
 showing the request was not served. Assignments are left alone:
 removing one needs an `issues: write` grant the posting token does not
-hold, and an assignment is not a pending state.
+hold, and an assignment is not a pending state. The identity survives
+the queue's other answers too: a native re-request of a head the queue
+already holds attaches the identity to the still-active job, whose own
+post removes the pin; a re-request of a settled head goes to the
+remover directly, which fires only when the poster has that head's
+review recorded as posted. Left deliberately unplumbed, each named: a
+stale re-request (a superseded head — a newer head owns the pull
+request's review queue), a head held as a pending follow-up by the
+keep policy (its follow-up posts without the identity), and a full
+queue (GitHub's redelivery re-runs the path).
 
 The OpenInference export settings ride the same non-secret route into
 the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with
