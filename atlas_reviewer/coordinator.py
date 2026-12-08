@@ -865,7 +865,7 @@ def review_lens(
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AgenticReview:
     """Review `event` with one lens. The limits are resolved before any
     model, runner or ledger work. Brandon's provisional defaults are
@@ -994,7 +994,7 @@ def review_lenses(
     history_source: Callable[[PrEvent], HistoryBundle | None] | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1263,7 +1263,7 @@ def _review_lenses(
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1900,7 +1900,7 @@ def _review_one(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -3877,7 +3877,7 @@ def _attempts(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     step = next_step(ledger.attempts(key), limits.retries)
     while isinstance(step, RunAttempt):

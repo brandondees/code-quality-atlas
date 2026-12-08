@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 
 import yaml
 
-from atlas_reviewer.domain import Conclusion, EvidenceItem, SourceKind
+from atlas_reviewer.domain import Conclusion, EvidenceItem, SourceKind, ToolInfo
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 
@@ -207,9 +207,11 @@ class GroundingCommand:
     unreproducible: bool = False
     scope: Scope = Scope.TREE
     # The display name the job's runs are listed under in the pull
-    # request's own CI evidence -- "<workflow name> / <job name>" -- the
-    # key the CI-backed result lookup matches against. Empty when the
-    # workflow's shape named neither (a job list the parser cannot walk).
+    # request's own CI evidence -- "<workflow name> / <job name>" -- half
+    # of the key the CI-backed result lookup matches against (the
+    # workflow's file path is the other half). The parser always names
+    # the job, by its `name:` key or its id; empty only on a hand-built
+    # command, which backs nothing.
     ci_job: str = ""
 
 
@@ -271,29 +273,69 @@ class GroundingOutcome:
     failure: str = ""
 
 
+def _workflow_path(tool: ToolInfo) -> str | None:
+    """The workflow file path a job's evidence carries -- the job's tool
+    detail is `<path>@<sha>` -- or None when this item's tool names no
+    path, where backing nothing is the fail-open reading: the lookup
+    finds no key and the command runs in the runner."""
+    if tool.name != "github-actions":
+        return None
+    if "@" not in tool.version:
+        return None
+    return tool.version.rsplit("@", 1)[0]
+
+
 def ci_backing(
     items: Iterable[EvidenceItem], head_sha: str
-) -> Mapping[str, Conclusion]:
+) -> Mapping[tuple[str, str], Conclusion]:
     """The pull request's own CI job conclusions at `head_sha`, keyed by
-    the display name the jobs are listed under (`"<workflow> / <job>"` --
-    the key the workflow parse records on each declared command). Only
-    jobs whose evidence sits at the head SHA are kept: a job at an
-    earlier commit is stale evidence, never a result for the head. The
-    caller passes the items the review's CI gather already collected --
-    nothing is fetched again."""
-    backing: dict[str, Conclusion] = {}
+    the workflow's file path and the display name the job's runs are
+    listed under -- the pair the workflow parse records on each declared
+    command (its `workflow` and its `ci_job`). The path in the key keeps
+    two workflows, or two jobs, sharing a display name from backing each
+    other's commands; the path comes from the job's own tool detail, and
+    an item whose tool names no path backs nothing. Only jobs whose
+    evidence sits at the head SHA are kept -- a job at an earlier commit
+    is stale evidence, never a result for the head -- and a key backs
+    only when EVERY job at the head under it concluded success: one red,
+    skipped, cancelled or still-running run under a shared name backs
+    nothing, rather than the first item's conclusion winning. The caller
+    passes the items the review's CI gather already collected -- nothing
+    is fetched again."""
+    seen: dict[tuple[str, str], list[Conclusion]] = {}
     for item in items:
         if item.head_sha != head_sha:
             continue
         if item.provenance.key.kind not in (SourceKind.JOB, SourceKind.WORKFLOW_LOG):
             continue
-        backing.setdefault(item.provenance.key.name, item.conclusion)
-    return backing
+        path = _workflow_path(item.tool)
+        if path is None:
+            continue
+        seen.setdefault((path, item.provenance.key.name), []).append(item.conclusion)
+    return {
+        key: Conclusion.SUCCESS
+        for key, conclusions in seen.items()
+        if all(conclusion is Conclusion.SUCCESS for conclusion in conclusions)
+    }
+
+
+def workflows_touched(changed: Iterable[str]) -> frozenset[str]:
+    """The pull request's changed paths that are CI workflow files: the
+    files whose edits can make the merge-base parse disagree with what
+    the head's workflows run -- a dropped step, a `continue-on-error`, an
+    `if:` skip, a `|| true` -- so a green head job can stand behind a
+    command nobody ran at the head. While any of these is in the diff,
+    the CI-backed result fails closed."""
+    return frozenset(
+        path
+        for path in changed
+        if path.startswith(_WORKFLOW_DIR) and path.endswith(_WORKFLOW_SUFFIXES)
+    )
 
 
 def ci_backed_results(
     commands: Sequence[GroundingCommand],
-    backing: Mapping[str, Conclusion],
+    backing: Mapping[tuple[str, str], Conclusion],
 ) -> tuple[dict[GroundingCommand, GroundingResult], tuple[GroundingCommand, ...]]:
     """The declared commands split into what the pull request's own CI
     already proved at the reviewed head and what still has to run in the
@@ -308,7 +350,9 @@ def ci_backed_results(
     backed: dict[GroundingCommand, GroundingResult] = {}
     remaining: list[GroundingCommand] = []
     for command in commands:
-        conclusion = backing.get(command.ci_job) if command.ci_job else None
+        conclusion = (
+            backing.get((command.workflow, command.ci_job)) if command.ci_job else None
+        )
         if conclusion is Conclusion.SUCCESS:
             backed[command] = GroundingResult(command, exit=0, via=command.ci_job)
         else:
@@ -958,8 +1002,9 @@ def _block_header(outcome: GroundingOutcome) -> list[str]:
         "The controller ran the reviewed repo's declared CI tooling before",
         "this lens started: the lint, type and test commands the repo's own",
         "GitHub workflows run (parsed from the merge-base tree's",
-        ".github/workflows run steps), each in this runner's disposable copy",
-        "of the head tree under the same sandbox every execution tool uses.",
+        ".github/workflows run steps), each unmarked one in this runner's",
+        "disposable copy of the head tree under the same sandbox every",
+        "execution tool uses.",
         "A hit is evidence for the lens that owns its family -- confirm,",
         "contextualize or dismiss it; a clean run clears nothing.",
         "",
@@ -970,7 +1015,7 @@ def _block_header(outcome: GroundingOutcome) -> list[str]:
                 "A command marked (in CI: ...) was not run again here: the",
                 "pull request's own CI ran it at the reviewed head SHA and",
                 "its job passed, so that run stands in the command's place;",
-                "the job's log is in the CI evidence block.",
+                "the job's record is in the CI evidence block.",
                 "",
             )
         )
@@ -1251,13 +1296,18 @@ def _exit_line(result: GroundingResult) -> str:
     """The command, its exit and its scope, no output tail: the family's
     hits go to the lenses that own it (skill step 3), and what another
     lens sees of the run is the fact it ran and how it ended. A CI-backed
-    result names the job whose run stands in for the command."""
+    result names the job whose run stands in for the command -- and says
+    the job passed, not an exit code the pass never read."""
     assert result.exit is not None
     state = "clean, " if result.exit == 0 else ""
-    where = f"; in CI: {result.via}" if result.via else ""
+    if result.via:
+        return (
+            f"- {result.command.command} -- the CI job passed "
+            f"(clean, {result.command.scope.value}; in CI: {result.via})"
+        )
     return (
         f"- {result.command.command} -- exit {result.exit} "
-        f"({state}{result.command.scope.value}{where})"
+        f"({state}{result.command.scope.value})"
     )
 
 

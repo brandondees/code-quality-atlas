@@ -5171,14 +5171,14 @@ def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
         with trace.review("example-org/example-app", 7, HEAD) as span:
             text = _grounding_evidence(
                 GroundingBridge(runs), job(), FakeClock(), share, 60,
-                {"ci / test": Conclusion.SUCCESS},
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
             )  # fmt: skip
             span.set("atlas.probe", "sentinel")
     finally:
         trace.shutdown()
     assert runs == [["ruff check --force-exclude -- calc.py"]]
     assert (
-        "- python3 -m pytest tests/ -q --cov=tooling -- exit 0 "
+        "- python3 -m pytest tests/ -q --cov=tooling -- the CI job passed "
         "(clean, ran over the tree; in CI: ci / test)" in text
     )
     assert "ruff check --force-exclude -- calc.py -- exit 1" in text
@@ -5234,10 +5234,81 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
         run_attempt(
             job(), Bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
             review_deadline=600, review_started=0,
-            ci_backing={"ci / lint gate": Conclusion.SUCCESS},
+            ci_backing={
+                (".github/workflows/ci.yml", "ci / lint gate"): Conclusion.SUCCESS
+            },
         )  # fmt: skip
     assert runs == []
     assert (
-        "- ruff check . -- exit 0 (clean, ran over the tree; in CI: ci / lint gate)"
+        "- ruff check . -- the CI job passed "
+        "(clean, ran over the tree; in CI: ci / lint gate)"
         in model.requests[0].messages[0].text
     )
+
+
+def test_an_edited_workflow_fails_the_ci_backing_closed():
+    """The plan parses the merge-base tree's workflows, and the backing
+    comes from the head's own runs: a pull request that edits its
+    workflows -- a dropped step, a `continue-on-error`, an `if:` skip, a
+    `|| true` -- can make a declared command look green at the head when
+    nobody ran it there. While a workflow file is in the diff, CI backs
+    nothing: every declared command runs in the runner, the block names
+    no CI stand-in, and the touched paths are named on the review span."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    the_job = replace(job(), changed=frozenset({"calc.py", ".github/workflows/ci.yml"}))
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [
+        ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
+    ]  # fmt: skip
+    assert "in CI:" not in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]

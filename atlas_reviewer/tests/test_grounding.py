@@ -1664,6 +1664,8 @@ def test_a_mixed_selections_non_owner_block_carries_no_degenerate_sentence():
 
 # ------------------------------------------------------------- CI-backed runs
 
+from datetime import datetime
+
 from atlas_reviewer.domain import (
     Conclusion,
     EvidenceItem,
@@ -1673,7 +1675,7 @@ from atlas_reviewer.domain import (
     ToolInfo,
 )
 from atlas_reviewer.redact import redact
-from atlas_reviewer.tests.helpers import HEAD
+from atlas_reviewer.tests.helpers import HEAD, NOW
 
 CI_BACKED_WORKFLOW = {
     ".github/workflows/ci.yml": (
@@ -1693,28 +1695,21 @@ CI_BACKED_WORKFLOW = {
 def _raw_item(
     name: str,
     *,
-    sha: str,
-    kind: SourceKind,
-    conclusion: Conclusion,
-    when: object,
+    sha: str = HEAD,
+    kind: SourceKind = SourceKind.JOB,
+    conclusion: Conclusion = Conclusion.SUCCESS,
+    when: datetime = NOW,
+    path: str | None = None,
 ) -> EvidenceItem:
+    detail = f"{path}@{HEAD[:12]}" if path is not None else "unreported"
     return EvidenceItem(
         head_sha=sha,
         provenance=Provenance(SourceKey(kind, name), f"{kind.value}:{name}"),
-        tool=ToolInfo("github-actions", "unreported"),
-        fetched_at=when,  # type: ignore[arg-type]
+        tool=ToolInfo("github-actions", detail),
+        fetched_at=when,
         conclusion=conclusion,
         detail=redact(""),
     )
-
-
-def test_the_plan_records_the_workflow_and_job_a_command_runs_in():
-    plan = grounding_plan(CI_BACKED_WORKFLOW)
-    by_command = {command.command: command for command in plan.commands}
-    assert by_command["python3 -m pytest tests/ -q"].ci_job == "ci / test"
-    # A job's own `name:` key is the display name GitHub lists the job
-    # under; a job with none is listed under its id.
-    assert by_command["ruff check ."].ci_job == "ci / lint gate"
 
 
 def test_a_workflow_without_a_name_is_listed_under_its_path():
@@ -1728,44 +1723,117 @@ def test_a_workflow_without_a_name_is_listed_under_its_path():
     )
 
 
-def test_the_ci_backing_holds_the_head_sha_jobs_by_display_name():
+def test_the_ci_backing_holds_the_head_sha_jobs_keyed_by_workflow_and_job():
     from atlas_reviewer.grounding import ci_backing
-    from atlas_reviewer.tests.helpers import NOW
 
     items = (
-        _raw_item(
-            "ci / test",
-            sha=HEAD,
-            kind=SourceKind.JOB,
-            conclusion=Conclusion.SUCCESS,
-            when=NOW,
-        ),
+        _raw_item("ci / test", path=".github/workflows/ci.yml"),
         _raw_item(
             "ci / test",
             sha="1" * 40,
-            kind=SourceKind.JOB,
             conclusion=Conclusion.FAILURE,
-            when=NOW,
+            path=".github/workflows/ci.yml",
         ),
         _raw_item(
             "ci / lint gate",
-            sha=HEAD,
-            kind=SourceKind.JOB,
             conclusion=Conclusion.FAILURE,
-            when=NOW,
+            path=".github/workflows/ci.yml",
         ),
     )
     backing = ci_backing(items, HEAD)
-    assert set(backing) == {"ci / test", "ci / lint gate"}
-    assert backing["ci / test"] is Conclusion.SUCCESS
-    assert backing["ci / lint gate"] is Conclusion.FAILURE
+    assert set(backing) == {(".github/workflows/ci.yml", "ci / test")}
+    assert backing[(".github/workflows/ci.yml", "ci / test")] is Conclusion.SUCCESS
+
+
+def test_a_key_with_mixed_conclusions_backs_nothing():
+    """A display key two head-SHA jobs share backs only when every one of
+    them concluded success -- one red or unfinished run under a shared
+    name backs nothing, rather than the first item's conclusion winning."""
+    from atlas_reviewer.grounding import ci_backing
+
+    items = (
+        _raw_item("ci / test", path=".github/workflows/ci.yml"),
+        _raw_item(
+            "ci / test",
+            conclusion=Conclusion.FAILURE,
+            path=".github/workflows/ci.yml",
+        ),
+    )
+    assert ci_backing(items, HEAD) == {}
+
+
+def test_a_shared_display_name_across_files_backs_only_its_own_path():
+    """The backing key carries the workflow's file path beside the display
+    name -- the job's own tool detail carries the path -- so two
+    workflows, or two jobs, sharing a `name:` cannot back each other's
+    commands."""
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        ci_backed_results,
+        ci_backing,
+    )
+
+    items = (
+        _raw_item("ci / test", path=".github/workflows/a.yml"),
+        _raw_item(
+            "ci / test",
+            conclusion=Conclusion.FAILURE,
+            path=".github/workflows/b.yml",
+        ),
+    )
+    backing = ci_backing(items, HEAD)
+    assert set(backing) == {(".github/workflows/a.yml", "ci / test")}
+    theirs = GroundingCommand(
+        "test", "python3 -m pytest tests/", "pytest", ".github/workflows/a.yml",
+        ci_job="ci / test",
+    )  # fmt: skip
+    other = GroundingCommand(
+        "test", "python3 -m pytest tests/", "pytest", ".github/workflows/b.yml",
+        ci_job="ci / test",
+    )  # fmt: skip
+    backed, remaining = ci_backed_results((theirs, other), backing)
+    assert theirs in backed and other in remaining
+
+
+def test_the_backing_reads_log_items_and_skips_unmatched_kinds():
+    """A job's log item carries its job's key and conclusion, so a job
+    whose listing was capped out can still back through its log; an item
+    of a kind that is not a job's -- a check run, an artifact -- backs
+    nothing."""
+    from atlas_reviewer.grounding import ci_backing
+
+    items = (
+        _raw_item(
+            "ci / test", kind=SourceKind.WORKFLOW_LOG, path=".github/workflows/ci.yml"
+        ),
+        _raw_item(
+            "ci / test", kind=SourceKind.CHECK_RUN, path=".github/workflows/ci.yml"
+        ),
+    )
+    backing = ci_backing(items, HEAD)
+    assert set(backing) == {(".github/workflows/ci.yml", "ci / test")}
+
+
+def test_workflows_touched_names_the_diff_s_workflow_files():
+    from atlas_reviewer.grounding import workflows_touched
+
+    touched = workflows_touched(
+        {
+            ".github/workflows/ci.yml",
+            ".github/workflows/other.yaml",
+            "calc.py",
+            ".github/workflows/notes.md",
+        }
+    )
+    assert touched == {".github/workflows/ci.yml", ".github/workflows/other.yaml"}
+    assert workflows_touched({"calc.py"}) == frozenset()
 
 
 def test_a_green_head_job_backs_its_command_without_a_run():
     from atlas_reviewer.grounding import ci_backed_results
 
     plan = grounding_plan(CI_BACKED_WORKFLOW)
-    backing = {"ci / test": Conclusion.SUCCESS}
+    backing = {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS}
     backed, remaining = ci_backed_results(plan.commands, backing)
     assert [command.command for command in remaining] == ["ruff check ."]
     (result,) = backed.values()
@@ -1780,7 +1848,10 @@ def test_a_red_or_unfinished_head_job_does_not_back_its_command():
 
     plan = grounding_plan(CI_BACKED_WORKFLOW)
     for conclusion in (Conclusion.FAILURE, Conclusion.PENDING, Conclusion.SKIPPED):
-        _backed, remaining = ci_backed_results(plan.commands, {"ci / test": conclusion})
+        _backed, remaining = ci_backed_results(
+            plan.commands,
+            {(".github/workflows/ci.yml", "ci / test"): conclusion},
+        )
         assert "python3 -m pytest tests/ -q" in [c.command for c in remaining]
 
 
@@ -1798,7 +1869,8 @@ def test_the_block_marks_a_ci_backed_result_and_says_why_it_did_not_rerun():
 
     plan = grounding_plan(CI_BACKED_WORKFLOW)
     backed, remaining = ci_backed_results(
-        plan.commands, {"ci / test": Conclusion.SUCCESS}
+        plan.commands,
+        {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
     )
     ran = (GroundingResult(remaining[0], exit=1, tail="F401 unused"),)
     results = [
@@ -1811,8 +1883,8 @@ def test_the_block_marks_a_ci_backed_result_and_says_why_it_did_not_rerun():
         nonce="f00dfeed",
     )
     assert (
-        "- python3 -m pytest tests/ -q -- exit 0 (clean, ran over the tree; "
-        "in CI: ci / test)" in text
+        "- python3 -m pytest tests/ -q -- the CI job passed "
+        "(clean, ran over the tree; in CI: ci / test)" in text
     )
     assert "was not run again here" in text
     assert "ruff check . -- exit 1" in text
@@ -1823,7 +1895,8 @@ def test_the_coverage_lines_render_a_ci_backed_command_honestly():
 
     plan = grounding_plan(CI_BACKED_WORKFLOW)
     backed, remaining = ci_backed_results(
-        plan.commands, {"ci / test": Conclusion.SUCCESS}
+        plan.commands,
+        {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
     )
     results = [
         *(backed[command] for command in plan.commands if command in backed),

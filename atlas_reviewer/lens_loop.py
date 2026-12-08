@@ -194,6 +194,7 @@ from atlas_reviewer.grounding import (
     grounding_evidence,
     merge_grounding_results,
     scoped_results,
+    workflows_touched,
 )
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
@@ -2669,7 +2670,7 @@ def _grounding_evidence(
     clock: Clock,
     shared: SharedGrounding | None = None,
     wait_s: float = 0.0,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
@@ -2691,6 +2692,27 @@ def _grounding_evidence(
         try:
             plan = bridge.grounding_plan()
             backing = ci_backing if ci_backing is not None else {}
+            # A late import: tracing imports this module's protocol types.
+            from atlas_reviewer.tracing import current_review
+
+            note = current_review()
+            touched = workflows_touched(job.changed)
+            if touched:
+                # The plan parses the merge-base tree's workflows, and the
+                # backing comes from the head's own runs: a pull request
+                # that edits its workflows -- a dropped step, a
+                # `continue-on-error`, an `if:` skip, a `|| true` -- can
+                # make a declared command look green at the head when
+                # nobody ran it there. Fail closed: while a workflow file
+                # is in the diff, CI backs nothing and every declared
+                # command runs in the runner; the touched paths are named
+                # on the span (trace-only, issue #926).
+                backing = {}
+                if note is not None:
+                    note.set(
+                        "atlas.grounding.workflows_edited",
+                        "; ".join(sorted(touched)),
+                    )
             backed, remaining = ci_backed_results(plan.commands, backing)
             executed = (
                 scoped_results(
@@ -2703,10 +2725,7 @@ def _grounding_evidence(
                 else ()
             )
             results = merge_grounding_results(plan.commands, backed, executed)
-            # A late import: tracing imports this module's protocol types.
-            from atlas_reviewer.tracing import current_review
-
-            _note_grounding_split(current_review(), backed, executed)
+            _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
             # did not expect is the pass's failure, not the lens's crash:
@@ -2830,7 +2849,7 @@ def run_attempt(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
-    ci_backing: Mapping[str, Conclusion] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AttemptOutcome:
     """Run one attempt to its end. `review_deadline` and `review_started`
     are on `clock.monotonic`; `attempt` is the attempt's number in its
