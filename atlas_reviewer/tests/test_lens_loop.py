@@ -5287,7 +5287,10 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
 
         def grounding(self, commands, *, clock, budget_s=None):
             self.runs.append([command.command for command in commands])
-            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+            return tuple(
+                GroundingResult(command, exit=1, tail="F401 unused")
+                for command in commands
+            )
 
         def sweep_plan(self, diff):
             return ()
@@ -5321,6 +5324,10 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
         ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
     ]  # fmt: skip
     assert "in CI:" not in text
+    # Both runner results reach the evidence block, each with its own
+    # exit line.
+    assert "- python3 -m pytest tests/ -q --cov=tooling -- exit 1" in text
+    assert "- ruff check --force-exclude -- calc.py -- exit 1" in text
     review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
     assert review_spans
     attributes = dict(review_spans[0].attributes or {})
@@ -5366,7 +5373,10 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
 
         def grounding(self, commands, *, clock, budget_s=None):
             self.runs.append([command.command for command in commands])
-            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+            return tuple(
+                GroundingResult(command, exit=1, tail="F401 unused")
+                for command in commands
+            )
 
         def sweep_plan(self, diff):
             return ()
@@ -5397,6 +5407,10 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
         ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
     ]  # fmt: skip
     assert "in CI:" not in text
+    # Both runner results reach the evidence block, each with its own
+    # exit line.
+    assert "- python3 -m pytest tests/ -q --cov=tooling -- exit 1" in text
+    assert "- ruff check --force-exclude -- calc.py -- exit 1" in text
     review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
     assert review_spans
     attributes = dict(review_spans[0].attributes or {})

@@ -129,7 +129,7 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.github_fixture import FixtureGitHub
-from atlas_reviewer.grounding import ci_backing
+from atlas_reviewer.grounding import grounding_backing
 from atlas_reviewer.harness import SkillBundleHarness, load_bundle
 from atlas_reviewer.history_source import (
     HISTORY_PHASE,
@@ -1390,7 +1390,12 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 # instead of rerunning a command CI's job already ran and
                 # passed; only the commands CI has no result for run in
                 # the runner, and the split is named on the review span.
-                ci_grounding = ci_backing(ci_collected.items, event.head_sha)
+                ci_grounding = grounding_backing(
+                    ci_collected.items,
+                    event.head_sha,
+                    listing_complete=not ci_collected.failures,
+                    block_present=ci is not None,
+                )
                 ci_bytes = len(ci.content.text.encode("utf-8")) if ci else 0
                 # The delta highlight block (D83) takes the room the
                 # conversation and CI blocks left, sized like the CI

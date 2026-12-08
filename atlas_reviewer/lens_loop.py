@@ -194,7 +194,7 @@ from atlas_reviewer.grounding import (
     grounding_evidence,
     merge_grounding_results,
     scoped_results,
-    workflows_touched,
+    workflows_touched_in_diff,
 )
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
@@ -2663,7 +2663,7 @@ def _note_grounding_split(
     if executed:
         note.set(
             "atlas.grounding.rerun",
-            "; ".join(result.command.command for result in executed),
+            "; ".join(result.command.command for result in executed if result.ran),
         )
 
 
@@ -2703,9 +2703,7 @@ def _grounding_evidence(
             # changed set: on a continuation round the job's `changed` is
             # the lens's narrowed assigned subset, and a narrowed scope
             # must not reopen a gate the review's own diff holds shut.
-            touched = workflows_touched(
-                f.path for f in split_files(job.diff)
-            )  # fmt: skip
+            touched = workflows_touched_in_diff(job.diff)
             if touched:
                 # The plan parses the merge-base tree's workflows, and the
                 # backing comes from the head's own runs: a pull request
