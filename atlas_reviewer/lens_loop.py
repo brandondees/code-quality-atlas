@@ -1159,9 +1159,11 @@ def lens_skill(lens: str, body: str, retry_of: AttemptOutcome | None = None) -> 
     """The lens-specific text a shared-prefix request carries after the
     prefix: the retry preamble, then the whole body between its markers.
     The shared instructions, the fence rule and the Finding contract live
-    in the prefix's system text instead (`shared_system`), so this text is
-    the only lens-specific part of the request and `check_delivery` still
-    reads the body here."""
+    in the prefix's system text instead (`shared_system`), and the first
+    turn's review-stable half rides behind the prefix's breakpoint (speed
+    item 4), so this text and the per-lens listing half are the only
+    lens-specific parts of the request and `check_delivery` still reads
+    the body here."""
     parts = []
     if retry_of is not None:
         parts.append(_retry_preamble(retry_of))
@@ -1181,22 +1183,31 @@ def shared_system(contract: str, *, nonce: str) -> str:
 @dataclass(frozen=True)
 class SharedPrefix:
     """The byte-identical block every lens request of one review starts
-    with (issue #696): the shared system text, and the whole diff of the
-    files the lens was given, fenced with the review's one nonce. The
-    adapter sends it first, marks its end with an explicit cache
-    breakpoint, and puts the lens skill and the turn-1 message after it,
-    so the first session writes the block and the rest read it at the
-    cache-read price."""
+    with (issue #696): the shared system text, the whole diff of the files
+    the lens was given, fenced with the review's one nonce, and the first
+    turn's review-stable context -- the subject line and the fenced
+    caller-context blocks -- which is byte-identical across the review's
+    lenses too and rides behind the same cache breakpoint (speed item 4).
+    The adapter sends the system text, then the diff and the context as
+    the first parts of the first user message with the breakpoint on the
+    last of them, then the lens skill and the per-lens first turn, so the
+    first session writes the block and the rest read it at the cache-read
+    price. Empty `context` -- a job built before the split -- keeps the
+    breakpoint on the diff part alone."""
 
     system: str
     diff: str
+    context: str = ""
 
     @property
     def bytes(self) -> int:
-        """The shared block's UTF-8 size, the number the prefix decision
+        """The diff block's UTF-8 size, the number the prefix decision
         compares against the model's token room. One token encodes at
         least one byte, so bytes are an upper bound on the block's tokens:
-        a block that fits by bytes fits by tokens."""
+        a block that fits by bytes fits by tokens. The shared context is
+        not measured here: its fit was decided by D67's arithmetic when
+        the context blocks were built, against the same room, and the
+        per-call token check stays the backstop for the whole payload."""
         return len(self.system.encode("utf-8")) + len(self.diff.encode("utf-8"))
 
 
@@ -1255,6 +1266,7 @@ def diff_prefix_for(
     prefix = SharedPrefix(
         shared_system(job.contract, nonce=job.nonce),
         fence(UntrustedBlock(DIFF_PREFIX_LABEL, RepoText(scope)), job.nonce),
+        job.shared_context,
     )
     size = prefix.bytes
     if size > budget:
@@ -1674,7 +1686,11 @@ class LensJob:
     the PR's changed paths at head; `sources` is what quotes are checked
     against. `diff` is the review's whole diff text; the shared prefix
     fences exactly the sections of the paths in `changed` (`diff_prefix_for`),
-    so the coverage it attests is the coverage it held."""
+    so the coverage it attests is the coverage it held. The first turn's
+    two halves (`shared_context`, `files_listing`) let the shared-prefix
+    path carry the review-stable half behind the cache breakpoint and the
+    per-lens half in the message (speed item 4); both empty keeps the
+    whole first turn in the message."""
 
     lens: str
     body: str
@@ -1693,11 +1709,34 @@ class LensJob:
     # harness-parity slice). Empty when no description reached this run,
     # which leaves such a finding unverified and unreported.
     pr_body: str = ""
+    # The first turn's review-stable half: the operator's subject line and
+    # the fenced caller-context blocks, byte-identical across the review's
+    # lenses, so the shared prefix carries it behind the cache breakpoint.
+    # Empty keeps the whole first turn in the message.
+    shared_context: str = ""
+    # The first turn's per-lens half: the fenced changed-files listing,
+    # narrowed to a continuation's scope. Empty only beside an empty
+    # `shared_context`.
+    files_listing: str = ""
     # The diagnostic tool-result sink (issue #713's harness-parity
     # slice): every execution and read result, as the model saw it
     # (rendered and capped), one JSON line. None logs nothing --
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
+
+    def __post_init__(self) -> None:
+        """The two halves stand or fall together: a shared context without
+        the listing would ride behind the breakpoint while the message
+        silently dropped the changed-files listing, and the reverse would
+        inline a listing with no review-stable half to sit beside (review
+        round 1 of #1068). The construction refuses the mismatch instead
+        of dropping bytes."""
+        if bool(self.shared_context) != bool(self.files_listing):
+            raise ValueError(
+                "a LensJob carries both first-turn halves or neither: one "
+                "without the other drops the changed-files listing or "
+                "inlines a context-less listing"
+            )
 
 
 @dataclass
@@ -2550,7 +2589,16 @@ def run_attempt(
     )
     attempt_start = clock.monotonic()
     lens_deadline = min(review_deadline, attempt_start + limits.lens_wall_s)
-    first_turn_text = job.first_turn + grounding_text + sweep_text
+    # On the shared-prefix path the first turn's review-stable half rides
+    # in the prefix, behind the cache breakpoint (speed item 4); the
+    # message carries the per-lens half. A job built before the split --
+    # no shared context -- keeps the whole first turn in the message.
+    rides_prefix = prefix is not None and bool(job.shared_context)
+    first_turn_text = (
+        (job.files_listing if rides_prefix else job.first_turn)
+        + grounding_text
+        + sweep_text
+    )
     messages: list[Message] = [UserText(first_turn_text)]
     tools = tool_schemas()
     reset_events()

@@ -25,7 +25,10 @@ Attribute names are the OpenInference semantic conventions
 ``tool.name``, ``tool.parameters``. ``atlas.*`` attributes are this
 service's own, including ``atlas.provider_endpoint``, ``atlas.cost_usd``,
 ``atlas.reservation_usd``, ``atlas.zdr_required``, and
-``atlas.cache_control``.
+``atlas.cache_control``. The lens span carries the lens's totals over its
+calls' reported cache counts -- ``atlas.cache_read_tokens`` and
+``atlas.cache_write_tokens`` -- so a query reads one lens's prompt-cache
+behavior from its own span (speed item 4).
 """
 
 from __future__ import annotations
@@ -102,6 +105,22 @@ _LIMITS = frozenset(
 Scrub = Callable[[str], str]
 ClockFn = Callable[[], float]
 _REVIEW: ContextVar[_Note | None] = ContextVar("atlas_review_span", default=None)
+_LENS_TOTALS: ContextVar[_LensTotals | None] = ContextVar(
+    "atlas_lens_cache_totals", default=None
+)
+
+
+@dataclass
+class _LensTotals:
+    """The lens span's running totals over its calls' reported cache
+    counts (speed item 4): accumulated by every completion span the lens
+    serves, set on the lens span when it closes. None is "never
+    reported": a call that reports a zero joins a zero, and the span
+    carries the zero, the way the completion spans distinguish a
+    reported zero from a count the response never named."""
+
+    reads: int | None = None
+    writes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -278,7 +297,7 @@ class ReviewTrace:
 
     @contextmanager
     def review(self, repo: str, pr: int, head_sha: str) -> Iterator[_Note]:
-        yield from self._span(
+        with self._span(
             "review",
             {
                 _KIND: "CHAIN",
@@ -291,11 +310,22 @@ class ReviewTrace:
                 "atlas.pr": pr,
                 "atlas.head_sha": head_sha,
             },
-        )
+        ) as note:
+            yield note
 
     @contextmanager
     def lens(self, name: str) -> Iterator[_Note]:
-        yield from self._span("lens", {_KIND: "AGENT", "agent.name": name})
+        with self._span("lens", {_KIND: "AGENT", "agent.name": name}) as note:
+            totals = _LensTotals()
+            token = _LENS_TOTALS.set(totals)
+            try:
+                yield note
+            finally:
+                _LENS_TOTALS.reset(token)
+                if totals.reads is not None:
+                    note.set("atlas.cache_read_tokens", totals.reads)
+                if totals.writes is not None:
+                    note.set("atlas.cache_write_tokens", totals.writes)
 
     def wrap_model(self, model: LensModel) -> LensModel:
         if self._tracer is None:
@@ -307,6 +337,7 @@ class ReviewTrace:
             return bridge
         return _TracedBridge(bridge, self)  # type: ignore[return-value]
 
+    @contextmanager
     def _span(
         self, name: str, attributes: Mapping[str, str | float]
     ) -> Iterator[_Note]:
@@ -472,6 +503,7 @@ class _TracedModel:
                     self._owner._clock() - start, caught, self._owner._bodies,
                     reservation, bound_note, nudge, retries, call_retries,
                 )  # fmt: skip
+                _join_cache_totals(facts)
                 if usage_sink() is not None and facts is not None:
                     # The span has read the facts; the eval run's usage
                     # sink takes them from its settle sites (call_facts'
@@ -480,6 +512,22 @@ class _TracedModel:
                     # cannot inherit them.
                     note_call(facts)
         return reply
+
+
+def _join_cache_totals(facts: Any) -> None:
+    """The served response's reported cache counts join the lens span's
+    totals, so a query reads one lens's cache reads and writes from its
+    own span instead of summing its completion spans (speed item 4). A
+    call with no facts -- a scripted model -- joins nothing, and a count
+    the response never named joins nothing even when the call priced:
+    None is "never reported", a reported zero is a zero."""
+    lens = _LENS_TOTALS.get()
+    if lens is None or facts is None:
+        return
+    if facts.cache_read_tokens is not None:
+        lens.reads = (lens.reads or 0) + facts.cache_read_tokens
+    if facts.cache_write_tokens is not None:
+        lens.writes = (lens.writes or 0) + facts.cache_write_tokens
 
 
 def _retry_attributes(

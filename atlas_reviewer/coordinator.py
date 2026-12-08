@@ -2011,17 +2011,26 @@ def _review_one(
     lens_trace = trace.with_scrub(scrub)
     turns: list[TurnRequest] = []
     traced_model = _CountedModel(lens_trace.wrap_model(model), turns)
+    # The first turn's two halves, so each rides where the shared-prefix
+    # path puts it: the review-stable context half behind the cache
+    # breakpoint, the per-lens listing half in the message (speed item 4).
+    # The join is `first_turn`'s own, so the paged path's text is what it
+    # always was.
+    shared_context = context_turn(event, context, fence_nonce)
+    files_listing = files_turn(diff, scope, ranks, fence_nonce)
     job = LensJob(
         lens,
         body,
         key.body_sha256,
         contract,
-        first_turn(event, diff, context, fence_nonce, only=scope, ranks=ranks),
+        first_turn_from(shared_context, files_listing),
         scope,
         read_sources(trees.head, diff, scope),
         fence_nonce,
         trees.head,
         diff,
+        shared_context=shared_context,
+        files_listing=files_listing,
         pr_body=pr_body,
         tool_log=tool_log,
     )
@@ -4181,6 +4190,13 @@ def _clipped(text: str, cap: int = 600) -> str:
     return text[: cap - 3] + "..."
 
 
+def first_turn_from(shared_context: str, files_listing: str) -> str:
+    """The first turn joined from its two halves. The one join both the
+    composer below and the job builder use, so the halves cannot drift
+    from the whole they compose (review round 1 of #1068)."""
+    return f"{shared_context}\n\n{files_listing}"
+
+
 def first_turn(
     event: PrEvent,
     diff: str,
@@ -4198,7 +4214,42 @@ def first_turn(
     config (S5, D81 Q6) read from the merge-base tree: when it carries a
     setting, the listing follows `rank_files` -- ordering only, never
     exclusion, every file still listed -- and the header says so instead
-    of claiming the risk order."""
+    of claiming the risk order. Composed from the two halves below, so
+    the shared-prefix path can carry the review-stable half behind the
+    cache breakpoint and the per-lens half in the message (speed item 4)."""
+    return first_turn_from(
+        context_turn(event, context, nonce), files_turn(diff, only, ranks, nonce)
+    )
+
+
+def context_turn(
+    event: PrEvent,
+    context: Sequence[UntrustedBlock],
+    nonce: str,
+) -> str:
+    """The first turn's review-stable half: the operator's subject line,
+    then the fenced caller-context blocks. No per-lens text is in it, so
+    it is byte-identical across the review's lenses and the shared-prefix
+    path carries it behind the cache breakpoint (speed item 4)."""
+    subject = f"{event.repo}#{event.pr_number} at {event.head_sha}"
+    return "\n\n".join(
+        (
+            f"Review target (from the operator): {subject}",
+            *(fence(b, nonce) for b in context),
+        )
+    )
+
+
+def files_turn(
+    diff: str,
+    only: frozenset[str] | None,
+    ranks: PathRanks | None,
+    nonce: str,
+) -> str:
+    """The first turn's per-lens half: the changed-files listing, fenced.
+    `only` narrows the list to a continuation's files, so a continuation's
+    half differs from the initial attempt's -- it stays outside the shared
+    prefix, in the first message after the lens skill."""
     files = list(by_risk(split_files(diff)))
     order = "highest risk first"
     if ranks is not None and ranks.applies:
@@ -4213,19 +4264,12 @@ def first_turn(
         for f in files
         for added, removed in (_counts(f.text),)
     )
-    blocks = (
-        *context,
+    return fence(
         UntrustedBlock(
             "changed-files",
             RepoText(f"{len(files)} changed file(s), {order}:\n{listing}"),
         ),
-    )
-    subject = f"{event.repo}#{event.pr_number} at {event.head_sha}"
-    return "\n\n".join(
-        (
-            f"Review target (from the operator): {subject}",
-            *(fence(b, nonce) for b in blocks),
-        )
+        nonce,
     )
 
 
