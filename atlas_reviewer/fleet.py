@@ -162,28 +162,42 @@ class ReviewFleet:
             self._prepared.dispose()
             self._prepared = None
 
-    def _prepare(self, **kw) -> PreparedSprite:
+    def _prepare(
+        self,
+        *,
+        trees: SourceTrees,
+        root: str,
+        unpack: UnpackLimits,
+        setup: SetupSpec | None,
+        python_candidates: Sequence[str] | None,
+        toolchain: ToolchainArchive | None,
+        toolchain_root: str,
+        history_bundle: bytes | None,
+        history_base: str,
+        deadline_s: float,
+        pytest_candidates: tuple[str, ...],
+    ) -> PreparedSprite:
         def body(run) -> str:
             staged = stage(
                 Session(run),
-                kw["trees"],
-                kw["root"],
-                kw["unpack"],
+                trees,
+                root,
+                unpack,
                 _probe_candidates(
-                    kw["python_candidates"], kw["toolchain"],
-                    kw["toolchain_root"], kw["pytest_candidates"],
+                    python_candidates, toolchain,
+                    toolchain_root, pytest_candidates,
                 ),
                 pytest_preferred=(
-                    toolchain_python(kw["toolchain_root"])
-                    if kw["toolchain"] is not None
+                    toolchain_python(toolchain_root)
+                    if toolchain is not None
                     else None
                 ),
-                history_bundle=kw["history_bundle"],
-                history_base=kw["history_base"],
+                history_bundle=history_bundle,
+                history_base=history_base,
             )  # fmt: skip
             self._staged = staged
             self.api.checkpoint(run.name, CHECKPOINT_ID, CHECKPOINT_BUDGET_S)
-            self.api.keep_awake(run.name, _lease_ms(kw["deadline_s"]))
+            self.api.keep_awake(run.name, _lease_ms(deadline_s))
             return f"staged and checkpointed ({CHECKPOINT_ID})"
 
         return prepare_sprite(
@@ -191,24 +205,29 @@ class ReviewFleet:
             self.ledger,
             body,
             name=self.base_name,
-            deadline_s=kw["deadline_s"],
+            deadline_s=deadline_s,
             clock=self.clock,
-            setup=kw["setup"],
-            python_candidates=kw["python_candidates"],
-            toolchain=kw["toolchain"],
-            toolchain_root=kw["toolchain_root"],
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
             unique_names=True,
         )
 
 
-def _probe_candidates(python_candidates, toolchain, toolchain_root, pytest_candidates):
+def _probe_candidates(
+    python_candidates: Sequence[str] | None,
+    toolchain: ToolchainArchive | None,
+    toolchain_root: str,
+    pytest_candidates: tuple[str, ...],
+) -> tuple[str, ...]:
     """The staging probe's candidates, composed the way every lens
     runner's own staging composes them, so the base's answers are the
     answers the forks inherit."""
     candidates = pytest_candidates if python_candidates is None else python_candidates
     if toolchain is not None:
         return (*candidates, toolchain_python(toolchain_root))
-    return candidates
+    return tuple(candidates)
 
 
 def _lease_ms(deadline_s: float) -> int:

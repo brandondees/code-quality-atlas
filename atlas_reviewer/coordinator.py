@@ -1537,7 +1537,6 @@ def _review_lenses(
             history_base=history.base_sha if history is not None else "",
             deadline_s=max(deadline - clock.monotonic(), 0.0),
         )  # fmt: skip
-    first_provisions = _FirstProvisions()
     runs: list[_LensRun] = []
     planned = tuple(lenses)
     decisions, prior_records, prior_note, decision_failure = _delta_prelude(

@@ -5675,6 +5675,8 @@ def test_the_mirror_uses_the_trace_views_scrub_not_the_bare_credentials(monkeypa
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     assert "[REDACTED:" in span.attributes["atlas.note"]
+
+
 def test_the_fleet_shares_the_runners_ledger_instance():
     """The fleet records its base in the review's own runner-ledger
     instance, not a second one on the same file: the ledger's lock is per
