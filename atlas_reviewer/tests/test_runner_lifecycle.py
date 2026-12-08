@@ -101,7 +101,7 @@ from atlas_reviewer.runner import (
     strip_start,
     sweep,
 )
-from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.source_archive import DEFAULT_ARCHIVE_BYTES, UnpackLimits
 from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, REFRESH_S
 from atlas_reviewer.telemetry import ERROR, Telemetry
 
@@ -2654,9 +2654,13 @@ def test_an_archive_that_would_unpack_past_a_cap_is_refused_before_any_sprite(
     assert (api.calls, ledger.pending()) == ([], ())
 
 
-def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exists():
+def test_an_archive_over_the_archive_cap_is_refused_before_any_sprite_exists():
+    """The cap is the limits object's own (`max_archive_bytes`), not the
+    exec request's stdin limit the old upload rode under: a default-capped
+    check refuses at 128 MiB, and the same check with a lowered limits
+    object refuses at that cap, naming it."""
     api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
-    too_big = b"x" * (10 * 1024 * 1024 + 1)
+    too_big = b"x" * (DEFAULT_ARCHIVE_BYTES + 1)
     telemetry = Telemetry(FakeClock())
     outcome = run_disposable(
         api, ledger, RunnerJob(too_big, TOOLS), name=NAME, deadline_s=60.0,
@@ -2665,7 +2669,8 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     assert outcome.report.status is RunnerStatus.FAILED
     assert outcome.report.cleanup is CleanupStatus.NOT_CREATED
     assert outcome.report.note == (
-        "source archive is 10485761 bytes, over the 10485760-byte "
+        f"source archive is {DEFAULT_ARCHIVE_BYTES + 1} bytes, over the "
+        f"{DEFAULT_ARCHIVE_BYTES}-byte "
         "upload limit; no runner was created"
     )
     assert outcome.results == ()
@@ -2673,6 +2678,26 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     assert ledger.pending() == ()
     events = [(e.phase, e.step, e.status) for e in telemetry.events]
     assert events == [("upload", "size check", "error")]
+
+
+def test_an_archive_over_a_configured_cap_is_refused_at_that_cap():
+    """The operator's `ATLAS_MAX_ARCHIVE_BYTES` rides the limits object
+    (`source_limits`), so the runner's own check refuses at the
+    configured cap, not only at the default: the raise is real end to
+    end, and a lowered one narrows the same way."""
+    api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
+    too_big = b"x" * 11
+    outcome = run_disposable(
+        api, ledger, RunnerJob(
+            too_big, TOOLS, unpack=UnpackLimits(max_archive_bytes=10)
+        ),
+        name=NAME, deadline_s=60.0, clock=FakeClock(),
+    )  # fmt: skip
+    assert outcome.report.note == (
+        "source archive is 11 bytes, over the 10-byte upload limit; "
+        "no runner was created"
+    )
+    assert api.calls == []
 
 
 def test_the_chunked_fallback_does_not_wait_for_a_stdin_eof():

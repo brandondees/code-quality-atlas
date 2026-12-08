@@ -36,8 +36,7 @@ from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
 from atlas_reviewer.redact import Redactor
-from atlas_reviewer.runner import MAX_TARBALL_BYTES
-from atlas_reviewer.source_archive import MAX_UNPACKED_BYTES
+from atlas_reviewer.source_archive import MAX_UNPACKED_BYTES, UnpackLimits
 from atlas_reviewer.telemetry import Telemetry
 
 from .helpers import (
@@ -839,8 +838,13 @@ def test_staging_that_does_not_report_every_commit_fails_the_run(tmp_path):
 
 
 def test_an_oversized_tree_is_refused_before_a_runner_exists(tmp_path):
-    big = SourceTrees(b"x" * (MAX_TARBALL_BYTES + 1), b"", OLD, HEAD)
-    report, sprites, telemetry = bridge_run(tmp_path, lambda b: "unreached", source=big)
+    big = SourceTrees(b"x" * 11, b"", OLD, HEAD)
+    report, sprites, telemetry = bridge_run(
+        tmp_path,
+        lambda b: "unreached",
+        source=big,
+        unpack=UnpackLimits(max_archive_bytes=10),
+    )
     assert (report.status, report.cleanup) == (
         RunnerStatus.FAILED,
         CleanupStatus.NOT_CREATED,
@@ -895,7 +899,13 @@ def test_a_compare_reply_without_a_full_merge_base_is_refused(reply):
 
 def test_fetched_sources_over_the_cap_are_refused():
     with pytest.raises(BoundaryError, match="upload cap"):
-        fetch_sources(FixtureGitHub(FIXTURE), "o/r", "main", HEAD, max_bytes=10)
+        fetch_sources(
+            FixtureGitHub(FIXTURE),
+            "o/r",
+            "main",
+            HEAD,
+            unpack=UnpackLimits(max_archive_bytes=10),
+        )
 
 
 def test_a_session_refuses_calls_past_its_call_limit_without_running_them(tmp_path):

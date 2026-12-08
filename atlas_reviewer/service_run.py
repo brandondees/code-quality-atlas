@@ -155,6 +155,10 @@ _CHILD_ALLOWED = frozenset(
         # environment update): a setting, not a credential; the child's
         # run_bridge applies it to `run_tests` and `mutate`.
         "ATLAS_TEST_TIMEOUT_S",
+        # The source tree's size limits (`source_limits`): the archive
+        # cap and the unpack caps, settings a deployment raises for
+        # larger repositories, not credentials.
+        "ATLAS_MAX_ARCHIVE_BYTES",
         # Which lenses the controller's mutant pre-pass runs for (D80's
         # 2026-11-26 sweep): a setting, not a credential; empty disables.
         "ATLAS_SWEEP_LENSES",

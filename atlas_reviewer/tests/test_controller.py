@@ -27,6 +27,7 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.providers import OfflineProvider
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import ToolSpec
+from atlas_reviewer.source_archive import UnpackLimits
 
 from .helpers import FIXTURE, HEAD, OLD, FakeClock, StubLibrary, fake_token
 
@@ -344,7 +345,7 @@ def test_missing_tarball_skips_the_runner_without_creating_one():
 
 def test_oversized_tarball_is_not_uploaded():
     s = Setup()
-    draft = s.run(max_tarball_bytes=10)
+    draft = s.run(unpack=UnpackLimits(max_archive_bytes=10))
     assert s.sprites.calls == []
     assert "over 10" in draft
 

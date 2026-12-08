@@ -97,7 +97,6 @@ from atlas_reviewer.committed_secrets import scan_diff
 from atlas_reviewer.controller import (
     DEFAULT_DIFF_CHARS_PER_CALL,
     MAX_MODEL_CALLS,
-    MAX_TARBALL_BYTES,
     Deps,
     ReviewConfig,
     run_review,
@@ -299,6 +298,7 @@ from atlas_reviewer.snapshot import (
     utc_z,
     write_snapshot,
 )
+from atlas_reviewer.source_limits import source_limits
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
 from atlas_reviewer.telemetry import (
@@ -841,7 +841,9 @@ def _permissions(include_issues: bool) -> dict[str, str]:
     return {**base, "issues": "read"} if include_issues else base
 
 
-def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
+def _review_config(
+    args: argparse.Namespace, env: Mapping[str, str], mode: str
+) -> ReviewConfig:
     try:
         return ReviewConfig(
             expected=parse_expected(args.expect),
@@ -852,6 +854,10 @@ def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
             diff_chars_per_call=args.diff_chars_per_call,
             first_frame_s=args.first_frame_seconds,
             depth=Depth(args.depth),
+            # The source archive's limits are the environment's, the same
+            # parse every other command reads, so a deployment's cap is
+            # one setting everywhere and not a per-command constant.
+            unpack=source_limits(env),
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
@@ -866,7 +872,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
     # lens entry point is what applies the variables.
     event_path = Path(args.event)
     event = load_event(event_path)
-    _review_config(args, "check")
+    _review_config(args, env, "check")
     _check_out_path(args.out)
     with _review_lock(args, env), ExitStack() as claims:
         telemetry = _telemetry(
@@ -888,7 +894,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             wiring = _live_wiring(
                 args, env, event, provider, telemetry, runner, run.credentials
             )
-        outcome = run_review(event, wiring.deps, _review_config(args, wiring.mode))
+        outcome = run_review(event, wiring.deps, _review_config(args, env, wiring.mode))
     written = _emit(outcome.draft, args.out, out, err)
     verdict = outcome.verdict
     # Stdout carries the draft unless it went to a file; the summary must
@@ -2224,14 +2230,20 @@ def _probe_review_sequence(
     on a real checkout, with no model call and no evidence gathering."""
     env, credentials = run.env, run.credentials
     tarball = _probe_source(args, env, telemetry, credentials)
-    if len(tarball) > MAX_TARBALL_BYTES:
-        raise UsageError(f"tarball is {len(tarball)} bytes, over {MAX_TARBALL_BYTES}")
+    try:
+        limits = source_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    if len(tarball) > limits.max_archive_bytes:
+        raise UsageError(
+            f"tarball is {len(tarball)} bytes, over {limits.max_archive_bytes}"
+        )
     clock: Clock = SystemClock()
     tools = DEFAULT_TOOLS if args.tools == "review" else (TRIVIAL_TOOL,)
     outcome = run_disposable(
         args.sprites_factory(env),
         FileLedger(_state_dir(args, env) / "runners.ledger"),
-        RunnerJob(tarball, tools, diagnose=True),
+        RunnerJob(tarball, tools, diagnose=True, unpack=limits),
         name=runner_name(clock),
         deadline_s=args.deadline_seconds,
         clock=clock,

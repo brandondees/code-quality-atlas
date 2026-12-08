@@ -134,14 +134,18 @@ from atlas_reviewer.ports import (
     TransportTimeoutError,
     context_target,
 )
-from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
+from atlas_reviewer.source_archive import (
+    DEFAULT_ARCHIVE_BYTES,
+    DEFAULT_UNPACK,
+    UnpackLimits,
+    measure,
+)
 from atlas_reviewer.sprite_hold import (
     REFRESH_S,
     SOCKET_PATH,
     ExecTaskClient,
     exec_task_name,
 )
-from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
 from atlas_reviewer.toolchain import (
@@ -152,13 +156,19 @@ from atlas_reviewer.toolchain import (
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
-# A review's tarball cap, refused before a runner is created. The upload
-# itself no longer needs one exec to carry the whole archive: it is
-# chunked (`UPLOAD_CHUNK_BYTES` per exec), because a live exec truncated
-# single bodies of about 67,000 to 400,000 bytes to about 68,200 (the
-# 2026-11-30 Stage 1 parity run's setup upload), while bodies under that
-# window and far above it arrived whole.
-MAX_TARBALL_BYTES = 9 * 1024 * 1024
+# A review's tarball cap, refused before a runner is created. It is an
+# explicit cap now, not the transport's: the source upload rides one
+# `PUT fs/write` request (issue #1033's digest gate), whose size the
+# exec request's 10 MiB stdin limit never bounded, and the chunked
+# exec-stdin fallback (`UPLOAD_CHUNK_BYTES` per exec) exists because a
+# live exec truncated single bodies of about 67,000 to 400,000 bytes to
+# about 68,200 (the 2026-11-30 Stage 1 parity run's setup upload), while
+# bodies under that window and far above it arrived whole. The default
+# covers the benchmark repositories' scale -- ragflow's compressed head
+# tarball is about 47 MB, refused under the old 9 MiB cap -- and the
+# operator raises or lowers it with `ATLAS_MAX_ARCHIVE_BYTES`
+# (`source_limits`).
+MAX_TARBALL_BYTES = DEFAULT_ARCHIVE_BYTES
 UPLOAD_CHUNK_BYTES = 64_000
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
@@ -498,13 +508,12 @@ class RunnerJob:
 
 def refused_archive(data: bytes, limits: UnpackLimits = DEFAULT_UNPACK) -> str | None:
     """Why a source archive may not go to a runner, or None: over the
-    upload cap (the chunked fallback's exec-stdin bound, which the fs/write
-    path shares so one limit holds either way), unreadable, or past an
+    archive cap (`limits.max_archive_bytes`), unreadable, or past an
     unpack cap (`source_archive.measure`)."""
-    if len(data) > EXEC_STDIN_MAX_BYTES:
+    if len(data) > limits.max_archive_bytes:
         return (
-            f"source archive is {len(data)} bytes, over the {EXEC_STDIN_MAX_BYTES}-byte "
-            "upload limit"
+            f"source archive is {len(data)} bytes, over the "
+            f"{limits.max_archive_bytes}-byte upload limit"
         )
     try:
         measure(data, limits)
@@ -1252,7 +1261,7 @@ def run_disposable(
     if refused is not None:
         note = f"{refused}; no runner was created"
         telemetry.record(
-            "upload", "size check", {"bytes": size, "limit": EXEC_STDIN_MAX_BYTES},
+            "upload", "size check", {"bytes": size, "limit": job.unpack.max_archive_bytes},
             status=ERROR, error=note,
         )  # fmt: skip
         return RunnerOutcome(
