@@ -72,7 +72,6 @@ from atlas_reviewer.bench_score import GATE_POLICY
 from atlas_reviewer.bench_score import report as bench_report
 from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
 from atlas_reviewer.bench_score import score_run as bench_score_run
-from atlas_reviewer.bench_verify import ScriptedVerifyModel
 from atlas_reviewer.bench_verify import verify_rows as bench_verify_rows
 from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
@@ -242,7 +241,7 @@ from atlas_reviewer.ports import (
     SpritesApi,
     context_target,
 )
-from atlas_reviewer.prompt import RepoText, UntrustedBlock
+from atlas_reviewer.prompt import Prompt, RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
 from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.reassess import REASSESS_TARGET_PREFIX, snapshot_digest
@@ -3603,6 +3602,32 @@ def _probe_verification(
     nonce = secrets.token_hex(NONCE_BYTES)
     report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
     return {**report, "model": model_name}
+
+
+class ScriptedVerifyModel:
+    """The probe's offline verify model: drops exactly the ids its
+    script names, whatever the merge turn asks. Nothing in
+    `bench_verify` constructs it -- it is the `bench-probe` offline
+    mode's own model, wired here; no network, no key."""
+
+    name = "scripted-verify"
+
+    def __init__(self, drops: Mapping[str, str]) -> None:
+        self.drops = dict(drops)
+        self.prompts: list[Prompt] = []
+
+    def complete(self, prompt: Prompt) -> str:
+        self.prompts.append(prompt)
+        dispositions = [
+            {"id": row_id, "action": "drop", "reason": reason}
+            for row_id, reason in self.drops.items()
+        ]
+        return json.dumps({"dispositions": dispositions})
+
+    def usage_lines(self) -> tuple[str, ...]:
+        return (
+            f"scripted verify: {len(self.prompts)} prompt(s) seen, no model calls, $0.00",
+        )
 
 
 def _verify_drops(path_text: str) -> dict[str, str]:
