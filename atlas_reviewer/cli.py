@@ -3426,6 +3426,11 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     if not (fixture / "event.json").is_file():
         raise UsageError(f"the fixture carries no event.json: {fixture}")
     _probe_leak_guard(fixture)
+    # The grounding inputs are checked before any review or judge work:
+    # on a live probe the refusal must fire before anything spends, so
+    # the paid review and the paid judge never run on a fixture whose
+    # verify step cannot ground.
+    _probe_grounding_inputs(fixture)
     run_file = Path(args.run_file)
     run_file.parent.mkdir(parents=True, exist_ok=True)
     # A run file a previous probe left behind is unlinked before the
@@ -3509,8 +3514,8 @@ def _probe_leak_guard(fixture: Path) -> None:
         )
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise UsageError(f"{manifest_path} is not JSON: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{manifest_path} is not readable JSON: {exc}") from exc
     if (
         not isinstance(manifest, dict)
         or manifest.get("cut_before_first_remark") is not True
@@ -3559,8 +3564,8 @@ def _script_mapping(path_text: str) -> dict[str, tuple[int, ...]]:
     file, not a raw parser error."""
     try:
         script = json.loads(Path(path_text).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise UsageError(f"{path_text} is not JSON: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
     if not isinstance(script, dict) or any(
         not isinstance(value, list) for value in script.values()
     ):
@@ -3587,39 +3592,17 @@ def _reference_number(value: object, path_text: str) -> int:
     )
 
 
-def _probe_verification(
-    args: argparse.Namespace, run: _Run, pr_rows: Sequence[BenchRow], fixture: Path
-) -> Mapping[str, Any]:
-    """The verify step over the golden comments, or the named reason it
-    did not run: offline without a --verify-script, there is no merge
-    call to make, and the report says so rather than scoring one. The
-    section records which verify model ran -- the scripted marker, or
-    the live model's id. The fixture's head tree and diff are the
-    grounding's inputs and are checked here: a missing one is refused
-    with the file named, never silently read as empty -- an empty tree
-    or diff would name every golden span ungrounded and every drop the
-    verify call's own."""
-    script = args.verify_script
-    if script is None and not args.allow_live_inference:
-        return {
-            "not_run": "no verify model: pass --verify-script for the offline "
-            "rehearsal, or --allow-live-inference for the live merge call",
-            "model": None,
-        }
-    if script is not None:
-        model: ModelProvider = ScriptedVerifyModel(_verify_drops(script))
-        model_name: str | None = ScriptedVerifyModel.name
-    else:
-        model_id = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
-        model = _bench_provider(run, model_id)
-        model_name = model_id
-    event = load_event(fixture / "event.json")
+def _probe_grounding_inputs(fixture: Path) -> None:
+    """The verify step's grounding inputs, checked before any review or
+    judge work: a missing one is refused with the file named, never
+    silently read as empty -- an empty tree or diff would name every
+    golden span ungrounded and every drop the verify call's own. The
+    check runs at the probe's front so a live probe's paid review and
+    paid judge never run on a fixture whose verify step cannot ground;
+    a missing ``pull.diff`` would also be named by the review itself,
+    but only after the review's own work."""
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
-    # The tree and the diff are the grounding's inputs, checked here:
-    # a missing one is refused with the file named, never silently read
-    # as empty -- an empty tree or diff would name every golden span
-    # ungrounded and every drop the verify call's own.
     if not head_tree.is_file():
         raise UsageError(
             f"the fixture carries no head tree ({head_tree}): the verify "
@@ -3632,6 +3615,35 @@ def _probe_verification(
             "step grounds a left-side golden's span on the diff's removed "
             "lines -- build the fixture with snapshot-build"
         )
+
+
+def _probe_verification(
+    args: argparse.Namespace, run: _Run, pr_rows: Sequence[BenchRow], fixture: Path
+) -> Mapping[str, Any]:
+    """The verify step over the golden comments, or the named reason it
+    did not run: offline without a --verify-script, there is no merge
+    call to make, and the report says so rather than scoring one. The
+    section records which verify model ran -- the scripted marker, or
+    the live model's id. The grounding inputs were checked at the
+    probe's front (`_probe_grounding_inputs`), before the review and the
+    judge; here they are read."""
+    script = args.verify_script
+    if script is None and not args.allow_live_inference:
+        return {
+            "not_run": "no verify model: pass --verify-script for the offline "
+            "rehearsal, or --allow-live-inference for the live merge call",
+            "model": None,
+        }
+    head_tree = fixture / "source.tar.gz"
+    pull_diff = fixture / "pull.diff"
+    if script is not None:
+        model: ModelProvider = ScriptedVerifyModel(_verify_drops(script))
+        model_name: str | None = ScriptedVerifyModel.name
+    else:
+        model_id = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
+        model = _bench_provider(run, model_id)
+        model_name = model_id
+    event = load_event(fixture / "event.json")
     diff = pull_diff.read_text(encoding="utf-8")
     sources = read_sources(
         head_tree.read_bytes(),
@@ -3675,8 +3687,8 @@ def _verify_drops(path_text: str) -> dict[str, str]:
     usage error naming the file."""
     try:
         script = json.loads(Path(path_text).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise UsageError(f"{path_text} is not JSON: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
     drops = script.get("drop", {}) if isinstance(script, dict) else None
     if not isinstance(drops, dict) or any(
         not isinstance(key, str) or not isinstance(value, str)

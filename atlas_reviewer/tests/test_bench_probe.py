@@ -421,11 +421,29 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
-    from atlas_reviewer.tests.helpers import FIXTURE
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
 
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
     _leak_cut(fixture)
+    # The grounding inputs are checked at the probe's front, for every
+    # probe -- the verify step not running does not excuse a fixture
+    # the grounding could not read. The head tree is the same one the
+    # end-to-end rehearsal carries, so the scripted review's own
+    # outcome is unchanged.
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
 
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
@@ -482,13 +500,18 @@ def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
         ({"cut_before_first_remark": False}, "was not cut before"),
         ({}, "was not cut before"),
         (None, "carries no snapshot manifest"),
-        ("{corrupted json", "is not JSON"),
+        ("{corrupted json", "is not readable JSON"),
+        # Not valid UTF-8 at all: the same named refusal, not a raw
+        # decoder error.
+        (b"\xff\xfe{\xff", "is not readable JSON"),
     )
     for index, (manifest, match) in enumerate(cases):
         fixture = tmp_path / f"fixture-{index}"
         shutil.copytree(FIXTURE, fixture)
         if manifest is None:
             (fixture / "snapshot.json").unlink(missing_ok=True)
+        elif isinstance(manifest, bytes):
+            (fixture / "snapshot.json").write_bytes(manifest)
         else:
             text = manifest if isinstance(manifest, str) else json.dumps(manifest)
             (fixture / "snapshot.json").write_text(text, encoding="utf-8")
@@ -694,6 +717,10 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
     _leak_cut(fixture)
     bad_judge = tmp_path / "bad-judge.json"
     bad_judge.write_text("{not json", encoding="utf-8")
+    # Not valid UTF-8 at all: the same named refusal, not a raw decoder
+    # error.
+    unreadable_judge = tmp_path / "unreadable-judge.json"
+    unreadable_judge.write_bytes(b"\xff\xfe{\xff")
     bad_verify = tmp_path / "bad-verify.json"
     bad_verify.write_text(json.dumps({"drop": ["not-a-mapping"]}), encoding="utf-8")
     common = [
@@ -726,7 +753,17 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
         [*common, "--judge-script", str(bad_judge)], env={}, out=out, err=err
     )
     assert code == cli.EXIT_USAGE, err.getvalue()
-    assert "is not JSON" in err.getvalue() and str(bad_judge) in err.getvalue()
+    assert "is not readable JSON" in err.getvalue() and str(bad_judge) in err.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*common, "--judge-script", str(unreadable_judge)], env={}, out=out, err=err
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "is not readable JSON" in err.getvalue()
+    assert (
+        "is not readable JSON" in err.getvalue()
+        and str(unreadable_judge) in err.getvalue()
+    )
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [*common, "--verify-script", str(bad_verify)], env={}, out=out, err=err
@@ -751,9 +788,9 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
 def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
     """The verify step grounds the golden spans on the fixture's head
     tree and diff: a fixture missing either is refused with the file
-    named, never silently read as an empty tree or diff -- which would
-    name every left-side golden ungrounded and every right-side golden
-    ungrounded with it."""
+    named at the probe's front -- before the review and the judge run,
+    so a live probe spends nothing -- never silently read as an empty
+    tree or diff, which would name every golden span ungrounded."""
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
@@ -786,26 +823,50 @@ def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
         "--verify-script",
         str(verify_script),
     ]
-    for missing, outcome in (
-        # A missing head tree is the probe's own refusal: the review
-        # tolerates its absence, the verify step's grounding does not.
-        ("source.tar.gz", ("no head tree", cli.EXIT_USAGE)),
-        # A missing pull.diff is refused by the review itself, before
-        # any verify work: either way the operator gets the file named
-        # and no report claims a score.
-        ("pull.diff", ("pull.diff not found", cli.EXIT_BOUNDARY)),
-    ):
+    for missing in ("source.tar.gz", "pull.diff"):
         fixture = tmp_path / f"fixture-{missing}"
         shutil.copytree(FIXTURE, fixture)
         _leak_cut(fixture)
+        # Each fixture carries the other input, so the case exercises
+        # exactly the one refusal it names.
+        if missing == "pull.diff":
+            (fixture / "source.tar.gz").write_bytes(b"placeholder tarball")
         (fixture / missing).unlink(missing_ok=True)
         out, err = io.StringIO(), io.StringIO()
         code = cli.main([*common, "--fixture", str(fixture)], env={}, out=out, err=err)
-        message, expected = outcome
-        assert code == expected, err.getvalue()
-        assert message in err.getvalue()
-        # Either way the refusal is named: no report claims a score.
+        # The probe's own refusal, before the review: the scripted
+        # review never ran, so no run file and no report exist.
+        assert code == cli.EXIT_USAGE, err.getvalue()
+        assert (
+            f"no {'head tree' if 'tar' in missing else 'pull.diff'}" in err.getvalue()
+        )
+        assert not (tmp_path / "probe" / "run.json").exists()
         assert not (tmp_path / "probe" / "report.json").exists()
+
+    # The double fault's precedence: a missing tree is refused before
+    # the verify script's own malformed JSON is ever read.
+    fixture = tmp_path / "fixture-double"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").unlink(missing_ok=True)
+    bad_verify = tmp_path / "bad-verify.json"
+    bad_verify.write_text("{not json", encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            *common,
+            "--fixture",
+            str(fixture),
+            "--verify-script",
+            str(bad_verify),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "no head tree" in err.getvalue()
+    assert "is not readable JSON" not in err.getvalue()
 
 
 def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):
