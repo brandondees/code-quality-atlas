@@ -1653,6 +1653,82 @@ PRs #602–#637 and has no candidates, so the gate fails closed. Exit 2
 is a fixture that does not parse, including one that is not UTF-8 or
 cannot be read.
 
+## Score against an external benchmark (issue #886)
+
+`eval-bench` scores a directory of recorded runs against an external
+benchmark's golden comments and prints an informational report: there is
+no gate field to pass or fail, and nothing downstream reads the report
+as one. The score is span-graded -- the parity gate's own rule
+(`parity_key.span_contains`): a finding counts against a golden comment
+only when it is verified, line-numbered, and its span sits inside the
+golden comment's span, never marker-word grepping. On a mixed set
+(correct and incorrect comments) it reads precision from the
+correct/incorrect attribution; on a positive-only set it reads recall.
+A finding the golden set cannot grade is named unattributed, never
+judged. Every row the scorer leaves out is named with the reason -- the
+scored slice's scope (Python first), a left-side span, no line span --
+and the per-review cost readout (dollars, tokens, wall time) comes from
+the run file's own recorded usage. Exit 2 is a run or row file that does
+not parse; every report exits 0.
+
+`bench-fetch` fetches one dataset version into a scratch directory at a
+pinned revision, the dataset's license and card kept alongside. The
+dataset is never vendored. `snapshot-build --cut-before-first-remark`
+builds a benchmark pull request's fixture cut before the first review
+remark -- the graded comments are the answers, and the reviewed model
+must never read them. The flag is recorded in the fixture's manifest,
+and `bench-probe` refuses a fixture that does not carry it, fail closed.
+Two channels the flag does not filter: the PR's own body and the
+commits' messages -- check those by hand when the conversation could
+carry the answers. An explicit `--cutoff` still applies as a floor: the
+build takes the earlier of the two instants, and refuses when no dated
+review remark was fetched, because the flag's guarantee cannot be
+established on such a fixture.
+
+`bench-probe` runs one benchmark pull request end to end -- the review
+(the product's own `eval-run` over the fixture), the span-graded score,
+the benchmark's own published metric, and the verify step -- and writes
+one report. It refuses a fixture whose manifest does not record the
+leak cut, and unlinks a stale run file before the review so a failed
+review cannot leave an old run standing to be scored as this one's.
+The published metric (file-level semantic coverage:
+grouping by path, one judge call per generated comment, greedy
+deduplication, the three rates) is computed with the benchmark's own
+judge prompt behind a judge port: a scripted judge offline, the live
+judge from the operator's machine with its own key, never recomputed
+with a different judge. Both model-backed sections name the model that
+ran -- the vendor section its judge model, the verification section its
+verify model -- and both are always present, carrying a `not_run`
+reason when nothing ran, so an uncomputed number is never read as a
+zero. The verify step feeds the golden comments
+through the quote check and the merge/verify call as if lenses had
+reported them, and scores what survives against the labels; a refused
+verify reply fails closed and is named in the report.
+`--judge-script` and `--judge-model` are two judges, and
+`--verify-script` and `--verify-model` two verify models: each pair is
+mutually exclusive.
+
+```sh
+python -m atlas_reviewer bench-fetch --version v1 --dest /tmp/aacr-scratch
+python -m atlas_reviewer snapshot-build --repo OWNER/NAME --pr N \
+  --head-sha SHA --base-sha SHA --branch BRANCH \
+  --cut-before-first-remark --out /tmp/aacr-fixture
+python -m atlas_reviewer eval-bench --runs /tmp/runs --rows /tmp/aacr-scratch
+python -m atlas_reviewer bench-probe --rows /tmp/aacr-scratch --pr N \
+  --fixture /tmp/aacr-fixture --out draft.md --run-file run.json \
+  --report report.json --judge-script judge.json --verify-script verify.json
+```
+
+The offline rehearsal drives the scripted judge (`--judge-script`, a
+JSON object mapping a generated comment's text to the reference numbers
+it covers) and the scripted verify (`--verify-script`, a JSON object
+`{"drop": {row_id: reason}}`). The live run is the operator's:
+`--allow-live-inference --judge-model MODEL` runs the vendor's judge and
+the verify step's merge call against the operator's own key, spending
+real money. The checked-in fixture slice under `fixtures/aacr/` carries
+its own license and attribution notes; the repository snapshots dataset
+is licensed separately and is never checked in.
+
 ## OpenTelemetry
 
 Agentic reviews emit OpenInference spans when `ATLAS_OTEL_ENDPOINT` is

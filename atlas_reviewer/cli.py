@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Operator entry point: `python -m atlas_reviewer {review,agentic-review,sweep,eval,eval-parity,probe-runner}`.
+"""Operator entry point: `python -m atlas_reviewer
+{review,agentic-review,sweep,eval,eval-parity,eval-bench,bench-fetch,bench-probe,probe-runner}`.
 
 `review --dry-run` needs no credentials and no network: GitHub is a fixture
 directory, the runner is the in-memory fake, the provider is offline.
@@ -38,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Any, TextIO, cast
 
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
@@ -48,13 +49,30 @@ from atlas_reviewer.bench_fetch import (
     VERSIONS as AACR_VERSIONS,
 )
 from atlas_reviewer.bench_fetch import (
+    fetch_dataset as bench_fetch_dataset,
+)
+from atlas_reviewer.bench_fetch import (
     supplied_revision as bench_supplied_revision,
 )
-from atlas_reviewer.bench_key import BenchRow
-from atlas_reviewer.bench_key import load_rows as bench_load_rows
+from atlas_reviewer.bench_judge import (
+    OpenRouterJudge,
+    ScriptedJudge,
+)
+from atlas_reviewer.bench_judge import (
+    vendor_metric as bench_vendor_metric,
+)
+from atlas_reviewer.bench_key import (
+    BenchRow,
+    before_first_remark,
+)
+from atlas_reviewer.bench_key import (
+    load_rows as bench_load_rows,
+)
+from atlas_reviewer.bench_score import GATE_POLICY
 from atlas_reviewer.bench_score import report as bench_report
 from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
 from atlas_reviewer.bench_score import score_run as bench_score_run
+from atlas_reviewer.bench_verify import verify_rows as bench_verify_rows
 from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
     SourceTrees,
@@ -191,10 +209,18 @@ from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     KEY_LIMIT_MAX_USD,
+    MODEL_ID,
     OpenRouterProvider,
     model_route,
 )
-from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs, score_parity
+from atlas_reviewer.parity_key import (
+    KEY_DIR,
+    ParityRun,
+    load_key,
+    load_run,
+    load_runs,
+    score_parity,
+)
 from atlas_reviewer.picker import (
     Depth,
     LensPreferences,
@@ -215,8 +241,9 @@ from atlas_reviewer.ports import (
     SpritesApi,
     context_target,
 )
-from atlas_reviewer.prompt import RepoText, UntrustedBlock
+from atlas_reviewer.prompt import Prompt, RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
+from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.reassess import REASSESS_TARGET_PREFIX, snapshot_digest
 from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
 from atlas_reviewer.repo_config import (
@@ -249,6 +276,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     probe_concurrently,
     probe_runner,
+    refused_archive,
     run_disposable,
     run_session,
     runner_name,
@@ -268,6 +296,7 @@ from atlas_reviewer.snapshot import (
     git_ensure_commit,
     resolve_commits,
     select_before,
+    utc_z,
     write_snapshot,
 )
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
@@ -2817,6 +2846,94 @@ def build_parser() -> argparse.ArgumentParser:
         help="score one dataset version only (default: every version the rows carry)",
     )
     bench.set_defaults(handler=_cmd_eval_bench)
+    fetch = sub.add_parser(
+        "bench-fetch",
+        help="fetch one AACR-Bench version into a scratch directory, "
+        "license and card kept alongside (the command's one network use)",
+    )
+    fetch.add_argument(
+        "--version",
+        required=True,
+        help="the dataset version to fetch (v1 mixed, v2 positive-only)",
+    )
+    fetch.add_argument(
+        "--dest",
+        required=True,
+        help="the scratch directory to fetch into; it must not already "
+        "hold the version's file",
+    )
+    fetch.set_defaults(handler=_cmd_bench_fetch)
+    probe = sub.add_parser(
+        "bench-probe",
+        help="one benchmark pull request end to end -- the review, the "
+        "span-graded score, the vendor's judge, the verify step -- one "
+        "informational report",
+    )
+    probe.add_argument(
+        "--rows", required=True, help="the fetched dataset's row directory"
+    )
+    probe.add_argument(
+        "--pr",
+        type=int,
+        required=True,
+        help="the benchmark pull request to probe (its rows must be in --rows)",
+    )
+    probe.add_argument(
+        "--fixture",
+        required=True,
+        help="the PR's snapshot fixture, built by snapshot-build with "
+        "--cut-before-first-remark so the golden comments never reach the review",
+    )
+    probe.add_argument("--out", required=True, help="the draft's path")
+    probe.add_argument("--run-file", required=True, help="the review's run file")
+    probe.add_argument("--report", required=True, help="the probe's report JSON")
+    probe.add_argument("--state-dir", help="pass-through to the review run")
+    probe.add_argument("--lenses", help="pass-through: the review's lens selection")
+    probe.add_argument("--depth", help="pass-through: the review's depth mode")
+    probe.add_argument(
+        "--pool-size",
+        dest="pool_size",
+        help="pass-through: the review's lens pool size",
+    )
+    probe.add_argument(
+        "--lens-script",
+        help="pass-through: the scripted lens replies that drive the offline review",
+    )
+    probe.add_argument("--model", help="pass-through: the review's model")
+    probe.add_argument(
+        "--repetition",
+        type=int,
+        default=1,
+        help="the run file's repetition field",
+    )
+    probe.add_argument(
+        "--allow-live-inference",
+        action="store_true",
+        help="the operator's live run: the review, the judge and the verify "
+        "step spend real money against the operator's own key",
+    )
+    probe.add_argument(
+        "--judge-script",
+        help="the scripted judge's script for the offline rehearsal: a JSON "
+        "object mapping a generated comment's text to the reference numbers "
+        "it covers",
+    )
+    probe.add_argument(
+        "--judge-model",
+        help="the live judge's model, run with the benchmark's own judge "
+        "prompt; needs --allow-live-inference",
+    )
+    probe.add_argument(
+        "--verify-script",
+        help="the scripted verify replies for the offline rehearsal: a JSON "
+        'object {"drop": {row_id: reason}}',
+    )
+    probe.add_argument(
+        "--verify-model",
+        help="the live verify step's model (default: ATLAS_MODEL or the "
+        "review's default); needs --allow-live-inference",
+    )
+    probe.set_defaults(handler=_cmd_bench_probe)
     probe = sub.add_parser(
         "probe-runner",
         help=(
@@ -2921,6 +3038,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--cutoff",
         help="keep remarks posted strictly before this ISO-8601 instant "
         "(default: the anchor commit's committer date)",
+    )
+    snap.add_argument(
+        "--cut-before-first-remark",
+        action="store_true",
+        help="cut the fixture at or before the first review remark instead of "
+        "the anchor push -- a benchmark pull request's graded comments are the "
+        "answers, and the reviewed model must never read them; the flag is "
+        "recorded in the fixture's manifest and bench-probe refuses a fixture "
+        "without it. Not covered by the flag: the PR's own body and the "
+        "commits' messages -- check those when the conversation could carry "
+        "the answers",
     )
     snap.add_argument(
         "--body-file",
@@ -3249,6 +3377,432 @@ def _row_versions(rows: Sequence[BenchRow]) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def _cmd_bench_fetch(args: argparse.Namespace, run: _Run) -> int:
+    """Fetch one dataset version into a scratch directory: the annotation
+    file, the license and the card kept alongside, the download parsed
+    once. The command's one network use; the reviewer's tests and the
+    scoring runs stay offline afterward. The scratch directory is the
+    report's provenance -- the pinned revision is what was fetched."""
+    try:
+        path = bench_fetch_dataset(args.version, Path(args.dest))
+    except EvalFormatError as exc:
+        raise UsageError(str(exc)) from exc
+    run.out.write(f"fetched {args.version} to {path}\n")
+    return EXIT_OK
+
+
+def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
+    """One benchmark pull request end to end, one informational report.
+
+    The review runs over the PR's snapshot fixture (the product's own
+    `eval-run`, offline scripted or live with --allow-live-inference and
+    the operator's key), the span-graded score reads the review's run
+    file, the vendor's published metric runs through its own judge --
+    the scripted one offline, the live one from the operator's machine
+    with its own key -- and the verify step feeds the golden comments
+    through the quote check and the merge call. The fixture must be one
+    the leak guard recorded: a fixture whose manifest does not carry
+    `cut_before_first_remark` is refused, fail closed, because a fixture
+    built at the anchor push holds the graded comments -- the answers.
+    External benchmark results never gate a merge, so the command exits
+    with the review's own code, never with a score."""
+    if args.judge_script and args.judge_model:
+        raise UsageError("--judge-script and --judge-model are two judges: name one")
+    if args.verify_script and args.verify_model:
+        raise UsageError(
+            "--verify-script and --verify-model are two verify models: name one"
+        )
+    if args.judge_model and not args.allow_live_inference:
+        raise UsageError(
+            "--judge-model needs --allow-live-inference: the judge "
+            "spends real money, and that is the operator's call"
+        )
+    if args.verify_model and not args.allow_live_inference:
+        raise UsageError("--verify-model needs --allow-live-inference")
+    rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    pr_rows = [row for row in rows if row.pr == args.pr]
+    if not pr_rows:
+        raise UsageError(f"the rows carry no rows for pull request {args.pr}")
+    fixture = Path(args.fixture)
+    if not (fixture / "event.json").is_file():
+        raise UsageError(f"the fixture carries no event.json: {fixture}")
+    _probe_leak_guard(fixture)
+    # The grounding inputs are checked before any review or judge work:
+    # on a live probe the refusal must fire before anything spends, so
+    # the paid review and the paid judge never run on a fixture whose
+    # verify step cannot ground. The archive is opened and checked here
+    # too -- a corrupt tree is refused with the file named, before the
+    # review reads it.
+    _probe_grounding_inputs(fixture)
+    # The live providers are built and preflighted here as well: a
+    # missing key or env refuses before the review spends.
+    judge_provider = (
+        _bench_provider(
+            run, args.judge_model, getattr(args, "openrouter_factory", None)
+        )
+        if args.judge_model
+        else None
+    )
+    verify_provider = (
+        _bench_provider(
+            run,
+            args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID,
+            getattr(args, "openrouter_factory", None),
+        )
+        if args.allow_live_inference and args.verify_script is None
+        else None
+    )
+    # The operator's script files are parsed here too, at the same front
+    # pass: everything that can refuse refuses before any spend, so a
+    # malformed script never costs the review or the judge.
+    judge_script = (
+        _script_mapping(args.judge_script) if args.judge_script is not None else None
+    )
+    verify_drops = (
+        _verify_drops(args.verify_script) if args.verify_script is not None else None
+    )
+    run_file = Path(args.run_file)
+    run_file.parent.mkdir(parents=True, exist_ok=True)
+    # A run file a previous probe left behind is unlinked before the
+    # review, so a review that fails before writing its own cannot leave
+    # the stale one standing to be scored as this run's.
+    run_file.unlink(missing_ok=True)
+    code = _probe_review(args, run, fixture)
+    if not run_file.is_file():
+        run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
+        return code
+    recorded = load_run(run_file)
+    benchmarks = []
+    for version in _row_versions(pr_rows):
+        version_rows = [row for row in pr_rows if row.version == version]
+        scored = bench_score_run(bench_run_from_parity(recorded), version_rows, version)
+        vendor = _probe_vendor(
+            args, run, recorded, version_rows, judge_script, judge_provider
+        )
+        benchmarks.append(
+            bench_report(
+                [scored],
+                dataset_version=version,
+                dataset_revision=bench_supplied_revision(Path(args.rows)),
+                vendor=vendor,
+            )
+        )
+    payload = {
+        "informational": True,
+        "gate_policy": GATE_POLICY,
+        "pr": args.pr,
+        "run_file": str(run_file),
+        "benchmarks": benchmarks,
+        "verification": _probe_verification(
+            args, run, pr_rows, fixture, verify_drops, verify_provider
+        ),
+    }
+    Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    run.out.write(f"probe report written to {args.report}\n")
+    return code
+
+
+def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
+    """The probe's review, as the product's own `eval-run` runs it: the
+    same command, the same flags, so the probe's review is not a
+    parallel review path."""
+    argv = [
+        # --state-dir is a top-level option: it goes before the
+        # subcommand's name, as the usage line reads.
+        "--state-dir",
+        args.state_dir or str(Path(args.run_file).parent / "state"),
+        "eval-run",
+        "--fixture",
+        str(fixture),
+        "--out",
+        args.out,
+        "--run-file",
+        args.run_file,
+        "--repetition",
+        str(args.repetition),
+    ]
+    for flag, value in (
+        ("--lenses", args.lenses),
+        ("--depth", args.depth),
+        ("--pool-size", args.pool_size),
+        ("--lens-script", args.lens_script),
+        ("--model", args.model),
+    ):
+        if value:
+            argv.extend((flag, value))
+    if args.allow_live_inference:
+        argv.append("--allow-live-inference")
+    # The probe's own provider seam threads through: a test's injected
+    # factory builds the review's provider too, so the front preflight
+    # and the review exercise the same provider.
+    return main(
+        argv,
+        env=run.env,
+        out=run.out,
+        err=run.err,
+        openrouter_factory=getattr(args, "openrouter_factory", None),
+    )
+
+
+def _probe_leak_guard(fixture: Path) -> None:
+    """The fixture must be one the leak guard recorded. A manifest
+    without the flag, or a fixture without a manifest, is refused fail
+    closed: the flag's record is what says the graded comments -- the
+    answers -- were cut out of the fixture the review reads."""
+    manifest_path = fixture / "snapshot.json"
+    if not manifest_path.is_file():
+        raise UsageError(
+            f"the fixture carries no snapshot manifest: {fixture}; build it "
+            "with snapshot-build --cut-before-first-remark"
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{manifest_path} is not readable JSON: {exc}") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("cut_before_first_remark") is not True
+    ):
+        raise UsageError(
+            "the fixture was not cut before the first review remark "
+            f"({fixture}): its manifest does not record "
+            "cut_before_first_remark, and a fixture built at the anchor "
+            "push carries the graded comments the reviewed model must "
+            "never read -- rebuild it with snapshot-build "
+            "--cut-before-first-remark"
+        )
+
+
+def _probe_vendor(
+    args: argparse.Namespace,
+    run: _Run,
+    recorded: ParityRun,
+    version_rows: Sequence[BenchRow],
+    judge_script: Mapping[str, tuple[int, ...]] | None,
+    judge_provider: OpenRouterProvider | None,
+) -> Mapping[str, Any]:
+    """The vendor metric's section. The section is always present: when
+    no judge is configured it carries `not_run` naming what to pass,
+    because an absent section reads as a zero, not as an uncomputed
+    number. The judge model rides in the metric's own section -- the
+    metric records it off the judge object -- so this wrapper only
+    chooses the judge. ``judge_script`` is the script the probe's front
+    pass already parsed and validated."""
+    if judge_script is not None:
+        judge = ScriptedJudge(judge_script)
+        return bench_vendor_metric(version_rows, recorded.findings, judge)
+    if args.judge_model:
+        assert judge_provider is not None, (
+            "the front pass preflighted the judge provider"
+        )
+        return bench_vendor_metric(
+            version_rows,
+            recorded.findings,
+            OpenRouterJudge(args.judge_model, judge_provider),
+        )
+    return {
+        "not_run": "no judge configured: pass --judge-script for the offline "
+        "rehearsal, or --allow-live-inference with --judge-model for the "
+        "live judge"
+    }
+
+
+def _script_mapping(path_text: str) -> dict[str, tuple[int, ...]]:
+    """The scripted judge's script file: a JSON object mapping a
+    generated comment's text to the reference numbers it covers. A file
+    that is not JSON, or not that object, is a usage error naming the
+    file, not a raw parser error."""
+    try:
+        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
+    if not isinstance(script, dict) or any(
+        not isinstance(value, list) for value in script.values()
+    ):
+        raise UsageError(
+            f"{path_text} must be a JSON object mapping a generated "
+            "comment's text to a list of reference numbers"
+        )
+    return {
+        note: tuple(_reference_number(number, path_text) for number in matched)
+        for note, matched in script.items()
+    }
+
+
+def _reference_number(value: object, path_text: str) -> int:
+    """One reference number in the scripted judge's script: an int, in
+    the shape the vendor's judge replies with. A quoted number -- `"3"`
+    -- is refused, not silently dropped: a silently dropped number would
+    make the scripted judge miss a match the real judge would make, and
+    the report would read as the metric's own verdict."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise UsageError(
+        f"{path_text} carries a reference number that is not an integer: {value!r}"
+    )
+
+
+def _probe_grounding_inputs(fixture: Path) -> None:
+    """The verify step's grounding inputs, checked before any review or
+    judge work: a missing one is refused with the file named, never
+    silently read as empty -- an empty tree or diff would name every
+    golden span ungrounded and every drop the verify call's own. The
+    tree's own bytes are checked too -- a corrupt archive is refused
+    here, with the file named, before the review reads it. The check
+    runs at the probe's front so a live probe's paid review and paid
+    judge never run on a fixture whose verify step cannot ground; a
+    missing ``pull.diff`` would also be named by the review itself, but
+    only after the review's own work."""
+    head_tree = fixture / "source.tar.gz"
+    pull_diff = fixture / "pull.diff"
+    if not head_tree.is_file():
+        raise UsageError(
+            f"the fixture carries no head tree ({head_tree}): the verify "
+            "step's quote check grounds the golden spans on it -- build the "
+            "fixture with snapshot-build"
+        )
+    refused = refused_archive(head_tree.read_bytes())
+    if refused is not None:
+        raise UsageError(
+            f"the fixture's head tree is refused ({head_tree}): {refused} -- "
+            "build the fixture with snapshot-build"
+        )
+    if not pull_diff.is_file():
+        raise UsageError(
+            f"the fixture carries no pull.diff ({pull_diff}): the verify "
+            "step grounds a left-side golden's span on the diff's removed "
+            "lines -- build the fixture with snapshot-build"
+        )
+
+
+def _probe_verification(
+    args: argparse.Namespace,
+    run: _Run,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    verify_drops: Mapping[str, str] | None,
+    verify_provider: OpenRouterProvider | None,
+) -> Mapping[str, Any]:
+    """The verify step over the golden comments, or the named reason it
+    did not run: offline without a --verify-script, there is no merge
+    call to make, and the report says so rather than scoring one. The
+    section records which verify model ran -- the scripted marker, or
+    the live model's id. The grounding inputs and the live providers
+    were checked and preflighted at the probe's front; here they are
+    used and read."""
+    if verify_drops is None and not args.allow_live_inference:
+        return {
+            "not_run": "no verify model: pass --verify-script for the offline "
+            "rehearsal, or --allow-live-inference for the live merge call",
+            "model": None,
+        }
+    head_tree = fixture / "source.tar.gz"
+    pull_diff = fixture / "pull.diff"
+    if verify_drops is not None:
+        model: ModelProvider = ScriptedVerifyModel(verify_drops)
+        model_name: str | None = ScriptedVerifyModel.name
+    else:
+        assert verify_provider is not None, (
+            "the front pass preflighted the verify provider"
+        )
+        model = verify_provider
+        model_name = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
+    event = load_event(fixture / "event.json")
+    diff = pull_diff.read_text(encoding="utf-8")
+    sources = read_sources(
+        head_tree.read_bytes(),
+        diff,
+        sorted({row.path for row in pr_rows}),
+    )
+    nonce = secrets.token_hex(NONCE_BYTES)
+    report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
+    return {**report, "model": model_name}
+
+
+class ScriptedVerifyModel:
+    """The probe's offline verify model: drops exactly the ids its
+    script names, whatever the merge turn asks. Nothing in
+    `bench_verify` constructs it -- it is the `bench-probe` offline
+    mode's own model, wired here; no network, no key."""
+
+    name = "scripted-verify"
+
+    def __init__(self, drops: Mapping[str, str]) -> None:
+        self.drops = dict(drops)
+        self.prompts: list[Prompt] = []
+
+    def complete(self, prompt: Prompt) -> str:
+        self.prompts.append(prompt)
+        dispositions = [
+            {"id": row_id, "action": "drop", "reason": reason}
+            for row_id, reason in self.drops.items()
+        ]
+        return json.dumps({"dispositions": dispositions})
+
+    def usage_lines(self) -> tuple[str, ...]:
+        return (
+            f"scripted verify: {len(self.prompts)} prompt(s) seen, no model calls, $0.00",
+        )
+
+
+def _verify_drops(path_text: str) -> dict[str, str]:
+    """The scripted verify's drops file: a JSON object `{"drop":
+    {row_id: reason}}`. A file that is not JSON, or not that shape, is a
+    usage error naming the file."""
+    try:
+        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
+    drops = script.get("drop", {}) if isinstance(script, dict) else None
+    if not isinstance(drops, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in drops.items()
+    ):
+        raise UsageError(
+            f"{path_text} must be a JSON object of the shape "
+            '{"drop": {row_id: reason}}'
+        )
+    return drops
+
+
+def _bench_provider(
+    run: _Run,
+    model_id: str,
+    openrouter_factory: Callable[[str, CallLimits], OpenRouterProvider] | None = None,
+) -> OpenRouterProvider:
+    """One live provider for the probe's own model calls (the judge's or
+    the verify step's), built on the operator's machine with the
+    operator's key, preflighted before any call. An injected
+    ``openrouter_factory`` builds the provider instead -- the tests'
+    seam, so a test can preflight a fake without a network. Never
+    constructed by a test otherwise: the tests drive the scripted judge
+    and the scripted verify."""
+    key = _require_env(run.env, ENV_OPENROUTER_KEY)
+    if openrouter_factory is not None:
+        provider = openrouter_factory(key, CallLimits())
+        # The production factory builds the provider without a model (the
+        # review configures its own route right after); the probe's model
+        # is the one the operator named, so the route is configured here,
+        # mirroring the review's factory -> configure -> preflight order.
+        provider.configure(
+            model_route(
+                run.env,
+                model=model_id,
+                allow_safety_retention=False,
+                require_zdr=None,
+            )
+        )
+    else:
+        provider = OpenRouterProvider(
+            UrllibTransport(), key, limits=CallLimits(), model_id=model_id
+        )
+    try:
+        provider.preflight()
+    except BoundaryError as exc:
+        raise UsageError(f"the probe model's preflight failed: {exc}") from exc
+    return provider
+
+
 def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     """Print settled spend grouped by funding source. Reads the ledger
     and writes nothing. Exit 2 when the ledger cannot be read."""
@@ -3298,6 +3852,40 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
             body=body,
         )
         data = fetch_snapshot(spec, reader)
+        cut_before_first_remark = False
+        if args.cut_before_first_remark:
+            # A benchmark pull request's graded comments are the answers:
+            # the fixture is cut at or before the first review remark, so
+            # the reviewed model never reads what it is being scored
+            # against. The value comes from the fetched listings through
+            # `bench_key.before_first_remark`; the filtering itself stays
+            # the builder's own `select_before`. An explicit `--cutoff`
+            # still applies, as a floor: the build takes the earlier of
+            # the two instants. The flag's guarantee is only recorded
+            # when the remark scan could establish it; the pull request's
+            # own body and the commits' messages are not filtered by
+            # this flag, and a fixture for a conversation that could
+            # carry the answers needs them checked.
+            remark_cutoff = before_first_remark(data.reviews, data.review_comments)
+            if remark_cutoff is None:
+                raise SnapshotFetchError(
+                    "no dated review remark was fetched, so the "
+                    "before-first-remark guarantee cannot be established on "
+                    "this fixture, and nothing was written"
+                    + (
+                        "; re-run without --cut-before-first-remark to build "
+                        f"at the --cutoff you passed ({cutoff})"
+                        if args.cutoff
+                        else "; pass --cutoff explicitly"
+                    )
+                )
+            cut_before_first_remark = True
+            if args.cutoff:
+                explicit = utc_z(args.cutoff)
+                cutoff = min(remark_cutoff, explicit)
+            else:
+                cutoff = remark_cutoff
+            spec = replace(spec, cutoff=cutoff)
         commits, commits_source = resolve_commits(
             repo_root, spec, data.commits_all, git_ancestors(repo_root, spec.head_sha)
         )
@@ -3332,6 +3920,7 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
                 f"source-{spec.base_sha[:7]}.tar.gz": data.base_tree,
             },
             bundle=_history_bundle(repo_root, spec.head_sha),
+            cut_before_first_remark=cut_before_first_remark,
         )
     except (subprocess.CalledProcessError, SnapshotFetchError) as exc:
         raise BoundaryError(f"the snapshot build failed: {exc}") from exc

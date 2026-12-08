@@ -816,6 +816,15 @@ def load_runs(path: Path) -> tuple[ParityRun, ...]:
     return runs
 
 
+def load_run(path: Path) -> ParityRun:
+    """One run file, the same parse ``load_runs`` applies to a directory
+    entry. Public for the benchmark probe, which scores exactly the run
+    file its own review wrote rather than a directory of runs."""
+    if not path.is_file():
+        raise EvalFormatError(f"run file is not a file: {path}")
+    return _parse_run(path)
+
+
 def _parse_run(path: Path) -> ParityRun:
     body = _object(_read_json(path), path.name)
     _unknown(body, _RUN_KEYS, path.name)

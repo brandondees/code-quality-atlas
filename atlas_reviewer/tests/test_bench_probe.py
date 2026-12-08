@@ -1,0 +1,1109 @@
+# SPDX-License-Identifier: MIT
+"""The operator-facing benchmark commands, offline: `bench-fetch` writes
+the scratch directory through a fake reader, `snapshot-build
+--cut-before-first-remark` proves the leak cutoff on a seeded repo, and
+`bench-probe` runs the review, the span score, the scripted judge and
+the scripted verify end to end over the sample-pr fixture."""
+
+import io
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from atlas_reviewer import aacr, bench_fetch, cli
+from atlas_reviewer.tests.test_snapshot import _FakeRouteReader, _seed_repo
+
+_ROWS = [
+    {
+        "project_main_language": "Python",
+        "pr_url": "https://github.com/example-org/example-app/pull/42",
+        "pr_source_commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa111",
+        "pr_target_commit": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
+        "pr_change_line_count": 8,
+        "pr_category": "Bug Fix",
+        "is_ai_comment": False,
+        "note": "discount = round(gross * discount_pct / 100)",
+        "path": "calc.py",
+        "side": "right",
+        "source_model": "",
+        "from_line": 3,
+        "to_line": 3,
+        "category": "Code Defect",
+        "context": "Line Level",
+        "label": 1,
+    },
+    {
+        "project_main_language": "Python",
+        "pr_url": "https://github.com/example-org/example-app/pull/42",
+        "pr_source_commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa111",
+        "pr_target_commit": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
+        "pr_change_line_count": 8,
+        "pr_category": "Bug Fix",
+        "is_ai_comment": True,
+        "note": "a wrong comment about rounding that quotes nothing",
+        "path": "calc.py",
+        "side": "right",
+        "source_model": "Some-Model",
+        "from_line": 2,
+        "to_line": 2,
+        "category": "Code Defect",
+        "context": "Line Level",
+        "label": 0,
+    },
+    {
+        "project_main_language": "Python",
+        "pr_url": "https://github.com/example-org/example-app/pull/42",
+        "pr_source_commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa111",
+        "pr_target_commit": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
+        "pr_change_line_count": 8,
+        "pr_category": "Bug Fix",
+        "is_ai_comment": False,
+        "note": "return price_cents * quantity * (100 - discount_pct) // 100",
+        "path": "calc.py",
+        "side": "left",
+        "source_model": "",
+        "from_line": 2,
+        "to_line": 2,
+        "category": "Code Defect",
+        "context": "Line Level",
+        "label": 1,
+    },
+]
+
+
+class FakeUrlReader:
+    def __init__(self, bodies: dict[str, bytes]) -> None:
+        self.bodies = bodies
+
+    def get(self, url: str) -> bytes:
+        return self.bodies[url]
+
+
+def test_bench_fetch_command_writes_the_scratch_directory(tmp_path, monkeypatch):
+    bodies = {
+        bench_fetch.resolve_url("v1", "data/v1/dataset.json"): json.dumps(_ROWS).encode(
+            "utf-8"
+        ),
+        bench_fetch.resolve_url("v1", "LICENSE"): b"Apache License\n",
+        bench_fetch.resolve_url("v1", "README.md"): b"# card\n",
+    }
+    monkeypatch.setattr(bench_fetch, "UrlReader", lambda: FakeUrlReader(bodies))
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["bench-fetch", "--version", "v1", "--dest", str(tmp_path / "scratch")],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    scratch = tmp_path / "scratch"
+    # The remote layout is the dataset repository's; the local copy is
+    # the row loader's name, so the scratch directory is a rows
+    # directory eval-bench takes as is.
+    assert json.loads((scratch / "v1.json").read_text(encoding="utf-8")) == _ROWS
+    assert (scratch / "LICENSE").is_file()
+    assert (scratch / "README.md").is_file()
+
+
+def _cut_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reviews: list[dict[str, object]],
+    review_comments: list[dict[str, object]],
+    extra_args: list[str],
+) -> tuple[int, Path, str]:
+    """`snapshot-build --cut-before-first-remark` over a seeded local
+    repo and a routed fake reader, with the review listings the test
+    names. Returns the exit code, the fixture directory and stderr."""
+    seed = tmp_path / f"seed-{len(list(tmp_path.glob('seed-*')))}"
+    base, _first, head = _seed_repo(seed)
+    spec_repo = "o/r"
+    monkeypatch.setattr(
+        cli,
+        "GhApiReader",
+        lambda: _FakeRouteReader(
+            {
+                f"repos/{spec_repo}/pulls/9": {
+                    "number": 9,
+                    "title": "t",
+                    "body": "github body",
+                    "user": {"login": "u"},
+                    "head": {"sha": "f" * 40, "ref": "branch"},
+                    "base": {"ref": "main"},
+                    "changed_files": 99,
+                    "draft": False,
+                },
+                f"repos/{spec_repo}/pulls/9/commits": [],
+                f"repos/{spec_repo}/pulls/9/reviews": reviews,
+                f"repos/{spec_repo}/pulls/9/comments": review_comments,
+                f"repos/{spec_repo}/issues/9/comments": [
+                    {"created_at": "2026-02-20T08:00:00Z", "body": "conversation"}
+                ],
+                f"repos/{spec_repo}": {"default_branch": "main"},
+                f"repos/{spec_repo}/contents/REVIEW.md?ref=main": b"setup",
+                f"repos/{spec_repo}/contents/AGENTS.md?ref=main": b"guide",
+                f"repos/{spec_repo}/commits/": {"check_runs": []},
+                f"repos/{spec_repo}/actions/runs": {"workflow_runs": []},
+                f"repos/{spec_repo}/tarball/{head}": b"head tarball bytes",
+                f"repos/{spec_repo}/tarball/{base}": b"base tarball bytes",
+            }
+        ),
+    )
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "snapshot-build",
+            "--repo",
+            spec_repo,
+            "--pr",
+            "9",
+            "--head-sha",
+            head,
+            "--base-sha",
+            base,
+            "--branch",
+            "branch",
+            "--cut-before-first-remark",
+            *extra_args,
+            "--out",
+            str(out),
+            "--repo-root",
+            str(seed),
+        ],
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    return code, out, out_err.getvalue()
+
+
+def test_snapshot_build_cut_before_first_remark_cuts_the_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The benchmark snapshot's own leak guard: the fixture is cut before
+    the first review remark, so the graded comments -- the answers --
+    never reach the reviewed model. The value comes from the fetched
+    listings; the filtering stays the builder's own `select_before`, and
+    the manifest records the cut so a probe can refuse a fixture built
+    without it."""
+    code, out, err = _cut_fixture(
+        tmp_path,
+        monkeypatch,
+        [{"submitted_at": "2026-03-01T10:00:00Z", "body": "a review"}],
+        [{"created_at": "2026-03-01T09:00:00Z", "body": "the golden"}],
+        [],
+    )
+    assert code == cli.EXIT_OK, err
+    manifest = json.loads((out / "snapshot.json").read_text())
+    # The cutoff is the first review remark's own instant: the review
+    # comment at 09:00 is the earliest of the review remarks, and the
+    # 02-20 conversation comment predates it and is kept.
+    assert manifest["cutoff"] == "2026-03-01T09:00:00Z"
+    assert manifest["cut_before_first_remark"] is True
+    assert json.loads((out / "review-comments.json").read_text()) == []
+    assert json.loads((out / "reviews.json").read_text()) == []
+    assert len(json.loads((out / "issue-comments.json").read_text())) == 1
+
+
+def test_snapshot_build_takes_the_earlier_of_the_two_cutoffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An explicit `--cutoff` still applies as a floor: the build takes
+    the earlier of the remark-derived instant and the one the operator
+    named, so a later --cutoff cannot loosen the leak guard."""
+    code, out, err = _cut_fixture(
+        tmp_path,
+        monkeypatch,
+        [{"submitted_at": "2026-03-01T10:00:00Z", "body": "a review"}],
+        [{"created_at": "2026-03-01T09:00:00Z", "body": "the golden"}],
+        ["--cutoff", "2026-03-05T00:00:00Z"],
+    )
+    assert code == cli.EXIT_OK, err
+    manifest = json.loads((out / "snapshot.json").read_text())
+    # The remark-derived instant wins: the later --cutoff does not
+    # loosen the guard, and the older conversation remark is kept.
+    assert manifest["cutoff"] == "2026-03-01T09:00:00Z"
+    assert manifest["cut_before_first_remark"] is True
+    assert len(json.loads((out / "issue-comments.json").read_text())) == 1
+
+
+def test_snapshot_build_refuses_when_no_remark_is_dated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """No dated review remark means the flag's guarantee cannot be
+    established: the build refuses, and the message acknowledges an
+    explicit --cutoff that was already passed."""
+    code, _out, err = _cut_fixture(tmp_path, monkeypatch, [{"body": "undated"}], [], [])
+    assert code == cli.EXIT_BOUNDARY, err
+    assert "no dated review remark" in err
+    assert "nothing was written" in err
+    assert "--cutoff explicitly" in err
+
+    code, _out, err = _cut_fixture(
+        tmp_path,
+        monkeypatch,
+        [],
+        [],
+        ["--cutoff", "2026-02-01T00:00:00Z"],
+    )
+    assert code == cli.EXIT_BOUNDARY, err
+    assert "no dated review remark" in err
+    assert "nothing was written" in err
+    # The cutoff the operator passed is not lost: the message names the
+    # re-run that uses it.
+    assert "re-run without --cut-before-first-remark" in err
+    assert "--cutoff you passed" in err
+
+
+def _leak_cut(fixture: Path) -> None:
+    """The fixture the probe accepts: one whose manifest records the leak
+    cut (`snapshot-build --cut-before-first-remark` writes this)."""
+    (fixture / "snapshot.json").write_text(
+        json.dumps({"cut_before_first_remark": True}), encoding="utf-8"
+    )
+
+
+def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
+    tmp_path,
+):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    judge_script = tmp_path / "judge.json"
+    judge_script.write_text(
+        json.dumps({"discount = round(gross * discount_pct / 100)": [1]}),
+        encoding="utf-8",
+    )
+    verify_script = tmp_path / "verify.json"
+    # The verify call is what judges the claim now: the incorrect
+    # golden's span grounds on the tree like any other, so the script
+    # drops it by its own row id -- the filter's catch, in the report.
+    incorrect = aacr.parse_row(_ROWS[1], "v1.json", 0)
+    verify_script.write_text(
+        json.dumps(
+            {"drop": {incorrect.row_id: "the claim does not hold at this span"}}
+        ),
+        encoding="utf-8",
+    )
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    # The sample-pr fixture carries no head tree; the verify step's quote
+    # check reads one, so the copy carries the head calc.py the diff's
+    # own plus side names.
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--lenses",
+            "tracing-correctness-and-invariants",
+            "--depth",
+            "triage",
+            "--pool-size",
+            "1",
+            "--lens-script",
+            str(FIXTURE / "scenarios" / "blocker.json"),
+            "--judge-script",
+            str(judge_script),
+            "--verify-script",
+            str(verify_script),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
+    payload = json.loads((tmp_path / "probe" / "report.json").read_text())
+    assert payload["informational"] is True
+    assert "never gate" in payload["gate_policy"]
+    assert payload["pr"] == 42
+    (bench,) = payload["benchmarks"]
+    assert bench["dataset_version"] == "v1"
+    # The report names the supplied rows' revision: these rows are the
+    # checked-in fixture slice, not a fetch, and the report says so.
+    assert bench["dataset_revision"].startswith("the checked-in fixture slice")
+    own = bench["results"][0]["own_score"]
+    # The scripted blocker finding is verified and sits inside the
+    # correct golden's span; nothing landed on the incorrect one.
+    assert own["hits_on_correct"] == 1
+    assert own["hits_on_incorrect"] == 0
+    assert own["precision_on_graded"] == 1.0
+    assert own["recall_on_correct"] == 1.0
+    # The vendor metric ran through the scripted judge, at the vendor's
+    # own procedure: the labels are not consulted there.
+    vendor = bench["vendor_metric"]
+    assert vendor["judge"] == "ScriptedJudge"
+    # The section names the model that ran: the offline rehearsal's
+    # scripted judge records no model id.
+    assert vendor["judge_model"] is None
+    assert vendor["expected_notes"] == 3
+    assert vendor["matched_generated_notes"] == 1
+    assert vendor["file_semantic_match_rate"] == 1.0
+    assert vendor["file_semantic_recall_rate"] == 0.333
+    # The vendor metric applies no scope: its reference side is all
+    # three rows the caller passes, including the left-side one the
+    # span scorer skips -- the labels and the skips are our own score's
+    # accounting, not the vendor's.
+    assert vendor["expected_notes"] == 3
+    # The verify step fed the golden comments through the quote check
+    # and the scripted merge call: two correct goldens survived (the
+    # right-side head quote and the left-side removed line), and the
+    # incorrect one is what the verify script's drop removed.
+    verification = payload["verification"]
+    assert verification["verify_call_applied"] is True
+    assert verification["model"] == "scripted-verify"
+    assert verification["outcomes"]["kept_correct"] == 2
+    assert verification["outcomes"]["dropped_incorrect"] == 1
+    assert verification["filter_precision"] == 1.0
+    assert verification["survivor_recall"] == 1.0
+
+
+def test_probe_refuses_a_pr_the_rows_do_not_carry(tmp_path):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "7",
+            "--fixture",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "run.json"),
+            "--report",
+            str(tmp_path / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "no rows for pull request 7" in err.getvalue()
+
+
+def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    # The grounding inputs are checked at the probe's front, for every
+    # probe -- the verify step not running does not excuse a fixture
+    # the grounding could not read. The head tree is the same one the
+    # end-to-end rehearsal carries, so the scripted review's own
+    # outcome is unchanged.
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--lenses",
+            "tracing-correctness-and-invariants",
+            "--depth",
+            "triage",
+            "--pool-size",
+            "1",
+            "--lens-script",
+            str(FIXTURE / "scenarios" / "blocker.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
+    payload = json.loads((tmp_path / "probe" / "report.json").read_text())
+    assert "no verify model" in payload["verification"]["not_run"]
+    assert payload["verification"]["model"] is None
+    # Both model-backed sections are always present: an uncomputed
+    # number is named, never read as a zero.
+    vendor = payload["benchmarks"][0]["vendor_metric"]
+    assert "no judge configured" in vendor["not_run"]
+
+
+def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
+    """A fixture built without `--cut-before-first-remark` carries the
+    graded comments -- the answers -- so the probe refuses it fail
+    closed, on a manifest that denies the cut, on a fixture with no
+    manifest at all, and on a corrupted manifest."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    cases = (
+        ({"cut_before_first_remark": False}, "was not cut before"),
+        ({}, "was not cut before"),
+        (None, "carries no snapshot manifest"),
+        ("{corrupted json", "is not readable JSON"),
+        # Not valid UTF-8 at all: the same named refusal, not a raw
+        # decoder error.
+        (b"\xff\xfe{\xff", "is not readable JSON"),
+    )
+    for index, (manifest, match) in enumerate(cases):
+        fixture = tmp_path / f"fixture-{index}"
+        shutil.copytree(FIXTURE, fixture)
+        if manifest is None:
+            (fixture / "snapshot.json").unlink(missing_ok=True)
+        elif isinstance(manifest, bytes):
+            (fixture / "snapshot.json").write_bytes(manifest)
+        else:
+            text = manifest if isinstance(manifest, str) else json.dumps(manifest)
+            (fixture / "snapshot.json").write_text(text, encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "bench-probe",
+                "--rows",
+                str(rows),
+                "--pr",
+                "42",
+                "--fixture",
+                str(fixture),
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(tmp_path / "probe" / "run.json"),
+                "--report",
+                str(tmp_path / "probe" / "report.json"),
+                "--state-dir",
+                str(tmp_path / "probe" / "state"),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--lens-script",
+                str(FIXTURE / "scenarios" / "blocker.json"),
+            ],
+            env={},
+            out=out,
+            err=err,
+        )
+        assert code == cli.EXIT_USAGE, err.getvalue()
+        assert match in err.getvalue()
+        # The refusal happens before the review: no run file was written.
+        assert not (tmp_path / "probe" / "run.json").exists()
+
+
+def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
+    """A run file a previous probe left behind must not survive into a
+    review that fails before writing its own: the probe unlinks it
+    first, so a failed review leaves nothing to score and no report is
+    written from what the previous probe left. The review here fails
+    before any review work -- the fixture's event does not parse -- so
+    a pre-fix probe would have scored the stale file (this test fails
+    with the unlink removed)."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    # The review's own failure, before any review work: the event does
+    # not parse, so eval-run exits its usage code with no review, no
+    # draft and no run file of its own.
+    (fixture / "event.json").write_text(
+        json.dumps(
+            {
+                "repo": "not an owner/name shape",
+                "pr_number": 42,
+                "head_sha": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+    run_file = tmp_path / "probe" / "run.json"
+    run_file.parent.mkdir(parents=True, exist_ok=True)
+    run_file.write_text(
+        json.dumps(
+            {
+                "pr": 999,
+                "model": "stale",
+                "repetition": 1,
+                "head_sha": "0" * 40,
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    report_file = tmp_path / "probe" / "report.json"
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(run_file),
+            "--report",
+            str(report_file),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--lenses",
+            "tracing-correctness-and-invariants",
+            "--depth",
+            "triage",
+            "--pool-size",
+            "1",
+            "--lens-script",
+            str(FIXTURE / "scenarios" / "blocker.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    # The review's own failure is what the probe exits with: no run
+    # file was written, the stale one did not survive to be scored, and
+    # no report claims a score for a review that never happened.
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "invalid event" in err.getvalue()
+    assert not run_file.exists()
+    assert not report_file.exists()
+
+
+def test_probe_refuses_two_judges_or_two_verify_models(tmp_path):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    judge_script = tmp_path / "judge.json"
+    judge_script.write_text("{}", encoding="utf-8")
+    verify_script = tmp_path / "verify.json"
+    verify_script.write_text("{}", encoding="utf-8")
+    argv = [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--fixture",
+        str(tmp_path),
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "run.json"),
+        "--report",
+        str(tmp_path / "report.json"),
+        "--allow-live-inference",
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*argv, "--judge-script", str(judge_script), "--judge-model", "some/model"],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "are two judges" in err.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            *argv,
+            "--verify-script",
+            str(verify_script),
+            "--verify-model",
+            "some/model",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "are two verify models" in err.getvalue()
+
+
+def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
+    """A script file that is not the shape it names is a usage error
+    naming the file, not a raw parser error reaching the operator."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    # The grounding inputs are checked at the probe's front, before the
+    # script files are parsed -- the fixture carries them.
+    from atlas_reviewer.tests.helpers import source_tarball
+
+    (fixture / "source.tar.gz").write_bytes(source_tarball())
+    bad_judge = tmp_path / "bad-judge.json"
+    bad_judge.write_text("{not json", encoding="utf-8")
+    # Not valid UTF-8 at all: the same named refusal, not a raw decoder
+    # error.
+    unreadable_judge = tmp_path / "unreadable-judge.json"
+    unreadable_judge.write_bytes(b"\xff\xfe{\xff")
+    bad_verify = tmp_path / "bad-verify.json"
+    bad_verify.write_text(json.dumps({"drop": ["not-a-mapping"]}), encoding="utf-8")
+    common = [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--fixture",
+        str(fixture),
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "probe" / "run.json"),
+        "--report",
+        str(tmp_path / "probe" / "report.json"),
+        "--state-dir",
+        str(tmp_path / "probe" / "state"),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*common, "--judge-script", str(bad_judge)], env={}, out=out, err=err
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "is not readable JSON" in err.getvalue() and str(bad_judge) in err.getvalue()
+    # The script is parsed at the probe's front pass: the refusal fires
+    # before the review, so nothing was spent and nothing was written.
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*common, "--judge-script", str(unreadable_judge)], env={}, out=out, err=err
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "is not readable JSON" in err.getvalue()
+    assert str(unreadable_judge) in err.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*common, "--verify-script", str(bad_verify)], env={}, out=out, err=err
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "must be a JSON object of the shape" in err.getvalue()
+    # The verify script is parsed at the front pass too: nothing ran.
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+    # A quoted reference number is refused, not silently dropped: a
+    # silently dropped number would make the scripted judge miss a
+    # match the real judge would make.
+    quoted = tmp_path / "quoted.json"
+    quoted.write_text(
+        json.dumps({"discount = round(gross * discount_pct / 100)": ["1"]}),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main([*common, "--judge-script", str(quoted)], env={}, out=out, err=err)
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "reference number that is not an integer" in err.getvalue()
+    assert str(quoted) in err.getvalue()
+    # The front pass parsed it before the review: nothing ran.
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
+    """The verify step grounds the golden spans on the fixture's head
+    tree and diff: a fixture missing either is refused with the file
+    named at the probe's front -- before the review and the judge run,
+    so a live probe spends nothing -- never silently read as an empty
+    tree or diff, which would name every golden span ungrounded."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    verify_script = tmp_path / "verify.json"
+    verify_script.write_text(json.dumps({"drop": {}}), encoding="utf-8")
+    common = [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "probe" / "run.json"),
+        "--report",
+        str(tmp_path / "probe" / "report.json"),
+        "--state-dir",
+        str(tmp_path / "probe" / "state"),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+        "--verify-script",
+        str(verify_script),
+    ]
+    for missing in ("source.tar.gz", "pull.diff"):
+        fixture = tmp_path / f"fixture-{missing}"
+        shutil.copytree(FIXTURE, fixture)
+        _leak_cut(fixture)
+        # Each fixture carries a valid copy of the other input, so the
+        # case exercises exactly the one refusal it names.
+        if missing == "pull.diff":
+            (fixture / "source.tar.gz").write_bytes(
+                source_tarball({"calc.py": b"ok\n"})
+            )
+        (fixture / missing).unlink(missing_ok=True)
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main([*common, "--fixture", str(fixture)], env={}, out=out, err=err)
+        # The probe's own refusal, before the review: the scripted
+        # review never ran, so no run file and no report exist.
+        assert code == cli.EXIT_USAGE, err.getvalue()
+        assert (
+            f"no {'head tree' if 'tar' in missing else 'pull.diff'}" in err.getvalue()
+        )
+        assert not (tmp_path / "probe" / "run.json").exists()
+        assert not (tmp_path / "probe" / "report.json").exists()
+
+    # The double fault's precedence: a missing tree is refused before
+    # the verify script's own malformed JSON is ever read.
+    fixture = tmp_path / "fixture-double"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").unlink(missing_ok=True)
+    bad_verify = tmp_path / "bad-verify.json"
+    bad_verify.write_text("{not json", encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            *common,
+            "--fixture",
+            str(fixture),
+            "--verify-script",
+            str(bad_verify),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "no head tree" in err.getvalue()
+    assert "is not readable JSON" not in err.getvalue()
+
+
+def test_the_front_providers_are_configured_for_the_named_models():
+    """`_bench_provider` configures the provider's route for the model
+    the operator named -- judge and live verify both -- before the
+    preflight. The production factory builds without a model, so without
+    the configure the probe would preflight and call the default model
+    while the report recorded the requested names."""
+    import io
+
+    from atlas_reviewer.openrouter import MODEL_ID
+
+    def fake_factory(key, limits):
+        from atlas_reviewer.openrouter import OpenRouterProvider
+
+        provider = OpenRouterProvider(_NoRouteTransport(), key, limits=limits)
+        provider.preflight = lambda: None
+        return provider
+
+    run = cli._Run(
+        {"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        io.StringIO(),
+        io.StringIO(),
+        cli._Credentials({}),
+    )
+    for requested in ("fixture/judge-model", "fixture/verify-model"):
+        provider = cli._bench_provider(run, requested, fake_factory)
+        assert provider.model_id == requested
+        assert provider.model_id != MODEL_ID
+
+
+def test_probe_refuses_a_corrupt_head_tree_at_the_front(tmp_path):
+    """A corrupt head tree is refused at the probe's front with the file
+    named, before the review reads it: the verify step's grounding
+    cannot open it, so spending the review on it would only end at the
+    same refusal. Fails on revert, where the archive check ran inside
+    the verify step: the review hits its own boundary refusal (the
+    fixture loader refuses the corrupt archive before any review work)
+    and exits 3 with a different message."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(b"this is not a tarball at all")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--lenses",
+            "tracing-correctness-and-invariants",
+            "--depth",
+            "triage",
+            "--pool-size",
+            "1",
+            "--lens-script",
+            str(FIXTURE / "scenarios" / "blocker.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "head tree is refused" in err.getvalue()
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "run.json"),
+            "--report",
+            str(tmp_path / "report.json"),
+            "--judge-model",
+            "some/judge-model",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "--judge-model needs --allow-live-inference" in err.getvalue()
+
+
+class _NoRouteTransport:
+    """A transport whose every request fails at the boundary: the fake
+    factory's provider preflights and serves through it, so a test can
+    watch the front preflight refuse without any network."""
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        from atlas_reviewer.ports import BoundaryError
+
+        raise BoundaryError(f"no route in this test: {method} {url}")
+
+
+def test_probe_preflights_its_live_providers_at_the_front(tmp_path):
+    """A live probe's providers are built and preflighted at the front
+    pass: a provider whose preflight fails refuses with exit 2 -- the
+    review never runs (no run file, no report), so nothing spends. The
+    provider comes through the same openrouter_factory seam the review
+    itself uses, so the front preflight and the review exercise one
+    provider. Fails on revert, where the providers were built after the
+    review: the review runs first (the scripted lens replies through the
+    fake provider) and the run file is written."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    from atlas_reviewer.tests.helpers import source_tarball
+
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+    run_file = tmp_path / "probe" / "run.json"
+    report_file = tmp_path / "probe" / "report.json"
+
+    prefights: list[str] = []
+    prefight_models: list[str] = []
+
+    def factory(key, limits):
+        # The production factory builds without a model: the review
+        # configures its own route right after. The fake must not
+        # pre-bind one either, or the test could not catch a probe that
+        # never configures the route the operator named.
+        from atlas_reviewer.openrouter import OpenRouterProvider
+
+        provider = OpenRouterProvider(_NoRouteTransport(), key, limits=limits)
+        original = provider.preflight
+
+        def preflight():
+            prefights.append("preflight")
+            prefight_models.append(provider.model_id)
+            return original()
+
+        provider.preflight = preflight
+        return provider
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(run_file),
+            "--report",
+            str(report_file),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--allow-live-inference",
+            "--judge-model",
+            "fixture/judge-model",
+        ],
+        # The key is present but the provider has no route: the front
+        # preflight is what refuses.
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    # The front preflight refused: the provider was built and preflighted
+    # exactly once, before the review, and the review never ran.
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "preflight failed" in err.getvalue()
+    assert len(prefights) == 1
+    # The front provider was configured for the model the operator
+    # named: the preflight ran after the route's configure, so the model
+    # it saw is the requested one, not the provider default.
+    assert prefight_models == ["fixture/judge-model"]
+    assert not run_file.exists()
+    assert not report_file.exists()
