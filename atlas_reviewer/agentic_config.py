@@ -6,7 +6,9 @@ default. The five review limits refuse a cleared or unparseable value.
 The three per-call token limits stay unset here when the operator does
 not name them; `resolve_per_call` then takes them from the model.
 `diff_prefix_share` (D65) is the share of the model's input room the
-shared diff prefix may take; 0 turns the shared prefix off. The
+shared diff prefix may take; 0 turns the shared prefix off.
+`page_mask_share` (D1085) is the share of the same room at which read
+diff pages are replaced by a controller note; 0 never masks. The
 quote-repair bound and the quote-checker window (D64) are bounded here
 too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
 `ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8. The reasoning
@@ -59,6 +61,7 @@ ENV = {
     "reasoning_effort": "ATLAS_REASONING_EFFORT",
     "pool_size": "ATLAS_POOL_SIZE",
     "diff_prefix_share": "ATLAS_DIFF_PREFIX_SHARE",
+    "page_mask_share": "ATLAS_PAGE_MASK_SHARE",
     "create_retries": "ATLAS_CREATE_RETRIES",
     "create_concurrency": "ATLAS_CREATE_CONCURRENCY",
     "per_lens_calls": "ATLAS_PER_LENS_CALLS",
@@ -137,7 +140,9 @@ def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
     if name == "create_concurrency":
         return replace(limits, create_concurrency=_int_in_range(name, raw, 1, 64))
     if name == "diff_prefix_share":
-        return replace(limits, diff_prefix_share=_share(raw))
+        return replace(limits, diff_prefix_share=_share(name, raw))
+    if name == "page_mask_share":
+        return replace(limits, page_mask_share=_share(name, raw))
     raise ValueError(f"unknown agentic limit {name}")  # pragma: no cover
 
 
@@ -233,16 +238,14 @@ def _positive_seconds(name: str, raw: str) -> float:
     return value
 
 
-def _share(raw: str) -> float:
-    """The shared diff prefix's share of the model's input room. 0 turns
-    the shared prefix off; anything above 1 cannot leave room for the
-    lens's work."""
+def _share(name: str, raw: str) -> float:
+    """A share of the model's input room: the shared diff prefix's
+    (D65), or the page mask's trigger (D1085). 0 turns the feature off;
+    nothing above 1 is a share."""
     try:
         value = float(raw)
     except ValueError:
-        raise ValueError(
-            f"diff_prefix_share must be a number from 0 to 1, not {raw!r}"
-        ) from None
+        raise ValueError(f"{name} must be a number from 0 to 1, not {raw!r}") from None
     if not 0 <= value <= 1:
-        raise ValueError(f"diff_prefix_share must be a number from 0 to 1, not {raw!r}")
+        raise ValueError(f"{name} must be a number from 0 to 1, not {raw!r}")
     return value

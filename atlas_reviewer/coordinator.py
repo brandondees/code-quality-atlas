@@ -5266,6 +5266,8 @@ def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
         parts.append(f"{len(o.dropped)} finding(s) dropped")
     if o.diff_prefix:
         parts.append(o.diff_prefix)
+    if o.page_masks:
+        parts.append(o.page_masks)
     if o.detail:
         parts.append(
             f"detail {quote_untrusted(readable_detail(o.detail), QUOTED_CHARS, scrub=scrub)}"

@@ -136,6 +136,15 @@ fixture whose diff is larger than the model's context window is part of
 the same requirement; no such candidate is recorded yet, so the gate stays
 red.
 
+**Update (2026-12-08, D1085).** The statement above that there is no
+compaction step is no longer whole: on the paged path, read diff pages
+of files already read in full are replaced by a controller note once a
+request reaches half the model's input room
+([D1085](../decisions/d1085.md)). An offline fixture with a scripted
+reader now reads a diff one and a half windows long in full. That is
+not a recorded candidate run, so the gate stays red on this
+requirement.
+
 ### 3. Per-lens fan-out, synthesis, and verification
 
 The routine's step 4 runs each selected lens against the diff, then step 4

@@ -512,7 +512,11 @@ own `### Q<N>` section further down with full context.)*
   [`research/long-diff-context-management.md`](research/long-diff-context-management.md)
   recommends masking already-read pages first. The oversized fixture
   is built and the session budget follows the diff (D1084); masking
-  itself awaits the owner's call.
+  itself awaits the owner's call. Update (2026-12-08, D1085): masking
+  is built, offline, and a diff larger than the window is read in
+  full in the fixture. Still open: a batching reader on a narrow
+  window, a single file larger than the window, the turn cap on a
+  very large read, and any live measurement.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -594,7 +598,7 @@ snapshot, and the bounded ask stays as fail-safety. The residual and the
 no-rename call are recorded in **D88's update**; §8 Q4 (operator compute
 cost; billing) stays open alongside it.
 
-### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — not built *(new, 2026-11-12)*
+### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking of read pages built offline (D1085); the rest not built *(new, 2026-11-12)*
 
 The agentic per-call input cap is now the pinned model's context minus
 the output reserve, and a prompt that does not fit is refused before it
@@ -654,6 +658,33 @@ showed that a batch of pages in one turn reaches the cap about two and
 a half times sooner than its tokens warrant, and that a page-a-turn
 read of a 1.48 MB diff uses 49 of the 50 default turns. The table is in
 the research note.
+
+**Update (2026-12-08, D1085) — masking already-read diff pages is
+built, offline ([D1085](decisions/d1085.md)); the question stays open
+for what masking does not reach.** On Brandon's go-ahead the same day.
+Once a request's input bound reaches half the input room the model
+names, the pages of files whose `diff_file` chain is complete are
+replaced in the conversation by a short controller note, keeping the
+three newest pages and every page of a file still being read. The read
+record, the quote checks and the shared-prefix path are unchanged. In
+the fixture a diff one and a half windows long is now read in full and
+attested, on a 200,000-token window a page a turn and on a
+1,000,000-token window four pages a turn; with `ATLAS_PAGE_MASK_SHARE=0`
+the same reads stop on the input cap as before. The statement above
+that "a mask must be reported to the meter" was settled differently:
+the meter takes the smaller of its usage estimate and the request's own
+bytes, which is what shrinks after a mask. What is still open, each
+named in D1085: a reader that batches four pages a turn on a narrow
+window is still refused before any file is whole; several large files
+read side by side can still reach the cap; a single file larger than
+the window cannot be read (Q25's fan-out); a very large page-a-turn
+read meets the turn cap; an input-cap stop still discards the attempt;
+and nothing was measured on a live review, including the cost of the
+cache rewrite each pass causes. The parity gate's requirement 2 asks
+for a passing run by a recorded candidate, which an offline fixture is
+not. The test the previous update names,
+`test_a_diff_larger_than_the_window_stops_on_the_input_cap`, is now
+`test_with_masking_off_the_same_diff_stops_on_the_input_cap`.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 

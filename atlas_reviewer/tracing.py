@@ -62,6 +62,7 @@ from atlas_reviewer.call_facts import (
     take_call,
     take_call_retries,
     take_nudge,
+    take_page_mask,
     take_timeout_retries,
     usage_sink,
 )
@@ -457,6 +458,14 @@ class _TracedModel:
         found = getattr(self._model, "prefix_room_tokens", None)
         return found() if callable(found) else None
 
+    def input_tokens_bound(self, request: TurnRequest) -> int | None:
+        """The wrapped model's input-token bound for a request, when it
+        names one (D1085). Every production lens model is wrapped, so the
+        loop's page-mask trigger must see the bound through this wrapper,
+        not around it; a model that does not name one is never masked."""
+        found = getattr(self._model, "input_tokens_bound", None)
+        return found(request) if callable(found) else None
+
     def worst_case_usd(self, request: TurnRequest) -> Decimal:
         amount = self._model.worst_case_usd(request)
         self._reservation = (
@@ -493,6 +502,11 @@ class _TracedModel:
                 reservation = self._reservation
                 bound_note = self._bound_note
                 nudge = take_nudge()
+                page_mask = take_page_mask()
+                if page_mask:
+                    # The request this completion answered had read diff
+                    # pages replaced by a controller note (D1085).
+                    note.set("atlas.page_mask", page_mask)
                 retries = take_timeout_retries()
                 call_retries = take_call_retries()
                 self._reservation = None

@@ -5,8 +5,9 @@
 > claim below was checked that day against the raw markdown of the page
 > it cites (`https://code.claude.com/docs/en/<page>.md`), and the
 > "Changed since 2026-11-12" list names what moved. Citations are
-> Anthropic's Claude Code docs. Nothing here is built into the lens
-> loop. The wider comparison (provider APIs, other harnesses, the
+> Anthropic's Claude Code docs. Nothing here was built into the lens
+> loop when it was filed; the first follow-up has since been built
+> (see the last section). The wider comparison (provider APIs, other harnesses, the
 > measured evidence, and what it means for Q26) is
 > [`long-diff-context-management.md`](long-diff-context-management.md).
 
@@ -154,8 +155,8 @@ Read from `atlas_reviewer/` at main `4fdff541`, not run live.
 
 | Claude Code | Atlas |
 |---|---|
-| Window from the model; by default a native-1M model compacts near 400K, well before the window fills. With auto-compaction off under `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, the session stops at the 200K boundary | The agentic per-call input cap is the pinned model's catalog `context_length` minus the output reserve. The output cap defaults to `max_completion_tokens`. There is no compaction. A prompt that does not fit is refused before it is sent. |
-| History is summarized; old tool results are also cleared; up to five recent files are re-read | On the paged path, every later turn resends the system prompt and every tool result so far, including diff pages already read. On the shared-prefix path (D65: the diff takes at most `DEFAULT_DIFF_PREFIX_SHARE`, 0.5, of the input room) the whole diff rides the cached prefix and is not paged. |
+| Window from the model; by default a native-1M model compacts near 400K, well before the window fills. With auto-compaction off under `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, the session stops at the 200K boundary | The agentic per-call input cap is the pinned model's catalog `context_length` minus the output reserve. The output cap defaults to `max_completion_tokens`. There is no compaction; since D1085 read diff pages are replaced by a note on the paged path (next row). A prompt that does not fit is refused before it is sent. |
+| History is summarized; old tool results are also cleared; up to five recent files are re-read | On the paged path, every later turn resends the system prompt and every tool result so far, except that since D1085 the diff pages of files already read in full are replaced by a short controller note once the request reaches half the model's input room. On the shared-prefix path (D65: the diff takes at most `DEFAULT_DIFF_PREFIX_SHARE`, 0.5, of the input room) the whole diff rides the cached prefix and is not paged. |
 | A tool result is bounded at the source and the rest is read in pages | The same: a `diff_file` page is at most 32 KiB, and one attempt's bridge session shows at most 1 MiB over at most 64 calls (`SessionLimits`). |
 | Subagent keeps a large read out of the parent | Each lens is its own conversation and does not see another lens's tool results; up to `pool_size` lenses run at once (1 to 16). Inside one lens, tool results stay in that lens's history. |
 | `--max-turns`, no default; `--max-budget-usd` can be passed by the estimate | 50 turns, 50 calls, a $5 reservation, 20 minutes per lens and 60 minutes per review, all overridable, with the review-wide numbers derived per planned lens (D68). The loop reserves the worst case and refuses before the call, so a call is not sent once the reservation would be exceeded. |
@@ -180,3 +181,7 @@ session budget is a second limit on a paged read, independent of the
 window (it came first for a wide window in that note's measurement),
 and the input-token meter and the prompt cache both assume history
 only grows.
+
+The first of the three, dropping already-read diff pages, was built
+offline on 2026-12-08 ([D1085](../decisions/d1085.md)). The other two
+are not built.

@@ -3772,6 +3772,22 @@ def test_agentic_review_validates_the_diff_prefix_share_flag(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
 
 
+def test_agentic_review_validates_the_page_mask_share_flag(tmp_path):
+    """D1085: the share is a limit flag like the others -- a value outside
+    0 to 1 is a usage error, and 0 is accepted (it never masks)."""
+    code, _out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--dry-run",
+        "--event", EVENT, "--page-mask-share", "1.5",
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert "page_mask_share" in err
+    code, _out, err = run_cli(
+        "--state-dir", str(tmp_path), "agentic-review", "--dry-run",
+        "--event", EVENT, "--page-mask-share", "0",
+    )  # fmt: skip
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+
+
 def test_the_agentic_command_default_pool_stays_four():
     """Minor 1 (review round 1 of #704): D65's first-wave cost is priced
     at this default -- the command replaces an unset pool with 4, so a

@@ -1895,6 +1895,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 4) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
+| `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |
 | `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
 | `ATLAS_PROVIDERS` | OpenRouter adapter | Comma-separated `provider.only` slugs. Unset is one endpoint, `google-vertex/global`, for an Anthropic-family model (`anthropic/...`), and `amazon-bedrock,google-vertex/europe,google-vertex/global,google-vertex/us` for any other model (#695, D63). One slug pins that provider. `--providers` wins |
 | `ATLAS_ALLOW_SAFETY_RETENTION` | OpenRouter adapter | `true` allows Safety Retention endpoints. Unset or `false` keeps the request on pure zero-data-retention endpoints. `--allow-safety-retention` also turns it on |
@@ -3124,7 +3125,16 @@ D41 records the 2026-11-12 probe that did.
   the diff a lens can finish; a lens that spends it on other reads or
   re-reads is refused `OVER_SESSION_LIMIT`, the file it had not read
   stays unread, and the review fails closed. A diff larger than the
-  model's input cap still cannot come clean on this path (Q26). No
+  model's input cap can come clean on this path since D1085: once a
+  request's input bound reaches `page_mask_share` (default 0.5) of the
+  input room the model names, the pages of files whose `diff_file`
+  chain is complete are replaced in the conversation by a short
+  controller note, keeping the three newest pages and every page of a
+  file still being read. The read record is the controller's own, so
+  coverage is unchanged, and the lens's draft line says how many pages
+  were replaced. A single file larger than the window, and a lens that
+  reads many pages in one turn on a narrow window, still stop on the
+  input cap (Q26). No
   path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to
   finalize with what it has (#693): the tools stay on the request,

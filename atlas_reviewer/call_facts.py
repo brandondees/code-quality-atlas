@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 _FACTS: ContextVar[CallFacts | None] = ContextVar("atlas_call_facts", default=None)
 _NUDGE: ContextVar[str] = ContextVar("atlas_nudge", default="")
+_PAGE_MASK: ContextVar[str] = ContextVar("atlas_page_mask", default="")
 _RETRIES: ContextVar[int] = ContextVar("atlas_timeout_retries", default=0)
 _CALL_RETRIES: ContextVar[int] = ContextVar("atlas_call_retries", default=0)
 # The span wrapper is the only consumer of the facts on the production
@@ -154,6 +155,19 @@ def take_nudge() -> str:
     return label
 
 
+def note_page_mask(note: str) -> None:
+    """Record that the next model call's request had read diff pages
+    replaced by a controller note (D1085): how many and how many bytes,
+    controller text."""
+    _PAGE_MASK.set(note)
+
+
+def take_page_mask() -> str:
+    note = _PAGE_MASK.get()
+    _PAGE_MASK.set("")
+    return note
+
+
 def note_timeout_retry() -> None:
     """Count one timeout retry the next model call follows (review M2)."""
     _RETRIES.set(_RETRIES.get() + 1)
@@ -185,6 +199,7 @@ def reset_events() -> None:
     stain the next attempt's spans (review Minor 5), and a call whose
     facts were never consumed by a span must not finish the next one's."""
     _NUDGE.set("")
+    _PAGE_MASK.set("")
     _RETRIES.set(0)
     _CALL_RETRIES.set(0)
     _FACTS.set(None)

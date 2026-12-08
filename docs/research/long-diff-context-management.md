@@ -10,8 +10,10 @@
 > checked against a raw source: it came through a summarizing fetch or a
 > search snippet, or the address of the file it was read from was not
 > recorded and was not found again. The Atlas statements are read from `atlas_reviewer/` at main
-> `4fdff541`, not run live. Nothing here is built, and the last section
-> is a recommendation for the owner, not a decision.
+> `4fdff541`, not run live. Nothing here was built when it was filed,
+> and the Q26 section is a recommendation for the owner, not a
+> decision; what was built afterwards is in the two dated sections
+> near the end.
 
 ## The short version
 
@@ -475,6 +477,38 @@ above:
   refused on a diff that a page a turn finished.
 - **The turn cap is close behind.** A page-a-turn read of the 1.48 MB
   diff took 49 of the default 50 turns.
+
+## Built 2026-12-08: option 1
+
+Option 1 is built, offline, as [D1085](../decisions/d1085.md), in the
+recommended shape above with three differences. The trigger and the
+batching threshold are shares of the input room the model names (0.5
+and 0.1), not token counts. The placeholder does not name the path or
+offsets: the model's own call above it already does, and the note is
+controller text outside a fence, so it repeats nothing from the pull
+request. And the meter is not told about a mask: `InputTokenMeter.bound`
+now takes the smaller of the usage estimate and the request's own
+bytes, both upper bounds, and the bytes are what a mask shrinks. Item 3
+of "Where the limit bites" describes the meter before that change.
+
+The same fixture, with masking off and on:
+
+| Window (tokens) | Diff | Pages a turn | Masking off | Masking on |
+|---|---|---|---|---|
+| 200,000 | 742 KB (1.5 windows) | 1 | input cap | read in full, 25 turns |
+| 200,000 | 742 KB (1.5 windows) | 4 | input cap | input cap, at the third request |
+| 200,000 | 298 KB (0.6 window) | 4 | input cap | read in full, 5 turns |
+| 1,000,000 | 3.7 MB (1.5 windows) | 4 | input cap | read in full, 31 turns, bound at most 863,428 of 984,000 |
+| 1,000,000 | 3.7 MB (1.5 windows) | 1 | input cap | turn cap at 50 turns |
+
+What the runs add: the batching finding above is now the binding one
+on a narrow window (the second row is refused before any file's chain
+is complete, so nothing is maskable); files read side by side hold the
+bound high until their chains end (the fourth row); and the turn cap,
+not the window, stops a very large page-a-turn read. None of this was
+run against a model, so the main unknown listed under item 7 — whether
+a lens keeps enough of its own conclusions once pages are masked — is
+still unmeasured.
 
 ## Not confirmed
 

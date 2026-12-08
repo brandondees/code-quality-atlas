@@ -214,6 +214,59 @@ class OpenRouterLensModel:
             )
         return ReasoningSetting(self.per_call.reasoning_effort)
 
+    def _input_bound(
+        self,
+        request: TurnRequest,
+        payload: dict[str, Any],
+        terms: ModelTerms,
+        bounds: ResolvedCall,
+        selected: SelectedEndpoints,
+    ) -> tuple[int, str]:
+        """The meter's input-token bound for `request` and its basis. The
+        meter needs what the messages added since the last reported
+        response weigh: the whole payload serialized, and the same
+        serialization cut back to the messages that response already
+        priced. `_payload` is deterministic, so the difference is exactly
+        the new messages' bytes."""
+        prefix = replace(
+            request, messages=request.messages[: self._meter.sent_messages]
+        )
+        return self._meter.bound(
+            len(json.dumps(payload)),
+            len(
+                json.dumps(
+                    _payload(
+                        self.provider,
+                        prefix,
+                        terms,
+                        bounds,
+                        selected,
+                        self._reasoning(bounds, selected),
+                    )
+                )
+            ),
+            len(request.messages),
+        )
+
+    def input_tokens_bound(self, request: TurnRequest) -> int:
+        """The input-token bound the next pricing of `request` would
+        check against the cap, without pricing it: the number the loop's
+        page mask compares against its share of the input room (D1085).
+        Nothing is recorded -- the bound note and the meter are the priced
+        call's."""
+        terms, _counts_byok, selected = self._ready()
+        bounds = _bounds(self.per_call, terms, request)
+        payload = _payload(
+            self.provider,
+            request,
+            terms,
+            bounds,
+            selected,
+            self._reasoning(bounds, selected),
+        )
+        bound, _note = self._input_bound(request, payload, terms, bounds, selected)
+        return bound
+
     def worst_case_usd(self, request: TurnRequest) -> Decimal:
         terms, counts_byok, selected = self._ready()
         # The loop prices the turn and then places it. The endpoint
@@ -235,29 +288,8 @@ class OpenRouterLensModel:
             # new scope), so the last reported baseline prices content
             # that is no longer there: reset to the byte bound.
             self._meter.reset()
-        # The meter needs what the messages added since the last reported
-        # response weigh: the whole payload serialized, and the same
-        # serialization cut back to the messages that response already
-        # priced. `_payload` is deterministic, so the difference is exactly
-        # the new messages' bytes.
-        prefix = replace(
-            request, messages=request.messages[: self._meter.sent_messages]
-        )
-        bound, self._bound_note = self._meter.bound(
-            len(json.dumps(payload)),
-            len(
-                json.dumps(
-                    _payload(
-                        self.provider,
-                        prefix,
-                        terms,
-                        bounds,
-                        selected,
-                        self._reasoning(bounds, selected),
-                    )
-                )
-            ),
-            len(request.messages),
+        bound, self._bound_note = self._input_bound(
+            request, payload, terms, bounds, selected
         )
         try:
             check_tokens(bound, terms, bounds)

@@ -74,7 +74,8 @@ spend guard `ATLAS_KEY_CEILING_USD`, the D68 per-lens budgets
 `ATLAS_REVIEW_WALL_S`), the pool (`ATLAS_POOL_SIZE`), the per-lens discipline
 knobs (`ATLAS_NO_PROGRESS_TURNS`, `ATLAS_DUPLICATE_CALLS`,
 `ATLAS_QUOTE_REPAIRS`, `ATLAS_QUOTE_TOLERANCE`, `ATLAS_CALL_RETRIES`), the
-per-call token caps, `ATLAS_DIFF_PREFIX_SHARE` (D65), and the Sprite create
+per-call token caps, `ATLAS_DIFF_PREFIX_SHARE` (D65),
+`ATLAS_PAGE_MASK_SHARE` (D1085), and the Sprite create
 caps (`ATLAS_CREATE_RETRIES`, `ATLAS_CREATE_CONCURRENCY`). The one-shot
 `review` command ignores these: its 3 calls, $3, and 200,000 input tokens are
 D25's code constants.

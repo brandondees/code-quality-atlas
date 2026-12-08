@@ -5,14 +5,15 @@ a multiple of a window the test names (`oversized.py`), the bridge runs
 for real, and the reader is behind the production input-token meter, so
 each test records the first limit a read of that size meets.
 
-Three results are pinned here. A diff past the bridge's fixed session
-budget was stopped by that budget before any model window: the budget
-now follows the diff (D1084) and the same read finishes. A diff larger
-than the window still stops on the input cap with the lens's work
-discarded -- Q26's open half, pinned as it stands today so the change
-that closes it has a test to turn. And the meter prices a turn's new
-bytes at one token each, so a reader that batches pages is refused on a
-diff a page-at-a-time reader finishes.
+A diff past the bridge's fixed session budget was stopped by that
+budget before any model window: the budget now follows the diff (D1084)
+and the same read finishes. A diff larger than the window stopped on the
+input cap with the lens's work discarded: read diff pages are now masked
+in the conversation once their file is read (D1085), and the same read
+finishes -- with masking off it stops as it did. What masking does not
+reach is pinned too: the meter prices a turn's new bytes at one token
+each, so a reader that batches pages on a narrow window is refused
+before any file is whole and nothing is maskable yet.
 """
 
 import pytest
@@ -27,19 +28,26 @@ from atlas_reviewer.bridge import (
 )
 from atlas_reviewer.fakes import MemoryLedger
 from atlas_reviewer.lens_loop import (
+    PAGE_MASK_KEEP_RECENT,
     AgenticLimits,
+    AssistantCalls,
+    FinalReply,
     LensJob,
     Spend,
+    ToolCalls,
+    ToolRequest,
+    ToolResults,
     finding_contract,
     run_attempt,
 )
+from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import RunnerStatus
 
 from .agentic import BODY, DIGEST, LENS
 from .helpers import FakeClock, LocalSprites
-from .oversized import BYTES_PER_TOKEN, WindowedReader, oversized_pr
+from .oversized import BYTES_PER_TOKEN, COST, WindowedReader, oversized_pr
 
 WIDE = 1_000_000
 NARROW = 200_000
@@ -52,10 +60,14 @@ def diff_of(window: int, share: float):
     return oversized_pr(int(window * BYTES_PER_TOKEN * share))
 
 
-def read(tmp_path, pr, window, *, session_limits=None, pages_per_turn=4):
+def read(
+    tmp_path, pr, window, *, session_limits=None, pages_per_turn=4,
+    limits=None, reader=WindowedReader,
+):  # fmt: skip
     """One attempt of one lens over `pr` on the owner's default review
     limits; `session_limits=None` is the budget the coordinator derives."""
-    model = WindowedReader(
+    limits = AgenticLimits() if limits is None else limits
+    model = reader(
         tuple(sorted(pr.changed)), LENS, DIGEST, window, pages_per_turn=pages_per_turn
     )
     clock = FakeClock()
@@ -70,7 +82,7 @@ def read(tmp_path, pr, window, *, session_limits=None, pages_per_turn=4):
     def body(bridge):
         started = clock.monotonic()
         out["outcome"] = run_attempt(
-            job, bridge, model, Spend(AgenticLimits().resolve()), clock,
+            job, bridge, model, Spend(limits.resolve()), clock,
             review_deadline=started + 3600, review_started=started,
             sleep=clock.advance,
         )  # fmt: skip
@@ -142,34 +154,220 @@ def test_a_page_of_no_bytes_is_refused():
 
 # ------------------------------------------------------ the input cap
 
+UNMASKED = AgenticLimits(page_mask_share=0)
+NOTE = "[controller note]"
 
-def test_a_diff_larger_than_the_window_stops_on_the_input_cap(tmp_path):
-    """Q26 as it stands. Every earlier page is resent each turn, so a
-    diff one and a half windows long is refused before the next request
-    is sent, and the attempt ends with nothing: no finalize turn can fit
-    a history that is itself over the cap. When history is masked this
-    test changes to assert the read finishes."""
+
+def test_a_diff_larger_than_the_window_is_read_in_full(tmp_path):
+    """Q26's open half, closed (D1085). A diff one and a half windows
+    long, read a page a turn: every earlier page used to be resent each
+    turn until the input cap refused the request. The pages of a file
+    whose chain is complete are now replaced in the conversation by a
+    controller note, the bound never reaches the cap, and the lens
+    attests full coverage from the controller's own read record."""
     pr = diff_of(NARROW, 1.5)
-    outcome, model = read(tmp_path, pr, NARROW)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.causes == frozenset()
+    assert outcome.unread == ()
+    assert outcome.limit_hit is None
+    assert model.peak_bound <= model.input_cap
+    assert "read diff page(s)" in outcome.page_masks
+    assert f"{model.input_cap}-token input room" in outcome.page_masks
+
+
+def test_with_masking_off_the_same_diff_stops_on_the_input_cap(tmp_path):
+    """`page_mask_share` 0 is the conversation that only grows: the same
+    read is refused before the request that would pass the cap, and the
+    attempt ends with nothing -- no finalize turn fits a history that is
+    itself over the cap."""
+    pr = diff_of(NARROW, 1.5)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1, limits=UNMASKED)
     assert outcome.attestation is Attestation.UNACKNOWLEDGED
     assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
     assert outcome.limit_hit is not None
     assert outcome.limit_hit.limit == "max_input_tokens"
     assert outcome.findings == ()
+    assert outcome.page_masks == ""
     assert model.peak_bound > model.input_cap
 
 
-def test_a_batching_reader_is_refused_on_a_diff_a_serial_reader_finishes(tmp_path):
-    """The meter bounds a turn's new bytes at one token each until a
-    response reports them, so four pages in one turn are bounded at
-    about two and a half times what they cost. On a diff 0.6 of the
-    window, a page a turn finishes; four pages a turn is refused."""
+def test_a_wide_window_reads_a_diff_larger_than_itself_in_batches(tmp_path):
+    """The same result on a million-token window, four pages a turn: 3.7
+    MB of diff, which the input cap stopped with half the files unread."""
+    pr = diff_of(WIDE, 1.5)
+    outcome, model = read(tmp_path, pr, WIDE)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert model.peak_bound <= model.input_cap
+    assert outcome.page_masks
+
+
+def test_a_batching_reader_on_a_narrow_window_still_stops_on_the_input_cap(tmp_path):
+    """What masking does not reach. The meter bounds a turn's new bytes
+    at one token each until a response reports them, so four pages in
+    one turn are bounded at about two and a half times what they cost;
+    on a diff one and a half windows long the third request is refused
+    while every file is still mid-chain, and a page is masked only once
+    its file is whole."""
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=4)
+    assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
+    assert outcome.page_masks == ""
+
+
+def test_masking_lets_a_batching_reader_finish_what_the_meter_refused(tmp_path):
+    """On a diff 0.6 of the window, four pages a turn was refused where a
+    page a turn finished: the reported baseline kept counting every page
+    at its measured cost while the new batch was bounded at a token a
+    byte. With the files' pages masked as their chains complete the
+    batched read finishes; with masking off it is refused as before."""
     pr = diff_of(NARROW, 0.6)
-    serial, _ = read(tmp_path / "serial", pr, NARROW, pages_per_turn=1)
-    batched, _ = read(tmp_path / "batched", pr, NARROW, pages_per_turn=4)
+    masked, _ = read(tmp_path / "masked", pr, NARROW, pages_per_turn=4)
+    unmasked, _ = read(
+        tmp_path / "unmasked", pr, NARROW, pages_per_turn=4, limits=UNMASKED
+    )
+    serial, _ = read(tmp_path / "serial", pr, NARROW, pages_per_turn=1, limits=UNMASKED)
+    assert masked.attestation is Attestation.ATTESTED
+    assert masked.unread == ()
+    assert unmasked.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
     assert serial.attestation is Attestation.ATTESTED
-    assert serial.unread == ()
-    assert batched.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
+
+
+# ------------------------------------------------------ what a mask may touch
+
+
+def _page_history(model):
+    """Each served request's diff pages in conversation order, as
+    `(path, text as first shown, text in this request)`."""
+    first_shown: dict[tuple[int, int], str] = {}
+    history = []
+    for request in model.requests:
+        pages = []
+        calls: tuple[ToolRequest, ...] = ()
+        for at, message in enumerate(request.messages):
+            if isinstance(message, AssistantCalls):
+                calls = message.calls
+            elif isinstance(message, ToolResults):
+                for index, (call, text) in enumerate(
+                    zip(calls, message.results, strict=True)
+                ):
+                    shown = first_shown.setdefault((at, index), text)
+                    pages.append((call.args["path"], shown, text))
+        history.append(pages)
+    return history
+
+
+@pytest.mark.parametrize("window, pages_per_turn", [(NARROW, 1), (WIDE, 4)])
+def test_a_mask_keeps_the_newest_pages_and_every_page_of_a_file_still_open(
+    tmp_path, window, pages_per_turn
+):
+    """The three rules a mask keeps, read off every request the model was
+    served: a result is whole the first time it is sent; the newest
+    `PAGE_MASK_KEEP_RECENT` pages are always whole; and a page is masked
+    only when its file's last page -- the one that was not cut -- was
+    already in an earlier request, one the model answered. The request
+    that first carries a file's last page still carries the whole file."""
+    pr = diff_of(window, 1.5)
+    _outcome, model = read(tmp_path, pr, window, pages_per_turn=pages_per_turn)
+    history = _page_history(model)
+    assert any(text.startswith(NOTE) for pages in history for _, _, text in pages)
+    seen = 0
+    finished: set[str] = set()
+    for pages in history:
+        for _path, shown, text in pages[seen:]:
+            assert text == shown and not text.startswith(NOTE)
+        seen = len(pages)
+        assert not any(
+            text.startswith(NOTE) for _, _, text in pages[-PAGE_MASK_KEEP_RECENT:]
+        )
+        for path, _shown, text in pages:
+            if text.startswith(NOTE):
+                assert path in finished
+        finished = {
+            path for path, shown, _ in pages if "next page at offset" not in shown
+        }
+
+
+def test_the_note_that_replaces_a_page_repeats_nothing_from_the_pull_request(tmp_path):
+    """The placeholder is controller text: the page's size and how to get
+    it back, never the path or a byte of the diff -- the model's own call
+    above it still names the file."""
+    pr = diff_of(NARROW, 1.5)
+    _outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    notes = {
+        text
+        for pages in _page_history(model)
+        for _, _, text in pages
+        if text.startswith(NOTE)
+    }
+    assert notes
+    for note in notes:
+        assert "ledger" not in note and "untrusted-data" not in note
+        assert "diff_file again with the same path and offset" in note
+        assert len(note.encode()) < 400
+
+
+class _NoBound(WindowedReader):
+    """A model that names its input room but no bound for a request."""
+
+    input_tokens_bound = None  # type: ignore[assignment]
+
+
+def test_a_model_that_names_no_input_bound_is_never_masked(tmp_path):
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_NoBound)
+    assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
+    assert outcome.page_masks == ""
+
+
+def _rereader(times: int):
+    class Rereader(WindowedReader):
+        """Reads everything, then asks again for the first page of the
+        first file `times` times before its final reply."""
+
+        left = times
+        rereading = False
+
+        def _note(self, request):
+            if not self.rereading:
+                return super()._note(request)
+            # A second look is not a new chain to follow.
+            return not isinstance(request.messages[-1], ToolResults)
+
+        def turn(self, request):
+            reply = super().turn(request)
+            nudged = len(request.messages) > 1 and not isinstance(
+                request.messages[-1], ToolResults
+            )
+            if isinstance(reply, FinalReply) and self.left and not nudged:
+                self.left -= 1
+                self.rereading = True
+                again = ToolRequest("diff_file", {"path": self.paths[0], "offset": 0})
+                return ToolCalls((again,), COST)
+            return reply
+
+    return Rereader
+
+
+def test_one_second_look_at_a_masked_page_is_not_a_duplicate_call(tmp_path):
+    """A repeat of a masked page returns text the lens no longer holds.
+    The first one is forgiven: with the original read that is three
+    identical calls, the duplicate-calls threshold, and no nudge fires --
+    and the page comes back whole."""
+    pr = diff_of(NARROW, 1.5)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_rereader(2))
+    assert outcome.attestation is Attestation.ATTESTED
+    assert "duplicate-calls" not in outcome.nudges
+    last = model.requests[-1].messages[-1]
+    assert isinstance(last, ToolResults)
+    assert "total_000000 = ledger.settle" in last.results[0]
+
+
+def test_repeating_a_masked_page_past_its_one_second_look_is_still_a_stall(tmp_path):
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_rereader(3))
+    assert "duplicate-calls" in outcome.nudges
 
 
 # ------------------------------------------------- through the coordinator
@@ -188,3 +386,71 @@ def test_the_coordinator_gives_each_lens_the_budget_its_diff_needs(tmp_path):
     )  # fmt: skip
     assert result.coverage_complete
     assert model.turns > 1
+
+
+def test_the_draft_and_the_ledger_record_what_was_masked(tmp_path):
+    """End to end through `review_lens` on a diff larger than the window:
+    the review is covered in full, and the lens's line in the draft says
+    how many pages were replaced -- the record a later reader needs to
+    know the lens did not hold the whole diff at once."""
+    from atlas_reviewer.coordinator import render_draft
+
+    from .test_coordinator import review
+
+    pr = diff_of(NARROW, 1.5)
+    model = WindowedReader(
+        tuple(sorted(pr.changed)), LENS, DIGEST, NARROW, pages_per_turn=1
+    )
+    result, _model, _sprites = review(
+        tmp_path, [], model=model, the_diff=pr.diff, the_trees=pr.trees,
+        limits=AgenticLimits(),
+    )  # fmt: skip
+    assert result.coverage_complete
+    record = result.lenses[0].outcome.page_masks
+    assert "read diff page(s)" in record
+    assert record in render_draft(result, Redactor())
+    stored = (tmp_path / "state" / "attestations.jsonl").read_text()
+    assert record in stored
+
+
+def test_a_repeat_made_before_the_mask_is_not_forgiven_by_it():
+    """The credit covers one repeat after the page was masked. A call
+    already made twice when its page is masked keeps that duplicate on
+    its count, and only the next repeat is the second look."""
+    from atlas_reviewer.attestation import ToolUse
+    from atlas_reviewer.lens_loop import _max_repeat, _Progress
+
+    key = ("diff_file", '{"path": "a.py"}')
+    use = ToolUse(key[0], key[1], "OK")
+    p = _Progress(tools=[use, use])
+    assert _max_repeat(p) == 2
+    p.reread_credit[key] = 2  # masked after two calls
+    assert _max_repeat(p) == 2
+    p.tools.append(use)  # the one second look
+    assert _max_repeat(p) == 2
+    p.tools.append(use)
+    assert _max_repeat(p) == 3
+
+
+def test_an_attempt_that_fails_its_calls_after_a_mask_still_records_the_mask(tmp_path):
+    """The mask record rides on every way an attempt ends. A model that
+    starts failing every call once pages have been masked ends the
+    attempt on a model error, and the outcome still says what was
+    replaced in the conversation before that."""
+
+    class FailsAfterAMask(WindowedReader):
+        def turn(self, request):
+            if any(
+                isinstance(message, ToolResults)
+                and any(text.startswith(NOTE) for text in message.results)
+                for message in request.messages
+            ):
+                raise BoundaryError("OpenRouter HTTP 503")
+            return super().turn(request)
+
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(
+        tmp_path, pr, NARROW, pages_per_turn=1, reader=FailsAfterAMask
+    )
+    assert Cause.MODEL_ERROR in outcome.causes
+    assert outcome.page_masks.startswith("3 read diff page(s)")
