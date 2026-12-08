@@ -5045,6 +5045,10 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
         def __init__(self):
             self.waits: list[float] = []
 
+        @property
+        def background_claimed(self) -> bool:
+            return False
+
         def verdicts(self, specs, run, wait_s):
             self.waits.append(wait_s)
             return run()
@@ -5538,3 +5542,95 @@ def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
     assert len(rendered) < 40
     assert all(line.endswith(f"survived ({note})") for line in rendered)
     assert "[... truncated by atlas_reviewer ...]" in text
+
+
+def test_a_background_sweep_serves_the_sweep_lens_bounded():
+    """Speed item 1 (2026-12-07): the review's sweep runs on its own
+    background runner from the moment a Sprite is ready, and the sweep
+    lens's pre-pass waits on that result -- bounded -- instead of running
+    the mutants on its own runner."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    verdicts = (SweepVerdict(specs[0], "survived"),)
+    own_runs: list[int] = []
+
+    def own() -> tuple[SweepVerdict, ...]:
+        own_runs.append(1)
+        return verdicts
+
+    share = SharedSweep()
+    assert share.claim_background()
+
+    def background() -> None:
+        time.sleep(0.05)
+        share.complete(specs, verdicts)
+        share.finish_background()
+
+    threading.Thread(target=background, daemon=True).start()
+    got = share.background_result(specs, own, wait_s=10)
+    assert got == verdicts
+    assert own_runs == []
+
+
+def test_a_background_sweep_wait_that_expires_runs_nothing():
+    """The bounded wait expiring is no evidence, not a second sweep: the
+    lens's own runner never runs the mutants behind a background claim."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    own_runs: list[int] = []
+
+    def own() -> tuple[SweepVerdict, ...]:
+        own_runs.append(1)
+        return (SweepVerdict(specs[0], "survived"),)
+
+    share = SharedSweep()
+    assert share.claim_background()
+    assert share.background_result(specs, own, wait_s=0.05) is None
+    assert own_runs == []
+
+
+def test_an_unclaimed_memo_keeps_the_owner_path():
+    """A memo no background claimed -- a single-lens review, or a review
+    whose sweep stayed with the lenses -- behaves exactly as before: the
+    first caller owns the run and the others read its verdicts."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    verdicts = (SweepVerdict(specs[0], "survived"),)
+    runs: list[int] = []
+
+    def run() -> tuple[SweepVerdict, ...]:
+        runs.append(1)
+        return verdicts
+
+    share = SharedSweep()
+    assert not share.background_claimed
+    first = share.verdicts(specs, run, 10.0)
+    second = share.verdicts(specs, run, 10.0)
+    assert first == second == verdicts
+    assert runs == [1]
+    assert share.background_claimed is False
+
+
+def test_the_sweep_evidence_reads_a_background_sweep_not_its_own_runner():
+    """With a background claim on the review's memo, the sweep lens's
+    first turn carries the background's verdicts and its own bridge never
+    runs a chunk; before the background finishes inside the bound, the
+    block is absent rather than late."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    share = SharedSweep()
+    share.claim_background()
+    runs: list[int] = []
+    bridge = _sweep_bridge(runs)
+    empty = _sweep_evidence(bridge, job(), FakeClock(), share, 0.05)
+    assert empty == ""
+    assert runs == []
+    share.complete(specs, (SweepVerdict(specs[0], "survived"),))
+    share.finish_background()
+    text = _sweep_evidence(bridge, job(), FakeClock(), share, 10.0)
+    assert "calc.py:2 negate-condition: survived" in text
+    assert runs == []
