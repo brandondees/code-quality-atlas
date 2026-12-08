@@ -3423,7 +3423,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         )
     if args.verify_model and not args.allow_live_inference:
         raise UsageError("--verify-model needs --allow-live-inference")
-    rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    try:
+        rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    except EvalFormatError as exc:
+        raise UsageError(f"--rows {args.rows}: {exc}") from exc
     pr_rows = [row for row in rows if row.pr == args.pr]
     if not pr_rows:
         raise UsageError(f"the rows carry no rows for pull request {args.pr}")
@@ -3475,7 +3478,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     if not run_file.is_file():
         run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
         return code
-    recorded = load_run(run_file)
+    try:
+        recorded = load_run(run_file)
+    except EvalFormatError as exc:
+        raise UsageError(f"--run-file {run_file}: {exc}") from exc
     benchmarks = []
     for version in _row_versions(pr_rows):
         version_rows = [row for row in pr_rows if row.version == version]

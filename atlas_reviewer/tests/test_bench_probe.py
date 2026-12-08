@@ -969,6 +969,44 @@ def test_probe_refuses_a_corrupt_head_tree_at_the_front(tmp_path):
     assert not (tmp_path / "probe" / "report.json").exists()
 
 
+def test_probe_names_a_malformed_rows_file_and_refuses_before_anything_runs(
+    tmp_path,
+):
+    """A rows file that does not parse is a usage error naming the
+    directory, refused at the probe's front pass -- before the leak
+    guard, the grounding checks or any review work. Fails on revert,
+    where the load's EvalFormatError escaped unmapped as a raw
+    traceback with exit 1."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text("{not the dataset's shape", encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "--rows" in err.getvalue() and str(rows) in err.getvalue()
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
 def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()

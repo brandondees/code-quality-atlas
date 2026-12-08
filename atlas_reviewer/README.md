@@ -1691,7 +1691,10 @@ established on such a fixture.
 `bench-probe` runs one benchmark pull request end to end -- the review
 (the product's own `eval-run` over the fixture), the span-graded score,
 the benchmark's own published metric, and the verify step -- and writes
-one report. It refuses a fixture whose manifest does not record the
+one report. A live probe spends real money and starts Sprite runners:
+it needs `ATLAS_SPRITES_TOKEN` alongside the model key, and the review
+and the verify step run inside the deny-all Sprite runners the same
+live review uses. It refuses a fixture whose manifest does not record the
 leak cut, and unlinks a stale run file before the review so a failed
 review cannot leave an old run standing to be scored as this one's.
 The published metric (file-level semantic coverage:
