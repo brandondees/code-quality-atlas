@@ -223,11 +223,7 @@ non-finding, not a confirmed negative.
 ## What other harnesses do
 
 Source read at each repository's head on 2026-12-08 unless a tag is
-named. The page or file read is linked after the table, with one
-exception: the Cline row was read from a file in that project's
-repository whose address was not recorded, and a second search on
-2026-12-08 did not find its quoted wording again (the repository's
-source has since moved under `sdk/`), so that row is `(verify)`.
+named. The page or file read is linked after the table.
 
 | Harness | Prunes tool output separately from summarizing? | What stays verbatim, and the way back |
 |---|---|---|
@@ -237,7 +233,7 @@ source has since moved under `sdk/`), so that row is `(verify)`.
 | Gemini CLI | Yes: tool-output masking with a protected recent budget, then summary at 0.5 of the window | Last 30% of history; older outputs "truncated to their last 30 lines and saved to a temporary file", which is the way back |
 | Goose | Yes: "summarizes older tool call outputs in the background while keeping recent calls in full detail" | Recent calls |
 | opencode | Did at v1.0.0 (erase tool output beyond the most recent 40,000 tokens); not at head | About 15,000 recent tokens; its docs say "Compaction is lossy" |
-| Cline `(verify)` | Deterministic fallback keeps a record of files read and edited "with line ranges when known" | 20,000 recent tokens. Overflow recovery avoids the LLM summary because "recovery must not depend on another successful LLM request" |
+| Cline | Deterministic fallback keeps a record of files read and edited "with line ranges when known" | 20,000 recent tokens. Overflow recovery avoids the LLM summary because "recovery must not depend on another successful LLM request" |
 | Codex CLI | Summary ("CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM") | Recent user messages up to 20,000 tokens |
 | OpenHands | Both exist as condensers; the SDK default is the LLM summary | The first `keep_first` events |
 | Aider | Not applicable: file contents live outside chat history | The summary prompt forbids fenced code blocks |
@@ -253,6 +249,9 @@ its summary prompt, [`prompt.md`](https://github.com/openai/codex/blob/main/code
 and the 20,000-token constant, [`compact.rs`](https://github.com/openai/codex/blob/main/codex-rs/core/src/compact.rs);
 Goose, [`smart-context-management.md`](https://github.com/block/goose/blob/main/documentation/docs/guides/sessions/smart-context-management.md);
 Aider, [`prompts.py`](https://github.com/Aider-AI/aider/blob/main/aider/prompts.py);
+Cline, [`compaction.ts`](https://github.com/cline/cline/blob/main/sdk/packages/core/src/extensions/context/compaction.ts)
+and [`compaction-shared.ts`](https://github.com/cline/cline/blob/main/sdk/packages/core/src/extensions/context/compaction-shared.ts)
+(`DEFAULT_PRESERVE_RECENT_TOKENS = 20_000`);
 Claude Code and the Anthropic API, the pages cited in the sections
 above and in the companion note.
 
