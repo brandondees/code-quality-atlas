@@ -104,6 +104,21 @@ def skip_reason(row: BenchRow) -> str | None:
     return None
 
 
+def verify_skip_reason(row: BenchRow) -> str | None:
+    """Why the verification-only mode leaves this row out, or None.
+
+    The quote check grades a comment's evidence wherever the diff puts
+    it -- head lines on the right side, removed lines on the left -- so
+    a left-side span is scorable here and is not the gap it is for the
+    head-side span rule. The slice and the missing line span are the
+    same gaps both modes name."""
+    if row.language not in SLICE_LANGUAGES:
+        return f"language {row.language} is outside the scored slice"
+    if row.line_start is None:
+        return "the golden carries no line span"
+    return None
+
+
 def _version_of(name: str) -> str:
     stem = name.removesuffix(".json")
     if _VERSION.fullmatch(stem) is None:
