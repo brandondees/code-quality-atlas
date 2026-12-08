@@ -184,10 +184,7 @@ def test_fixture_slice_parses_whole_and_carries_both_labels():
 def test_before_first_remark_is_the_earliest_review_instant():
     reviews = [{"submitted_at": "2026-11-01T12:00:00Z"}]
     review_comments = [{"created_at": "2026-11-01T11:30:00+00:00"}]
-    issue_comments = [{"created_at": "2026-10-30T09:00:00Z"}]
-    cutoff = bench_key.before_first_remark(reviews, review_comments, issue_comments)
-    # The conversation comment does not set the cutoff: one posted before
-    # the first review remark cannot quote it.
+    cutoff = bench_key.before_first_remark(reviews, review_comments)
     assert cutoff == "2026-11-01T11:30:00Z"
 
 
@@ -200,13 +197,14 @@ def test_before_first_remark_normalizes_offsets_before_comparing():
 
 
 def test_before_first_remark_returns_none_when_nothing_is_dated():
-    assert bench_key.before_first_remark([{}], [{}], []) is None
-    assert bench_key.before_first_remark([], [], []) is None
-    # A conversation comment alone sets no cutoff: it is not a review
-    # remark, and the golden comments are the review remarks.
+    assert bench_key.before_first_remark([{}], [{}]) is None
+    assert bench_key.before_first_remark([], []) is None
+    # The conversation listing is not consulted at all: the golden
+    # comments are the review remarks, so a dated conversation comment
+    # never reaches this helper, and a dated review comment does.
     assert (
-        bench_key.before_first_remark([], [], [{"created_at": "2026-01-01T00:00:00Z"}])
-        is None
+        bench_key.before_first_remark([], [{"created_at": "2026-01-01T00:00:00Z"}])
+        == "2026-01-01T00:00:00Z"
     )
 
 

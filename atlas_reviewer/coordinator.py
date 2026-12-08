@@ -4536,6 +4536,7 @@ def status_line(review: AgenticReview) -> str:
         "withdrawn": _withdrawn_count(review),
         "round_log_note": _status_log_note(review.round_log_note),
         "limit_stop": _limit_stop(review),
+        "lens_summary": lens_summary(review),
     }
     if review.review_error:
         # The refused-key cause (D92), fixed controller text: the service
@@ -4603,6 +4604,44 @@ def _first_limit_stop(review: AgenticReview) -> LimitHit | None:
         if found is not None:
             return found
     return None
+
+
+def lens_summary(review: AgenticReview) -> list[dict[str, str | int]]:
+    """One record per lens entry for the status line (D1105): what the
+    ledger holds about that run's last attempt, as counts and controller
+    labels only. A lens with a continuation or a recovery run has an
+    entry, and so a record, for each run, told apart by `index`; a lens
+    a delta review reused has no entry and no record. No model text, reason or detail is carried, so nothing a pull
+    request wrote can reach a count a pipeline or the service log reads."""
+    return [_lens_record(r) for r in review.lenses]
+
+
+def _lens_record(r: LensResult) -> dict[str, str | int]:
+    record: dict[str, str | int] = {
+        "lens": r.lens,
+        "index": r.index,
+        "state": r.state.name.lower(),
+        "attempts": r.attempts,
+    }
+    o = r.outcome
+    if o is None:
+        return record
+    record.update(
+        {
+            "attestation": o.attestation.value,
+            "turns": o.turns,
+            "tool_calls": len(o.tools),
+            "findings": len(o.findings),
+            "dropped": len(o.dropped),
+            "unread_files": len(o.unread),
+            "causes": ",".join(sorted(c.name.lower() for c in o.causes)),
+            "nudges": ",".join(o.nudges),
+            "limit": o.limit_hit.limit if o.limit_hit is not None else "",
+            "diff_prefix": o.diff_prefix,
+            "page_masks": o.page_masks,
+        }
+    )
+    return record
 
 
 def _limit_stop(review: AgenticReview) -> dict[str, str] | None:

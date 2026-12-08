@@ -172,7 +172,7 @@ def _removed_runs(
     runs: dict[str, tuple[tuple[str, ...], ...]] = {}
     diffed: set[str] = set()
     for section in split_files(diff):
-        sides = _sides(section.path, section.text)
+        sides = sides_of(section.path, section.text)
         diffed.update(sides)
         found = _runs(section.text)
         for side in sides:
@@ -180,7 +180,12 @@ def _removed_runs(
     return runs, frozenset(diffed)
 
 
-def _sides(path: str, text: str) -> tuple[str, ...]:
+def sides_of(path: str, text: str) -> tuple[str, ...]:
+    """The paths one diff section is keyed under: the section's own path,
+    plus the rename's old side when the header names one, so a removed
+    run is findable under both names. Exported because a reader that
+    numbers a section's old side needs the same keying, and a second
+    copy of the header rule would drift from this one."""
     header = text.split("\n" + _HUNK_START, 1)[0].split("\n")
     old = next(
         (

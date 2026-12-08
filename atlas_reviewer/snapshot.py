@@ -214,6 +214,7 @@ def write_snapshot(
     commits_source: str,
     trees: dict[str, bytes],
     bundle: bytes,
+    cut_before_first_remark: bool = False,
 ) -> SnapshotReport:
     """Assemble and write the fixture directory. `trees` maps the
     recorded tarball file names to the exact bytes GitHub serves for
@@ -310,6 +311,13 @@ def write_snapshot(
             "base_sha": spec.base_sha,
             "branch": spec.branch,
             "cutoff": spec.cutoff,
+            # The leak guard's own record (issue #886): a benchmark
+            # fixture cut at or before the first review remark records
+            # it, and bench-probe refuses a fixture that does not carry
+            # this -- fail closed, because a fixture built at the anchor
+            # push holds the graded comments the reviewed model must
+            # never read.
+            "cut_before_first_remark": cut_before_first_remark,
             "commits_source": commits_source,
             "counts": {
                 "commits": len(commits),

@@ -1653,6 +1653,82 @@ PRs #602–#637 and has no candidates, so the gate fails closed. Exit 2
 is a fixture that does not parse, including one that is not UTF-8 or
 cannot be read.
 
+## Score against an external benchmark (issue #886)
+
+`eval-bench` scores a directory of recorded runs against an external
+benchmark's golden comments and prints an informational report: there is
+no gate field to pass or fail, and nothing downstream reads the report
+as one. The score is span-graded -- the parity gate's own rule
+(`parity_key.span_contains`): a finding counts against a golden comment
+only when it is verified, line-numbered, and its span sits inside the
+golden comment's span, never marker-word grepping. On a mixed set
+(correct and incorrect comments) it reads precision from the
+correct/incorrect attribution; on a positive-only set it reads recall.
+A finding the golden set cannot grade is named unattributed, never
+judged. Every row the scorer leaves out is named with the reason -- the
+scored slice's scope (Python first), a left-side span, no line span --
+and the per-review cost readout (dollars, tokens, wall time) comes from
+the run file's own recorded usage. Exit 2 is a run or row file that does
+not parse; every report exits 0.
+
+`bench-fetch` fetches one dataset version into a scratch directory at a
+pinned revision, the dataset's license and card kept alongside. The
+dataset is never vendored. `snapshot-build --cut-before-first-remark`
+builds a benchmark pull request's fixture cut before the first review
+remark -- the graded comments are the answers, and the reviewed model
+must never read them. The flag is recorded in the fixture's manifest,
+and `bench-probe` refuses a fixture that does not carry it, fail closed.
+Two channels the flag does not filter: the PR's own body and the
+commits' messages -- check those by hand when the conversation could
+carry the answers. An explicit `--cutoff` still applies as a floor: the
+build takes the earlier of the two instants, and refuses when no dated
+review remark was fetched, because the flag's guarantee cannot be
+established on such a fixture.
+
+`bench-probe` runs one benchmark pull request end to end -- the review
+(the product's own `eval-run` over the fixture), the span-graded score,
+the benchmark's own published metric, and the verify step -- and writes
+one report. It refuses a fixture whose manifest does not record the
+leak cut, and unlinks a stale run file before the review so a failed
+review cannot leave an old run standing to be scored as this one's.
+The published metric (file-level semantic coverage:
+grouping by path, one judge call per generated comment, greedy
+deduplication, the three rates) is computed with the benchmark's own
+judge prompt behind a judge port: a scripted judge offline, the live
+judge from the operator's machine with its own key, never recomputed
+with a different judge. Both model-backed sections name the model that
+ran -- the vendor section its judge model, the verification section its
+verify model -- and both are always present, carrying a `not_run`
+reason when nothing ran, so an uncomputed number is never read as a
+zero. The verify step feeds the golden comments
+through the quote check and the merge/verify call as if lenses had
+reported them, and scores what survives against the labels; a refused
+verify reply fails closed and is named in the report.
+`--judge-script` and `--judge-model` are two judges, and
+`--verify-script` and `--verify-model` two verify models: each pair is
+mutually exclusive.
+
+```sh
+python -m atlas_reviewer bench-fetch --version v1 --dest /tmp/aacr-scratch
+python -m atlas_reviewer snapshot-build --repo OWNER/NAME --pr N \
+  --head-sha SHA --base-sha SHA --branch BRANCH \
+  --cut-before-first-remark --out /tmp/aacr-fixture
+python -m atlas_reviewer eval-bench --runs /tmp/runs --rows /tmp/aacr-scratch
+python -m atlas_reviewer bench-probe --rows /tmp/aacr-scratch --pr N \
+  --fixture /tmp/aacr-fixture --out draft.md --run-file run.json \
+  --report report.json --judge-script judge.json --verify-script verify.json
+```
+
+The offline rehearsal drives the scripted judge (`--judge-script`, a
+JSON object mapping a generated comment's text to the reference numbers
+it covers) and the scripted verify (`--verify-script`, a JSON object
+`{"drop": {row_id: reason}}`). The live run is the operator's:
+`--allow-live-inference --judge-model MODEL` runs the vendor's judge and
+the verify step's merge call against the operator's own key, spending
+real money. The checked-in fixture slice under `fixtures/aacr/` carries
+its own license and attribution notes; the repository snapshots dataset
+is licensed separately and is never checked in.
+
 ## OpenTelemetry
 
 Agentic reviews emit OpenInference spans when `ATLAS_OTEL_ENDPOINT` is
@@ -1904,9 +1980,9 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise. It may be set higher, up to that completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
-| `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 4 on that command. `review_lens` still defaults to 1 |
+| `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
-| `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 4) |
+| `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
 | `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |
 | `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
@@ -2936,15 +3012,17 @@ D41 records the 2026-11-12 probe that did.
   call reserves its own worst case (D49). Composed with the one timeout
   retry (D58), one logical turn's request can be sent up to
   2 × (`call_retries` + 1) times per attempt — 4 at the default. `pool_size` is 1 to 16. It defaults to
-  1, and `agentic-review` uses 4 when neither `--pool-size` nor
-  `ATLAS_POOL_SIZE` is set. `create_retries` is how many times a 429'd
+  1, and `agentic-review` uses 16 when neither `--pool-size` nor
+  `ATLAS_POOL_SIZE` is set, so every planned lens starts together (the
+  all-at-once decision). `create_retries` is how many times a 429'd
   Sprite create waits and retries before giving up (D62): 0 to 24,
   default 6, the waits doubling from 2s capped at 60s, so the default
   spends about two minutes where #636's three waits spent 7. A Retry-After
   header the 429 carries is honored up to a 120s per-wait cap, and the
   runner's deadline bounds the whole loop sooner. `create_concurrency` is
   how many Sprite creates one review may have in flight at once (1 to 64,
-  default 4); a pooled review passes a gate of that size to every lens
+  default 16, the pool ceiling it serves); a pooled review passes a gate
+  of that size to every lens
   run, and a lens that waits for a slot has the wait in its telemetry.
   The per-call
   input cap is the pinned model's catalog context minus the output
@@ -3153,7 +3231,13 @@ D41 records the 2026-11-12 probe that did.
   file's first is not counted against `max_turns`, nor its call
   against `max_calls`; the dollars, the clocks and the bridge budget
   still bound the read. A single file
-  larger than the window still stops on the input cap (Q26). No
+  larger than the window is read by masking its older pages as a last
+  resort (D1092). An input-cap stop keeps what the lens found (D1100):
+  when the next request is bounded past the input room, the oldest
+  tool results the lens was already shown are replaced by a controller
+  note, as few as make room, and one finalize turn is asked for. The
+  lens is partial, the stop names `max_input_tokens`, and the unread
+  list is not sent back. No
   path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to
   finalize with what it has (#693): the tools stay on the request,
@@ -3285,7 +3369,15 @@ D41 records the 2026-11-12 probe that did.
     written. `limit_stop` is the first limit that stopped a lens -- a
     lens's own run, or its latest re-assessment's refused reservation or
     spent-out call cap (round-1 review of #731, N4) -- or null. Paths
-    stay out of the line. A delta review adds four counts -- `carried`
+    stay out of the line. `lens_summary` (D1105) is one record per
+    lens entry in the draft (a continuation or recovery run of a lens
+    is its own entry with its own `index`; a lens a delta review reused
+    has none): `lens`, `index`, `state`, `attempts`, and, for a lens
+    with a recorded attempt, `attestation`, `turns`, `tool_calls`,
+    `findings`, `dropped`, `unread_files`, `causes` and `nudges` (each a
+    comma-joined list of controller labels), `limit` (the limit that
+    stopped it, or empty), `diff_prefix` and `page_masks`. It carries
+    counts and controller text only: no detail, reason or path. A delta review adds four counts -- `carried`
     (re-anchored, verified carried findings), `carried_unverified`
     (carried without a verified quote, raw unparsed lines included, so
     an all-clear on `carried` cannot hide them), `resolved`, and

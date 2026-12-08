@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import aacr, cli
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.domain import PrEvent
@@ -3788,17 +3788,22 @@ def test_agentic_review_validates_the_page_mask_share_flag(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
 
 
-def test_the_agentic_command_default_pool_stays_four():
-    """Minor 1 (review round 1 of #704): D65's first-wave cost is priced
-    at this default -- the command replaces an unset pool with 4, so a
-    flagless first wave starts its lenses together and each may write the
-    shared prefix. A change to this default must revisit that claim and
-    the decision's cost sentence. Round 2, N1: the replace itself is the
-    pin -- deleting it would leave an unset pool at the dataclass default
-    of 1, and the resolved limits below would say so."""
-    assert cli.AGENTIC_POOL == 4
+def test_the_agentic_command_default_pool_covers_the_plan():
+    """The review starts every planned lens at once (the all-at-once
+    decision): the command replaces an unset pool with the pool ceiling,
+    16, so a flagless review's planned lenses all provision and run
+    together instead of waiting for a wave slot -- each lens still
+    provisions its own Sprite, so nothing about what a lens reviews or
+    how a finding is judged moves. `--pool-size` / `ATLAS_POOL_SIZE` stay
+    the operator's cap for a deployment that wants waves. Round 2, N1
+    (review round 1 of #704): the replace itself is the pin -- deleting
+    it would leave an unset pool at the dataclass default of 1, and the
+    resolved limits below would say so. D65's first-wave cost sentence
+    was priced at the old default; the decision record names the
+    revisit."""
+    assert cli.AGENTIC_POOL == 16
     limits = cli._agentic_limits(argparse.Namespace(), {})
-    assert limits.pool_size == 4
+    assert limits.pool_size == 16
 
 
 # --------------------------------------------------- the delta review (#702)
@@ -4166,6 +4171,189 @@ def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     # recorded, not the null placeholders the loader's schema allows.
     assert record.cost_usd is not None and record.cost_usd > 0
     assert record.wall_seconds is not None and record.wall_seconds > 0
+    # The cost readout's token half: the scripted model reports no token
+    # facts, so the totals stay null rather than claim a zero.
+    assert record.input_tokens is None
+    assert record.output_tokens is None
+
+
+def test_token_totals_sum_the_served_calls_reported_facts():
+    """The run file's token totals come from the settled calls' own
+    reported usage: summed over the calls, each call contributing only
+    the side it reported, and a call with no facts contributing
+    nothing."""
+    from decimal import Decimal
+
+    from atlas_reviewer.call_facts import CallFacts, ServedCall
+
+    def call(
+        prompt: int | None, completion: int | None, *, facts: bool = True
+    ) -> ServedCall:
+        return ServedCall(
+            lens="tracing-correctness-and-invariants",
+            attempt=1,
+            seconds=1.0,
+            cost_usd=Decimal("0.01"),
+            held_usd=None,
+            facts=CallFacts(prompt_tokens=prompt, completion_tokens=completion)
+            if facts
+            else None,
+        )
+
+    totals = cli.TokenTotals()
+    totals.add(call(10_000, 400))
+    totals.add(call(2_000, 90))
+    assert totals.input_tokens == 12_000
+    assert totals.output_tokens == 490
+    # A call whose facts never arrived contributes nothing; a call that
+    # reported only one side moves only that side.
+    totals.add(call(None, None, facts=False))
+    totals.add(call(None, 10))
+    assert totals.input_tokens == 12_000
+    assert totals.output_tokens == 500
+    # All-quiet calls keep the totals None, not a claimed zero.
+    quiet = cli.TokenTotals()
+    quiet.add(call(None, None, facts=False))
+    assert quiet.input_tokens is None and quiet.output_tokens is None
+
+
+def test_eval_bench_scores_a_recorded_run_against_the_fixture_rows(tmp_path):
+    """`eval-bench` reads the eval-run run files and the benchmark rows
+    and writes the informational report: no gate field, every skipped
+    row's reason, the run's own cost readout. Offline throughout."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 7952,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "4936d01872b8719ede33f9a11dc8e898c33d39e4",
+                "coverage_complete": True,
+                "lenses_run": ["tracing-correctness-and-invariants"],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [
+                    {
+                        "severity": "minor",
+                        "path": "comfy_extras/nodes_string.py",
+                        "quote": "def normalize_path(path):",
+                        "verified": True,
+                        "line": 5,
+                        "end_line": 5,
+                        "lens": "tracing-correctness-and-invariants",
+                    }
+                ],
+                "cost_usd": 0.31,
+                "wall_seconds": 60.0,
+                "input_tokens": 41_000,
+                "output_tokens": 990,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+            "--version",
+            "v1",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    # One shape whatever --version says: the report is always the
+    # benchmarks list, one entry per version.
+    assert list(payload) == ["benchmarks"]
+    (report,) = payload["benchmarks"]
+    assert report["informational"] is True
+    assert "never gate" in report["gate_policy"]
+    assert report["dataset_version"] == "v1"
+    assert report["run_head_shas"] == ["4936d01872b8719ede33f9a11dc8e898c33d39e4"]
+    (result,) = report["results"]
+    assert result["own_score"]["hits_on_correct"] == 1
+    assert result["own_score"]["recall_on_correct"] is not None
+    assert result["cost_per_review"]["cost_usd"] == 0.31
+    assert result["cost_per_review"]["input_tokens"] == 41_000
+    reasons = {row["reason"] for row in result["rows_skipped"]}
+    # The run's pull request carries two right-side Python rows, so
+    # nothing about them is skipped.
+    assert reasons == set()
+
+
+def test_eval_bench_names_a_run_the_rows_do_not_cover(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 12,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "0" * 40,
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    # Both checked-in versions report, and both name the run as skipped
+    # for having no rows at this pull request.
+    versions = {report["dataset_version"] for report in payload["benchmarks"]}
+    assert versions == {"v1", "v2"}
+    for report in payload["benchmarks"]:
+        assert report["runs"] == 0
+        (skipped,) = report["runs_skipped"]
+        assert skipped["pr"] == 12
+        assert "no rows" in skipped["reason"]
+
+
+def test_eval_bench_refuses_an_unknown_version(tmp_path):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(tmp_path),
+            "--rows",
+            str(tmp_path),
+            "--version",
+            "v9",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "--version must be one of" in err.getvalue()
 
 
 def test_eval_run_logs_the_tool_results_it_served(tmp_path):

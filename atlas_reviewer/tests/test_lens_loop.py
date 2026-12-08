@@ -577,6 +577,19 @@ def test_the_working_defaults_are_one_retry_and_one_worker():
     assert (resolved.retries, resolved.pool_size) == (1, 1)
 
 
+def test_the_default_create_gate_covers_the_pool():
+    """The all-at-once decision: the create gate's default rises to the
+    pool ceiling it serves. A review that starts every planned lens at
+    once would otherwise re-queue the lenses' creates behind a gate of a
+    wave, and a rate-limited create holds its gate slot through the
+    backoff waits (the gate is held across the create's own retry loop),
+    so the smaller gate could become the wave-maker it was built to
+    replace. The 429 backoff stays the guard; the gate stays the finite
+    cap an operator lowers when a deployment wants the burst spread."""
+    resolved = LIMITS.resolve()
+    assert resolved.create_concurrency == 16
+
+
 def test_a_pool_from_one_to_sixteen_is_accepted():
     assert replace(LIMITS, pool_size=4).resolve().pool_size == 4
     assert replace(LIMITS, pool_size=16).resolve().pool_size == 16

@@ -97,7 +97,11 @@ any final reply with the limit's cause and stop attached, so findings
 already verified survive a limit that would otherwise discard them. The
 attempt is still reported partial, never clean, and no ceiling is
 raised: the reserve comes out of the room the attempt already had, and
-an attempt with no room left ends as it always did.
+an attempt with no room left ends as it always did. The per-call input
+cap has the same reserve by other means (D1100): a request bounded past
+the input room cannot be sent at all, so the oldest tool results the
+lens was already shown are replaced by a controller note, as few as
+make room, and the next turn is that finalize.
 
 The five review limits have defaults Brandon set on 2026-11-11, for
 headroom: a $5 reservation, 50 calls, 50 turns, 20 minutes per lens and
@@ -1934,6 +1938,12 @@ class _Progress:
     masked_bytes: int = 0
     # Passes that had to mask pages of a file still being read (D1092).
     open_file_passes: int = 0
+    # Tool results the input room's reserve replaced so one finalize
+    # turn fits (D1100), and the flag set with them: the unread-list
+    # nudge is not earned after it -- the room that could not hold the
+    # read cannot hold more of it.
+    held_back_results: int = 0
+    input_held: bool = False
     mask_passes: int = 0
     mask_room: int = 0
     repair_sent: bool = False
@@ -3040,6 +3050,7 @@ def run_attempt(
             return _finish(stopped, p)
         if retry_request is None:
             _mask_read_pages(p, limits, messages, model, frame)
+            _hold_back_for_input(p, limits, messages, model, frame)
             _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
@@ -3395,6 +3406,7 @@ def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
         for part in (
             _page_mask_record(p) if p.mask_passes else "",
             _deferred_record(p) if p.deferred_pages else "",
+            _held_back_record(p) if p.held_back_results else "",
         )
         if part
     )
@@ -3406,6 +3418,13 @@ def _deferred_record(p: _Progress) -> str:
         f"{p.deferred_pages} diff_file call(s) were answered with a note "
         "asking for the page next turn, because the turn's earlier pages "
         "left the next request no room for another"
+    )
+
+
+def _held_back_record(p: _Progress) -> str:
+    return (
+        f"{p.held_back_results} older tool result(s) were replaced when the "
+        "next request passed the input room, so one finalize turn would fit"
     )
 
 
@@ -3871,6 +3890,162 @@ def _limit_finalize_nudge(reserve: LimitHit) -> str:
     return f"{reserve.limit} is at its edge ({reserve.observed}). {_FINALIZE_NOW}"
 
 
+HELD_BACK_NOTE = "[controller note] This tool result"
+
+
+def _held_back_note(size: int) -> str:
+    """What stands in a result the input room's reserve took (D1100).
+    Controller text only, like the page mask's note; it invites no
+    re-read, because the turn it makes room for is the finalize."""
+    return (
+        f"{HELD_BACK_NOTE} ({size} bytes) was delivered in full earlier in "
+        "this attempt. Its text has been removed from the conversation "
+        "because the conversation had passed the model's input room."
+    )
+
+
+@dataclass(frozen=True)
+class _ResultRef:
+    """One tool result in the conversation: its message, its place in
+    that message, and its bytes."""
+
+    message: int
+    index: int
+    size: int
+
+
+def _answered_results(p: _Progress, messages: list[Message]) -> list[_ResultRef]:
+    """Every tool result already in an answered request, oldest first,
+    that replacing would shorten: not one a note already stands in for."""
+    floor = len(_held_back_note(0).encode()) + 8
+    out: list[_ResultRef] = []
+    for at, message in enumerate(messages[: p.sent_messages]):
+        if not isinstance(message, ToolResults):
+            continue
+        for index, text in enumerate(message.results):
+            size = len(text.encode())
+            if size > floor and not text.startswith("[controller"):
+                out.append(_ResultRef(at, index, size))
+    return out
+
+
+def _with_results_held(
+    messages: list[Message], taken: list[_ResultRef]
+) -> list[Message]:
+    """`messages` with each taken result replaced by the note. The input
+    is left as it was, so a caller can price the outcome before keeping
+    it."""
+    out = list(messages)
+    for ref in taken:
+        message = out[ref.message]
+        assert isinstance(message, ToolResults)
+        results = list(message.results)
+        results[ref.index] = _held_back_note(ref.size)
+        out[ref.message] = ToolResults(tuple(results))
+    return out
+
+
+def _fewest_oldest(
+    refs: list[_ResultRef], fits: Callable[[list[_ResultRef]], bool]
+) -> list[_ResultRef] | None:
+    """The shortest oldest-first run of `refs` whose replacement `fits`,
+    or None when even all of them do not. Replacing more never raises
+    the bound, so the run is found by halving."""
+    if not fits(refs):
+        return None
+    low, high = 0, len(refs)
+    while low < high:
+        mid = (low + high) // 2
+        if fits(refs[:mid]):
+            high = mid
+        else:
+            low = mid + 1
+    return refs[:low]
+
+
+def _input_room_hit(room: int, bound: int) -> LimitHit:
+    return hit(
+        "max_input_tokens",
+        room,
+        f"{bound} for the next request; older tool results were replaced "
+        "so one more turn fits",
+    )
+
+
+def _may_nudge_for_input(p: _Progress) -> bool:
+    """Whether the input room's reserve may ask for the finalize now: the
+    same waits as the limits' reserve (`_finalize_reserve`) -- one
+    reserve an attempt, and a turn already owed is answered first."""
+    if p.limit_nudged or p.finalizing or p.nudge_awaited:
+        return False
+    return not (
+        (p.held_outcome is not None and not p.held_placed) or p.quote_repair_pending
+    )
+
+
+def _hold_back_for_input(
+    p: _Progress,
+    limits: Limits,
+    messages: list[Message],
+    model: LensModel,
+    frame: TurnRequest,
+) -> None:
+    """The input room's finalize reserve (D1100), before a new request
+    is placed and after the page mask has run. A request bounded past
+    the input room is refused when it is priced, and the attempt used
+    to end there with nothing: no finalize turn fits a conversation that
+    is itself over the cap. Here the oldest tool results already in an
+    answered request -- of any tool, diff pages the mask kept included
+    -- are replaced by a controller note, as few as bring the request
+    and the finalize nudge inside the room, and the next turn is held
+    for "finalize with what you have" through the limits' reserve
+    (#906), so the reply is judged like any final reply and the outcome
+    names the input cap.
+
+    The attempt is marked with the input cap's cause as soon as a result
+    is taken, whether or not the nudge is placed, so it is partial and
+    never clean. A result not yet in an answered request is never taken:
+    the lens has not seen it. Coverage is the controller's own record
+    and is untouched. Off with `page_mask_share` 0, on the shared-prefix
+    path, and for a model that names no input room or bound. When even
+    every answered result does not make room, nothing is changed and the
+    attempt stops on the input cap as before."""
+    if not limits.page_mask_share or p.prefixed:
+        return
+    room = input_room_tokens(model)
+    if room is None:
+        return
+    bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
+    if bound is None or bound <= room:
+        return
+    stop = _input_room_hit(room, bound)
+    nudge = (UserText(_limit_finalize_nudge(stop)),) if _may_nudge_for_input(p) else ()
+
+    def fits(taken: list[_ResultRef]) -> bool:
+        tentative = (*_with_results_held(messages, taken), *nudge)
+        found = _input_bound_tokens(model, replace(frame, messages=tentative))
+        return found is not None and found <= room
+
+    taken = _fewest_oldest(_answered_results(p, messages), fits)
+    if not taken:
+        return
+    messages[:] = _with_results_held(messages, taken)
+    gone = {(ref.message, ref.index) for ref in taken}
+    for slot in p.page_slots:
+        if (slot.message, slot.index) in gone:
+            slot.masked = True
+    p.held_back_results += len(taken)
+    p.input_held = True
+    p.causes.add(Cause.INPUT_CAP)
+    note_page_mask(f"{len(taken)} result(s) held back for the input room")
+    if nudge:
+        p.limit_nudged = True
+        p.reserve_hit = stop
+        p.nudges.append("input-room")
+        note_nudge("input-room")
+        messages.extend(nudge)
+
+
 def _hold_back_finalize(
     p: _Progress,
     limits: Limits,
@@ -4100,7 +4275,8 @@ def _accept_or_repair(
         # The newest finding-bearing judgment is the evidence a later stop
         # returns, across any follow-up turns (review round 4, probe E).
         p.finding_hold = outcome
-    if not p.prefixed and not p.unread_nudged and not p.finalizing and outcome.unread:
+    asks_reads = not (p.unread_nudged or p.finalizing or p.input_held)
+    if not p.prefixed and asks_reads and outcome.unread:
         # D58 reverses D42's no-nudge rule once: the unread list goes back
         # before a final reply is accepted, so a triaging model can finish
         # its coverage. The shared-prefix path never earns it: its
