@@ -2065,8 +2065,7 @@ def _review_one(
                 lens_trace.wrap_bridge(bridge), job, traced_model,
                 spend, clock, ledger, key, resolved,
                 deadline, started, session, scrub, evidence_digest,
-                shared_sweep, shared_grounding, shared_cache_write,
-                shared_sweep, shared_grounding, ci_backing,
+                shared_sweep, shared_grounding, shared_cache_write, ci_backing,
             )  # fmt: skip
 
     def run_bridge_call(**overrides: Any) -> RunnerReport:
