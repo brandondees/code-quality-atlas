@@ -40,9 +40,20 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TextIO, cast
 
+from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.attestation import AttemptLedger
+from atlas_reviewer.bench_fetch import (
+    REVISION as AACR_REVISION,
+)
+from atlas_reviewer.bench_fetch import (
+    VERSIONS as AACR_VERSIONS,
+)
+from atlas_reviewer.bench_key import load_rows as bench_load_rows
+from atlas_reviewer.bench_score import report as bench_report
+from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
+from atlas_reviewer.bench_score import score_run as bench_score_run
 from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
     SourceTrees,
@@ -520,6 +531,10 @@ class _Run:
     # wants it and handed to the review here; None for every other
     # command, and for an eval run that asked for no log.
     usage_log: Callable[[ServedCall], None] | None = None
+    # The run's own token totals, accumulated by the sink every eval run
+    # registers (the cost readout's token half); None when the command
+    # is not an eval run.
+    call_tokens: TokenTotals | None = None
     # The off-route calls that sink's guard caught, one message each,
     # named after the run has written what it has.
     off_route: list[str] = field(default_factory=list)
@@ -2780,6 +2795,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="parity key directory (default: the checked-in key)",
     )
     parity.set_defaults(handler=_cmd_eval_parity)
+    bench = sub.add_parser(
+        "eval-bench",
+        help="score recorded runs against a benchmark's golden rows "
+        "(offline, informational -- never a gate)",
+    )
+    bench.add_argument(
+        "--runs",
+        required=True,
+        help="directory of recorded run JSON files, the eval-run run file's shape",
+    )
+    bench.add_argument(
+        "--rows",
+        required=True,
+        help="directory of benchmark row JSON files, one file per dataset "
+        "version (the checked-in fixture slice, or a fetched dataset)",
+    )
+    bench.add_argument(
+        "--version",
+        help="score one dataset version only (default: every version the rows carry)",
+    )
+    bench.set_defaults(handler=_cmd_eval_bench)
     probe = sub.add_parser(
         "probe-runner",
         help=(
@@ -3149,6 +3185,64 @@ def _cmd_eval_parity(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(str(exc)) from exc
     run.out.write(json.dumps(report, indent=2) + "\n")
     return EXIT_OK if report["gate_pass"] else 1
+
+
+def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
+    """Score recorded runs against a benchmark's golden rows.
+
+    Offline: the runs are recorded files and the rows are checked in or
+    fetched beforehand. Informational only -- the report names no gate
+    and the command exits 0 on every report, however the scores read.
+    The rows' dataset versions each get their own report; a recorded run
+    a version has no rows for is named as skipped, with the reason."""
+    if args.version is not None and args.version not in AACR_VERSIONS:
+        raise UsageError(f"--version must be one of {list(AACR_VERSIONS)}")
+    try:
+        rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+        recorded = load_runs(Path(args.runs))
+    except EvalFormatError as exc:
+        raise UsageError(str(exc)) from exc
+    versions = (args.version,) if args.version else _row_versions(rows)
+    benchmarks = []
+    for version in versions:
+        version_rows = [row for row in rows if row.version == version]
+        scored = []
+        skipped_runs = []
+        for recorded_run in recorded:
+            pr_rows = [row for row in version_rows if row.pr == recorded_run.pr]
+            if not pr_rows:
+                skipped_runs.append(
+                    {
+                        "run": recorded_run.name,
+                        "pr": recorded_run.pr,
+                        "reason": f"the {version} rows carry no rows for "
+                        "this pull request",
+                    }
+                )
+                continue
+            scored.append(
+                bench_score_run(bench_run_from_parity(recorded_run), pr_rows, version)
+            )
+        benchmarks.append(
+            bench_report(
+                scored,
+                dataset_version=version,
+                dataset_revision=AACR_REVISION,
+                runs_skipped=skipped_runs,
+            )
+        )
+    payload = benchmarks[0] if len(benchmarks) == 1 else {"benchmarks": benchmarks}
+    run.out.write(json.dumps(payload, indent=2) + "\n")
+    return EXIT_OK
+
+
+def _row_versions(rows: Sequence[object]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for row in rows:
+        version = getattr(row, "version", None)
+        if isinstance(version, str) and version not in seen:
+            seen.append(version)
+    return tuple(seen)
 
 
 def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
@@ -3572,6 +3666,26 @@ def _eval_lenses(args: argparse.Namespace, event: PrEvent) -> tuple[str, ...] | 
     return tuple(name.strip() for name in raw.split(",") if name.strip())
 
 
+@dataclass
+class TokenTotals:
+    """One eval run's accumulated token usage, summed over the settled
+    calls the usage sink reports. A call whose served facts carry no
+    token counts contributes nothing; a run whose calls all lack them
+    keeps None -- nothing reported is not a reported zero."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def add(self, call: ServedCall) -> None:
+        facts = call.facts
+        if facts is None:
+            return
+        if facts.prompt_tokens is not None:
+            self.input_tokens = (self.input_tokens or 0) + facts.prompt_tokens
+        if facts.completion_tokens is not None:
+            self.output_tokens = (self.output_tokens or 0) + facts.completion_tokens
+
+
 def _run_file_from(
     review: AgenticReview,
     event: PrEvent,
@@ -3579,12 +3693,15 @@ def _run_file_from(
     repetition: int,
     wall_seconds: float,
     cache: Sequence[CacheSession],
+    tokens: TokenTotals | None = None,
 ) -> dict[str, object]:
     """The eval-parity run file (the loader's schema) built from the
     completed review: the lenses' states in the loader's own run/not-run
     reading, and the verified findings with the locations the grader
     matches. The cost and the wall are this run's own settled usage (the
-    spend the review committed, the wall the command took); the
+    spend the review committed, the wall the command took), and the
+    token totals are the settled calls' own reported usage, the cost
+    readout's token half; the
     comparison fields come from the same review and its cache sessions,
     so the validation report builds its per-run table from the file
     alone: `lenses_planned` counts the lens plan's loaded names,
@@ -3667,7 +3784,28 @@ def _run_file_from(
         "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write,
         "previous_turn_misses": misses,
+        "input_tokens": None if tokens is None else tokens.input_tokens,
+        "output_tokens": None if tokens is None else tokens.output_tokens,
     }
+
+
+def _register_usage_sinks(
+    args: argparse.Namespace, run: _Run, providers: Sequence[OpenRouterProvider]
+) -> None:
+    """Every eval run registers a sink, so the run file's token totals
+    accumulate whether or not a usage log was asked for; the log's own
+    per-call guard runs inside the same registration when it exists."""
+    run.call_tokens = TokenTotals()
+    usage_log = _usage_log_sink(args, run, providers)
+
+    def recorded(call: ServedCall) -> None:
+        assert run.call_tokens is not None
+        run.call_tokens.add(call)
+        if usage_log is not None:
+            usage_log(call)
+
+    run.usage_log = recorded
+    note_usage_sink(recorded)
 
 
 def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
@@ -3756,9 +3894,7 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
             return made
 
         args.openrouter_factory = tracked
-    run.usage_log = _usage_log_sink(args, run, providers)
-    if run.usage_log is not None:
-        note_usage_sink(run.usage_log)
+    _register_usage_sinks(args, run, providers)
     started = time.perf_counter()
     try:
         code = _cmd_agentic_review(args, run)
@@ -3810,6 +3946,7 @@ def _write_eval_run_file(
         args.repetition,
         wall_seconds,
         run.cache_sessions,
+        run.call_tokens,
     )
     run_path = Path(args.run_file)
     run_path.parent.mkdir(parents=True, exist_ok=True)
