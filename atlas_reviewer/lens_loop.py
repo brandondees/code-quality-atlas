@@ -97,7 +97,11 @@ any final reply with the limit's cause and stop attached, so findings
 already verified survive a limit that would otherwise discard them. The
 attempt is still reported partial, never clean, and no ceiling is
 raised: the reserve comes out of the room the attempt already had, and
-an attempt with no room left ends as it always did.
+an attempt with no room left ends as it always did. The per-call input
+cap has the same reserve by other means (D1094): a request bounded past
+the input room cannot be sent at all, so the oldest read diff pages the
+lens was already shown are replaced by the mask's note, as few as make
+room, and the next turn is that finalize.
 
 The five review limits have defaults Brandon set on 2026-11-11, for
 headroom: a $5 reservation, 50 calls, 50 turns, 20 minutes per lens and
@@ -1908,6 +1912,12 @@ class _Progress:
     masked_bytes: int = 0
     mask_passes: int = 0
     mask_room: int = 0
+    # Pages the input-room hold-back replaced (D1094): read pages of a
+    # file still open, or among the newest, that the ordinary mask keeps.
+    held_back_pages: int = 0
+    # Set with them: the unread-list nudge is not earned after it -- the
+    # room that could not hold the read cannot hold more of it.
+    input_held: bool = False
     repair_sent: bool = False
     head_reads: set[str] = field(default_factory=set)
     nudges: list[str] = field(default_factory=list)
@@ -2752,6 +2762,7 @@ def run_attempt(
             return _finish(stopped, p)
         if retry_request is None:
             _mask_read_pages(p, limits, messages, model, frame)
+            _hold_back_for_input(p, limits, messages, model, frame)
             _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
@@ -3043,6 +3054,7 @@ def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
         for part in (
             _page_mask_record(p) if p.mask_passes else "",
             _deferred_record(p) if p.deferred_pages else "",
+            _held_back_record(p) if p.held_back_pages else "",
         )
         if part
     )
@@ -3054,6 +3066,14 @@ def _deferred_record(p: _Progress) -> str:
         f"{p.deferred_pages} diff_file call(s) were answered with a note "
         "asking for the page next turn, because the turn's earlier pages "
         "left the next request no room for another"
+    )
+
+
+def _held_back_record(p: _Progress) -> str:
+    return (
+        f"{p.held_back_pages} more read diff page(s), oldest first, were "
+        "replaced when the next request passed the input room, pages of a "
+        "file still being read among them"
     )
 
 
@@ -3112,6 +3132,38 @@ def _maskable_pages(p: _Progress) -> list[_PageSlot]:
     ]
 
 
+def _with_pages_masked(
+    messages: list[Message], slots: list[_PageSlot], notes: dict[int, str]
+) -> list[Message]:
+    """`messages` with each slot's result replaced by its note. Nothing
+    is recorded and the input is left as it was, so a caller can price
+    the outcome before keeping it."""
+    by_message: dict[int, list[_PageSlot]] = {}
+    for slot in slots:
+        by_message.setdefault(slot.message, []).append(slot)
+    out = list(messages)
+    for index, group in by_message.items():
+        message = out[index]
+        assert isinstance(message, ToolResults)
+        results = list(message.results)
+        for slot in group:
+            results[slot.index] = notes[id(slot)]
+        out[index] = ToolResults(tuple(results))
+    return out
+
+
+def _record_masked(p: _Progress, slots: list[_PageSlot]) -> None:
+    """Mark the slots masked. The first time a call's page is masked that
+    call earns one repeat that counts as new content, not a duplicate."""
+    for slot in slots:
+        slot.masked = True
+        if slot.key not in p.reread_credit:
+            p.reread_credit[slot.key] = sum(
+                1 for use in p.tools if (use.tool, use.args) == slot.key
+            )
+            p.seen_calls.discard(slot.key)
+
+
 def _mask_read_pages(
     p: _Progress,
     limits: Limits,
@@ -3147,22 +3199,8 @@ def _mask_read_pages(
     bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
     if bound is None or bound < share * room:
         return
-    by_message: dict[int, list[_PageSlot]] = {}
-    for slot in slots:
-        by_message.setdefault(slot.message, []).append(slot)
-    for index, group in by_message.items():
-        message = messages[index]
-        assert isinstance(message, ToolResults)
-        results = list(message.results)
-        for slot in group:
-            results[slot.index] = notes[id(slot)]
-            slot.masked = True
-            if slot.key not in p.reread_credit:
-                p.reread_credit[slot.key] = sum(
-                    1 for use in p.tools if (use.tool, use.args) == slot.key
-                )
-                p.seen_calls.discard(slot.key)
-        messages[index] = ToolResults(tuple(results))
+    messages[:] = _with_pages_masked(messages, slots, notes)
+    _record_masked(p, slots)
     p.masked_pages += len(slots)
     p.masked_bytes += freed
     p.mask_passes += 1
@@ -3495,6 +3533,113 @@ def _limit_finalize_nudge(reserve: LimitHit) -> str:
     return f"{reserve.limit} is at its edge ({reserve.observed}). {_FINALIZE_NOW}"
 
 
+def _input_room_hit(room: int, bound: int) -> LimitHit:
+    return hit(
+        "max_input_tokens",
+        room,
+        f"{bound} for the next request; older read diff pages were replaced "
+        "so one more turn fits",
+    )
+
+
+def _fewest_oldest(
+    slots: list[_PageSlot], fits: Callable[[list[_PageSlot]], bool]
+) -> list[_PageSlot] | None:
+    """The shortest oldest-first run of `slots` whose masking `fits`, or
+    None when even all of them do not. Masking more never raises the
+    bound, so the run is found by halving."""
+    if not fits(slots):
+        return None
+    low, high = 0, len(slots)
+    while low < high:
+        mid = (low + high) // 2
+        if fits(slots[:mid]):
+            high = mid
+        else:
+            low = mid + 1
+    return slots[:low]
+
+
+def _may_nudge_for_input(p: _Progress) -> bool:
+    """Whether the input-room hold-back may ask for the finalize now: the
+    same waits as the limits' reserve (`_finalize_reserve`) -- one
+    reserve an attempt, and a turn already owed is answered first."""
+    if p.limit_nudged or p.finalizing or p.nudge_awaited:
+        return False
+    return not (
+        (p.held_outcome is not None and not p.held_placed) or p.quote_repair_pending
+    )
+
+
+def _hold_back_for_input(
+    p: _Progress,
+    limits: Limits,
+    messages: list[Message],
+    model: LensModel,
+    frame: TurnRequest,
+) -> None:
+    """The input room's finalize reserve (D1094), before a new request
+    is placed. When the request as it stands is bounded past the input
+    room, the attempt used to end there with nothing: the refusal comes
+    before the call, and no finalize turn fits a conversation that is
+    itself over the cap. Here the oldest read diff pages already in an
+    answered request are replaced by the mask's note, as few as bring
+    the request and the finalize nudge inside the room, and the next
+    turn is held for "finalize with what you have" through the limits'
+    reserve (#906), so the reply is judged like any final reply and the
+    outcome names the input cap.
+
+    This is the last resort after the ordinary mask (D1085): it takes
+    pages that mask keeps -- the newest, and those of a file still being
+    read -- so the attempt is marked with the input cap's cause whether
+    or not the nudge is placed, and is never reported clean. A page not
+    yet in an answered request is never taken: the lens has not seen it.
+    Off with `page_mask_share` 0, on the shared-prefix path, and for a
+    model that names no input room or bound. When even every answered
+    page does not make room, nothing is changed and the attempt stops on
+    the input cap as before."""
+    if not limits.page_mask_share or p.prefixed:
+        return
+    room = input_room_tokens(model)
+    if room is None:
+        return
+    bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
+    if bound is None or bound <= room:
+        return
+    nudge = (
+        (UserText(_limit_finalize_nudge(_input_room_hit(room, bound))),)
+        if _may_nudge_for_input(p)
+        else ()
+    )
+    slots = [
+        slot
+        for slot in p.page_slots
+        if not slot.masked and 0 <= slot.message < p.sent_messages
+    ]
+    notes = {id(slot): _masked_page_note(slot.size) for slot in slots}
+
+    def fits(taken: list[_PageSlot]) -> bool:
+        tentative = (*_with_pages_masked(messages, taken, notes), *nudge)
+        found = _input_bound_tokens(model, replace(frame, messages=tentative))
+        return found is not None and found <= room
+
+    taken = _fewest_oldest(slots, fits)
+    if not taken:
+        return
+    messages[:] = _with_pages_masked(messages, taken, notes)
+    _record_masked(p, taken)
+    p.held_back_pages += len(taken)
+    p.input_held = True
+    p.causes.add(Cause.INPUT_CAP)
+    note_page_mask(f"{len(taken)} page(s) held back for the input room")
+    if nudge:
+        p.limit_nudged = True
+        p.reserve_hit = _input_room_hit(room, bound)
+        p.nudges.append("input-room")
+        note_nudge("input-room")
+        messages.extend(nudge)
+
+
 def _hold_back_finalize(
     p: _Progress,
     limits: Limits,
@@ -3724,7 +3869,8 @@ def _accept_or_repair(
         # The newest finding-bearing judgment is the evidence a later stop
         # returns, across any follow-up turns (review round 4, probe E).
         p.finding_hold = outcome
-    if not p.prefixed and not p.unread_nudged and not p.finalizing and outcome.unread:
+    asks_reads = not (p.unread_nudged or p.finalizing or p.input_held)
+    if not p.prefixed and asks_reads and outcome.unread:
         # D58 reverses D42's no-nudge rule once: the unread list goes back
         # before a final reply is accepted, so a triaging model can finish
         # its coverage. The shared-prefix path never earns it: its

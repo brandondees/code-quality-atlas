@@ -521,6 +521,16 @@ finishes in 121. The 0.6-window batched read now also finishes with
 masking off. The fixture prices every call at a fixed cent, so the
 dollars and minutes a long read costs are still unmeasured.
 
+## Built 2026-12-08: a finalize turn on the input cap
+
+[D1094](../decisions/d1094.md) answers "An input-cap stop discards the
+attempt" above, offline. A request bounded past the input room gives
+up its oldest read diff pages, as few as make room, and the next turn
+is a finalize, so the attempt ends with a judged reply instead of none.
+One file of 1.5 windows, which the ordinary mask cannot help because
+its chain is open, now ends partial with its finding kept. The file is
+still not read in full; that is Q25's per-file fan-out.
+
 ## Not confirmed
 
 - Whether OpenRouter's `/messages` endpoint forwards `context_management`

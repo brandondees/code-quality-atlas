@@ -520,6 +520,10 @@ own `### Q<N>` section further down with full context.)*
   D1091): the batching reader and the turn cap are answered offline.
   Still open: a single file larger than the window, several large
   files read side by side, an input-cap stop discarding the attempt,
+  and any live measurement, dollars included. Update (2026-12-08,
+  D1094): an input-cap stop now keeps the lens's findings through one
+  finalize turn, offline. Still open: a single file larger than the
+  window is not read in full, several large files read side by side,
   and any live measurement, dollars included.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
@@ -602,7 +606,7 @@ snapshot, and the bounded ask stays as fail-safety. The residual and the
 no-rename call are recorded in **D88's update**; §8 Q4 (operator compute
 cost; billing) stays open alongside it.
 
-### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking (D1085), page deferral and uncounted read turns (D1091) built offline; the rest not built *(new, 2026-11-12)*
+### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking (D1085), page deferral and uncounted read turns (D1091), and a finalize turn on the input cap (D1094) built offline; the rest not built *(new, 2026-11-12)*
 
 The agentic per-call input cap is now the pinned model's context minus
 the output reserve, and a prompt that does not fit is refused before it
@@ -709,6 +713,21 @@ stop still discards the attempt; and nothing was measured live. The
 fixture prices every call at a fixed cent, so it says nothing about
 whether a long read fits the per-lens dollars or the lens clock, which
 is where D1091 expects a live one to stop first.
+
+**Update (2026-12-08, D1094) — an input-cap stop no longer discards
+the attempt ([D1094](decisions/d1094.md)).** On Brandon's go-ahead
+("Proceed in order"), offline. When the next request is bounded past
+the input room, the oldest read diff pages already shown to the lens
+are replaced by the mask's note, as few as make room, and the next
+turn is held for a finalize. The reply is judged as usual and the
+outcome names the input cap, so the lens is partial and its findings
+are kept. On the fixture, one file of 1.5 windows used to end with no
+reply at the 13th request; it now ends with an attested reply and its
+finding verified. Still open: the file itself is not read (Q25's
+per-file fan-out); files read side by side; a conversation over the
+room on results that are not diff pages; and every live measurement,
+including whether a model still reports what it concluded from pages
+that have since been replaced.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 

@@ -42,6 +42,9 @@ from atlas_reviewer.lens_loop import (
     ToolCalls,
     ToolRequest,
     ToolResults,
+    UserText,
+    _fewest_oldest,
+    _PageSlot,
     finding_contract,
     run_attempt,
 )
@@ -50,7 +53,7 @@ from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import RunnerStatus
 
-from .agentic import BODY, DIGEST, LENS
+from .agentic import BODY, DIGEST, LENS, final, finding
 from .helpers import FakeClock, LocalSprites
 from .oversized import BYTES_PER_TOKEN, COST, WindowedReader, oversized_pr
 
@@ -598,3 +601,121 @@ def test_an_attempt_that_fails_its_calls_after_a_mask_still_records_the_mask(tmp
     )
     assert Cause.MODEL_ERROR in outcome.causes
     assert outcome.page_masks.startswith("3 read diff page(s)")
+
+
+# ------------------------------------------- the input room's reserve
+
+
+def one_file(window: int, share: float):
+    """One changed file whose diff is `share` of `window`: its chain is
+    open until its last page, so the ordinary mask never frees a page."""
+    return oversized_pr(int(window * BYTES_PER_TOKEN * share), files=1)
+
+
+class _Finder(WindowedReader):
+    """Finalizes with one finding quoted from the file's first line."""
+
+    def turn(self, request):
+        reply = super().turn(request)
+        if not isinstance(reply, FinalReply):
+            return reply
+        return final(
+            finding(
+                location="ledger/part_000.py:1",
+                evidence="total_000000 = ledger.settle(account_000000, amount_000000)",
+            )
+        )
+
+
+def test_a_file_larger_than_the_window_keeps_what_the_lens_found(tmp_path):
+    """One file of 1.5 windows cannot be read whole, and the ordinary mask
+    frees nothing while its chain is open. The attempt used to end on the
+    refusal with no reply. Now the oldest answered pages make room for one
+    finalize turn, the reply is judged, and the outcome is still partial:
+    it names the input cap and the file it did not finish."""
+    pr = one_file(NARROW, 1.5)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_Finder)
+    assert outcome.attestation is Attestation.ATTESTED
+    (kept,) = outcome.findings
+    assert kept.source is not None, kept.problem
+    assert kept.finding.location.path == "ledger/part_000.py"
+    assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_input_tokens"
+    assert outcome.nudges == ("input-room",)
+    assert "more read diff page(s), oldest first" in outcome.page_masks
+    assert model.peak_bound <= model.input_cap
+
+
+def test_the_reserve_takes_only_pages_the_lens_was_already_shown(tmp_path):
+    """The finalize request carries the newest page whole: it had not
+    been in an answered request, so replacing it would drop text the
+    lens never saw. The pages replaced are the oldest in the
+    conversation, and the nudge is the last message."""
+    pr = one_file(NARROW, 1.5)
+    _outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    last = model.requests[-1]
+    assert isinstance(last.messages[-1], UserText)
+    assert "max_input_tokens is at its edge" in last.messages[-1].text
+    pages = [
+        text
+        for message in last.messages
+        if isinstance(message, ToolResults)
+        for text in message.results
+    ]
+    masked = [text.startswith(NOTE) for text in pages]
+    assert not masked[-1]
+    assert masked == sorted(masked, reverse=True)
+    assert 0 < sum(masked) < len(masked)
+
+
+def test_the_unread_list_is_not_sent_back_after_the_reserve(tmp_path):
+    """The room that could not hold the read cannot hold more of it: the
+    finalize reply is accepted with the file unread, and no turn asks
+    the lens to go on reading."""
+    pr = one_file(NARROW, 1.5)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert "unread-files" not in outcome.nudges
+    assert isinstance(model.requests[-1].messages[-1], UserText)
+    assert model.turns == len(model.requests)
+    assert sum(isinstance(m, UserText) for m in model.requests[-1].messages) == 2
+
+
+def test_with_masking_off_the_reserve_is_off_too(tmp_path):
+    pr = one_file(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, limits=UNMASKED)
+    assert outcome.attestation is Attestation.UNACKNOWLEDGED
+    assert outcome.findings == ()
+    assert outcome.page_masks == ""
+
+
+def test_a_model_that_names_no_bound_still_stops_on_the_input_cap(tmp_path):
+    pr = one_file(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_NoBound)
+    assert outcome.attestation is Attestation.UNACKNOWLEDGED
+    assert outcome.page_masks == ""
+
+
+def test_a_read_that_fits_is_never_held_back(tmp_path):
+    """The reserve fires only on a request bounded past the room. The
+    eight-file read the ordinary mask carries ends clean, with no
+    input-room nudge and no input cap cause."""
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert outcome.causes == frozenset()
+    assert outcome.nudges == ()
+    assert "oldest first" not in outcome.page_masks
+
+
+def test_the_fewest_oldest_pages_are_found_by_halving():
+    slots = [_PageSlot(f"f{n}", ("diff_file", str(n)), 10) for n in range(7)]
+    asked = []
+
+    def fits(taken):
+        asked.append(len(taken))
+        return len(taken) >= 3
+
+    assert _fewest_oldest(slots, fits) == slots[:3]
+    assert len(asked) <= 4
+    assert _fewest_oldest(slots, lambda taken: False) is None
+    assert _fewest_oldest(slots, lambda taken: True) == []
