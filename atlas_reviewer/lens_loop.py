@@ -1932,6 +1932,8 @@ class _Progress:
     reread_credit: dict[tuple[str, str], int] = field(default_factory=dict)
     masked_pages: int = 0
     masked_bytes: int = 0
+    # Passes that had to mask pages of a file still being read (D1092).
+    open_file_passes: int = 0
     mask_passes: int = 0
     mask_room: int = 0
     repair_sent: bool = False
@@ -3410,6 +3412,12 @@ def _page_mask_record(p: _Progress) -> str:
         f"{p.masked_pages} read diff page(s), {p.masked_bytes} bytes, were "
         f"replaced by a controller note in {p.mask_passes} pass(es) to keep "
         f"the conversation inside the model's {p.mask_room}-token input room"
+        + (
+            f"; {p.open_file_passes} of them reached into a file still being "
+            "read, which the window could not hold whole"
+            if p.open_file_passes
+            else ""
+        )
     )
 
 
@@ -3442,16 +3450,23 @@ def _input_bound_tokens(model: LensModel, request: TurnRequest) -> int | None:
     return bound
 
 
-def _maskable_pages(p: _Progress) -> list[_PageSlot]:
+def _maskable_pages(p: _Progress, *, open_files: bool = False) -> list[_PageSlot]:
     """The pages a mask may replace now: not among the newest
     `PAGE_MASK_KEEP_RECENT` unmasked pages, already sent to the model in
     an answered request, and of a file whose `diff_file` chain is
     complete in the controller's record and whose every page, the last
     one included, was in an answered request -- a file still being read
     keeps every page, and the request that first carries its last page
-    carries the whole file, so the lens holds it whole at least once."""
+    carries the whole file, so the lens holds it whole at least once.
+
+    `open_files` is the last resort (D1092): every page that is answered
+    and not among the newest, whatever its file's chain. It reads a file
+    larger than the window, at the price of the lens never holding that
+    file whole."""
     shown = [slot for slot in p.page_slots if not slot.masked]
     older = shown[: max(len(shown) - PAGE_MASK_KEEP_RECENT, 0)]
+    if open_files:
+        return [slot for slot in older if slot.message < p.sent_messages]
     unanswered = {slot.path for slot in p.page_slots if slot.message >= p.sent_messages}
     return [
         slot
@@ -3482,18 +3497,28 @@ def _mask_read_pages(
     share = limits.page_mask_share
     if not share or p.prefixed:
         return
-    slots = _maskable_pages(p)
-    if not slots:
-        return
     room = input_room_tokens(model)
     if room is None:
         return
-    notes = {id(slot): _masked_page_note(slot.size) for slot in slots}
-    freed = sum(slot.size - len(notes[id(slot)].encode()) for slot in slots)
-    if freed < PAGE_MASK_MIN_FREED_SHARE * room:
+    # Finished files first. Only when they cannot free enough does the
+    # mask reach into a file still being read (D1092): the case is a
+    # file the window cannot hold whole.
+    last_resort = False
+    for last_resort in (False, True):
+        slots = _maskable_pages(p, open_files=last_resort)
+        notes = {id(slot): _masked_page_note(slot.size) for slot in slots}
+        freed = sum(slot.size - len(notes[id(slot)].encode()) for slot in slots)
+        if slots and freed >= PAGE_MASK_MIN_FREED_SHARE * room:
+            break
+    else:
         return
     bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
     if bound is None or bound < share * room:
+        return
+    if last_resort and bound + PAGE_DEFER_BYTES <= room:
+        # A file still open is masked only when the next page would no
+        # longer fit; until then its pages are kept and finished files
+        # are left to free the room.
         return
     by_message: dict[int, list[_PageSlot]] = {}
     for slot in slots:
@@ -3514,6 +3539,7 @@ def _mask_read_pages(
     p.masked_pages += len(slots)
     p.masked_bytes += freed
     p.mask_passes += 1
+    p.open_file_passes += last_resort
     p.mask_room = room
     note_page_mask(f"{len(slots)} page(s), {freed} bytes")
 
