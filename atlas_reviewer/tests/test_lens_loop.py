@@ -3165,9 +3165,11 @@ def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
 
     thread = threading.Thread(target=waiter)
     thread.start()
-    # The entry signal, not a fixed delay, establishes readiness: once it
-    # is set the waiter is blocked inside the wait, and the land that
-    # follows can only wake it there.
+    # The entry signal, not a fixed delay, establishes readiness: the
+    # land happens at or after the waiter's entry into the wait -- in the
+    # entry window it pre-sets the event the waiter's wait reads, at or
+    # after it, it wakes the waiter inside the wait; the same outcome
+    # either way.
     assert entered.wait(5.0), "the waiter never entered the wait"
     barrier.land()
     assert done.wait(5.0)
