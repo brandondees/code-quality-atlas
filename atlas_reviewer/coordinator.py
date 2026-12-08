@@ -113,10 +113,10 @@ from atlas_reviewer.bridge import (
     SWEEP_CAP,
     Bridge,
     BridgeSecret,
-    _tree_files,
     run_bridge,
     session_for_diff,
     sweep_specs,
+    tree_files,
 )
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
@@ -1255,8 +1255,10 @@ def _start_background_sweep(
     bridge_root: str,
     setup: SetupSpec | None,
     python_candidates: Sequence[str] | None,
-    toolchain: Any | None,
+    toolchain: ToolchainArchive | None,
     toolchain_root: str,
+    spend: Spend,
+    changed: frozenset[str],
 ) -> None:
     """The review's mutant sweep, off the lenses' critical path (speed
     item 1, 2026-12-07): a dedicated runner created through the same
@@ -1281,13 +1283,18 @@ def _start_background_sweep(
     lenses compute the same specs from the same bytes, so the memo's key
     matches. A refused create leaves the memo finished with no verdicts:
     the sweep lenses get no evidence, the way a failed shared sweep
-    already degrades."""
+    already degrades, and so does a review the decision calls off
+    (`spend.halted`: the halt happened before the sweep had a reader)."""
+    # A review the decision calls off -- `spend.halted` -- starts no
+    # sweep either: the halt happened before the sweep had a reader.
+    if spend.halted:
+        return
     selected = sweep_lenses(os.environ) & set(names)
     note = current_review()
     if not selected:
         return
     try:
-        files = _tree_files(trees.head)
+        files = tree_files(trees.head)
     except (tarfile.TarError, OSError, EOFError):
         return
     specs = sweep_specs(diff, files, SWEEP_CAP)
@@ -1321,13 +1328,13 @@ def _start_background_sweep(
 
     def run() -> None:
         try:
-            run_bridge(
+            report = run_bridge(
                 sprites,
                 runner_ledger,
                 trees,
                 body,
                 redactor=redactor,
-                changed=frozenset(f.path for f in split_files(diff)),
+                changed=changed,
                 name=lens_runner_name(event, "mutant-sweep"),
                 deadline_s=deadline_s,
                 clock=clock,
@@ -1340,12 +1347,35 @@ def _start_background_sweep(
                 toolchain=toolchain,
                 toolchain_root=toolchain_root,
             )
-        except BaseException:
+            if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
+                # A report without the body having run -- the tool-limits
+                # refusal, the upload cap, a deadline already spent --
+                # would otherwise end the thread silently with the waiters
+                # still parked on it; the degraded outcome is named in the
+                # telemetry, absent from the block.
+                telemetry.record(
+                    "mutant sweep",
+                    "background failed",
+                    {"status": report.status.value},
+                )
+        except BaseException as exc:  # noqa: BLE001 - the thread is never joined
             # A refused create, a lost api, anything else: the waiting
             # lenses stop waiting and read no evidence, exactly the way a
-            # failed shared sweep degrades.
+            # failed shared sweep degrades. The thread is never joined, so
+            # the failure is recorded here, never raised into nothing.
             shared_sweep.finish_background()
-            raise
+            if telemetry is not None:
+                telemetry.record(
+                    "mutant sweep", "background failed", {"error": str(exc)}
+                )
+            return
+        finally:
+            # The release cannot depend on the body having run:
+            # `run_bridge` can return a failed report before the body --
+            # the tool-limits refusal, the upload cap, a deadline already
+            # spent -- and the body is what completes the memo. Idempotent
+            # after `complete`: the event is already set.
+            shared_sweep.finish_background()
 
     context = copy_context()
     threading.Thread(
@@ -1469,6 +1499,8 @@ def _review_lenses(
         python_candidates=python_candidates,
         toolchain=toolchain,
         toolchain_root=toolchain_root,
+        spend=spend,
+        changed=changed,
     )
 
     def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:

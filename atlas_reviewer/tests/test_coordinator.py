@@ -73,6 +73,7 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     CreateRefusedError,
     DeadlineExceededError,
+    event_runner_name,
     lens_runner_name,
 )
 from atlas_reviewer.sprites_api import parse_retry_after
@@ -7414,17 +7415,10 @@ def test_a_review_that_never_ran_the_pre_pass_carries_no_coverage_section():
     assert "## Tool coverage (grounding pre-pass)" not in draft
 
 
-def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
-    tmp_path,
-):
-    """Speed item 1 (2026-12-07): the sweep starts on its own background
-    runner as soon as a Sprite is ready -- concurrent with the first
-    wave's grounding and model work -- and the sweep lens's first turn
-    reads the background's verdicts through the shared memo. The lens's
-    own runner runs no sweep chunk, and the sweep runner is destroyed
-    when the sweep ends."""
-    import sys
-
+def _sweep_diff_and_trees() -> tuple[str, object]:
+    """The fixture the background-sweep tests review: a guard change in
+    calc.py and a new test file importing it, so the sweep has specs, a
+    group, and a baseline that passes."""
     from atlas_reviewer.bridge_staging import SourceTrees
 
     base_calc = (
@@ -7464,28 +7458,126 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
         OLD,
         HEAD,
     )
+    return the_diff, the_trees
+
+
+def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
+    tmp_path,
+):
+    """Speed item 1 (2026-12-07): the sweep starts on its own background
+    runner as soon as a Sprite is ready -- concurrent with the first
+    wave's grounding and model work -- and the sweep lens's first turn
+    reads the background's verdicts through the shared memo. The review
+    creates the lens's runner and the sweep's, and no others; every sweep
+    chunk's exec names the sweep's runner, so the lens's own runner runs
+    no sweep chunk; and the test waits for the sweep runner's destroy
+    before it ends, so the daemon thread does not outlive the fixture.
+    The review's wall is short on purpose: a regression that parks the
+    sweep lens's bounded wait stalls this test for that bound, not for
+    the default wall."""
+    import sys
+
+    the_diff, the_trees = _sweep_diff_and_trees()
     model = ScriptedLensModel([final()])
     _result, sprites = _lenses(
         tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
         python_candidates=(sys.executable,),
+        limits=replace(LIMITS, review_wall_s=30),
     )  # fmt: skip
     sweep_base = lens_runner_name(EVENT, "mutant-sweep")
 
-    def sweep_created() -> bool:
-        return any(
-            call[0] == "create" and call[1].startswith(sweep_base)
-            for call in sprites.calls
-        )
+    def recorded(kind: str) -> list[str]:
+        return [call[1] for call in sprites.calls if call[0] == kind]
 
     # The background thread races the review's own return: the sweep
-    # runner's create lands while the lenses run or shortly after.
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and not sweep_created():
+    # runner's destroy lands while the lenses run or shortly after.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not any(
+        name.startswith(sweep_base) for name in recorded("delete")
+    ):
         time.sleep(0.05)
-    assert sweep_created(), sprites.calls
+    created = recorded("create")
+    # The sweep adds exactly one create, under the sweep runner's own
+    # name; every other create is one of the review's lens runners (the
+    # attempt's and, when the scripted reply leaves files unread, the
+    # continuation's), which carry the event's own name base.
+    sweep_creates = [name for name in created if name.startswith(sweep_base)]
+    others = [name for name in created if not name.startswith(sweep_base)]
+    assert len(sweep_creates) == 1, created
+    assert others
+    assert all(name.startswith(event_runner_name(EVENT)) for name in others), created
+    assert any(name.startswith(sweep_base) for name in recorded("delete")), (
+        sprites.calls
+    )
+    # The sweep's chunks all ran on the sweep's own runner: the lens's
+    # runner holds no sweep exec.
+    sweep_execs = [
+        call
+        for call in sprites.calls
+        if call[0] == "exec" and "atlas-baseline" in call[2]
+    ]
+    assert sweep_execs
+    assert all(call[1].startswith(sweep_base) for call in sweep_execs)
     # The lens's first turn carries the background's verdicts.
     assert (
         "The controller swept the diff's changed conditions"
         in model.requests[0].messages[0].text
     )
     assert "calc.py:2 negate-condition" in model.requests[0].messages[0].text
+
+
+def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`run_bridge` can return a failed report without ever running the
+    body -- the tool-limits refusal, the upload cap, a deadline already
+    spent -- and the body is what completes the sweep memo. The
+    background's release cannot depend on the body: the sweep lens
+    degrades promptly -- the outcome named in the telemetry, absent from
+    the block -- instead of waiting out the review's wall. The runner is
+    stubbed at the coordinator's own `run_bridge`, so the report returns
+    without a create and without the body, and the elapsed wall clock
+    bounds the degradation the short review wall would otherwise hide."""
+    import sys
+
+    import atlas_reviewer.coordinator as coordinator_module
+    from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
+
+    the_diff, the_trees = _sweep_diff_and_trees()
+    model = ScriptedLensModel([final()])
+    sweep_name = lens_runner_name(EVENT, "mutant-sweep")
+    real_run_bridge = coordinator_module.run_bridge
+
+    def failed_sweep_only(*args: object, **kwargs: object) -> RunnerReport:
+        # The sweep's own runner returns a failed report without the body
+        # ever running; the lenses' runners are untouched.
+        if kwargs.get("name") == sweep_name:
+            return RunnerReport(
+                RunnerStatus.FAILED,
+                CleanupStatus.NOT_CREATED,
+                sweep_name,
+                "the tool limits were refused",
+            )  # fmt: skip
+        return real_run_bridge(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(coordinator_module, "run_bridge", failed_sweep_only)
+    started = time.monotonic()
+    _result, sprites = _lenses(
+        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
+        python_candidates=(sys.executable,),
+        limits=replace(LIMITS, review_wall_s=30),
+    )  # fmt: skip
+    elapsed = time.monotonic() - started
+    assert elapsed < 20, elapsed
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+    # No sweep runner was ever created, and the lens's first turn carries
+    # no sweep block: the degraded outcome, named in the telemetry,
+    # absent from the block.
+    assert not any(
+        call[0] == "create" and call[1].startswith(sweep_base) for call in sprites.calls
+    )
+    assert (
+        "The controller swept the diff's changed conditions"
+        not in model.requests[0].messages[0].text
+    )

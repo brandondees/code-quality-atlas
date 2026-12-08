@@ -5542,6 +5542,8 @@ def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
     assert len(rendered) < 40
     assert all(line.endswith(f"survived ({note})") for line in rendered)
     assert "[... truncated by atlas_reviewer ...]" in text
+
+
 def test_a_background_sweep_serves_the_sweep_lens_bounded():
     """Speed item 1 (2026-12-07): the review's sweep runs on its own
     background runner from the moment a Sprite is ready, and the sweep

@@ -1060,7 +1060,7 @@ def _selector(selector: str) -> str:
 # ------------------------------------------------- controller-side contents
 
 
-def _tree_files(tarball: bytes) -> dict[str, bytes]:
+def tree_files(tarball: bytes) -> dict[str, bytes]:
     """The controller's own copy of one staged tree, extracted in memory
     from the tarball it already holds (`D80` round 2): the same
     `--strip-components=1` shape the runner's extraction uses, keeping
@@ -2443,7 +2443,7 @@ class Bridge:
             self.commits = self.staged.commits
         for rev, data in self.trees.staged():
             if rev in self.staged.commits:
-                self._contents[rev] = _tree_files(data)
+                self._contents[rev] = tree_files(data)
 
     def _mutant_contents(self) -> dict[str, bytes]:
         """MUTANT's controller-side map: the head tree with the recorded
