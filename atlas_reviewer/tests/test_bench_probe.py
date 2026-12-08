@@ -715,6 +715,11 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
     _leak_cut(fixture)
+    # The grounding inputs are checked at the probe's front, before the
+    # script files are parsed -- the fixture carries them.
+    from atlas_reviewer.tests.helpers import source_tarball
+
+    (fixture / "source.tar.gz").write_bytes(source_tarball())
     bad_judge = tmp_path / "bad-judge.json"
     bad_judge.write_text("{not json", encoding="utf-8")
     # Not valid UTF-8 at all: the same named refusal, not a raw decoder

@@ -49,10 +49,10 @@ from atlas_reviewer.bench_fetch import (
     VERSIONS as AACR_VERSIONS,
 )
 from atlas_reviewer.bench_fetch import (
-    supplied_revision as bench_supplied_revision,
+    fetch_dataset as bench_fetch_dataset,
 )
 from atlas_reviewer.bench_fetch import (
-    fetch_dataset as bench_fetch_dataset,
+    supplied_revision as bench_supplied_revision,
 )
 from atlas_reviewer.bench_judge import (
     OpenRouterJudge,
@@ -3460,7 +3460,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
             bench_report(
                 [scored],
                 dataset_version=version,
-                dataset_revision=AACR_REVISION,
+                dataset_revision=bench_supplied_revision(Path(args.rows)),
                 vendor=vendor,
             )
         )
