@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Webhook admission: signature, allowlist, duplicate delivery, and a moved head."""
 
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -3127,6 +3128,82 @@ def test_a_progress_record_lets_a_late_code_push_keep_the_review(tmp_path):
     # zero-progress default instead of reading the review's real state.
     assert decisions[0].fields["decision"] == "keep"
     assert decisions[0].fields["lens_fraction"] == "0.75"
+
+
+def test_a_finished_review_logs_one_summary_line_per_lens(tmp_path):
+    """Each lens's record is logged when the review settles (D1105), with
+    the pull request's own fields and the trace id, so the per-lens detail
+    outlives the run directory."""
+    board = Board(tmp_path / "queue.json")
+    telemetry = Telemetry(SystemClock())
+    report = dataclasses.replace(
+        REPORT_COST,
+        trace_id="c" * 32,
+        lens_summaries=(
+            {"lens": "tracing", "state": "partial", "turns": 7, "nudges": "input-room"},
+            {"lens": "security", "state": "clean", "turns": 3},
+        ),
+    )
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, report),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    lines = [e for e in telemetry.events if e.step == "lens summary"]
+    assert [e.fields["lens"] for e in lines] == ["tracing", "security"]
+    assert lines[0].fields["turns"] == 7
+    assert lines[0].fields["nudges"] == "input-room"
+    assert lines[0].fields["pr"] == 7
+    assert lines[0].fields["trace_id"] == "c" * 32
+
+
+def test_a_failing_summary_write_still_publishes_the_review(tmp_path):
+    """The summary line is a log, not a gate: a sink that raises on it
+    costs the line, and the finished review is published as before."""
+
+    class _SummaryFails(Telemetry):
+        def record(self, phase, step, fields=None, **kw):
+            if step == "lens summary":
+                raise OSError("disk full")
+            return super().record(phase, step, fields, **kw)
+
+    board = Board(tmp_path / "queue.json")
+    telemetry = _SummaryFails(SystemClock())
+    report = dataclasses.replace(
+        REPORT_COST, lens_summaries=({"lens": "tracing", "turns": 7},)
+    )
+    published = []
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, report),
+        publisher=lambda event, got: published.append(got),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    # Mutant: the bare telemetry call restored, which fails the job closed
+    # before the publish.
+    assert published == [report]
+    assert [e for e in telemetry.events if e.step == "lens summary"] == []
+
+
+def test_a_report_with_no_lens_records_logs_no_summary_line(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    telemetry = Telemetry(SystemClock())
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT_COST),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    assert [e for e in telemetry.events if e.step == "lens summary"] == []
+    assert [e for e in telemetry.events if e.step == "review cost"] != []
 
 
 def test_a_finished_review_logs_its_cost(tmp_path):

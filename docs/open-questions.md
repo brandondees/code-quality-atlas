@@ -747,6 +747,18 @@ service has an export endpoint set. So masking (D1085), deferral
 run does say that on this diff every lens stopped reading by its own
 choice before any limit applied.
 
+**Update (2026-12-08, D1105) — a finished service review keeps a
+per-lens record ([D1105](decisions/d1105.md)).** The gap the live run
+above hit: nothing the service keeps said what any one lens did. The
+draft status line now carries one record per lens run (state, attempts,
+turns, tool calls, nudge and cause labels, the limit that stopped it,
+the masking record), and the service writes each as a `lens summary`
+line in `service.jsonl` before the run directory goes. Offline only.
+A second live run can now answer most of what the first could not,
+within two limits: a lens that ran again as a continuation has one
+line per run, and each line describes that run's last attempt, so
+masking on an attempt that was retried is not shown.
+
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 
 **Trigger.** PR [#605](https://github.com/brandondees/code-quality-atlas/pull/605)'s second review round found renames ranked by their new path only (`src/auth.py` → `docs/changelog.md` ranked as docs). The owner then asked for a documented plan for content-based ranking, and for the open question to cover the reverse failure mode below. Docs only; no code behaviour changes with this entry.
