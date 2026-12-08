@@ -5,9 +5,11 @@ the scratch directory through a fake reader, `snapshot-build
 `bench-probe` runs the review, the span score, the scripted judge and
 the scripted verify end to end over the sample-pr fixture."""
 
+import argparse
 import io
 import json
 import shutil
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -909,8 +911,9 @@ def test_the_front_providers_are_configured_for_the_named_models():
         io.StringIO(),
         cli._Credentials({}),
     )
+    args = argparse.Namespace(key_ceiling_usd=None)
     for requested in ("fixture/judge-model", "fixture/verify-model"):
-        provider = cli._bench_provider(run, requested, fake_factory)
+        provider = cli._bench_provider(run, requested, args, fake_factory)
         assert provider.model_id == requested
         assert provider.model_id != MODEL_ID
 
@@ -1145,3 +1148,165 @@ def test_probe_preflights_its_live_providers_at_the_front(tmp_path):
     assert prefight_models == ["fixture/judge-model"]
     assert not run_file.exists()
     assert not report_file.exists()
+
+
+def test_probe_names_a_run_file_load_run_refuses(tmp_path, monkeypatch):
+    """A run file the loader refuses is a usage error naming the file,
+    not a raw traceback -- even though the load happens after the
+    review, where a failed load used to be mistaken for a review
+    failure. The review is stubbed at its probe seam to write the run
+    file a broken review version might leave: parseable JSON that the
+    run-file schema refuses. Fails on revert, where the load's
+    EvalFormatError escaped unmapped as a raw traceback with exit 1."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    return price_cents * quantity\n"
+                )
+            }
+        )
+    )
+    run_file = tmp_path / "probe" / "run.json"
+
+    def review(args, run, fixture):
+        run_file.write_text(json.dumps({"pr": 42}), encoding="utf-8")
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(run_file),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "--run-file" in err.getvalue()
+    assert str(run_file) in err.getvalue()
+    assert "needs a findings list" in err.getvalue()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def test_the_probe_judge_preflight_takes_the_key_ceiling():
+    """The probe's own providers resolve the key ceiling the same way the
+    review's provider does -- --key-ceiling-usd over the env, the env
+    over the $5.00 pilot default -- so a key at the raised ceiling
+    preflights and a key over the unset default does not. Fails on
+    revert, where the probe's providers kept the $5 default and ignored
+    both settings: the at-ceiling key is refused there."""
+    from atlas_reviewer.openrouter import KEY_LIMIT_MAX_USD, OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import OpenRouterFake, key_status, reply
+
+    def factory_with_limit(limit):
+        def factory(key, limits):
+            return OpenRouterProvider(
+                OpenRouterFake(key=reply(key_status(limit=limit, remaining=limit))),
+                key,
+                limits=limits,
+            )
+
+        return factory
+
+    ceiling_env = {
+        "ATLAS_OPENROUTER_API_KEY": "sk-test",
+        "ATLAS_KEY_CEILING_USD": "20",
+    }
+    plain_env = {"ATLAS_OPENROUTER_API_KEY": "sk-test"}
+    no_ceiling = argparse.Namespace(key_ceiling_usd=None)
+    by_env = cli._bench_provider(
+        cli._Run(dict(ceiling_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        no_ceiling,
+        factory_with_limit(20),
+    )
+    assert by_env.key_ceiling == Decimal(20)
+    by_flag = cli._bench_provider(
+        cli._Run(dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        argparse.Namespace(key_ceiling_usd="20"),
+        factory_with_limit(20),
+    )
+    assert by_flag.key_ceiling == Decimal(20)
+    with pytest.raises(cli.UsageError, match="preflight failed"):
+        cli._bench_provider(
+            cli._Run(
+                dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})
+            ),
+            "fixture/judge-model",
+            no_ceiling,
+            factory_with_limit(20),
+        )
+    assert KEY_LIMIT_MAX_USD == Decimal("5.00")
+
+
+def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
+    """A head tree over the review's archive cap is refused with what
+    actually went wrong: the target repo's tree is over the review's
+    limit and snapshot-build cannot shrink it -- the fixture *was* built
+    with snapshot-build, so the old 'build the fixture with
+    snapshot-build' hint sent the operator in a circle. Fails on
+    revert, where the refused branch's hint named the rebuild."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    # The size cap is checked before the archive is parsed, so the bytes
+    # only have to be over it -- one byte over the review's own upload
+    # limit, as test_runner_lifecycle drives refused_archive itself.
+    (fixture / "source.tar.gz").write_bytes(b"\0" * (EXEC_STDIN_MAX_BYTES + 1))
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "head tree is refused" in err.getvalue()
+    assert "over the review's archive limit" in err.getvalue()
+    assert "snapshot-build cannot shrink it" in err.getvalue()
+    assert not (tmp_path / "probe" / "report.json").exists()

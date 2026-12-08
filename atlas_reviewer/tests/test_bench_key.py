@@ -111,6 +111,21 @@ def test_parse_row_reorders_a_reversed_line_span():
     assert (row.line_start, row.line_end) == (4, 9)
 
 
+def test_parse_row_fills_the_span_from_a_supplied_from_line():
+    """The vendor's evaluation guide: "One supplied line endpoint fills
+    the other" -- a row carrying only from_line grades the one-line
+    span at it, instead of being refused for the missing to_line."""
+    row = aacr.parse_row(_row(from_line=9, to_line=None), "v1.json", 0)
+    assert (row.line_start, row.line_end) == (9, 9)
+
+
+def test_parse_row_fills_the_span_from_a_supplied_to_line():
+    """The fill runs the other way too: a row carrying only to_line
+    grades the one-line span at it."""
+    row = aacr.parse_row(_row(from_line=None, to_line=4), "v1.json", 0)
+    assert (row.line_start, row.line_end) == (4, 4)
+
+
 def test_parse_row_refuses_a_file_that_does_not_name_a_version(tmp_path: Path):
     with pytest.raises(EvalFormatError, match="does not name a dataset version"):
         aacr.parse_row(_row(), "dataset.json", 0)
