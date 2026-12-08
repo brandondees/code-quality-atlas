@@ -5096,9 +5096,6 @@ def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
     """The flag is the span's start-time fields, not a success-only `after`
     callback: a refused create's span records it the same way a settled
     one does, so a Phoenix query reads every create the same way."""
-    from atlas_reviewer.fakes import MemoryLedger as _Ledger
-    from atlas_reviewer.runner import RunnerJob, run_disposable
-
     telemetry = Telemetry(FakeClock())
     api = FakeSprites(
         fail_on={"create": RefusedError("Sprites HTTP 409: sprite already exists")}
@@ -5106,7 +5103,7 @@ def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
     with pytest.raises(CreateRefusedError):
         run_disposable(
             api,
-            _Ledger(),
+            MemoryLedger(),
             RunnerJob(SOURCE_TARBALL, TOOLS),
             name=NAME,
             deadline_s=600.0,
