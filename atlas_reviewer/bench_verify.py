@@ -156,10 +156,15 @@ def verify_rows(
     outcomes: list[RowOutcome] = []
     minted: list[MintedFinding] = []
     for row in in_scope:
-        evidence = _grounded(row, sources, old_lines)
-        finding = _golden_finding(row, evidence or "")
+        grounded = _grounded(row, sources, old_lines)
+        evidence, norm_start, norm_end = (
+            grounded
+            if grounded is not None
+            else ("", row.line_start or 1, row.line_end or 1)
+        )
+        finding = _golden_finding(row, evidence, norm_start, norm_end)
         check: QuoteCheck | None = (
-            None if evidence is None else check_quote(finding, sources)
+            None if grounded is None else check_quote(finding, sources)
         )
         verified = isinstance(check, Verified)
         if check is not None:
@@ -216,13 +221,18 @@ def _grounded(
     row: BenchRow,
     sources: SourceText,
     old_lines: Mapping[str, Mapping[int, str]],
-) -> str | None:
+) -> tuple[str, int, int] | None:
     """The golden span's own lines, read from the tree the verify step
     checks: the head's lines on the right side, the diff's removed lines
-    by their old-file numbers on the left. None when the span grounds on
-    nothing -- the path is absent, or the span runs past what the tree
-    carries -- which is the quote check's own honest refusal, named in
-    the row's outcome rather than smothered under a prose quote."""
+    by their old-file numbers on the left. The span's boundary blank
+    lines and the citation bounds are normalized together -- the
+    evidence is trimmed and the bounds move with it -- so a golden whose
+    span starts or ends on blank lines is checked at the span its text
+    actually quotes, not refused by a trim the citation never learned
+    about. None when the span grounds on nothing -- the path is absent,
+    the span runs past what the tree carries, or every line it names is
+    blank -- which is the quote check's own honest refusal, named in the
+    row's outcome rather than smothered under a prose quote."""
     start, end = row.line_start, row.line_end
     if start is None or end is None or start < 1 or end < start:
         return None
@@ -230,13 +240,26 @@ def _grounded(
         lines = sources.head.get(row.path)
         if lines is None or end > len(lines):
             return None
-        return "\n".join(lines[start - 1 : end])
-    file_lines = old_lines.get(row.path)
-    if file_lines is None or any(
-        line not in file_lines for line in range(start, end + 1)
-    ):
+        span = lines[start - 1 : end]
+    else:
+        file_lines = old_lines.get(row.path)
+        if file_lines is None or any(
+            line not in file_lines for line in range(start, end + 1)
+        ):
+            return None
+        span = tuple(file_lines[line] for line in range(start, end + 1))
+    lead = 0
+    while lead < len(span) and not span[lead].strip():
+        lead += 1
+    tail = len(span)
+    while tail > lead and not span[tail - 1].strip():
+        tail -= 1
+    if lead == tail:
+        # Every line the span names is blank: the evidence quotes
+        # nothing, and the refusal stands.
         return None
-    return "\n".join(file_lines[line] for line in range(start, end + 1))
+    evidence = "\n".join(span[lead:tail])
+    return evidence, start + lead, start + tail - 1
 
 
 def old_lines_from_diff(diff: str) -> dict[str, dict[int, str]]:
@@ -304,18 +327,25 @@ def _drop_reason(
 
 def _ungrounded_reason(row: BenchRow) -> str:
     if row.side == RIGHT:
-        return "the golden's span is not in the head tree, or runs past it"
-    return "the golden's span is not wholly among the diff's removed lines"
+        return (
+            "the golden's span grounds on nothing in the head tree -- the "
+            "path is absent, the span runs past the file, or every line it "
+            "names is blank"
+        )
+    return (
+        "the golden's span grounds on nothing among the diff's removed "
+        "lines -- the path is absent, the span runs past the removed run, "
+        "or every line it names is blank"
+    )
 
 
-def _golden_finding(row: BenchRow, evidence: str) -> Finding:
+def _golden_finding(row: BenchRow, evidence: str, start: int, end: int) -> Finding:
     """The golden comment as the lens contract's finding: the comment's
     own prose as the statement -- what the verify call judges -- and the
     span's grounded lines as the evidence quote -- what the quote check
-    verifies -- under the harness's neutral severity, since the verify
-    step judges the evidence, not the grade."""
-    start = row.line_start if row.line_start is not None else 1
-    end = row.line_end if row.line_end is not None else start
+    verifies, at the span the grounding normalized the citation to --
+    under the harness's neutral severity, since the verify step judges
+    the evidence, not the grade."""
     return Finding(
         location=LineRange(row.path, start, end),
         severity=Severity.MINOR,

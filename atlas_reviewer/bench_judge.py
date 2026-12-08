@@ -55,11 +55,12 @@ VENDOR_JUDGE_SAMPLING = {
     "thinking": "disabled",
 }
 """The vendor's own judge call settings at the pinned revision
-(`match_llm_file_level`'s chat call). Recorded in the report's vendor
-section; the live judge's transport -- the provider port -- owns its
-request's sampling today, so pinning these on the wire is the live
-adapter's remaining item, and the recording is what keeps the gap
-visible rather than silently smoothed over."""
+(`match_llm_file_level`'s chat call) -- the call's TARGETS. The report
+records them as targets, with the applied sampling unknown: the live
+judge's transport -- the provider port -- owns its request's sampling
+and the adapter does not enforce the vendor's settings yet, so the
+sampling stays unpinned until then, and the recording keeps that gap
+visible rather than silently presenting the targets as applied."""
 
 _ARRAY = re.compile(r"\[[\d,\s]*\]")
 
@@ -319,7 +320,18 @@ def vendor_metric(
         "judge_prompt_version": JUDGE_PROMPT_VERSION,
         "judge": type(judge).__name__,
         "judge_model": getattr(judge, "model", None),
-        "judge_sampling": dict(VENDOR_JUDGE_SAMPLING),
+        # The vendor's settings are the call's TARGETS at the pinned
+        # revision; what the live transport actually applied is unknown
+        # -- the provider port owns the request's sampling and the
+        # adapter does not enforce the vendor's settings yet -- so the
+        # sampling is recorded as unpinned until then, not silently
+        # presented as applied.
+        "judge_sampling": {
+            "vendor_targets": dict(VENDOR_JUDGE_SAMPLING),
+            "applied": "unknown -- the provider transport owns the sampling; "
+            "the adapter does not enforce the vendor's settings yet",
+            "pinned": False,
+        },
         "expected_notes": expected_notes,
         "generated_notes": generated_notes,
         "matched_file_semantic_notes": len(covered),

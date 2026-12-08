@@ -135,14 +135,14 @@ def test_a_golden_whose_span_is_absent_is_unverified_with_the_reason():
     (row,) = report["rows"]
     assert row["verified"] is False
     assert row["quote_source"] == "not grounded"
-    assert "not in the head tree" in row["drop_reason"]
+    assert "grounds on nothing in the head tree" in row["drop_reason"]
 
 
-def test_a_grounded_span_the_quote_check_refuses_carries_the_check_s_reason():
-    """The fixture's line 3 is an empty line: the span grounds (the line
-    is there), the quote check runs and refuses it -- the evidence
-    quotes nothing -- and the row's reason is that refusal, not the
-    ungrounded text a not-verified row would otherwise carry."""
+def test_a_span_that_names_only_blank_lines_is_refused():
+    """The fixture's line 3 is an empty line: a span that names only
+    blank lines quotes nothing even after the boundary normalization --
+    the evidence is refused entirely, and the row is unverified with the
+    grounding's own reason, never reaching the verify call."""
     report = bench_verify.verify_rows(
         [_row(note="this comment quotes nothing at all", from_line=3, to_line=3)],
         _EVENT,
@@ -154,8 +154,35 @@ def test_a_grounded_span_the_quote_check_refuses_carries_the_check_s_reason():
     assert report["outcomes"]["dropped_correct"] == 1
     (row,) = report["rows"]
     assert row["verified"] is False
-    assert row["quote_source"] == "not verified"
-    assert row["drop_reason"] == "the evidence quotes nothing"
+    assert row["quote_source"] == "not grounded"
+    assert "grounds on nothing in the head tree" in row["drop_reason"]
+
+
+def test_a_span_starting_on_blank_lines_is_normalized_with_its_bounds():
+    """A correct golden whose span starts on blank lines is kept: the
+    boundary blanks and the citation bounds are normalized together, so
+    the quote check runs at the span the text actually quotes -- not
+    drifted past a trim the citation never learned about."""
+    # The file's lines 2-3 are blank; the function sits at 4-5. The
+    # golden's span (2,5) starts on two blank lines.
+    report = bench_verify.verify_rows(
+        [
+            _row(
+                note="    return flag",
+                from_line=2,
+                to_line=5,
+            )
+        ],
+        _EVENT,
+        _sources(),
+        ScriptedMerge(),
+        _NONCE,
+        diff="",
+    )
+    assert report["outcomes"]["kept_correct"] == 1
+    (row,) = report["rows"]
+    assert row["verified"] is True
+    assert row["quote_source"] == "head"
 
 
 def test_a_refused_verify_reply_keeps_every_verified_finding():
@@ -285,7 +312,7 @@ def test_a_left_side_span_absent_from_the_diff_is_not_grounded():
     assert report["outcomes"]["dropped_correct"] == 1
     (row,) = report["rows"]
     assert row["quote_source"] == "not grounded"
-    assert "not wholly among the diff's removed lines" in row["drop_reason"]
+    assert "grounds on nothing among the diff's removed lines" in row["drop_reason"]
 
 
 def test_a_cluster_reply_merges_goldens_with_the_merge_named():
@@ -460,11 +487,19 @@ def test_the_vendor_section_names_the_judge_model_and_its_call_settings():
         rows, generated, bench_judge.ScriptedJudge({"unused": (1,)})
     )
     assert metric["judge_model"] is None
+    # The vendor's settings are the call's targets; the applied sampling
+    # is unknown and the sampling is recorded as unpinned until the
+    # adapter enforces them.
     assert metric["judge_sampling"] == {
-        "temperature": 0,
-        "top_p": 0.95,
-        "max_output_tokens": 3000,
-        "thinking": "disabled",
+        "vendor_targets": {
+            "temperature": 0,
+            "top_p": 0.95,
+            "max_output_tokens": 3000,
+            "thinking": "disabled",
+        },
+        "applied": "unknown -- the provider transport owns the sampling; "
+        "the adapter does not enforce the vendor's settings yet",
+        "pinned": False,
     }
 
 
