@@ -132,14 +132,11 @@ def report(
 ) -> dict[str, Any]:
     """The eval report over the scored runs. Informational by
     construction: there is no gate field to read, and ``gate_policy``
-    says     so where a reader would look for one. ``runs_skipped`` names
+    says so where a reader would look for one. ``runs_skipped`` names
     the recorded runs the version has no rows for, with the reason.
-    ``vendor`` is the published metric's section, present whenever the
-    caller has one: when the benchmark's own judge ran it carries the
-    metric -- the second of the two numbers the report keeps side by
-    side, never blended into the span-graded one -- and when no judge is
-    configured it carries a `not_run` reason instead, so an uncomputed
-    number is named, never read as a zero."""
+    ``vendor``, when the benchmark's own judge ran, is the published
+    metric's section -- the second of the two numbers the report keeps
+    side by side, never blended into the span-graded one."""
     own = [row["own_score"] for row in scored]
     head_shas = sorted({row["head_sha"] for row in scored if row["head_sha"]})
     payload = {
