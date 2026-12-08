@@ -61,6 +61,11 @@ READ_PERMISSIONS: Mapping[str, str] = {
     "checks": "read",
     "actions": "read",
     "pull_requests": "read",
+    # The collaborator-permission lookup behind the requester policy's
+    # `permission:` entries (issue #1052) rides the repository Metadata
+    # read every App installation already holds; naming it in the mint
+    # keeps the request explicit about what the token is for.
+    "metadata": "read",
 }
 # Creating a pull-request review requires write. Write on a GitHub App
 # permission includes read on that same permission.

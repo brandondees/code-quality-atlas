@@ -19,11 +19,7 @@ from atlas_reviewer.service import (
     config_from_env,
     handle_delivery,
 )
-from atlas_reviewer.service_admit import (
-    OWNER_ASSOCIATION,
-    REVIEW_COMMAND,
-    admit_comment,
-)
+from atlas_reviewer.service_admit import REVIEW_COMMAND, admit_comment
 from atlas_reviewer.service_queue import Board, JobState
 from atlas_reviewer.telemetry import Telemetry
 
@@ -41,19 +37,21 @@ def _comment_body(
     number=7,
     body=REVIEW_COMMAND,
     login=OWNER,
-    association=OWNER_ASSOCIATION,
+    association="OWNER",
     state="open",
     draft=False,
     include_draft=True,
     include_pull_request=True,
     include_comment=True,
+    include_user=True,
+    owner_login=OWNER,
     created_at="2026-12-02T20:00:00Z",
 ):
     comment = {
         "body": body,
         "created_at": created_at,
         "author_association": association,
-        "user": {"login": login},
+        "user": {"login": login} if include_user else None,
     }
     issue = {
         "number": number,
@@ -66,7 +64,11 @@ def _comment_body(
         issue["draft"] = draft
     payload = {
         "action": action,
-        "repository": {"full_name": repo},
+        "repository": {
+            "full_name": repo,
+            "default_branch": "main",
+            "owner": {"login": owner_login, "type": "User"},
+        },
         "issue": issue,
         "installation": {"id": 42},
     }
@@ -152,8 +154,12 @@ def test_the_comment_checks_run_in_order_and_ignore_with_reasons(tmp_path):
         ({"action": "edited"}, "action"),
         ({"body": "/atlas review now"}, "command"),
         ({"body": "/atlas  review"}, "command"),
-        ({"association": "MEMBER"}, "commenter"),
-        ({"association": "NONE"}, "commenter"),
+        # The trigger identity is the requester policy's (#1052): with
+        # the default policy the repository's owner passes and anyone
+        # else is denied, whatever GitHub's author_association says.
+        ({"login": "someone-else", "association": "MEMBER"}, "commenter"),
+        ({"login": "someone-else", "association": "NONE"}, "commenter"),
+        ({"include_user": False}, "commenter"),
         ({"repo": OTHER}, "allowlist"),
         ({"state": "closed"}, "state"),
         ({"draft": True}, "draft"),
@@ -313,7 +319,7 @@ def test_an_explicit_command_login_replaces_the_owner_association(tmp_path):
     owner = _deliver(
         config,
         board,
-        _comment_body(login=OWNER, association=OWNER_ASSOCIATION),
+        _comment_body(login=OWNER, association="OWNER"),
         head_reader=_reader(),
     )
     assert owner.detail == "ignored:commenter"
@@ -449,6 +455,7 @@ def test_admit_comment_names_the_request_time():
     trigger = admit_comment(payload, frozenset({REPO}))
     assert trigger.repo == REPO
     assert trigger.pr_number == 7
+    assert trigger.requester == OWNER
     assert trigger.updated_at is not None
 
 

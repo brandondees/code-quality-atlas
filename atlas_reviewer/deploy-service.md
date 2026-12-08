@@ -77,16 +77,21 @@ refuses to listen without the webhook secret, the three `ATLAS_GITHUB_APP_*`
 values and `ATLAS_GITHUB_INSTALLATION_ID`, and, for the default `openrouter`
 provider, `ATLAS_ALLOW_LIVE_INFERENCE=1`.
 
-`ATLAS_REVIEW_COMMAND_LOGIN` is a setting, not a secret: it names the one
-login whose `/atlas review` comment queues a review, compared without
-case. Unset, the trigger stays with the repository's owner as GitHub
-computes it — the comment's `author_association` must be `OWNER` — and
-the setting exists for a deployment whose review commands come from an
-account that is not the owner. One boundary: `OWNER` is the association
-GitHub computes for the owner of a user-owned repository; on a
-repository owned by an **organization**, the org's owner role comes
-through as `MEMBER`, so an org-owned deployment names its triggering
-account here rather than relying on the association.
+`ATLAS_REVIEW_COMMAND_LOGIN` is a setting, not a secret: it names the
+default requester. The default requester policy is the repository's
+owner — the payload's `repository.owner` login on a user-owned repo,
+compared without case — and this setting replaces that default with one
+login, compared without case. A repository can carry its own policy in
+the `review_requesters:` line of its default-branch `REVIEW.md`
+(D1055, issue #1052), which replaces the default when present and
+usable;
+entries are `owner`, `permission:<write|maintain|admin>`, `user:<login>`
+and `team:<org>/<slug>`, and a line that is unusable in any way falls
+back to the default whole, never to a partial list. The `permission:`
+entries are decided with a collaborator-permission lookup under the
+handler's shared read budget; `team:` entries and `owner` on an
+org-owned repository match no one until the App holds Organization
+Members: read, which is today's behavior there, not a widening.
 
 The OpenInference export settings ride the same non-secret route into
 the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with
@@ -366,11 +371,15 @@ coordinator's reason. A reused lens the round re-assessed under D73
 
 One `issue_comment` delivery queues too, on the comment trigger (D105): a
 `created` comment on an open, non-draft pull request in an allowlisted
-repository, posted by the repository's owner (or the one login
+repository, from a requester the repository's requester policy admits
+(issue #1052: the `review_requesters:` line of the default-branch
+`REVIEW.md`, defaulting to the repository's owner or the one login
 `ATLAS_REVIEW_COMMAND_LOGIN` names), whose trimmed body is exactly
 `/atlas review`, queues the usual review of the pull request's current
 head — the queue's dedupe and the head-change policy decide from there
-exactly as a `pull_request` delivery's would. The comment payload names
+exactly as a `pull_request` delivery's would. A comment whose requester
+is the service's own bot login is dropped before any policy check, even
+when the policy names that login. The comment payload names
 the issue but not the head, so the service reads the current head with
 one bounded call, and the read's own reply is the authoritative answer
 for the head, the state and the draft flag — a pull request that closed
@@ -380,11 +389,11 @@ queued. A read that fails, runs past the handler's shared read
 budget, or names no head ignores the comment with the gap recorded on the
 telemetry. Everything else on `issue_comment` is ignored with its fixed
 reason — another action, an issue that is not a pull request, a closed or
-draft pull request, a repository off the allowlist, a commenter who is
-not the owner, and any body that trims to something else. The repo's own
+draft pull request, a repository off the allowlist, a requester the
+policy denies, and any body that trims to something else. The repo's own
 `REVIEW.md` narrowing does not apply to the trigger: it narrows
 event-driven admission by the delivery's pull-request fields, which a
-comment payload does not carry, and a review the owner explicitly asked
+comment payload does not carry, and a review the requester explicitly asked
 for is the request itself. The daily spend bounds apply before that read.
 
 **This repository's own setting (D105).** The default-branch `REVIEW.md`

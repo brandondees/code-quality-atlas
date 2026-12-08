@@ -184,20 +184,26 @@ def _updated_at(raw: object) -> datetime | None:
     return parsed
 
 
-# The comment trigger (D105): a review the service runs on request, not
-# on an event. One comment shape is admitted -- a ``created`` comment on
-# an open, non-draft pull request in an allowlisted repository, posted by
-# the repository's owner, whose trimmed body is exactly
+# The comment trigger (D105, identity moved to the requester policy by
+# issue #1052): a review the service runs on request, not on an event.
+# One comment shape is admitted -- a ``created`` comment on an open,
+# non-draft pull request in an allowlisted repository, from a requester
+# the handler's policy admits, whose trimmed body is exactly
 # ``/atlas review`` -- and the pull request's current head SHA is what
-# gets reviewed. Every other ``issue_comment`` delivery is ignored, and
-# so is every comment from anyone else: the trigger is a request the
-# repo's owner makes, not a door any commenter opens. Labels stay out of
-# the trigger on purpose -- the PR author controls them, the same
-# author-controlled input the narrowing above refuses to key on.
+# gets reviewed. Admission here is structural only: the requester's
+# identity is carried out for the policy check, which needs reads this
+# pure module cannot make. Every other ``issue_comment`` delivery is
+# ignored. Labels stay out of the trigger on purpose -- the PR author
+# controls them, the same author-controlled input the narrowing above
+# refuses to key on.
 COMMENT_EVENT = "issue_comment"
 COMMENT_ACTION = "created"
 REVIEW_COMMAND = "/atlas review"
-OWNER_ASSOCIATION = "OWNER"
+# The fixed reason a delivery whose requester is the service's own bot
+# -- the App's ``{slug}[bot]`` login or a configured decoy -- is
+# dropped: the loop the service must not walk through itself, kept even
+# when the repo's policy names that login.
+SELF_REASON = "self"
 
 
 @dataclass(frozen=True)
@@ -205,32 +211,37 @@ class CommentTrigger:
     """A comment that passed admission, without the head SHA: an
     ``issue_comment`` payload carries the issue, never the pull request's
     head, so the caller resolves the current head with one read and
-    builds the ``PrEvent`` from it. ``updated_at`` is the comment's own
-    ``created_at``, the time the request was made."""
+    builds the ``PrEvent`` from it. ``requester`` is the comment's
+    ``user.login``, the identity the requester policy decides on.
+    ``updated_at`` is the comment's own ``created_at``, the time the
+    request was made."""
 
     repo: str
     pr_number: int
+    requester: str = ""
     updated_at: datetime | None = None
 
 
 def admit_comment(
     payload: Mapping[str, Any],
     allowlist: frozenset[str],
-    command_login: str = "",
+    blocked_logins: frozenset[str] = frozenset(),
 ) -> CommentTrigger | Ignored:
     """Admit one already-authenticated ``issue_comment`` payload on the
     comment trigger, or the ``Ignored`` with its fixed reason.
 
-    ``command_login`` narrows the trigger identity to one explicit
-    login, compared without case -- GitHub logins are case-insensitive
-    -- for a deployment whose reviewer commands come from an account
-    that is not the repository's owner. Unset, the trigger identity is
-    the repository's owner as GitHub itself computes it: the comment's
-    ``author_association`` must be ``OWNER``, so no deployment
-    misconfiguration can widen the trigger past the repo's owner.
+    The trigger identity is not decided here: the requester's login is
+    carried out on the trigger and the handler's requester policy -- the
+    per-repo ``review_requesters`` line (#1052), defaulting to the
+    repository's owner or the operator's command login -- admits or
+    denies it. What stays structural is the self-loop guard: a comment
+    whose ``user.login`` is one of ``blocked_logins`` -- the App's own
+    bot login, a configured decoy -- is dropped before any policy check,
+    even when the policy names that login; the bot must never be the
+    door it answers.
 
     The checks run in a fixed order and the first hit wins: action,
-    shape, PR-ness, state, draft, allowlist, commenter, command,
+    shape, PR-ness, state, draft, allowlist, requester, guard, command,
     number. The issue's ``state`` must be ``open`` exactly; a missing
     state is not open. A ``draft`` flag the payload does not carry is
     not a draft here -- the caller's head read names the current head,
@@ -256,25 +267,41 @@ def admit_comment(
     repo = repository.get("full_name")
     if not isinstance(repo, str) or repo not in allowlist:
         return Ignored("allowlist")
-    if not _commenter_ok(comment, command_login):
+    requester = _login_of(comment.get("user"))
+    if requester is None:
         return Ignored("commenter")
+    if requester.lower() in blocked_logins:
+        return Ignored(SELF_REASON)
     body = comment.get("body")
     if not isinstance(body, str) or body.strip() != REVIEW_COMMAND:
         return Ignored("command")
     number = issue.get("number")
     if isinstance(number, bool) or not isinstance(number, int) or number < 1:
         return Ignored("event")
-    return CommentTrigger(repo, number, _updated_at(comment.get("created_at")))
+    return CommentTrigger(
+        repo, number, requester, _updated_at(comment.get("created_at"))
+    )
 
 
-def _commenter_ok(comment: Mapping[str, Any], command_login: str) -> bool:
-    if command_login:
-        user = comment.get("user")
-        login = user.get("login") if isinstance(user, dict) else None
-        if not isinstance(login, str):
-            return False
-        return login.strip().lower() == command_login.strip().lower()
-    return comment.get("author_association") == OWNER_ASSOCIATION
+def _login_of(user: object) -> str | None:
+    """The login a ``user`` (or ``sender``) object carries, stripped, or
+    None when the shape does not name one: no login is no requester, and
+    the policy denies an unidentified requester."""
+    login = user.get("login") if isinstance(user, Mapping) else None
+    if not isinstance(login, str):
+        return None
+    stripped = login.strip()
+    return stripped or None
+
+
+def valid_app_slug(slug: str) -> bool:
+    """Whether the name is a GitHub App slug the grammar carries: ASCII
+    letters, digits and hyphens. The builders that consume the slug --
+    the service's own config, the poster and the status publisher --
+    share this one check, so they cannot drift into accepting different
+    names, and the bot login the self-loop guard derives from it is
+    always a name the same rule produced."""
+    return slug.isascii() and slug.replace("-", "").isalnum()
 
 
 REVIEW_MD = "REVIEW.md"
@@ -776,9 +803,29 @@ def _owner_match(name: str, facts: RequesterFacts) -> bool:
 
 
 def _permission_match(floors: tuple[str, ...], permission: str | None) -> bool:
-    if not floors or not isinstance(permission, str):
-        return False
-    rank = _ROLE_RANK.get(permission.strip().lower())
-    if rank is None:
+    rank = role_rank(permission)
+    if not floors or rank is None:
         return False
     return any(rank >= _ROLE_RANK[level] for level in floors)
+
+
+def role_rank(permission: str | None) -> int | None:
+    """A role's rank in the floor table, or None when the name is not a
+    role the table ranks: an unknown name is no evidence, and the
+    decision denies on it."""
+    if not isinstance(permission, str):
+        return None
+    return _ROLE_RANK.get(permission.strip().lower())
+
+
+def ranked_role(*candidates: object) -> str | None:
+    """The first candidate the floor table ranks -- the collaborator
+    reply's ``role_name`` preferred over its base ``permission`` -- or
+    None when none is a role the table ranks: an unknown name is no
+    evidence, and the caller treats it as the gap."""
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        if role_rank(candidate) is not None:
+            return candidate
+    return None

@@ -413,7 +413,10 @@ def test_the_read_token_mints_issues_read_too(monkeypatch):
     """The parent's mint includes issues read. The mint happens before the
     child exists and `review_argv` builds no --include-issues flag a
     conditional mint could key on, so the grant rides along on every
-    mint; the token stays read-only over the one repository."""
+    mint; the token stays read-only over the one repository. The
+    repository Metadata read rides along too (issue #1052): every App
+    installation holds it, and the requester policy's
+    collaborator-permission lookup names it in the mints it rides on."""
     seen = {}
 
     class Tokens:
@@ -439,6 +442,7 @@ def test_the_read_token_mints_issues_read_too(monkeypatch):
         "actions": "read",
         "pull_requests": "read",
         "issues": "read",
+        "metadata": "read",
     }
 
 

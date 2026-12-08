@@ -93,6 +93,7 @@ from atlas_reviewer.ports import (
     SecretTokenSource,
     TransportError,
 )
+from atlas_reviewer.service_admit import valid_app_slug
 
 API_URL = "https://api.github.com"
 _JSON = "application/vnd.github+json"
@@ -863,7 +864,7 @@ def status_publisher_from_env(
     ):
         raise ValueError("ATLAS_GITHUB_INSTALLATION_ID must be a positive integer")
     slug = _required(env, "ATLAS_GITHUB_APP_SLUG")
-    if not slug.isascii() or not slug.replace("-", "").isalnum():
+    if not valid_app_slug(slug):
         raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
     tokens = AppInstallationTokens(
         transport,

@@ -181,6 +181,15 @@ class GitHubClient:
     def get_repository(self, repo: str) -> Json:
         return self._json(f"/repos/{repo}")
 
+    def get_collaborator_permission(self, repo: str, user: str) -> Json:
+        """The user's effective permission on the repository
+        (`GET /repos/{repo}/collaborators/{user}/permission`): the reply
+        carries the base `permission` and, when the user holds a custom
+        role, its `role_name`. The login is percent-encoded."""
+        return self._json(
+            f"/repos/{repo}/collaborators/{quote(user, safe='')}/permission"
+        )
+
     def get_file(self, repo: str, ref: str, path: str, max_bytes: int) -> bytes:
         """One file's raw contents at a ref. ``ref`` may be a branch
         name, so it is percent-encoded. A missing file is a

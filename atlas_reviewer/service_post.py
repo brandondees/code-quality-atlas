@@ -89,6 +89,7 @@ from atlas_reviewer.service import (
     RateLimited,
     before_send,
 )
+from atlas_reviewer.service_admit import valid_app_slug
 from atlas_reviewer.service_run import (
     ParsedFinding,
     ReviewReport,
@@ -1448,7 +1449,7 @@ def publisher_from_env(
     ):
         raise ValueError("ATLAS_GITHUB_INSTALLATION_ID must be a positive integer")
     slug = _env(env, "ATLAS_GITHUB_APP_SLUG")
-    if not slug.isascii() or not slug.replace("-", "").isalnum():
+    if not valid_app_slug(slug):
         raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
     secret = env.get("ATLAS_GITHUB_WEBHOOK_SECRET", "")
     known = [secret, private_key]
