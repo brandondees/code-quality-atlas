@@ -129,7 +129,7 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.github_fixture import FixtureGitHub
-from atlas_reviewer.grounding import grounding_backing
+from atlas_reviewer.grounding import grounding_backing, listing_completeness
 from atlas_reviewer.harness import SkillBundleHarness, load_bundle
 from atlas_reviewer.history_source import (
     HISTORY_PHASE,
@@ -1393,7 +1393,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 ci_grounding = grounding_backing(
                     ci_collected.items,
                     event.head_sha,
-                    listing_complete=not ci_collected.failures,
+                    listing_complete=listing_completeness(ci_collected.failures),
                     block_present=ci is not None,
                 )
                 ci_bytes = len(ci.content.text.encode("utf-8")) if ci else 0

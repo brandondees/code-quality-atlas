@@ -5415,3 +5415,68 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
     assert review_spans
     attributes = dict(review_spans[0].attributes or {})
     assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]
+
+
+def test_the_rerun_span_list_carries_only_commands_that_ran():
+    """The rerun span list is the record of commands the pass executed in
+    the runner: a result with no exit -- the budget's, the bound's -- is
+    the evidence block's Not-run line to state, and never a rerun. The
+    not-run command's absence from the list is the pin: reverting the
+    filter puts it back and fails here."""
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class MixedBridge:
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            # The test command ran (a red exit, its tail captured); the
+            # lint command never started -- the pass's wall was spent.
+            return (
+                GroundingResult(commands[0], exit=1, tail="F401 unused"),
+                GroundingResult(
+                    commands[1], note="the pass's remaining wall could not fit it"
+                ),
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    the_job = replace(job(), changed=frozenset({"calc.py"}))
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            _grounding_evidence(MixedBridge(), the_job, FakeClock())
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    rerun = attributes["atlas.grounding.rerun"]
+    assert "python3 -m pytest tests/ -q --cov=tooling" in rerun
+    # The lint command's rewritten form -- the changed-file scoping -- is
+    # what a rerun entry would carry; the not-run result must not be
+    # listed in either form.
+    assert "ruff check --force-exclude" not in rerun

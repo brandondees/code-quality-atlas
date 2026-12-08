@@ -1800,10 +1800,10 @@ def test_a_shared_display_name_across_files_backs_only_its_own_path():
 
 
 def test_the_backing_reads_log_items_and_skips_unmatched_kinds():
-    """A job's log item carries its job's key and conclusion, so a job
-    whose listing was capped out can still back through its log; an item
-    of a kind that is not a job's -- a check run, an artifact -- backs
-    nothing."""
+    """A job's log item carries its job's key and conclusion beside the
+    job's own listing item; an item of a kind that is not a job's -- a
+    check run, an artifact -- backs nothing, and its key appears
+    nowhere."""
     from atlas_reviewer.grounding import ci_backing
 
     items = (
@@ -1811,7 +1811,9 @@ def test_the_backing_reads_log_items_and_skips_unmatched_kinds():
             "ci / test", kind=SourceKind.WORKFLOW_LOG, path=".github/workflows/ci.yml"
         ),
         _raw_item(
-            "ci / test", kind=SourceKind.CHECK_RUN, path=".github/workflows/ci.yml"
+            "ci / other-run",
+            kind=SourceKind.CHECK_RUN,
+            path=".github/workflows/ci.yml",
         ),
     )
     backing = ci_backing(items, HEAD)
@@ -2382,3 +2384,74 @@ def test_workflows_touched_in_diff_reads_both_sides_of_a_rename():
     )
     assert ".github/workflows/ci.yml" in workflows_touched_in_diff(diff)
     assert workflows_touched_in_diff("diff --git a/calc.py b/calc.py\n") == frozenset()
+
+
+def test_the_completeness_gate_counts_only_listing_failures():
+    """The completeness gate reads the gather's keyed failures and counts
+    only listing ones: a cut jobs or runs listing -- or a failed listing
+    fetch -- can hide a job, so it backs nothing; a job-log cap cut hides
+    log text, not the job, and does not disable the backing."""
+    from atlas_reviewer.domain import Missing
+    from atlas_reviewer.grounding import listing_completeness
+
+    log_cut = Missing(SourceKey(SourceKind.WORKFLOW_LOG, "ci / test"), "not read: cap")
+    listing_cut = Missing(
+        SourceKey(SourceKind.LISTING, "(jobs of ci)"), "not read: cap"
+    )
+    assert listing_completeness([]) is True
+    assert listing_completeness([log_cut]) is True
+    assert listing_completeness([listing_cut]) is False
+    assert listing_completeness([log_cut, listing_cut]) is False
+
+
+def test_the_backing_gate_wires_the_listing_completeness():
+    """`grounding_backing`'s listing-complete flag flows from
+    `listing_completeness`: a log cut keeps the backing, a listing cut
+    kills it."""
+    from atlas_reviewer.domain import Missing
+    from atlas_reviewer.grounding import grounding_backing, listing_completeness
+
+    items = (_raw_item("ci / test", path=".github/workflows/ci.yml"),)
+    log_cut = Missing(SourceKey(SourceKind.WORKFLOW_LOG, "ci / test"), "not read: cap")
+    backing = grounding_backing(
+        items,
+        HEAD,
+        listing_complete=listing_completeness([log_cut]),
+        block_present=True,
+    )
+    assert set(backing) == {(".github/workflows/ci.yml", "ci / test")}
+
+
+QUOTED_RENAME_DIFF = (
+    'diff --git "a/.github/workflows/my ci.yml" "b/docs/my ci.yml"\n'
+    "index 1111111..2222222 100644\n"
+    '--- "a/.github/workflows/my ci.yml"\n'
+    '+++ "b/docs/my ci.yml"\n'
+    "@@ -1,2 +1,2 @@\n"
+    " name: ci\n"
+    "+jobs:\n"
+)
+
+
+def test_a_quoted_rename_header_gates_too():
+    """git quotes a path with spaces in the `diff --git` header; the
+    quoted form gates the same as the plain form -- the old side is the
+    workflow the merge-base parse still declares."""
+    from atlas_reviewer.grounding import workflows_touched_in_diff
+
+    touched = workflows_touched_in_diff(QUOTED_RENAME_DIFF)
+    assert ".github/workflows/my ci.yml" in touched
+
+
+def test_an_unparseable_header_fails_closed():
+    """A `diff --git` header that parses to neither form -- exotic
+    quoting the gate cannot read -- is a header whose sides are UNKNOWN:
+    fail closed, the header's own line names what fired."""
+    from atlas_reviewer.grounding import workflows_touched_in_diff
+
+    diff = (
+        'diff --git "a/.github/workflows/we\\"ird.yml" b/.github/workflows/we"ird.yml\n'
+        "index 1111111..2222222 100644\n"
+    )
+    touched = workflows_touched_in_diff(diff)
+    assert touched

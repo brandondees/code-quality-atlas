@@ -2739,10 +2739,10 @@ def _grounding_evidence(
                     if command.failure_swallowed
                 ]
                 if swallowed:
-                    # A job green over a swallowed failure backs nothing;
-                    # the commands that rerun for that reason are named
-                    # here (trace-only, issue #926), beside the backed and
-                    # rerun lists.
+                    # Commands marked as swallowing failure -- the
+                    # construct and shell rules the parse applies -- back
+                    # nothing and rerun; the span names them (trace-only,
+                    # issue #926), beside the backed and rerun lists.
                     note.set("atlas.grounding.swallowed", "; ".join(swallowed))
             _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens

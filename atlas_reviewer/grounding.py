@@ -35,7 +35,13 @@ from dataclasses import dataclass, replace
 
 import yaml
 
-from atlas_reviewer.domain import Conclusion, EvidenceItem, SourceKind, ToolInfo
+from atlas_reviewer.domain import (
+    Conclusion,
+    EvidenceItem,
+    Missing,
+    SourceKind,
+    ToolInfo,
+)
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 
@@ -91,7 +97,8 @@ _STDERR_TAIL_CHARS = 600
 # The workflow files the pass reads, under the directory GitHub reserves
 # for them.
 _WORKFLOW_DIR = ".github/workflows/"
-_DIFF_HEADER = re.compile(r"^diff --git a/(.+) b/(.+)$", re.MULTILINE)
+_DIFF_HEADER = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+_DIFF_HEADER_QUOTED = re.compile(r'^diff --git "a/(.+)" "b/(.+)"$')
 _WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 # The tool each classified command names, and the file types it covers,
@@ -363,13 +370,37 @@ def workflows_touched_in_diff(diff_text: str) -> frozenset[str]:
     --git` header: a rename that moves a workflow out of
     `.github/workflows` has its new path outside the directory, while the
     merge-base parse still declares the old file's commands -- so the old
-    side gates the same way an in-place edit does."""
+    side gates the same way an in-place edit does. git quotes a path with
+    spaces (or special characters) in the header; the quoted form gates
+    the same, and a header that parses to neither form -- exotic quoting
+    the gate cannot read -- fails closed: the header's own line names
+    what fired."""
     touched: set[str] = set()
-    for match in _DIFF_HEADER.finditer(diff_text):
-        for side in (match.group(1), match.group(2)):
+    for line in diff_text.split("\n"):
+        if not line.startswith("diff --git "):
+            continue
+        quoted = _DIFF_HEADER_QUOTED.fullmatch(line)
+        plain = _DIFF_HEADER.fullmatch(line)
+        if quoted is not None:
+            sides = (quoted.group(1), quoted.group(2))
+        elif plain is not None:
+            sides = (plain.group(1), plain.group(2))
+        else:
+            touched.add(line)
+            continue
+        for side in sides:
             if side.startswith(_WORKFLOW_DIR) and side.endswith(_WORKFLOW_SUFFIXES):
                 touched.add(side)
     return frozenset(touched)
+
+
+def listing_completeness(failures: Iterable[Missing]) -> bool:
+    """Whether the CI gather's listings were read whole: a keyed failure
+    on a listing -- the runs of the head, the jobs of a run, the check
+    runs of a commit -- means the listing was cut or its fetch failed,
+    and the jobs it would have held are UNKNOWN; a job-log or artifact
+    cut hides log text, not a job, and does not count."""
+    return not any(failure.key.kind is SourceKind.LISTING for failure in failures)
 
 
 def ci_backed_results(
@@ -779,17 +810,6 @@ def _disables_errexit(run_text: str) -> bool:
                 "set +e",
                 "set +o errexit",
             ):
-                return True
-    return False
-
-
-def _sets_pipefail(run_text: str) -> bool:
-    """Whether the step's run text turns pipefail on -- a `set -o
-    pipefail` segment -- so a pipeline's exit is its first failing
-    command's and the job's green conclusion speaks for the check."""
-    for line in run_text.split("\n"):
-        for segment in _CHAIN_SPLIT.split(line):
-            if segment and segment.strip().rstrip(";").strip() == "set -o pipefail":
                 return True
     return False
 
