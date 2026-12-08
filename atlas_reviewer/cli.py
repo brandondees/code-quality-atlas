@@ -209,6 +209,7 @@ from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     KEY_LIMIT_MAX_USD,
+    MODEL_ID,
     OpenRouterProvider,
     model_route,
 )
@@ -3514,7 +3515,9 @@ def _probe_verification(
         drops = json.loads(Path(script).read_text(encoding="utf-8")).get("drop", {})
         model: ModelProvider = ScriptedVerifyModel(drops)
     else:
-        model = _bench_provider(run, args.verify_model)
+        model = _bench_provider(
+            run, args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
+        )
     event = load_event(fixture / "event.json")
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
