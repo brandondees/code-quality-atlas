@@ -1377,10 +1377,29 @@ def _start_background_sweep(
             # after `complete`: the event is already set.
             shared_sweep.finish_background()
 
+    _start_sweep_thread(run, shared_sweep, telemetry)
+
+
+def _start_sweep_thread(
+    run: Callable[[], None],
+    shared_sweep: SharedSweep,
+    telemetry: Telemetry | None,
+) -> None:
+    """The background sweep's thread launch: a daemon thread running the
+    sweep under the review's own span context, and a start that raised --
+    thread exhaustion, an interpreter already shutting down -- releasing
+    the waiters itself, because a sweep nobody will run must not park
+    them; the outcome is named in the telemetry."""
     context = copy_context()
-    threading.Thread(
+    thread = threading.Thread(
         target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
-    ).start()
+    )
+    try:
+        thread.start()
+    except BaseException as exc:  # noqa: BLE001 - the thread never started
+        shared_sweep.finish_background()
+        if telemetry is not None:
+            telemetry.record("mutant sweep", "background failed", {"error": str(exc)})
 
 
 def _review_lenses(
