@@ -218,6 +218,7 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.pricing import ModelTerms, PricingUnknownError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
 from atlas_reviewer.quotes import SourceText, Verified, check_all, with_head_files
+from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_CONCURRENCY,
     DEFAULT_CREATE_RETRIES,
@@ -2832,22 +2833,41 @@ def _sweep_evidence(
     lines = [
         "The controller swept the diff's changed conditions before this",
         "lens started, through the same machinery a mutate call uses:",
-        "each mutant ran against the test files that import its module.",
+        "each mutant ran against a bounded slice of the tests that",
+        "import its module -- the test files the pull request changed",
+        "among them run first; where the slice was cut short, the",
+        "verdict's note names it.",
         "A survivor means those tests still passed with the guard dropped",
         "or the comparison flipped -- the guard is unpinned. A kill means",
         "the tests pin it. An inconclusive or refused one proved nothing.",
         "",
     ]
+    verdict_lines = []
     for verdict in verdicts:
         spec = verdict.spec
         operand = "" if spec.operand is None else f" keep {spec.operand}"
         line = f"- {spec.path}:{spec.line} {spec.operator}{operand}: {verdict.outcome}"
         if verdict.note:
             line += f" ({verdict.note})"
-        lines.append(line)
-    text = "\n".join(lines)
-    if len(text) > SWEEP_EVIDENCE_CHARS:
-        text = text[: SWEEP_EVIDENCE_CHARS - 3] + "..."
+        verdict_lines.append(line)
+    # The cap spends its room on whole verdict lines, never a mid-line
+    # cut through a verdict's note -- the intro promises the note, and a
+    # truncated note is the one thing a survivor must not be read
+    # without -- and names the cut with the block's own marker.
+    intro = "\n".join(lines)
+    budget = SWEEP_EVIDENCE_CHARS - TRUNCATION_MARKER_CHARS
+    kept: list[str] = []
+    spent = len(intro) + 1
+    cut = False
+    for line in verdict_lines:
+        if spent + len(line) > budget:
+            cut = True
+            break
+        kept.append(line)
+        spent += len(line) + 1
+    text = intro + ("\n" + "\n".join(kept) if kept else "")
+    if cut:
+        text += "\n" + TRUNCATION_MARKER.strip("\n")
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), job.nonce)
 
 
