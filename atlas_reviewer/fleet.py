@@ -24,10 +24,12 @@ watchdog destroys it, and its ledger entry names it for the sweep.
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from atlas_reviewer.bridge_staging import (
     PYTEST_CANDIDATES,
+    SourceTrees,
     Staged,
     UnpackLimits,
     stage,
@@ -38,6 +40,7 @@ from atlas_reviewer.runner import (
     PreparedSprite,
     RunnerStatus,
     Session,
+    SetupSpec,
     Telemetry,
     prepare_sprite,
     toolchain_python,
@@ -83,18 +86,17 @@ class ReviewFleet:
 
     _prepared: PreparedSprite | None = field(default=None, init=False)
     _staged: Staged | None = field(default=None, init=False)
-    _failure: str | None = field(default=None, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _done: threading.Event = field(default_factory=threading.Event, init=False)
 
     def start(
         self,
         *,
-        trees,
+        trees: SourceTrees,
         root: str,
         unpack: UnpackLimits,
-        setup=None,
-        python_candidates=None,
+        setup: SetupSpec | None = None,
+        python_candidates: Sequence[str] | None = None,
         toolchain: ToolchainArchive | None = None,
         toolchain_root: str = TOOLCHAIN_ROOT,
         history_bundle: bytes | None = None,
@@ -117,7 +119,6 @@ class ReviewFleet:
                     deadline_s=deadline_s, pytest_candidates=pytest_candidates,
                 )  # fmt: skip
             except Exception as exc:  # noqa: BLE001 - any failed prepare is the fallback's trigger
-                self._failure = str(exc)
                 if self.telemetry is not None:
                     self.telemetry.record(
                         "fleet", "prepare failed",
@@ -149,8 +150,14 @@ class ReviewFleet:
 
     def dispose(self) -> None:
         """End the base: the prepare joined, the Sprite destroyed and
-        verified. A prepare that failed destroyed its own runner already,
-        so this is the completed base's teardown."""
+        verified. A review that ends while the prepare is still running
+        waits for it here, so what the prepare made is what the dispose
+        ends -- nothing is left to the review wall's watchdog that the
+        caller's own teardown could have caught. A prepare that failed
+        destroyed its own runner already, so this is the completed base's
+        teardown."""
+        if self._thread is not None:
+            self._done.wait()
         if self._prepared is not None:
             self._prepared.dispose()
             self._prepared = None

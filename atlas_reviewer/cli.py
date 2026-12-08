@@ -1605,6 +1605,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     ledger=ledger,
                     sprites=sprites,
                     runner_ledger=runner_ledger,
+                    runner_ledger=_runner_ledger(args, env),
                     fleet=_fleet_for(
                         env,
                         sprites,
@@ -1612,6 +1613,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                         event,
                         telemetry,
                         runner_ledger,
+                        _runner_ledger(args, env),
                     ),
                     redactor=redactor,
                     clock=clock,
@@ -2201,6 +2203,14 @@ def _live_sprites(env: Mapping[str, str]) -> SpritesApi:
             ram_gb=MEMORY_LIMIT_MB / 1024,
         )
     return SpritesClient(UrllibStreamingTransport(), _require_sprites_token(env))
+
+
+def _runner_ledger(args: argparse.Namespace, env: Mapping[str, str]) -> FileLedger:
+    """The review's runner ledger, built once per command: the fleet and
+    the review must share ONE instance, because the ledger's lock is per
+    instance and two instances writing one file can drop an entry
+    between one instance's read and its replace."""
+    return FileLedger(_state_dir(args, env) / "runners.ledger")
 
 
 def _fleet_for(
