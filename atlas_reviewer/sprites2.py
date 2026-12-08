@@ -21,7 +21,9 @@ https://api.sprites.dev/openapi.json?version=beta-2026-12-01, fetched
   own first boot is the only cold start a prepared review base takes
   before it is checkpointed and forked.
 - `POST /v1/sprites/{name}/exec` has two request forms. With no stdin the
-  adapter sends the JSON form (`{"argv": [...]}`), whose 200 answers an
+  adapter sends the JSON form (`{"argv": [...]}` -- the form the beta
+  getting-started guide documents and the probe measured; the OpenAPI
+  document's exec body is octet-stream only), whose 200 answers an
   NDJSON event stream read to its last line -- an `error` event can
   arrive inside the 200 -- and whose final `exec` event carries the
   command's exit status and collected output. With stdin it sends the
@@ -52,7 +54,10 @@ https://api.sprites.dev/openapi.json?version=beta-2026-12-01, fetched
   there is no resources endpoint to call, and an update would apply only
   at a next cold start the prepared base never takes. A mismatch fails
   closed, the way the deny-all read-back does.
-- `DELETE /v1/sprites/{name}` answers 204; `GET /v1/sprites/{name}` is
+- `DELETE /v1/sprites/{name}?stream=true` answers 204, or a 200 whose
+  NDJSON stream ends in a `sprite_deleted` event -- an `error` event in
+  that stream is the delete not having happened, raised, never
+  believed; `GET /v1/sprites/{name}` is
   the existence check.
 """
 
@@ -65,6 +70,7 @@ from atlas_reviewer.http import HttpResponse, StreamWindow
 from atlas_reviewer.ports import BoundaryError, Json
 from atlas_reviewer.runner import EXIT_MARKER
 from atlas_reviewer.sprites_api import (
+    REQUEST_ID_MAX_CHARS,
     SpritesClient,
     checked_response,
     exec_request,
@@ -72,6 +78,10 @@ from atlas_reviewer.sprites_api import (
 )
 
 API_URL = "https://api.sprites.dev"
+# The code and message an in-stream error embeds, capped the way
+# `_request_id` caps its own: enough to name the failure, not a
+# transcript.
+_ERROR_TEXT_CHARS = 200
 BETA_HEADER = "Sprites-Api-Beta"
 BETA_VERSION = "2026-12-01"
 # The create answers once the Sprite is running, which the beta docs say
@@ -229,9 +239,11 @@ class Sprites2Client(SpritesClient):
         content_type = (resp.header("Content-Type") or "").lower()
         if "ndjson" not in content_type:
             return
-        # The stream form's own answer: an `error` event says the delete
-        # did not happen -- raised, never believed; anything else is the
-        # delete's own progress and its 204-shaped end.
+        # The stream form's own answer: a `sprite_deleted` event is the
+        # delete done; an `error` event says it did not happen -- raised,
+        # never believed; a stream that ends without either is not an
+        # answer this adapter acts on.
+        deleted = False
         for line in resp.body.splitlines():
             if not line.strip():
                 continue
@@ -244,8 +256,26 @@ class Sprites2Client(SpritesClient):
                     url,
                     resp,
                 ) from exc
-            if isinstance(event, dict) and event.get("type") == "error":
+            if not isinstance(event, dict):
+                raise mark_failure(
+                    BoundaryError("a Sprites 2 delete stream line is not an object"),
+                    "DELETE",
+                    url,
+                    resp,
+                )
+            if event.get("type") == "error":
                 raise _stream_error(event, "DELETE", url, resp)
+            if event.get("type") == "sprite_deleted":
+                deleted = True
+        if not deleted:
+            raise mark_failure(
+                BoundaryError(
+                    "a Sprites 2 delete stream ended without a sprite_deleted event"
+                ),
+                "DELETE",
+                url,
+                resp,
+            )
 
     def set_memory_limit(self, name: str, limit_mb: int) -> None:
         """The read-back verification in place of the resources call
@@ -325,15 +355,16 @@ def _stream_error(
     event: Json, method: str, url: str, resp: HttpResponse | None
 ) -> BoundaryError:
     """The BoundaryError an in-stream `error` event raises, its code and
-    message named the way the adapter's other failures name theirs, and
-    marked with the same evidence -- the endpoint and the response's own
-    request id -- so the failure telemetry traces it like every other
-    Sprites failure."""
+    message named the way the adapter's other failures name theirs -- and
+    capped, the way `_request_id` caps its own -- and marked with the same
+    evidence: the endpoint, the HTTP status, and the request id -- the
+    event's own when its body carries one, the response's otherwise -- so
+    the failure telemetry traces it like every other Sprites failure."""
     error = event.get("error")
     code = error.get("code") if isinstance(error, dict) else None
     message = error.get("message") if isinstance(error, dict) else None
-    detail = " ".join(str(part) for part in (code, message) if part)
-    return mark_failure(
+    detail = " ".join(str(part)[:_ERROR_TEXT_CHARS] for part in (code, message) if part)
+    exc = mark_failure(
         BoundaryError(
             "a Sprites 2 operation failed inside its 200 stream: "
             + (detail or "no error code")
@@ -342,6 +373,10 @@ def _stream_error(
         url,
         resp,
     )
+    event_request_id = error.get("request_id") if isinstance(error, dict) else None
+    if isinstance(event_request_id, str) and event_request_id:
+        exc.request_id = event_request_id[:REQUEST_ID_MAX_CHARS]
+    return exc
 
 
 def _text(value: Json | None) -> str:

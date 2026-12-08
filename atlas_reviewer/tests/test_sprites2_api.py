@@ -213,3 +213,42 @@ def test_a_delete_that_answers_an_error_stream_fails_closed():
         assert exc.endpoint.startswith("DELETE ")
     else:
         raise AssertionError("the failed delete did not raise")
+
+
+def test_a_delete_stream_without_sprite_deleted_fails_closed():
+    """A 200 delete stream that ends without a `sprite_deleted` event is
+    not an answer: the adapter fails closed rather than reporting a
+    cleanup the stream never confirmed."""
+    t = Recorder(ndjson({"type": "sprite_status", "status": "stopping"}))
+    try:
+        Sprites2Client(t, "t").delete(NAME)
+    except BoundaryError as exc:
+        assert "sprite_deleted" in str(exc)
+        assert exc.endpoint.startswith("DELETE ")
+    else:
+        raise AssertionError("the resultless delete stream did not raise")
+
+
+def test_an_in_stream_error_carries_the_events_own_request_id():
+    """An in-stream error's own request id -- the one its body carries --
+    rides on the raised error even when the response's headers carry
+    none, capped like every other request id."""
+    t = Recorder(
+        ndjson(
+            {
+                "type": "error",
+                "error": {
+                    "code": "exec_failed",
+                    "message": "boom",
+                    "request_id": "event-side-id",
+                },
+            },
+            request_id="req-1",
+        )
+    )
+    try:
+        Sprites2Client(t, "t").exec(NAME, ("false",), b"", 5.0)
+    except BoundaryError as exc:
+        assert exc.request_id == "event-side-id"
+    else:
+        raise AssertionError("the in-stream error did not raise")
