@@ -1876,7 +1876,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_REVIEWER_STATE_DIR` | controller | Runner ledger and single-review lock (default `.atlas-reviewer-state/`, gitignored) |
 | `ATLAS_RESERVATION_USD` | agentic lens entry | Dollar reservation for one agentic review (default 5). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count, clamped to the ceiling (D68); a set value wins |
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
-| `ATLAS_MAX_TURNS` | agentic lens entry | Turns of one lens attempt (default 50) |
+| `ATLAS_MAX_TURNS` | agentic lens entry | Turns of one lens attempt (default 50). A turn that brings a new page of the diff is not counted, nor its call against `ATLAS_MAX_CALLS` (D1091) |
 | `ATLAS_LENS_WALL_S` | agentic lens entry | Seconds for one lens attempt (default 1200) |
 | `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68); a set value wins |
 | `ATLAS_PER_LENS_CALLS` | `agentic-review` | Per-lens model-call budget the review-wide call cap derives from (D68; default 50) |
@@ -3132,9 +3132,14 @@ D41 records the 2026-11-12 probe that did.
   controller note, keeping the three newest pages and every page of a
   file still being read. The read record is the controller's own, so
   coverage is unchanged, and the lens's draft line says how many pages
-  were replaced. A single file larger than the window, and a lens that
-  reads many pages in one turn on a narrow window, still stop on the
-  input cap (Q26). No
+  were replaced. A lens that asks for several pages in one turn is
+  slowed, not refused (D1091): once the turn has fetched a page, a
+  further `diff_file` call that would leave the next request no room
+  for a whole page is answered with a controller note asking for it
+  next turn. A turn that brings a new page of the diff is not counted
+  against `max_turns`, nor its call against `max_calls`; the dollars,
+  the clocks and the bridge budget still bound the read. A single file
+  larger than the window still stops on the input cap (Q26). No
   path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to
   finalize with what it has (#693): the tools stay on the request,

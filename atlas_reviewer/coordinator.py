@@ -1581,7 +1581,7 @@ def _continuation_rounds(
         }
         if (
             not pending
-            or spend.calls >= resolved.max_calls
+            or spend.counted_calls >= resolved.max_calls
             or clock.monotonic() >= deadline
         ):
             break

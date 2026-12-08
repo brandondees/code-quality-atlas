@@ -516,7 +516,11 @@ own `### Q<N>` section further down with full context.)*
   is built, offline, and a diff larger than the window is read in
   full in the fixture. Still open: a batching reader on a narrow
   window, a single file larger than the window, the turn cap on a
-  very large read, and any live measurement.
+  very large read, and any live measurement. Update (2026-12-08,
+  D1091): the batching reader and the turn cap are answered offline.
+  Still open: a single file larger than the window, several large
+  files read side by side, an input-cap stop discarding the attempt,
+  and any live measurement, dollars included.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -598,7 +602,7 @@ snapshot, and the bounded ask stays as fail-safety. The residual and the
 no-rename call are recorded in **D88's update**; §8 Q4 (operator compute
 cost; billing) stays open alongside it.
 
-### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking of read pages built offline (D1085); the rest not built *(new, 2026-11-12)*
+### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking (D1085), page deferral and uncounted read turns (D1091) built offline; the rest not built *(new, 2026-11-12)*
 
 The agentic per-call input cap is now the pinned model's context minus
 the output reserve, and a prompt that does not fit is refused before it
@@ -685,6 +689,25 @@ for a passing run by a recorded candidate, which an offline fixture is
 not. The test the previous update names,
 `test_a_diff_larger_than_the_window_stops_on_the_input_cap`, is now
 `test_with_masking_off_the_same_diff_stops_on_the_input_cap`.
+
+**Update (2026-12-08, D1091) — two of the limits D1085 left are
+answered offline ([D1091](decisions/d1091.md)).** On Brandon's go-ahead
+the same day. First, once a tool turn has fetched one diff page, a
+further `diff_file` call in that turn is run only while the next
+request still has room for a whole page; a call past that is answered
+with a controller note asking for the page next turn. A lens that asks
+for four pages a turn on a 200,000-token window is no longer refused
+on the input cap: in the fixture the diff one and a half windows long
+is read in full in 11 turns. Second, a turn that brings a new page of
+the diff is not counted against the turn cap, nor its call against the
+review's call cap, so the 3.7 MB page-a-turn read that stopped at turn
+50 finishes in 121. Both caps keep their configured values for every
+other turn. What is still open: a single file larger than the window
+(Q25's fan-out); several large files read side by side; an input-cap
+stop still discards the attempt; and nothing was measured live. The
+fixture prices every call at a fixed cent, so it says nothing about
+whether a long read fits the per-lens dollars or the lens clock, which
+is where D1091 expects a live one to stop first.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 

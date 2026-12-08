@@ -510,6 +510,17 @@ run against a model, so the main unknown listed under item 7 — whether
 a lens keeps enough of its own conclusions once pages are masked — is
 still unmeasured.
 
+## Built 2026-12-08: deferral and read turns
+
+[D1091](../decisions/d1091.md) answers the second and fifth rows of
+the table above, offline. A `diff_file` call past the next request's
+room is deferred a turn instead of run, so the narrow batched read
+finishes in 11 turns; and a turn that reads a new diff page is not
+counted against the turn or call cap, so the wide page-a-turn read
+finishes in 121. The 0.6-window batched read now also finishes with
+masking off. The fixture prices every call at a fixed cent, so the
+dollars and minutes a long read costs are still unmeasured.
+
 ## Not confirmed
 
 - Whether OpenRouter's `/messages` endpoint forwards `context_management`
