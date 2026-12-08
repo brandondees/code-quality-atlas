@@ -82,6 +82,13 @@ class Job:
     # attach one to an active job later, so an empty field is no promise
     # that the head was never requested.
     requested_reviewer: str = ""
+    # The send's final-read mark (#1052): set, in memory only, by the
+    # board when the worker takes the identity it will remove, so an
+    # attach landing after that read is refused into the remover instead
+    # of promising a cleanup nothing will do. Not persisted: a restart
+    # forgets it, and the already-posted retry re-decides, which is what
+    # heals a crash between the read and the removal.
+    cleanup_decided: bool = False
 
     def key(self) -> tuple[str, int, str]:
         return (self.event.repo, self.event.pr_number, self.event.head_sha)
@@ -459,16 +466,15 @@ class Board:
         the refused identity is the caller's to name on the telemetry
         beside the one that was kept; ``(none, "")`` when no active job
         carries the key -- the head is settled, failed or pending -- or
-        when the job is inside its send. That refusal is safe in both
-        windows of the send: after the publisher has returned, the
-        remover the caller falls through to sees the head in the posted
-        ledger and removes the pin; mid-publisher, the ledger does not
-        carry the head yet and the remover records ``review request
-        kept`` -- the truthful answer for a send whose cleanup check has
-        not yet read the identity it will remove, or has already read it
-        without one. A re-request of the identity the job already
-        carries attaches cleanly: it is the same request delivered
-        twice."""
+        when the job is inside its send. There the attach coordinates
+        with the send's own final read (`begin_cleanup`): before that
+        read, the attach lands and the in-flight send removes the pin;
+        after it, the decision is closed and the attach is refused into
+        the remover, whose ledger gate -- the head was just posted --
+        removes the pin the refused request left. Either way the pin
+        does not outlive the review that served it. A re-request of the
+        identity the job already carries attaches cleanly: it is the
+        same request delivered twice."""
         with self._cv:
             for job in self._jobs:
                 if (
@@ -476,7 +482,7 @@ class Board:
                     and job.state in _ACTIVE
                     and not job.superseded
                 ):
-                    if job.state is JobState.POSTING:
+                    if job.cleanup_decided:
                         return "none", ""
                     if (
                         job.requested_reviewer
@@ -493,6 +499,20 @@ class Board:
                     self._cv.notify()
                     return "attached", ""
             return "none", ""
+
+    def begin_cleanup(self, job: Job) -> str:
+        """The send's final read of the pending-review identity it will
+        remove (#1052), taken under the queue lock together with the
+        decision that the read is final: an attach landing before this
+        call is honored by the send, an attach landing after it is
+        refused into the remover, whose ledger gate -- the head was just
+        posted -- removes the pin the refused request left. The mark is
+        in-memory only: a restart forgets it, and the already-posted
+        retry re-decides, which is what heals a crash between the read
+        and the removal."""
+        with self._cv:
+            job.cleanup_decided = True
+            return job.requested_reviewer
 
     def settle(
         self, job: Job, state: JobState, *, covered: bool = True

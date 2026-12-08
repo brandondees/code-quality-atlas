@@ -51,10 +51,12 @@ REPORT = ReviewReport(
 
 
 class _Transport:
-    """One recorded request per call, one canned reply."""
+    """One recorded request per call, one canned reply. The pull read
+    answers with the current head the currency gate compares against."""
 
-    def __init__(self, status: int = 204) -> None:
+    def __init__(self, status: int = 204, head_sha: str = SHA) -> None:
         self.status = status
+        self.head_sha = head_sha
         self.calls: list[tuple[str, str, str | None, Mapping[str, str]]] = []
 
     def request(self, method, url, headers, body, timeout_s, max_bytes=None):
@@ -66,6 +68,12 @@ class _Transport:
                 201,
                 {"Content-Type": "application/json"},
                 json.dumps({"token": "ghs_new", "expires_at": "2026-12-08T00:00:00Z"}),
+            )
+        if method == "GET" and "/pulls/" in url:
+            return HttpResponse(
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"head": {"sha": self.head_sha}}).encode(),
             )
         return HttpResponse(self.status, {}, b"")
 
@@ -557,21 +565,20 @@ def test_a_bad_requested_reviewer_record_names_itself(tmp_path):
     assert "requested-reviewer" in str(excinfo.value)
 
 
-def test_an_attach_refuses_a_job_already_posting(tmp_path):
-    """The attach must not land on a job that is inside its send: the
-    post-path cleanup check has already read the identity it will
-    remove, so an attach there would record \"review request attached\"
-    over a pin the in-flight send will never remove. Refused, the
-    caller falls through to the remover, whose ledger gate matches the
-    send's own state. Mutant: the attach allowed on POSTING, which
-    leaves the pin after the settled send."""
+def test_an_attach_mid_send_is_honored_before_the_final_read(tmp_path):
+    """A native request landing while the job is inside its send, but
+    before the send has taken its final read, attaches: the in-flight
+    send's own final read carries it. This replaces the round-2
+    refusal, whose kept-pin window round 4 closed. Mutant: the POSTING
+    refusal kept, which leaves the pin pending after the review
+    posts."""
     board = Board(tmp_path / "queue.json")
     board.enqueue(EVENT, requested_reviewer="")
     job = board.claim()
     assert job is not None
     assert board.begin_post(job) is True
-    assert board.attach_requested_reviewer(EVENT, DECOY) == ("none", "")
-    assert job.requested_reviewer == ""
+    assert board.attach_requested_reviewer(EVENT, DECOY) == ("attached", "")
+    assert job.requested_reviewer == DECOY
 
 
 def test_an_attach_does_not_overwrite_a_different_identity(tmp_path):
@@ -632,24 +639,28 @@ def test_a_conflicting_request_names_the_identity_it_drops(tmp_path):
     assert conflicts[0].fields.get("held") == "first-decoy"
 
 
-def test_a_duplicate_on_a_posting_job_falls_to_the_remover(tmp_path):
-    """The refused attach on a job inside its send falls through to the
-    remover: the ledger gate matches the send's own progress, so a
-    review GitHub has already accepted gets its pin removed by the
-    duplicate path even though the attach itself was refused."""
+def test_an_attach_after_the_send_read_is_refused_into_the_remover(tmp_path):
+    """The duplicate path on a posting job once the send has taken its
+    final read: the attach is refused -- the decision is closed -- into
+    the remover, whose ledger gate, the head having just posted,
+    removes the pin the refused request left. Mutant: the attach
+    allowed after the read, which records \"attached\" over a pin
+    nothing will remove."""
     board = Board(tmp_path / "queue.json")
-    board.enqueue(EVENT, requested_reviewer="")
+    board.enqueue(EVENT)
     job = board.claim()
     assert job is not None
-    assert board.begin_post(job) is True
     telemetry = Telemetry(SystemClock())
     seen: list[tuple[PrEvent, str]] = []
     worker = _worker(
         board,
         tmp_path,
+        publisher=lambda event, report: False,
         cleaner=lambda event, identity: seen.append((event, identity)) or True,
         telemetry=telemetry,
     )
+    assert board.begin_post(job) is True
+    assert board.begin_cleanup(job) == ""
     worker.attach_or_remove_request(EVENT, DECOY)
     assert seen == [(EVENT, DECOY)]
     records = [e for e in telemetry.events if e.step == "review request removed"]
@@ -691,3 +702,164 @@ def test_a_failed_heads_re_request_rides_the_retry_install(tmp_path):
     assert board.enqueue(EVENT, requested_reviewer=DECOY) is Enqueue.QUEUED
     retry = next(j for j in board._jobs if j.state is JobState.QUEUED)
     assert retry.requested_reviewer == DECOY
+
+
+class _RaisingTelemetry(Telemetry):
+    """A telemetry whose log write dies on one step: the cleanup
+    records must survive it, because a decision a log failure can
+    overturn is not a decision."""
+
+    def __init__(self, boom_step: str) -> None:
+        super().__init__(SystemClock())
+        self.boom_step = boom_step
+
+    def record(self, service, step, fields, **kwargs):
+        if step == self.boom_step:
+            raise RuntimeError("sink full")
+        return super().record(service, step, fields, **kwargs)
+
+
+def test_a_cleanup_record_failure_does_not_unsettle_the_post(tmp_path):
+    """The telemetry record that says the pin came off must not be able
+    to change the posted review's terminal outcome: a log write that
+    raises leaves the job DONE, not FAILED with an internal error over
+    a review that is already on the pull request. Mutant: the record
+    unguarded, which fails the job after its review posted."""
+    board = Board(tmp_path / "queue.json")
+    job = _queued_job(board)
+    telemetry = _RaisingTelemetry("review request removed")
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: True,
+        telemetry=telemetry,
+    )
+    worker._publish(job, REPORT)
+    assert job.state is JobState.DONE
+
+
+def test_a_cleanup_failure_record_failure_also_keeps_the_post_done(tmp_path):
+    """The failure branch's own record is inside the same isolation: a
+    log write that raises while recording the removal's failure still
+    leaves the job DONE. Mutant: the except branch's record unguarded,
+    which turns a swallowed cleanup failure back into a job failure."""
+    board = Board(tmp_path / "queue.json")
+    job = _queued_job(board)
+    telemetry = _RaisingTelemetry("review request removal failed")
+
+    def broken(event: PrEvent, identity: str) -> None:
+        raise RuntimeError("github down")
+
+    worker = _worker(board, tmp_path, cleaner=broken, telemetry=telemetry)
+    worker._publish(job, REPORT)
+    assert job.state is JobState.DONE
+
+
+def test_an_old_ledger_entry_cannot_authorize_a_newer_requests_cleanup(tmp_path):
+    """The ledger records that a head was once posted; removal also
+    needs that head to still be the pull request's current one. A
+    delayed re-request of an old head must not remove the pin a newer
+    request left pending -- the requested-reviewers list is the pull
+    request's, not a commit's. Mutant: the current-head gate removed,
+    which deletes the newer request's pin on the old head's
+    authorization."""
+    transport = _Transport(head_sha="c" * 40)
+    poster = _poster(tmp_path, transport)
+    assert poster.remove_requested_reviewer(EVENT, DECOY) is False
+    assert [call for call in transport.calls if call[0] == "DELETE"] == []
+
+
+def test_the_remover_still_fires_for_the_current_head(tmp_path):
+    """The current-head gate preserves the ordinary removal: the head
+    the ledger names is still the pull request's head, the read
+    confirms it, and the DELETE goes out."""
+    transport = _Transport()
+    poster = _poster(tmp_path, transport)
+    assert poster.remove_requested_reviewer(EVENT, DECOY) is True
+    assert len([call for call in transport.calls if call[0] == "DELETE"]) == 1
+
+
+def test_an_attach_mid_send_is_honored_by_the_sends_final_read(tmp_path):
+    """A native request landing while the job is inside its send
+    attaches: the send's final read of the identity is the queue's own
+    -- taken under the queue lock together with the decision that the
+    read is final -- so an attach landing before that read is honored
+    and removed by the in-flight send itself. Mutant: the POSTING
+    refusal kept, which leaves the pin pending after the review
+    posts."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT, requested_reviewer="")
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    assert board.attach_requested_reviewer(EVENT, DECOY) == ("attached", "")
+    assert job.requested_reviewer == DECOY
+
+
+def test_an_attach_after_the_final_read_falls_to_the_remover(tmp_path):
+    """Once the send has taken its final read, the decision is closed:
+    the attach is refused into the remover, whose ledger gate -- the
+    head was just posted -- removes the pin the refused request left.
+    Mutant: the attach allowed after the read, which records
+    \"attached\" over a pin nothing will remove."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    assert board.begin_cleanup(job) == ""
+    assert board.attach_requested_reviewer(EVENT, DECOY) == ("none", "")
+    assert job.requested_reviewer == ""
+
+
+def test_a_mid_send_attach_is_removed_by_the_send(tmp_path):
+    """The end-to-end shape of the coordination: an attach landing
+    while the publisher runs is on the job by the time the send takes
+    its final read, and the send itself removes the pin before it
+    settles. Mutant: the final read taken before the publisher ran, or
+    the attach refused mid-send -- either leaves the pin on a posted
+    review."""
+    board = Board(tmp_path / "queue.json")
+    job = _queued_job(board, requested_reviewer="")
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+
+    def publisher(event, report):
+        assert board.attach_requested_reviewer(EVENT, DECOY) == ("attached", "")
+        return False
+
+    worker = _worker(
+        board,
+        tmp_path,
+        publisher=publisher,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    worker._publish(job, REPORT)
+    assert seen == [(EVENT, DECOY)]
+    assert job.state is JobState.DONE
+
+
+def test_an_attach_after_the_send_read_is_removed_by_the_remover(tmp_path):
+    """The worker-level fall-through: a duplicate whose attach lands
+    after the send's final read goes to the remover, which -- the head
+    being posted by then -- removes the pin the request left."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    worker = _worker(
+        board,
+        tmp_path,
+        publisher=lambda event, report: False,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    assert board.begin_post(job) is True
+    assert board.begin_cleanup(job) == ""
+    worker.attach_or_remove_request(EVENT, DECOY)
+    assert seen == [(EVENT, DECOY)]
+    records = [e for e in telemetry.events if e.step == "review request removed"]
+    assert len(records) == 1

@@ -130,7 +130,10 @@ review recorded as posted. Left deliberately unplumbed, each named: a
 stale re-request (a superseded head — a newer head owns the pull
 request's review queue), a head held as a pending follow-up by the
 keep policy (its follow-up posts without the identity), and a full
-queue (GitHub's redelivery re-runs the path).
+queue — the delivery is refused with 503 and nothing is stored, and
+GitHub does not redeliver failed deliveries on its own, so the request
+is served only when it is redelivered — by hand, or by a configured
+redelivery script — after capacity returns.
 
 The OpenInference export settings ride the same non-secret route into
 the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with
