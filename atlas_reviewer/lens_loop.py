@@ -1812,12 +1812,14 @@ class _Progress:
     # conversation. `sent_messages` is how many messages the last
     # answered request carried: a result past it has not been in front
     # of the model yet and is never masked. `reread_credit` holds the
-    # calls whose page has been masked: one repeat of each is a second
-    # look at text the lens no longer holds, not a duplicate.
+    # calls whose page has been masked, each with how many times it had
+    # been made by then: one repeat after the mask is a second look at
+    # text the lens no longer holds, not a duplicate. A repeat made
+    # before the mask still counts.
     page_slots: list[_PageSlot] = field(default_factory=list)
     turn_pages: list[_PageSlot] = field(default_factory=list)
     sent_messages: int = 0
-    reread_credit: set[tuple[str, str]] = field(default_factory=set)
+    reread_credit: dict[tuple[str, str], int] = field(default_factory=dict)
     masked_pages: int = 0
     masked_bytes: int = 0
     mask_passes: int = 0
@@ -2965,7 +2967,9 @@ def _mask_read_pages(
             results[slot.index] = notes[id(slot)]
             slot.masked = True
             if slot.key not in p.reread_credit:
-                p.reread_credit.add(slot.key)
+                p.reread_credit[slot.key] = sum(
+                    1 for use in p.tools if (use.tool, use.args) == slot.key
+                )
                 p.seen_calls.discard(slot.key)
         messages[index] = ToolResults(tuple(results))
     p.masked_pages += len(slots)
@@ -3800,8 +3804,12 @@ def _max_repeat(p: _Progress) -> int:
         key = (use.tool, use.args)
         counts[key] = counts.get(key, 0) + 1
     # A call whose page was masked has one repeat that is a second look
-    # at text the lens no longer holds (D1085); past that one it counts.
-    return max((n - (key in p.reread_credit) for key, n in counts.items()), default=0)
+    # at text the lens no longer holds (D1085); past that one it counts,
+    # and so does every repeat made before the mask.
+    return max(
+        (n - (n > p.reread_credit.get(key, n)) for key, n in counts.items()),
+        default=0,
+    )
 
 
 def _new_findings(outcome: AttemptOutcome, p: _Progress) -> bool:

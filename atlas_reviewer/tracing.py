@@ -427,7 +427,7 @@ class _TracedModel:
         found = getattr(self._model, "prefix_room_tokens", None)
         return found() if callable(found) else None
 
-    def input_tokens_bound(self, request: TurnRequest) -> Any:
+    def input_tokens_bound(self, request: TurnRequest) -> int | None:
         """The wrapped model's input-token bound for a request, when it
         names one (D1085). Every production lens model is wrapped, so the
         loop's page-mask trigger must see the bound through this wrapper,

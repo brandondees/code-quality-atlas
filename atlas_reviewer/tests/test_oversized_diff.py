@@ -405,3 +405,22 @@ def test_the_draft_and_the_ledger_record_what_was_masked(tmp_path):
     assert record in render_draft(result, Redactor())
     stored = (tmp_path / "state" / "attestations.jsonl").read_text()
     assert record in stored
+
+
+def test_a_repeat_made_before_the_mask_is_not_forgiven_by_it():
+    """The credit covers one repeat after the page was masked. A call
+    already made twice when its page is masked keeps that duplicate on
+    its count, and only the next repeat is the second look."""
+    from atlas_reviewer.attestation import ToolUse
+    from atlas_reviewer.lens_loop import _max_repeat, _Progress
+
+    key = ("diff_file", '{"path": "a.py"}')
+    use = ToolUse(key[0], key[1], "OK")
+    p = _Progress(tools=[use, use])
+    assert _max_repeat(p) == 2
+    p.reread_credit[key] = 2  # masked after two calls
+    assert _max_repeat(p) == 2
+    p.tools.append(use)  # the one second look
+    assert _max_repeat(p) == 2
+    p.tools.append(use)
+    assert _max_repeat(p) == 3
