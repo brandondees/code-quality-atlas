@@ -128,8 +128,9 @@ def split_body_detail(detail: str) -> tuple[str, str | None]:
     the excerpt length-prefixed. One parser serves every reader -- the
     limit label's controller-text check here, and the failed-calls join's
     excerpt consolidation in `lens_loop`. A detail without the envelope
-    is all controller text; an envelope that does not parse fails closed
-    to the controller head."""
+    is all controller text; an envelope that does not parse -- or whose
+    declared length does not land on its closing paren -- fails closed to
+    the controller head, dropping the marker's tail."""
     cut = detail.find(BODY_DETAIL_MARKER)
     if cut < 0:
         return detail, None
@@ -139,9 +140,18 @@ def split_body_detail(detail: str) -> tuple[str, str | None]:
     if length is None:
         return head, None
     start = length.end()
-    excerpt = rest[start : start + int(length.group(1))]
-    after = rest[start + int(length.group(1)) :].removeprefix(")")
-    return head + after, excerpt
+    declared = int(length.group(1))
+    excerpt = rest[start : start + declared]
+    after = rest[start + declared :]
+    if not after.startswith(")"):
+        # A declared length that does not land on the envelope's closing
+        # paren is not our envelope: fail closed to the controller head,
+        # the same trade the no-length branch makes -- in the
+        # `_failed_calls` join a malformed failure's tail then drops from
+        # the joined ledger line. Cutting at the marker is what keeps
+        # provider text out of the limit label's checks.
+        return head, None
+    return head + after[1:], excerpt
 
 
 def controller_detail(detail: str) -> str:
@@ -149,7 +159,8 @@ def controller_detail(detail: str) -> str:
     message first and the body excerpt after `BODY_DETAIL_MARKER`, and any
     check that must not read provider text -- a limit-stop label, say --
     reads only what comes before it. The excerpt is length-prefixed, so
-    the cut is exact whatever the excerpt contains."""
+    the cut is exact whatever the excerpt contains; an envelope that does
+    not parse fails closed to the text before the marker."""
     controller, _ = split_body_detail(detail)
     return controller
 

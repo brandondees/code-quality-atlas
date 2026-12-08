@@ -2611,6 +2611,34 @@ def test_a_joined_failure_consolidates_its_excerpts_after_the_messages(tmp_path)
     assert "output-token limit" in controller_detail(outcome.detail)
 
 
+def test_an_over_long_declared_length_fails_closed():
+    """Fix round on #1069: the envelope's declared length must land on
+    its closing paren. A length that does not -- over-long or short -- is
+    not our envelope: the parser fails closed to the controller head, the
+    same trade the no-length branch makes -- in the `_failed_calls` join
+    a malformed failure's tail then drops from the joined ledger line --
+    so the limit label's checks never read past the marker."""
+    from atlas_reviewer.ports import controller_detail, split_body_detail
+    from atlas_reviewer.tracing import limit_label
+
+    message = "OpenRouter HTTP 503 for https://x"
+    over_long = f"{message} (body: [999]we hit the output-token limit)"
+    assert split_body_detail(over_long) == (message, None)
+    assert controller_detail(over_long) == message
+    # The reviewer's repro: the label check must not read the marker's
+    # tail, whatever the declared length claims.
+    assert limit_label(["model_error"], controller_detail(over_long)) == ""
+    under_long = f"{message} (body: [3]we hit the output-token limit)"
+    assert split_body_detail(under_long) == (message, None)
+    assert controller_detail(under_long) == message
+    assert limit_label(["model_error"], controller_detail(under_long)) == ""
+    # A well-formed envelope still parses beside them.
+    excerpt = '{"error": "overloaded"}'
+    well_formed = f"{message} (body: [{len(excerpt)}]{excerpt})"
+    assert split_body_detail(well_formed) == (message, excerpt)
+    assert controller_detail(well_formed) == message
+
+
 def test_a_retry_still_needs_a_reservation(tmp_path):
     one_call = replace(LIMITS, max_calls=1, max_turns=1)
     outcome, model, _ = attempt(

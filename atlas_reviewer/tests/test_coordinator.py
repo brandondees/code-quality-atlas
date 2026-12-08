@@ -433,9 +433,13 @@ def test_an_error_bodys_excerpt_is_scrubbed_wherever_it_renders(tmp_path):
     assert "[REDACTED" in draft
     # Fix round 1 on #1051: the envelope's length prefix is the parser's
     # bookkeeping, not ledger text -- the draft's detail reads
-    # `message (body: excerpt)` with no prefix.
-    assert f"[{len(excerpt)}]" not in draft
+    # `message (body: excerpt)` with no prefix. The pin is on any envelope
+    # prefix, not one literal: the standing entry's detail is the joined
+    # failures', whose consolidated excerpts carry a length of their own
+    # (the mutant this kills renders that joined prefix and passes a
+    # single-length absence check).
     assert "(body: " in draft
+    assert re.search(r"\(body: \[\d+\]", draft) is None
     spans = {s.name: s for s in exporter.get_finished_spans()}
     failure = str(spans["lens"].attributes["atlas.lens.failure"])
     assert "a model call failed" in failure and secret not in failure
