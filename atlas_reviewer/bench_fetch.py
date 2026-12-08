@@ -116,12 +116,14 @@ def fetch_dataset(
     ``dest/<version>.json`` -- the name the row loader reads, whose
     version comes from the file's stem -- so a fetched scratch directory
     is a rows directory the scorer takes as is. ``dest`` must not
-    already hold the annotation file: a scratch directory is
-    single-revision, and a second fetch of the same version reuses it
-    only through the caller's own decision to reuse the directory's
-    file. All three files are downloaded, and the annotation file
-    parsed, before any is written, so a fetch that fails partway leaves
-    the directory untouched rather than half-complete."""
+    already hold this version's annotation file: the invariant is per
+    version, not per directory -- ``v1.json`` and ``v2.json`` can
+    coexist in one scratch directory, and a second fetch of a version
+    that is already there reuses it only through the caller's own
+    decision to reuse the directory's file. All three files are
+    downloaded, and the annotation file parsed, before any is written,
+    so a fetch that fails partway leaves the directory untouched rather
+    than half-complete."""
     path = dest / f"{version}.json"
     if path.is_file():
         raise EvalFormatError(
