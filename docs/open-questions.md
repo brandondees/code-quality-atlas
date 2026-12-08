@@ -518,9 +518,11 @@ own `### Q<N>` section further down with full context.)*
   window, a single file larger than the window, the turn cap on a
   very large read, and any live measurement. Update (2026-12-08,
   D1091): the batching reader and the turn cap are answered offline.
-  Still open: a single file larger than the window, several large
-  files read side by side, an input-cap stop discarding the attempt,
-  and any live measurement, dollars included.
+  Update (2026-12-08, D1092): a single file larger than the window is
+  read offline by masking its older pages as a last resort. Still
+  open: several large files read side by side as their own case, an
+  input-cap stop discarding the attempt, and any live measurement,
+  dollars included, and whether findings on such a file hold up.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition

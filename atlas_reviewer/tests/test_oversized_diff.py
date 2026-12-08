@@ -598,3 +598,50 @@ def test_an_attempt_that_fails_its_calls_after_a_mask_still_records_the_mask(tmp
     )
     assert Cause.MODEL_ERROR in outcome.causes
     assert outcome.page_masks.startswith("3 read diff page(s)")
+
+
+# ------------------------------------------- a file larger than the window
+
+
+def one_file_of(window: int, share: float):
+    return oversized_pr(int(window * BYTES_PER_TOKEN * share), files=1)
+
+
+def test_a_single_file_larger_than_the_window_is_read_in_full(tmp_path):
+    """Q26's single-file case (D1092). One file whose diff is one and a
+    half windows: no chain ever completes while its early pages are still
+    the oldest, so the finished-files rule frees nothing and the read
+    used to stop on the input cap. The last resort masks the older pages
+    of the file still being read, and the lens reaches its end."""
+    pr = one_file_of(NARROW, 1.5)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert outcome.limit_hit is None
+    assert model.peak_bound <= model.input_cap
+    assert "reached into a file still being read" in outcome.page_masks
+
+
+def test_the_same_single_file_stops_on_the_input_cap_with_masking_off(tmp_path):
+    pr = one_file_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, limits=UNMASKED)
+    assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
+    assert outcome.page_masks == ""
+
+
+def test_a_file_still_open_is_masked_only_when_finished_files_cannot_help(tmp_path):
+    """Finished files are always masked first: a read whose files each
+    fit the window never reaches into an open one."""
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert outcome.page_masks
+    assert "reached into a file still being read" not in outcome.page_masks
+
+
+def test_the_newest_pages_of_an_open_file_stay_whole(tmp_path):
+    pr = one_file_of(NARROW, 1.5)
+    _outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    history = _page_history(model)
+    assert any(t.startswith(NOTE) for pages in history for _, _, t in pages)
+    for pages in history:
+        assert not any(t.startswith(NOTE) for _, _, t in pages[-PAGE_MASK_KEEP_RECENT:])
