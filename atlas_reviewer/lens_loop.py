@@ -3261,7 +3261,9 @@ def _page_room(
         return None
 
     def fits(results: list[str]) -> bool:
-        blank = ("",) * (len(reply.calls) - len(results))
+        # The calls not yet run will each be answered, at the least with
+        # the deferral note, so the request is priced carrying that.
+        blank = (DEFERRED_PAGE_NOTE,) * (len(reply.calls) - len(results))
         pending: list[Message] = [
             AssistantCalls(reply.calls, reply.reasoning_details),
             ToolResults((*results, *blank)),

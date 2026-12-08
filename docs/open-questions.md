@@ -519,10 +519,12 @@ own `### Q<N>` section further down with full context.)*
   very large read, and any live measurement. Update (2026-12-08,
   D1091): the batching reader and the turn cap are answered offline.
   Update (2026-12-08, D1092): a single file larger than the window is
-  read offline by masking its older pages as a last resort. Still
-  open: several large files read side by side as their own case, an
-  input-cap stop discarding the attempt, and any live measurement,
-  dollars included, and whether findings on such a file hold up.
+  read offline by masking its older pages as a last resort. Update
+  (2026-12-08, D1093): several large files asked for in one turn no
+  longer end on the input cap, because the room check now prices the
+  deferral notes. Still open: a cap stop on a conversation with
+  nothing left to mask, and any live measurement, dollars included,
+  and whether findings on such a file hold up.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
