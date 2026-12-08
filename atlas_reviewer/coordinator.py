@@ -105,7 +105,7 @@ from atlas_reviewer.attestation import (
     body_digest,
     next_step,
 )
-from atlas_reviewer.bridge import Bridge, BridgeSecret, run_bridge
+from atlas_reviewer.bridge import Bridge, BridgeSecret, run_bridge, session_for_diff
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
@@ -2026,6 +2026,13 @@ def _review_one(
         tool_log=tool_log,
     )
     name = runner_name or event_runner_name(event)
+    # D1084: the attempt's bridge budget follows the diff this lens is
+    # scoped to, so reading every page once never spends the room the
+    # lens traces with.
+    scoped = [f for f in split_files(diff) if f.path in scope]
+    session_limits = session_for_diff(
+        sum(len(f.text.encode()) for f in scoped), len(scoped)
+    )
 
     def in_session(bridge: Bridge) -> str:
         session.bridges.append(bridge)
@@ -2048,6 +2055,7 @@ def _review_one(
             create_gate=create_gate,
             create_retries=create_retries,
             approvals=approvals,
+            session_limits=session_limits,
             **overrides,
         )  # fmt: skip
 

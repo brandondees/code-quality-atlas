@@ -103,3 +103,8 @@ review *harness* (gate state machine, JSON evidence receipts, post-merge learnin
 Also not a taxonomy cluster: [`claude-code-long-sessions.md`](claude-code-long-sessions.md) —
 how Claude Code keeps a session inside a context window (compaction, subagents, turn and
 dollar limits, diagnostics), mapped onto the agentic lens loop. The follow-up is Q26.
+
+Also not a taxonomy cluster: [`long-diff-context-management.md`](long-diff-context-management.md) —
+how provider APIs, other agent harnesses and review products handle a conversation or diff larger
+than the context window, with the measured evidence on masking versus summarizing, mapped onto
+Q26's three options.

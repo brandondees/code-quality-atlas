@@ -2745,7 +2745,8 @@ a `Bridge` to the caller.
   one. Anything else is rejected before an exec, with a fixed
   code and a controller-written reason that echoes neither the tool name
   nor any value sent. One attempt may spend at most 64 calls and 1 MiB of
-  output of its session (#693): the coordinator starts that budget over
+  output of its session, plus one whole read of the diff it is scoped to
+  (#693, D1084): the coordinator starts that budget over
   for each attempt, so a retry begins whole, and a refusal names the
   attempt that spent it. When three refusals have accumulated, the
   turn's results go back and one finalize turn asks the model to
@@ -3116,13 +3117,15 @@ D41 records the 2026-11-12 probe that did.
   final reply earns it once per attempt on either one.
   A timed-out, unavailable or over-limit tool call makes the lens
   partial. Every `diff_file` page counts against the bridge's
-  per-attempt output budget (`SessionLimits`, 1 MiB by default; #693
-  starts it over for each attempt, so a retry does not inherit what its
-  predecessor spent). A PR whose diff is larger than that budget cannot
-  come clean on this path: the call past the budget is refused
-  `OVER_SESSION_LIMIT`, its file stays unread, and the review fails
-  closed. Raising the budget is the only remedy built; no path-exclusion
-  option exists. When three refusals have accumulated in the attempt,
+  per-attempt output budget (`SessionLimits`: 1 MiB plus the bytes of
+  the diff the lens is scoped to, D1084; #693 starts it over for each
+  attempt, so a retry does not inherit what its predecessor spent). The
+  budget therefore holds one whole read of any diff and no longer caps
+  the diff a lens can finish; a lens that spends it on other reads or
+  re-reads is refused `OVER_SESSION_LIMIT`, the file it had not read
+  stays unread, and the review fails closed. A diff larger than the
+  model's input cap still cannot come clean on this path (Q26). No
+  path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to
   finalize with what it has (#693): the tools stay on the request,
   because tool history next to an empty tools array is a shape the

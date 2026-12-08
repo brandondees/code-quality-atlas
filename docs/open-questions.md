@@ -508,6 +508,11 @@ own `### Q<N>` section further down with full context.)*
   request larger than the model's context window? Not built. The Claude
   Code comparison is
   [`research/claude-code-long-sessions.md`](research/claude-code-long-sessions.md).
+  Research refreshed 2026-12-08:
+  [`research/long-diff-context-management.md`](research/long-diff-context-management.md)
+  recommends masking already-read pages first. The oversized fixture
+  is built and the session budget follows the diff (D1084); masking
+  itself awaits the owner's call.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -605,6 +610,50 @@ turns while D42's page record still knows they were read; a controller
 summary turn before the input cap refuses the next call; a per-lens
 subagent for a large read. Pool size stays 1 until that is its own
 decision. The one-shot 200,000 input cap is unchanged.
+
+**Update (2026-12-08) — research refreshed and widened; still not
+decided, still not built.** The Claude Code note was re-read against
+the docs and corrected (a native-1M model now compacts near 400K by
+default, not about 967K, and old tool results are cleared separately
+from compaction). A second note,
+[`research/long-diff-context-management.md`](research/long-diff-context-management.md),
+adds the provider APIs, other harnesses, review products and the
+measured evidence. What it changes about this question:
+
+- "Pool size stays 1" above is out of date: D44 made the pool
+  configurable. It has no bearing on the three options.
+- The bridge's 1 MiB per-attempt session budget is a second limit on
+  a paged read, independent of the window, so dropping pages from
+  history cannot finish an oversized diff on its own. Which limit a
+  read meets first depends on the window and on how the lens batches
+  its reads. That budget needs its own decision.
+- `InputTokenMeter` and the prompt cache both assume history only
+  grows. A mask must be reported to the meter, and each mask costs one
+  cache rewrite of everything after it, so a cheaper review cannot be
+  assumed: the one study that priced deletion with caching found no
+  saving in its own configurations, and Atlas's cost is unmeasured.
+- Anthropic's server-side clearing and compaction are not in
+  OpenRouter's chat-completions schema, the route the loop uses.
+- The evidence favours masking already-read pages (controller-written
+  placeholder, recent pages kept, batched) over a summary turn, with
+  the summary a last resort at most and the subagent deferred to Q25's
+  fan-out. None of that evidence was measured on code review.
+
+**Proposed next step, for the owner:** an offline fixture whose diff is
+larger than the pinned model's window (the parity gate's requirement 2
+already asks for one), recording which limit stops it first, before
+any change to the loop.
+
+**Update (2026-12-08, later) — the fixture is built and the session
+budget follows the diff ([D1084](decisions/d1084.md)); the history
+question itself is still open.** With the budget out of the way, a diff
+larger than the window stops on the input cap and the attempt ends with
+no findings; `test_a_diff_larger_than_the_window_stops_on_the_input_cap`
+pins that, as the test the masking change would turn. The run also
+showed that a batch of pages in one turn reaches the cap about two and
+a half times sooner than its tokens warrant, and that a page-a-turn
+read of a 1.48 MB diff uses 49 of the 50 default turns. The table is in
+the research note.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 

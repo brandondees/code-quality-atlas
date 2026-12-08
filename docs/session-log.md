@@ -691,3 +691,28 @@ bridge-level pin restored (a failing baseline runs no mutant's chunk at all).
 Each new guard's mutant was run and died on its pin: the shared-path shape, the
 disabled wall re-check, the removed baseline gate, and the dropped error text
 each fail their own test. Recorded as D114's update.
+
+## 2026-12-08 — Q26 research refreshed: the context window is not the first limit
+
+Research only; no code. Asked to start Q26 and to refresh the research
+first, the session re-read the Claude Code docs behind
+[`research/claude-code-long-sessions.md`](research/claude-code-long-sessions.md)
+and found six of its statements stale four weeks after filing, the
+largest being the default compaction point for a native-1M model (near
+400K now, not about 967K) and that old tool results are cleared
+separately from compaction. A wider pass is filed as
+[`research/long-diff-context-management.md`](research/long-diff-context-management.md).
+
+Two findings change the shape of the question. Reading the loop showed
+the bridge's 1 MiB per-attempt session budget is a second limit on a
+paged read, independent of the window, so the history options Q26
+lists cannot finish an oversized diff by themselves. And the two
+controlled studies found point different ways on cost: *The Complexity
+Trap* reports masking at about half the raw agent's cost, on a pricing
+basis not checked here, while *The Hidden Costs of Forgetting* found no
+deletion configuration cheaper under its cache-aware pricing model,
+because an edit to earlier history re-bills what follows it. Neither
+prices an Atlas review. Masking is still the recommended first option
+over a summary turn, as a way to buy window room. Nothing found
+measures any of it on code review. The fixture and the session-budget
+change that followed the same day are D1084.

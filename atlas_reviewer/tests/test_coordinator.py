@@ -22,7 +22,7 @@ from atlas_reviewer.attestation import (
     LensState,
     body_digest,
 )
-from atlas_reviewer.bridge import BridgeSecret, Status
+from atlas_reviewer.bridge import BridgeSecret, Status, session_for_diff
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import BudgetRefusedError
 from atlas_reviewer.cache_stats import CacheSession, CacheTurn
@@ -743,11 +743,12 @@ def test_a_retry_that_fails_again_escalates_and_never_approves(tmp_path):
 
 
 def test_a_retry_gets_a_full_bridge_budget_and_a_spent_one_finalizes(tmp_path):
-    """Issue #693. Attempt 1 makes 66 calls against the 64-call budget:
-    the first 64 run, the burst's last two are refused (below the stop
+    """Issue #693. Attempt 1 makes two calls more than its call budget
+    (the base 64 plus the pages this small diff takes, D1084): the
+    budget's worth run, the burst's last two are refused (below the stop
     threshold), and the attempt fails its acknowledgement, which is
     retried. The retry runs on the same runner session and still has its
-    own full budget: its 64 calls run. Its next turn takes three
+    own full budget: a whole budget of calls runs. Its next turn takes three
     refusals, which ends the reading: the turn's refusals go back and one
     finalize turn asks the model to finalize -- the tools stay on the
     request, because tool history next to an empty tools array is a shape
@@ -760,7 +761,8 @@ def test_a_retry_gets_a_full_bridge_budget_and_a_spent_one_finalizes(tmp_path):
     tool call of the retry ever runs."""
     from atlas_reviewer.rounds import RoundLog
 
-    burst = tools(*[("read_file", {"path": "calc.py"})] * 64)
+    budget = session_for_diff(len(DIFF.encode()), len(CHANGED)).max_calls
+    burst = tools(*[("read_file", {"path": "calc.py"})] * budget)
     spent = tools(*[("read_file", {"path": "calc.py"})] * 3)
     log = RoundLog(tmp_path / "state" / "rounds.jsonl")
     result, model, _ = review(
@@ -773,7 +775,7 @@ def test_a_retry_gets_a_full_bridge_budget_and_a_spent_one_finalizes(tmp_path):
     assert outcome.attestation is Attestation.ATTESTED
     assert [f.id for f in result.verified] == ["L1-F1"]
     statuses = [t.status for t in outcome.tools]
-    assert statuses.count("OK") == 64
+    assert statuses.count("OK") == budget
     assert statuses.count("OVER_SESSION_LIMIT") == 3
     stop = outcome.limit_hit
     assert stop is not None
@@ -781,7 +783,7 @@ def test_a_retry_gets_a_full_bridge_budget_and_a_spent_one_finalizes(tmp_path):
     assert stop.observed == (
         "3 session-limit refusals ended "
         "tracing-correctness-and-invariants attempt 2; the last: "
-        "session-limit: all 64 calls of this attempt made "
+        f"session-limit: all {budget} calls of this attempt made "
         "(tracing-correctness-and-invariants attempt 2)"
     )
     assert status(result)["limit_stop"]["limit"] == "session_limits"
