@@ -88,11 +88,15 @@ def _finding(
     )
 
 
+_HEAD = "4936d01872b8719ede33f9a11dc8e898c33d39e4"
+
+
 def _run(**over: object) -> bench_score.BenchRun:
     body: dict[str, object] = {
         "name": "run-1",
         "pr": 7952,
         "findings": (_finding("comfy_extras/nodes_string.py", 5),),
+        "head_sha": _HEAD,
         "cost_usd": 0.12,
         "input_tokens": 36_000,
         "output_tokens": 580,
@@ -167,6 +171,48 @@ def test_fetch_dataset_refuses_a_truncated_download(tmp_path: Path):
         bench_fetch.fetch_dataset("v1", tmp_path / "scratch", reader)
 
 
+def test_a_failed_license_download_writes_nothing(tmp_path: Path):
+    """All three files download before any is written: a fetch that fails
+    on the license leaves the scratch directory empty, so the overwrite
+    refusal cannot lock a half-complete directory behind a dead fetch."""
+
+    class FailingLicense(FakeReader):
+        def get(self, url: str) -> bytes:
+            if url.endswith("/LICENSE"):
+                raise EvalFormatError("the license read failed")
+            return super().get(url)
+
+    dest = tmp_path / "scratch"
+    with pytest.raises(EvalFormatError, match="license read failed"):
+        bench_fetch.fetch_dataset("v1", dest, FailingLicense(_fake_reader().bodies))
+    assert not dest.exists() or not any(dest.iterdir())
+
+
+def test_the_shipped_reader_reads_only_the_dataset_s_own_hosts():
+    assert bench_fetch._allowed("https://huggingface.co/datasets/x/resolve/main/a")
+    assert bench_fetch._allowed("https://cdn-lfs.huggingface.co/obj/x")
+    assert bench_fetch._allowed("https://cas-bridge.xethub.hf.co/x")
+    assert not bench_fetch._allowed("http://huggingface.co/x")
+    assert not bench_fetch._allowed("https://evil.example/x")
+    # A lookalike that merely ends in the dataset's name is not the
+    # dataset's host: the suffix matches on a whole label boundary.
+    assert not bench_fetch._allowed("https://evil-huggingface.co/x")
+    assert not bench_fetch._allowed("https://evil-hf.co/x")
+
+
+def test_the_shipped_reader_refuses_a_redirect_off_the_dataset_s_hosts():
+    import urllib.request
+
+    handler = bench_fetch._PinnedRedirects()
+    request = urllib.request.Request(
+        "https://huggingface.co/datasets/x/resolve/main/data/v1/dataset.json"
+    )
+    with pytest.raises(EvalFormatError, match="off the dataset's own hosts"):
+        handler.redirect_request(
+            request, None, 302, "found", None, "https://evil.example/obj"
+        )
+
+
 # --- the scorer ---
 
 
@@ -215,6 +261,53 @@ def test_score_run_counts_a_hit_on_an_incorrect_golden_against_precision(
     assert own["hits_on_incorrect"] == 1
     assert own["precision_on_graded"] == 0.5
     assert own["unattributed_findings"] == 0
+
+
+def test_two_findings_inside_one_incorrect_golden_are_two_hits(tmp_path: Path):
+    """Several verified findings inside one golden are several hits, not
+    one collapsed hit with the rest mislabeled unattributed: precision
+    reads per finding."""
+    rows = _rows(tmp_path)
+    scored = bench_score.score_run(
+        _run(
+            findings=(
+                _finding("comfy_extras/nodes_string.py", 5),
+                _finding("comfy_extras/nodes_string.py", 71),
+                _finding("comfy_extras/nodes_string.py", 71),
+            )
+        ),
+        rows,
+        "v1",
+    )
+    own = scored["own_score"]
+    assert own["hits_on_correct"] == 1
+    assert own["hits_on_incorrect"] == 2
+    assert own["precision_on_graded"] == 0.3333
+    assert own["unattributed_findings"] == 0
+
+
+def test_two_findings_inside_one_correct_golden_keep_recall_row_based(
+    tmp_path: Path,
+):
+    rows = _rows(tmp_path)
+    scored = bench_score.score_run(
+        _run(
+            findings=(
+                _finding("comfy_extras/nodes_string.py", 5),
+                _finding("comfy_extras/nodes_string.py", 5),
+                _finding("comfy_extras/nodes_string.py", 71),
+            )
+        ),
+        rows,
+        "v1",
+    )
+    own = scored["own_score"]
+    assert own["hits_on_correct"] == 2
+    assert own["correct_rows_covered"] == 1
+    assert own["precision_on_graded"] == 0.6667
+    # Recall counts goldens covered, not findings: the one correct
+    # golden is covered once, however many findings sat inside it.
+    assert own["recall_on_correct"] == 1.0
 
 
 def test_score_run_leaves_an_unmatched_finding_unattributed(tmp_path: Path):
@@ -275,6 +368,33 @@ def test_score_run_reports_none_not_zero_when_nothing_was_graded(
     assert scored["own_score"]["recall_on_correct"] == 0.0
 
 
+def test_score_run_skips_a_golden_annotated_at_a_commit_the_run_did_not_review(
+    tmp_path: Path,
+):
+    rows = _rows(tmp_path)
+    scored = bench_score.score_run(_run(head_sha="a" * 40), rows, "v1")
+    skipped = {row["reason"] for row in scored["rows_skipped"]}
+    assert any(
+        "annotated at" in reason and "the run reviewed" in reason for reason in skipped
+    )
+    own = scored["own_score"]
+    # Nothing scorable was left: no score, not a zero score.
+    assert own["rows_scored"] == 0
+    assert own["precision_on_graded"] is None
+    assert own["recall_on_correct"] is None
+    assert scored["head_sha"] == "a" * 40
+
+
+def test_score_run_keeps_a_golden_with_no_recorded_commit(tmp_path: Path):
+    # A row that records no commit cannot contradict the run's own, so
+    # it scores; the report's provenance is the run's head_sha itself.
+    raw = dict(_ROWS[0])
+    raw.pop("pr_target_commit")
+    row = aacr.parse_row(raw, "v1.json", 0)
+    scored = bench_score.score_run(_run(head_sha="a" * 40), (row,), "v1")
+    assert scored["own_score"]["rows_scored"] == 1
+
+
 def test_report_is_informational_and_carries_no_gate(tmp_path: Path):
     rows = _rows(tmp_path)
     scored = [bench_score.score_run(_run(), rows, "v1")]
@@ -282,9 +402,10 @@ def test_report_is_informational_and_carries_no_gate(tmp_path: Path):
         scored, dataset_version="v1", dataset_revision=bench_fetch.REVISION
     )
     assert payload["informational"] is True
-    assert "never gate" in payload["gate"]
+    assert "never gate" in payload["gate_policy"]
     assert "gate_pass" not in payload
     assert payload["dataset_revision"] == bench_fetch.REVISION
+    assert payload["run_head_shas"] == ["4936d01872b8719ede33f9a11dc8e898c33d39e4"]
     assert payload["totals"]["rows_scored"] == 2
 
 
@@ -309,6 +430,7 @@ def test_run_from_parity_carries_the_recorded_usage():
         wall_seconds=60.0,
     )
     bench_run = bench_score.run_from_parity(parity_run)
+    assert bench_run.head_sha == "0" * 40
     assert bench_run.cost_usd == 0.31
     assert bench_run.input_tokens == 41_000
     assert bench_run.output_tokens == 990

@@ -50,6 +50,7 @@ from atlas_reviewer.bench_fetch import (
 from atlas_reviewer.bench_fetch import (
     VERSIONS as AACR_VERSIONS,
 )
+from atlas_reviewer.bench_key import BenchRow
 from atlas_reviewer.bench_key import load_rows as bench_load_rows
 from atlas_reviewer.bench_score import report as bench_report
 from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
@@ -3231,17 +3232,16 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
                 runs_skipped=skipped_runs,
             )
         )
-    payload = benchmarks[0] if len(benchmarks) == 1 else {"benchmarks": benchmarks}
+    payload = {"benchmarks": benchmarks}
     run.out.write(json.dumps(payload, indent=2) + "\n")
     return EXIT_OK
 
 
-def _row_versions(rows: Sequence[object]) -> tuple[str, ...]:
+def _row_versions(rows: Sequence[BenchRow]) -> tuple[str, ...]:
     seen: list[str] = []
     for row in rows:
-        version = getattr(row, "version", None)
-        if isinstance(version, str) and version not in seen:
-            seen.append(version)
+        if row.version not in seen:
+            seen.append(row.version)
     return tuple(seen)
 
 
