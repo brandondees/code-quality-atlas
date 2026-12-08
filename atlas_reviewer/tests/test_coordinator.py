@@ -7416,6 +7416,23 @@ def test_a_review_that_never_ran_the_pre_pass_carries_no_coverage_section():
     assert "## Tool coverage (grounding pre-pass)" not in draft
 
 
+class FirstCallMark:
+    """The scripted model with its first call recorded, so a test can
+    assert what the background sweep did before the lens's first turn
+    was built."""
+
+    def __init__(self, inner: object, events: list[str]) -> None:
+        self._inner = inner
+        self._events = events
+
+    def turn(self, *args: object, **kwargs: object):
+        self._events.append("first-model-call")
+        return self._inner.turn(*args, **kwargs)  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
 def _sweep_diff_and_trees() -> tuple[str, object]:
     """The fixture the background-sweep tests review: a guard change in
     calc.py and a new test file importing it, so the sweep has specs, a
@@ -7571,22 +7588,7 @@ def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
 
     monkeypatch.setattr(SharedSweep, "finish_background", recorded_release)
 
-    class FirstCallMark:
-        """The scripted model with its first call recorded, so the test
-        can assert the sweep's failed report came back before the lens's
-        first turn was built."""
-
-        def __init__(self, inner: object) -> None:
-            self._inner = inner
-
-        def turn(self, *args: object, **kwargs: object):
-            events.append("first-model-call")
-            return self._inner.turn(*args, **kwargs)  # type: ignore[attr-defined]
-
-        def __getattr__(self, name: str):
-            return getattr(self._inner, name)
-
-    model = FirstCallMark(ScriptedLensModel([final()]))
+    model = FirstCallMark(ScriptedLensModel([final()]), events)
     sweep_name = lens_runner_name(EVENT, "mutant-sweep")
     real_run_bridge = coordinator_module.run_bridge
 
@@ -7604,17 +7606,43 @@ def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
         return real_run_bridge(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(coordinator_module, "run_bridge", failed_sweep_only)
-    _result, sprites = _lenses(
-        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
-        python_candidates=(sys.executable,),
-        limits=replace(
-            LIMITS,
-            review_wall_s=30,
-            lens_wall_s=30,
-            explicit=frozenset({"review_wall_s"}),
-        ),
-        telemetry=telemetry,
-    )  # fmt: skip
+    # The harness is inlined rather than taken from `_lenses` so the
+    # mechanism's assertion runs BEFORE the teardown's own hold check:
+    # on the reverted cleanup the review still completes (the wait
+    # expires), and the sequence assertion -- not the hold check -- must
+    # be what fails.
+    from .test_keepalive import TaskServer, socket_path
+
+    tasks = TaskServer(socket_path(tmp_path))
+    tasks.start()
+    sprites = LocalSprites()
+    try:
+        review_lenses(
+            EVENT,
+            [LENS],
+            the_diff,
+            the_trees,
+            library=StubLibrary({LENS: BODY}),
+            model=model,
+            limits=replace(
+                LIMITS,
+                review_wall_s=30,
+                lens_wall_s=30,
+                explicit=frozenset({"review_wall_s"}),
+            ),
+            ledger=ledger(tmp_path),
+            sprites=sprites,
+            runner_ledger=MemoryLedger(),
+            redactor=Redactor(),
+            clock=FakeClock(),
+            nonce=lambda: "f00dfeedf00dfeed",
+            bridge_root=str(tmp_path / "bridge"),
+            task_socket=str(tasks.path),
+            python_candidates=(sys.executable,),
+            telemetry=telemetry,
+        )
+    finally:
+        tasks.close()
     # The mechanism: the memo's release, recorded where the background
     # call's own cleanup runs it, sits between the failed report and the
     # lens's first model call. A wait-expiry degradation -- the reverted
@@ -7625,6 +7653,7 @@ def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
         "background-released",
         "first-model-call",
     ], events
+    assert tasks.tasks == {}, tasks.order
     assert any(
         event.phase == "mutant sweep"
         and event.step == "background failed"
@@ -7724,14 +7753,16 @@ def test_a_sweep_thread_that_never_starts_releases_the_waiters(
 
     monkeypatch.setattr(SharedSweep, "finish_background", recorded_release)
     monkeypatch.setattr(threading.Thread, "start", failing_start)
-    model = ScriptedLensModel([final()])
+    model = FirstCallMark(ScriptedLensModel([final()]), events)
     _result, sprites = _lenses(
         tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
         python_candidates=(sys.executable,),
         telemetry=telemetry,
     )  # fmt: skip
     assert events[:2] == ["start-failed", "background-released"], events
-    assert "first-model-call" in events or events[1:], events
+    # The review completed its lens work: the model was called despite
+    # the sweep never starting.
+    assert "first-model-call" in events, events
     sweep_base = lens_runner_name(EVENT, "mutant-sweep")
     assert not any(
         call[0] == "create" and call[1].startswith(sweep_base) for call in sprites.calls
