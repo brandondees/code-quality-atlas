@@ -41,10 +41,25 @@ from atlas_reviewer.parity_key import CitedFinding
 from atlas_reviewer.ports import ModelProvider, Prompt
 
 VENDOR_EVAL_REVISION = "f9d7b048b15fb3c9b063333e0141c350bd885fe0"
-"""The aacr-bench evaluation code the judge prompt and the matching
+"""The pinned revision of the vendor's evaluation code -- the aacr-bench
+repository (github.com/alibaba/aacr-bench), not the open-code-review
+repository issue #886 links to -- that the judge prompt and the matching
 procedure are transcribed from."""
 
 JUDGE_PROMPT_VERSION = "match_llm_file_level@" + VENDOR_EVAL_REVISION[:12]
+
+VENDOR_JUDGE_SAMPLING = {
+    "temperature": 0,
+    "top_p": 0.95,
+    "max_output_tokens": 3000,
+    "thinking": "disabled",
+}
+"""The vendor's own judge call settings at the pinned revision
+(`match_llm_file_level`'s chat call). Recorded in the report's vendor
+section; the live judge's transport -- the provider port -- owns its
+request's sampling today, so pinning these on the wire is the live
+adapter's remaining item, and the recording is what keeps the gap
+visible rather than silently smoothed over."""
 
 _ARRAY = re.compile(r"\[[\d,\s]*\]")
 
@@ -73,6 +88,7 @@ class ScriptedJudge:
 
     script: Mapping[str, tuple[int, ...]]
     calls: list[tuple[str, str]] = field(default_factory=list)
+    model: str | None = None
 
     def match(
         self,
@@ -165,7 +181,13 @@ class OpenRouterJudge:
     call through the review's provider port, at the judge model the
     operator names. The adapter builds the vendor prompt and reads the
     matched numbers out of the reply; the provider owns the key, the
-    route and the spend, and no test constructs this judge."""
+    route and the spend, and no test constructs this judge. The vendor's
+    own judge call pins its sampling (temperature 0, top_p 0.95, 3000
+    output tokens, thinking disabled) -- recorded in the vendor section
+    as the benchmark's call shape; this transport's sampling is the
+    provider port's own, and pinning the vendor's settings on the wire
+    is the live adapter's remaining item, visible in the report rather
+    than silently smoothed over."""
 
     model: str
     provider: ModelProvider
@@ -212,14 +234,23 @@ def vendor_metric(
     judge: JudgePort,
 ) -> dict[str, Any]:
     """The published metric over the in-scope rows and the run's
-    findings, computed exactly as the vendor computes it.
+    findings, computed with the vendor's own procedure and denominators.
 
     The labels are not consulted here -- the vendor's procedure grades
     semantic coverage, and its reference side is every in-scope row.
     Our own span-graded score is where the labels act; the report
     carries the two numbers side by side. A generated finding's note is
     its quoted evidence (the run file's own text), and its lines the
-    span the finding carries."""
+    span the finding carries.
+
+    The denominators are the vendor's own reading: `generated_notes`
+    counts every raw non-empty note -- before the `<details>` cleaning,
+    whatever its path -- including the comments that match nothing,
+    exactly as the vendor's metrics doc defines it; the reference side
+    counts the comments with non-empty cleaned text grouped by path,
+    which is what the judge can match. A rate with no denominator is
+    0.0, not a None: the vendor reports zero, and a None would read as
+    an absence in a JSON report."""
     references: dict[str, list[tuple[int, str, str]]] = {}
     for index, row in enumerate(rows):
         note = strip_thinking_tags(row.note)
@@ -263,7 +294,11 @@ def vendor_metric(
         covered.update(hit)
         if new_hits:
             matched_generated += 1
-    generated_notes = len(generated_entries)
+    # The vendor's own denominator rule: every raw non-empty generated
+    # note counts, before the cleaning and whatever its path -- the
+    # comments that match nothing are in the precision denominator, not
+    # silently dropped from it.
+    generated_notes = sum(1 for finding in generated if finding.quote)
     expected_notes = sum(len(entries) for entries in references.values())
     precision = _rate(matched_generated, generated_notes)
     recall = _rate(len(covered), expected_notes)
@@ -271,6 +306,8 @@ def vendor_metric(
         "metric": "file-level semantic coverage (the benchmark's own published metric)",
         "judge_prompt_version": JUDGE_PROMPT_VERSION,
         "judge": type(judge).__name__,
+        "judge_model": getattr(judge, "model", None),
+        "judge_sampling": dict(VENDOR_JUDGE_SAMPLING),
         "expected_notes": expected_notes,
         "generated_notes": generated_notes,
         "matched_file_semantic_notes": len(covered),
@@ -283,22 +320,24 @@ def vendor_metric(
 
 
 def _lines_field(start: int | None, end: int | None) -> str:
+    """The vendor's own line rendering: both bounds joined by a dash --
+    `5-5`, never `5` -- or `?` when the span carries none."""
     if start is None or end is None:
         return "?"
-    return f"{start}-{end}" if end != start else str(start)
+    return f"{start}-{end}"
 
 
-def _rate(numerator: int, denominator: int) -> float | None:
+def _rate(numerator: int, denominator: int) -> float:
+    """The vendor's rounding of a rate: 0 on an empty denominator, a
+    plain zero the report can compare, never a None it must special
+    case."""
     if denominator == 0:
-        return None
+        return 0.0
     return round(numerator / denominator, 3)
 
 
-def _balanced(precision: float | None, recall: float | None) -> float | None:
-    """The harmonic mean, 0 when both rates are 0, None when either rate
-    has no denominator to compute from."""
-    if precision is None or recall is None:
-        return None
+def _balanced(precision: float, recall: float) -> float:
+    """The harmonic mean of the two rates, 0 when both are 0."""
     if precision + recall == 0:
         return 0.0
     return round(2 * precision * recall / (precision + recall), 3)

@@ -30,8 +30,8 @@ def _row(**over: object):
         "path": "app.py",
         "side": "right",
         "source_model": "",
-        "from_line": 3,
-        "to_line": 3,
+        "from_line": 4,
+        "to_line": 4,
         "category": "Maintainability and Readability",
         "context": "Repo Level",
         "label": 1,
@@ -41,9 +41,9 @@ def _row(**over: object):
 
 
 class ScriptedMerge:
-    """The scripted verify call: drops the ids its script names, keyed
-    on the merge turn's own first line so a prompt that is not the
-    merge call matches nothing."""
+    """The scripted verify call: drops the ids its script names, or
+    replays a fixed reply, whatever the merge turn asks — the script is
+    the operator's answer, not a keyed match on the prompt."""
 
     def __init__(self, drops: tuple[str, ...] = (), reply: str | None = None) -> None:
         self.drops = drops
@@ -96,9 +96,28 @@ def test_an_incorrect_golden_the_verify_call_drops_is_caught():
     assert report["filter_precision"] is None
 
 
-def test_a_golden_that_quotes_nothing_is_dropped_by_the_quote_check():
+def test_a_prose_golden_is_grounded_on_its_span_not_its_prose():
+    """The verify input is the golden span's own lines, read from the
+    tree -- a review comment is not a quotation, so a prose note is not
+    fed to the quote check as one. The prose rides as the finding
+    statement the verify call judges; the quote check judges the
+    span."""
     report = bench_verify.verify_rows(
         [_row(note="this comment quotes nothing at all")],
+        _EVENT,
+        _sources(),
+        ScriptedMerge(),
+        _NONCE,
+    )
+    assert report["outcomes"]["kept_correct"] == 1
+    (row,) = report["rows"]
+    assert row["verified"] is True
+    assert row["quote_source"] == "head"
+
+
+def test_a_golden_whose_span_is_absent_is_unverified_with_the_reason():
+    report = bench_verify.verify_rows(
+        [_row(note="this comment quotes nothing at all", from_line=900, to_line=900)],
         _EVENT,
         _sources(),
         ScriptedMerge(),
@@ -107,8 +126,8 @@ def test_a_golden_that_quotes_nothing_is_dropped_by_the_quote_check():
     assert report["outcomes"]["dropped_correct"] == 1
     (row,) = report["rows"]
     assert row["verified"] is False
-    assert row["quote_source"] == "not verified"
-    assert row["drop_reason"] != ""
+    assert row["quote_source"] == "not grounded"
+    assert "not in the head tree" in row["drop_reason"]
 
 
 def test_a_refused_verify_reply_keeps_every_verified_finding():
@@ -161,10 +180,18 @@ def test_the_merge_turn_carries_the_findings_and_not_the_labels():
 def test_verify_never_calls_the_model_when_nothing_verified():
     model = ScriptedMerge()
     report = bench_verify.verify_rows(
-        [_row(note="quotes nothing")], _EVENT, _sources(), model, _NONCE
+        [_row(note="quotes nothing", from_line=900, to_line=900)],
+        _EVENT,
+        _sources(),
+        model,
+        _NONCE,
     )
     assert model.prompts == []
     assert report["outcomes"]["dropped_correct"] == 1
+    # The call's state is its own fact: it did not run, and the report
+    # says why rather than reading the absence as a pass.
+    assert report["verify_call_applied"] is False
+    assert "no golden survived the quote check" in report["not_run"]
 
 
 def test_a_span_that_runs_past_the_file_is_not_verified():
@@ -187,7 +214,7 @@ def test_the_removed_side_verifies_against_the_diff():
     report = bench_verify.verify_rows(
         [
             _row(
-                note="def gone_func():",
+                note="the function redefines the route",
                 side="left",
                 from_line=2,
                 to_line=2,
@@ -197,6 +224,7 @@ def test_the_removed_side_verifies_against_the_diff():
         read_sources(tarball, diff, ("app.py",)),
         ScriptedMerge(),
         _NONCE,
+        diff=diff,
     )
     assert report["outcomes"]["kept_correct"] == 1
     (row,) = report["rows"]
@@ -204,11 +232,55 @@ def test_the_removed_side_verifies_against_the_diff():
     assert report["rows_scored"] == 1
 
 
-def test_the_adapter_s_row_ids_are_stable_inputs_to_the_verify_harness():
-    # The verify mode rides the adapter's own validation: a row that
-    # parsed scores, and the report keeps every row's id stable.
-    row = _row()
-    assert row.row_id.startswith("aacr-bench-v1-p7952-")
+def test_a_left_side_span_absent_from_the_diff_is_not_grounded():
+    tarball = source_tarball({"app.py": b"import os\n"})
+    report = bench_verify.verify_rows(
+        [
+            _row(
+                note="the function redefines the route",
+                side="left",
+                from_line=90,
+                to_line=90,
+            )
+        ],
+        _EVENT,
+        read_sources(tarball, "", ("app.py",)),
+        ScriptedMerge(),
+        _NONCE,
+        diff="--- a/app.py\n+++ b/app.py\n@@ -1,4 +1,3 @@\n import os\n",
+    )
+    assert report["outcomes"]["dropped_correct"] == 1
+    (row,) = report["rows"]
+    assert row["quote_source"] == "not grounded"
+    assert "not among the diff's removed lines" in row["drop_reason"]
+
+
+def test_a_cluster_reply_merges_goldens_with_the_merge_named():
+    """A cluster's merged-away golden is not a silent drop: its outcome
+    is dropped with the merge named, so the filter's counts read what
+    actually happened."""
+    first = _row(note="the same defect once", from_line=4, to_line=5)
+    second = _row(note="the same defect twice", from_line=5, to_line=5)
+    model = ScriptedMerge(
+        reply=json.dumps(
+            {
+                "clusters": [
+                    {"ids": [first.row_id, second.row_id], "reason": "one defect"}
+                ]
+            }
+        )
+    )
+    report = bench_verify.verify_rows(
+        [first, second], _EVENT, _sources(), model, _NONCE
+    )
+    assert report["outcomes"]["kept_correct"] == 1
+    assert report["outcomes"]["dropped_correct"] == 1
+    dropped = [row for row in report["rows"] if row["outcome"] == "dropped_correct"]
+    (merged_row,) = dropped
+    assert merged_row["drop_reason"].startswith("merged into finding ")
+    kept = [row for row in report["rows"] if row["outcome"] == "kept_correct"]
+    (survivor,) = kept
+    assert merged_row["drop_reason"] == f"merged into finding {survivor['row_id']}"
 
 
 def test_contract_error_in_the_reply_fails_closed():
@@ -301,7 +373,7 @@ def test_the_greedy_dedup_excludes_a_duplicate_hit_from_precision():
     assert second["hit_new_gt"] is False
 
 
-def test_the_metric_normalizes_paths_and_skips_empty_notes():
+def test_the_metric_normalizes_paths_and_counts_invalid_notes_in_the_denominator():
     rows = [_row(note="unused", path="src\\app.py")]
     from atlas_reviewer.parity_key import CitedFinding
 
@@ -312,9 +384,45 @@ def test_the_metric_normalizes_paths_and_skips_empty_notes():
     judge = bench_judge.ScriptedJudge({"unused": (1,)})
     metric = bench_judge.vendor_metric(rows, generated, judge)
     assert metric["expected_notes"] == 1
-    assert metric["generated_notes"] == 1
-    assert metric["file_semantic_match_rate"] == 1.0
+    # The vendor's own denominator: every raw non-empty generated note
+    # counts, before the cleaning and whatever its path -- the comment
+    # that matches nothing stays in the denominator the report reads
+    # precision against, while the judge itself never sees it.
+    assert metric["generated_notes"] == 2
+    assert metric["file_semantic_match_rate"] == 0.5
     assert len(judge.calls) == 1
+
+
+def test_the_rates_are_zero_not_none_when_the_denominator_is_empty():
+    metric = bench_judge.vendor_metric([], [], bench_judge.ScriptedJudge({}))
+    assert metric["expected_notes"] == 0
+    assert metric["generated_notes"] == 0
+    assert metric["file_semantic_match_rate"] == 0.0
+    assert metric["file_semantic_recall_rate"] == 0.0
+    assert metric["balanced_score"] == 0.0
+
+
+def test_the_lines_field_renders_the_vendor_s_way():
+    assert bench_judge._lines_field(5, 5) == "5-5"
+    assert bench_judge._lines_field(5, 9) == "5-9"
+    assert bench_judge._lines_field(None, None) == "?"
+
+
+def test_the_vendor_section_names_the_judge_model_and_its_call_settings():
+    rows = [_row(note="unused", from_line=3, to_line=3)]
+    from atlas_reviewer.parity_key import CitedFinding
+
+    generated = [CitedFinding("app.py", "unused", "minor", True, 3, 3, "lens")]
+    metric = bench_judge.vendor_metric(
+        rows, generated, bench_judge.ScriptedJudge({"unused": (1,)})
+    )
+    assert metric["judge_model"] is None
+    assert metric["judge_sampling"] == {
+        "temperature": 0,
+        "top_p": 0.95,
+        "max_output_tokens": 3000,
+        "thinking": "disabled",
+    }
 
 
 def test_a_generated_comment_on_a_file_with_no_references_judges_nothing():
