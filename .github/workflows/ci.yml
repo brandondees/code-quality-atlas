@@ -244,6 +244,15 @@ jobs:
         with:
           lookup-only: true
           key: ci-pass-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ steps.tree.outputs.tree }}
+          # path is a required input even under lookup-only (the action
+          # validates it before the lookup), but nothing is downloaded into
+          # it on a lookup, so it never needs to exist here; naming the same
+          # path `gate` writes below keeps the two halves of the marker
+          # talking about one thing. Reproduced in CI before this line was
+          # added: the lookup errored "Input required and not supplied:
+          # path" and the fail-open posture above was what kept the run
+          # green anyway.
+          path: ${{ runner.temp }}/ci-pass-tree
       # Four independent outputs, matched to the genuinely disjoint input
       # sets downstream (see the workflow header for why skipped jobs and
       # steps report success rather than silence). `python`/`requirements`
