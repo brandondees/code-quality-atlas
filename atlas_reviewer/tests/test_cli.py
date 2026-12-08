@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import aacr, cli
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.domain import PrEvent
@@ -4166,6 +4166,144 @@ def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     # recorded, not the null placeholders the loader's schema allows.
     assert record.cost_usd is not None and record.cost_usd > 0
     assert record.wall_seconds is not None and record.wall_seconds > 0
+    # The cost readout's token half: the scripted model reports no token
+    # facts, so the totals stay null rather than claim a zero.
+    assert record.input_tokens is None
+    assert record.output_tokens is None
+
+
+def test_eval_bench_scores_a_recorded_run_against_the_fixture_rows(tmp_path):
+    """`eval-bench` reads the eval-run run files and the benchmark rows
+    and writes the informational report: no gate field, every skipped
+    row's reason, the run's own cost readout. Offline throughout."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 7952,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "4936d01872b8719ede33f9a11dc8e898c33d39e4",
+                "coverage_complete": True,
+                "lenses_run": ["tracing-correctness-and-invariants"],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [
+                    {
+                        "severity": "minor",
+                        "path": "comfy_extras/nodes_string.py",
+                        "quote": "def normalize_path(path):",
+                        "verified": True,
+                        "line": 5,
+                        "end_line": 5,
+                        "lens": "tracing-correctness-and-invariants",
+                    }
+                ],
+                "cost_usd": 0.31,
+                "wall_seconds": 60.0,
+                "input_tokens": 41_000,
+                "output_tokens": 990,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+            "--version",
+            "v1",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    assert payload["informational"] is True
+    assert "never gate" in payload["gate"]
+    assert payload["dataset_version"] == "v1"
+    (result,) = payload["results"]
+    assert result["own_score"]["hits_on_correct"] == 1
+    assert result["own_score"]["recall_on_correct"] is not None
+    assert result["cost_per_review"]["cost_usd"] == 0.31
+    assert result["cost_per_review"]["input_tokens"] == 41_000
+    reasons = {row["reason"] for row in result["rows_skipped"]}
+    # The run's pull request carries two right-side Python rows, so
+    # nothing about them is skipped.
+    assert reasons == set()
+
+
+def test_eval_bench_names_a_run_the_rows_do_not_cover(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 12,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "0" * 40,
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    # Both checked-in versions report, and both name the run as skipped
+    # for having no rows at this pull request.
+    versions = {report["dataset_version"] for report in payload["benchmarks"]}
+    assert versions == {"v1", "v2"}
+    for report in payload["benchmarks"]:
+        assert report["runs"] == 0
+        (skipped,) = report["runs_skipped"]
+        assert skipped["pr"] == 12
+        assert "no rows" in skipped["reason"]
+
+
+def test_eval_bench_refuses_an_unknown_version(tmp_path):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(tmp_path),
+            "--rows",
+            str(tmp_path),
+            "--version",
+            "v9",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "--version must be one of" in err.getvalue()
 
 
 def test_eval_run_logs_the_tool_results_it_served(tmp_path):

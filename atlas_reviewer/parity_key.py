@@ -542,6 +542,8 @@ class ParityRun:
     cache_read_tokens: int | None = None
     cache_write_tokens: int | None = None
     previous_turn_misses: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 def score_parity(
@@ -749,6 +751,8 @@ def _run_row(
         "cache_read_tokens": run.cache_read_tokens,
         "cache_write_tokens": run.cache_write_tokens,
         "previous_turn_misses": run.previous_turn_misses,
+        "input_tokens": run.input_tokens,
+        "output_tokens": run.output_tokens,
     }
 
 
@@ -776,6 +780,8 @@ _RUN_KEYS = frozenset(
         "cache_read_tokens",
         "cache_write_tokens",
         "previous_turn_misses",
+        "input_tokens",
+        "output_tokens",
     }
 )
 _CANDIDATE_KEYS = frozenset(
@@ -843,6 +849,8 @@ def _parse_run(path: Path) -> ParityRun:
         cache_read_tokens=_optional_count(body, "cache_read_tokens", path.name),
         cache_write_tokens=_optional_count(body, "cache_write_tokens", path.name),
         previous_turn_misses=_optional_count(body, "previous_turn_misses", path.name),
+        input_tokens=_optional_count(body, "input_tokens", path.name),
+        output_tokens=_optional_count(body, "output_tokens", path.name),
     )
 
 
