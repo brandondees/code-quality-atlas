@@ -3507,8 +3507,14 @@ def _probe_leak_guard(fixture: Path) -> None:
             f"the fixture carries no snapshot manifest: {fixture}; build it "
             "with snapshot-build --cut-before-first-remark"
         )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("cut_before_first_remark") is not True:
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"{manifest_path} is not JSON: {exc}") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("cut_before_first_remark") is not True
+    ):
         raise UsageError(
             "the fixture was not cut before the first review remark "
             f"({fixture}): its manifest does not record "
@@ -3732,12 +3738,12 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
             remark_cutoff = before_first_remark(data.reviews, data.review_comments)
             if remark_cutoff is None:
                 raise SnapshotFetchError(
-                    "no dated review remark was fetched, so there is no "
-                    "before-first-remark cutoff"
+                    "no dated review remark was fetched, so the "
+                    "before-first-remark guarantee cannot be established on "
+                    "this fixture, and nothing was written"
                     + (
-                        f"; the --cutoff you passed ({cutoff}) stands, but this "
-                        "flag's guarantee cannot be established on this fixture, "
-                        "and bench-probe will refuse it"
+                        "; re-run without --cut-before-first-remark to build "
+                        f"at the --cutoff you passed ({cutoff})"
                         if args.cutoff
                         else "; pass --cutoff explicitly"
                     )

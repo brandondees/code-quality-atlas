@@ -239,6 +239,7 @@ def test_snapshot_build_refuses_when_no_remark_is_dated(
     code, _out, err = _cut_fixture(tmp_path, monkeypatch, [{"body": "undated"}], [], [])
     assert code == cli.EXIT_BOUNDARY, err
     assert "no dated review remark" in err
+    assert "nothing was written" in err
     assert "--cutoff explicitly" in err
 
     code, _out, err = _cut_fixture(
@@ -250,6 +251,10 @@ def test_snapshot_build_refuses_when_no_remark_is_dated(
     )
     assert code == cli.EXIT_BOUNDARY, err
     assert "no dated review remark" in err
+    assert "nothing was written" in err
+    # The cutoff the operator passed is not lost: the message names the
+    # re-run that uses it.
+    assert "re-run without --cut-before-first-remark" in err
     assert "--cutoff you passed" in err
 
 
@@ -461,28 +466,27 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
 def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
     """A fixture built without `--cut-before-first-remark` carries the
     graded comments -- the answers -- so the probe refuses it fail
-    closed, on a manifest that denies the cut and on a fixture with no
-    manifest at all."""
+    closed, on a manifest that denies the cut, on a fixture with no
+    manifest at all, and on a corrupted manifest."""
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
     from atlas_reviewer.tests.helpers import FIXTURE
 
-    for index, (manifest, match) in enumerate(
-        (
-            ({"cut_before_first_remark": False}, "was not cut before"),
-            ({}, "was not cut before"),
-            (None, "carries no snapshot manifest"),
-        )
-    ):
+    cases = (
+        ({"cut_before_first_remark": False}, "was not cut before"),
+        ({}, "was not cut before"),
+        (None, "carries no snapshot manifest"),
+        ("{corrupted json", "is not JSON"),
+    )
+    for index, (manifest, match) in enumerate(cases):
         fixture = tmp_path / f"fixture-{index}"
         shutil.copytree(FIXTURE, fixture)
-        if manifest is not None:
-            (fixture / "snapshot.json").write_text(
-                json.dumps(manifest), encoding="utf-8"
-            )
-        else:
+        if manifest is None:
             (fixture / "snapshot.json").unlink(missing_ok=True)
+        else:
+            text = manifest if isinstance(manifest, str) else json.dumps(manifest)
+            (fixture / "snapshot.json").write_text(text, encoding="utf-8")
         out, err = io.StringIO(), io.StringIO()
         code = cli.main(
             [
@@ -523,7 +527,11 @@ def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
 def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
     """A run file a previous probe left behind must not survive into a
     review that fails before writing its own: the probe unlinks it
-    first, so what gets scored is always this review's own file."""
+    first, so a failed review leaves nothing to score and no report is
+    written from what the previous probe left. The review here fails
+    before any review work -- the fixture's event does not parse -- so
+    a pre-fix probe would have scored the stale file (this test fails
+    with the unlink removed)."""
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
@@ -532,6 +540,19 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
     _leak_cut(fixture)
+    # The review's own failure, before any review work: the event does
+    # not parse, so eval-run exits its usage code with no review, no
+    # draft and no run file of its own.
+    (fixture / "event.json").write_text(
+        json.dumps(
+            {
+                "repo": "not an owner/name shape",
+                "pr_number": 42,
+                "head_sha": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
+            }
+        ),
+        encoding="utf-8",
+    )
     (fixture / "source.tar.gz").write_bytes(
         source_tarball(
             {
@@ -564,11 +585,7 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
         ),
         encoding="utf-8",
     )
-    judge_script = tmp_path / "judge.json"
-    judge_script.write_text(
-        json.dumps({"discount = round(gross * discount_pct / 100)": [1]}),
-        encoding="utf-8",
-    )
+    report_file = tmp_path / "probe" / "report.json"
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [
@@ -584,7 +601,7 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
             "--run-file",
             str(run_file),
             "--report",
-            str(tmp_path / "probe" / "report.json"),
+            str(report_file),
             "--state-dir",
             str(tmp_path / "probe" / "state"),
             "--lenses",
@@ -595,18 +612,18 @@ def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
             "1",
             "--lens-script",
             str(FIXTURE / "scenarios" / "blocker.json"),
-            "--judge-script",
-            str(judge_script),
         ],
         env={},
         out=out,
         err=err,
     )
-    assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
-    # The stale run file is gone: what stands is this review's own, at
-    # the fixture's pull request.
-    fresh = json.loads(run_file.read_text(encoding="utf-8"))
-    assert fresh["pr"] == 42
+    # The review's own failure is what the probe exits with: no run
+    # file was written, the stale one did not survive to be scored, and
+    # no report claims a score for a review that never happened.
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "invalid event" in err.getvalue()
+    assert not run_file.exists()
+    assert not report_file.exists()
 
 
 def test_probe_refuses_two_judges_or_two_verify_models(tmp_path):
