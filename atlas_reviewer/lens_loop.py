@@ -184,11 +184,17 @@ from atlas_reviewer.call_facts import (
     reset_events,
 )
 from atlas_reviewer.diffs import scope_text, split_files
+from atlas_reviewer.domain import Conclusion
 from atlas_reviewer.grounding import (
+    GroundingCommand,
     GroundingOutcome,
     GroundingPlan,
+    GroundingResult,
+    ci_backed_results,
     grounding_evidence,
+    merge_grounding_results,
     scoped_results,
+    workflows_touched_in_diff,
 )
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
@@ -1772,8 +1778,11 @@ NOTED_TIMEOUT_TOOLS = frozenset({"bash", "run_probe"})
 
 @dataclass(frozen=True)
 class LensJob:
-    """`first_turn` is fenced controller-assembled PR context; `changed` are
-    the PR's changed paths at head; `sources` is what quotes are checked
+    """`first_turn` is fenced controller-assembled PR context; `changed`
+    is what this attempt is held to: the PR's changed paths at head on a
+    first pass, the lens's own assigned subset of them on a continuation
+    round -- never the review's whole diff, which `diff` carries.
+    `sources` is what quotes are checked
     against. `diff` is the review's whole diff text; the shared prefix
     fences exactly the sections of the paths in `changed` (`diff_prefix_for`),
     so the coverage it attests is the coverage it held. The first turn's
@@ -2633,12 +2642,38 @@ class _GroundingEntry:
     outcome: GroundingOutcome | None
 
 
+def _note_grounding_split(
+    note: Any | None,
+    backed: Mapping[GroundingCommand, GroundingResult],
+    executed: Sequence[GroundingResult],
+) -> None:
+    """The grounding split, on the review span (speed item 1,
+    2026-12-07): the declared commands the pull request's own CI already
+    ran at the reviewed head -- their results stand in the block -- and
+    the ones the pass still ran in the runner because CI had no result
+    for them. Trace-only detail (issue #926): the draft and the post
+    render neither."""
+    if note is None:
+        return
+    if backed:
+        note.set(
+            "atlas.grounding.ci_backed",
+            "; ".join(result.command.command for result in backed.values()),
+        )
+    if executed:
+        note.set(
+            "atlas.grounding.rerun",
+            "; ".join(result.command.command for result in executed if result.ran),
+        )
+
+
 def _grounding_evidence(
     bridge: Bridge,
     job: LensJob,
     clock: Clock,
     shared: SharedGrounding | None = None,
     wait_s: float = 0.0,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
@@ -2659,16 +2694,57 @@ def _grounding_evidence(
     def run() -> GroundingOutcome:
         try:
             plan = bridge.grounding_plan()
-            results = (
+            backing = ci_backing if ci_backing is not None else {}
+            # A late import: tracing imports this module's protocol types.
+            from atlas_reviewer.tracing import current_review
+
+            note = current_review()
+            # The gate reads the review's WHOLE diff, not the job's own
+            # changed set: on a continuation round the job's `changed` is
+            # the lens's narrowed assigned subset, and a narrowed scope
+            # must not reopen a gate the review's own diff holds shut.
+            touched = workflows_touched_in_diff(job.diff)
+            if touched:
+                # The plan parses the merge-base tree's workflows, and the
+                # backing comes from the head's own runs: a pull request
+                # that edits its workflows -- a dropped step, a
+                # `continue-on-error`, an `if:` skip, a `|| true` -- can
+                # make a declared command look green at the head when
+                # nobody ran it there. Fail closed: while a workflow file
+                # is in the diff, CI backs nothing and every declared
+                # command runs in the runner; the touched paths are named
+                # on the span (trace-only, issue #926).
+                backing = {}
+                if note is not None:
+                    note.set(
+                        "atlas.grounding.workflows_edited",
+                        "; ".join(sorted(touched)),
+                    )
+            backed, remaining = ci_backed_results(plan.commands, backing)
+            executed = (
                 scoped_results(
-                    plan.commands,
+                    remaining,
                     job.changed,
                     lambda commands: bridge.grounding(commands, clock=clock),
                     exists=lambda path: path in bridge.head_files(),
                 )
-                if plan.configured
+                if remaining
                 else ()
             )
+            results = merge_grounding_results(plan.commands, backed, executed)
+            if note is not None:
+                swallowed = [
+                    command.command
+                    for command in plan.commands
+                    if command.failure_swallowed
+                ]
+                if swallowed:
+                    # Commands marked as swallowing failure -- the
+                    # construct and shell rules the parse applies -- back
+                    # nothing and rerun; the span names them (trace-only,
+                    # issue #926), beside the backed and rerun lists.
+                    note.set("atlas.grounding.swallowed", "; ".join(swallowed))
+            _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
             # did not expect is the pass's failure, not the lens's crash:
@@ -2792,6 +2868,7 @@ def run_attempt(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AttemptOutcome:
     """Run one attempt to its end. `review_deadline` and `review_started`
     are on `clock.monotonic`; `attempt` is the attempt's number in its
@@ -2820,6 +2897,7 @@ def run_attempt(
         clock,
         shared_grounding,
         max(review_deadline - clock.monotonic(), 0.0),
+        ci_backing,
     )
     sweep_text = _sweep_evidence(
         bridge,
