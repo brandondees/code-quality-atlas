@@ -64,8 +64,12 @@ On the paged path, as the code reads:
    that way. As an estimate only, for a 1M-token window read a few
    pages a turn at 2.47 bytes per token (the densest trial prompt
    `InputTokenMeter`'s docstring records), 1 MiB is about 425K tokens,
-   so the budget comes first; a single turn of 26 or more full pages
-   would meet the input cap instead. The measurement below is the
+   so the budget comes first. A single turn of many full pages can meet
+   the input cap instead: its bytes are counted at one token each on
+   top of the last reported prompt, so 26 full pages (851,968 bytes) do
+   it only when that reported prompt and the request's serialization
+   overhead exceed what is left of the input cap after 851,968 tokens.
+   The measurement below is the
    record of which came first. The parity-gate plan
    already names the budget in one sentence
    ([`2026-11-12-reviewer-parity-gate.md`](../plans/2026-11-12-reviewer-parity-gate.md),
