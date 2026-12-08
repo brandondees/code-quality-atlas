@@ -150,13 +150,16 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      # The restack-skip signal: true only when this run's own trigger class
-      # has a saved green marker for the exact tree this run checked out (the
+      # The restack-skip signal: true only when this PR has a saved green
+      # marker for the exact tree and filter shape this run checked out (the
       # lookup step below decides it; `gate` writes the marker -- see there).
-      # False on the schedules and on workflow_dispatch, which never skip.
-      already_passed: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && steps.pass-marker.outputs.cache-hit == 'true' }}
-      # The tested tree hash, consumed by `gate` when it saves the marker.
+      # Empty on pushes, the schedules, and workflow_dispatch, which never
+      # skip.
+      already_passed: ${{ steps.pass-marker.outputs.cache-hit == 'true' }}
+      # The tested tree hash and the filter-outcome shape, consumed by `gate`
+      # when it saves the marker.
       tree: ${{ steps.tree.outputs.tree }}
+      filter_shape: ${{ steps.filter-shape.outputs.shape }}
       python: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
       requirements: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
       shell: ${{ steps.filter.outputs.shell == 'true' }}
@@ -183,12 +186,17 @@ jobs:
       # run already passed. A restack that lands cleanly changes no content,
       # so the merge commit's tree hash is identical across the rewrite --
       # and the git tree hash covers every tracked file's content and mode
-      # (and this workflow file is itself tracked content), so any change to
-      # what these jobs test, or how, is automatically a different tree and
-      # a normal run. Same tree is same code: the previous green on it is
-      # evidence enough for this one. The marker records that green (in
-      # `gate`, on a real success only) and the gated jobs consume it through
-      # their `if:`s -- the same job-level `if:` mechanism the path filters
+      # (this workflow file included), so any change to tracked content is
+      # automatically a different tree and a normal run. What is NOT tracked
+      # content -- the runner image `ubuntu-latest` resolves to, and the
+      # CPython patch release that image carries -- is environment, not code,
+      # and environment drift is caught by design elsewhere: the merge-time
+      # push on main always runs the full matrix (push runs never consult
+      # this marker), and the schedule and workflow_dispatch runs never skip
+      # at all. Same tree is same code: the previous green on it is evidence
+      # enough for this one. The marker records that green (in `gate`, on a
+      # real success only) and the gated jobs consume it through their
+      # `if:`s -- the same job-level `if:` mechanism the path filters
       # already use, so #339's skipped-means-passing semantics carry up to
       # the `gate` aggregator unchanged.
       #
@@ -199,60 +207,6 @@ jobs:
       - name: Record the tested tree hash
         id: tree
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-      # The lookup: an exact-key cache probe for the marker this same trigger
-      # class wrote the last time this tree's gate went green. A hit sets
-      # `already_passed` above and short-circuits every expensive downstream
-      # job, leaving the run green in about a minute instead of ~11.
-      #
-      # Scoping, verified against GitHub's dependency-caching docs
-      # (docs.github.com, "Restrictions for accessing a cache", read
-      # 2026-12-08): a cache saved by a pull_request run is created for the
-      # merge ref (`refs/pull/.../merge`) and can be restored ONLY by re-runs
-      # of that same pull request -- not by the base branch, and not by any
-      # other PR targeting it. So a PR-side hit is always "this PR's own
-      # earlier run went green on this exact tree", which is precisely the
-      # restack shape; cross-PR marker reuse is structurally impossible. A
-      # push run on main can restore only default-branch-scope caches, i.e.
-      # only markers a prior main push saved; the `pr-`/`push-` key classes
-      # keep the two meanings apart regardless (a PR run looks up only `pr-`
-      # markers, so it never consumes a main-push green even where the trees
-      # coincide, and a main push can never consume a PR-shaped green -- the
-      # PR arm of `reviewer-tests` deselects the honest anchor eval-run that
-      # the push arm runs whole, so a PR marker must never green a push).
-      #
-      # The schedules and workflow_dispatch never consult this marker at all,
-      # by design: the daily liveness run and the weekly pip-audit exist
-      # precisely to catch environment drift on code that has NOT changed
-      # (#379) -- a marker would skip them into silence.
-      #
-      # Fail-open throughout, because this is an optimization, never a
-      # dependency: `continue-on-error` turns a cache-service error into a
-      # plain miss (verified against actions/cache's own restoreImpl -- the
-      # action calls core.setFailed on error, so without this a cache outage
-      # would fail the `changes` job and redden an otherwise-green tree);
-      # the save side's failures are warnings by construction; eviction
-      # (7 days of disuse, 10 GB per repository) just misses; and main
-      # moving between the marker and this run changes the tree and misses.
-      # And deliberately NO `restore-keys:`: a prefix or fuzzy match would
-      # let a *different* tree's marker green this one -- the one direction
-      # this mechanism must never be able to lean.
-      - name: Look up this tree's pass marker
-        id: pass-marker
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          lookup-only: true
-          key: ci-pass-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ steps.tree.outputs.tree }}
-          # path is a required input even under lookup-only (the action
-          # validates it before the lookup), but nothing is downloaded into
-          # it on a lookup, so it never needs to exist here; naming the same
-          # path `gate` writes below keeps the two halves of the marker
-          # talking about one thing. Reproduced in CI before this line was
-          # added: the lookup errored "Input required and not supplied:
-          # path" and the fail-open posture above was what kept the run
-          # green anyway.
-          path: ${{ runner.temp }}/ci-pass-tree
       # Four independent outputs, matched to the genuinely disjoint input
       # sets downstream (see the workflow header for why skipped jobs and
       # steps report success rather than silence). `python`/`requirements`
@@ -470,6 +424,104 @@ jobs:
               - ".dockerignore"
               - ".gitignore"
               - ".github/workflows/ci.yml"
+      # The marker key carries the diff SHAPE as well as the tree (see the
+      # lookup below): this step renders the eight filter outcomes into one
+      # compact, log-greppable token -- `py1-rq0-sh0-md0-wf0-lv0-sp0-rv1` --
+      # so a marker can only ever be consumed by a run whose own filters
+      # select exactly the job set the marker-writing run ran and passed.
+      # Pull-request-only, like the lookup itself: on the other trigger
+      # classes the marker is never consulted.
+      - name: Summarize the filter outcomes for the marker key
+        id: filter-shape
+        if: github.event_name == 'pull_request'
+        env:
+          FILTER_PYTHON: ${{ steps.filter.outputs.python }}
+          FILTER_REQUIREMENTS: ${{ steps.filter.outputs.requirements }}
+          FILTER_SHELL: ${{ steps.filter.outputs.shell }}
+          FILTER_MARKDOWN: ${{ steps.filter.outputs.markdown }}
+          FILTER_WORKFLOWS: ${{ steps.filter.outputs.workflows }}
+          FILTER_LIVENESS: ${{ steps.filter.outputs.liveness }}
+          FILTER_SWEEP_PLAN_PINS: ${{ steps.filter.outputs.sweep_plan_pins }}
+          FILTER_REVIEWER: ${{ steps.filter.outputs.reviewer }}
+        run: |
+          bit() {
+            if [ "$1" = "true" ]; then echo 1; else echo 0; fi
+          }
+          shape="py$(bit "$FILTER_PYTHON")-rq$(bit "$FILTER_REQUIREMENTS")-sh$(bit "$FILTER_SHELL")-md$(bit "$FILTER_MARKDOWN")-wf$(bit "$FILTER_WORKFLOWS")-lv$(bit "$FILTER_LIVENESS")-sp$(bit "$FILTER_SWEEP_PLAN_PINS")-rv$(bit "$FILTER_REVIEWER")"
+          echo "shape=$shape" >> "$GITHUB_OUTPUT"
+      # The lookup: an exact-key cache probe for the marker the same PR wrote
+      # the last time its gate went green on this tree with this diff shape.
+      # A hit sets `already_passed` above and short-circuits every expensive
+      # downstream job, leaving the run green in about a minute instead of
+      # ~11. Runs after the filter step because the key embeds its outcomes.
+      #
+      # Why a hit can never skip a job this run needs (round-1 review thread
+      # on this PR): the key carries the tree AND the filter shape, so a hit
+      # means the marker-writing run had the identical diff shape and ran
+      # exactly the jobs this run's filters select -- each of which passed.
+      # The shape is what matters when the base moves: when main absorbs
+      # content the tree already has (the auto-restack above), the
+      # changed-file set stays equal or shrinks, and a shrunk shape simply
+      # misses and runs in full rather than over-skipping; a base change that
+      # GROWS the diff shape -- a manual retarget to a base that has not
+      # absorbed the tree's content, the round-1 thread's own case -- is
+      # likewise a different key and a full run.
+      #
+      # Scoping, verified against GitHub's dependency-caching docs
+      # (docs.github.com, "Restrictions for accessing a cache", read
+      # 2026-12-08): a cache saved by a pull_request run is created for the
+      # merge ref (`refs/pull/.../merge`) and can be restored ONLY by re-runs
+      # of that same pull request -- not by the base branch, and not by any
+      # other PR targeting it. So a PR-side hit is always "this PR's own
+      # earlier run went green on this exact tree and shape"; cross-PR marker
+      # reuse is structurally impossible. Pushes to main never consult the
+      # marker at all: a merge-time push always runs the full matrix (see the
+      # tree-hash block above), which also keeps the honest anchor eval-run
+      # -- deselected on the PR arm of `reviewer-tests`, run whole on the
+      # push arm -- paid where merges land, never skipped by a PR-shaped
+      # green. The `pr-` key prefix stays even with push out of the
+      # mechanism, so a future trigger class cannot silently share this key
+      # namespace.
+      #
+      # The schedules and workflow_dispatch never consult this marker either,
+      # by design: the daily liveness run and the weekly pip-audit exist
+      # precisely to catch environment drift on code that has NOT changed
+      # (#379) -- a marker would skip them into silence.
+      #
+      # Fail-open throughout, because this is an optimization, never a
+      # dependency: `continue-on-error` turns a cache-service error into a
+      # plain miss (verified against actions/cache's own restoreImpl -- the
+      # action calls core.setFailed on error, so without this a cache outage
+      # would fail the `changes` job and redden an otherwise-green tree);
+      # the save side's failures are warnings by construction; eviction
+      # (7 days of disuse, 10 GB per repository) just misses; and anything
+      # that moves the tree or the filter shape between the marker and this
+      # run changes the key and misses. And deliberately NO `restore-keys:`:
+      # a prefix or fuzzy match would let a *different* tree or shape's
+      # marker green this one -- the one direction this mechanism must never
+      # be able to lean.
+      #
+      # One consequence worth writing down for flake hunters: a deliberate
+      # "Re-run all jobs" on an already-green tree is likewise a ~1-minute
+      # no-op through this marker, not a re-test -- to actually re-test an
+      # unchanged tree, change it, or run the checks locally.
+      - name: Look up this tree's pass marker
+        id: pass-marker
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          lookup-only: true
+          key: ci-pass-pr-${{ steps.tree.outputs.tree }}-${{ steps.filter-shape.outputs.shape }}
+          # path is a required input even under lookup-only (the action
+          # validates it before the lookup), but nothing is downloaded into
+          # it on a lookup, so it never needs to exist here; naming the same
+          # path `gate` writes below keeps the two halves of the marker
+          # talking about one thing. Reproduced in CI before this line was
+          # added: the lookup errored "Input required and not supplied:
+          # path" and the fail-open posture above was what kept the run
+          # green anyway.
+          path: ${{ runner.temp }}/ci-pass-tree
 
   lint:
     # Everything the old single `gate` job ran except the suites: the
@@ -1041,8 +1093,7 @@ jobs:
     # the same shape the `liveness` job uses.
     needs: changes
     # The leading `already_passed` arm is the restack-skip (see the `changes`
-    # job's marker block); on a push it can only fire from a push-class
-    # marker, which only a prior main push that ran this full shape wrote.
+    # job's marker block).
     if: >-
       needs.changes.outputs.already_passed != 'true' &&
       (github.event_name == 'push' ||
@@ -1344,27 +1395,28 @@ jobs:
         # there, so the marker can only ever be written by a run the gate
         # has just accepted as green.
         if: >-
-          (github.event_name == 'pull_request' || github.event_name == 'push') &&
+          github.event_name == 'pull_request' &&
           needs.changes.outputs.already_passed != 'true'
         run: echo "${{ needs.changes.outputs.tree }}" > "$RUNNER_TEMP/ci-pass-tree"
       - name: Save the pass marker for this tree
         # Gated the same way, plus one more condition: never on a
         # skip-through. A run whose jobs were skipped via `already_passed`
-        # has proven nothing new -- the marker for this tree already exists
-        # -- so only a run whose gated jobs actually ran and passed may
-        # write it; that is what keeps the marker meaning exactly "a real
-        # run of this trigger class went green on this exact tree". The
-        # schedules and workflow_dispatch never save either, mirroring the
-        # lookup's own restriction (the schedules are the drift-catchers,
-        # #379). The key is event-class-prefixed for the same reason the
-        # lookup's is, and a save failure is a warning in the action itself,
-        # never a failed job -- an outage costs at most a future miss.
+        # has proven nothing new -- the marker for this tree and shape
+        # already exists -- so only a run whose gated jobs actually ran and
+        # passed may write it; that is what keeps the marker meaning exactly
+        # "a real run went green on this exact tree and diff shape". Pushes,
+        # the schedules and workflow_dispatch never save either, mirroring
+        # the lookup's own restriction (the pushes and schedules are the
+        # drift-catchers, #379). The key template must stay identical to the
+        # lookup's (tree + filter shape; the `pr-` class prefix), and a save
+        # failure is a warning in the action itself, never a failed job --
+        # an outage costs at most a future miss.
         if: >-
-          (github.event_name == 'pull_request' || github.event_name == 'push') &&
+          github.event_name == 'pull_request' &&
           needs.changes.outputs.already_passed != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          key: ci-pass-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ needs.changes.outputs.tree }}
+          key: ci-pass-pr-${{ needs.changes.outputs.tree }}-${{ needs.changes.outputs.filter_shape }}
           path: ${{ runner.temp }}/ci-pass-tree
       - name: Report the gate green
         run: echo "gate green -- every needed job passed or was (deliberately) skipped"
