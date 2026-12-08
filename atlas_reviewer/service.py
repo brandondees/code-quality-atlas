@@ -106,6 +106,7 @@ from atlas_reviewer.service_admit import (
     EVENT_HEADER,
     MAX_ADMISSION_BYTES,
     NO_NARROWING,
+    REQUEST_ACTIONS,
     REVIEW_COMMAND,
     REVIEW_MD,
     SIGNATURE_HEADER,
@@ -118,6 +119,7 @@ from atlas_reviewer.service_admit import (
     admit_comment,
     default_branch,
     narrow,
+    narrow_base,
     parse_delivery,
     parse_repo_admission,
     ranked_role,
@@ -125,6 +127,7 @@ from atlas_reviewer.service_admit import (
     requester_policy,
     signature_matches,
     valid_app_slug,
+    valid_login,
 )
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
 from atlas_reviewer.service_run import (
@@ -305,6 +308,12 @@ class ServiceConfig:
     # the guard blocks nothing; the deployment is then one that never
     # said who it is.
     app_slug: str = ""
+    # The native trigger's reviewer identities (issue #1052): the decoy
+    # logins that stand in for the App, which GitHub itself cannot be
+    # asked to review. A deployment identity, so it is not repo config;
+    # empty -- the default -- leaves the native trigger off, and the
+    # comment trigger is the only way to ask.
+    request_logins: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -433,9 +442,10 @@ def handle_delivery(
 ) -> HttpResult:
     """One HTTP request. A bad signature is refused. Everything else that
     is not a queued review is acknowledged so GitHub does not keep the
-    delivery open, and nothing is enqueued -- except the one comment
-    trigger, an admitted `/atlas review` comment, which queues like a
-    ``pull_request`` delivery does."""
+    delivery open, and nothing is enqueued -- except the two
+    requester-driven triggers, an admitted `/atlas review` comment and a
+    native request or assignment naming a configured reviewer identity
+    (#1052), which queue like a ``pull_request`` delivery does."""
     route = path.split("?", 1)[0]
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
@@ -469,10 +479,55 @@ def handle_delivery(
         )
     if event_name != "pull_request":
         return HttpResult(202, b"ignored\n", "ignored:event")
+    return _pull_request_delivery(
+        body,
+        config,
+        board,
+        worker=worker,
+        classifier=classifier,
+        telemetry=telemetry,
+        head_reader=comment_head_reader,
+        admission_reader=admission_reader,
+        permission_reader=permission_reader,
+        spend=spend,
+    )
+
+
+def _pull_request_delivery(
+    body: bytes,
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    head_reader: CommentHeadReader | None,
+    admission_reader: AdmissionReader | None,
+    permission_reader: PermissionReader | None,
+    spend: DailySpend | None,
+) -> HttpResult:
+    """The ``pull_request`` delivery's dispatch: parse, then route -- the
+    native trigger's two actions to their own path, everything else
+    through the event-driven admission."""
     payload = parse_delivery(body)
     if payload is None:
         return HttpResult(202, b"ignored\n", "ignored:body")
-    decision = admit(payload, config.allowlist)
+    if _is_native_request(payload):
+        return _native_request(
+            payload,
+            config,
+            board,
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            head_reader=head_reader,
+            admission_reader=admission_reader,
+            permission_reader=permission_reader,
+            spend=spend,
+        )
+    # The ordinary path has no requester to guard: the self-loop guard
+    # belongs to the requester-driven triggers, which route above.
+    decision = admit(payload, config.allowlist, blocked_logins=frozenset())
     if isinstance(decision, Admitted):
         # The per-tenant daily bounds (config slice S9, D81) refuse before
         # any GitHub read: a repo over its day's budget -- or over its
@@ -620,13 +675,20 @@ def _comment_command(
             )
             return HttpResult(202, b"ignored\n", f"ignored:{skip_reason(refusal)}")
     read_started = _monotonic()
+    admission = _repo_admission(
+        admission_reader,
+        trigger.repo,
+        default_branch(payload),
+        fields,
+        telemetry,
+    )
     denied = _requester_gate(
         config,
         payload,
         trigger.repo,
         trigger.requester,
         fields,
-        admission_reader=admission_reader,
+        admission,
         permission_reader=permission_reader,
         telemetry=telemetry,
         read_started=read_started,
@@ -681,6 +743,225 @@ def _comment_command(
         return HttpResult(202, b"ignored\n", "ignored:event")
     return _admit_to_queue(
         Admitted(event, trigger.updated_at),
+        config,
+        board,
+        worker=worker,
+        classifier=classifier,
+        telemetry=telemetry,
+        read_started=read_started,
+    )
+
+
+def _is_native_request(payload: Mapping[str, Any]) -> bool:
+    """Whether the delivery is one of the native trigger's actions
+    (#1052), which route to their own dispatch."""
+    action = payload.get("action")
+    return isinstance(action, str) and action in REQUEST_ACTIONS
+
+
+def _native_request(
+    payload: Mapping[str, Any],
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    head_reader: CommentHeadReader | None,
+    admission_reader: AdmissionReader | None,
+    permission_reader: PermissionReader | None,
+    spend: DailySpend | None,
+) -> HttpResult:
+    """The native trigger's dispatch (issue #1052): a ``review_requested``
+    or ``assigned`` delivery naming a configured reviewer identity queues
+    the usual review, through the same requester gate the comment
+    trigger passes and the same queue -- so a comment and a request on
+    the same head produce one review, and a request on a settled head is
+    a duplicate.
+
+    The payload-only envelope runs first, with no read: the allowlist,
+    the open non-draft same-repo shape, the self-loop guard, and the
+    identity the delivery names against the configured logins. A
+    delivery that names no identity the deployment listens on -- and
+    carries no team a repo's config could admit -- is ignored without
+    spending a read; the deployment that configured no login at all has
+    its native trigger off entirely. The repo's config is then read once
+    from the **default branch** -- the same read the ordinary
+    ``pull_request`` path makes -- for the team identities, the
+    ``review_request_actions`` narrowing, the requester policy and the
+    base-branch narrowing; the event skips do not apply here, because an
+    explicit request is the request itself (the same reasoning that
+    keeps the comment trigger outside the narrowing). The requester --
+    the ``sender``, who clicked the control -- passes the one gate, the
+    pull request's current state and draft flag are re-read with the
+    read's own answer held to be authoritative exactly as the comment
+    path holds its head read (#954 round-1), and the head SHA that
+    queues is the payload's own."""
+    action = payload.get("action")
+    repository = payload.get("repository")
+    repo = repository.get("full_name") if isinstance(repository, dict) else None
+    if not isinstance(repo, str) or repo not in config.allowlist:
+        return HttpResult(202, b"ignored\n", "ignored:allowlist")
+    started = telemetry.elapsed() if telemetry is not None else 0.0
+    first = admit(
+        payload,
+        config.allowlist,
+        request_logins=config.request_logins,
+        blocked_logins=_bot_logins(config),
+    )
+    if isinstance(first, Ignored):
+        team_possible = isinstance(payload.get("requested_team"), dict) and (
+            first.reason == "reviewer"
+        )
+        if not team_possible:
+            return HttpResult(202, b"ignored\n", f"ignored:{first.reason}")
+    if spend is not None:
+        refusal, gap = spend.refusal(repo, _delivery_installation(payload))
+        if refusal:
+            _record(
+                telemetry,
+                "review skipped",
+                {"repo": repo, "reason": skip_reason(refusal)},
+                start_s=started,
+                error=f"{refusal} ({gap})" if gap else refusal,
+            )
+            return HttpResult(202, b"ignored\n", f"ignored:{skip_reason(refusal)}")
+    read_started = _monotonic()
+    pull = payload.get("pull_request")
+    raw_number = pull.get("number") if isinstance(pull, dict) else None
+    # The first pass validated the shape: the number is a positive int,
+    # or the delivery was already refused above.
+    number = raw_number if isinstance(raw_number, int) else 0
+    read_fields: dict[str, str | int] = {"repo": repo, "pr": number}
+    admission = _repo_admission(
+        admission_reader, repo, default_branch(payload), read_fields, telemetry
+    )
+    if isinstance(first, Ignored):
+        # The first pass named no identity the deployment listens on and
+        # carries a team: the repo's own team identities are what can
+        # still admit it, and they live in the config just read.
+        second = admit(
+            payload,
+            config.allowlist,
+            request_logins=config.request_logins,
+            request_teams=admission.request_teams,
+            blocked_logins=_bot_logins(config),
+        )
+        if isinstance(second, Ignored):
+            return HttpResult(202, b"ignored\n", f"ignored:{second.reason}")
+        return _queue_native(
+            second,
+            payload,
+            action,
+            admission,
+            config,
+            board,
+            repo=repo,
+            started=started,
+            read_started=read_started,
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            head_reader=head_reader,
+            permission_reader=permission_reader,
+        )
+    return _queue_native(
+        first,
+        payload,
+        action,
+        admission,
+        config,
+        board,
+        repo=repo,
+        started=started,
+        read_started=read_started,
+        worker=worker,
+        classifier=classifier,
+        telemetry=telemetry,
+        head_reader=head_reader,
+        permission_reader=permission_reader,
+    )
+
+
+def _queue_native(
+    decision: Admitted,
+    payload: Mapping[str, Any],
+    action: object,
+    admission: RepoAdmission,
+    config: ServiceConfig,
+    board: Board,
+    *,
+    repo: str,
+    started: float,
+    read_started: float,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    head_reader: CommentHeadReader | None,
+    permission_reader: PermissionReader | None,
+) -> HttpResult:
+    """The admitted native request's narrowing and queueing: which
+    actions the repo allows, the base-branch narrowing (no event skips
+    -- an explicit request is the request itself), the requester gate,
+    the authoritative state and draft re-read, and the queue, whose
+    dedupe is what makes a comment and a request on one head one
+    review."""
+    fields = _fields(decision.event)
+    if action not in (admission.request_actions or REQUEST_ACTIONS):
+        return HttpResult(202, b"ignored\n", "ignored:action")
+    skipped = narrow_base(payload, admission)
+    if isinstance(skipped, Ignored):
+        _record(
+            telemetry,
+            "review skipped",
+            {**fields, "reason": skipped.reason},
+        )
+        return HttpResult(202, b"ignored\n", f"ignored:{skipped.reason}")
+    denied = _requester_gate(
+        config,
+        payload,
+        repo,
+        decision.requester,
+        fields,
+        admission,
+        permission_reader=permission_reader,
+        telemetry=telemetry,
+        read_started=read_started,
+    )
+    if denied is not None:
+        return HttpResult(202, b"ignored\n", f"ignored:{denied.reason}")
+    if head_reader is None:
+        gap = (
+            "no head reader is configured; the App credentials are absent"
+            " or malformed, so the pull request's current state cannot be"
+            " re-read"
+        )
+        head: CommentHead | None = None
+        timed_out = False
+    else:
+        head, gap, timed_out = _call_bounded(
+            head_reader,
+            repo,
+            decision.event.pr_number,
+            budget_s=_budget_left(read_started),
+            what="head read",
+        )
+    if not isinstance(head, CommentHead) or not head.head_sha:
+        _record(
+            telemetry,
+            "review skipped",
+            {**fields, "reason": HEAD_READ_REASON},
+            start_s=started,
+            error=gap,
+            timed_out=timed_out,
+        )
+        return HttpResult(202, b"ignored\n", f"ignored:{HEAD_READ_REASON}")
+    if head.state != "open":
+        return HttpResult(202, b"ignored\n", "ignored:state")
+    if head.draft is not False:
+        return HttpResult(202, b"ignored\n", "ignored:draft")
+    return _admit_to_queue(
+        decision,
         config,
         board,
         worker=worker,
@@ -750,15 +1031,17 @@ def _repo_admission(
 def _bot_logins(config: ServiceConfig) -> frozenset[str]:
     """The identities the self-loop guard blocks on every
     requester-driven trigger: the service's own bot login derived from
-    the App slug, and every configured decoy login. A delivery from any
-    of them is the service talking to itself, never a request to serve,
-    and the block stands even when a repo's policy names the login. The
-    derived login is lowercased like every login the guard compares
-    against: the guard compares ``requester.lower()``, so a mixed-case
-    slug must not disable it."""
-    if not config.app_slug:
-        return frozenset()
-    return frozenset({f"{config.app_slug}[bot]".lower()})
+    the App slug, and every configured decoy login -- the bot must
+    never be the door it answers, and a decoy asking for a review of
+    the PR it stands on is the loop again. The block stands even when a
+    repo's policy names the login. Every login here is lowercased like
+    every login the guard compares against: the guard compares
+    ``requester.lower()``, so a mixed-case slug or setting must not
+    disable it."""
+    blocked = set(config.request_logins)
+    if config.app_slug:
+        blocked.add(f"{config.app_slug}[bot]")
+    return frozenset(login.lower() for login in blocked)
 
 
 def _budget_left(read_started: float | None) -> float:
@@ -777,30 +1060,30 @@ def _requester_gate(
     repo: str,
     requester: str,
     fields: dict[str, str | int],
+    admission: RepoAdmission,
     *,
-    admission_reader: AdmissionReader | None,
     permission_reader: PermissionReader | None,
     telemetry: Telemetry | None,
     read_started: float,
 ) -> Ignored | None:
     """Who may ask (#1052): the requester against the repo's policy, the
-    one gate every requester-driven trigger passes.
+    one gate every requester-driven trigger passes. The caller has read
+    the policy's source -- the default-branch ``REVIEW.md`` the payload
+    names -- and hands the parsed ``admission`` in, so the comment and
+    native triggers share the read as they share the decision.
 
-    The policy is read from the ``REVIEW.md`` on the repository's
-    **default branch** -- the branch that changes only through reviewed
-    merges, never the PR head or the PR's own base branch, either of
-    which the requester could control. A read that fails or names no
-    file stands on the default policy, which is today's behavior, and
-    the gap is on the telemetry only. The collaborator-permission
-    lookup runs only when the parsed policy carries a ``permission:``
-    entry -- one read, not one per entry -- and a lookup that fails,
-    times out or is refused counts as "doesn't match". A denial is the
-    fixed ``commenter`` reason, with the gap that caused it recorded and
-    nothing posted to GitHub."""
+    The policy is read from the **default branch** -- the branch that
+    changes only through reviewed merges, never the PR head or the PR's
+    own base branch, either of which the requester could control. A read
+    that failed or named no file stands on the default policy, which is
+    today's behavior, and the gap is on the telemetry only. The
+    collaborator-permission lookup runs only when the parsed policy
+    carries a ``permission:`` entry -- one read, not one per entry --
+    and only after the payload's own facts have not already admitted
+    the requester; a lookup that fails, times out or is refused counts
+    as "doesn't match". A denial is the fixed ``commenter`` reason, with
+    the gap that caused it recorded and nothing posted to GitHub."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
-    admission = _repo_admission(
-        admission_reader, repo, default_branch(payload), fields, telemetry
-    )
     policy = requester_policy(admission, config.review_command_login)
     facts = _requester_facts(payload)
     if requester_allowed(policy, requester, facts):
@@ -2463,6 +2746,17 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         retention = retention_days(env)
         command_login = env.get("ATLAS_REVIEW_COMMAND_LOGIN", "").strip()
         app_slug = env.get("ATLAS_GITHUB_APP_SLUG", "").strip()
+        request_logins = frozenset(
+            part.strip().lower()
+            for part in env.get("ATLAS_REVIEW_REQUEST_LOGINS", "").split(",")
+            if part.strip()
+        )
+        invalid = sorted(login for login in request_logins if not valid_login(login))
+        if invalid:
+            raise ServiceError(
+                "ATLAS_REVIEW_REQUEST_LOGINS must be comma-separated"
+                f" GitHub logins; these are not: {', '.join(invalid)}"
+            )
         # Validated here so a mistyped per-tenant bound stops the service
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
@@ -2488,6 +2782,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         installation_retention_days=retention,
         review_command_login=command_login,
         app_slug=app_slug,
+        request_logins=request_logins,
     )
 
 

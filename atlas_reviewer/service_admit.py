@@ -30,10 +30,21 @@ ACCEPTED_ACTIONS = frozenset({"opened", "synchronize", "ready_for_review"})
 # body edit carries no ``changes.base`` and is ignored, so the widening
 # stays one event shape, not the whole ``edited`` family.
 RETARGET_ACTION = "edited"
+# The native trigger's actions (issue #1052): GitHub's own Request-a-
+# reviewer and Assignee controls. A GitHub App cannot be requested as a
+# reviewer or assigned to a pull request, so the identities these
+# actions name are the operator's decoy logins (``ATLAS_REVIEW_REQUEST_
+# LOGINS``) and the repo's configured teams -- and an action naming an
+# identity the deployment does not listen on is ignored, not admitted.
+REVIEW_REQUESTED_ACTION = "review_requested"
+ASSIGNED_ACTION = "assigned"
+REQUEST_ACTIONS = frozenset({REVIEW_REQUESTED_ACTION, ASSIGNED_ACTION})
 # The events a repo's own ``review_skip_events`` may name: the three
 # accepted actions and the retarget's ``edited``, which suppresses the
 # retarget-triggered review only. Skipping every one of the four is the
-# documented "never reviewed" floor.
+# documented "never reviewed" floor. The native actions are not
+# skippable: an explicit request is the request itself, the same
+# reasoning that keeps the comment trigger outside the narrowing.
 
 SKIPPABLE_EVENTS = ACCEPTED_ACTIONS | {RETARGET_ACTION}
 
@@ -82,6 +93,17 @@ _DIGEST_CHARS = 64
 class Admitted:
     event: PrEvent
     updated_at: datetime | None = None
+    # The native trigger's fields (issue #1052): ``requester`` is the
+    # delivery's ``sender.login`` -- who clicked Request or Assign --
+    # the identity the requester policy decides on; empty on the
+    # event-driven actions, which have no requester. ``cleanup`` is the
+    # requested reviewer identity a successful post removes the pending
+    # request for -- the decoy login, or ``team:<org>/<slug>`` for a
+    # configured team -- empty for an assignment, whose removal needs an
+    # ``issues: write`` mint the posting token does not make, and empty
+    # on the event-driven actions, which carry no pending request.
+    requester: str = ""
+    cleanup: str = ""
 
 
 @dataclass(frozen=True)
@@ -120,7 +142,14 @@ def parse_delivery(body: bytes) -> Any | None:
     return data
 
 
-def admit(payload: Mapping[str, Any], allowlist: frozenset[str]) -> Admitted | Ignored:
+def admit(
+    payload: Mapping[str, Any],
+    allowlist: frozenset[str],
+    *,
+    request_logins: frozenset[str] = frozenset(),
+    request_teams: tuple[tuple[str, str], ...] = (),
+    blocked_logins: frozenset[str],
+) -> Admitted | Ignored:
     """Admit one already-authenticated ``pull_request`` payload.
 
     A retarget -- an ``edited`` delivery whose ``changes`` carries
@@ -128,21 +157,44 @@ def admit(payload: Mapping[str, Any], allowlist: frozenset[str]) -> Admitted | I
     PR moved onto another base branch re-runs admission against that
     base instead of waiting for its next push (#758). Every other edit
     stays outside the envelope, and the retarget runs the same checks
-    as any delivery: open, non-draft, same-repo, allowlisted."""
+    as any delivery: open, non-draft, same-repo, allowlisted.
+
+    The native trigger's two actions (issue #1052) are admitted on the
+    same envelope when the identity they name is one the deployment
+    listens on: a ``review_requested`` whose ``requested_reviewer.login``
+    is one of ``request_logins`` -- lowercased by the env parse, GitHub
+    logins being case-insensitive -- or whose ``requested_team.slug``
+    matches one of ``request_teams`` under the repository's own org
+    (payload-only, no membership lookup), or an ``assigned`` whose
+    ``assignee.login`` is one of ``request_logins``. A payload may name
+    both a reviewer and a team; either configured identity admits.
+    Anything else is ``ignored:reviewer``. The delivery's ``sender`` --
+    who clicked the control -- is carried out as the ``requester`` for
+    the handler's requester policy, behind the self-loop guard
+    ``blocked_logins`` -- the App's own bot login and the configured
+    decoys, which the caller derives; the guard is not opt-in -- and
+    the requested identity rides out as ``cleanup`` for the
+    pending-request removal after a successful post (an assignment
+    carries none)."""
     action = payload.get("action")
+    native = action in REQUEST_ACTIONS
     if action == RETARGET_ACTION:
         if not base_changed(payload):
             return Ignored("action")
-    elif action not in ACCEPTED_ACTIONS:
+    elif action not in ACCEPTED_ACTIONS and not native:
         return Ignored("action")
     pull = payload.get("pull_request")
     repository = payload.get("repository")
     if not isinstance(pull, dict) or not isinstance(repository, dict):
         return Ignored("shape")
-    if action == RETARGET_ACTION and pull.get("state") != "open":
+    if (action == RETARGET_ACTION or native) and pull.get("state") != "open":
         # GitHub sends a base change only for an open PR's retarget, so
         # this is defense-in-depth, not a documented shape: an anomalous
-        # closed-PR delivery costs no review and posts no comment.
+        # closed-PR delivery costs no review and posts no comment. The
+        # native actions' state is re-read authoritatively by the
+        # handler afterwards; the payload's own state is the cheap
+        # first gate, and a payload that names a closed PR queues
+        # nothing.
         return Ignored("state")
     if pull.get("draft") is not False:
         return Ignored("draft")
@@ -167,7 +219,72 @@ def admit(payload: Mapping[str, Any], allowlist: frozenset[str]) -> Admitted | I
         event = PrEvent(repo=repo, pr_number=number, head_sha=sha)
     except InvalidEventError:
         return Ignored("event")
-    return Admitted(event, _updated_at(pull.get("updated_at")))
+    if not native:
+        return Admitted(event, _updated_at(pull.get("updated_at")))
+    requester = _login_of(payload.get("sender"))
+    if requester is None:
+        return Ignored("shape")
+    if requester.lower() in blocked_logins:
+        return Ignored(SELF_REASON)
+    owner = repository.get("owner")
+    owner_login = owner.get("login") if isinstance(owner, dict) else ""
+    cleanup = _requested_identity(
+        payload,
+        action,
+        request_logins,
+        request_teams,
+        owner_login if isinstance(owner_login, str) else "",
+    )
+    if cleanup is None:
+        return Ignored("reviewer")
+    return Admitted(event, _updated_at(pull.get("updated_at")), requester, cleanup)
+
+
+def _requested_identity(
+    payload: Mapping[str, Any],
+    action: object,
+    request_logins: frozenset[str],
+    request_teams: tuple[tuple[str, str], ...],
+    repo_owner: str,
+) -> str | None:
+    """The identity the delivery names, as the pending-request cleanup
+    will want it, or None when the delivery names no identity the
+    deployment listens on. A login is the login itself, compared
+    without case against the lowercased configured logins. A team is
+    ``team:<org>/<slug>`` for the configured entry whose slug and org
+    both match the payload's team -- the repository's own owner is the
+    only org a team request can come from, so a same-slug team under
+    another org matches nothing, and a payload that names no owner
+    cannot prove the org and matches nothing either. A payload may name
+    both a reviewer and a team, so an unconfigured reviewer does not
+    end the check before the team's look. An assignment never carries a
+    cleanup: removing one needs an ``issues: write`` mint the posting
+    token does not make, and an assignment is not a pending state."""
+    if action == REVIEW_REQUESTED_ACTION:
+        reviewer = _login_of(payload.get("requested_reviewer"))
+        if reviewer is not None and reviewer.lower() in request_logins:
+            return reviewer
+        team = payload.get("requested_team")
+        slug = team.get("slug") if isinstance(team, dict) else None
+        if not isinstance(slug, str) or not slug:
+            return None
+        org = repo_owner.lower()
+        if not org:
+            return None
+        lowered = slug.lower()
+        match = next(
+            (
+                entry
+                for entry in request_teams
+                if entry[1] == lowered and entry[0] == org
+            ),
+            None,
+        )
+        return None if match is None else f"team:{match[0]}/{match[1]}"
+    assignee = _login_of(payload.get("assignee"))
+    if assignee is not None and assignee.lower() in request_logins:
+        return ""
+    return None
 
 
 def _updated_at(raw: object) -> datetime | None:
@@ -326,6 +443,8 @@ _ADMISSION_KEYS = (
     "review_base_exclude",
     "review_skip_events",
     "review_requesters",
+    "review_request_actions",
+    "review_request_teams",
 )
 _KEY_LINES = {
     key: re.compile(rf"^{key}:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
@@ -408,6 +527,8 @@ class RepoAdmission:
     base_exclude: tuple[str, ...] = ()
     skip_events: frozenset[str] = frozenset()
     requesters: tuple[str, ...] = ()
+    request_actions: frozenset[str] = frozenset()
+    request_teams: tuple[tuple[str, str], ...] = ()
     notes: tuple[str, ...] = ()
 
 
@@ -474,7 +595,21 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
         base_exclude=values.get("review_base_exclude", ()),
         skip_events=frozenset(values.get("review_skip_events", ())),
         requesters=values.get("review_requesters", ()),
+        request_actions=frozenset(values.get("review_request_actions", ())),
+        request_teams=_team_entries(values.get("review_request_teams", ())),
         notes=tuple(notes),
+    )
+
+
+def _team_entries(
+    entries: tuple[str, ...],
+) -> tuple[tuple[str, str], ...]:
+    """The configured team entries as ``(org, slug)`` pairs, lowercased
+    for the case-insensitive comparisons. The parse has already
+    validated the ``<org>/<slug>`` grammar."""
+    return tuple(
+        (spec.partition("/")[0].lower(), spec.partition("/")[2].lower())
+        for spec in entries
     )
 
 
@@ -537,6 +672,10 @@ def _entry_ok(key: str, entry: str) -> bool:
         return entry in SKIPPABLE_EVENTS
     if key == "review_requesters":
         return _requester_entry_ok(entry)
+    if key == "review_request_actions":
+        return entry in REQUEST_ACTIONS
+    if key == "review_request_teams":
+        return _TEAM_PATTERN.fullmatch(entry) is not None
     return _BRANCH_PATTERN.fullmatch(entry) is not None
 
 
@@ -561,6 +700,17 @@ def narrow(payload: Mapping[str, Any], admission: RepoAdmission) -> Ignored | No
     action = payload.get("action")
     if isinstance(action, str) and action in admission.skip_events:
         return Ignored(SKIP_EVENT_REASON)
+    return narrow_base(payload, admission)
+
+
+def narrow_base(payload: Mapping[str, Any], admission: RepoAdmission) -> Ignored | None:
+    """The base-branch narrowing only, without the event skips: the
+    narrowing an explicit request (#1052) is still held against -- the
+    repo may say which branches it reviews -- while the event skips do
+    not apply to it, because an explicit request is the request itself,
+    the same reasoning that keeps the comment trigger outside the
+    narrowing. Returns the ``Ignored`` with its fixed reason, or None
+    when the delivery stays admitted."""
     ref = base_ref(payload)
     if admission.base_include and not _matches(ref, admission.base_include):
         return Ignored(BASE_BRANCH_REASON)
@@ -829,3 +979,11 @@ def ranked_role(*candidates: object) -> str | None:
         if role_rank(candidate) is not None:
             return candidate
     return None
+
+
+def valid_login(login: str) -> bool:
+    """Whether the name is a login-shaped GitHub account name, the
+    grammar the configured reviewer identities must carry: a boot-time
+    setting that names something else stops the service, it does not
+    silently listen on an identity no payload can carry."""
+    return _LOGIN_PATTERN.fullmatch(login) is not None

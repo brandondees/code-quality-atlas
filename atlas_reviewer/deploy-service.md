@@ -65,6 +65,7 @@ ATLAS_SERVICE_PROVIDER=openrouter
 ATLAS_HEAD_CHANGE_POLICY=keep
 ATLAS_HEAD_CHANGE_CANCEL_FRACTION=0.5
 ATLAS_REVIEW_COMMAND_LOGIN=
+ATLAS_REVIEW_REQUEST_LOGINS=
 ATLAS_OTEL_ENDPOINT=
 ATLAS_OTEL_HEADERS=
 ATLAS_OTEL_EXPORT_BODIES=
@@ -92,6 +93,27 @@ entries are decided with a collaborator-permission lookup under the
 handler's shared read budget; `team:` entries and `owner` on an
 org-owned repository match no one until the App holds Organization
 Members: read, which is today's behavior there, not a widening.
+
+`ATLAS_REVIEW_REQUEST_LOGINS` is a setting, not a secret: it names the
+decoy login or logins -- comma-separated GitHub logins -- that stand in
+for the App on the native trigger (issue #1052). A GitHub App cannot be
+requested as a reviewer or assigned to a pull request, so GitHub never
+sends a `review_requested` for the App itself; a real user account
+standing in for it is what people request or assign. Unset, the native
+trigger is off and the comment trigger is the only way to ask. A
+repository adds team identities with the `review_request_teams:` line
+of its default-branch `REVIEW.md` (`<org>/<slug>` entries, matched
+against the payload's `requested_team` alone), and may restrict which
+of the two native actions apply with `review_request_actions:`
+(`review_requested`, `assigned`; both by default). The native trigger
+runs the same requester gate the comment trigger does -- the
+`review_requesters:` policy decides on the delivery's `sender`, who
+clicked the control -- re-reads the pull request's current state and
+draft flag with the read's answer authoritative, and dedupes with the
+comment trigger through the same queue, so a comment and a request on
+the same head produce one review. The App's own bot login and every
+configured decoy login are dropped before any policy check, on either
+trigger.
 
 The OpenInference export settings ride the same non-secret route into
 the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with
@@ -318,7 +340,12 @@ cover a repository on another account.
 queued. So is one `edited` delivery: a retarget, whose `changes` carries
 `base` — the PR was moved onto another base branch, and admission is
 re-run against the branch it now targets. A title or body edit is
-ignored. A draft is ignored. A bad signature is refused with HTTP 401. A
+ignored. A draft is ignored. Two more `pull_request` actions queue on
+request (issue #1052): `review_requested` and `assigned`, when the
+reviewer identity they name is one the deployment listens on — a decoy
+login from `ATLAS_REVIEW_REQUEST_LOGINS`, or a team the repo's
+`review_request_teams:` names — and the delivery's `sender` passes the
+same requester policy the comment trigger checks. A bad signature is refused with HTTP 401. A
 second delivery of the same head SHA does nothing. A newer head cancels
 the review in progress, and that cancelled review is not posted — unless
 the head-change policy decides to keep it: under the default
