@@ -370,13 +370,18 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     assert vendor["matched_generated_notes"] == 1
     assert vendor["file_semantic_match_rate"] == 1.0
     assert vendor["file_semantic_recall_rate"] == 0.333
+    # The vendor metric applies no scope: its reference side is all
+    # three rows the caller passes, including the left-side one the
+    # span scorer skips -- the labels and the skips are our own score's
+    # accounting, not the vendor's.
+    assert vendor["expected_notes"] == 3
     # The verify step fed the golden comments through the quote check
     # and the scripted merge call: two correct goldens survived (the
-    # right-side head quote and the left-side removed line), the
-    # incorrect one did not survive the quote check.
+    # right-side head quote and the left-side removed line), and the
+    # incorrect one is what the verify script's drop removed.
     verification = payload["verification"]
     assert verification["verify_call_applied"] is True
-    assert verification["model"] is None
+    assert verification["model"] == "scripted-verify"
     assert verification["outcomes"]["kept_correct"] == 2
     assert verification["outcomes"]["dropped_incorrect"] == 1
     assert verification["filter_precision"] == 1.0
@@ -728,6 +733,79 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
     )
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "must be a JSON object of the shape" in err.getvalue()
+    # A quoted reference number is refused, not silently dropped: a
+    # silently dropped number would make the scripted judge miss a
+    # match the real judge would make.
+    quoted = tmp_path / "quoted.json"
+    quoted.write_text(
+        json.dumps({"discount = round(gross * discount_pct / 100)": ["1"]}),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main([*common, "--judge-script", str(quoted)], env={}, out=out, err=err)
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "reference number that is not an integer" in err.getvalue()
+    assert str(quoted) in err.getvalue()
+
+
+def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
+    """The verify step grounds the golden spans on the fixture's head
+    tree and diff: a fixture missing either is refused with the file
+    named, never silently read as an empty tree or diff -- which would
+    name every left-side golden ungrounded and every right-side golden
+    ungrounded with it."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    verify_script = tmp_path / "verify.json"
+    verify_script.write_text(json.dumps({"drop": {}}), encoding="utf-8")
+    common = [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "probe" / "run.json"),
+        "--report",
+        str(tmp_path / "probe" / "report.json"),
+        "--state-dir",
+        str(tmp_path / "probe" / "state"),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+        "--verify-script",
+        str(verify_script),
+    ]
+    for missing, outcome in (
+        # A missing head tree is the probe's own refusal: the review
+        # tolerates its absence, the verify step's grounding does not.
+        ("source.tar.gz", ("no head tree", cli.EXIT_USAGE)),
+        # A missing pull.diff is refused by the review itself, before
+        # any verify work: either way the operator gets the file named
+        # and no report claims a score.
+        ("pull.diff", ("pull.diff not found", cli.EXIT_BOUNDARY)),
+    ):
+        fixture = tmp_path / f"fixture-{missing}"
+        shutil.copytree(FIXTURE, fixture)
+        _leak_cut(fixture)
+        (fixture / missing).unlink(missing_ok=True)
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main([*common, "--fixture", str(fixture)], env={}, out=out, err=err)
+        message, expected = outcome
+        assert code == expected, err.getvalue()
+        assert message in err.getvalue()
+        # Either way the refusal is named: no report claims a score.
+        assert not (tmp_path / "probe" / "report.json").exists()
 
 
 def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):

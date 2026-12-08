@@ -3569,9 +3569,22 @@ def _script_mapping(path_text: str) -> dict[str, tuple[int, ...]]:
             "comment's text to a list of reference numbers"
         )
     return {
-        note: tuple(number for number in matched if isinstance(number, int))
+        note: tuple(_reference_number(number, path_text) for number in matched)
         for note, matched in script.items()
     }
+
+
+def _reference_number(value: object, path_text: str) -> int:
+    """One reference number in the scripted judge's script: an int, in
+    the shape the vendor's judge replies with. A quoted number -- `"3"`
+    -- is refused, not silently dropped: a silently dropped number would
+    make the scripted judge miss a match the real judge would make, and
+    the report would read as the metric's own verdict."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise UsageError(
+        f"{path_text} carries a reference number that is not an integer: {value!r}"
+    )
 
 
 def _probe_verification(
@@ -3581,7 +3594,11 @@ def _probe_verification(
     did not run: offline without a --verify-script, there is no merge
     call to make, and the report says so rather than scoring one. The
     section records which verify model ran -- the scripted marker, or
-    the live model's id."""
+    the live model's id. The fixture's head tree and diff are the
+    grounding's inputs and are checked here: a missing one is refused
+    with the file named, never silently read as empty -- an empty tree
+    or diff would name every golden span ungrounded and every drop the
+    verify call's own."""
     script = args.verify_script
     if script is None and not args.allow_live_inference:
         return {
@@ -3591,7 +3608,7 @@ def _probe_verification(
         }
     if script is not None:
         model: ModelProvider = ScriptedVerifyModel(_verify_drops(script))
-        model_name: str | None = None
+        model_name: str | None = ScriptedVerifyModel.name
     else:
         model_id = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
         model = _bench_provider(run, model_id)
@@ -3599,9 +3616,25 @@ def _probe_verification(
     event = load_event(fixture / "event.json")
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
-    diff = pull_diff.read_text(encoding="utf-8") if pull_diff.is_file() else ""
+    # The tree and the diff are the grounding's inputs, checked here:
+    # a missing one is refused with the file named, never silently read
+    # as empty -- an empty tree or diff would name every golden span
+    # ungrounded and every drop the verify call's own.
+    if not head_tree.is_file():
+        raise UsageError(
+            f"the fixture carries no head tree ({head_tree}): the verify "
+            "step's quote check grounds the golden spans on it -- build the "
+            "fixture with snapshot-build"
+        )
+    if not pull_diff.is_file():
+        raise UsageError(
+            f"the fixture carries no pull.diff ({pull_diff}): the verify "
+            "step grounds a left-side golden's span on the diff's removed "
+            "lines -- build the fixture with snapshot-build"
+        )
+    diff = pull_diff.read_text(encoding="utf-8")
     sources = read_sources(
-        head_tree.read_bytes() if head_tree.is_file() else b"",
+        head_tree.read_bytes(),
         diff,
         sorted({row.path for row in pr_rows}),
     )
