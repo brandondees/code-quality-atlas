@@ -468,9 +468,11 @@ class SpritesClient:
     def checkpoint(self, name: str, checkpoint_id: str, timeout_s: float) -> str:
         """The Sprites 1 API has no checkpoint operation: the fork-based
         flow is the Sprites 2 beta's capability, selected by
-        configuration, and this adapter's answer is the typed refusal that
-        fails a fork-based review closed instead of an attribute error."""
-        raise BoundaryError(
+        configuration, and this adapter's answer is the typed refusal a
+        4xx carries -- which the fork phase maps to the same
+        `CreateRefusedError` a refused create raises, so the review's
+        bounded fallback speaks one dialect."""
+        raise RefusedError(
             "the Sprites 1 API has no checkpoint operation; the fork-based "
             "review flow needs a backend that has one"
         )
@@ -479,7 +481,7 @@ class SpritesClient:
         self, name: str, checkpoint_id: str, new_name: str, timeout_s: float
     ) -> str:
         """See `checkpoint`: the Sprites 1 API has no fork."""
-        raise BoundaryError(
+        raise RefusedError(
             "the Sprites 1 API has no fork operation; the fork-based "
             "review flow needs a backend that has one"
         )
@@ -487,7 +489,7 @@ class SpritesClient:
     def keep_awake(self, name: str, duration_ms: int) -> None:
         """See `checkpoint`: the Sprites 1 API's hold is the in-Sprite
         task the keepalive module manages, not a control-plane lease."""
-        raise BoundaryError(
+        raise RefusedError(
             "the Sprites 1 API has no keep-awake lease; its holds are the "
             "in-Sprite tasks the keepalive module manages"
         )
