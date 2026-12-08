@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from urllib.parse import quote
 
 from atlas_reviewer.http import HttpResponse, StreamWindow
 from atlas_reviewer.ports import BoundaryError, Json
@@ -290,6 +291,85 @@ class Sprites2Client(SpritesClient):
                 resp,
             )
 
+    def checkpoint(self, name: str, checkpoint_id: str, timeout_s: float) -> str:
+        """`POST /v1/sprites/{name}/checkpoint` with the review's own
+        checkpoint id, then the read-back: the NDJSON stream's own `info`
+        lines name the created checkpoint, and a `GET` of that checkpoint
+        is what confirms it exists before any fork names it -- the same
+        read-back discipline the deny-all flip follows. An `error` event
+        inside the 200 fails after the whole stream is read."""
+        self._path(name)
+        url = f"{self._api_url}{self._path(name)}/checkpoint"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        body = json.dumps({"id": checkpoint_id}).encode()
+        try:
+            resp = self._transport.stream(
+                "POST", url, headers, body, StreamWindow(timeout_s)
+            )
+        except BoundaryError as exc:
+            mark_failure(exc, "POST", url, None)
+            raise
+        _stream_events(checked_response("POST", url, resp).body, "POST", url, resp)
+        self._call(
+            "GET", f"{self._path(name)}/checkpoints/{quote(checkpoint_id, safe='')}"
+        )
+        return checkpoint_id
+
+    def fork(
+        self, name: str, checkpoint_id: str, new_name: str, timeout_s: float
+    ) -> str:
+        """`POST /v1/sprites/{name}/fork` from the named checkpoint, the
+        new Sprite's name the caller's own (the ledger recorded it before
+        the call). The final `fork` event names the Sprite the fork made;
+        a stream that ends any other way fails closed, and the returned
+        name is the request's own -- a fork event naming anything else is
+        a stream this adapter does not understand."""
+        self._path(name)
+        url = f"{self._api_url}{self._path(name)}/fork"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        body = json.dumps({"id": checkpoint_id, "new_sprite_name": new_name}).encode()
+        try:
+            resp = self._transport.stream(
+                "POST", url, headers, body, StreamWindow(timeout_s)
+            )
+        except BoundaryError as exc:
+            mark_failure(exc, "POST", url, None)
+            raise
+        events = _stream_events(
+            checked_response("POST", url, resp).body, "POST", url, resp
+        )
+        forked = next((e for e in reversed(events) if e.get("type") == "fork"), None)
+        if forked is None or forked.get("sprite_name") != new_name:
+            raise mark_failure(
+                BoundaryError(
+                    f"the fork of {name} from checkpoint {checkpoint_id} did not "
+                    f"answer with the new Sprite {new_name!r} the review asked for"
+                ),
+                "POST",
+                url,
+                resp,
+            )
+        return new_name
+
+    def keep_awake(self, name: str, duration_ms: int) -> None:
+        """`POST /v1/sprites/{name}/keep-awake`: the lease that holds a
+        fork awake across the model turns between its execs, at most the
+        documented hour. A failed lease is a control-plane failure like
+        any other and raises; the fork's own execs keep it awake too, so
+        a lease is latency insurance, not correctness."""
+        self._path(name)
+        url = f"{self._api_url}{self._path(name)}/keep-awake"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        body = json.dumps({"duration_ms": duration_ms}).encode()
+        try:
+            resp = self._transport.stream(
+                "POST", url, headers, body, StreamWindow(self._timeout_s)
+            )
+        except BoundaryError as exc:
+            mark_failure(exc, "POST", url, None)
+            raise
+        checked_response("POST", url, resp)
+
     def set_memory_limit(self, name: str, limit_mb: int) -> None:
         """The read-back verification in place of the resources call
         Sprites 2's spec does not carry (see the module docstring): the
@@ -330,14 +410,14 @@ def _created_ram_gb(resp) -> float | None:
     return float(ram)
 
 
-def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) -> bytes:
-    """The NDJSON event stream read to its last line, assembled into the
-    raw-output bytes the runner's decode and exit parse serve. The final
-    `exec` event's own stdout and stderr are the collected output; a
-    stream that ends any other way, or whose server marked it truncated,
-    is not the command's full answer and fails closed. An `error` event
-    anywhere in the stream fails after the whole stream is read, so the
-    evidence carries everything the server said."""
+def _stream_events(
+    body: bytes, method: str, url: str, resp: HttpResponse | None
+) -> list[Json]:
+    """The NDJSON event stream read to its last line: every line an
+    object, and an `error` event anywhere in the stream raised after the
+    whole stream is read, so the evidence carries everything the server
+    said. The checkpoint, fork and delete streams share this parse with
+    the exec stream."""
     events: list[Json] = []
     for line in body.splitlines():
         if not line.strip():
@@ -346,14 +426,14 @@ def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) ->
             parsed = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise mark_failure(
-                BoundaryError("a Sprites 2 exec stream line is not JSON"),
+                BoundaryError("a Sprites 2 stream line is not JSON"),
                 method,
                 url,
                 resp,
             ) from exc
         if not isinstance(parsed, dict):
             raise mark_failure(
-                BoundaryError("a Sprites 2 exec stream line is not an object"),
+                BoundaryError("a Sprites 2 stream line is not an object"),
                 method,
                 url,
                 resp,
@@ -362,6 +442,18 @@ def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) ->
     for event in events:
         if event.get("type") == "error":
             raise _stream_error(event, method, url, resp)
+    return events
+
+
+def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) -> bytes:
+    """The NDJSON event stream read to its last line, assembled into the
+    raw-output bytes the runner's decode and exit parse serve. The final
+    `exec` event's own stdout and stderr are the collected output; a
+    stream that ends any other way, or whose server marked it truncated,
+    is not the command's full answer and fails closed. An `error` event
+    anywhere in the stream fails after the whole stream is read, so the
+    evidence carries everything the server said."""
+    events = _stream_events(body, method, url, resp)
     result = next((e for e in reversed(events) if e.get("type") == "exec"), None)
     if result is None:
         raise mark_failure(

@@ -5486,6 +5486,36 @@ def test_a_forked_runner_verifies_its_memory_cap():
     assert [c for c in api.calls if c[0] == "set_memory_limit" and NAME in c] != []
 
 
+def test_a_transient_loss_on_the_forks_memory_read_back_is_retried(
+    tmp_path, monkeypatch
+):
+    """The fork's memory read-back is a control-plane call like the
+    create path's and the egress read-back's, so a stalled or 5xx answer
+    there is retried on the verdict schedule instead of failing the fork
+    on a loss -- the retry that keeps a transient transport fault from
+    becoming a lens's fallback."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    attempts = []
+
+    def memory_read_back_sometimes_lost(name, limit_mb):
+        attempts.append(1)
+        if len(attempts) == 1:
+            exc = BoundaryError("Sprites HTTP 500 for GET the runner")
+            exc.http_status = 500
+            raise exc
+        return FakeSprites.set_memory_limit(api, name, limit_mb)
+
+    api.set_memory_limit = memory_read_back_sometimes_lost
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+
+
 def test_an_inherited_policy_that_reads_back_open_fails_the_fork(tmp_path):
     """The fork inherits the base's deny-all, and the read-back is what
     proves it landed: a fork whose inherited policy reads back as

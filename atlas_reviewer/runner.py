@@ -2402,7 +2402,10 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
     run.deadline.check("resource policy")
     t.span(
         "resources", "memory limit read-back",
-        lambda: api.set_memory_limit(run.name, MEMORY_LIMIT_MB),
+        lambda: _control_retries(
+            run, "resources", "read back",
+            lambda: api.set_memory_limit(run.name, MEMORY_LIMIT_MB),
+        ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
     lease = _lease_ms(run)
