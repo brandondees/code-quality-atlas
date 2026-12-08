@@ -1838,14 +1838,17 @@ class _DiffPages:
         needed = self.need.get(path, 0)
         if needed is None or offset != needed:
             return
-        if offset:
-            self.later_pages += 1
+        nxt = result.next_offset
         if not result.truncated:
             self.need[path] = None
-            return
-        nxt = result.next_offset
-        if isinstance(nxt, int) and nxt > offset:
+        elif isinstance(nxt, int) and nxt > offset:
             self.need[path] = nxt
+        else:
+            # A cut page that names no later offset moves nothing: the
+            # chain still needs this offset, and a repeat is not a page.
+            return
+        if offset:
+            self.later_pages += 1
 
     def unread(self, changed: frozenset[str]) -> tuple[str, ...]:
         return tuple(
@@ -1892,9 +1895,10 @@ class _Progress:
     turn_pages: list[_PageSlot] = field(default_factory=list)
     # D1091. `read_turns` is the turns that moved a file's diff chain
     # past its first page, `later_pages_seen` the chain count the last
-    # such turn left: those turns are not counted against the turn cap. `deferred_pages` counts
-    # the `diff_file` calls answered with a note instead of a page,
-    # because the turn's earlier results left the next request no room.
+    # such turn left: those turns are not counted against the turn cap.
+    # `deferred_pages` counts the `diff_file` calls answered with a note
+    # instead of a page, because the turn's earlier results left the
+    # next request no room.
     later_pages_seen: int = 0
     read_turns: int = 0
     deferred_pages: int = 0

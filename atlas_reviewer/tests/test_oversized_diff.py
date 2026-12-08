@@ -303,6 +303,43 @@ def test_only_a_page_the_chain_takes_past_a_files_first_is_left_out_of_the_caps(
     assert turn(300, 400) == (2, 2)  # past the end of a finished file
 
 
+def test_a_cut_page_that_names_no_later_offset_is_not_a_page_taken():
+    """The chain counts a later page only when it moves: a truncated
+    result whose next offset is not past its own leaves the chain where
+    it was, so repeating it is never a new page."""
+    from atlas_reviewer.bridge import BridgeResult, Status
+    from atlas_reviewer.lens_loop import _DiffPages
+
+    changed = frozenset({"a.py"})
+    pages = _DiffPages()
+
+    def note(offset, next_offset):
+        args = json.dumps({"offset": offset, "path": "a.py"})
+        pages.note(
+            BridgeResult(
+                "diff_file",
+                args,
+                Status.OK,
+                "x",
+                None,
+                1,
+                1,
+                1,
+                True,
+                0.0,
+                next_offset=next_offset,
+            ),
+            changed,
+        )
+
+    note(0, 100)
+    for _ in range(3):
+        note(100, 100)
+    assert (pages.later_pages, pages.need["a.py"]) == (0, 100)
+    note(100, 200)
+    assert (pages.later_pages, pages.need["a.py"]) == (1, 200)
+
+
 def test_the_call_cap_counts_every_call_but_the_diff_reading_ones():
     """`max_calls` refuses on the calls made less the diff-reading ones,
     and its stop says how many were left out; the calls themselves stay
