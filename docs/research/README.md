@@ -108,3 +108,8 @@ Also not a taxonomy cluster: [`long-diff-context-management.md`](long-diff-conte
 how provider APIs, other agent harnesses and review products handle a conversation or diff larger
 than the context window, with the measured evidence on masking versus summarizing, mapped onto
 Q26's three options.
+
+Also not a taxonomy cluster: [`risk-ranking-and-exclusion.md`](risk-ranking-and-exclusion.md) —
+what change-risk models, review-size studies, review products' exclusion rules and published
+hidden-change cases say about using risk ranking to order review versus to exclude files, mapped
+onto Q25's directions.
