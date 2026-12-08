@@ -455,7 +455,7 @@ class ReviewReport:
     traced (issue #926): the one handle a posted comment may carry to look
     the run up by, in place of the failure text it must not carry."""
     lens_summaries: tuple[Mapping[str, str | int], ...] = ()
-    """One record per selected lens, from the draft status line's
+    """One record per lens run, from the draft status line's
     `lens_summary` (D1105): the state, the attempt, turn and tool-call
     counts, the nudge and cause labels, the limit that stopped it and the
     masking record. The service logs each as a `lens summary` line, so a

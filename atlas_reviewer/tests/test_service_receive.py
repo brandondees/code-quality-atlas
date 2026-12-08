@@ -3160,6 +3160,37 @@ def test_a_finished_review_logs_one_summary_line_per_lens(tmp_path):
     assert lines[0].fields["trace_id"] == "c" * 32
 
 
+def test_a_failing_summary_write_still_publishes_the_review(tmp_path):
+    """The summary line is a log, not a gate: a sink that raises on it
+    costs the line, and the finished review is published as before."""
+
+    class _SummaryFails(Telemetry):
+        def record(self, phase, step, fields=None, **kw):
+            if step == "lens summary":
+                raise OSError("disk full")
+            return super().record(phase, step, fields, **kw)
+
+    board = Board(tmp_path / "queue.json")
+    telemetry = _SummaryFails(SystemClock())
+    report = dataclasses.replace(
+        REPORT_COST, lens_summaries=({"lens": "tracing", "turns": 7},)
+    )
+    published = []
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, report),
+        publisher=lambda event, got: published.append(got),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    # Mutant: the bare telemetry call restored, which fails the job closed
+    # before the publish.
+    assert published == [report]
+    assert [e for e in telemetry.events if e.step == "lens summary"] == []
+
+
 def test_a_report_with_no_lens_records_logs_no_summary_line(tmp_path):
     board = Board(tmp_path / "queue.json")
     telemetry = Telemetry(SystemClock())

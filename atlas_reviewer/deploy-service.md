@@ -400,12 +400,16 @@ Setting the policy to `cancel` restores the
 blanket supersede. The decision and the review costs are telemetry
 events in `/data/service.jsonl` (`head change`, `review cost`,
 `follow-up queued`). A finished review also writes one
-`lens summary` event per selected lens (D1105): its state, attempts,
+`lens summary` event per lens run (D1105): its state, attempts,
 turns, tool calls, nudges, causes, the limit that stopped it and its
 masking record, tagged with the pull request, the head and the trace
-id. The run directory is removed when a job ends, so these lines are
-the per-lens record that remains; read them with
-`grep '"lens summary"' /data/service.jsonl`. A review
+id. A lens that ran again as a continuation has one event per run,
+told apart by `index`, and each event describes that run's last
+attempt only. A lens a delta review reused has no event. The run
+directory is removed when a job ends, so these lines are the per-lens
+record that remains; read them with
+`grep -h '"lens summary"' /data/service.jsonl.1 /data/service.jsonl 2>/dev/null`
+(the first file exists once the log has rotated). A review
 that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
 posts no review, names the refusal or failure on the pull request through
 the status layer (the section below), and writes a telemetry event under

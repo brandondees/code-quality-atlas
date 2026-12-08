@@ -4607,9 +4607,11 @@ def _first_limit_stop(review: AgenticReview) -> LimitHit | None:
 
 
 def lens_summary(review: AgenticReview) -> list[dict[str, str | int]]:
-    """One record per selected lens for the status line (D1105): what the
-    ledger holds about its last attempt, as counts and controller labels
-    only. No model text, reason or detail is carried, so nothing a pull
+    """One record per lens entry for the status line (D1105): what the
+    ledger holds about that run's last attempt, as counts and controller
+    labels only. A lens with a continuation or a recovery run has an
+    entry, and so a record, for each run, told apart by `index`; a lens
+    a delta review reused has no entry and no record. No model text, reason or detail is carried, so nothing a pull
     request wrote can reach a count a pipeline or the service log reads."""
     return [_lens_record(r) for r in review.lenses]
 

@@ -2216,6 +2216,27 @@ def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
     assert "PR-WRITTEN" not in line
 
 
+def test_a_lens_with_two_entries_has_two_summary_records():
+    """A continuation or recovery run is its own lens entry, so the
+    summary carries one record per entry, told apart by `index`."""
+    first = AttemptOutcome(
+        Attestation.ATTESTED, causes=frozenset({Cause.FILES_UNREAD}), unread=("a.py",)
+    )
+    result = synthesize(
+        [
+            LensResult(LENS, 1, DIGEST, first, attempts=1),
+            LensResult(
+                LENS, 2, DIGEST, AttemptOutcome(Attestation.ATTESTED), attempts=1
+            ),
+        ]
+    )
+    records = parse_status(status_line(result))["lens_summary"]
+    assert [(r["lens"], r["index"], r["state"]) for r in records] == [
+        (LENS, 1, "partial"),
+        (LENS, 2, "clean"),
+    ]
+
+
 def test_the_status_line_counts_the_runs_and_survivors_over_the_lenses():
     result = synthesize(
         [

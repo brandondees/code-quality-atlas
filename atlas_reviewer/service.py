@@ -2054,17 +2054,19 @@ class Worker:
         self._publish(job, run.report)
 
     def _lens_summary_events(self, job: Job, report: ReviewReport) -> None:
-        """One `lens summary` line per selected lens of a finished review
-        (D1105): the draft status line's per-lens record, logged before
-        the run directory goes, so what each lens did -- its turns, its
-        nudges, the limit that stopped it, what was masked -- outlives
-        the job whether or not a trace was exported."""
+        """One `lens summary` line per lens run of a finished review
+        (D1105): the draft status line's records, logged before the run
+        directory goes, so what each run did -- its turns, its nudges,
+        the limit that stopped it, what was masked -- outlives the job
+        whether or not a trace was exported. A log write that fails
+        costs the line and nothing else: the finished review is still
+        published."""
         for record in report.lens_summaries:
             fields: dict[str, str | int] = dict(_fields(job.event))
             fields.update(record)
             if report.trace_id:
                 fields["trace_id"] = report.trace_id
-            self._telemetry.record("service", "lens summary", fields)
+            _record(self._telemetry, "lens summary", fields)
 
     def _cost_event(
         self, job: Job, report: ReviewReport | None, *, source: str = ""
