@@ -352,6 +352,9 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     assert payload["pr"] == 42
     (bench,) = payload["benchmarks"]
     assert bench["dataset_version"] == "v1"
+    # The report names the supplied rows' revision: these rows are the
+    # checked-in fixture slice, not a fetch, and the report says so.
+    assert bench["dataset_revision"].startswith("the checked-in fixture slice")
     own = bench["results"][0]["own_score"]
     # The scripted blocker finding is verified and sits inside the
     # correct golden's span; nothing landed on the incorrect one.
@@ -806,7 +809,7 @@ def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
-    from atlas_reviewer.tests.helpers import FIXTURE
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
 
     verify_script = tmp_path / "verify.json"
     verify_script.write_text(json.dumps({"drop": {}}), encoding="utf-8")
@@ -839,10 +842,12 @@ def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
         fixture = tmp_path / f"fixture-{missing}"
         shutil.copytree(FIXTURE, fixture)
         _leak_cut(fixture)
-        # Each fixture carries the other input, so the case exercises
-        # exactly the one refusal it names.
+        # Each fixture carries a valid copy of the other input, so the
+        # case exercises exactly the one refusal it names.
         if missing == "pull.diff":
-            (fixture / "source.tar.gz").write_bytes(b"placeholder tarball")
+            (fixture / "source.tar.gz").write_bytes(
+                source_tarball({"calc.py": b"ok\n"})
+            )
         (fixture / missing).unlink(missing_ok=True)
         out, err = io.StringIO(), io.StringIO()
         code = cli.main([*common, "--fixture", str(fixture)], env={}, out=out, err=err)
@@ -881,6 +886,59 @@ def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
     assert "is not readable JSON" not in err.getvalue()
 
 
+def test_probe_refuses_a_corrupt_head_tree_at_the_front(tmp_path):
+    """A corrupt head tree is refused at the probe's front with the file
+    named, before the review reads it: the verify step's grounding
+    cannot open it, so spending the review on it would only end at the
+    same refusal. Fails on revert, where the archive check ran inside
+    the verify step: the review completes first (its own grounding
+    degrades to unverified findings) and the run file is written."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(b"this is not a tarball at all")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--lenses",
+            "tracing-correctness-and-invariants",
+            "--depth",
+            "triage",
+            "--pool-size",
+            "1",
+            "--lens-script",
+            str(FIXTURE / "scenarios" / "blocker.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "head tree is refused" in err.getvalue()
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
 def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()
@@ -910,3 +968,104 @@ def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):
     )
     assert code == cli.EXIT_USAGE
     assert "--judge-model needs --allow-live-inference" in err.getvalue()
+
+
+class _NoRouteTransport:
+    """A transport whose every request fails at the boundary: the fake
+    factory's provider preflights and serves through it, so a test can
+    watch the front preflight refuse without any network."""
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        from atlas_reviewer.ports import BoundaryError
+
+        raise BoundaryError(f"no route in this test: {method} {url}")
+
+
+def test_probe_preflights_its_live_providers_at_the_front(tmp_path):
+    """A live probe's providers are built and preflighted at the front
+    pass: a provider whose preflight fails refuses with exit 2 -- the
+    review never runs (no run file, no report), so nothing spends. The
+    provider comes through the same openrouter_factory seam the review
+    itself uses, so the front preflight and the review exercise one
+    provider. Fails on revert, where the providers were built after the
+    review: the review runs first (the scripted lens replies through the
+    fake provider) and the run file is written."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    from atlas_reviewer.tests.helpers import source_tarball
+
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+    run_file = tmp_path / "probe" / "run.json"
+    report_file = tmp_path / "probe" / "report.json"
+
+    prefights: list[str] = []
+
+    def factory(key, limits):
+        from atlas_reviewer.openrouter import OpenRouterProvider
+
+        provider = OpenRouterProvider(
+            _NoRouteTransport(), key, limits=limits, model_id="fixture/model"
+        )
+        original = provider.preflight
+
+        def preflight():
+            prefights.append("preflight")
+            return original()
+
+        provider.preflight = preflight
+        return provider
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(run_file),
+            "--report",
+            str(report_file),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--allow-live-inference",
+            "--judge-model",
+            "fixture/judge-model",
+        ],
+        # The key is present but the provider has no route: the front
+        # preflight is what refuses.
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    # The front preflight refused: the provider was built and preflighted
+    # exactly once, before the review, and the review never ran.
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "preflight failed" in err.getvalue()
+    assert len(prefights) == 1
+    assert not run_file.exists()
+    assert not report_file.exists()

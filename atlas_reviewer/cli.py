@@ -276,6 +276,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     probe_concurrently,
     probe_runner,
+    refused_archive,
     run_disposable,
     run_session,
     runner_name,
@@ -3429,8 +3430,28 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # The grounding inputs are checked before any review or judge work:
     # on a live probe the refusal must fire before anything spends, so
     # the paid review and the paid judge never run on a fixture whose
-    # verify step cannot ground.
+    # verify step cannot ground. The archive is opened and checked here
+    # too -- a corrupt tree is refused with the file named, before the
+    # review reads it.
     _probe_grounding_inputs(fixture)
+    # The live providers are built and preflighted here as well: a
+    # missing key or env refuses before the review spends.
+    judge_provider = (
+        _bench_provider(
+            run, args.judge_model, getattr(args, "openrouter_factory", None)
+        )
+        if args.judge_model
+        else None
+    )
+    verify_provider = (
+        _bench_provider(
+            run,
+            args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID,
+            getattr(args, "openrouter_factory", None),
+        )
+        if args.allow_live_inference and args.verify_script is None
+        else None
+    )
     # The operator's script files are parsed here too, at the same front
     # pass: everything that can refuse refuses before any spend, so a
     # malformed script never costs the review or the judge.
@@ -3455,7 +3476,9 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     for version in _row_versions(pr_rows):
         version_rows = [row for row in pr_rows if row.version == version]
         scored = bench_score_run(bench_run_from_parity(recorded), version_rows, version)
-        vendor = _probe_vendor(args, run, recorded, version_rows, judge_script)
+        vendor = _probe_vendor(
+            args, run, recorded, version_rows, judge_script, judge_provider
+        )
         benchmarks.append(
             bench_report(
                 [scored],
@@ -3470,7 +3493,9 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         "pr": args.pr,
         "run_file": str(run_file),
         "benchmarks": benchmarks,
-        "verification": _probe_verification(args, run, pr_rows, fixture, verify_drops),
+        "verification": _probe_verification(
+            args, run, pr_rows, fixture, verify_drops, verify_provider
+        ),
     }
     Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     run.out.write(f"probe report written to {args.report}\n")
@@ -3507,7 +3532,16 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
             argv.extend((flag, value))
     if args.allow_live_inference:
         argv.append("--allow-live-inference")
-    return main(argv, env=run.env, out=run.out, err=run.err)
+    # The probe's own provider seam threads through: a test's injected
+    # factory builds the review's provider too, so the front preflight
+    # and the review exercise the same provider.
+    return main(
+        argv,
+        env=run.env,
+        out=run.out,
+        err=run.err,
+        openrouter_factory=getattr(args, "openrouter_factory", None),
+    )
 
 
 def _probe_leak_guard(fixture: Path) -> None:
@@ -3545,6 +3579,7 @@ def _probe_vendor(
     recorded: ParityRun,
     version_rows: Sequence[BenchRow],
     judge_script: Mapping[str, tuple[int, ...]] | None,
+    judge_provider: OpenRouterProvider | None,
 ) -> Mapping[str, Any]:
     """The vendor metric's section. The section is always present: when
     no judge is configured it carries `not_run` naming what to pass,
@@ -3557,9 +3592,13 @@ def _probe_vendor(
         judge = ScriptedJudge(judge_script)
         return bench_vendor_metric(version_rows, recorded.findings, judge)
     if args.judge_model:
-        provider = _bench_provider(run, args.judge_model)
+        assert judge_provider is not None, (
+            "the front pass preflighted the judge provider"
+        )
         return bench_vendor_metric(
-            version_rows, recorded.findings, OpenRouterJudge(args.judge_model, provider)
+            version_rows,
+            recorded.findings,
+            OpenRouterJudge(args.judge_model, judge_provider),
         )
     return {
         "not_run": "no judge configured: pass --judge-script for the offline "
@@ -3608,10 +3647,12 @@ def _probe_grounding_inputs(fixture: Path) -> None:
     judge work: a missing one is refused with the file named, never
     silently read as empty -- an empty tree or diff would name every
     golden span ungrounded and every drop the verify call's own. The
-    check runs at the probe's front so a live probe's paid review and
-    paid judge never run on a fixture whose verify step cannot ground;
-    a missing ``pull.diff`` would also be named by the review itself,
-    but only after the review's own work."""
+    tree's own bytes are checked too -- a corrupt archive is refused
+    here, with the file named, before the review reads it. The check
+    runs at the probe's front so a live probe's paid review and paid
+    judge never run on a fixture whose verify step cannot ground; a
+    missing ``pull.diff`` would also be named by the review itself, but
+    only after the review's own work."""
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
     if not head_tree.is_file():
@@ -3619,6 +3660,12 @@ def _probe_grounding_inputs(fixture: Path) -> None:
             f"the fixture carries no head tree ({head_tree}): the verify "
             "step's quote check grounds the golden spans on it -- build the "
             "fixture with snapshot-build"
+        )
+    refused = refused_archive(head_tree.read_bytes())
+    if refused is not None:
+        raise UsageError(
+            f"the fixture's head tree is refused ({head_tree}): {refused} -- "
+            "build the fixture with snapshot-build"
         )
     if not pull_diff.is_file():
         raise UsageError(
@@ -3634,15 +3681,15 @@ def _probe_verification(
     pr_rows: Sequence[BenchRow],
     fixture: Path,
     verify_drops: Mapping[str, str] | None,
+    verify_provider: OpenRouterProvider | None,
 ) -> Mapping[str, Any]:
     """The verify step over the golden comments, or the named reason it
     did not run: offline without a --verify-script, there is no merge
     call to make, and the report says so rather than scoring one. The
     section records which verify model ran -- the scripted marker, or
-    the live model's id. The grounding inputs were checked at the
-    probe's front (`_probe_grounding_inputs`), before the review and the
-    judge, and the verify script was parsed there too; here they are
-    read."""
+    the live model's id. The grounding inputs and the live providers
+    were checked and preflighted at the probe's front; here they are
+    used and read."""
     if verify_drops is None and not args.allow_live_inference:
         return {
             "not_run": "no verify model: pass --verify-script for the offline "
@@ -3655,9 +3702,11 @@ def _probe_verification(
         model: ModelProvider = ScriptedVerifyModel(verify_drops)
         model_name: str | None = ScriptedVerifyModel.name
     else:
-        model_id = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
-        model = _bench_provider(run, model_id)
-        model_name = model_id
+        assert verify_provider is not None, (
+            "the front pass preflighted the verify provider"
+        )
+        model = verify_provider
+        model_name = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
     event = load_event(fixture / "event.json")
     diff = pull_diff.read_text(encoding="utf-8")
     sources = read_sources(
@@ -3716,15 +3765,25 @@ def _verify_drops(path_text: str) -> dict[str, str]:
     return drops
 
 
-def _bench_provider(run: _Run, model_id: str) -> OpenRouterProvider:
+def _bench_provider(
+    run: _Run,
+    model_id: str,
+    openrouter_factory: Callable[[str, CallLimits], OpenRouterProvider] | None = None,
+) -> OpenRouterProvider:
     """One live provider for the probe's own model calls (the judge's or
     the verify step's), built on the operator's machine with the
-    operator's key, preflighted before any call. Never constructed by a
-    test: the tests drive the scripted judge and the scripted verify."""
+    operator's key, preflighted before any call. An injected
+    ``openrouter_factory`` builds the provider instead -- the tests'
+    seam, so a test can preflight a fake without a network. Never
+    constructed by a test otherwise: the tests drive the scripted judge
+    and the scripted verify."""
     key = _require_env(run.env, ENV_OPENROUTER_KEY)
-    provider = OpenRouterProvider(
-        UrllibTransport(), key, limits=CallLimits(), model_id=model_id
-    )
+    if openrouter_factory is not None:
+        provider = openrouter_factory(key, CallLimits())
+    else:
+        provider = OpenRouterProvider(
+            UrllibTransport(), key, limits=CallLimits(), model_id=model_id
+        )
     try:
         provider.preflight()
     except BoundaryError as exc:
