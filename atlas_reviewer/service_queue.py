@@ -77,9 +77,10 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     # The pending review-request identity a native trigger named for
     # this head (issue #1052): the decoy login, or ``team:<org>/<slug>``
-    # for a configured team. Empty -- the event-driven and
-    # comment-triggered reviews -- means there is no pending request to
-    # remove after a successful post.
+    # for a configured team. Empty on admission -- the event-driven and
+    # comment-triggered reviews name none -- but the duplicate path can
+    # attach one to an active job later, so an empty field is no promise
+    # that the head was never requested.
     requested_reviewer: str = ""
 
     def key(self) -> tuple[str, int, str]:
@@ -446,20 +447,21 @@ class Board:
         self._jobs.append(Job(event, JobState.QUEUED))
         return _TakePlan(event, pending)
 
-    def attach_requested_reviewer(
-        self, event: PrEvent, requested_reviewer: str
-    ) -> bool:
+    def attach_requested_reviewer(self, event: PrEvent, requested_reviewer: str) -> str:
         """Attach the pending review-request identity to the still-active
-        job of this head (#1052), under one lock and one save.
-
-        A native re-request of a head the queue already holds -- a
-        comment-triggered or event-driven job of the same commit -- is a
-        duplicate delivery, and the identity it named would otherwise be
-        dropped: the active job would post without removing the pin the
-        request left. Attached, the job's own post cleans up. False when
+        job of this head (#1052), under one lock and one save, and say
+        what happened: ``attached`` when an active job took it;
+        ``conflict`` when the job already carries a different identity --
+        the job's post removes the one it carries, so an overwrite would
+        trade a surviving pin for another silently, and the refused
+        identity is the caller's to name on the telemetry; ``none`` when
         no active job carries the key -- the head is settled, failed or
-        pending -- and the caller decides what a settled head means; the
-        queue does not guess."""
+        pending -- or when the job is inside its send, where the
+        post-path cleanup check has already read the identity it will
+        remove and an attach would over-promise, so the caller falls
+        through to the remover, whose ledger gate matches the send's own
+        state. A re-request of the identity the job already carries
+        attaches cleanly: it is the same request delivered twice."""
         with self._cv:
             for job in self._jobs:
                 if (
@@ -467,6 +469,13 @@ class Board:
                     and job.state in _ACTIVE
                     and not job.superseded
                 ):
+                    if job.state is JobState.POSTING:
+                        return "none"
+                    if (
+                        job.requested_reviewer
+                        and job.requested_reviewer.lower() != requested_reviewer.lower()
+                    ):
+                        return "conflict"
                     previous = job.requested_reviewer
                     job.requested_reviewer = requested_reviewer
                     try:
@@ -475,8 +484,8 @@ class Board:
                         job.requested_reviewer = previous
                         raise
                     self._cv.notify()
-                    return True
-            return False
+                    return "attached"
+            return "none"
 
     def settle(
         self, job: Job, state: JobState, *, covered: bool = True

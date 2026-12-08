@@ -2355,17 +2355,25 @@ class Worker:
         takes the identity, and its own post cleans the pin up; a head
         with no active job is settled, and the removal itself decides --
         it fires only for a head whose review the poster has recorded as
-        posted, so a superseded or failed head's pin stays where it is.
-        Best-effort end to end: a failure is the telemetry's record and
-        nothing else."""
+        posted, so a superseded head's pin stays where it is. A failed
+        head is not on this path at all: its re-request takes the retry
+        install with the identity, so the pin comes off when the re-run
+        posts. A job already carrying a different identity keeps it --
+        its post removes that one -- and the refused identity is named
+        on the telemetry beside the decision. Best-effort end to end: a
+        failure is the telemetry's record and nothing else."""
         if self._request_cleaner is None:
             return
-        if self._board.attach_requested_reviewer(event, requested_reviewer):
-            self._telemetry.record(
-                "service",
-                "review request attached",
-                {**_fields(event), "reviewer": requested_reviewer},
-            )
+        fields = {**_fields(event), "reviewer": requested_reviewer}
+        outcome = self._board.attach_requested_reviewer(event, requested_reviewer)
+        if outcome == "attached":
+            self._telemetry.record("service", "review request attached", fields)
+            return
+        if outcome == "conflict":
+            # The job keeps the identity its post will remove; this
+            # request's own identity is the one dropped, and the record
+            # names it so the surviving pin is traceable.
+            self._telemetry.record("service", "review request conflict", fields)
             return
         self._request_removal(event, requested_reviewer, _fields(event))
 

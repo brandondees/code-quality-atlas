@@ -555,3 +555,135 @@ def test_a_bad_requested_reviewer_record_names_itself(tmp_path):
     with pytest.raises(QueueError) as excinfo:
         Board(path)
     assert "requested-reviewer" in str(excinfo.value)
+
+
+def test_an_attach_refuses_a_job_already_posting(tmp_path):
+    """The attach must not land on a job that is inside its send: the
+    post-path cleanup check has already read the identity it will
+    remove, so an attach there would record \"review request attached\"
+    over a pin the in-flight send will never remove. Refused, the
+    caller falls through to the remover, whose ledger gate matches the
+    send's own state. Mutant: the attach allowed on POSTING, which
+    leaves the pin after the settled send."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT, requested_reviewer="")
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    assert board.attach_requested_reviewer(EVENT, DECOY) == "none"
+    assert job.requested_reviewer == ""
+
+
+def test_an_attach_does_not_overwrite_a_different_identity(tmp_path):
+    """Two configured identities can be requested on the same head, and
+    the second attach must not silently overwrite the first: the job's
+    post removes the identity it carries, so an overwrite would leave
+    the first identity's pin behind. The refused identity is the
+    caller's to name on the telemetry. Mutant: the overwrite, which
+    trades one surviving pin for another silently."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT, requested_reviewer="first-decoy")
+    job = board.claim()
+    assert job is not None
+    assert board.attach_requested_reviewer(EVENT, DECOY) == "conflict"
+    assert job.requested_reviewer == "first-decoy"
+
+
+def test_an_attach_of_the_carried_identity_still_attaches(tmp_path):
+    """A re-request of the identity the job already carries is the same
+    request delivered twice: it attaches cleanly, and the save is the
+    only cost."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT, requested_reviewer=DECOY)
+    job = board.claim()
+    assert job is not None
+    assert board.attach_requested_reviewer(EVENT, DECOY) == "attached"
+    assert job.requested_reviewer == DECOY
+
+
+def test_a_conflicting_request_names_the_identity_it_drops(tmp_path):
+    """The duplicate path's conflict outcome: the job keeps the identity
+    its post will remove, the refused one is named on the telemetry
+    beside the decision, and the remover is not called -- the head is
+    not settled, so the ledger gate would only refuse. Mutant: the
+    conflict silently overwritten, or silently dropped without a
+    record."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT, requested_reviewer="first-decoy")
+    job = board.claim()
+    assert job is not None
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    worker.attach_or_remove_request(EVENT, DECOY)
+    assert job.requested_reviewer == "first-decoy"
+    assert seen == []
+    conflicts = [e for e in telemetry.events if e.step == "review request conflict"]
+    assert len(conflicts) == 1
+    assert conflicts[0].fields.get("reviewer") == DECOY
+
+
+def test_a_duplicate_on_a_posting_job_falls_to_the_remover(tmp_path):
+    """The refused attach on a job inside its send falls through to the
+    remover: the ledger gate matches the send's own progress, so a
+    review GitHub has already accepted gets its pin removed by the
+    duplicate path even though the attach itself was refused."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT, requested_reviewer="")
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    worker.attach_or_remove_request(EVENT, DECOY)
+    assert seen == [(EVENT, DECOY)]
+    records = [e for e in telemetry.events if e.step == "review request removed"]
+    assert len(records) == 1
+
+
+def test_a_kept_pin_is_recorded(tmp_path):
+    """A remover that reports the pin untouched -- the head's review is
+    not in the posted ledger -- records the survival as a decision, not
+    a silence: the pin's fate is visible on the telemetry either way.
+    Mutant: the False answer swallowed, which records \"removed\" over a
+    pin that is still there."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    assert board.settle(job, JobState.DONE)[0] is JobState.DONE
+    telemetry = Telemetry(SystemClock())
+    worker = _worker(
+        board, tmp_path, cleaner=lambda event, identity: False, telemetry=telemetry
+    )
+    worker.attach_or_remove_request(EVENT, DECOY)
+    kept = [e for e in telemetry.events if e.step == "review request kept"]
+    assert len(kept) == 1
+    assert kept[0].fields.get("reviewer") == DECOY
+
+
+def test_a_failed_heads_re_request_rides_the_retry_install(tmp_path):
+    """A native re-request of a failed head is not a duplicate at all:
+    the retry install takes the identity, so the re-run's post removes
+    the pin -- which is why the settled path's docstring must not claim
+    a failed head's pin stays. Mutant: the retry install dropping the
+    identity, which leaves the pin after the re-run posts."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    assert board.settle(job, JobState.FAILED)[0] is JobState.FAILED
+    assert board.enqueue(EVENT, requested_reviewer=DECOY) is Enqueue.QUEUED
+    retry = next(j for j in board._jobs if j.state is JobState.QUEUED)
+    assert retry.requested_reviewer == DECOY
