@@ -238,7 +238,9 @@ def vendor_metric(
     denominators.
 
     The metric itself applies no scope: its reference side is every row
-    the caller passes, unfiltered, and the labels are not consulted --
+    the caller passes, unfiltered by the scope skips (rows whose cleaned
+    note or path is empty still drop out -- the denominator paragraph
+    below), and the labels are not consulted --
     the vendor's procedure grades semantic coverage. The scope skips and
     the labels are the caller's own accounting (the span-graded score's
     and the report's), and a caller that wants the vendor's number to
