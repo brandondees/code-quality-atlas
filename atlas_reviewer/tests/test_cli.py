@@ -5662,4 +5662,3 @@ def test_the_mirror_uses_the_trace_views_scrub_not_the_bare_credentials(monkeypa
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     assert "[REDACTED:" in span.attributes["atlas.note"]
-
