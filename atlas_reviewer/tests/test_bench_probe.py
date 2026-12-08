@@ -754,22 +754,26 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
     )
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "is not readable JSON" in err.getvalue() and str(bad_judge) in err.getvalue()
+    # The script is parsed at the probe's front pass: the refusal fires
+    # before the review, so nothing was spent and nothing was written.
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [*common, "--judge-script", str(unreadable_judge)], env={}, out=out, err=err
     )
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "is not readable JSON" in err.getvalue()
-    assert (
-        "is not readable JSON" in err.getvalue()
-        and str(unreadable_judge) in err.getvalue()
-    )
+    assert str(unreadable_judge) in err.getvalue()
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [*common, "--verify-script", str(bad_verify)], env={}, out=out, err=err
     )
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "must be a JSON object of the shape" in err.getvalue()
+    # The verify script is parsed at the front pass too: nothing ran.
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
     # A quoted reference number is refused, not silently dropped: a
     # silently dropped number would make the scripted judge miss a
     # match the real judge would make.
@@ -783,6 +787,9 @@ def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "reference number that is not an integer" in err.getvalue()
     assert str(quoted) in err.getvalue()
+    # The front pass parsed it before the review: nothing ran.
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
 
 
 def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):

@@ -3431,6 +3431,15 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # the paid review and the paid judge never run on a fixture whose
     # verify step cannot ground.
     _probe_grounding_inputs(fixture)
+    # The operator's script files are parsed here too, at the same front
+    # pass: everything that can refuse refuses before any spend, so a
+    # malformed script never costs the review or the judge.
+    judge_script = (
+        _script_mapping(args.judge_script) if args.judge_script is not None else None
+    )
+    verify_drops = (
+        _verify_drops(args.verify_script) if args.verify_script is not None else None
+    )
     run_file = Path(args.run_file)
     run_file.parent.mkdir(parents=True, exist_ok=True)
     # A run file a previous probe left behind is unlinked before the
@@ -3446,7 +3455,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     for version in _row_versions(pr_rows):
         version_rows = [row for row in pr_rows if row.version == version]
         scored = bench_score_run(bench_run_from_parity(recorded), version_rows, version)
-        vendor = _probe_vendor(args, run, recorded, version_rows)
+        vendor = _probe_vendor(args, run, recorded, version_rows, judge_script)
         benchmarks.append(
             bench_report(
                 [scored],
@@ -3461,7 +3470,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         "pr": args.pr,
         "run_file": str(run_file),
         "benchmarks": benchmarks,
-        "verification": _probe_verification(args, run, pr_rows, fixture),
+        "verification": _probe_verification(args, run, pr_rows, fixture, verify_drops),
     }
     Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     run.out.write(f"probe report written to {args.report}\n")
@@ -3535,15 +3544,17 @@ def _probe_vendor(
     run: _Run,
     recorded: ParityRun,
     version_rows: Sequence[BenchRow],
+    judge_script: Mapping[str, tuple[int, ...]] | None,
 ) -> Mapping[str, Any]:
     """The vendor metric's section. The section is always present: when
     no judge is configured it carries `not_run` naming what to pass,
     because an absent section reads as a zero, not as an uncomputed
     number. The judge model rides in the metric's own section -- the
     metric records it off the judge object -- so this wrapper only
-    chooses the judge."""
-    if args.judge_script:
-        judge = ScriptedJudge(_script_mapping(args.judge_script))
+    chooses the judge. ``judge_script`` is the script the probe's front
+    pass already parsed and validated."""
+    if judge_script is not None:
+        judge = ScriptedJudge(judge_script)
         return bench_vendor_metric(version_rows, recorded.findings, judge)
     if args.judge_model:
         provider = _bench_provider(run, args.judge_model)
@@ -3618,7 +3629,11 @@ def _probe_grounding_inputs(fixture: Path) -> None:
 
 
 def _probe_verification(
-    args: argparse.Namespace, run: _Run, pr_rows: Sequence[BenchRow], fixture: Path
+    args: argparse.Namespace,
+    run: _Run,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    verify_drops: Mapping[str, str] | None,
 ) -> Mapping[str, Any]:
     """The verify step over the golden comments, or the named reason it
     did not run: offline without a --verify-script, there is no merge
@@ -3626,9 +3641,9 @@ def _probe_verification(
     section records which verify model ran -- the scripted marker, or
     the live model's id. The grounding inputs were checked at the
     probe's front (`_probe_grounding_inputs`), before the review and the
-    judge; here they are read."""
-    script = args.verify_script
-    if script is None and not args.allow_live_inference:
+    judge, and the verify script was parsed there too; here they are
+    read."""
+    if verify_drops is None and not args.allow_live_inference:
         return {
             "not_run": "no verify model: pass --verify-script for the offline "
             "rehearsal, or --allow-live-inference for the live merge call",
@@ -3636,8 +3651,8 @@ def _probe_verification(
         }
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
-    if script is not None:
-        model: ModelProvider = ScriptedVerifyModel(_verify_drops(script))
+    if verify_drops is not None:
+        model: ModelProvider = ScriptedVerifyModel(verify_drops)
         model_name: str | None = ScriptedVerifyModel.name
     else:
         model_id = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
