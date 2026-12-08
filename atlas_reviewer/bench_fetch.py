@@ -31,6 +31,7 @@ from typing import Protocol
 from urllib.parse import urlparse
 
 from atlas_reviewer.eval_harness import EvalFormatError
+from atlas_reviewer.http import safe_url
 
 REPO_ID = "Alibaba-Aone/aacr-bench"
 REVISION = "86705ac25e4da6d8fdf178ef12c07bf28de3f491"
@@ -58,7 +59,8 @@ class UrlReader:
     def get(self, url: str) -> bytes:
         if not _allowed(url):
             raise EvalFormatError(
-                f"the dataset fetch was pointed off the dataset's own hosts: {url}"
+                "the dataset fetch was pointed off the dataset's own "
+                f"hosts: {safe_url(url)}"
             )
         with self._opener.open(url, timeout=120) as response:
             return response.read()
@@ -93,7 +95,7 @@ class _PinnedRedirects(urllib.request.HTTPRedirectHandler):
         if not _allowed(newurl):
             raise EvalFormatError(
                 "the dataset fetch was redirected off the dataset's own "
-                f"hosts: {newurl}"
+                f"hosts: {safe_url(newurl)}"
             )
         return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
 
@@ -109,13 +111,18 @@ def fetch_dataset(
     version: str, dest: Path, reader: DatasetReader | None = None
 ) -> Path:
     """The version's annotation file in ``dest``, license and card kept
-    beside it. ``dest`` must not already hold the annotation file: a
-    scratch directory is single-revision, and a second fetch of the same
-    version reuses it only through the caller's own decision to reuse the
-    directory's file. All three files are downloaded, and the annotation
-    file parsed, before any is written, so a fetch that fails partway
-    leaves the directory untouched rather than half-complete."""
-    path = dest / _data_name(version)
+    beside it. The remote layout is the dataset repository's
+    (``data/<version>/dataset.json``); the local copy lands as
+    ``dest/<version>.json`` -- the name the row loader reads, whose
+    version comes from the file's stem -- so a fetched scratch directory
+    is a rows directory the scorer takes as is. ``dest`` must not
+    already hold the annotation file: a scratch directory is
+    single-revision, and a second fetch of the same version reuses it
+    only through the caller's own decision to reuse the directory's
+    file. All three files are downloaded, and the annotation file
+    parsed, before any is written, so a fetch that fails partway leaves
+    the directory untouched rather than half-complete."""
+    path = dest / f"{version}.json"
     if path.is_file():
         raise EvalFormatError(
             f"{path} already holds {version}; use a fresh scratch directory "
@@ -133,7 +140,6 @@ def fetch_dataset(
         name: _download(getter, resolve_url(version, name)) for name in _KEEP_ALONGSIDE
     }
     dest.mkdir(parents=True, exist_ok=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     for name, body in alongside.items():
         (dest / name).write_bytes(body)
@@ -150,4 +156,6 @@ def _download(getter: DatasetReader, url: str) -> bytes:
     except EvalFormatError:
         raise
     except Exception as exc:
-        raise EvalFormatError(f"the dataset fetch failed for {url}: {exc}") from exc
+        raise EvalFormatError(
+            f"the dataset fetch failed for {safe_url(url)}: {exc}"
+        ) from exc
