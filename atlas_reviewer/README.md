@@ -3137,8 +3137,9 @@ D41 records the 2026-11-12 probe that did.
   further `diff_file` call that would leave the next request no room
   for a whole page is answered with a controller note asking for it
   next turn. A turn that brings a new page of a file's diff past the
-  file's first is not counted against `max_turns`, nor its call against `max_calls`; the dollars,
-  the clocks and the bridge budget still bound the read. A single file
+  file's first is not counted against `max_turns`, nor its call
+  against `max_calls`; the dollars, the clocks and the bridge budget
+  still bound the read. A single file
   larger than the window still stops on the input cap (Q26). No
   path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to

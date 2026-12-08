@@ -380,8 +380,9 @@ class AgenticLimits:
     """`reservation_usd`: the most a review may commit across every model
     call. `max_calls`: model calls per review. `max_turns`: model turns per
     lens attempt. A turn that brings a new page of a file's diff past
-    the file's first is counted in neither (D1091). `lens_wall_s` and `review_wall_s`: wall clocks,
-    per lens attempt and for the whole review (the runner's deadline). The five
+    the file's first is counted in neither (D1091). `lens_wall_s` and
+    `review_wall_s`: wall clocks, per lens attempt and for the whole
+    review (the runner's deadline). The five
     defaults are Brandon's headroom (2026-11-11); pass a value to override
     one, or None to clear it, which `resolve` refuses. `retries` is 0 or
     1. `pool_size` is how many lenses run at once (1 to 16; the default
@@ -1819,6 +1820,10 @@ class _DiffPages:
     not cut. A head `read_file` is not a page of the diff."""
 
     need: dict[str, int | None] = field(default_factory=dict)
+    # How many pages past a file's first the chains have taken (D1091):
+    # each the offset the page before it named, so their number is
+    # bounded by the diff, whatever offsets a lens asks for.
+    later_pages: int = 0
 
     def note(self, result: BridgeResult, changed: frozenset[str]) -> None:
         if result.status is not Status.OK or result.tool != "diff_file":
@@ -1833,6 +1838,8 @@ class _DiffPages:
         needed = self.need.get(path, 0)
         if needed is None or offset != needed:
             return
+        if offset:
+            self.later_pages += 1
         if not result.truncated:
             self.need[path] = None
             return
@@ -1883,13 +1890,12 @@ class _Progress:
     # before the mask still counts.
     page_slots: list[_PageSlot] = field(default_factory=list)
     turn_pages: list[_PageSlot] = field(default_factory=list)
-    # D1091. `page_keys` is every diff page call this attempt has been
-    # answered, and `read_turns` the turns that brought a new one past
-    # its file's first page: those turns are not counted against the
-    # turn cap. `deferred_pages` counts
+    # D1091. `read_turns` is the turns that moved a file's diff chain
+    # past its first page, `later_pages_seen` the chain count the last
+    # such turn left: those turns are not counted against the turn cap. `deferred_pages` counts
     # the `diff_file` calls answered with a note instead of a page,
     # because the turn's earlier results left the next request no room.
-    page_keys: set[tuple[str, str]] = field(default_factory=set)
+    later_pages_seen: int = 0
     read_turns: int = 0
     deferred_pages: int = 0
     sent_messages: int = 0
@@ -2916,18 +2922,16 @@ def _page_room(
 
 def _count_read_turn(p: _Progress, spend: Spend) -> None:
     """Take the turn just run off the turn cap's count, and its call off
-    the review's call cap, when it brought a later page of a changed
-    file's diff -- one past the file's first -- that this attempt had not
-    been answered before (D1091). A file's first page is the reading the
-    caps were set with, so a diff whose files each fit one page counts
-    exactly as it did. Later pages exist only because a file's diff is
-    long, and their number is bounded by the diff, the bridge budget,
-    the dollars and the clocks. A page read a second time is not new, so
-    a re-read loop still counts."""
-    keys = {slot.key for slot in p.turn_pages}
-    fresh = keys - p.page_keys
-    p.page_keys |= keys
-    if any(json.loads(args).get("offset") for _tool_name, args in fresh):
+    the review's call cap, when it moved a changed file's diff chain past
+    the file's first page (D1091): a page at the offset the page before
+    it named, as `_DiffPages` records it. A file's first page is the
+    reading the caps were set with, so a diff whose files each fit one
+    page counts exactly as it did. Later pages exist only because a
+    file's diff is long, and the chain takes each one once, so their
+    number is bounded by the diff: a page read again, or asked at an
+    offset no page named, is counted like any other turn."""
+    if p.pages.later_pages > p.later_pages_seen:
+        p.later_pages_seen = p.pages.later_pages
         p.read_turns += 1
         spend.exempt_read_call()
 

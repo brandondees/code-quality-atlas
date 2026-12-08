@@ -270,31 +270,37 @@ def test_a_page_a_turn_read_longer_than_the_turn_cap_finishes(tmp_path):
     assert model.turns > AgenticLimits().resolve().max_turns
 
 
-def test_only_a_new_page_past_a_files_first_is_left_out_of_the_caps():
+def test_only_a_page_the_chain_takes_past_a_files_first_is_left_out_of_the_caps():
     """A file's first page is the reading the caps were set with, so a
     turn that brings only first pages is counted, and a diff whose files
-    each fit one page counts as it always did. A new later page is left
-    out, once: fetching the same page again is counted like any other
-    turn, and so is its call, so a re-read loop still meets both caps."""
-    from atlas_reviewer.lens_loop import _count_read_turn, _PageSlot, _Progress
+    each fit one page counts as it always did. A later page is left out
+    when it is the one the page before it named, once. The same page
+    again, or an offset no page named, is counted like any other turn,
+    so neither a re-read loop nor a walk over made-up offsets gets past
+    the caps."""
+    from atlas_reviewer.bridge import BridgeResult, Status
+    from atlas_reviewer.lens_loop import _count_read_turn, _Progress
 
-    def page(offset):
-        args = json.dumps({"offset": offset, "path": "a.py"})
-        return _PageSlot("a.py", ("diff_file", args), 10)
-
+    changed = frozenset({"a.py"})
     spend = Spend(AgenticLimits().resolve())
-    p = _Progress()
-    p.turn_pages = [page(0)]
-    _count_read_turn(p, spend)
-    assert (p.read_turns, spend.read_calls) == (0, 0)
-    p.turn_pages = [page(0), page(32768)]
-    _count_read_turn(p, spend)
-    assert (p.read_turns, spend.read_calls) == (1, 1)
-    p.turn_pages = [page(32768)]
-    _count_read_turn(p, spend)
-    p.turn_pages = []
-    _count_read_turn(p, spend)
-    assert (p.read_turns, spend.read_calls) == (1, 1)
+    p = _Progress(changed=changed)
+
+    def turn(offset, next_offset):
+        args = json.dumps({"offset": offset, "path": "a.py"})
+        result = BridgeResult(
+            "diff_file", args, Status.OK, "x", None, 1, 1, 1,
+            next_offset is not None, 0.0, next_offset=next_offset,
+        )  # fmt: skip
+        p.pages.note(result, changed)
+        _count_read_turn(p, spend)
+        return p.read_turns, spend.read_calls
+
+    assert turn(0, 100) == (0, 0)
+    assert turn(1, 2) == (0, 0)  # an offset no page named
+    assert turn(100, 200) == (1, 1)
+    assert turn(100, 200) == (1, 1)  # the same page again
+    assert turn(200, None) == (2, 2)
+    assert turn(300, 400) == (2, 2)  # past the end of a finished file
 
 
 def test_the_call_cap_counts_every_call_but_the_diff_reading_ones():
