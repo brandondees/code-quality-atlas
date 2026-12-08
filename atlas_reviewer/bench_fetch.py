@@ -56,7 +56,10 @@ class UrlReader:
         self._opener = urllib.request.build_opener(_PinnedRedirects)
 
     def get(self, url: str) -> bytes:
-        _allowed(url)
+        if not _allowed(url):
+            raise EvalFormatError(
+                f"the dataset fetch was pointed off the dataset's own hosts: {url}"
+            )
         with self._opener.open(url, timeout=120) as response:
             return response.read()
 

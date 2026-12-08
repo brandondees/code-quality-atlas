@@ -214,6 +214,14 @@ def test_the_shipped_reader_refuses_a_redirect_off_the_dataset_s_hosts():
         )
 
 
+def test_the_shipped_reader_refuses_an_off_host_url_before_any_request():
+    """The host pin binds the initial URL too, not only redirects: a
+    reader pointed at another origin raises before any connection."""
+    reader = bench_fetch.UrlReader()
+    with pytest.raises(EvalFormatError, match="off the dataset's own hosts"):
+        reader.get("https://evil.example/x")
+
+
 # --- the scorer ---
 
 
