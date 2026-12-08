@@ -902,7 +902,11 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
     return review_exit(verdict)
 
 
-AGENTIC_POOL = 4
+# The review starts every planned lens at once (the all-at-once
+# decision): the pool default is the validated ceiling, so a flagless
+# review's planned lenses all provision and run together. `--pool-size`
+# / `ATLAS_POOL_SIZE` caps it for a deployment that wants waves.
+AGENTIC_POOL = 16
 _BODY_MARKER = re.compile(r"=== lens body begins: (\S+) \(sha256 ([0-9a-f]{64})\) ===")
 
 

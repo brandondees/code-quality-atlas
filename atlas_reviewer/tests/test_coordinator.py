@@ -3415,7 +3415,7 @@ class UnverifiedFirstDelete(RefusedWriteOnce):
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
-    event=None, the_trees=None, telemetry=None,
+    event=None, the_trees=None, telemetry=None, library=None,
     **kw,
 ):  # fmt: skip
     from .test_keepalive import TaskServer, socket_path
@@ -3436,7 +3436,9 @@ def _lenses(
             names,
             DIFF if diff is None else diff,
             trees() if the_trees is None else the_trees,
-            library=StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
+            library=library
+            if library is not None
+            else StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
             model=model,
             limits=replace(LIMITS, pool_size=pool) if limits is None else limits,
             ledger=ledger(tmp_path),
@@ -4124,6 +4126,63 @@ def test_the_review_gates_its_creates_at_the_configured_concurrency(tmp_path):
     assert state["peak"] == 1, state
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert len(created) == 2
+
+
+PLAN = ("tracing-correctness-and-invariants", "sweeping-for-security",
+        "reviewing-migration-and-data-safety", "reviewing-concurrency-and-async",
+        "hunting-silent-failures", "reviewing-test-quality")  # fmt: skip
+PLAN_BODIES = {
+    name: f"# {name}\n\nLook for a secret in a changed file.\n" for name in PLAN
+}
+
+
+def test_a_plan_the_pool_covers_creates_all_its_lenses_at_once(tmp_path):
+    """The all-at-once decision at the gate: with the pool covering the
+    plan, every planned lens's create is in flight together -- the gate
+    spreads a burst, it does not re-queue the review's own lenses behind
+    a wave. Kills the old default: with the gate at 4, the fifth lens
+    waits for a create slot, the barrier never gathers six arrivals, and
+    the review cannot complete."""
+    started = threading.Barrier(len(PLAN), timeout=10)
+
+    class Together(LocalSprites):
+        def create(self, name):
+            started.wait()
+            super().create(name)
+
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    result, sprites = _lenses(
+        tmp_path, PLAN, models[0], models=models,
+        limits=replace(LIMITS, pool_size=len(PLAN)),
+        library=StubLibrary(PLAN_BODIES), sprites=Together(),
+    )  # fmt: skip
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    created = [call[1] for call in sprites.calls if call[0] == "create"]
+    assert len(created) == len(PLAN)
+
+
+def test_a_plan_the_pool_covers_starts_every_first_turn_together(tmp_path):
+    """The all-at-once decision at the model: with the pool covering the
+    plan, every planned lens's first model call is in flight before any
+    lens finishes -- no lens waits for a sibling's runner to be done with
+    its wave. The pool covering the plan is the mechanism the deployment
+    default rides; this pins it, so a fan-out that starts queueing again
+    surfaces here and not in a live trace."""
+    started = threading.Barrier(len(PLAN), timeout=10)
+
+    def held(request):
+        started.wait()
+        return READ_ALL
+
+    models = [ScriptedLensModel([held, _acknowledge]) for _ in PLAN]
+    result, _sprites = _lenses(
+        tmp_path, PLAN, models[0], models=models,
+        limits=replace(LIMITS, pool_size=len(PLAN)),
+        library=StubLibrary(PLAN_BODIES),
+    )  # fmt: skip
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
 
 
 def test_the_coordinator_passes_its_create_retries_to_the_runner(tmp_path, monkeypatch):

@@ -1980,9 +1980,9 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise. It may be set higher, up to that completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
-| `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 4 on that command. `review_lens` still defaults to 1 |
+| `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
-| `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 4) |
+| `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
 | `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |
 | `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
@@ -3012,15 +3012,17 @@ D41 records the 2026-11-12 probe that did.
   call reserves its own worst case (D49). Composed with the one timeout
   retry (D58), one logical turn's request can be sent up to
   2 × (`call_retries` + 1) times per attempt — 4 at the default. `pool_size` is 1 to 16. It defaults to
-  1, and `agentic-review` uses 4 when neither `--pool-size` nor
-  `ATLAS_POOL_SIZE` is set. `create_retries` is how many times a 429'd
+  1, and `agentic-review` uses 16 when neither `--pool-size` nor
+  `ATLAS_POOL_SIZE` is set, so every planned lens starts together (the
+  all-at-once decision). `create_retries` is how many times a 429'd
   Sprite create waits and retries before giving up (D62): 0 to 24,
   default 6, the waits doubling from 2s capped at 60s, so the default
   spends about two minutes where #636's three waits spent 7. A Retry-After
   header the 429 carries is honored up to a 120s per-wait cap, and the
   runner's deadline bounds the whole loop sooner. `create_concurrency` is
   how many Sprite creates one review may have in flight at once (1 to 64,
-  default 4); a pooled review passes a gate of that size to every lens
+  default 16, the pool ceiling it serves); a pooled review passes a gate
+  of that size to every lens
   run, and a lens that waits for a slot has the wait in its telemetry.
   The per-call
   input cap is the pinned model's catalog context minus the output
