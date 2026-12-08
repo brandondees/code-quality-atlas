@@ -3124,14 +3124,39 @@ class _ExpiringEvent:
         return False
 
 
+@dataclass
+class _EntrySignalingEvent:
+    """An event stand-in that signals, on its own event, the moment a
+    waiter has actually entered `wait` -- the readiness a fixed delay
+    cannot establish: a waiter thread the scheduler has not run yet is
+    still outside the wait, and a land that beats it to the wait sends
+    the waiter down the landed fast path."""
+
+    entered: threading.Event
+    landed: threading.Event
+
+    def wait(self, wait_s: float) -> bool:
+        self.entered.set()
+        return self.landed.wait(wait_s)
+
+    def set(self) -> None:
+        self.landed.set()
+
+    def is_set(self) -> bool:
+        return self.landed.is_set()
+
+
 def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
     """Speed item 4: the first attempt to reach its first model call is
     the writer; the attempts that arrive while it is in flight wait for
     the claim to land, so their identical prefix reads the writer's cache
     instead of writing its own."""
-    barrier = SharedCacheWrite()
+    barrier = SharedCacheWrite(
+        _landed=_EntrySignalingEvent(threading.Event(), threading.Event())
+    )
     assert barrier.claim("digest", 5.0) == (True, False)
     done = threading.Event()
+    entered = barrier._landed.entered
     waited = {}
 
     def waiter() -> None:
@@ -3140,7 +3165,10 @@ def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
 
     thread = threading.Thread(target=waiter)
     thread.start()
-    assert not done.wait(0.2), "the waiter returned before the write landed"
+    # The entry signal, not a fixed delay, establishes readiness: once it
+    # is set the waiter is blocked inside the wait, and the land that
+    # follows can only wake it there.
+    assert entered.wait(5.0), "the waiter never entered the wait"
     barrier.land()
     assert done.wait(5.0)
     thread.join()
