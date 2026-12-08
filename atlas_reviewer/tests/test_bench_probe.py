@@ -254,6 +254,7 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
     payload = json.loads((tmp_path / "probe" / "report.json").read_text())
     assert payload["informational"] is True
+    assert "never gate" in payload["gate_policy"]
     assert payload["pr"] == 42
     (bench,) = payload["benchmarks"]
     assert bench["dataset_version"] == "v1"

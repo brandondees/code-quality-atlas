@@ -68,6 +68,7 @@ from atlas_reviewer.bench_key import (
 from atlas_reviewer.bench_key import (
     load_rows as bench_load_rows,
 )
+from atlas_reviewer.bench_score import GATE_POLICY
 from atlas_reviewer.bench_score import report as bench_report
 from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
 from atlas_reviewer.bench_score import score_run as bench_score_run
@@ -3433,7 +3434,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         )
     payload = {
         "informational": True,
-        "gate": "none -- external benchmark results never gate a merge",
+        "gate_policy": GATE_POLICY,
         "pr": args.pr,
         "run_file": str(run_file),
         "benchmarks": benchmarks,
