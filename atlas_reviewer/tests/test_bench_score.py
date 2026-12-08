@@ -7,13 +7,14 @@ with the parity gate's own span rule, names every skipped row's reason,
 and reports information only -- there is no gate field to pass or fail.
 """
 
+import io
 import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import aacr, bench_fetch, bench_key, bench_score
+from atlas_reviewer import aacr, bench_fetch, bench_key, bench_score, cli
 from atlas_reviewer.eval_harness import EvalFormatError
 from atlas_reviewer.parity_key import CitedFinding
 
@@ -137,10 +138,67 @@ def test_fetch_dataset_writes_the_annotations_with_license_and_card(
 ):
     dest = tmp_path / "scratch"
     path = bench_fetch.fetch_dataset("v1", dest, _fake_reader())
-    assert path == dest / "data/v1/dataset.json"
+    # The remote layout is the dataset repository's; the local copy is
+    # the row loader's: `v1.json` at the scratch directory's top, whose
+    # stem names the version.
+    assert path == dest / "v1.json"
     assert json.loads(path.read_text(encoding="utf-8")) == _ROWS
     assert (dest / "LICENSE").read_text(encoding="utf-8").startswith("Apache")
     assert (dest / "README.md").is_file()
+
+
+def test_a_fetched_scratch_directory_is_a_rows_directory_the_scorer_takes(
+    tmp_path: Path,
+):
+    """The round-3 regression: a fetched scratch directory passes to the
+    row loader and to `eval-bench --rows` as is -- the fetch saves the
+    annotation under the loader's name, so the operator's two commands
+    compose without a rename."""
+    dest = tmp_path / "scratch"
+    bench_fetch.fetch_dataset("v1", dest, _fake_reader())
+    rows = bench_key.load_rows(dest, aacr.parse_row)
+    assert [row.version for row in rows] == ["v1"] * len(rows)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 7952,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "4936d01872b8719ede33f9a11dc8e898c33d39e4",
+                "coverage_complete": True,
+                "lenses_run": ["tracing-correctness-and-invariants"],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [
+                    {
+                        "severity": "minor",
+                        "path": "comfy_extras/nodes_string.py",
+                        "quote": "def normalize_path(path):",
+                        "verified": True,
+                        "line": 5,
+                        "end_line": 5,
+                        "lens": "tracing-correctness-and-invariants",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["eval-bench", "--runs", str(runs), "--rows", str(dest), "--version", "v1"],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    (report,) = payload["benchmarks"]
+    (result,) = report["results"]
+    assert result["own_score"]["hits_on_correct"] == 1
 
 
 def test_fetch_dataset_pins_the_revision_in_its_urls():
@@ -216,10 +274,13 @@ def test_the_shipped_reader_refuses_a_redirect_off_the_dataset_s_hosts():
 
 def test_the_shipped_reader_refuses_an_off_host_url_before_any_request():
     """The host pin binds the initial URL too, not only redirects: a
-    reader pointed at another origin raises before any connection."""
+    reader pointed at another origin raises before any connection, and
+    the refusal echoes the URL without its userinfo."""
     reader = bench_fetch.UrlReader()
-    with pytest.raises(EvalFormatError, match="off the dataset's own hosts"):
-        reader.get("https://evil.example/x")
+    with pytest.raises(EvalFormatError, match="off the dataset's own hosts") as excinfo:
+        reader.get("https://user:secret-value@evil.example/x")
+    assert "secret-value" not in str(excinfo.value)
+    assert "https://evil.example/x" in str(excinfo.value)
 
 
 # --- the scorer ---
