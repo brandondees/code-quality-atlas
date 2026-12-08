@@ -5485,12 +5485,6 @@ def _uncovered_lens(lenses: Sequence[LensResult]) -> bool:
     )
 
 
-
-
-
-
-
-
 def _lens_gap(review: AgenticReview) -> str:
     """Why the lenses do not give complete coverage, or "" when they do.
     The one coverage rule: `coverage_complete`, the headline and the
