@@ -38,6 +38,7 @@ REVISION = "86705ac25e4da6d8fdf178ef12c07bf28de3f491"
 VERSIONS = ("v1", "v2")
 _DATA_FILE = "data/{version}/dataset.json"
 _KEEP_ALONGSIDE = ("LICENSE", "README.md")
+_REVISION_FILE = "REVISION"
 _ALLOWED_HOST_SUFFIXES = ("huggingface.co", "hf.co")
 
 
@@ -142,10 +143,38 @@ def fetch_dataset(
         name: _download(getter, resolve_url(version, name)) for name in _KEEP_ALONGSIDE
     }
     dest.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    for name, body in alongside.items():
-        (dest / name).write_bytes(body)
+    # The companions and the revision marker are written first, and the
+    # annotation last: the annotation file is the one the overwrite
+    # refusal keys on -- the published artifact -- so a failed companion
+    # write leaves nothing published for the refusal to lock, and the
+    # directory can simply be re-fetched. A failed write is a named
+    # error, and leaves nothing published: the annotation goes out
+    # last, after the companions and the marker.
+    try:
+        for name, body in alongside.items():
+            (dest / name).write_bytes(body)
+        (dest / _REVISION_FILE).write_text(f"{REVISION}\n", encoding="utf-8")
+        path.write_bytes(payload)
+    except OSError as exc:
+        raise EvalFormatError(
+            f"the {version} annotation file could not be written to {dest}: {exc}"
+        ) from exc
     return path
+
+
+def supplied_revision(rows_dir: Path) -> str:
+    """The revision the supplied rows were read at, for the report's
+    ``dataset_revision``. A fetched scratch directory carries its
+    fetch's pinned revision (the marker ``fetch_dataset`` writes beside
+    the files); any other rows directory is the checked-in fixture
+    slice, whose README carries the pin -- reported as that, never as a
+    fetched revision the directory cannot name."""
+    marker = rows_dir / _REVISION_FILE
+    if marker.is_file():
+        revision = marker.read_text(encoding="utf-8").strip()
+        if revision:
+            return revision
+    return "the checked-in fixture slice (atlas_reviewer/fixtures/aacr/README.md carries the pin)"
 
 
 def _data_name(version: str) -> str:

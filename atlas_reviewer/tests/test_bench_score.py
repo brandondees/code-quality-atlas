@@ -145,6 +145,11 @@ def test_fetch_dataset_writes_the_annotations_with_license_and_card(
     assert json.loads(path.read_text(encoding="utf-8")) == _ROWS
     assert (dest / "LICENSE").read_text(encoding="utf-8").startswith("Apache")
     assert (dest / "README.md").is_file()
+    # The fetch leaves its own pin beside the files: the report reads
+    # the revision of the rows that were actually supplied from it.
+    assert (dest / "REVISION").read_text(
+        encoding="utf-8"
+    ) == f"{bench_fetch.REVISION}\n"
 
 
 def test_a_fetched_scratch_directory_is_a_rows_directory_the_scorer_takes(
@@ -199,6 +204,55 @@ def test_a_fetched_scratch_directory_is_a_rows_directory_the_scorer_takes(
     (report,) = payload["benchmarks"]
     (result,) = report["results"]
     assert result["own_score"]["hits_on_correct"] == 1
+    # The report names the revision the supplied rows were read at: the
+    # fetched scratch directory carries its fetch's pin.
+    assert report["dataset_revision"] == bench_fetch.REVISION
+
+
+def test_eval_bench_names_the_checked_in_slice_when_the_rows_carry_no_pin(
+    tmp_path: Path,
+):
+    """Rows that are not a fetch's output -- the checked-in fixture
+    slice -- are reported as that, never as a fetched revision the
+    directory cannot name."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 7952,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "4936d01872b8719ede33f9a11dc8e898c33d39e4",
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+            "--version",
+            "v1",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    (report,) = payload["benchmarks"]
+    assert report["dataset_revision"].startswith("the checked-in fixture slice")
 
 
 def test_fetch_dataset_pins_the_revision_in_its_urls():
@@ -245,6 +299,31 @@ def test_a_failed_license_download_writes_nothing(tmp_path: Path):
     with pytest.raises(EvalFormatError, match="license read failed"):
         bench_fetch.fetch_dataset("v1", dest, FailingLicense(_fake_reader().bodies))
     assert not dest.exists() or not any(dest.iterdir())
+
+
+def test_a_failed_annotation_write_publishes_nothing(tmp_path: Path):
+    """The companions and the revision marker are written before the
+    annotation, and the annotation is the file the overwrite refusal
+    keys on: a write that fails on the annotation itself publishes
+    nothing -- no locked half-fetch -- and clearing the obstruction lets
+    a re-fetch succeed. Fails on the annotation-first order, which
+    publishes the annotation before the companions and then dies on it
+    anyway."""
+    dest = tmp_path / "scratch"
+    dest.mkdir()
+    # The annotation's own path is obstructed: a directory where the
+    # file would land.
+    (dest / "v1.json").mkdir()
+    with pytest.raises(EvalFormatError, match="could not be written"):
+        bench_fetch.fetch_dataset("v1", dest, _fake_reader())
+    assert not (dest / "v1.json").is_file()
+    # The companions went out before the annotation: the published
+    # artifact is the annotation, and it is not published.
+    assert (dest / "LICENSE").is_file()
+    # Clear the obstruction: the re-fetch succeeds whole.
+    (dest / "v1.json").rmdir()
+    path = bench_fetch.fetch_dataset("v1", dest, _fake_reader())
+    assert json.loads(path.read_text(encoding="utf-8")) == _ROWS
 
 
 def test_the_shipped_reader_reads_only_the_dataset_s_own_hosts():
