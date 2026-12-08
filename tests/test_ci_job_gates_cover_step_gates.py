@@ -75,10 +75,22 @@ def test_every_step_gate_is_reachable_from_its_job_gate():
     """The r1 Major's guard: a job-level gate that omits a trigger class one
     of its steps depends on skips the whole job exactly when that step's
     coverage is needed, and the aggregator's skipped-means-passing makes it
-    green -- so the shape itself must fail here, not in CI."""
+    green -- so the shape itself must fail here, not in CI.
+
+    One deliberate exemption: a job whose own `if` is exactly `always()` --
+    today only the `gate` aggregator -- runs on every outcome precisely so it
+    can report one, so the "the job skips and the step inside never runs"
+    premise never applies to it; its steps' own `if:`s are the only gates,
+    and any output those read is still checked for existence by
+    `test_every_referenced_output_is_defined` above. (The aggregator's new
+    pass-marker save steps read `already_passed` that way -- the restack-skip
+    in the `changes` job -- which is what forced this exemption to be written
+    down instead of left implicit.)"""
     ci = _load_ci()
     unreachable = []
     for job_name, job in ci["jobs"].items():
+        if (job.get("if", "") or "").strip() == "always()":
+            continue
         job_outputs = set(_OUTPUT_REF.findall(job.get("if", "") or ""))
         for index, step in enumerate(job.get("steps", []), start=1):
             step_if = step.get("if", "") or ""

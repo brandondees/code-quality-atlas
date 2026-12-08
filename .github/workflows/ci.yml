@@ -150,6 +150,13 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      # The restack-skip signal: true only when this run's own trigger class
+      # has a saved green marker for the exact tree this run checked out (the
+      # lookup step below decides it; `gate` writes the marker -- see there).
+      # False on the schedules and on workflow_dispatch, which never skip.
+      already_passed: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && steps.pass-marker.outputs.cache-hit == 'true' }}
+      # The tested tree hash, consumed by `gate` when it saves the marker.
+      tree: ${{ steps.tree.outputs.tree }}
       python: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.python == 'true' }}
       requirements: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1') || steps.filter.outputs.requirements == 'true' }}
       shell: ${{ steps.filter.outputs.shell == 'true' }}
@@ -163,6 +170,80 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      # The restack-skip marker -- why this job now also records the *tree* it
+      # checked out, and why the expensive jobs below can all skip together.
+      #
+      # When the bottom PR of a GitHub-native stack merges, GitHub
+      # auto-restacks the next PR up onto the new main: the branch's commits
+      # are rewritten under the merger's name (a brand-new head SHA --
+      # observed live on 2026-12-08, where #1073 was force-pushed at
+      # 17:30:19Z, the instant #1066 merged), `pull_request` synchronize
+      # fires, and this workflow re-runs its full ~11-minute matrix on a
+      # merge-ref tree that is byte-for-byte the tree the same PR's previous
+      # run already passed. A restack that lands cleanly changes no content,
+      # so the merge commit's tree hash is identical across the rewrite --
+      # and the git tree hash covers every tracked file's content and mode
+      # (and this workflow file is itself tracked content), so any change to
+      # what these jobs test, or how, is automatically a different tree and
+      # a normal run. Same tree is same code: the previous green on it is
+      # evidence enough for this one. The marker records that green (in
+      # `gate`, on a real success only) and the gated jobs consume it through
+      # their `if:`s -- the same job-level `if:` mechanism the path filters
+      # already use, so #339's skipped-means-passing semantics carry up to
+      # the `gate` aggregator unchanged.
+      #
+      # On pull_request, actions/checkout checks out the merge ref
+      # (`refs/pull/<n>/merge`) -- the tree the downstream jobs actually
+      # test -- so the hash is taken from HEAD there, not from the head SHA,
+      # which the restack just rewrote.
+      - name: Record the tested tree hash
+        id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      # The lookup: an exact-key cache probe for the marker this same trigger
+      # class wrote the last time this tree's gate went green. A hit sets
+      # `already_passed` above and short-circuits every expensive downstream
+      # job, leaving the run green in about a minute instead of ~11.
+      #
+      # Scoping, verified against GitHub's dependency-caching docs
+      # (docs.github.com, "Restrictions for accessing a cache", read
+      # 2026-12-08): a cache saved by a pull_request run is created for the
+      # merge ref (`refs/pull/.../merge`) and can be restored ONLY by re-runs
+      # of that same pull request -- not by the base branch, and not by any
+      # other PR targeting it. So a PR-side hit is always "this PR's own
+      # earlier run went green on this exact tree", which is precisely the
+      # restack shape; cross-PR marker reuse is structurally impossible. A
+      # push run on main can restore only default-branch-scope caches, i.e.
+      # only markers a prior main push saved; the `pr-`/`push-` key classes
+      # keep the two meanings apart regardless (a PR run looks up only `pr-`
+      # markers, so it never consumes a main-push green even where the trees
+      # coincide, and a main push can never consume a PR-shaped green -- the
+      # PR arm of `reviewer-tests` deselects the honest anchor eval-run that
+      # the push arm runs whole, so a PR marker must never green a push).
+      #
+      # The schedules and workflow_dispatch never consult this marker at all,
+      # by design: the daily liveness run and the weekly pip-audit exist
+      # precisely to catch environment drift on code that has NOT changed
+      # (#379) -- a marker would skip them into silence.
+      #
+      # Fail-open throughout, because this is an optimization, never a
+      # dependency: `continue-on-error` turns a cache-service error into a
+      # plain miss (verified against actions/cache's own restoreImpl -- the
+      # action calls core.setFailed on error, so without this a cache outage
+      # would fail the `changes` job and redden an otherwise-green tree);
+      # the save side's failures are warnings by construction; eviction
+      # (7 days of disuse, 10 GB per repository) just misses; and main
+      # moving between the marker and this run changes the tree and misses.
+      # And deliberately NO `restore-keys:`: a prefix or fuzzy match would
+      # let a *different* tree's marker green this one -- the one direction
+      # this mechanism must never be able to lean.
+      - name: Look up this tree's pass marker
+        id: pass-marker
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          lookup-only: true
+          key: ci-pass-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ steps.tree.outputs.tree }}
       # Four independent outputs, matched to the genuinely disjoint input
       # sets downstream (see the workflow header for why skipped jobs and
       # steps report success rather than silence). `python`/`requirements`
@@ -400,12 +481,19 @@ jobs:
     # the Python-prefixed steps (setup-python, pip install, everything
     # downstream of it) skip.
     needs: changes
+    # The leading `already_passed` arm is the restack-skip (see the `changes`
+    # job's marker block): when this tree's marker says a real run of this
+    # trigger class already went green on it, the whole job skips and the
+    # `gate` aggregator counts the skip as passing, as it already does for
+    # path-filter skips (#339). Parenthesized because `&&` binds tighter than
+    # `||` -- without them the marker arm would only guard the first filter.
     if: >-
-      needs.changes.outputs.python == 'true' ||
+      needs.changes.outputs.already_passed != 'true' &&
+      (needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.requirements == 'true' ||
       needs.changes.outputs.markdown == 'true' ||
       needs.changes.outputs.shell == 'true' ||
-      needs.changes.outputs.workflows == 'true'
+      needs.changes.outputs.workflows == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -856,7 +944,7 @@ jobs:
     # coverage runs, split into their own job so they stop queueing behind
     # the reviewer suite's job.
     needs: changes
-    if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
+    if: needs.changes.outputs.already_passed != 'true' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -943,11 +1031,15 @@ jobs:
     # `lint` job there are no step-level `if:`s to keep in sync with it,
     # the same shape the `liveness` job uses.
     needs: changes
+    # The leading `already_passed` arm is the restack-skip (see the `changes`
+    # job's marker block); on a push it can only fire from a push-class
+    # marker, which only a prior main push that ran this full shape wrote.
     if: >-
-      github.event_name == 'push' ||
+      needs.changes.outputs.already_passed != 'true' &&
+      (github.event_name == 'push' ||
       github.event_name == 'workflow_dispatch' ||
       needs.changes.outputs.reviewer == 'true' ||
-      needs.changes.outputs.requirements == 'true'
+      needs.changes.outputs.requirements == 'true')
     runs-on: ubuntu-latest
     # The bound has to cover the slowest shape the job can take -- the full
     # suite with the honest anchor eval-run, whose grounding pre-pass runs
@@ -1035,6 +1127,10 @@ jobs:
     #
     # Runs unconditionally: it is seconds of Python, and the `liveness`
     # job below reads its outputs even on a run where that job skips.
+    # Deliberately outside the restack-skip too (the `changes` job's marker
+    # block): it is deterministic computation from the checked-out tree,
+    # cheap enough not to be worth complicating `gate`'s result matrix over,
+    # and `gate` reads its result unconditionally.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -1087,10 +1183,11 @@ jobs:
     # the environment whenever the job runs, so unlike the other jobs there
     # are no step-level `if:`s to keep in sync with it.
     if: >-
-      github.event_name == 'push' ||
+      needs.changes.outputs.already_passed != 'true' &&
+      (github.event_name == 'push' ||
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
-      needs.changes.outputs.liveness == 'true'
+      needs.changes.outputs.liveness == 'true')
     runs-on: ubuntu-latest
     # 90 minutes bounded the old single job because five anchor suites ran
     # serially behind ~13 minutes of other steps, and two runs were killed
@@ -1180,10 +1277,11 @@ jobs:
     # event arm runs the job there, exactly as `liveness` does.
     needs: [changes]
     if: >-
-      github.event_name == 'push' ||
+      needs.changes.outputs.already_passed != 'true' &&
+      (github.event_name == 'push' ||
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
-      needs.changes.outputs.sweep_plan_pins == 'true'
+      needs.changes.outputs.sweep_plan_pins == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1230,5 +1328,34 @@ jobs:
         run: |
           echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} reviewer-tests=${{ needs.reviewer-tests.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
           exit 1
+      - name: Materialize the pass-marker file
+        # The restack-skip marker's write side (the read side is the
+        # `changes` job's lookup). Ordered after the fail-check step on
+        # purpose: a failed or cancelled needed job exits the job right
+        # there, so the marker can only ever be written by a run the gate
+        # has just accepted as green.
+        if: >-
+          (github.event_name == 'pull_request' || github.event_name == 'push') &&
+          needs.changes.outputs.already_passed != 'true'
+        run: echo "${{ needs.changes.outputs.tree }}" > "$RUNNER_TEMP/ci-pass-tree"
+      - name: Save the pass marker for this tree
+        # Gated the same way, plus one more condition: never on a
+        # skip-through. A run whose jobs were skipped via `already_passed`
+        # has proven nothing new -- the marker for this tree already exists
+        # -- so only a run whose gated jobs actually ran and passed may
+        # write it; that is what keeps the marker meaning exactly "a real
+        # run of this trigger class went green on this exact tree". The
+        # schedules and workflow_dispatch never save either, mirroring the
+        # lookup's own restriction (the schedules are the drift-catchers,
+        # #379). The key is event-class-prefixed for the same reason the
+        # lookup's is, and a save failure is a warning in the action itself,
+        # never a failed job -- an outage costs at most a future miss.
+        if: >-
+          (github.event_name == 'pull_request' || github.event_name == 'push') &&
+          needs.changes.outputs.already_passed != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ci-pass-${{ github.event_name == 'pull_request' && 'pr' || 'push' }}-${{ needs.changes.outputs.tree }}
+          path: ${{ runner.temp }}/ci-pass-tree
       - name: Report the gate green
         run: echo "gate green -- every needed job passed or was (deliberately) skipped"
