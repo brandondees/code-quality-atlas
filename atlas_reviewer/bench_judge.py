@@ -237,7 +237,8 @@ def vendor_metric(
     findings, computed with the vendor's own procedure and denominators.
 
     The labels are not consulted here -- the vendor's procedure grades
-    semantic coverage, and its reference side is every in-scope row.
+    semantic coverage, and its reference side is every row of the sample
+    (the scope skips are our own score's accounting, not the vendor's).
     Our own span-graded score is where the labels act; the report
     carries the two numbers side by side. A generated finding's note is
     its quoted evidence (the run file's own text), and its lines the
@@ -248,7 +249,12 @@ def vendor_metric(
     whatever its path -- including the comments that match nothing,
     exactly as the vendor's metrics doc defines it; the reference side
     counts the comments with non-empty cleaned text grouped by path,
-    which is what the judge can match. A rate with no denominator is
+    which is what the judge can match -- deliberately narrower than the
+    generated side's raw count, because a reference the judge cannot
+    match is excluded from the matching and from its denominator alike,
+    keeping recall reachable; recorded here so the difference from a
+    raw-count reading of the reference side is a decision, not an
+    oversight. A rate with no denominator is
     0.0, not a None: the vendor reports zero, and a None would read as
     an absence in a JSON report."""
     references: dict[str, list[tuple[int, str, str]]] = {}

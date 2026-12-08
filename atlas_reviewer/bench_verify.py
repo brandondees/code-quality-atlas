@@ -40,7 +40,6 @@ decision.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -64,8 +63,10 @@ from atlas_reviewer.ports import ModelProvider, Prompt
 from atlas_reviewer.quotes import (
     QuoteCheck,
     SourceText,
+    Unverified,
     Verified,
     check_quote,
+    sides_of,
 )
 from atlas_reviewer.synthesis import (
     DROP_PROPOSAL_PREFIX,
@@ -87,32 +88,6 @@ that renders it: a wording change there moves this classifier with it."""
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 
-class ScriptedVerifyModel:
-    """The offline verify call: drops exactly the ids its script names,
-    whatever the merge turn asks -- the same shape the review's own
-    scripted models keep. The probe's offline mode and the tests both
-    drive it; no network, no key."""
-
-    name = "scripted-verify"
-
-    def __init__(self, drops: Mapping[str, str]) -> None:
-        self.drops = dict(drops)
-        self.prompts: list[Prompt] = []
-
-    def complete(self, prompt: Prompt) -> str:
-        self.prompts.append(prompt)
-        dispositions = [
-            {"id": row_id, "action": "drop", "reason": reason}
-            for row_id, reason in self.drops.items()
-        ]
-        return json.dumps({"dispositions": dispositions})
-
-    def usage_lines(self) -> tuple[str, ...]:
-        return (
-            f"scripted verify: {len(self.prompts)} prompt(s) seen, no model calls, $0.00",
-        )
-
-
 @dataclass(frozen=True)
 class RowOutcome:
     """One golden row through the verify step, with everything the
@@ -124,6 +99,11 @@ class RowOutcome:
     verified: bool
     quote_source: str
     kept: bool
+    # Whether the row's span grounded at all: a grounded row's refusal
+    # is the quote check's own reason; an ungrounded one's is the
+    # caller's.
+    grounded: bool = False
+    check_reason: str = ""
     drop_reason: str = ""
 
     @property
@@ -143,10 +123,14 @@ def verify_rows(
     sources: SourceText,
     model: ModelProvider,
     nonce: str,
-    diff: str = "",
+    diff: str,
 ) -> dict[str, Any]:
     """The rows through the quote check and the verify call, scored
     against the labels.
+
+    ``diff`` is required: the left side's grounding reads the diff's
+    old-side line numbers, and a silently empty diff would read as
+    every left-side golden ungrounded.
 
     Rows the quote check cannot grade -- outside the Python slice, no
     line span -- are skipped here with their reason. A left-side span is
@@ -155,10 +139,13 @@ def verify_rows(
     grounds on the head's. A golden whose span grounds on nothing -- a
     path the head tree does not carry, a span that runs past the file,
     removed lines the diff does not hold -- is unverified with that
-    named, and never reaches the verify call. The merge call's reply is
-    the model's own; a reply the controller refuses fails closed --
-    nothing is filtered further, the report names the refusal, and the
-    survivors are the findings the quote check verified."""
+    named, and never reaches the verify call. A grounded span the quote
+    check itself refuses -- a span whose lines quote to nothing, such as
+    an empty line -- is unverified with the check's own reason. The
+    merge call's reply is the model's own; a reply the controller
+    refuses fails closed -- nothing is filtered further, the report
+    names the refusal, and the survivors are the findings the quote
+    check verified."""
     old_lines = old_lines_from_diff(diff)
     in_scope = [row for row in rows if verify_skip_reason(row) is None]
     skipped = [
@@ -205,6 +192,8 @@ def verify_rows(
                     else ("not grounded" if check is None else "not verified")
                 ),
                 kept=False,
+                grounded=check is not None,
+                check_reason=(check.reason if isinstance(check, Unverified) else ""),
             )
         )
     kept, drop_reasons, refusal, called, not_run = _verify(minted, event, model, nonce)
@@ -214,6 +203,8 @@ def verify_rows(
             verified=outcome.verified,
             quote_source=outcome.quote_source,
             kept=_kept(outcome, kept),
+            grounded=outcome.grounded,
+            check_reason=outcome.check_reason,
             drop_reason=_drop_reason(outcome, kept, drop_reasons),
         )
         for outcome in outcomes
@@ -252,29 +243,15 @@ def old_lines_from_diff(diff: str) -> dict[str, dict[int, str]]:
     """Each path's removed lines by their old-file line number, from the
     diff's hunk headers: the left side's grounding. A renamed file is
     keyed under both sides of the rename, the way the quote check keys
-    its removed runs."""
+    its removed runs (`quotes.sides_of`)."""
     old: dict[str, dict[int, str]] = {}
     for section in split_files(diff):
-        sides = _sides(section.path, section.text)
+        sides = sides_of(section.path, section.text)
         numbered = _numbered_removed(section.text)
         for side in sides:
             merged = old.setdefault(side, {})
             merged.update(numbered)
     return old
-
-
-def _sides(path: str, text: str) -> tuple[str, ...]:
-    header = text.split("\n@@ ", 1)[0].split("\n")
-    old = next(
-        (
-            line.removeprefix(prefix)
-            for line in header
-            for prefix in ("rename from ", "--- a/")
-            if line.startswith(prefix)
-        ),
-        None,
-    )
-    return (path,) if old is None or old == path else (path, old)
 
 
 def _numbered_removed(text: str) -> dict[int, str]:
@@ -313,6 +290,12 @@ def _drop_reason(
     outcome: RowOutcome, kept: set[str], drop_reasons: Mapping[str, str]
 ) -> str:
     if not outcome.verified:
+        # Two different refusals hide under not-verified: a span the
+        # tree cannot ground (the caller's own text names it), and a
+        # grounded span the quote check itself refused -- whose reason
+        # is the check's, never the ungrounded one.
+        if outcome.grounded:
+            return outcome.check_reason
         return _ungrounded_reason(outcome.row)
     if outcome.row.row_id not in kept:
         return drop_reasons.get(outcome.row.row_id, "")
@@ -322,7 +305,7 @@ def _drop_reason(
 def _ungrounded_reason(row: BenchRow) -> str:
     if row.side == RIGHT:
         return "the golden's span is not in the head tree, or runs past it"
-    return "the golden's span is not among the diff's removed lines"
+    return "the golden's span is not wholly among the diff's removed lines"
 
 
 def _golden_finding(row: BenchRow, evidence: str) -> Finding:

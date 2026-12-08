@@ -75,6 +75,7 @@ def test_a_correct_golden_that_quotes_the_code_is_kept():
         _sources(),
         ScriptedMerge(),
         _NONCE,
+        diff="",
     )
     assert report["outcomes"]["kept_correct"] == 1
     assert report["filter_precision"] == 1.0
@@ -88,7 +89,12 @@ def test_a_correct_golden_that_quotes_the_code_is_kept():
 def test_an_incorrect_golden_the_verify_call_drops_is_caught():
     row = _row(note="    return flag", from_line=5, to_line=5, label=0)
     report = bench_verify.verify_rows(
-        [row], _EVENT, _sources(), ScriptedMerge(drops=(row.row_id,)), _NONCE
+        [row],
+        _EVENT,
+        _sources(),
+        ScriptedMerge(drops=(row.row_id,)),
+        _NONCE,
+        diff="",
     )
     assert report["outcomes"]["dropped_incorrect"] == 1
     # Nothing was kept, so there is no precision to read rather than a
@@ -108,6 +114,7 @@ def test_a_prose_golden_is_grounded_on_its_span_not_its_prose():
         _sources(),
         ScriptedMerge(),
         _NONCE,
+        diff="",
     )
     assert report["outcomes"]["kept_correct"] == 1
     (row,) = report["rows"]
@@ -122,12 +129,33 @@ def test_a_golden_whose_span_is_absent_is_unverified_with_the_reason():
         _sources(),
         ScriptedMerge(),
         _NONCE,
+        diff="",
     )
     assert report["outcomes"]["dropped_correct"] == 1
     (row,) = report["rows"]
     assert row["verified"] is False
     assert row["quote_source"] == "not grounded"
     assert "not in the head tree" in row["drop_reason"]
+
+
+def test_a_grounded_span_the_quote_check_refuses_carries_the_check_s_reason():
+    """The fixture's line 3 is an empty line: the span grounds (the line
+    is there), the quote check runs and refuses it -- the evidence
+    quotes nothing -- and the row's reason is that refusal, not the
+    ungrounded text a not-verified row would otherwise carry."""
+    report = bench_verify.verify_rows(
+        [_row(note="this comment quotes nothing at all", from_line=3, to_line=3)],
+        _EVENT,
+        _sources(),
+        ScriptedMerge(),
+        _NONCE,
+        diff="",
+    )
+    assert report["outcomes"]["dropped_correct"] == 1
+    (row,) = report["rows"]
+    assert row["verified"] is False
+    assert row["quote_source"] == "not verified"
+    assert row["drop_reason"] == "the evidence quotes nothing"
 
 
 def test_a_refused_verify_reply_keeps_every_verified_finding():
@@ -137,6 +165,7 @@ def test_a_refused_verify_reply_keeps_every_verified_finding():
         _sources(),
         ScriptedMerge(reply="not a merge reply at all"),
         _NONCE,
+        diff="",
     )
     assert report["verify_call_applied"] is False
     assert report["refusal"] != ""
@@ -153,6 +182,7 @@ def test_skipped_rows_are_named_with_their_reasons():
         _sources(),
         ScriptedMerge(),
         _NONCE,
+        diff="",
     )
     assert report["rows_scored"] == 0
     reasons = {row["reason"] for row in report["rows_skipped"]}
@@ -169,6 +199,7 @@ def test_the_merge_turn_carries_the_findings_and_not_the_labels():
         _sources(),
         model,
         _NONCE,
+        diff="",
     )
     (prompt,) = model.prompts
     assert prompt.startswith(MERGE_TARGET_PREFIX)
@@ -185,6 +216,7 @@ def test_verify_never_calls_the_model_when_nothing_verified():
         _sources(),
         model,
         _NONCE,
+        diff="",
     )
     assert model.prompts == []
     assert report["outcomes"]["dropped_correct"] == 1
@@ -201,6 +233,7 @@ def test_a_span_that_runs_past_the_file_is_not_verified():
         _sources(),
         ScriptedMerge(),
         _NONCE,
+        diff="",
     )
     assert report["outcomes"]["dropped_correct"] == 1
 
@@ -252,7 +285,7 @@ def test_a_left_side_span_absent_from_the_diff_is_not_grounded():
     assert report["outcomes"]["dropped_correct"] == 1
     (row,) = report["rows"]
     assert row["quote_source"] == "not grounded"
-    assert "not among the diff's removed lines" in row["drop_reason"]
+    assert "not wholly among the diff's removed lines" in row["drop_reason"]
 
 
 def test_a_cluster_reply_merges_goldens_with_the_merge_named():
@@ -271,7 +304,12 @@ def test_a_cluster_reply_merges_goldens_with_the_merge_named():
         )
     )
     report = bench_verify.verify_rows(
-        [first, second], _EVENT, _sources(), model, _NONCE
+        [first, second],
+        _EVENT,
+        _sources(),
+        model,
+        _NONCE,
+        diff="",
     )
     assert report["outcomes"]["kept_correct"] == 1
     assert report["outcomes"]["dropped_correct"] == 1
@@ -290,7 +328,12 @@ def test_contract_error_in_the_reply_fails_closed():
         )
     )
     report = bench_verify.verify_rows(
-        [_row(note="    return flag")], _EVENT, _sources(), model, _NONCE
+        [_row(note="    return flag")],
+        _EVENT,
+        _sources(),
+        model,
+        _NONCE,
+        diff="",
     )
     assert report["verify_call_applied"] is False
     assert report["outcomes"]["kept_correct"] == 1
