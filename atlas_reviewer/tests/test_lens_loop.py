@@ -5325,3 +5325,79 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
     assert review_spans
     attributes = dict(review_spans[0].attributes or {})
     assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]
+
+
+def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
+    """The gate reads the review's whole diff, not the attempt's own
+    changed set: a continuation round's `changed` is the lens's assigned
+    subset -- here narrowed to non-workflow files -- and a narrowed scope
+    must not reopen a gate the review's own diff holds shut. Verified to
+    fail when the gate reads the job's `changed` again."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    workflow_diff = DIFF + (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,3 @@\n"
+        " name: ci\n"
+        "+jobs:\n"
+    )
+    # The continuation's narrowed assigned subset: no workflow file in it.
+    the_job = replace(job(), changed=frozenset({"calc.py"}), diff=workflow_diff)
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [
+        ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
+    ]  # fmt: skip
+    assert "in CI:" not in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]

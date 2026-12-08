@@ -214,11 +214,18 @@ class GroundingCommand:
     # command, which backs nothing.
     ci_job: str = ""
     # The step or job this command sits in swallows its failure -- a
-    # `continue-on-error`, a run line ending in `|| true` or `|| :`, an
-    # explicit `set +e` wrapper -- so the job's green conclusion is not
-    # this command's exit: the command is never CI-backed and reruns in
-    # the runner, where its own exit is the evidence.
+    # `continue-on-error`, any `||` or `;` continuation after the check
+    # in the step's own line, a pipeline without pipefail, an explicit
+    # errexit-off -- so the job's green conclusion is not this command's
+    # exit: the command is never CI-backed and reruns in the runner,
+    # where its own exit is the evidence.
     failure_swallowed: bool = False
+    # The step can be skipped at run time -- a step-level `if:` condition
+    # (whatever it reads), or a `shell:` override whose failure semantics
+    # the parse cannot know -- so the job's green conclusion says nothing
+    # about whether this command ran at all: the command is never
+    # CI-backed and reruns in the runner.
+    step_skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -349,10 +356,11 @@ def ci_backed_results(
     is backed -- its result is the CI run's (a clean run, `via` naming
     the job), and no in-sprite run is spent on it -- and every other
     command (no job found, a red, skipped, cancelled or still-running
-    one, or one whose step or job swallows its failure, where the job's
-    green conclusion is not the command's exit) is returned for the pass
-    to execute, the fallback the block and
-    the trace name. A red job backs nothing because a job's conclusion
+    one, or one whose step or job swallows its failure or can skip the
+    step outright -- a step-level `if:`, a `shell:` override -- where the
+    job's green conclusion is not the command's own exit or does not
+    prove it ran) is returned for the pass to execute, the fallback the
+    block and the trace name. A red job backs nothing because a job's conclusion
     is not a per-command exit: the pass runs the command itself, under
     its own bounded clock, so the hit's tail is the command's own."""
     backed: dict[GroundingCommand, GroundingResult] = {}
@@ -360,7 +368,9 @@ def ci_backed_results(
     for command in commands:
         conclusion = (
             backing.get((command.workflow, command.ci_job))
-            if command.ci_job and not command.failure_swallowed
+            if command.ci_job
+            and not command.failure_swallowed
+            and not command.step_skipped
             else None
         )
         if conclusion is Conclusion.SUCCESS:
@@ -555,16 +565,37 @@ def _workflow_commands(
             step_swallows = job_swallows or _swallows_failure(
                 step.get("continue-on-error")
             )
+            # A step-level `if:` can skip the step -- the job ends green
+            # over a command that never ran at the head -- so its commands
+            # are no evidence, whatever the condition reads. A job-level
+            # `if:` needs no rule: a skipped job concludes `skipped`,
+            # which backs nothing.
+            step_skipped = "if" in step
+            # The shell decides whether a pipeline's exit is the check's:
+            # GitHub's `shell: bash` sets pipefail, the default shell does
+            # not, an explicit `set -o pipefail` in the run text does, and
+            # any other override's semantics the parse cannot know -- the
+            # fail-closed reading marks it.
+            shell = step.get("shell")
+            run_text = step["run"]
+            pipefail = shell == "bash" or _sets_pipefail(run_text)
+            shell_marked = shell is not None and shell != "bash"
             prefix = _step_prefix(step)
-            for line in _joined_lines(step["run"]):
-                segments = _SEGMENT_SPLIT.split(line)
+            for line in _joined_lines(run_text):
+                chain = _CHAIN_SPLIT.split(line)
+                segments = chain[0::2]
+                separators = chain[1::2]
                 classified = next(
-                    (found for segment in segments if (found := _classify(segment))),
+                    (
+                        (index, found)
+                        for index, segment in enumerate(segments)
+                        if (found := _classify(segment))
+                    ),
                     None,
                 )
                 if classified is None:
                     continue
-                family, tool = classified
+                classified_index, (family, tool) = classified
                 provisions = any(
                     _provisions(segment) for segment in segments if segment.split()
                 )
@@ -581,6 +612,22 @@ def _workflow_commands(
                 # run-line-only check ran as a live command and reported
                 # as a real exit 1.
                 unreproducible = provisions or "${{" in prefix + line
+                # The construct rule, not a literal list: a `||` after the
+                # classified segment runs whatever arm the check's failure
+                # would take, a `;`-chained later segment makes the step's
+                # exit that segment's, and a pipeline's exit is its last
+                # command's unless pipefail is on -- each leaves the job's
+                # green conclusion saying nothing about this command's own
+                # exit.
+                later = separators[classified_index:]
+                chained = any(separator in ("||", ";") for separator in later)
+                piped = any(separator == "|" for separator in separators)
+                failure_swallowed = (
+                    step_swallows
+                    or chained
+                    or (piped and not pipefail)
+                    or _disables_errexit(run_text)
+                )
                 commands.append(
                     GroundingCommand(
                         family,
@@ -589,11 +636,8 @@ def _workflow_commands(
                         path,
                         unreproducible=unreproducible,
                         ci_job=ci_job,
-                        failure_swallowed=(
-                            step_swallows
-                            or _trailing_swallow(line)
-                            or _disables_errexit(step["run"])
-                        ),
+                        failure_swallowed=failure_swallowed,
+                        step_skipped=step_skipped or shell_marked,
                     )
                 )
     return commands
@@ -614,22 +658,29 @@ def _swallows_failure(value: object) -> bool:
     return True
 
 
-def _trailing_swallow(line: str) -> bool:
-    """Whether a run line ends in a swallow -- `|| true` or `|| :` -- so
-    the line's own exit can never be red and the job's green conclusion
-    says nothing about the command's."""
-    stripped = line.strip()
-    return stripped.endswith(("|| true", "|| :"))
-
-
 def _disables_errexit(run_text: str) -> bool:
     """Whether the step's run text turns the shell's errexit off -- a
-    `set +e` segment, bare or chained -- so any failure inside the step
-    still ends the step green. The step's commands rerun in the runner,
-    where each command's own exit is read directly."""
+    `set +e` or `set +o errexit` segment, bare or chained -- so any
+    failure inside the step still ends the step green. The step's
+    commands rerun in the runner, where each command's own exit is read
+    directly."""
     for line in run_text.split("\n"):
-        for segment in _SEGMENT_SPLIT.split(line):
-            if segment.strip().rstrip(";").strip() == "set +e":
+        for segment in _CHAIN_SPLIT.split(line):
+            if segment and segment.strip().rstrip(";").strip() in (
+                "set +e",
+                "set +o errexit",
+            ):
+                return True
+    return False
+
+
+def _sets_pipefail(run_text: str) -> bool:
+    """Whether the step's run text turns pipefail on -- a `set -o
+    pipefail` segment -- so a pipeline's exit is its first failing
+    command's and the job's green conclusion speaks for the check."""
+    for line in run_text.split("\n"):
+        for segment in _CHAIN_SPLIT.split(line):
+            if segment and segment.strip().rstrip(";").strip() == "set -o pipefail":
                 return True
     return False
 
@@ -658,6 +709,11 @@ def _step_prefix(step: Mapping[str, object]) -> str:
 
 
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||;")
+# The chain split keeps the operators: the swallow rule reads the
+# operators AFTER the classified segment (`||` and `;` mask the check's
+# own exit) and the pipelines (`|`, whose exit is the last command's
+# without pipefail).
+_CHAIN_SPLIT = re.compile(r"(\|\||&&|;|\|)")
 
 # The heads whose segment installs, fetches or escalates: a chain mixing
 # one of these with a check is a sequence the sandbox cannot reproduce

@@ -1664,7 +1664,9 @@ def test_a_mixed_selections_non_owner_block_carries_no_degenerate_sentence():
 
 # ------------------------------------------------------------- CI-backed runs
 
+from collections.abc import Sequence
 from datetime import datetime
+from pathlib import Path
 
 from atlas_reviewer.domain import (
     Conclusion,
@@ -2019,3 +2021,178 @@ def test_the_coverage_line_says_the_job_passed_for_a_backed_command():
         "(ran over the tree; in CI: ci / test)" in joined
     )
     assert "exit 0" not in joined
+
+
+IF_WORKFLOW = {
+    ".github/workflows/ci.yml": (
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  gated:\n"
+        b"    steps:\n"
+        b"      - if: github.event_name == 'push'\n"
+        b"        run: python3 -m pytest tests_if/ -q\n"
+        b'      - if: "true"\n'
+        b"        run: python3 -m pytest tests_if2/ -q\n"
+    ),
+}
+
+CONSTRUCT_WORKFLOW = {
+    ".github/workflows/ci.yml": (
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  shapes:\n"
+        b"    steps:\n"
+        b"      - run: python3 -m pytest tests_plain/ -q\n"
+        b"      - run: python3 -m pytest tests_a/ -q||true\n"
+        b'      - run: "python3 -m pytest tests_b/ -q ||:"\n'
+        b"      - run: python3 -m pytest tests_c/ -q || exit 0\n"
+        b"      - run: python3 -m pytest tests_d/ -q || echo x\n"
+        b"      - run: python3 -m pytest tests_e/ -q; true\n"
+        b"      - run: python3 -m pytest tests_f/ -q || true\n"
+        b"      - run: |\n"
+        b"          set +o errexit\n"
+        b"          python3 -m pytest tests_g/ -q\n"
+    ),
+}
+
+PIPELINE_WORKFLOW = {
+    ".github/workflows/ci.yml": (
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  tee-default-shell:\n"
+        b"    steps:\n"
+        b"      - run: python3 -m pytest tests_tee/ -q | tee out.txt\n"
+        b"  tee-bash-shell:\n"
+        b"    steps:\n"
+        b"      - shell: bash\n"
+        b"        run: python3 -m pytest tests_teebash/ -q | tee out.txt\n"
+        b"  sh-override:\n"
+        b"    steps:\n"
+        b"      - shell: sh\n"
+        b"        run: python3 -m pytest tests_sh/ -q\n"
+        b"  pipefail-explicit:\n"
+        b"    steps:\n"
+        b"      - run: |\n"
+        b"          set -o pipefail\n"
+        b"          python3 -m pytest tests_pf/ -q | tee out.txt\n"
+    ),
+}
+
+
+def _swallow_shapes(plan_commands: Sequence[GroundingCommand]) -> dict[str, bool]:
+    return {
+        command.command: (command.failure_swallowed or command.step_skipped)
+        for command in plan_commands
+    }
+
+
+def test_a_step_level_if_condition_is_not_backable():
+    """A step-level `if:` can skip the step -- the job ends green over a
+    command that never ran at the head -- so its commands are no
+    evidence, whatever the condition reads, and they rerun in the
+    runner. A job-level `if:` needs no rule: a skipped job concludes
+    `skipped`, which backs nothing."""
+    from atlas_reviewer.grounding import ci_backed_results
+
+    plan = grounding_plan(IF_WORKFLOW)
+    shapes = _swallow_shapes(plan.commands)
+    assert all(shapes.values()), shapes
+
+    backing = {(".github/workflows/ci.yml", "ci / gated"): Conclusion.SUCCESS}
+    backed, remaining = ci_backed_results(plan.commands, backing)
+    assert not backed and len(remaining) == len(plan.commands)
+
+
+def test_a_continuation_construct_swallows_whatever_follows_it():
+    """The swallow rule is the construct, not two literals: any `||`
+    after the classified segment -- whatever runs on that arm, `true`,
+    `:`, `exit 0`, `echo x`, a trailing comment -- and any later segment
+    in a `;` chain -- the step's exit is the later segment's -- mark the
+    command, as does the errexit family (`set +e`, `set +o errexit`)
+    anywhere. A plain step's command stays backable."""
+    from atlas_reviewer.grounding import ci_backed_results
+
+    plan = grounding_plan(CONSTRUCT_WORKFLOW)
+    shapes = _swallow_shapes(plan.commands)
+    assert shapes["python3 -m pytest tests_plain/ -q"] is False
+    for swallowed in (
+        "python3 -m pytest tests_a/ -q||true",
+        "python3 -m pytest tests_b/ -q ||:",
+        "python3 -m pytest tests_c/ -q || exit 0",
+        "python3 -m pytest tests_d/ -q || echo x",
+        "python3 -m pytest tests_e/ -q; true",
+        "python3 -m pytest tests_f/ -q || true",
+        "python3 -m pytest tests_g/ -q",
+    ):
+        assert shapes[swallowed] is True, swallowed
+
+    backing = {(".github/workflows/ci.yml", "ci / shapes"): Conclusion.SUCCESS}
+    backed, _remaining = ci_backed_results(plan.commands, backing)
+    assert [command.command for command in backed] == [
+        "python3 -m pytest tests_plain/ -q"
+    ]
+
+
+def test_pipelines_and_shell_overrides_read_by_their_own_semantics():
+    """A pipeline's exit is its last command's unless pipefail is on:
+    GitHub's `shell: bash` sets it, the default shell does not, and an
+    explicit `set -o pipefail` in the run text does -- so `| tee` marks
+    the command under the default shell and under an unknown override
+    (`shell: sh` marks the step's commands outright, its semantics the
+    parse cannot know), while the same pipeline under `shell: bash` or
+    under an explicit pipefail stays backable."""
+    plan = grounding_plan(PIPELINE_WORKFLOW)
+    shapes = _swallow_shapes(plan.commands)
+    assert shapes["python3 -m pytest tests_tee/ -q | tee out.txt"] is True
+    assert shapes["python3 -m pytest tests_teebash/ -q | tee out.txt"] is False
+    assert shapes["python3 -m pytest tests_sh/ -q"] is True
+    assert shapes["python3 -m pytest tests_pf/ -q | tee out.txt"] is False
+
+
+def test_an_unevaluable_continue_on_error_reads_as_swallowing():
+    """A `continue-on-error` the parse cannot evaluate -- an expression
+    the runner would fill in -- reads as swallowing, the fail-closed
+    reading of a value whose runtime answer is unknown here."""
+    plan = grounding_plan(
+        {
+            ".github/workflows/ci.yml": (
+                b"name: ci\n"
+                b"jobs:\n"
+                b"  gated:\n"
+                b"    steps:\n"
+                b"      - continue-on-error: ${{ github.event_name == 'push' }}\n"
+                b"        run: python3 -m pytest tests_expr/ -q\n"
+            )
+        }
+    )
+    (command,) = plan.commands
+    assert command.failure_swallowed is True
+
+
+def test_the_repo_s_own_ci_yml_s_gated_commands_are_not_backable():
+    """The shape that motivated the rule, on the file that has it: this
+    repo's own ci.yml gates its ruff, format, mypy and pytest steps on
+    the paths filter and its pytest steps on the event, so every command
+    the parse lifts from it must be marked not CI-backable -- a green job
+    there never proved any of them ran at the head."""
+    repo = Path(__file__).resolve().parents[2]
+    data = (repo / ".github/workflows/ci.yml").read_bytes()
+    plan = grounding_plan({".github/workflows/ci.yml": data})
+    shapes = _swallow_shapes(plan.commands)
+    assert shapes, "the repo's own ci.yml must parse to commands"
+    for command in (
+        "ruff check .",
+        "ruff format --check .",
+        "mypy",
+        "python -m pytest tests/ -q --cov=tooling",
+    ):
+        assert shapes.get(command) is True, (command, shapes)
+    for command, marked in shapes.items():
+        if "atlas_reviewer/tests -q --cov=atlas_reviewer" in command:
+            assert marked, command
+    # The file's one unconditional step -- the anchors suite -- stays
+    # backable: a plain step's green job is its command's own evidence.
+    assert (
+        shapes["python -m pytest atlas_reviewer/liveness/test_sweep_plan_anchors.py -q"]
+        is False
+    )
