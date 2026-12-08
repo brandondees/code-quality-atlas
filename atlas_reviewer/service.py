@@ -2055,7 +2055,7 @@ class Worker:
 
     def _lens_summary_events(self, job: Job, report: ReviewReport) -> None:
         """One `lens summary` line per selected lens of a finished review
-        (D1101): the draft status line's per-lens record, logged before
+        (D1105): the draft status line's per-lens record, logged before
         the run directory goes, so what each lens did -- its turns, its
         nudges, the limit that stopped it, what was masked -- outlives
         the job whether or not a trace was exported."""

@@ -400,7 +400,7 @@ Setting the policy to `cancel` restores the
 blanket supersede. The decision and the review costs are telemetry
 events in `/data/service.jsonl` (`head change`, `review cost`,
 `follow-up queued`). A finished review also writes one
-`lens summary` event per selected lens (D1101): its state, attempts,
+`lens summary` event per selected lens (D1105): its state, attempts,
 turns, tool calls, nudges, causes, the limit that stopped it and its
 masking record, tagged with the pull request, the head and the trace
 id. The run directory is removed when a job ends, so these lines are

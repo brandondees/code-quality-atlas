@@ -456,7 +456,7 @@ class ReviewReport:
     the run up by, in place of the failure text it must not carry."""
     lens_summaries: tuple[Mapping[str, str | int], ...] = ()
     """One record per selected lens, from the draft status line's
-    `lens_summary` (D1101): the state, the attempt, turn and tool-call
+    `lens_summary` (D1105): the state, the attempt, turn and tool-call
     counts, the nudge and cause labels, the limit that stopped it and the
     masking record. The service logs each as a `lens summary` line, so a
     finished review keeps its per-lens record after its run directory is
@@ -896,7 +896,7 @@ _LENS_SUMMARY_CHARS = 400
 def _lens_summaries(
     status: Mapping[str, object],
 ) -> tuple[Mapping[str, str | int], ...]:
-    """The status line's per-lens records (D1101), each key kept only when
+    """The status line's per-lens records (D1105), each key kept only when
     it is one the coordinator writes and holds the type it promises, and
     each text value cut to a fixed length. A record with no lens name is
     dropped, and anything that is not a list of objects yields nothing."""

@@ -3131,7 +3131,7 @@ def test_a_progress_record_lets_a_late_code_push_keep_the_review(tmp_path):
 
 
 def test_a_finished_review_logs_one_summary_line_per_lens(tmp_path):
-    """Each lens's record is logged when the review settles (D1101), with
+    """Each lens's record is logged when the review settles (D1105), with
     the pull request's own fields and the trace id, so the per-lens detail
     outlives the run directory."""
     board = Board(tmp_path / "queue.json")

@@ -3367,7 +3367,7 @@ D41 records the 2026-11-12 probe that did.
     written. `limit_stop` is the first limit that stopped a lens -- a
     lens's own run, or its latest re-assessment's refused reservation or
     spent-out call cap (round-1 review of #731, N4) -- or null. Paths
-    stay out of the line. `lens_summary` (D1101) is one record per
+    stay out of the line. `lens_summary` (D1105) is one record per
     selected lens: `lens`, `index`, `state`, `attempts`, and, for a lens
     with a recorded attempt, `attestation`, `turns`, `tool_calls`,
     `findings`, `dropped`, `unread_files`, `causes` and `nudges` (each a

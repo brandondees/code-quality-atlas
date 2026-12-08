@@ -2164,7 +2164,7 @@ def test_the_status_line_is_the_drafts_first_line_and_only_controller_values():
 
 
 def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
-    """The status line's per-lens record (D1101) is what the ledger holds
+    """The status line's per-lens record (D1105) is what the ledger holds
     as counts and controller labels: the stopped lens names its causes,
     nudges, limit and masking record, and neither its detail nor a NOT RUN
     lens's reason is carried."""

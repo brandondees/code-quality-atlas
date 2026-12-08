@@ -875,7 +875,7 @@ def test_the_report_carries_the_drafts_trace_id():
 
 
 def test_the_report_carries_the_drafts_lens_summaries():
-    """The status line's per-lens records reach the report (D1101), so the
+    """The status line's per-lens records reach the report (D1105), so the
     service can log what each lens did after the run directory is gone."""
     outcome = AttemptOutcome(
         Attestation.NOT_DELIVERED,
