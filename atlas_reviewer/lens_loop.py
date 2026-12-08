@@ -2898,14 +2898,13 @@ def run_attempt(
             # barrier (speed item 4): the writer's claim lands when this
             # call resolves, and the waiters' identical prefix reads its
             # cache. Only the first call claims.
-            with _cache_write_claim(
-                prefix, shared_cache_write, clock, wait_until, first_call
-            ):  # fmt: skip
-                placed = _place_call(
-                    request, model, spend, p, clock,
-                    wait_until, retried_request,
-                    lens_deadline, review_deadline, job, attempt,
-                )  # fmt: skip
+            placed = _place_behind_barrier(
+                request, model, spend, p, clock,
+                wait_until, retried_request,
+                lens_deadline, review_deadline, job, attempt,
+                prefix, shared_cache_write, first_call,
+                limits, review_started, attempt_start,
+            )  # fmt: skip
             first_call = False
             if isinstance(placed, _TimeoutRetry):
                 retried_request = request
@@ -2957,6 +2956,59 @@ def run_attempt(
             ToolResults(turn_tools),
         ]
         _after_tool_turn(job, attempt, bridge, p, messages, limits)
+
+
+def _place_behind_barrier(
+    request: TurnRequest,
+    model: LensModel,
+    spend: Spend,
+    p: _Progress,
+    clock: Clock,
+    wait_until: float,
+    retried_request: TurnRequest | None,
+    lens_deadline: float,
+    review_deadline: float,
+    job: LensJob,
+    attempt: int,
+    prefix: SharedPrefix | None,
+    shared_cache_write: SharedCacheWrite | None,
+    first_call: bool,
+    limits: Limits,
+    review_started: float,
+    attempt_start: float,
+) -> ModelTurn | AttemptOutcome | str | _TimeoutRetry:
+    """One model call, behind the review's cache-write barrier when it is
+    the attempt's first (speed item 4). The clock is re-checked inside
+    the barrier -- the wait can consume the wall the loop's top-of-loop
+    check left -- so a deadline that passed in the wait stops the attempt
+    before the call goes out; the recheck rides the barrier path alone,
+    and a call off it keeps the loop's own check as its only gate. When
+    only the wait cap expired with time still left, the recheck reports
+    none and the call proceeds."""
+    behind = first_call and prefix is not None and shared_cache_write is not None
+    with _cache_write_claim(
+        prefix, shared_cache_write, clock, wait_until, first_call
+    ):  # fmt: skip
+        stopped = (
+            _time_up(
+                p,
+                clock,
+                limits,
+                review_deadline,
+                review_started,
+                lens_deadline,
+                attempt_start,
+            )
+            if behind
+            else None
+        )
+        if stopped is not None:
+            return stopped
+        return _place_call(
+            request, model, spend, p, clock,
+            wait_until, retried_request,
+            lens_deadline, review_deadline, job, attempt,
+        )  # fmt: skip
 
 
 def _run_turn_tools(

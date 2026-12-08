@@ -3104,6 +3104,26 @@ class _SlowEvent:
         return False
 
 
+@dataclass
+class _ExpiringEvent:
+    """An event stand-in whose wait consumes fake-clock time past a
+    bound and then reports the expiry: the waiter's bound ran out with
+    the write still unlanded."""
+
+    clock: FakeClock
+    overshoot: float
+
+    def wait(self, wait_s: float) -> bool:
+        self.clock.advance(self.overshoot)
+        return False
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return False
+
+
 def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
     """Speed item 4: the first attempt to reach its first model call is
     the writer; the attempts that arrive while it is in flight wait for
@@ -3330,6 +3350,46 @@ def test_a_real_wait_notes_its_seconds():
     ):  # fmt: skip
         pass
     assert take_cache_wait() == 2.5
+
+
+def test_a_waiter_past_its_deadline_in_the_barrier_places_no_call(tmp_path):
+    """A waiter whose review clock runs out inside the barrier stops at
+    the clock, before the call is placed: the barrier's wait can consume
+    the wall the loop's top-of-loop check left, and the stop is taken
+    where the deadline passed -- never after a billable call goes out."""
+    clock = FakeClock()
+    barrier = SharedCacheWrite(_landed=_ExpiringEvent(clock, overshoot=700.0))
+    # The writer in flight holds the block this attempt will present: the
+    # same job, so the same prefix digest.
+    writers_prefix = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    assert writers_prefix is not None
+    assert barrier.claim(writers_prefix.digest, 5.0) == (True, False)
+    model = RoomModel([final(), final()])
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        clock=clock, shared_cache_write=barrier, deadline=600.0,
+    )  # fmt: skip
+    assert model.requests == []
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "review_wall_s"
+
+
+def test_a_waiter_whose_wait_expires_with_time_left_still_places_the_call(tmp_path):
+    """Only the wait cap's expiry is the fallback: a waiter whose bound
+    expired while the clocks still have room proceeds to its call, the
+    behavior the barrier replaces."""
+    clock = FakeClock()
+    barrier = SharedCacheWrite(_landed=_ExpiringEvent(clock, overshoot=0.5))
+    writers_prefix = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    assert writers_prefix is not None
+    assert barrier.claim(writers_prefix.digest, 5.0) == (True, False)
+    model = RoomModel([final(), final()])
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        clock=clock, shared_cache_write=barrier, deadline=600.0,
+    )  # fmt: skip
+    assert len(model.requests) >= 1
+    assert outcome.limit_hit is None
 
 
 def test_the_claim_passes_the_prefixs_digest_to_the_barrier():
