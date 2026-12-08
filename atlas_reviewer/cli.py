@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Operator entry point: `python -m atlas_reviewer {review,agentic-review,sweep,eval,eval-parity,probe-runner}`.
+"""Operator entry point: `python -m atlas_reviewer
+{review,agentic-review,sweep,eval,eval-parity,eval-bench,bench-fetch,bench-probe,probe-runner}`.
 
 `review --dry-run` needs no credentials and no network: GitHub is a fixture
 directory, the runner is the in-memory fake, the provider is offline.
@@ -38,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Any, TextIO, cast
 
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
@@ -50,11 +51,28 @@ from atlas_reviewer.bench_fetch import (
 from atlas_reviewer.bench_fetch import (
     supplied_revision as bench_supplied_revision,
 )
-from atlas_reviewer.bench_key import BenchRow
-from atlas_reviewer.bench_key import load_rows as bench_load_rows
+from atlas_reviewer.bench_fetch import (
+    fetch_dataset as bench_fetch_dataset,
+)
+from atlas_reviewer.bench_judge import (
+    OpenRouterJudge,
+    ScriptedJudge,
+)
+from atlas_reviewer.bench_judge import (
+    vendor_metric as bench_vendor_metric,
+)
+from atlas_reviewer.bench_key import (
+    BenchRow,
+    before_first_remark,
+)
+from atlas_reviewer.bench_key import (
+    load_rows as bench_load_rows,
+)
 from atlas_reviewer.bench_score import report as bench_report
 from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
 from atlas_reviewer.bench_score import score_run as bench_score_run
+from atlas_reviewer.bench_verify import ScriptedVerifyModel
+from atlas_reviewer.bench_verify import verify_rows as bench_verify_rows
 from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
     SourceTrees,
@@ -194,7 +212,14 @@ from atlas_reviewer.openrouter import (
     OpenRouterProvider,
     model_route,
 )
-from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs, score_parity
+from atlas_reviewer.parity_key import (
+    KEY_DIR,
+    ParityRun,
+    load_key,
+    load_run,
+    load_runs,
+    score_parity,
+)
 from atlas_reviewer.picker import (
     Depth,
     LensPreferences,
@@ -217,6 +242,7 @@ from atlas_reviewer.ports import (
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
+from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.reassess import REASSESS_TARGET_PREFIX, snapshot_digest
 from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
 from atlas_reviewer.repo_config import (
@@ -2817,6 +2843,94 @@ def build_parser() -> argparse.ArgumentParser:
         help="score one dataset version only (default: every version the rows carry)",
     )
     bench.set_defaults(handler=_cmd_eval_bench)
+    fetch = sub.add_parser(
+        "bench-fetch",
+        help="fetch one AACR-Bench version into a scratch directory, "
+        "license and card kept alongside (the command's one network use)",
+    )
+    fetch.add_argument(
+        "--version",
+        required=True,
+        help="the dataset version to fetch (v1 mixed, v2 positive-only)",
+    )
+    fetch.add_argument(
+        "--dest",
+        required=True,
+        help="the scratch directory to fetch into; it must not already "
+        "hold the version's file",
+    )
+    fetch.set_defaults(handler=_cmd_bench_fetch)
+    probe = sub.add_parser(
+        "bench-probe",
+        help="one benchmark pull request end to end -- the review, the "
+        "span-graded score, the vendor's judge, the verify step -- one "
+        "informational report",
+    )
+    probe.add_argument(
+        "--rows", required=True, help="the fetched dataset's row directory"
+    )
+    probe.add_argument(
+        "--pr",
+        type=int,
+        required=True,
+        help="the benchmark pull request to probe (its rows must be in --rows)",
+    )
+    probe.add_argument(
+        "--fixture",
+        required=True,
+        help="the PR's snapshot fixture, built by snapshot-build with "
+        "--cut-before-first-remark so the golden comments never reach the review",
+    )
+    probe.add_argument("--out", required=True, help="the draft's path")
+    probe.add_argument("--run-file", required=True, help="the review's run file")
+    probe.add_argument("--report", required=True, help="the probe's report JSON")
+    probe.add_argument("--state-dir", help="pass-through to the review run")
+    probe.add_argument("--lenses", help="pass-through: the review's lens selection")
+    probe.add_argument("--depth", help="pass-through: the review's depth mode")
+    probe.add_argument(
+        "--pool-size",
+        dest="pool_size",
+        help="pass-through: the review's lens pool size",
+    )
+    probe.add_argument(
+        "--lens-script",
+        help="pass-through: the scripted lens replies that drive the offline review",
+    )
+    probe.add_argument("--model", help="pass-through: the review's model")
+    probe.add_argument(
+        "--repetition",
+        type=int,
+        default=1,
+        help="the run file's repetition field",
+    )
+    probe.add_argument(
+        "--allow-live-inference",
+        action="store_true",
+        help="the operator's live run: the review, the judge and the verify "
+        "step spend real money against the operator's own key",
+    )
+    probe.add_argument(
+        "--judge-script",
+        help="the scripted judge's script for the offline rehearsal: a JSON "
+        "object mapping a generated comment's text to the reference numbers "
+        "it covers",
+    )
+    probe.add_argument(
+        "--judge-model",
+        help="the live judge's model, run with the benchmark's own judge "
+        "prompt; needs --allow-live-inference",
+    )
+    probe.add_argument(
+        "--verify-script",
+        help="the scripted verify replies for the offline rehearsal: a JSON "
+        'object {"drop": {row_id: reason}}',
+    )
+    probe.add_argument(
+        "--verify-model",
+        help="the live verify step's model (default: ATLAS_MODEL or the "
+        "review's default); needs --allow-live-inference",
+    )
+    probe.set_defaults(handler=_cmd_bench_probe)
     probe = sub.add_parser(
         "probe-runner",
         help=(
@@ -2921,6 +3035,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--cutoff",
         help="keep remarks posted strictly before this ISO-8601 instant "
         "(default: the anchor commit's committer date)",
+    )
+    snap.add_argument(
+        "--cut-before-first-remark",
+        action="store_true",
+        help="cut the fixture before the first review remark instead of the "
+        "anchor push -- a benchmark pull request's graded comments are the "
+        "answers, and the reviewed model must never read them",
     )
     snap.add_argument(
         "--body-file",
@@ -3249,6 +3370,179 @@ def _row_versions(rows: Sequence[BenchRow]) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def _cmd_bench_fetch(args: argparse.Namespace, run: _Run) -> int:
+    """Fetch one dataset version into a scratch directory: the annotation
+    file, the license and the card kept alongside, the download parsed
+    once. The command's one network use; the reviewer's tests and the
+    scoring runs stay offline afterward. The scratch directory is the
+    report's provenance -- the pinned revision is what was fetched."""
+    try:
+        path = bench_fetch_dataset(args.version, Path(args.dest))
+    except EvalFormatError as exc:
+        raise UsageError(str(exc)) from exc
+    run.out.write(f"fetched {args.version} to {path}\n")
+    return EXIT_OK
+
+
+def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
+    """One benchmark pull request end to end, one informational report.
+
+    The review runs over the PR's snapshot fixture (the product's own
+    `eval-run`, offline scripted or live with --allow-live-inference and
+    the operator's key), the span-graded score reads the review's run
+    file, the vendor's published metric runs through its own judge --
+    the scripted one offline, the live one from the operator's machine
+    with its own key -- and the verify step feeds the golden comments
+    through the quote check and the merge call. External benchmark
+    results never gate a merge, so the command exits with the review's
+    own code, never with a score."""
+    if args.judge_model and not args.allow_live_inference:
+        raise UsageError(
+            "--judge-model needs --allow-live-inference: the judge "
+            "spends real money, and that is the operator's call"
+        )
+    if args.verify_model and not args.allow_live_inference:
+        raise UsageError("--verify-model needs --allow-live-inference")
+    rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    pr_rows = [row for row in rows if row.pr == args.pr]
+    if not pr_rows:
+        raise UsageError(f"the rows carry no rows for pull request {args.pr}")
+    fixture = Path(args.fixture)
+    if not (fixture / "event.json").is_file():
+        raise UsageError(f"the fixture carries no event.json: {fixture}")
+    run_file = Path(args.run_file)
+    run_file.parent.mkdir(parents=True, exist_ok=True)
+    code = _probe_review(args, run, fixture)
+    if not run_file.is_file():
+        run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
+        return code
+    recorded = load_run(run_file)
+    benchmarks = []
+    for version in _row_versions(pr_rows):
+        version_rows = [row for row in pr_rows if row.version == version]
+        scored = bench_score_run(bench_run_from_parity(recorded), version_rows, version)
+        vendor = _probe_vendor(args, run, recorded, version_rows)
+        benchmarks.append(
+            bench_report(
+                [scored],
+                dataset_version=version,
+                dataset_revision=AACR_REVISION,
+                vendor=vendor,
+            )
+        )
+    payload = {
+        "informational": True,
+        "gate": "none -- external benchmark results never gate a merge",
+        "pr": args.pr,
+        "run_file": str(run_file),
+        "benchmarks": benchmarks,
+        "verification": _probe_verification(args, run, pr_rows, fixture),
+    }
+    Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    run.out.write(f"probe report written to {args.report}\n")
+    return code
+
+
+def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
+    """The probe's review, as the product's own `eval-run` runs it: the
+    same command, the same flags, so the probe's review is not a
+    parallel review path."""
+    argv = [
+        # --state-dir is a top-level option: it goes before the
+        # subcommand's name, as the usage line reads.
+        "--state-dir",
+        args.state_dir or str(Path(args.run_file).parent / "state"),
+        "eval-run",
+        "--fixture",
+        str(fixture),
+        "--out",
+        args.out,
+        "--run-file",
+        args.run_file,
+        "--repetition",
+        str(args.repetition),
+    ]
+    for flag, value in (
+        ("--lenses", args.lenses),
+        ("--depth", args.depth),
+        ("--pool-size", args.pool_size),
+        ("--lens-script", args.lens_script),
+        ("--model", args.model),
+    ):
+        if value:
+            argv.extend((flag, value))
+    if args.allow_live_inference:
+        argv.append("--allow-live-inference")
+    return main(argv, env=run.env, out=run.out, err=run.err)
+
+
+def _probe_vendor(
+    args: argparse.Namespace,
+    run: _Run,
+    recorded: ParityRun,
+    version_rows: Sequence[BenchRow],
+) -> Mapping[str, Any] | None:
+    """The vendor metric's section, or None when no judge is configured
+    and the report then says the second number was not computed."""
+    if args.judge_script:
+        script = json.loads(Path(args.judge_script).read_text(encoding="utf-8"))
+        judge = ScriptedJudge(
+            {note: tuple(matched) for note, matched in script.items()}
+        )
+        return bench_vendor_metric(version_rows, recorded.findings, judge)
+    if args.judge_model:
+        provider = _bench_provider(run, args.judge_model)
+        return bench_vendor_metric(
+            version_rows, recorded.findings, OpenRouterJudge(args.judge_model, provider)
+        )
+    return None
+
+
+def _probe_verification(
+    args: argparse.Namespace, run: _Run, pr_rows: Sequence[BenchRow], fixture: Path
+) -> Mapping[str, Any]:
+    """The verify step over the golden comments, or the named reason it
+    did not run: offline without a --verify-script, there is no merge
+    call to make, and the report says so rather than scoring one."""
+    script = args.verify_script
+    if script is None and not args.allow_live_inference:
+        return {
+            "not_run": "no verify model: pass --verify-script for the offline "
+            "rehearsal, or --allow-live-inference for the live merge call"
+        }
+    if script is not None:
+        drops = json.loads(Path(script).read_text(encoding="utf-8")).get("drop", {})
+        model: ModelProvider = ScriptedVerifyModel(drops)
+    else:
+        model = _bench_provider(run, args.verify_model)
+    event = load_event(fixture / "event.json")
+    head_tree = fixture / "source.tar.gz"
+    pull_diff = fixture / "pull.diff"
+    sources = read_sources(
+        head_tree.read_bytes() if head_tree.is_file() else b"",
+        pull_diff.read_text(encoding="utf-8") if pull_diff.is_file() else "",
+        sorted({row.path for row in pr_rows}),
+    )
+    nonce = secrets.token_hex(NONCE_BYTES)
+    return bench_verify_rows(pr_rows, event, sources, model, nonce)
+
+
+def _bench_provider(run: _Run, model_id: str) -> OpenRouterProvider:
+    """One live provider for the probe's own model calls (the judge's or
+    the verify step's), built on the operator's machine with the
+    operator's key, preflighted before any call. Never constructed by a
+    test: the tests drive the scripted judge and the scripted verify."""
+    key = _require_env(run.env, ENV_OPENROUTER_KEY)
+    provider = OpenRouterProvider(
+        UrllibTransport(), key, limits=CallLimits(), model_id=model_id
+    )
+    try:
+        provider.preflight()
+    except BoundaryError as exc:
+        raise UsageError(f"the probe model's preflight failed: {exc}") from exc
+    return provider
+
+
 def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     """Print settled spend grouped by funding source. Reads the ledger
     and writes nothing. Exit 2 when the ledger cannot be read."""
@@ -3298,6 +3592,23 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
             body=body,
         )
         data = fetch_snapshot(spec, reader)
+        if args.cut_before_first_remark:
+            # A benchmark pull request's graded comments are the answers:
+            # the fixture is cut before the first review remark, so the
+            # reviewed model never reads what it is being scored against.
+            # The value comes from the fetched listings through
+            # `bench_key.before_first_remark`; the filtering itself stays
+            # the builder's own `select_before`.
+            remark_cutoff = before_first_remark(
+                data.reviews, data.review_comments, data.issue_comments
+            )
+            if remark_cutoff is None:
+                raise SnapshotFetchError(
+                    "no dated review remark was fetched, so there is no "
+                    "before-first-remark cutoff; pass --cutoff explicitly"
+                )
+            spec = replace(spec, cutoff=remark_cutoff)
+            cutoff = remark_cutoff
         commits, commits_source = resolve_commits(
             repo_root, spec, data.commits_all, git_ancestors(repo_root, spec.head_sha)
         )
