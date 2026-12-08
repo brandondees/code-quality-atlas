@@ -453,11 +453,13 @@ class TelemetrySpanSink:
     evidence the fetches recorded, the review body's execs and tools, and
     the teardown. One span per event, named the event's step, timed for
     the duration the event recorded, carrying ``atlas.phase``, the event's
-    own fields as ``atlas.<field>`` attributes, and ``atlas.lens`` when
-    the event was recorded under a lens span (the lens span's own
-    ``agent.name``). A failed event is an errored span. A ``tool``-phase
-    event is a TOOL span, every other a CHAIN, and an ``endpoint`` field
-    value's userinfo is dropped before it is set.
+    own fields as ``atlas.<field>`` attributes, and ``atlas.lens`` naming
+    the lens the span is about: the lens span's own ``agent.name`` when
+    the event was recorded under one, else the event's own ``lens`` field
+    -- the review-level records, the delta review's ``lens decision``
+    events, run under no lens span. A failed event is an errored span. A
+    ``tool``-phase event is a TOOL span, every other a CHAIN, and an
+    ``endpoint`` field value's userinfo is dropped before it is set.
 
     The events arrive already scrubbed -- ``Telemetry.record`` cleans every
     field before any sink sees it -- and this sink scrubs again, because a
@@ -484,13 +486,18 @@ class TelemetrySpanSink:
                 if value is None or key in _RESERVED_FIELDS:
                     continue
                 span.set_attribute(f"atlas.{key}", self._field(key, value))
-            # The field loop skips the reserved names, so an event field of
-            # either name can never supply the phase or the lens: the phase
-            # is the event's own, and the lens is the lens span's name when
-            # the event was recorded under one -- outside one there is no
-            # lens, and no attribute either.
+            # The field loop skips the reserved names, so the phase is the
+            # event's own and the lens is the lens span's to give: under a
+            # lens span the context name wins and the field is skipped,
+            # while outside one -- the review-level records, the delta
+            # review's `lens decision` events -- the event's own `lens`
+            # field is what names the span, no context being able to.
             span.set_attribute("atlas.phase", self._scrub(event.phase))
             lens = _current_lens()
+            if not lens:
+                found = event.fields.get("lens")
+                if isinstance(found, str):
+                    lens = self._scrub(found)
             if lens:
                 span.set_attribute("atlas.lens", lens)
             if event.error:
