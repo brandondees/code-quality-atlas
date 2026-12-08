@@ -73,6 +73,7 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     CreateRefusedError,
     DeadlineExceededError,
+    event_runner_name,
     lens_runner_name,
 )
 from atlas_reviewer.sprites_api import parse_retry_after
@@ -3321,7 +3322,7 @@ class UnverifiedFirstDelete(RefusedWriteOnce):
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
-    event=None,
+    event=None, the_trees=None, telemetry=None,
     **kw,
 ):  # fmt: skip
     from .test_keepalive import TaskServer, socket_path
@@ -3341,7 +3342,7 @@ def _lenses(
             event or EVENT,
             names,
             DIFF if diff is None else diff,
-            trees(),
+            trees() if the_trees is None else the_trees,
             library=StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
             model=model,
             limits=replace(LIMITS, pool_size=pool) if limits is None else limits,
@@ -3356,6 +3357,7 @@ def _lenses(
             model_for=model_for if models is not None else None,
             picker_spend=picker_spend,
             trace=trace,
+            telemetry=telemetry,
             **kw,
         )
     finally:
@@ -7412,3 +7414,366 @@ def test_a_review_that_never_ran_the_pre_pass_carries_no_coverage_section():
     result = synthesize([LensResult(LENS, 1, DIGEST, None, reason="x")])
     draft = render_draft(result, Redactor())
     assert "## Tool coverage (grounding pre-pass)" not in draft
+
+
+class FirstCallMark:
+    """The scripted model with its first call recorded, so a test can
+    assert what the background sweep did before the lens's first turn
+    was built."""
+
+    def __init__(self, inner: object, events: list[str]) -> None:
+        self._inner = inner
+        self._events = events
+
+    def turn(self, *args: object, **kwargs: object):
+        self._events.append("first-model-call")
+        return self._inner.turn(*args, **kwargs)  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def _sweep_diff_and_trees() -> tuple[str, object]:
+    """The fixture the background-sweep tests review: a guard change in
+    calc.py and a new test file importing it, so the sweep has specs, a
+    group, and a baseline that passes."""
+    from atlas_reviewer.bridge_staging import SourceTrees
+
+    base_calc = (
+        b"def total(xs):\n    if not xs:\n        return 0\n    return sum(xs)\n"
+    )
+    head_calc = (
+        b"def total(xs):\n    if not xs:\n        return 0\n"
+        b"    return sum(round(x, 2) for x in xs)\n"
+    )
+    test_calc = (
+        b"from calc import total\n\ndef test_total():\n    assert total([]) == 0\n"
+    )
+    the_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -2,3 +2,3 @@\n"
+        "     if not xs:\n"
+        "         return 0\n"
+        "-    return sum(xs)\n"
+        "+    return sum(round(x, 2) for x in xs)\n"
+        "diff --git a/test_calc.py b/test_calc.py\n"
+        "new file mode 100644\n"
+        "index 0000000..3333333\n"
+        "--- /dev/null\n"
+        "+++ b/test_calc.py\n"
+        "@@ -0,0 +1,3 @@\n"
+        "+from calc import total\n"
+        "+\n"
+        "+def test_total():\n"
+        "+    assert total([]) == 0\n"
+    )
+    the_trees = SourceTrees(
+        source_tarball({"calc.py": base_calc}),
+        source_tarball({"calc.py": head_calc, "test_calc.py": test_calc}),
+        OLD,
+        HEAD,
+    )
+    return the_diff, the_trees
+
+
+def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
+    tmp_path,
+):
+    """Speed item 1 (2026-12-07): the sweep starts on its own background
+    runner as soon as a Sprite is ready -- concurrent with the first
+    wave's grounding and model work -- and the sweep lens's first turn
+    reads the background's verdicts through the shared memo. The review
+    creates the lens's runner and the sweep's, and no others; every sweep
+    chunk's exec -- the baseline's and the mutants' alike -- names the
+    sweep's runner, so the lens's own runner runs no sweep chunk; and the
+    test waits for the sweep runner's destroy before it ends, so the
+    daemon thread does not outlive the fixture. The review's wall stays
+    at its default on purpose: the background sweep's own budget is the
+    review's remaining wall, so shortening it starves the fixture sweep's
+    chunks, and this test's regression signal is its create, exec and
+    destroy assertions, which fail fast."""
+    import sys
+
+    the_diff, the_trees = _sweep_diff_and_trees()
+    model = ScriptedLensModel([final()])
+    _result, sprites = _lenses(
+        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
+        python_candidates=(sys.executable,),
+    )  # fmt: skip
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+
+    def recorded(kind: str) -> list[str]:
+        return [call[1] for call in sprites.calls if call[0] == kind]
+
+    # The background thread races the review's own return: the sweep
+    # runner's destroy lands while the lenses run or shortly after.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not any(
+        name.startswith(sweep_base) for name in recorded("delete")
+    ):
+        time.sleep(0.05)
+    created = recorded("create")
+    # The sweep adds exactly one create, under the sweep runner's own
+    # name; every other create is one of the review's lens runners (the
+    # attempt's and, when the scripted reply leaves files unread, the
+    # continuation's), which carry the event's own name base.
+    sweep_creates = [name for name in created if name.startswith(sweep_base)]
+    others = [name for name in created if not name.startswith(sweep_base)]
+    assert len(sweep_creates) == 1, created
+    assert others
+    assert all(name.startswith(event_runner_name(EVENT)) for name in others), created
+    assert any(name.startswith(sweep_base) for name in recorded("delete")), (
+        sprites.calls
+    )
+    # The sweep's chunks all ran on the sweep's own runner: the lens's
+    # runner holds no sweep exec.
+    sweep_execs = [
+        call
+        for call in sprites.calls
+        if call[0] == "exec"
+        and ("atlas-baseline" in call[2] or "atlas-sweep:" in call[2])
+    ]
+    assert sweep_execs
+    assert any("atlas-baseline" in call[2] for call in sweep_execs)
+    assert any("atlas-sweep:" in call[2] for call in sweep_execs)
+    assert all(call[1].startswith(sweep_base) for call in sweep_execs)
+    # The lens's first turn carries the background's verdicts.
+    assert (
+        "The controller swept the diff's changed conditions"
+        in model.requests[0].messages[0].text
+    )
+    assert "calc.py:2 negate-condition" in model.requests[0].messages[0].text
+
+
+def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`run_bridge` can return a failed report without ever running the
+    body -- the tool-limits refusal, the upload cap, a deadline already
+    spent -- and the body is what completes the sweep memo. The
+    background's release cannot depend on the body: the sweep lens
+    degrades promptly -- the outcome named in the telemetry, absent from
+    the block -- instead of waiting out the review's wall. The runner is
+    stubbed at the coordinator's own `run_bridge`, so the report returns
+    without a create and without the body, and the mechanism is asserted
+    directly: the memo's release is recorded where the background call's
+    own cleanup runs it, and that recording sits between the failed
+    report and the lens's first model call -- a wait-expiry degradation,
+    the reverted cleanup, never produces it, so this test fails on
+    revert. The telemetry's own record is asserted too: a `mutant sweep` /
+    `background failed` event at error status. The review's wall is short
+    and explicit on purpose -- the derivation cannot raise it to the lens
+    wall's multiple -- because this test's regression is exactly the park
+    the round-1 Major fixed, and its stall must be the bound the test
+    names, not the default wall."""
+    import sys
+
+    import atlas_reviewer.coordinator as coordinator_module
+    from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
+    from atlas_reviewer.lens_loop import SharedSweep
+    from atlas_reviewer.telemetry import ERROR, Telemetry
+
+    the_diff, the_trees = _sweep_diff_and_trees()
+    events: list[str] = []
+    telemetry = Telemetry(FakeClock())
+    real_release = SharedSweep.finish_background
+
+    def recorded_release(self: SharedSweep) -> None:
+        events.append("background-released")
+        real_release(self)
+
+    monkeypatch.setattr(SharedSweep, "finish_background", recorded_release)
+
+    model = FirstCallMark(ScriptedLensModel([final()]), events)
+    sweep_name = lens_runner_name(EVENT, "mutant-sweep")
+    real_run_bridge = coordinator_module.run_bridge
+
+    def failed_sweep_only(*args: object, **kwargs: object) -> RunnerReport:
+        # The sweep's own runner returns a failed report without the body
+        # ever running; the lenses' runners are untouched.
+        if kwargs.get("name") == sweep_name:
+            events.append("sweep-report-returned")
+            return RunnerReport(
+                RunnerStatus.FAILED,
+                CleanupStatus.NOT_CREATED,
+                sweep_name,
+                "the tool limits were refused",
+            )  # fmt: skip
+        return real_run_bridge(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(coordinator_module, "run_bridge", failed_sweep_only)
+    # The harness is inlined rather than taken from `_lenses` so the
+    # mechanism's assertion runs BEFORE the teardown's own hold check:
+    # on the reverted cleanup the review still completes (the wait
+    # expires), and the sequence assertion -- not the hold check -- must
+    # be what fails.
+    from .test_keepalive import TaskServer, socket_path
+
+    tasks = TaskServer(socket_path(tmp_path))
+    tasks.start()
+    sprites = LocalSprites()
+    try:
+        review_lenses(
+            EVENT,
+            [LENS],
+            the_diff,
+            the_trees,
+            library=StubLibrary({LENS: BODY}),
+            model=model,
+            limits=replace(
+                LIMITS,
+                review_wall_s=30,
+                lens_wall_s=30,
+                explicit=frozenset({"review_wall_s"}),
+            ),
+            ledger=ledger(tmp_path),
+            sprites=sprites,
+            runner_ledger=MemoryLedger(),
+            redactor=Redactor(),
+            clock=FakeClock(),
+            nonce=lambda: "f00dfeedf00dfeed",
+            bridge_root=str(tmp_path / "bridge"),
+            task_socket=str(tasks.path),
+            python_candidates=(sys.executable,),
+            telemetry=telemetry,
+        )
+    finally:
+        tasks.close()
+    # The mechanism: the memo's release, recorded where the background
+    # call's own cleanup runs it, sits between the failed report and the
+    # lens's first model call. A wait-expiry degradation -- the reverted
+    # cleanup -- never records the release, so this ordering fails on
+    # revert. The continuation rounds' own model calls follow.
+    assert events[:3] == [
+        "sweep-report-returned",
+        "background-released",
+        "first-model-call",
+    ], events
+    assert tasks.tasks == {}, tasks.order
+    assert any(
+        event.phase == "mutant sweep"
+        and event.step == "background failed"
+        and event.status == ERROR
+        for event in telemetry.events
+    ), telemetry.events
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+    # No sweep runner was ever created, and the lens's first turn carries
+    # no sweep block: the degraded outcome, named in the telemetry,
+    # absent from the block.
+    assert not any(
+        call[0] == "create" and call[1].startswith(sweep_base) for call in sprites.calls
+    )
+    assert (
+        "The controller swept the diff's changed conditions"
+        not in model.requests[0].messages[0].text
+    )
+
+
+def test_a_decision_halt_starts_no_sweep(tmp_path):
+    """A review the delta decision call halts -- a refused key there
+    halts the spend before any lens runs -- starts no sweep either: the
+    background sweep's own early return reads the halt, because no sweep
+    lens will ever reach the memo, and no sweep runner is ever created."""
+    import sys
+
+    from atlas_reviewer.ports import KeyRefusedError
+
+    class RefusesFirstCall:
+        name = "refused-decision"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def worst_case_usd(self, request):
+            return Decimal("0.10")
+
+        def output_tokens_within(self, request, budget):
+            return 0
+
+        def turn(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                raise KeyRefusedError(
+                    "OpenRouter HTTP 402 for "
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    review_error="model key out of credit",
+                )
+            raise AssertionError("no lens turn follows a refused decision call")
+
+    the_diff, the_trees = _sweep_diff_and_trees()
+    model = RefusesFirstCall()
+    _result, sprites = _lenses(
+        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
+        python_candidates=(sys.executable,),
+        round_log=_round_log_with_prior(tmp_path), delta=_delta_scope(),
+    )  # fmt: skip
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+    assert not any(
+        call[0] == "create" and call[1].startswith(sweep_base) for call in sprites.calls
+    ), sprites.calls
+    assert _result.review_error == "model key out of credit"
+
+
+def test_a_sweep_thread_that_never_starts_releases_the_waiters(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The background launch's own failure path: a `Thread.start` that
+    raises -- thread exhaustion, an interpreter already shutting down --
+    releases the waiters itself (a sweep nobody will run must not park
+    them) and names the outcome in the telemetry at error status. The
+    start is made to fail for the sweep's thread alone; the review
+    completes, the lens's first turn carries no sweep block, and no sweep
+    runner is ever created."""
+    import sys
+    import threading
+
+    from atlas_reviewer.lens_loop import SharedSweep
+    from atlas_reviewer.telemetry import ERROR, Telemetry
+
+    the_diff, the_trees = _sweep_diff_and_trees()
+    events: list[str] = []
+    telemetry = Telemetry(FakeClock())
+    real_release = SharedSweep.finish_background
+    real_start = threading.Thread.start
+
+    def recorded_release(self: SharedSweep) -> None:
+        events.append("background-released")
+        real_release(self)
+
+    def failing_start(self: threading.Thread) -> None:
+        if self.name == "atlas-mutant-sweep":
+            events.append("start-failed")
+            raise RuntimeError("cannot create new thread")
+        real_start(self)
+
+    monkeypatch.setattr(SharedSweep, "finish_background", recorded_release)
+    monkeypatch.setattr(threading.Thread, "start", failing_start)
+    model = FirstCallMark(ScriptedLensModel([final()]), events)
+    _result, sprites = _lenses(
+        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
+        python_candidates=(sys.executable,),
+        telemetry=telemetry,
+    )  # fmt: skip
+    assert events[:2] == ["start-failed", "background-released"], events
+    # The review completed its lens work: the model was called despite
+    # the sweep never starting.
+    assert "first-model-call" in events, events
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+    assert not any(
+        call[0] == "create" and call[1].startswith(sweep_base) for call in sprites.calls
+    ), sprites.calls
+    assert any(
+        event.phase == "mutant sweep"
+        and event.step == "background failed"
+        and event.status == ERROR
+        for event in telemetry.events
+    ), telemetry.events
+    assert (
+        "The controller swept the diff's changed conditions"
+        not in model.requests[0].messages[0].text
+    )

@@ -1520,6 +1520,9 @@ def test_a_create_gate_limits_how_many_creates_run_at_once():
         if e.phase == "create" and e.step == "waited for a create slot"
     ]
     assert len(queued) == 1 and queued[0].fields["waited_s"] >= 0.1
+    # The wait is the event's own span: its duration is the queued time
+    # the field records, so the mirrored trace span is timed for it.
+    assert queued[0].duration_s >= 0.1
 
 
 def test_a_create_slot_that_never_frees_degrades_before_any_create():
@@ -5020,3 +5023,95 @@ def test_the_final_destroy_stops_waiting_for_a_hung_watchdog_destroy():
     assert ledger.pending() == (NAME,)
     assert sweep(api, ledger) == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, True)}
     assert api.live_names() == ()
+
+
+def test_the_watchdog_timer_captures_the_runners_span_context(monkeypatch):
+    """The watchdog fires on a threading.Timer, a thread that inherits no
+    span context; its teardown events are mirrored into the trace, so the
+    Timer's target must run under the context the runner thread held when
+    the timer was built, or every watchdog event is an orphan one-span
+    trace."""
+    from atlas_reviewer import runner as runner_module
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import TelemetrySpanSink, memory_trace
+
+    class InlineTimer:
+        daemon = True
+
+        def __init__(self, interval, function, args=None, kwargs=None):
+            built["function"] = function
+
+        def start(self) -> None:
+            return None
+
+        def cancel(self) -> None:
+            return None
+
+    built: dict[str, object] = {}
+    monkeypatch.setattr(runner_module.threading, "Timer", InlineTimer)
+    trace, exporter = memory_trace(lambda text: text)
+    sink = TelemetrySpanSink(trace.tracer, lambda text: text)
+
+    def body(session: object) -> str:
+        # The timer's thread inherits no span context; the target it was
+        # built with carries the runner thread's own.
+        thread = threading.Thread(target=built["function"])
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive()
+        return "done"
+
+    try:
+        with trace.review("example-org/example-app", 7, "abc") as review:
+            review_id = review.trace_id()
+            report = run_session(
+                FakeSprites(rules=OK_RULES),
+                MemoryLedger(),
+                body,
+                name=NAME,
+                deadline_s=600.0,
+                clock=FakeClock(),
+                telemetry=Telemetry(FakeClock(), None, scrub=str, mirror=sink),
+            )  # fmt: skip
+        assert report.status is RunnerStatus.DEADLINE_EXCEEDED, report.note
+        assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    finally:
+        trace.shutdown()
+    # The watchdog's own record is step "fired"; the run's final destroy
+    # also records "outcome", so the watchdog's is the one to pin.
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "fired"]
+    assert format(span.context.trace_id, "032x") == review_id
+
+
+def test_the_create_span_carries_the_capacity_wait_flag():
+    """The create now waits for capacity server-side instead of failing at
+    once; the create span's duration is the create plus that wait, and the
+    flag is the attribute that says which it was."""
+    _, events = run_traced(FakeSprites(rules=OK_RULES))
+    (create,) = [e for e in events if (e.phase, e.step) == ("create", "create sprite")]
+    assert create.fields == {"wait_for_capacity": True}
+
+
+def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
+    """The flag is the span's start-time fields, not a success-only `after`
+    callback: a refused create's span records it the same way a settled
+    one does, so a Phoenix query reads every create the same way."""
+    telemetry = Telemetry(FakeClock())
+    api = FakeSprites(
+        fail_on={"create": RefusedError("Sprites HTTP 409: sprite already exists")}
+    )
+    with pytest.raises(CreateRefusedError):
+        run_disposable(
+            api,
+            MemoryLedger(),
+            RunnerJob(SOURCE_TARBALL, TOOLS),
+            name=NAME,
+            deadline_s=600.0,
+            clock=FakeClock(),
+            telemetry=telemetry,
+        )  # fmt: skip
+    (create,) = [
+        e for e in telemetry.events if (e.phase, e.step) == ("create", "create sprite")
+    ]
+    assert create.status == "error"
+    assert create.fields == {"wait_for_capacity": True}

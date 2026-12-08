@@ -72,11 +72,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
+import tarfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
@@ -105,7 +108,16 @@ from atlas_reviewer.attestation import (
     body_digest,
     next_step,
 )
-from atlas_reviewer.bridge import Bridge, BridgeSecret, run_bridge, session_for_diff
+from atlas_reviewer.bridge import (
+    SWEEP_BUDGET_S,
+    SWEEP_CAP,
+    Bridge,
+    BridgeSecret,
+    run_bridge,
+    session_for_diff,
+    sweep_specs,
+    tree_files,
+)
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
@@ -141,6 +153,7 @@ from atlas_reviewer.diffs import (
 )
 from atlas_reviewer.domain import (
     CleanupStatus,
+    Conclusion,
     Omission,
     PrEvent,
     RunnerReport,
@@ -194,6 +207,7 @@ from atlas_reviewer.lens_loop import (
     retry_reasons,
     run_attempt,
     spend_for_picker,
+    sweep_lenses,
 )
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
@@ -207,6 +221,7 @@ from atlas_reviewer.ports import (
     KeyRefusedError,
     RunnerLedger,
     SpritesApi,
+    StreamTimeoutError,
     TransportError,
     controller_detail,
     readable_detail,
@@ -864,6 +879,7 @@ def review_lens(
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AgenticReview:
     """Review `event` with one lens. The limits are resolved before any
     model, runner or ledger work. Brandon's provisional defaults are
@@ -925,6 +941,7 @@ def review_lens(
             history=history,
             pr_body=pr_body,
             tool_log=tool_log,
+            ci_backing=ci_backing,
         )
         single = synthesize(
             [ran.result],
@@ -991,6 +1008,7 @@ def review_lenses(
     history_source: Callable[[PrEvent], HistoryBundle | None] | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1214,8 +1232,180 @@ def review_lenses(
             # --tool-log file empty while the lenses made their calls
             # (the validation run's blocker 3).
             tool_log=tool_log,
+            ci_backing=ci_backing,
         ),
     )
+
+
+def _start_background_sweep(
+    event: PrEvent,
+    diff: str,
+    trees: SourceTrees,
+    names: Sequence[str],
+    shared_sweep: SharedSweep,
+    *,
+    sprites: SpritesApi,
+    runner_ledger: RunnerLedger,
+    redactor: Redactor,
+    clock: Clock,
+    telemetry: Telemetry | None,
+    deadline: float,
+    gate: threading.Semaphore | None,
+    create_retries: int,
+    bridge_root: str,
+    setup: SetupSpec | None,
+    python_candidates: Sequence[str] | None,
+    toolchain: ToolchainArchive | None,
+    toolchain_root: str,
+    spend: Spend,
+    changed: frozenset[str],
+) -> None:
+    """The review's mutant sweep, off the lenses' critical path (speed
+    item 1, 2026-12-07): a dedicated runner created through the same
+    create gate as the lenses', and the sweep started in a background
+    thread the moment that Sprite is ready -- concurrent with the
+    grounding pass and the first wave's model work, where the old path
+    ran the sweep on the first sweep lens's own runner, after the
+    grounding pass, before that lens's first model call. The sweep lenses
+    read the background's verdicts through the shared memo (bounded by
+    the review's remaining wall); no lens ever runs a second sweep behind
+    the claim.
+
+    Nothing starts when no selected lens reads sweep evidence or the diff
+    carries no changed condition to sweep: the memo stays unclaimed and
+    the lenses keep the owner path -- which, with no specs, dispatches
+    nothing. The runner is destroyed by `run_bridge`'s own lifecycle; a
+    sweep the review outlives ends at the review's wall (the thread is a
+    daemon and the runner's watchdog destroys it at the deadline).
+
+    The specs are computed here, from the controller's own copy of the
+    head tree, and reserved on the memo before any lens starts -- the
+    lenses compute the same specs from the same bytes, so the memo's key
+    matches. A refused create leaves the memo finished with no verdicts:
+    the sweep lenses get no evidence, the way a failed shared sweep
+    already degrades, and so does a review the decision calls off
+    (`spend.halted`: the halt happened before the sweep had a reader)."""
+    # A review the decision calls off -- `spend.halted` -- starts no
+    # sweep either: the halt happened before the sweep had a reader.
+    if spend.halted:
+        return
+    selected = sweep_lenses(os.environ) & set(names)
+    note = current_review()
+    if not selected:
+        return
+    try:
+        files = tree_files(trees.head)
+    except (tarfile.TarError, OSError, EOFError):
+        return
+    specs = sweep_specs(diff, files, SWEEP_CAP)
+    if not specs:
+        return
+    if not shared_sweep.claim_background():
+        return
+    if note is not None:
+        note.set("atlas.sweep.background", "; ".join(spec.path for spec in specs))
+    if telemetry is not None:
+        telemetry.record("mutant sweep", "background start", {"specs": len(specs)})
+    deadline_s = max(deadline - clock.monotonic(), 0.0)
+
+    def body(bridge: Bridge) -> str:
+        try:
+            verdicts = bridge.sweep(
+                specs,
+                clock=clock,
+                budget_s=min(SWEEP_BUDGET_S, max(deadline - clock.monotonic(), 0.0)),
+            )
+        except (BoundaryError, StreamTimeoutError):
+            verdicts = None
+        shared_sweep.complete(specs, verdicts)
+        if telemetry is not None:
+            telemetry.record(
+                "mutant sweep",
+                "background done",
+                {"verdicts": "none" if verdicts is None else len(verdicts)},
+            )
+        return "the mutant sweep finished"
+
+    def run() -> None:
+        try:
+            report = run_bridge(
+                sprites,
+                runner_ledger,
+                trees,
+                body,
+                redactor=redactor,
+                changed=changed,
+                name=lens_runner_name(event, "mutant-sweep"),
+                deadline_s=deadline_s,
+                clock=clock,
+                telemetry=telemetry,
+                root=f"{bridge_root}-sweep",
+                create_gate=gate,
+                create_retries=create_retries,
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+            )
+            if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
+                # A report without the body having run -- the tool-limits
+                # refusal, the upload cap, a deadline already spent --
+                # would otherwise end the thread silently with the waiters
+                # still parked on it; the degraded outcome is named in the
+                # telemetry, absent from the block.
+                telemetry.record(
+                    "mutant sweep",
+                    "background failed",
+                    {"status": report.status.value},
+                    status=ERROR,
+                )
+        except BaseException as exc:  # noqa: BLE001 - the thread is never joined
+            # A refused create, a lost api, anything else: the waiting
+            # lenses stop waiting and read no evidence, exactly the way a
+            # failed shared sweep degrades. The thread is never joined, so
+            # the failure is recorded here, never raised into nothing.
+            shared_sweep.finish_background()
+            if telemetry is not None:
+                telemetry.record(
+                    "mutant sweep", "background failed", {"error": str(exc)}
+                )
+            return
+        finally:
+            # The release cannot depend on the body having run:
+            # `run_bridge` can return a failed report before the body --
+            # the tool-limits refusal, the upload cap, a deadline already
+            # spent -- and the body is what completes the memo. Idempotent
+            # after `complete`: the event is already set.
+            shared_sweep.finish_background()
+
+    _start_sweep_thread(run, shared_sweep, telemetry)
+
+
+def _start_sweep_thread(
+    run: Callable[[], None],
+    shared_sweep: SharedSweep,
+    telemetry: Telemetry | None,
+) -> None:
+    """The background sweep's thread launch: a daemon thread running the
+    sweep under the review's own span context, and a start that raised --
+    thread exhaustion, an interpreter already shutting down -- releasing
+    the waiters itself, because a sweep nobody will run must not park
+    them; the outcome is named in the telemetry."""
+    context = copy_context()
+    thread = threading.Thread(
+        target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
+    )
+    try:
+        thread.start()
+    except BaseException as exc:  # noqa: BLE001 - the thread never started
+        shared_sweep.finish_background()
+        if telemetry is not None:
+            telemetry.record(
+                "mutant sweep",
+                "background failed",
+                {"error": str(exc)},
+                status=ERROR,
+            )
 
 
 def _review_lenses(
@@ -1258,6 +1448,7 @@ def _review_lenses(
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1314,6 +1505,28 @@ def _review_lenses(
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.
     shared_cache_write = SharedCacheWrite()
+    _start_background_sweep(
+        event,
+        diff,
+        trees,
+        names,
+        shared_sweep,
+        sprites=sprites,
+        runner_ledger=runner_ledger,
+        redactor=redactor,
+        clock=clock,
+        telemetry=telemetry,
+        deadline=deadline,
+        gate=gate,
+        create_retries=resolved.create_retries,
+        bridge_root=bridge_root,
+        setup=runner_setup,
+        python_candidates=python_candidates,
+        toolchain=toolchain,
+        toolchain_root=toolchain_root,
+        spend=spend,
+        changed=changed,
+    )
 
     def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
         if spend.halted:
@@ -1385,6 +1598,7 @@ def _review_lenses(
             shared_sweep=shared_sweep,
             shared_grounding=shared_grounding,
             shared_cache_write=shared_cache_write,
+            ci_backing=ci_backing,
         )
 
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
@@ -1893,6 +2107,7 @@ def _review_one(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -2057,7 +2272,7 @@ def _review_one(
                 lens_trace.wrap_bridge(bridge), job, traced_model,
                 spend, clock, ledger, key, resolved,
                 deadline, started, session, scrub, evidence_digest,
-                shared_sweep, shared_grounding, shared_cache_write,
+                shared_sweep, shared_grounding, shared_cache_write, ci_backing,
             )  # fmt: skip
 
     def run_bridge_call(**overrides: Any) -> RunnerReport:
@@ -3868,6 +4083,7 @@ def _attempts(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     step = next_step(ledger.attempts(key), limits.retries)
     while isinstance(step, RunAttempt):
@@ -3889,6 +4105,7 @@ def _attempts(
                 shared_sweep=shared_sweep,
                 shared_grounding=shared_grounding,
                 shared_cache_write=shared_cache_write,
+                ci_backing=ci_backing,
             )  # fmt: skip
         except ByokRefusedError as exc:
             # The refusal still leaves the loop, so the runner fails and

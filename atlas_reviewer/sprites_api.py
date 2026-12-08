@@ -2,11 +2,17 @@
 """Live Sprites control-plane adapter (outside API only).
 
 Every request shape here is taken from the published Sprites API OpenAPI
-document, version 0.1.12 (https://docs.fly.io/sprites/api/openapi.json,
-fetched 2026-11-07), and matches the 2026-11-06 live validation:
+document (https://docs.fly.io/sprites/api/openapi.json; the document's
+own `info.version` reads 2026-01-09 as of the 2026-12-07 re-check, when
+`CreateSpriteRequest`'s `wait_for_capacity` was read off it), and the
+shapes match the 2026-11-06 live validation:
 
-- `POST /v1/sprites` `{"name"}` (CreateSpriteRequest), `GET` and `DELETE
-  /v1/sprites/{name}`
+- `POST /v1/sprites` `{"name", "wait_for_capacity": true}`
+  (CreateSpriteRequest; `wait_for_capacity` is the document's "Wait for
+  capacity instead of failing when none is available (default: false)" --
+  the server holds the request while it waits, so the create rides its own
+  longer window, `CREATE_WINDOW_S`, instead of the general control
+  window), `GET` and `DELETE /v1/sprites/{name}`
 - `POST|GET /v1/sprites/{name}/policy/network` `{"rules": [...]}`
 - `POST /v1/sprites/{name}/policy/resources` `{"memory": {"limit_mb"}}`
 - `PUT /v1/sprites/{name}/fs/write?path=...` (Write File, the OpenAPI
@@ -34,12 +40,14 @@ fetched 2026-11-07), and matches the 2026-11-06 live validation:
   first-byte deadline and a stall keeps the bytes that did arrive.
 
 Control-plane calls go through the same streaming path as exec, with one
-wall-clock window of `timeout_s` each, because a plain socket timeout
-restarts on every byte: a trickled DELETE or existence check could
-otherwise hold cleanup (and the lock the watchdog and the final destroy
-share) open indefinitely. Each call is bounded on its own, not by the
-review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds a runner's
-cleanup as a whole, so it ends within that budget plus one such window.
+wall-clock window each -- `timeout_s` for every call but the create,
+whose held request rides the longer `CREATE_WINDOW_S` -- because a plain
+socket timeout restarts on every byte: a trickled DELETE or existence
+check could otherwise hold cleanup (and the lock the watchdog and the
+final destroy share) open indefinitely. Each call is bounded on its own,
+not by the review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds
+a runner's cleanup as a whole, so it ends within that budget plus one
+such window.
 
 The token is sent only to the control plane; no method here can pass an
 environment, a connector, or caller-controlled bytes anywhere but the
@@ -76,6 +84,16 @@ from atlas_reviewer.ports import (
 API_URL = "https://api.sprites.dev"
 RUNNER_PREFIX = "cqa-rev-"
 EXEC_STDIN_MAX_BYTES = 10 * 1024 * 1024
+# The create's own window, longer than the general control calls': the
+# request carries `wait_for_capacity`, and the server holds it while it
+# waits for capacity instead of answering at once -- a 30s window would
+# kill a held request and turn every queue into verdict-loss retry churn.
+# The horizon is what the create's own 429 schedule already waited out
+# (six waits, 2s base capped at 60s, about two minutes), so the worst case
+# one request can be held is no longer than what reviews already waited;
+# the runner's deadline and its own retry schedules bound what comes
+# before and after it.
+CREATE_WINDOW_S = 120.0
 # The request-id headers a failed response may name its trace by (Fly's
 # own and the generic reverse-proxy shapes), first match wins. The value
 # goes on the error and into the failure telemetry, so an incident can be
@@ -247,7 +265,11 @@ class SpritesClient:
         self._timeout_s = timeout_s
 
     def _call(
-        self, method: str, path: str, payload: Json | None = None
+        self,
+        method: str,
+        path: str,
+        payload: Json | None = None,
+        timeout_s: float | None = None,
     ) -> HttpResponse:
         headers = self._headers()
         body = None
@@ -255,9 +277,10 @@ class SpritesClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
         url = f"{self._api_url}{path}"
+        window = self._timeout_s if timeout_s is None else timeout_s
         try:
             resp = self._transport.stream(
-                method, url, headers, body, StreamWindow(self._timeout_s)
+                method, url, headers, body, StreamWindow(window)
             )
         except BoundaryError as exc:
             # A transport failure -- a reset connection, an SSL read cut
@@ -283,8 +306,21 @@ class SpritesClient:
         return f"/v1/sprites/{quote(name, safe='')}"
 
     def create(self, name: str) -> None:
+        """Creates the Sprite, waiting for capacity server-side instead of
+        failing at once when none is free: the request names
+        `wait_for_capacity`, so a queue at the provider is held by the
+        server, not replayed as 429s. The request rides
+        `CREATE_WINDOW_S`, never shorter than the general control window,
+        and a held request that outlives it raises the same
+        `StreamTimeoutError` any stalled call does -- the caller's own
+        verdict-loss schedule and deadline treat it exactly as before."""
         self._path(name)
-        self._call("POST", "/v1/sprites", {"name": name})
+        self._call(
+            "POST",
+            "/v1/sprites",
+            {"name": name, "wait_for_capacity": True},
+            timeout_s=max(self._timeout_s, CREATE_WINDOW_S),
+        )
 
     def set_network_policy(self, name: str, rules: Sequence[Json]) -> None:
         self._call(

@@ -129,6 +129,7 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.github_fixture import FixtureGitHub
+from atlas_reviewer.grounding import grounding_backing, listing_completeness
 from atlas_reviewer.harness import SkillBundleHarness, load_bundle
 from atlas_reviewer.history_source import (
     HISTORY_PHASE,
@@ -200,6 +201,7 @@ from atlas_reviewer.ports import (
     PickRequest,
     ResponseTooLargeError,
     SpritesApi,
+    context_target,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
@@ -258,7 +260,14 @@ from atlas_reviewer.snapshot import (
 )
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
-from atlas_reviewer.telemetry import ERROR, OK, Event, JsonlSink, Telemetry
+from atlas_reviewer.telemetry import (
+    ERROR,
+    OK,
+    Event,
+    EventSink,
+    JsonlSink,
+    Telemetry,
+)
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
     ENV_TENANT_MODEL,
@@ -276,7 +285,9 @@ from atlas_reviewer.toolchain import (
     decide_toolchain,
 )
 from atlas_reviewer.tracing import (
+    TelemetrySpanSink,
     acquire_shared,
+    export_plan,
     header_values,
     opening_trace,
     release_shared,
@@ -525,6 +536,24 @@ def _review_lock(
     return single_review_lock(state_dir / "review.lock")
 
 
+def _telemetry_mirror(run: _Run) -> EventSink | None:
+    """Every recorded event, mirrored into the trace as a span of its own:
+    the pre-model phases a lens span otherwise hides -- the create gate's
+    wait, the Sprite create and its retries, the policies, the toolchain
+    and setup phases, the uploads and the unpack, the staging and the
+    pre-passes -- become children of the lens span, each carrying
+    `atlas.phase` and, under a lens, the lens's own name. None when export
+    is off; the JSONL telemetry is unchanged either way. The sink's scrub
+    is the trace view's -- the layer that also redacts the collector's own
+    `ATLAS_OTEL_HEADERS` values and their bearer/basic/token shapes -- not
+    the bare credentials scrub."""
+    if export_plan(run.env) is None:
+        return None
+    trace = shared_trace(run.env, run.credentials.scrub)
+    tracer = trace.tracer
+    return None if tracer is None else TelemetrySpanSink(tracer, trace.scrub)
+
+
 def _telemetry(
     args: argparse.Namespace,
     run: _Run,
@@ -541,15 +570,16 @@ def _telemetry(
     stamp = f"{clock.now():%Y%m%dT%H%M%S.%fZ}-{secrets.token_hex(4)}"
     default = _state_dir(args, run.env) / "telemetry" / f"{command}-{stamp}.jsonl"
     path = Path(args.events) if args.events else (default if default_file else None)
+    mirror = _telemetry_mirror(run)
     if path is None:
-        return Telemetry(clock, None, scrub=run.credentials.scrub)
+        return Telemetry(clock, None, scrub=run.credentials.scrub, mirror=mirror)
     if args.events:
         claims.enter_context(_claimed(path))
     try:
         sink = claims.enter_context(JsonlSink(path))
     except OSError as exc:
         raise UsageError(f"telemetry file {path}: {exc}") from exc
-    return Telemetry(clock, sink, scrub=run.credentials.scrub)
+    return Telemetry(clock, sink, scrub=run.credentials.scrub, mirror=mirror)
 
 
 @contextmanager
@@ -1384,6 +1414,17 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     body=None if pull_info is None else pull_info.body,
                     base_sha="" if pull_info is None else pull_info.base_sha,
                 )
+                # Speed item 1 (2026-12-07): the grounding pre-pass reads
+                # the head-SHA job conclusions this gather already holds
+                # instead of rerunning a command CI's job already ran and
+                # passed; only the commands CI has no result for run in
+                # the runner, and the split is named on the review span.
+                ci_grounding = grounding_backing(
+                    ci_collected.items,
+                    event.head_sha,
+                    listing_complete=listing_completeness(ci_collected.failures),
+                    block_present=ci is not None,
+                )
                 ci_bytes = len(ci.content.text.encode("utf-8")) if ci else 0
                 # The delta highlight block (D83) takes the room the
                 # conversation and CI blocks left, sized like the CI
@@ -1465,6 +1506,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     history_source=history_source,
                     pr_body=pr_text,
                     tool_log=tool_log_sink,
+                    ci_backing=ci_grounding,
                 )
                 review = replace(
                     review,
@@ -2344,7 +2386,9 @@ def _setup_timing_runner(
     telemetry carries the extraction -- it writes to the probe's shared
     sink, the runners' events interleaving in the order they happened,
     as the protocol probe's shared telemetry does."""
-    child = Telemetry(clock, telemetry.sink, scrub=telemetry.scrub)
+    child = Telemetry(
+        clock, telemetry.sink, scrub=telemetry.scrub, mirror=telemetry.mirror
+    )
     report = run_session(
         args.sprites_factory(run.env),
         ledger,
@@ -2386,7 +2430,9 @@ def _setup_timing_concurrently(
             failures.append(exc)
 
     threads = [
-        threading.Thread(target=one, args=(index, name), name=f"atlas-probe-{name}")
+        threading.Thread(
+            target=context_target(one, index, name), name=f"atlas-probe-{name}"
+        )
         for index, name in enumerate(names)
     ]
     started: list[threading.Thread] = []

@@ -5045,6 +5045,10 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
         def __init__(self):
             self.waits: list[float] = []
 
+        @property
+        def background_claimed(self) -> bool:
+            return False
+
         def verdicts(self, specs, run, wait_s):
             self.waits.append(wait_s)
             return run()
@@ -5117,3 +5121,516 @@ def test_the_shared_memos_selection_routes_an_orphan_familys_tail():
     )
     assert "F401 unused" not in not_nearest
     assert "has no owning lens in this review's selection" not in not_nearest
+
+
+def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
+    """Speed item 1 (2026-12-07): when the pull request's own CI already
+    ran a declared command at the reviewed head and its job passed, the
+    pre-pass does not run that command again in the Sprite -- the CI
+    result stands in its place in the block, and only the commands CI has
+    no result for are executed here. The fallback is named on the review
+    span, not only in the block."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    share = SharedGrounding()
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), job(), FakeClock(), share, 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [["ruff check --force-exclude -- calc.py"]]
+    assert (
+        "- python3 -m pytest tests/ -q --cov=tooling -- the CI job passed "
+        "(clean, ran over the tree; in CI: ci / test)" in text
+    )
+    assert "ruff check --force-exclude -- calc.py -- exit 1" in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert "ruff check --force-exclude" in attributes["atlas.grounding.rerun"]
+    assert "python3 -m pytest" in attributes["atlas.grounding.ci_backed"]
+
+
+def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
+    """The attempt threads the review's CI backing into its grounding
+    pre-pass: a command CI's green job at the head already ran is not run
+    again in the runner, and its result reaches the first turn."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+
+    class Bridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "lint",
+                        "ruff check .",
+                        "ruff",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / lint gate",
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, "some-other-lens")
+        run_attempt(
+            job(), Bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+            ci_backing={
+                (".github/workflows/ci.yml", "ci / lint gate"): Conclusion.SUCCESS
+            },
+        )  # fmt: skip
+    assert runs == []
+    assert (
+        "- ruff check . -- the CI job passed "
+        "(clean, ran over the tree; in CI: ci / lint gate)"
+        in model.requests[0].messages[0].text
+    )
+
+
+def test_an_edited_workflow_fails_the_ci_backing_closed():
+    """The plan parses the merge-base tree's workflows, and the backing
+    comes from the head's own runs: a pull request that edits its
+    workflows -- a dropped step, a `continue-on-error`, an `if:` skip, a
+    `|| true` -- can make a declared command look green at the head when
+    nobody ran it there. While a workflow file is in the diff, CI backs
+    nothing: every declared command runs in the runner, the block names
+    no CI stand-in, and the touched paths are named on the review span."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(
+                GroundingResult(command, exit=1, tail="F401 unused")
+                for command in commands
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    workflow_diff = DIFF + (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,3 @@\n"
+        " name: ci\n"
+        "+jobs:\n"
+    )
+    the_job = replace(
+        job(),
+        changed=frozenset({"calc.py", ".github/workflows/ci.yml"}),
+        diff=workflow_diff,
+    )
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [
+        ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
+    ]  # fmt: skip
+    assert "in CI:" not in text
+    # Both runner results reach the evidence block, each with its own
+    # exit line.
+    assert "- python3 -m pytest tests/ -q --cov=tooling -- exit 1" in text
+    assert "- ruff check --force-exclude -- calc.py -- exit 1" in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]
+
+
+def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
+    """The gate reads the review's whole diff, not the attempt's own
+    changed set: a continuation round's `changed` is the lens's assigned
+    subset -- here narrowed to non-workflow files -- and a narrowed scope
+    must not reopen a gate the review's own diff holds shut. Verified to
+    fail when the gate reads the job's `changed` again."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(
+                GroundingResult(command, exit=1, tail="F401 unused")
+                for command in commands
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    workflow_diff = DIFF + (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,3 @@\n"
+        " name: ci\n"
+        "+jobs:\n"
+    )
+    # The continuation's narrowed assigned subset: no workflow file in it.
+    the_job = replace(job(), changed=frozenset({"calc.py"}), diff=workflow_diff)
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [
+        ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
+    ]  # fmt: skip
+    assert "in CI:" not in text
+    # Both runner results reach the evidence block, each with its own
+    # exit line.
+    assert "- python3 -m pytest tests/ -q --cov=tooling -- exit 1" in text
+    assert "- ruff check --force-exclude -- calc.py -- exit 1" in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]
+
+
+def test_the_rerun_span_list_carries_only_commands_that_ran():
+    """The rerun span list is the record of commands the pass executed in
+    the runner: a result with no exit -- the budget's, the bound's -- is
+    the evidence block's Not-run line to state, and never a rerun. The
+    not-run command's absence from the list is the pin: reverting the
+    filter puts it back and fails here."""
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class MixedBridge:
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            # The test command ran (a red exit, its tail captured); the
+            # lint command never started -- the pass's wall was spent.
+            return (
+                GroundingResult(commands[0], exit=1, tail="F401 unused"),
+                GroundingResult(
+                    commands[1], note="the pass's remaining wall could not fit it"
+                ),
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    the_job = replace(job(), changed=frozenset({"calc.py"}))
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            _grounding_evidence(MixedBridge(), the_job, FakeClock())
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    rerun = attributes["atlas.grounding.rerun"]
+    assert "python3 -m pytest tests/ -q --cov=tooling" in rerun
+    # The lint command's rewritten form -- the changed-file scoping -- is
+    # what a rerun entry would carry; the not-run result must not be
+    # listed in either form.
+    assert "ruff check --force-exclude" not in rerun
+
+
+def test_the_sweep_evidence_intro_names_the_bounded_slice():
+    """The intro sentence is what tells the lens its verdicts were read
+    against a bounded slice of the importing tests and that the cut is
+    named -- the decision record pins this sentence, so a test pins it
+    too."""
+    runs: list[int] = []
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, LENS)
+        run_attempt(
+            job(), _sweep_bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+        )  # fmt: skip
+    flat = " ".join(model.requests[0].messages[0].text.split())
+    assert "bounded slice of the tests that import its module" in flat
+    assert "the test files the pull request changed among them run first" in flat
+    assert "the verdict's note names it" in flat
+
+
+def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
+    """The block's cap spends its room on whole verdict lines and names
+    the cut with the block's own marker -- a cut note never loses its
+    tail mid-line, because the intro promises the note and a truncated
+    note is the one thing a survivor must not be read without."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    note = (
+        "the group's runs used a bounded slice of the importing test "
+        "files (the first 12 of 40); the survivor's own circumstance is "
+        "that its guard is unpinned by the slice"
+    )
+
+    class LongSweepBridge:
+        def sweep_plan(self, diff):
+            return tuple(
+                SweepSpec("calc.py", line, "negate-condition") for line in range(2, 42)
+            )
+
+        def grounding_plan(self):
+            return GroundingPlan((), ())
+
+        def sweep(self, specs, *, clock, budget_s=None):
+            return tuple(SweepVerdict(spec, "survived", note=note) for spec in specs)
+
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, LENS)
+        run_attempt(
+            job(), LongSweepBridge(), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+        )  # fmt: skip
+    text = model.requests[0].messages[0].text
+    rendered = [line for line in text.split("\n") if line.startswith("- calc.py:")]
+    assert len(rendered) < 40
+    assert all(line.endswith(f"survived ({note})") for line in rendered)
+    assert "[... truncated by atlas_reviewer ...]" in text
+
+
+def test_a_background_sweep_serves_the_sweep_lens_bounded():
+    """Speed item 1 (2026-12-07): the review's sweep runs on its own
+    background runner from the moment a Sprite is ready, and the sweep
+    lens's pre-pass waits on that result -- bounded -- instead of running
+    the mutants on its own runner."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    verdicts = (SweepVerdict(specs[0], "survived"),)
+    own_runs: list[int] = []
+
+    def own() -> tuple[SweepVerdict, ...]:
+        own_runs.append(1)
+        return verdicts
+
+    share = SharedSweep()
+    assert share.claim_background()
+
+    def background() -> None:
+        time.sleep(0.05)
+        share.complete(specs, verdicts)
+        share.finish_background()
+
+    threading.Thread(target=background, daemon=True).start()
+    got = share.background_result(specs, own, wait_s=10)
+    assert got == verdicts
+    assert own_runs == []
+
+
+def test_a_background_sweep_wait_that_expires_runs_nothing():
+    """The bounded wait expiring is no evidence, not a second sweep: the
+    lens's own runner never runs the mutants behind a background claim."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    own_runs: list[int] = []
+
+    def own() -> tuple[SweepVerdict, ...]:
+        own_runs.append(1)
+        return (SweepVerdict(specs[0], "survived"),)
+
+    share = SharedSweep()
+    assert share.claim_background()
+    assert share.background_result(specs, own, wait_s=0.05) is None
+    assert own_runs == []
+
+
+def test_an_unclaimed_memo_keeps_the_owner_path():
+    """A memo no background claimed -- a single-lens review, or a review
+    whose sweep stayed with the lenses -- behaves exactly as before: the
+    first caller owns the run and the others read its verdicts."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    verdicts = (SweepVerdict(specs[0], "survived"),)
+    runs: list[int] = []
+
+    def run() -> tuple[SweepVerdict, ...]:
+        runs.append(1)
+        return verdicts
+
+    share = SharedSweep()
+    assert not share.background_claimed
+    first = share.verdicts(specs, run, 10.0)
+    second = share.verdicts(specs, run, 10.0)
+    assert first == second == verdicts
+    assert runs == [1]
+    assert share.background_claimed is False
+
+
+def test_the_sweep_evidence_reads_a_background_sweep_not_its_own_runner():
+    """With a background claim on the review's memo, the sweep lens's
+    first turn carries the background's verdicts and its own bridge never
+    runs a chunk; before the background finishes inside the bound, the
+    block is absent rather than late."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    share = SharedSweep()
+    share.claim_background()
+    runs: list[int] = []
+    bridge = _sweep_bridge(runs)
+    empty = _sweep_evidence(bridge, job(), FakeClock(), share, 0.05)
+    assert empty == ""
+    assert runs == []
+    share.complete(specs, (SweepVerdict(specs[0], "survived"),))
+    share.finish_background()
+    text = _sweep_evidence(bridge, job(), FakeClock(), share, 10.0)
+    assert "calc.py:2 negate-condition: survived" in text
+    assert runs == []

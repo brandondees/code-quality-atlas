@@ -1715,6 +1715,19 @@ The draft status line carries `trace_id` when a span was
 recorded. `validate_export` runs at startup, so a bad endpoint or header
 stops the process before a review. The JSONL `--events` file is unchanged.
 
+The Sprite runner's telemetry events are mirrored into spans as they are
+recorded, when export is on: one span per event, named the event's step,
+under the span that was current on the thread the step ran on, with
+`atlas.phase`, the event's own fields as `atlas.<field>` attributes, and
+`atlas.lens` when the event was recorded under a lens span. Every
+pre-model phase a lens span otherwise hides is there -- the create gate's
+wait, the Sprite create and its retries, the policies, the toolchain and
+setup phases, the uploads and the unpack, the staging, the pre-passes'
+command runs, the CI-evidence fetches -- as are the review body's execs
+and tools and the teardown, so one Phoenix query can break a lens's
+critical path down. A failed event is an errored span. The JSONL file
+holds the same events either way.
+
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` are
 removed from the process environment while the exporter is built, so
 they are not merged into the request, and then restored. `cli.main`

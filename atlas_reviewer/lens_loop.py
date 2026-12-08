@@ -184,11 +184,17 @@ from atlas_reviewer.call_facts import (
     reset_events,
 )
 from atlas_reviewer.diffs import scope_text, split_files
+from atlas_reviewer.domain import Conclusion
 from atlas_reviewer.grounding import (
+    GroundingCommand,
     GroundingOutcome,
     GroundingPlan,
+    GroundingResult,
+    ci_backed_results,
     grounding_evidence,
+    merge_grounding_results,
     scoped_results,
+    workflows_touched_in_diff,
 )
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
@@ -212,6 +218,7 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.pricing import ModelTerms, PricingUnknownError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
 from atlas_reviewer.quotes import SourceText, Verified, check_all, with_head_files
+from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_CONCURRENCY,
     DEFAULT_CREATE_RETRIES,
@@ -1772,8 +1779,11 @@ NOTED_TIMEOUT_TOOLS = frozenset({"bash", "run_probe"})
 
 @dataclass(frozen=True)
 class LensJob:
-    """`first_turn` is fenced controller-assembled PR context; `changed` are
-    the PR's changed paths at head; `sources` is what quotes are checked
+    """`first_turn` is fenced controller-assembled PR context; `changed`
+    is what this attempt is held to: the PR's changed paths at head on a
+    first pass, the lens's own assigned subset of them on a continuation
+    round -- never the review's whole diff, which `diff` carries.
+    `sources` is what quotes are checked
     against. `diff` is the review's whole diff text; the shared prefix
     fences exactly the sections of the paths in `changed` (`diff_prefix_for`),
     so the coverage it attests is the coverage it held. The first turn's
@@ -2433,6 +2443,11 @@ class SharedSweep:
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entries: dict[tuple[SweepSpec, ...], _SweepEntry] = field(default_factory=dict)
+    # Set when the review's sweep is claimed for its background runner,
+    # and set again -- with the entries -- when that runner finishes,
+    # whatever its outcome. None: no background claim, the lenses' own
+    # owner path.
+    _background_done: threading.Event | None = None
 
     def verdicts(
         self,
@@ -2466,6 +2481,71 @@ class SharedSweep:
             # left to read it.
             return None
         return entry.verdicts
+
+    def claim_background(self) -> bool:
+        """Reserve the review's sweep for the background runner (speed
+        item 1, 2026-12-07): True for the caller that will run it, so the
+        sweep lenses wait on that runner's verdicts instead of running
+        the mutants on their own. Claimed once, before any lens starts."""
+        with self._lock:
+            if self._background_done is None:
+                self._background_done = threading.Event()
+                return True
+            return False
+
+    @property
+    def background_claimed(self) -> bool:
+        """Whether a background runner owns this review's sweep."""
+        return self._background_done is not None
+
+    def complete(
+        self, specs: Sequence[SweepSpec], verdicts: Sequence[SweepVerdict] | None
+    ) -> None:
+        """The background runner's verdicts, whatever they are, and the
+        completion signal the waiting sweep lenses read."""
+        key = tuple(specs)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _SweepEntry(threading.Event(), None)
+                self._entries[key] = entry
+            entry.verdicts = tuple(verdicts) if verdicts is not None else None
+            entry.done.set()
+            if self._background_done is not None:
+                self._background_done.set()
+
+    def finish_background(self) -> None:
+        """The background runner is done -- a refusal before it ran, an
+        exec that never reached the sweep -- so the waiters stop waiting."""
+        with self._lock:
+            if self._background_done is not None:
+                self._background_done.set()
+
+    def background_result(
+        self,
+        specs: Sequence[SweepSpec],
+        run: Callable[[], tuple[SweepVerdict, ...] | None],
+        wait_s: float,
+    ) -> tuple[SweepVerdict, ...] | None:
+        """The sweep lens's verdicts behind a background claim: wait
+        bounded for the background runner to finish, then read the entry
+        under these specs' key. `run` -- the caller's own sweep -- is
+        never invoked: a second sweep on the lens's own runner is exactly
+        what the background exists to avoid, so specs whose key the
+        background did not register get no evidence, the way an expired
+        wait already does. An unclaimed memo falls back to the owner
+        path."""
+        if not self.background_claimed:
+            return self.verdicts(specs, run, wait_s)
+        done = self._background_done
+        assert done is not None
+        if not done.wait(wait_s):
+            return None
+        with self._lock:
+            entry = self._entries.get(tuple(specs))
+            if entry is None or not entry.done.is_set():
+                return None
+            return entry.verdicts
 
 
 CACHE_WRITE_WAIT_S = 120.0
@@ -2633,12 +2713,38 @@ class _GroundingEntry:
     outcome: GroundingOutcome | None
 
 
+def _note_grounding_split(
+    note: Any | None,
+    backed: Mapping[GroundingCommand, GroundingResult],
+    executed: Sequence[GroundingResult],
+) -> None:
+    """The grounding split, on the review span (speed item 1,
+    2026-12-07): the declared commands the pull request's own CI already
+    ran at the reviewed head -- their results stand in the block -- and
+    the ones the pass still ran in the runner because CI had no result
+    for them. Trace-only detail (issue #926): the draft and the post
+    render neither."""
+    if note is None:
+        return
+    if backed:
+        note.set(
+            "atlas.grounding.ci_backed",
+            "; ".join(result.command.command for result in backed.values()),
+        )
+    if executed:
+        note.set(
+            "atlas.grounding.rerun",
+            "; ".join(result.command.command for result in executed if result.ran),
+        )
+
+
 def _grounding_evidence(
     bridge: Bridge,
     job: LensJob,
     clock: Clock,
     shared: SharedGrounding | None = None,
     wait_s: float = 0.0,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
@@ -2659,16 +2765,57 @@ def _grounding_evidence(
     def run() -> GroundingOutcome:
         try:
             plan = bridge.grounding_plan()
-            results = (
+            backing = ci_backing if ci_backing is not None else {}
+            # A late import: tracing imports this module's protocol types.
+            from atlas_reviewer.tracing import current_review
+
+            note = current_review()
+            # The gate reads the review's WHOLE diff, not the job's own
+            # changed set: on a continuation round the job's `changed` is
+            # the lens's narrowed assigned subset, and a narrowed scope
+            # must not reopen a gate the review's own diff holds shut.
+            touched = workflows_touched_in_diff(job.diff)
+            if touched:
+                # The plan parses the merge-base tree's workflows, and the
+                # backing comes from the head's own runs: a pull request
+                # that edits its workflows -- a dropped step, a
+                # `continue-on-error`, an `if:` skip, a `|| true` -- can
+                # make a declared command look green at the head when
+                # nobody ran it there. Fail closed: while a workflow file
+                # is in the diff, CI backs nothing and every declared
+                # command runs in the runner; the touched paths are named
+                # on the span (trace-only, issue #926).
+                backing = {}
+                if note is not None:
+                    note.set(
+                        "atlas.grounding.workflows_edited",
+                        "; ".join(sorted(touched)),
+                    )
+            backed, remaining = ci_backed_results(plan.commands, backing)
+            executed = (
                 scoped_results(
-                    plan.commands,
+                    remaining,
                     job.changed,
                     lambda commands: bridge.grounding(commands, clock=clock),
                     exists=lambda path: path in bridge.head_files(),
                 )
-                if plan.configured
+                if remaining
                 else ()
             )
+            results = merge_grounding_results(plan.commands, backed, executed)
+            if note is not None:
+                swallowed = [
+                    command.command
+                    for command in plan.commands
+                    if command.failure_swallowed
+                ]
+                if swallowed:
+                    # Commands marked as swallowing failure -- the
+                    # construct and shell rules the parse applies -- back
+                    # nothing and rerun; the span names them (trace-only,
+                    # issue #926), beside the backed and rerun lists.
+                    note.set("atlas.grounding.swallowed", "; ".join(swallowed))
+            _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
             # did not expect is the pass's failure, not the lens's crash:
@@ -2749,6 +2896,8 @@ def _sweep_evidence(
 
     if shared is None:
         verdicts = run()
+    elif shared.background_claimed:
+        verdicts = shared.background_result(specs, run, wait_s)
     else:
         verdicts = shared.verdicts(specs, run, wait_s)
     if verdicts is None:
@@ -2756,22 +2905,41 @@ def _sweep_evidence(
     lines = [
         "The controller swept the diff's changed conditions before this",
         "lens started, through the same machinery a mutate call uses:",
-        "each mutant ran against the test files that import its module.",
+        "each mutant ran against a bounded slice of the tests that",
+        "import its module -- the test files the pull request changed",
+        "among them run first; where the slice was cut short, the",
+        "verdict's note names it.",
         "A survivor means those tests still passed with the guard dropped",
         "or the comparison flipped -- the guard is unpinned. A kill means",
         "the tests pin it. An inconclusive or refused one proved nothing.",
         "",
     ]
+    verdict_lines = []
     for verdict in verdicts:
         spec = verdict.spec
         operand = "" if spec.operand is None else f" keep {spec.operand}"
         line = f"- {spec.path}:{spec.line} {spec.operator}{operand}: {verdict.outcome}"
         if verdict.note:
             line += f" ({verdict.note})"
-        lines.append(line)
-    text = "\n".join(lines)
-    if len(text) > SWEEP_EVIDENCE_CHARS:
-        text = text[: SWEEP_EVIDENCE_CHARS - 3] + "..."
+        verdict_lines.append(line)
+    # The cap spends its room on whole verdict lines, never a mid-line
+    # cut through a verdict's note -- the intro promises the note, and a
+    # truncated note is the one thing a survivor must not be read
+    # without -- and names the cut with the block's own marker.
+    intro = "\n".join(lines)
+    budget = SWEEP_EVIDENCE_CHARS - TRUNCATION_MARKER_CHARS
+    kept: list[str] = []
+    spent = len(intro) + 1
+    cut = False
+    for line in verdict_lines:
+        if spent + len(line) > budget:
+            cut = True
+            break
+        kept.append(line)
+        spent += len(line) + 1
+    text = intro + ("\n" + "\n".join(kept) if kept else "")
+    if cut:
+        text += "\n" + TRUNCATION_MARKER.strip("\n")
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), job.nonce)
 
 
@@ -2792,6 +2960,7 @@ def run_attempt(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AttemptOutcome:
     """Run one attempt to its end. `review_deadline` and `review_started`
     are on `clock.monotonic`; `attempt` is the attempt's number in its
@@ -2820,6 +2989,7 @@ def run_attempt(
         clock,
         shared_grounding,
         max(review_deadline - clock.monotonic(), 0.0),
+        ci_backing,
     )
     sweep_text = _sweep_evidence(
         bridge,
