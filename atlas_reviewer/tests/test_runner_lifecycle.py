@@ -5081,3 +5081,37 @@ def test_the_watchdog_timer_captures_the_runners_span_context(monkeypatch):
     # also records "outcome", so the watchdog's is the one to pin.
     (span,) = [s for s in exporter.get_finished_spans() if s.name == "fired"]
     assert format(span.context.trace_id, "032x") == review_id
+
+
+def test_the_create_span_carries_the_capacity_wait_flag():
+    """The create now waits for capacity server-side instead of failing at
+    once; the create span's duration is the create plus that wait, and the
+    flag is the attribute that says which it was."""
+    _, events = run_traced(FakeSprites(rules=OK_RULES))
+    (create,) = [e for e in events if (e.phase, e.step) == ("create", "create sprite")]
+    assert create.fields == {"wait_for_capacity": True}
+
+
+def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
+    """The flag is the span's start-time fields, not a success-only `after`
+    callback: a refused create's span records it the same way a settled
+    one does, so a Phoenix query reads every create the same way."""
+    telemetry = Telemetry(FakeClock())
+    api = FakeSprites(
+        fail_on={"create": RefusedError("Sprites HTTP 409: sprite already exists")}
+    )
+    with pytest.raises(CreateRefusedError):
+        run_disposable(
+            api,
+            MemoryLedger(),
+            RunnerJob(SOURCE_TARBALL, TOOLS),
+            name=NAME,
+            deadline_s=600.0,
+            clock=FakeClock(),
+            telemetry=telemetry,
+        )  # fmt: skip
+    (create,) = [
+        e for e in telemetry.events if (e.phase, e.step) == ("create", "create sprite")
+    ]
+    assert create.status == "error"
+    assert create.fields == {"wait_for_capacity": True}

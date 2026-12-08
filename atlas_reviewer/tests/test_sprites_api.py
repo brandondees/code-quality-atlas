@@ -29,6 +29,7 @@ from atlas_reviewer.runner import (
     HOLD_SOCKET_TAG,
 )
 from atlas_reviewer.sprites_api import (
+    CREATE_WINDOW_S,
     EXEC_STDIN_MAX_BYTES,
     REQUEST_ID_MAX_CHARS,
     SpritesClient,
@@ -70,7 +71,12 @@ def test_sprites_client_request_shapes():
         "rules": [{"action": "deny", "domain": "*"}]
     }
     assert json.loads(t.requests[3][3]) == {"memory": {"limit_mb": 1024}}
-    assert [r[4] for r in t.requests[:4]] == [StreamWindow(30.0)] * 4
+    assert [r[4] for r in t.requests[:4]] == [
+        StreamWindow(CREATE_WINDOW_S),
+        StreamWindow(30.0),
+        StreamWindow(30.0),
+        StreamWindow(30.0),
+    ]
     assert t.requests[2][3] is None
     exec_request = t.requests[4]
     assert exec_request[1].endswith("/exec?cmd=sh&cmd=-c&cmd=echo+hi&stdin=true")
@@ -78,6 +84,25 @@ def test_sprites_client_request_shapes():
     assert exec_request[2]["Content-Length"] == "5"
     assert exec_request[3] == b"stdin"
     assert exec_request[4] == StreamWindow(5.0, None)
+
+
+def test_create_sends_wait_for_capacity_and_uses_the_longer_window():
+    """CreateSpriteRequest's `wait_for_capacity`: the server holds the
+    request while it waits for capacity instead of failing at once, so
+    the create's own window is the capacity horizon, not the general
+    control window -- and never shorter than that window either."""
+    t = Recorder(ok(status=201))
+    SpritesClient(t, "t").create(NAME)
+    method, url, _headers, body, window, _ = t.requests[0]
+    assert (method, url) == ("POST", "https://api.sprites.dev/v1/sprites")
+    assert json.loads(body) == {"name": NAME, "wait_for_capacity": True}
+    assert window == StreamWindow(CREATE_WINDOW_S)
+
+
+def test_the_create_window_never_shrinks_below_the_general_one():
+    t = Recorder(ok(status=201))
+    SpritesClient(t, "t", timeout_s=300.0).create(NAME)
+    assert t.requests[0][4] == StreamWindow(300.0)
 
 
 def test_sprites_exec_without_input_has_the_same_shape_with_an_empty_body():
@@ -605,7 +630,13 @@ def test_a_review_sends_each_exec_its_own_budget_not_the_30s_default():
     assert headers["Content-Length"] == str(len(SOURCE_TARBALL))
     assert body == SOURCE_TARBALL
     assert window == StreamWindow(30.0)
-    assert {r[2] for r in server.requests} == {StreamWindow(30.0)}
+    # The create is the one control call on its own longer window
+    # (`wait_for_capacity`'s capacity horizon); every other control call
+    # rides the general 30s window.
+    assert {r[2] for r in server.requests} == {
+        StreamWindow(CREATE_WINDOW_S),
+        StreamWindow(30.0),
+    }
 
 
 def test_the_write_window_is_the_smaller_of_the_clients_and_the_callers():
@@ -665,3 +696,12 @@ def test_the_token_goes_only_in_the_authorization_header():
     for _, path, _, body in server.requests:
         assert token not in path
         assert body is None or token.encode() not in body
+
+
+def test_the_create_window_constant_is_pinned_over_the_general_window():
+    """The constant is the contract: the capacity horizon the create's own
+    429 schedule already waited out, and always above the 30s general
+    control window a default client uses, so a held request can never be
+    cut shorter than the window it replaced."""
+    assert CREATE_WINDOW_S == 120.0
+    assert CREATE_WINDOW_S > 30.0
