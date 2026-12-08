@@ -3343,7 +3343,9 @@ def _lenses(
             names,
             DIFF if diff is None else diff,
             trees() if the_trees is None else the_trees,
-            library=library if library is not None else StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
+            library=library
+            if library is not None
+            else StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
             model=model,
             limits=replace(LIMITS, pool_size=pool) if limits is None else limits,
             ledger=ledger(tmp_path),
