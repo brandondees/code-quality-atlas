@@ -968,6 +968,7 @@ def _queue_native(
         classifier=classifier,
         telemetry=telemetry,
         read_started=read_started,
+        requested_reviewer=decision.cleanup,
     )
 
 
@@ -1237,6 +1238,7 @@ def _admit_to_queue(
     classifier: PushClassifier | None,
     telemetry: Telemetry | None,
     read_started: float | None = None,
+    requested_reviewer: str = "",
 ) -> HttpResult:
     """Queue an admitted delivery, deciding keep-or-cancel first (#702).
 
@@ -1248,7 +1250,11 @@ def _admit_to_queue(
     supersede is decided by the queue alone, exactly as before this
     policy existed. `read_started` is when the handler began its GitHub
     reads; the classification gets what is left of the one shared read
-    budget after the admission read (round-1 review of #756, Minor 2)."""
+    budget after the admission read (round-1 review of #756, Minor 2).
+    `requested_reviewer` is the pending review-request identity a native
+    trigger named (#1052), recorded on the job for the post's cleanup;
+    a head kept as a pending follow-up does not carry it -- the follow-up
+    is the keep policy's own review, not the requested one."""
     settled: list[Job] = []
     candidate = (
         board.head_change_candidate(decision.event, at=decision.updated_at)
@@ -1257,7 +1263,10 @@ def _admit_to_queue(
     )
     if candidate is None:
         result = board.enqueue(
-            decision.event, at=decision.updated_at, superseded=settled
+            decision.event,
+            at=decision.updated_at,
+            superseded=settled,
+            requested_reviewer=requested_reviewer,
         )
     else:
         budget = (
@@ -1270,15 +1279,30 @@ def _admit_to_queue(
         )
         if verdict.cancel:
             result = board.enqueue(
-                decision.event, at=decision.updated_at, superseded=settled
+                decision.event,
+                at=decision.updated_at,
+                superseded=settled,
+                requested_reviewer=requested_reviewer,
             )
         else:
             result = board.keep_head(
-                decision.event, at=decision.updated_at, superseded=settled
+                decision.event,
+                at=decision.updated_at,
+                superseded=settled,
+                requested_reviewer=requested_reviewer,
             )
     if worker is not None:
         for job in settled:
             worker._stored_supersede(job, JobState.SUPERSEDED)
+    if result is Enqueue.DUPLICATE and requested_reviewer and worker is not None:
+        # The duplicate path drops nothing (#1052): the identity rides to
+        # the active job, whose own post will clean the pin up, or -- a
+        # settled head -- straight to the remover, which fires only for
+        # a head whose review the poster has recorded as posted. A STALE
+        # result is left alone deliberately: the head was superseded, a
+        # newer head owns this pull request's review queue, and the pin
+        # is the newer head's question.
+        worker.attach_or_remove_request(decision.event, requested_reviewer)
     if result is Enqueue.FULL:
         return HttpResult(503, b"full\n", "full")
     return HttpResult(202, f"{result.value}\n".encode(), result.value)
@@ -1557,6 +1581,7 @@ class Worker:
         funding: FundingSelector | None = None,
         tenant_active: Callable[[], bool] | None = None,
         status: service_status.StatusSink | None = None,
+        request_cleaner: Callable[[PrEvent, str], bool] | None = None,
     ) -> None:
         self._board = board
         self._runner = runner
@@ -1592,6 +1617,12 @@ class Worker:
         # constructions, and a deployment without the App credentials --
         # publishes no status, exactly as it posts no review.
         self._status = status
+        # The pending-request cleanup (issue #1052): the poster's own
+        # removal of the reviewer request a native trigger left pending,
+        # run best-effort after a successful post. None -- the tests'
+        # direct constructions, and a deployment that publishes nothing
+        # -- removes nothing.
+        self._request_cleaner = request_cleaner
 
     def _status_update(
         self,
@@ -2269,6 +2300,12 @@ class Worker:
         except Exception as exc:  # noqa: BLE001 -- a post failure must not post again here
             self._defer_post(job, f"{type(exc).__name__}: {exc}")
             return
+        # The pending request a native trigger left on the pull request
+        # (#1052) is removed once the head's review is on it; the
+        # removal's ordering and coordination live in
+        # `_cleanup_request`, and it runs before the settle it belongs
+        # to.
+        self._cleanup_request(job, report, fields)
         committed = self._settle(
             job, JobState.DONE, covered=report.coverage_complete is True
         )
@@ -2299,6 +2336,107 @@ class Worker:
         else:
             # Completion is tied to the posted review (issue #910).
             self._status_update(job.event, service_status.COMPLETED)
+
+    def _cleanup_request(
+        self, job: Job, report: ReviewReport, fields: dict[str, str | int]
+    ) -> None:
+        """The pending request a native trigger left on the pull request
+        (#1052) is removed once the head's review is on it: after this
+        run's post, or when the retry finds the review already there. A
+        refused review's error post is not the served review, so its
+        request stays pending -- the pull request keeps showing the
+        request was not answered. The removal runs before the settle it
+        belongs to: a crash between the two leaves the job posting, and
+        the already-posted retry heals it -- the reverse order would
+        lose the identity to the trimmed job and leave the pin forever.
+        The identity is the queue's own final read (`begin_cleanup`),
+        taken under the queue lock together with the decision that the
+        read is final, so an attach landing mid-send is honored here and
+        an attach landing after it is refused into the remover, whose
+        ledger gate matches the state this send left."""
+        if report.review_error:
+            return
+        identity = self._board.begin_cleanup(job)
+        if identity:
+            self._remove_request(job, fields, identity)
+
+    def _remove_request(
+        self, job: Job, fields: dict[str, str | int], identity: str
+    ) -> None:
+        """The best-effort removal of the pending review request the
+        native trigger left (issue #1052): the poster's own DELETE, with
+        the posting token. See `_request_removal` for the failure
+        discipline. The identity comes from the send's final read
+        (`begin_cleanup`), not a fresh read of the job: the decision it
+        belongs to was taken once, under the queue lock."""
+        self._request_removal(job.event, identity, fields)
+
+    def attach_or_remove_request(self, event: PrEvent, requested_reviewer: str) -> None:
+        """The webhook handler's duplicate path (issue #1052): a native
+        re-request of a head the queue already holds. An active job
+        takes the identity, and its own post cleans the pin up; a head
+        with no active job is settled, and the removal itself decides --
+        it fires only for a head whose review the poster has recorded as
+        posted, so a superseded head's pin stays where it is. A failed
+        head is not on this path at all: its re-request takes the retry
+        install with the identity, so the pin comes off when the re-run
+        posts. A job already carrying a different identity keeps it --
+        its post removes that one -- and the refused identity is named
+        on the telemetry beside the one that was kept. Best-effort end
+        to end: a failure is the telemetry's record and nothing else."""
+        if self._request_cleaner is None:
+            return
+        fields = {**_fields(event), "reviewer": requested_reviewer}
+        outcome, held = self._board.attach_requested_reviewer(event, requested_reviewer)
+        if outcome == "attached":
+            self._telemetry.record("service", "review request attached", fields)
+            return
+        if outcome == "conflict":
+            # The job keeps the identity its post will remove; this
+            # request's own identity is the one dropped, and the record
+            # names both, so the surviving pin is traceable.
+            self._telemetry.record(
+                "service",
+                "review request conflict",
+                {**fields, "held": held},
+            )
+            return
+        self._request_removal(event, requested_reviewer, _fields(event))
+
+    def _request_removal(
+        self, event: PrEvent, identity: str, fields: dict[str, str | int]
+    ) -> None:
+        """One best-effort pending-request removal. A failure -- a
+        permission loss, a network error -- is the telemetry's record
+        and nothing else: the review is already on the pull request, and
+        nothing about it may be undone or retried into a second post.
+        The identity rides the record, so an operator can see which pin
+        failed to come off. A worker built with no cleaner -- the tests'
+        direct constructions, and a deployment that publishes nothing --
+        removes nothing; a remover that reports the pin untouched (the
+        head's review is not in the posted ledger) records that, so the
+        pin's survival is a visible decision, never a silence. The
+        records go through the isolated `_record` helper: a log write
+        that raises must not change the posted review's terminal
+        outcome."""
+        if self._request_cleaner is None:
+            return
+        detail = {**fields, "reviewer": identity}
+        try:
+            removed = self._request_cleaner(event, identity)
+        except Exception as exc:  # noqa: BLE001 -- the post is already committed
+            _record(
+                self._telemetry,
+                "review request removal failed",
+                detail,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        _record(
+            self._telemetry,
+            "review request removed" if removed else "review request kept",
+            detail,
+        )
 
     def _record_post_refusal(
         self, job: Job, fields: dict[str, str | int], error: str
@@ -2972,6 +3110,7 @@ def serve(
     post_config_reason: str = "",
     spend: DailySpend | None = None,
     status: service_status.StatusSink | None = None,
+    request_cleaner: Callable[[PrEvent, str], bool] | None = None,
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
@@ -3058,6 +3197,7 @@ def serve(
             funding=selector,
             tenant_active=_installation_has_credentials(tenant_source),
             status=status,
+            request_cleaner=request_cleaner,
         )
         server = ReviewServer(config, board, log)
         server.worker = worker
@@ -3664,6 +3804,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             ),
             run_secrets=run_secrets,
             status=status,
+            request_cleaner=publisher.remove_requested_reviewer,
         )
     except KeyboardInterrupt:
         return 0

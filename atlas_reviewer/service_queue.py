@@ -75,6 +75,20 @@ class Job:
     attempts: int = 0
     retry_at: float = 0.0
     cancel: threading.Event = field(default_factory=threading.Event)
+    # The pending review-request identity a native trigger named for
+    # this head (issue #1052): the decoy login, or ``team:<org>/<slug>``
+    # for a configured team. Empty on admission -- the event-driven and
+    # comment-triggered reviews name none -- but the duplicate path can
+    # attach one to an active job later, so an empty field is no promise
+    # that the head was never requested.
+    requested_reviewer: str = ""
+    # The send's final-read mark (#1052): set, in memory only, by the
+    # board when the worker takes the identity it will remove, so an
+    # attach landing after that read is refused into the remover instead
+    # of promising a cleanup nothing will do. Not persisted: a restart
+    # forgets it, and the already-posted retry re-decides, which is what
+    # heals a crash between the read and the removal.
+    cleanup_decided: bool = False
 
     def key(self) -> tuple[str, int, str]:
         return (self.event.repo, self.event.pr_number, self.event.head_sha)
@@ -89,6 +103,7 @@ class Job:
             "attempts": self.attempts,
             "retry_at": self.retry_at,
             "delta_from": self.event.delta_from,
+            "requested_reviewer": self.requested_reviewer,
         }
 
 
@@ -160,6 +175,7 @@ class Board:
         at: datetime | None = None,
         superseded: list[Job] | None = None,
         delta_from: str = "",
+        requested_reviewer: str = "",
     ) -> Enqueue:
         """``at`` is the pull request's ``updated_at`` on this delivery.
         A different head cancels the current review only when ``at`` is
@@ -216,7 +232,9 @@ class Board:
             if active >= self._max_remembered and not replaces:
                 return Enqueue.FULL
             inherited = delta_from or self._queued_delta_from(event)
-            settled = self._install(event, at, failed_job, inherited)
+            settled = self._install(
+                event, at, failed_job, inherited, requested_reviewer
+            )
             if superseded is not None:
                 superseded.extend(settled)
             self._cv.notify()
@@ -260,6 +278,7 @@ class Board:
         *,
         at: datetime | None = None,
         superseded: list[Job] | None = None,
+        requested_reviewer: str = "",
     ) -> Enqueue:
         """Hold a pushed head back while an earlier review of this pull
         request keeps running (#702, D79).
@@ -309,7 +328,7 @@ class Board:
                 )
                 if active >= self._max_remembered and not replaces:
                     return Enqueue.FULL
-                installed = self._install(event, at, None, "")
+                installed = self._install(event, at, None, "", requested_reviewer)
                 if superseded is not None:
                     superseded.extend(installed)
                 self._cv.notify()
@@ -435,6 +454,66 @@ class Board:
         self._jobs.append(Job(event, JobState.QUEUED))
         return _TakePlan(event, pending)
 
+    def attach_requested_reviewer(
+        self, event: PrEvent, requested_reviewer: str
+    ) -> tuple[str, str]:
+        """Attach the pending review-request identity to the still-active
+        job of this head (#1052), under one lock and one save, and say
+        what happened: ``(attached, "")`` when an active job took it;
+        ``(conflict, held)`` when the job already carries a different
+        identity -- the job's post removes the one it carries, so an
+        overwrite would trade a surviving pin for another silently, and
+        the refused identity is the caller's to name on the telemetry
+        beside the one that was kept; ``(none, "")`` when no active job
+        carries the key -- the head is settled, failed or pending -- or
+        when the job is inside its send. There the attach coordinates
+        with the send's own final read (`begin_cleanup`): before that
+        read, the attach lands and the in-flight send removes the pin;
+        after it, the decision is closed and the attach is refused into
+        the remover, whose ledger gate -- the head was just posted --
+        removes the pin the refused request left. Either way the pin
+        does not outlive the review that served it. A re-request of the
+        identity the job already carries attaches cleanly: it is the
+        same request delivered twice."""
+        with self._cv:
+            for job in self._jobs:
+                if (
+                    job.key() == (event.repo, event.pr_number, event.head_sha)
+                    and job.state in _ACTIVE
+                    and not job.superseded
+                ):
+                    if job.cleanup_decided:
+                        return "none", ""
+                    if (
+                        job.requested_reviewer
+                        and job.requested_reviewer.lower() != requested_reviewer.lower()
+                    ):
+                        return "conflict", job.requested_reviewer
+                    previous = job.requested_reviewer
+                    job.requested_reviewer = requested_reviewer
+                    try:
+                        self._save()
+                    except Exception:
+                        job.requested_reviewer = previous
+                        raise
+                    self._cv.notify()
+                    return "attached", ""
+            return "none", ""
+
+    def begin_cleanup(self, job: Job) -> str:
+        """The send's final read of the pending-review identity it will
+        remove (#1052), taken under the queue lock together with the
+        decision that the read is final: an attach landing before this
+        call is honored by the send, an attach landing after it is
+        refused into the remover, whose ledger gate -- the head was just
+        posted -- removes the pin the refused request left. The mark is
+        in-memory only: a restart forgets it, and the already-posted
+        retry re-decides, which is what heals a crash between the read
+        and the removal."""
+        with self._cv:
+            job.cleanup_decided = True
+            return job.requested_reviewer
+
     def settle(
         self, job: Job, state: JobState, *, covered: bool = True
     ) -> tuple[JobState, PrEvent | None]:
@@ -548,8 +627,12 @@ class Board:
         at: datetime | None,
         failed_job: Job | None,
         delta_from: str = "",
+        requested_reviewer: str = "",
     ) -> tuple[Job, ...]:
-        """Swap in ``event`` and save. A failed save puts the memory back."""
+        """Swap in ``event`` and save. A failed save puts the memory back.
+        ``requested_reviewer`` is the pending review-request identity the
+        triggering delivery named (#1052), recorded on the job so the
+        post that serves this head can remove it."""
         head_key = (event.repo, event.pr_number)
         previous_head = self._heads.get(head_key)
         if failed_job is not None:
@@ -572,7 +655,9 @@ class Board:
                 settled.append(job)
                 job.state = JobState.SUPERSEDED
         installed = replace(event, delta_from=delta_from or event.delta_from)
-        self._jobs.append(Job(installed, JobState.QUEUED))
+        self._jobs.append(
+            Job(installed, JobState.QUEUED, requested_reviewer=requested_reviewer)
+        )
         self._heads[head_key] = (event.head_sha, at)
         try:
             self._save()
@@ -1003,6 +1088,7 @@ def _job(item: object, path: Path) -> Job:
         raise QueueError(f"review queue {path} holds a job with no superseded flag")
     attempts = item.get("attempts", 0)
     retry_at = item.get("retry_at", 0)
+    requested_reviewer = item.get("requested_reviewer", "")
     if (
         isinstance(attempts, bool)
         or not isinstance(attempts, int)
@@ -1010,7 +1096,18 @@ def _job(item: object, path: Path) -> Job:
         or not isinstance(retry_at, (int, float))
     ):
         raise QueueError(f"review queue {path} holds a job with a bad retry record")
-    return Job(event, state, superseded, attempts, float(retry_at))
+    if not isinstance(requested_reviewer, str):
+        raise QueueError(
+            f"review queue {path} holds a job with a bad requested-reviewer record"
+        )
+    return Job(
+        event,
+        state,
+        superseded,
+        attempts,
+        float(retry_at),
+        requested_reviewer=requested_reviewer,
+    )
 
 
 def _seen(raw: object, path: Path) -> list[tuple[str, int, str]]:

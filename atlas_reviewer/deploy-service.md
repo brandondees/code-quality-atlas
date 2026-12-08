@@ -113,7 +113,27 @@ draft flag with the read's answer authoritative, and dedupes with the
 comment trigger through the same queue, so a comment and a request on
 the same head produce one review. The App's own bot login and every
 configured decoy login are dropped before any policy check, on either
-trigger.
+trigger. After a successful post on the head a native request
+triggered, the service removes the pending reviewer request with the
+posting token (`DELETE` on the requested reviewers, the decoy login or
+the configured team slug) -- best effort: a 404 or 422 is the request
+already gone, any other failure is recorded on the telemetry only, and
+a refused or failed review removes nothing, so the pull request keeps
+showing the request was not served. Assignments are left alone:
+removing one needs an `issues: write` grant the posting token does not
+hold, and an assignment is not a pending state. The identity survives
+the queue's other answers too: a native re-request of a head the queue
+already holds attaches the identity to the still-active job, whose own
+post removes the pin; a re-request of a settled head goes to the
+remover directly, which fires only when the poster has that head's
+review recorded as posted. Left deliberately unplumbed, each named: a
+stale re-request (a superseded head — a newer head owns the pull
+request's review queue), a head held as a pending follow-up by the
+keep policy (its follow-up posts without the identity), and a full
+queue — the delivery is refused with 503 and nothing is stored, and
+GitHub does not redeliver failed deliveries on its own, so the request
+is served only when it is redelivered — by hand, or by a configured
+redelivery script — after capacity returns.
 
 The OpenInference export settings ride the same non-secret route into
 the review child: when `ATLAS_OTEL_ENDPOINT` is set on the Machine (with

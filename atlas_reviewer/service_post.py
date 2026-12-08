@@ -1182,6 +1182,29 @@ class ReviewPoster:
         _raise_for_status(response, "GitHub pull-request diff")
         return response.body.decode("utf-8", errors="replace")
 
+    def _pull_head(self, event: PrEvent) -> str:
+        """The pull request's current head SHA, one JSON read: the
+        currency check the pending-request removal runs before its
+        DELETE, so an old head's ledger entry cannot authorize removing
+        a newer request's pin. A reply without a usable head raises --
+        the removal's caller records the gap and the pin stays."""
+        owner, name = event.repo.split("/", 1)
+        url = (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/"
+            f"{quote(name, safe='')}/pulls/{event.pr_number}"
+        )
+        response = self._request("GET", url, None)
+        _raise_for_status(response, "GitHub pull request")
+        try:
+            data = json.loads(response.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BoundaryError("GitHub pull request returned non-JSON") from exc
+        head = data.get("head") if isinstance(data, dict) else None
+        sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise BoundaryError("GitHub pull request names no head sha")
+        return sha
+
     def _pull_base(self, event: PrEvent) -> str:
         """The pull request's base tip, the comparison's base end: one
         JSON read of the pull request, whose `base.sha` is a commit SHA
@@ -1252,6 +1275,58 @@ class ReviewPoster:
             f"{self._api_url}/repos/{owner_q}/{name_q}/pulls/"
             f"{event.pr_number}/reviews?per_page=100"
         )
+
+    def remove_requested_reviewer(self, event: PrEvent, identity: str) -> bool:
+        """Remove the pending review request a native trigger left
+        (issue #1052): ``DELETE /repos/{repo}/pulls/{number}/requested_
+        reviewers`` with the posting token -- the token's pull_requests:
+        write is the only write it holds, and the only one the removal
+        needs. ``identity`` is the login requested, or
+        ``team:<org>/<slug>`` for a configured team, whose slug goes in
+        the body's ``team_reviewers``.
+
+        Two gates stand before the DELETE, and either answering False
+        means the pin stays. The first is the ledger: the removal fires
+        only for a head whose review this poster has recorded as posted,
+        so a caller that reaches for a head whose review never landed
+        leaves the request where it is. The second is currency: the
+        requested-reviewers list is the pull request's, not a commit's,
+        so the head the ledger names must still be the pull request's
+        current head -- a delayed re-request of an old head carries an
+        authorization its own review earned, not one over the newer
+        request a later head is waiting on. A 404 or 422 from the DELETE
+        is the request already gone -- the ordinary race with the
+        requester's own undo, or a GitHub that never pinned it -- and
+        reads as done, True. Any other refusal or error raises, and the
+        worker records it on the telemetry only: nothing here undoes the
+        review the post just landed."""
+        if self._ledger.seen(post_key(event)) is None:
+            return False
+        if self._pull_head(event) != event.head_sha:
+            # The ledger records that this head was once posted; removal
+            # also needs it to still be the pull request's current head.
+            # A delayed or redelivered request for an old head must not
+            # remove the pin a newer request left pending: the
+            # requested-reviewers list is the pull request's, not a
+            # commit's, and the old head's authorization ends at its own
+            # review.
+            return False
+        owner, name = event.repo.split("/", 1)
+        url = (
+            f"{self._api_url}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+            f"/pulls/{event.pr_number}/requested_reviewers"
+        )
+        slug = identity.removeprefix("team:").partition("/")[2]
+        body = (
+            {"team_reviewers": [slug]}
+            if identity.startswith("team:")
+            else {"reviewers": [identity]}
+        )
+        response = self._request("DELETE", url, json.dumps(body).encode())
+        if response.status in {404, 422}:
+            return True
+        _raise_for_status(response, "GitHub review-request removal")
+        return True
 
     def _remaining(self) -> float | None:
         deadline = getattr(self._attempt, "deadline", None)
