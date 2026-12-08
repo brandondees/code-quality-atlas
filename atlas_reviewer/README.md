@@ -1340,7 +1340,10 @@ eval only through the conversation block — no `rounds.jsonl`, the
 owner's 2026-11-26 decision — and the fixture-root `REVIEW.md` and
 `agents-md.txt` are the default branch's files as they stand today (the
 setup spec is today's, not the anchor-time one); the anchor-time copies
-ride in the trees, where the merge-base config read takes them. Each
+ride in the trees, where the merge-base config read takes them. A repo
+whose default branch carries no REVIEW.md or AGENTS.md is a legitimate
+snapshot state: the 404s read as absent, the fixture builds without the
+files, and the manifest records which were absent. Each
 fixture's `FIXTURE.md` documents its own provenance — #661's
 reconstructed round-5 body and rebased-away lineage, #640's current-body
 caveat — and the command line that rebuilds it.

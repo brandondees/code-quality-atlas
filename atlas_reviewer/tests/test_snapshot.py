@@ -25,6 +25,8 @@ from pathlib import Path
 import pytest
 
 from atlas_reviewer import cli
+from atlas_reviewer.conversation import guidelines_block
+from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.history_source import fixture_history
 from atlas_reviewer.snapshot import (
@@ -640,6 +642,195 @@ def test_the_snapshot_build_command_writes_the_fixture_offline(tmp_path, monkeyp
     assert f"{head} refs/heads/atlas-history" in bundle_heads
     assert (out / "source.tar.gz").read_bytes() == b"head tarball bytes"
     assert (out / f"source-{base[:7]}.tar.gz").read_bytes() == b"base tarball bytes"
+
+
+class _MissingGuidanceReader(_FakeRouteReader):
+    """The shipped reader's 404 shape: a guidance file's read fails with
+    the HTTP status the shipped reader attaches, so the fixture's build
+    sees the file being absent, not a broken read."""
+
+    def raw(self, path: str, *, accept: str | None = None) -> bytes:
+        # GitHub answers a missing file with its own 404 before the fake
+        # router's prefix matching could serve anything else.
+        if "REVIEW.md" in path or "AGENTS.md" in path:
+            raise SnapshotFetchError(f"gh api {path}: Not Found (HTTP 404)", 404)
+        return super().raw(path, accept=accept)
+
+
+def _guidance_routes(spec_repo: str, base: str, head: str) -> dict[str, object]:
+    return {
+        f"repos/{spec_repo}/pulls/9": {
+            "number": 9,
+            "title": "t",
+            "body": "github body",
+            "user": {"login": "u"},
+            "head": {"sha": "f" * 40, "ref": "branch"},
+            "base": {"ref": "main"},
+            "changed_files": 99,
+            "draft": False,
+        },
+        f"repos/{spec_repo}/pulls/9/commits": [],
+        f"repos/{spec_repo}/pulls/9/reviews": [],
+        f"repos/{spec_repo}/pulls/9/comments": [],
+        f"repos/{spec_repo}/issues/9/comments": [],
+        f"repos/{spec_repo}": {"default_branch": "main"},
+        f"repos/{spec_repo}/commits/": {"check_runs": []},
+        f"repos/{spec_repo}/actions/runs": {"workflow_runs": []},
+        f"repos/{spec_repo}/tarball/{head}": b"head tarball bytes",
+        f"repos/{spec_repo}/tarball/{base}": b"base tarball bytes",
+    }
+
+
+def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
+    tmp_path, monkeypatch
+):
+    """A repo with no REVIEW.md or AGENTS.md is a legitimate state for a
+    snapshot (a third-party benchmark repo): a 404 for each file reads
+    as absent, the fixture builds without them, and the manifest records
+    which were absent -- while the replayed review reads its absence
+    through the fixture's own 404 and takes the ordinary unconfigured
+    repo: default settings, no review_setup_files. Fails on the reverted
+    builder, which aborted the whole build on the 404s."""
+    base, _first, head = _seed_repo(tmp_path / "seed")
+    spec_repo = "o/r"
+    monkeypatch.setattr(
+        cli,
+        "GhApiReader",
+        lambda: _MissingGuidanceReader(_guidance_routes(spec_repo, base, head)),
+    )
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "snapshot-build",
+            "--repo",
+            spec_repo,
+            "--pr",
+            "9",
+            "--head-sha",
+            head,
+            "--base-sha",
+            base,
+            "--branch",
+            "branch",
+            "--cutoff",
+            "2026-01-01T00:00:00Z",
+            "--out",
+            str(out),
+            "--repo-root",
+            str(tmp_path / "seed"),
+        ],
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_OK, out_err.getvalue()
+    assert not (out / "REVIEW.md").exists()
+    assert not (out / "agents-md.txt").exists()
+    manifest = json.loads((out / "snapshot.json").read_text())
+    assert manifest["absent"] == ["REVIEW.md", "AGENTS.md"]
+    # The replayed review reads its absence through the fixture's own
+    # 404 and takes the ordinary unconfigured repo: default settings, no
+    # review_setup_files, no proposals, no guidelines block.
+    replay = FixtureGitHub(out)
+    proposals, notes = cli._run_proposals(replay, PrEvent(spec_repo, 9, head))
+    assert (proposals, notes) == ((), ())
+    spec, spec_notes = cli._setup_commands(replay, PrEvent(spec_repo, 9, head))
+    assert spec is None and spec_notes == ()
+    block, block_notes = guidelines_block(
+        spec_repo, replay, scrub=lambda s: s, room=None
+    )
+    assert block is None and block_notes == ()
+
+
+def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
+    tmp_path, monkeypatch
+):
+    """Only a 404 reads as absent. A non-404 failure (auth, 5xx) still
+    aborts the build with its named error, and so does a guidance read
+    that fails without any status at all -- the guard that keeps the
+    absent handling from swallowing a broken read."""
+    base, _first, head = _seed_repo(tmp_path / "seed")
+    spec_repo = "o/r"
+    routes = _guidance_routes(spec_repo, base, head)
+    routes[f"repos/{spec_repo}/contents/REVIEW.md?ref=main"] = b"setup"
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _FakeRouteReader(routes))
+
+    class _Denied(_FakeRouteReader):
+        def raw(self, path: str, *, accept: str | None = None) -> bytes:
+            if "AGENTS.md" in path:
+                raise SnapshotFetchError(f"gh api {path}: Forbidden (HTTP 403)", 403)
+            return super().raw(path, accept=accept)
+
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _Denied(routes))
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "snapshot-build",
+            "--repo",
+            spec_repo,
+            "--pr",
+            "9",
+            "--head-sha",
+            head,
+            "--base-sha",
+            base,
+            "--branch",
+            "branch",
+            "--cutoff",
+            "2026-01-01T00:00:00Z",
+            "--out",
+            str(out),
+            "--repo-root",
+            str(tmp_path / "seed"),
+        ],
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
+    assert "the snapshot build failed" in out_err.getvalue()
+    assert not (out / "REVIEW.md").exists()
+
+    # A guidance read that fails with no status at all -- a fake or a
+    # transport that cannot name an HTTP status -- stays the abort it
+    # is, never read as the file being absent.
+    class _Unnamed(_FakeRouteReader):
+        def raw(self, path: str, *, accept: str | None = None) -> bytes:
+            if "AGENTS.md" in path:
+                raise SnapshotFetchError(f"gh api {path}: not served")
+            return super().raw(path, accept=accept)
+
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _Unnamed(routes))
+    out2 = tmp_path / "fixture-2"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "snapshot-build",
+            "--repo",
+            spec_repo,
+            "--pr",
+            "9",
+            "--head-sha",
+            head,
+            "--base-sha",
+            base,
+            "--branch",
+            "branch",
+            "--cutoff",
+            "2026-01-01T00:00:00Z",
+            "--out",
+            str(out2),
+            "--repo-root",
+            str(tmp_path / "seed"),
+        ],
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
+    assert not (out2 / "REVIEW.md").exists()
 
 
 # --- the stage-0 runs: the real driver over the committed anchors ---
