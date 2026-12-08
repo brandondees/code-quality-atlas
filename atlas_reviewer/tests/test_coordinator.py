@@ -1640,29 +1640,60 @@ def test_the_lenses_first_requests_share_the_cached_block_byte_for_byte(tmp_path
 def test_the_pools_lenses_share_one_cache_write_barrier(tmp_path, monkeypatch):
     """Speed item 4: the review builds one barrier and hands it to every
     lens run, so the lenses' first calls claim and land on the same
-    object -- the mechanism that turns each lens's own prefix write into
-    a read of the first one's."""
+    object. The factory records the instances it built, so a review that
+    built one barrier per lens fails here -- the shared claims list
+    alone cannot see that."""
     from atlas_reviewer import coordinator
     from atlas_reviewer.lens_loop import SharedCacheWrite
 
     from .test_lens_loop import RoomModel
 
-    claims: list[float] = []
+    built: list[SharedCacheWrite] = []
+    claims: list[tuple[str, float]] = []
 
     class Recording(SharedCacheWrite):
-        def claim(self, wait_s: float) -> bool:
-            claims.append(wait_s)
-            return super().claim(wait_s)
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            claims.append((key, wait_s))
+            return super().claim(key, wait_s)
 
-    monkeypatch.setattr(coordinator, "SharedCacheWrite", Recording)
+    def one_barrier() -> SharedCacheWrite:
+        barrier = Recording()
+        built.append(barrier)
+        return barrier
+
+    monkeypatch.setattr(coordinator, "SharedCacheWrite", one_barrier)
     models = [
         RoomModel([final(), final()]),
         RoomModel([READ_ALL, _acknowledge]),
     ]
     result, _sprites = _lenses(tmp_path, [LENS, OTHER], models[0], models=models)
+    assert len(built) == 1
     assert len(claims) == 2
     assert result.lenses[0].state is LensState.CLEAN
     assert result.lenses[1].state is LensState.CLEAN
+
+
+def test_a_single_lens_review_builds_no_barrier(tmp_path, monkeypatch):
+    """The barrier is the pool's mechanism: a single-lens `review_lens`
+    run has no other lens's first call to wait for, and builds no barrier
+    at all."""
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.lens_loop import SharedCacheWrite
+
+    from .test_lens_loop import RoomModel
+
+    built: list[SharedCacheWrite] = []
+
+    def counting() -> SharedCacheWrite:
+        barrier = SharedCacheWrite()
+        built.append(barrier)
+        return barrier
+
+    monkeypatch.setattr(coordinator, "SharedCacheWrite", counting)
+    model = RoomModel([final(), final()])
+    result, _model, _sprites = review(tmp_path, [], model=model)
+    assert built == []
+    assert result.lenses[0].state is LensState.CLEAN
 
 
 def test_a_prior_round_that_does_not_fit_is_omitted_and_a_new_head_can_approve(

@@ -48,11 +48,13 @@ from atlas_reviewer.lens_loop import (
     ModelTurn,
     SharedCacheWrite,
     SharedGrounding,
+    SharedPrefix,
     SharedSweep,
     Spend,
     ToolResults,
     TurnRequest,
     UserText,
+    _cache_write_claim,
     _DiffPages,
     _grounding_evidence,
     _Progress,
@@ -3069,18 +3071,51 @@ def test_a_job_without_the_split_fields_keeps_the_whole_first_turn(tmp_path):
 # ------------------------------------------------------- the write barrier
 
 
+@dataclass
+class _LandedEvent:
+    """An event stand-in that is already set: the fast path a landed
+    barrier hands every later arrival."""
+
+    def wait(self, wait_s: float) -> bool:
+        return True
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return True
+
+
+@dataclass
+class _SlowEvent:
+    """An event stand-in whose wait consumes fake-clock time, the way a
+    real blocking wait consumes wall time, and then reports the land."""
+
+    clock: FakeClock
+
+    def wait(self, wait_s: float) -> bool:
+        self.clock.advance(2.5)
+        return True
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return False
+
+
 def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
     """Speed item 4: the first attempt to reach its first model call is
     the writer; the attempts that arrive while it is in flight wait for
     the claim to land, so their identical prefix reads the writer's cache
     instead of writing its own."""
     barrier = SharedCacheWrite()
-    assert barrier.claim(5.0) is True
+    assert barrier.claim("digest", 5.0) == (True, False)
     done = threading.Event()
     waited = {}
 
     def waiter() -> None:
-        waited["writer"] = barrier.claim(30.0)
+        waited["result"] = barrier.claim("digest", 30.0)
         done.set()
 
     thread = threading.Thread(target=waiter)
@@ -3089,15 +3124,15 @@ def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
     barrier.land()
     assert done.wait(5.0)
     thread.join()
-    assert waited["writer"] is False
+    assert waited["result"] == (False, True)
 
 
 def test_a_waiter_whose_wait_expires_proceeds():
     """The barrier costs a wait, never a stuck review: a waiter whose
     bound expires proceeds, the behavior the barrier replaces."""
     barrier = SharedCacheWrite()
-    assert barrier.claim(5.0) is True
-    assert barrier.claim(0.0) is False
+    assert barrier.claim("digest", 5.0) == (True, False)
+    assert barrier.claim("digest", 0.0) == (False, True)
 
 
 def test_after_the_land_every_arrival_is_instant():
@@ -3105,8 +3140,39 @@ def test_after_the_land_every_arrival_is_instant():
     retries and continuations pass through the barrier for nothing."""
     barrier = SharedCacheWrite()
     barrier.land()
-    assert barrier.claim(5.0) is False
-    assert barrier.claim(5.0) is False
+    assert barrier.claim("digest", 5.0) == (False, False)
+    assert barrier.claim("digest", 5.0) == (False, False)
+
+
+def test_the_barrier_keys_the_write_on_the_prefixs_digest():
+    """The invariant the barrier's wait relies on, pinned in code: a
+    claim is keyed on the shared block's digest, so an attempt whose
+    prefix bytes differ from the writer's proceeds instead of waiting --
+    a different block cannot read the writer's cache. A same-key waiter
+    waits; a different-key one does not, even while the write is in
+    flight."""
+    barrier = SharedCacheWrite()
+    assert barrier.claim("digest-a", 5.0) == (True, False)
+    assert barrier.claim("digest-a", 0.0) == (False, True)
+    assert barrier.claim("digest-b", 0.0) == (False, False)
+
+
+def test_equal_prefixes_carry_one_digest():
+    """The digest the barrier keys on is the shared block's own bytes:
+    two byte-identical prefixes hash equal, so one write serves both;
+    a different shared context hashes differently. The byte-identity
+    tests pin the bytes; this pins the key they map to."""
+    first = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    second = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    assert first is not None and second is not None
+    assert first.digest == second.digest
+    other = diff_prefix_for(
+        replace(prefixed_job(), shared_context="a different context"),
+        LIMITS.resolve(),
+        RoomModel([]),
+    )[0]
+    assert other is not None
+    assert other.digest != first.digest
 
 
 def test_the_first_call_claims_before_it_is_placed_and_lands_after_it_resolves(
@@ -3124,9 +3190,9 @@ def test_the_first_call_claims_before_it_is_placed_and_lands_after_it_resolves(
             return super().turn(request)
 
     class Recording(SharedCacheWrite):
-        def claim(self, wait_s: float) -> bool:
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
             events.append("claim")
-            return super().claim(wait_s)
+            return super().claim(key, wait_s)
 
         def land(self) -> None:
             events.append("land")
@@ -3152,12 +3218,12 @@ def test_a_paged_attempt_claims_nothing(tmp_path):
     """The barrier warms the shared prefix's cache; an attempt on the
     paged path shares no byte-identical block, so it neither claims the
     write nor waits for one."""
-    claims: list[float] = []
+    claims: list[tuple[str, float]] = []
 
     class Recording(SharedCacheWrite):
-        def claim(self, wait_s: float) -> bool:
-            claims.append(wait_s)
-            return super().claim(wait_s)
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            claims.append((key, wait_s))
+            return super().claim(key, wait_s)
 
     limits = replace(LIMITS, diff_prefix_share=0)
     attempt(
@@ -3167,14 +3233,106 @@ def test_a_paged_attempt_claims_nothing(tmp_path):
     assert claims == []
 
 
-def test_an_attempt_without_a_barrier_claims_nothing(tmp_path):
+def test_an_attempt_without_a_barrier_runs_unchanged(tmp_path):
     """A review that runs no barrier -- the single-lens path -- behaves
-    exactly as before: no claim, no wait."""
-    attempt(tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()]))
+    exactly as before: the attempt runs to its own judgment with no
+    claim and no wait. What the single-lens review builds (nothing) is
+    pinned at the review level."""
     outcome, _model, _spend = attempt(
         tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()])
     )
     assert outcome.state is LensState.CLEAN
+
+
+def test_a_timeout_retry_claims_nothing(tmp_path):
+    """The claim is the first call's alone, and the timeout retry is not
+    a first call: a first call that times out lands the writer's claim
+    when it resolves -- a timed-out request may still have been billed
+    and the provider may still have written -- and the retry it earns is
+    placed with no claim of its own."""
+    events: list[str] = []
+
+    def timed_out(request):
+        raise TransportTimeoutError("the request timed out")
+
+    class Ordering(RoomModel):
+        def turn(self, request):
+            events.append("call")
+            return super().turn(request)
+
+    class Recording(SharedCacheWrite):
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            events.append("claim")
+            return super().claim(key, wait_s)
+
+        def land(self) -> None:
+            events.append("land")
+            super().land()
+
+    barrier = Recording()
+    model = Ordering([timed_out, final(), final()])
+    outcome, _model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        shared_cache_write=barrier,
+    )  # fmt: skip
+    # The timeout retry and the zero-call nudge turn (D1028) it earns are
+    # both placed with no claim of their own: only the first call claims.
+    assert events == ["claim", "call", "land", "call", "call"]
+    assert outcome.state is LensState.CLEAN
+
+
+def test_a_fast_path_pass_notes_no_wait():
+    """An attempt that passes over the landed barrier waits for nothing,
+    and its microsecond pass notes nothing: the "zero waits are never
+    noted" contract holds at the fast path, not only at the writer's."""
+    from atlas_reviewer.call_facts import take_cache_wait
+
+    barrier = SharedCacheWrite(_landed=_LandedEvent())
+    clock = FakeClock()
+    prefix = SharedPrefix("system", "diff", "context")
+    with _cache_write_claim(
+        prefix, barrier, clock, clock.monotonic() + 600.0, True
+    ):  # fmt: skip
+        pass
+    assert take_cache_wait() == 0.0
+
+
+def test_a_real_wait_notes_its_seconds():
+    """A wait that actually blocked notes the seconds it consumed, for
+    the completion span that follows it -- the measurement the decision
+    record reads."""
+    from atlas_reviewer.call_facts import take_cache_wait
+
+    clock = FakeClock()
+    barrier = SharedCacheWrite(_landed=_SlowEvent(clock))
+    prefix = SharedPrefix("system", "diff", "context")
+    assert barrier.claim(prefix.digest, 5.0) == (True, False)
+    with _cache_write_claim(
+        prefix, barrier, clock, clock.monotonic() + 600.0, True
+    ):  # fmt: skip
+        pass
+    assert take_cache_wait() == 2.5
+
+
+def test_the_claim_passes_the_prefixs_digest_to_the_barrier():
+    """The wiring half of the keying invariant: the barrier's claim
+    receives the attempt's own prefix digest as its key, so the
+    same-prefix check runs on the bytes the attempt will actually
+    send."""
+    claims: list[str] = []
+
+    class Recording(SharedCacheWrite):
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            claims.append(key)
+            return super().claim(key, wait_s)
+
+    barrier = Recording()
+    prefix = SharedPrefix("system", "diff", "context")
+    with _cache_write_claim(
+        prefix, barrier, FakeClock(), 600.0, True
+    ):  # fmt: skip
+        pass
+    assert claims == [prefix.digest]
 
 
 def test_the_prefix_system_presents_the_tools_as_reaching_the_repository(

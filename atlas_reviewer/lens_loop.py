@@ -127,6 +127,7 @@ override can tighten a bound and cannot exceed the model. Load them with
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -1266,6 +1267,19 @@ class SharedPrefix:
         the context blocks were built, against the same room, and the
         per-call token check stays the backstop for the whole payload."""
         return len(self.system.encode("utf-8")) + len(self.diff.encode("utf-8"))
+
+    @property
+    def digest(self) -> str:
+        """The shared block's sha256 hex digest: the identity the review's
+        cache-write barrier keys its waits on (speed item 4). Two
+        byte-identical prefixes hash equal, so one write serves both; an
+        attempt whose block differs cannot read the writer's cache, and
+        the barrier does not make it wait for one. The tools are part of
+        the cached region too, and are constant within a review, so the
+        three texts are the whole block's identity."""
+        return hashlib.sha256(
+            (self.system + self.diff + self.context).encode("utf-8")
+        ).hexdigest()
 
 
 def diff_prefix_for(
@@ -2480,25 +2494,35 @@ class SharedCacheWrite:
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _claimed: bool = False
+    _key: str = ""
     _landed: threading.Event = field(default_factory=threading.Event)
 
-    def claim(self, wait_s: float) -> bool:
+    def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
         """Claim the review's first cache write for the caller's first
-        model call, or wait for the claim that is already in flight.
-        True: the caller is the writer and must `land()` when its first
-        call resolves. False: the caller waited for the writer's claim to
-        land, or for its own wait to expire, and may send its identical
-        prefix at the cache-read price."""
+        model call, or wait for the claim that is already in flight. The
+        return is `(writer, waited)`: a True writer must `land()` when its
+        first call resolves; a True waited actually blocked on the
+        writer's claim -- a pass over the landed barrier, or a claimant
+        whose key differs from the writer's, reports neither, so its
+        zero-cost pass is never noted as a wait. The key is the caller's
+        shared block's digest: a claimant whose block differs from the
+        writer's proceeds without waiting, because a different block
+        cannot read the writer's cache."""
         if self._landed.is_set():
-            return False
+            return False, False
         with self._lock:
             if self._landed.is_set():
-                return False
+                return False, False
             writer = not self._claimed
             self._claimed = True
-        if not writer:
-            self._landed.wait(wait_s)
-        return writer
+            if writer:
+                self._key = key
+        if writer:
+            return True, False
+        if key != self._key:
+            return False, False
+        self._landed.wait(wait_s)
+        return False, True
 
     def land(self) -> None:
         """Release the waiters: the writer's first call resolved."""
@@ -2512,24 +2536,31 @@ def _cache_write_claim(
     clock: Clock,
     wait_until: float,
     first_call: bool,
-) -> Iterator[float]:
+) -> Iterator[None]:
     """The barrier around an attempt's first model call (speed item 4):
     the call inside the block waits, when it is not the writer, for the
-    review's first cache write to land -- zero wait for the writer, which
-    lands the claim when the call resolves, and zero whenever there is no
+    review's first cache write to land -- never for the writer, which
+    lands the claim when the call resolves, and never when there is no
     shared prefix, no barrier, or this is not the attempt's first call.
-    A non-zero wait is noted for the completion span that follows it."""
+    The wait is keyed on the prefix's digest, so an attempt whose shared
+    block differs from the writer's proceeds instead of waiting: a
+    different block cannot read the writer's cache. A wait that actually
+    blocked is noted with its measured seconds for the completion span
+    that follows it; a pass over the landed barrier waits for nothing
+    and notes nothing."""
     if prefix is None or shared is None or not first_call:
-        yield 0.0
+        yield
         return
     room = wait_until - clock.monotonic()
     started = clock.monotonic()
-    writer = shared.claim(max(0.0, min(CACHE_WRITE_WAIT_S, room)))
-    waited = 0.0 if writer else clock.monotonic() - started
+    writer, waited = shared.claim(
+        prefix.digest, max(0.0, min(CACHE_WRITE_WAIT_S, room))
+    )  # fmt: skip
+    seconds = clock.monotonic() - started if waited else 0.0
     try:
-        if waited:
-            note_cache_wait(waited)
-        yield waited
+        if seconds:
+            note_cache_wait(seconds)
+        yield
     finally:
         if writer:
             shared.land()
