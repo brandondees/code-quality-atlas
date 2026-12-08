@@ -8,6 +8,7 @@ and reports information only -- there is no gate field to pass or fail.
 """
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -385,13 +386,15 @@ def test_score_run_skips_a_golden_annotated_at_a_commit_the_run_did_not_review(
     assert scored["head_sha"] == "a" * 40
 
 
-def test_score_run_keeps_a_golden_with_no_recorded_commit(tmp_path: Path):
-    # A row that records no commit cannot contradict the run's own, so
-    # it scores; the report's provenance is the run's head_sha itself.
-    raw = dict(_ROWS[0])
-    raw.pop("pr_target_commit")
-    row = aacr.parse_row(raw, "v1.json", 0)
-    scored = bench_score.score_run(_run(head_sha="a" * 40), (row,), "v1")
+def test_score_run_keeps_a_record_with_no_commit(tmp_path: Path):
+    # A record that carries no commit cannot contradict the run's own,
+    # so it scores; the report's provenance is the run's head_sha
+    # itself. A dataset row reaches this shape only programmatically:
+    # the adapter refuses a row whose pr_target_commit is absent or not
+    # a string, and the live dataset carries the field in every row.
+    row = aacr.parse_row(_ROWS[0], "v1.json", 0)
+    unpinned = replace(row, head_commit="")
+    scored = bench_score.score_run(_run(head_sha="a" * 40), (unpinned,), "v1")
     assert scored["own_score"]["rows_scored"] == 1
 
 
