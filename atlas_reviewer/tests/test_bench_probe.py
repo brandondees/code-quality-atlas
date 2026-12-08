@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import bench_fetch, cli
+from atlas_reviewer import aacr, bench_fetch, cli
 from atlas_reviewer.tests.test_snapshot import _FakeRouteReader, _seed_repo
 
 _ROWS = [
@@ -273,7 +273,16 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
         encoding="utf-8",
     )
     verify_script = tmp_path / "verify.json"
-    verify_script.write_text(json.dumps({"drop": {}}), encoding="utf-8")
+    # The verify call is what judges the claim now: the incorrect
+    # golden's span grounds on the tree like any other, so the script
+    # drops it by its own row id -- the filter's catch, in the report.
+    incorrect = aacr.parse_row(_ROWS[1], "v1.json", 0)
+    verify_script.write_text(
+        json.dumps(
+            {"drop": {incorrect.row_id: "the claim does not hold at this span"}}
+        ),
+        encoding="utf-8",
+    )
     from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
 
     fixture = tmp_path / "fixture"

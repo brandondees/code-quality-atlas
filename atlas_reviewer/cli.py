@@ -3529,20 +3529,17 @@ def _probe_vendor(
     """The vendor metric's section. The section is always present: when
     no judge is configured it carries `not_run` naming what to pass,
     because an absent section reads as a zero, not as an uncomputed
-    number. The section records the judge itself -- the model id for the
-    live judge, the scripted marker for the offline one."""
+    number. The judge model rides in the metric's own section -- the
+    metric records it off the judge object -- so this wrapper only
+    chooses the judge."""
     if args.judge_script:
         judge = ScriptedJudge(_script_mapping(args.judge_script))
-        section = bench_vendor_metric(version_rows, recorded.findings, judge)
-        section["judge_model"] = None
-        return section
+        return bench_vendor_metric(version_rows, recorded.findings, judge)
     if args.judge_model:
         provider = _bench_provider(run, args.judge_model)
-        section = bench_vendor_metric(
+        return bench_vendor_metric(
             version_rows, recorded.findings, OpenRouterJudge(args.judge_model, provider)
         )
-        section["judge_model"] = args.judge_model
-        return section
     return {
         "not_run": "no judge configured: pass --judge-script for the offline "
         "rehearsal, or --allow-live-inference with --judge-model for the "
@@ -3597,13 +3594,14 @@ def _probe_verification(
     event = load_event(fixture / "event.json")
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
+    diff = pull_diff.read_text(encoding="utf-8") if pull_diff.is_file() else ""
     sources = read_sources(
         head_tree.read_bytes() if head_tree.is_file() else b"",
-        pull_diff.read_text(encoding="utf-8") if pull_diff.is_file() else "",
+        diff,
         sorted({row.path for row in pr_rows}),
     )
     nonce = secrets.token_hex(NONCE_BYTES)
-    report = bench_verify_rows(pr_rows, event, sources, model, nonce)
+    report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
     return {**report, "model": model_name}
 
 
