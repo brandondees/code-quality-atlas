@@ -1357,6 +1357,7 @@ def _start_background_sweep(
                     "mutant sweep",
                     "background failed",
                     {"status": report.status.value},
+                    status=ERROR,
                 )
         except BaseException as exc:  # noqa: BLE001 - the thread is never joined
             # A refused create, a lost api, anything else: the waiting
@@ -1399,7 +1400,12 @@ def _start_sweep_thread(
     except BaseException as exc:  # noqa: BLE001 - the thread never started
         shared_sweep.finish_background()
         if telemetry is not None:
-            telemetry.record("mutant sweep", "background failed", {"error": str(exc)})
+            telemetry.record(
+                "mutant sweep",
+                "background failed",
+                {"error": str(exc)},
+                status=ERROR,
+            )
 
 
 def _review_lenses(
