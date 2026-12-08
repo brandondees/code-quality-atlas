@@ -1214,12 +1214,12 @@ def test_probe_names_a_run_file_load_run_refuses(tmp_path, monkeypatch):
 
 def test_the_probe_judge_preflight_takes_the_key_ceiling():
     """The probe's own providers resolve the key ceiling the same way the
-    review's provider does -- --key-ceiling-usd over the env, the env
-    over the $5.00 pilot default -- so a key at the raised ceiling
-    preflights and a key over the unset default does not. Fails on
-    revert, where the probe's providers kept the $5 default and ignored
-    both settings: the at-ceiling key is refused there."""
-    from atlas_reviewer.openrouter import KEY_LIMIT_MAX_USD, OpenRouterProvider
+    review's provider does -- --key-ceiling-usd over the env, and no
+    ceiling at all when neither is set (D1106): a key at the ceiling
+    preflights, a key over a set ceiling does not, and an over-$5 key
+    with no ceiling set does. Fails on revert, where the providers kept
+    the $5.00 default: the unset run's key is refused there."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import OpenRouterFake, key_status, reply
 
     def factory_with_limit(limit):
@@ -1252,16 +1252,24 @@ def test_the_probe_judge_preflight_takes_the_key_ceiling():
         factory_with_limit(20),
     )
     assert by_flag.key_ceiling == Decimal(20)
+    # Unset, there is no ceiling: the key's own limit is not checked.
+    unset = cli._bench_provider(
+        cli._Run(dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        no_ceiling,
+        factory_with_limit(20),
+    )
+    assert unset.key_ceiling is None
+    # Set, a key over the ceiling is refused as before.
     with pytest.raises(cli.UsageError, match="preflight failed"):
         cli._bench_provider(
             cli._Run(
-                dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})
+                dict(ceiling_env), io.StringIO(), io.StringIO(), cli._Credentials({})
             ),
             "fixture/judge-model",
             no_ceiling,
-            factory_with_limit(20),
+            factory_with_limit(25),
         )
-    assert KEY_LIMIT_MAX_USD == Decimal("5.00")
 
 
 def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):

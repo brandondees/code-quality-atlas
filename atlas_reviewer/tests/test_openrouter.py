@@ -1529,9 +1529,6 @@ def test_unknown_or_unparseable_pricing_refuses_before_any_call(model, match):
 @pytest.mark.parametrize(
     "key,match",
     [
-        (reply(key_status(limit=None)), "no credit limit"),
-        (reply(key_status(limit=5.01)), "over the \\$5.00 pilot ceiling"),
-        (reply(key_status(limit=100, remaining=100)), "pilot ceiling"),
         (reply(key_status(remaining=0)), "no credit remaining"),
         (reply(key_status(remaining=None)), "limit_remaining"),
         (reply({}, status=401), "HTTP 401"),
@@ -1539,14 +1536,49 @@ def test_unknown_or_unparseable_pricing_refuses_before_any_call(model, match):
         (reply({"data": None}), "no data object"),
     ],
 )
-def test_preflight_refuses_unless_the_key_has_a_hard_limit_of_at_most_five_dollars(
-    key, match
-):
+def test_preflight_refuses_a_key_with_no_credit_or_an_unreadable_status(key, match):
+    """The refusals no key ceiling governs: a key with no credit left,
+    an unreadable remaining figure, and an unreadable status."""
     fake = OpenRouterFake(key=key)
     with pytest.raises(PricingUnknownError, match=match):
         OpenRouterProvider(fake, KEY).preflight()
     assert [r[1] for r in fake.requests] == [f"{API}/key"]
     assert fake.requests[0][2]["Authorization"] == f"Bearer {KEY}"
+
+
+def test_preflight_without_a_ceiling_takes_a_high_or_unlimited_key():
+    """D1106: with no ceiling configured, the key's own credit limit is
+    not checked -- high or unlimited passes, and the per-review budgets
+    (calls and dollars) remain the spend control. Fails on revert,
+    where the $5.00 default refused every one of these keys."""
+    for limit in (5.01, 100):
+        status = OpenRouterProvider(
+            OpenRouterFake(key=reply(key_status(limit=limit, remaining=limit))),
+            KEY,
+        ).preflight()
+        assert status.limit == Decimal(str(limit))
+        assert status.limit_remaining == Decimal(str(limit))
+    unlimited = OpenRouterProvider(
+        OpenRouterFake(key=reply(key_status(limit=None, remaining=None))),
+        KEY,
+    ).preflight()
+    assert unlimited.limit is None
+    assert unlimited.limit_remaining is None
+
+
+def test_preflight_with_a_ceiling_refuses_a_key_over_it_or_unlimited():
+    """The opt-in ceiling keeps the refusals it had: a key over the
+    ceiling, and an unlimited key, which has no answer to a ceiling at
+    all."""
+    for key in (
+        reply(key_status(limit=5.01)),
+        reply(key_status(limit=100, remaining=100)),
+        reply(key_status(limit=None, remaining=None)),
+    ):
+        fake = OpenRouterFake(key=key)
+        with pytest.raises(PricingUnknownError, match="key ceiling"):
+            OpenRouterProvider(fake, KEY, key_ceiling=Decimal("5.00")).preflight()
+        assert [r[1] for r in fake.requests] == [f"{API}/key"]
 
 
 def test_a_raised_ceiling_accepts_that_key_and_names_the_setting_past_it():

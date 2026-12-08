@@ -208,7 +208,6 @@ from atlas_reviewer.lenses import (
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
-    KEY_LIMIT_MAX_USD,
     MODEL_ID,
     OpenRouterProvider,
     model_route,
@@ -1958,17 +1957,20 @@ def _agentic_limits(args: argparse.Namespace, env: Mapping[str, str]) -> Agentic
     return limits
 
 
-def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
+def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal | None:
+    """The opt-in key ceiling: ``--key-ceiling-usd`` over the env, and
+    ``None`` -- no ceiling, the key's own limit is not checked -- when
+    neither is set. The per-review budgets remain the spend control."""
     raw = getattr(args, "key_ceiling_usd", None)
     if raw == "":
         raise UsageError(
             "--key-ceiling-usd was given an empty value; set a positive number "
-            "of dollars, or omit it to keep the $5.00 pilot ceiling"
+            "of dollars, or omit it to leave the key's own credit limit unchecked"
         )
     if raw is None:
         raw = env.get(ENV_KEY_CEILING_USD)
     if raw is None or raw == "":
-        return KEY_LIMIT_MAX_USD
+        return None
     try:
         value = Decimal(raw)
     except InvalidOperation:
@@ -3198,8 +3200,9 @@ def _key_ceiling_arg(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "most the OpenRouter key's own credit limit may be "
-            f"(default ${KEY_LIMIT_MAX_USD}; env ATLAS_KEY_CEILING_USD). "
-            "A preflight that finds a higher limit names this setting."
+            "(env ATLAS_KEY_CEILING_USD); unset, the key's own limit is "
+            "not checked and the per-review budgets cap the spend. A "
+            "preflight that finds a higher limit names this setting."
         ),
     )
 
