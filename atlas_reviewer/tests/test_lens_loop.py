@@ -5293,7 +5293,20 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
             return ()
 
     runs: list[list[str]] = []
-    the_job = replace(job(), changed=frozenset({"calc.py", ".github/workflows/ci.yml"}))
+    workflow_diff = DIFF + (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,3 @@\n"
+        " name: ci\n"
+        "+jobs:\n"
+    )
+    the_job = replace(
+        job(),
+        changed=frozenset({"calc.py", ".github/workflows/ci.yml"}),
+        diff=workflow_diff,
+    )
     trace, exporter = memory_trace(str)
     try:
         with trace.review("example-org/example-app", 7, HEAD) as span:

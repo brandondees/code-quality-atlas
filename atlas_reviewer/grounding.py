@@ -213,6 +213,12 @@ class GroundingCommand:
     # the job, by its `name:` key or its id; empty only on a hand-built
     # command, which backs nothing.
     ci_job: str = ""
+    # The step or job this command sits in swallows its failure -- a
+    # `continue-on-error`, a run line ending in `|| true` or `|| :`, an
+    # explicit `set +e` wrapper -- so the job's green conclusion is not
+    # this command's exit: the command is never CI-backed and reruns in
+    # the runner, where its own exit is the evidence.
+    failure_swallowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -343,7 +349,9 @@ def ci_backed_results(
     is backed -- its result is the CI run's (a clean run, `via` naming
     the job), and no in-sprite run is spent on it -- and every other
     command (no job found, a red, skipped, cancelled or still-running
-    one) is returned for the pass to execute, the fallback the block and
+    one, or one whose step or job swallows its failure, where the job's
+    green conclusion is not the command's exit) is returned for the pass
+    to execute, the fallback the block and
     the trace name. A red job backs nothing because a job's conclusion
     is not a per-command exit: the pass runs the command itself, under
     its own bounded clock, so the hit's tail is the command's own."""
@@ -351,7 +359,9 @@ def ci_backed_results(
     remaining: list[GroundingCommand] = []
     for command in commands:
         conclusion = (
-            backing.get((command.workflow, command.ci_job)) if command.ci_job else None
+            backing.get((command.workflow, command.ci_job))
+            if command.ci_job and not command.failure_swallowed
+            else None
         )
         if conclusion is Conclusion.SUCCESS:
             backed[command] = GroundingResult(command, exit=0, via=command.ci_job)
@@ -496,7 +506,12 @@ def _workflow_commands(
     whose chain mixes a provisioning segment with its check -- `pip
     install x && pytest` -- carries `unreproducible`: the sandbox's
     deny-all egress fails the provisioning the chain would run first, and
-    the pass will not report that failure as the check's own."""
+    the pass will not report that failure as the check's own. A command
+    whose step or job swallows its failure -- a `continue-on-error`, a
+    trailing `|| true` or `|| :`, an explicit `set +e` -- carries
+    `failure_swallowed`: the job can end green over this command's red
+    exit, so the job's conclusion is no evidence for it and the command
+    reruns in the runner."""
     try:
         parsed = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError):
@@ -526,12 +541,20 @@ def _workflow_commands(
         ci_job = (
             f"{workflow_name} / {job_name if isinstance(job_name, str) else job_id}"
         )
+        # A job whose own `continue-on-error` swallows its steps'
+        # failures ends green over a red command, so its green conclusion
+        # is no command's exit. An unreadable value -- an expression the
+        # runner would fill in -- reads as swallowing: fail closed.
+        job_swallows = _swallows_failure(job.get("continue-on-error"))
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
         for step in steps:
             if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
+            step_swallows = job_swallows or _swallows_failure(
+                step.get("continue-on-error")
+            )
             prefix = _step_prefix(step)
             for line in _joined_lines(step["run"]):
                 segments = _SEGMENT_SPLIT.split(line)
@@ -566,9 +589,49 @@ def _workflow_commands(
                         path,
                         unreproducible=unreproducible,
                         ci_job=ci_job,
+                        failure_swallowed=(
+                            step_swallows
+                            or _trailing_swallow(line)
+                            or _disables_errexit(step["run"])
+                        ),
                     )
                 )
     return commands
+
+
+def _swallows_failure(value: object) -> bool:
+    """Whether a `continue-on-error` value swallows the step's or job's
+    failure: a true-ish literal does, an explicit false does not, and
+    anything the runner would have to fill in -- an expression -- reads
+    as swallowing, the fail-closed reading of a value the parse cannot
+    evaluate."""
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() != "false"
+    return True
+
+
+def _trailing_swallow(line: str) -> bool:
+    """Whether a run line ends in a swallow -- `|| true` or `|| :` -- so
+    the line's own exit can never be red and the job's green conclusion
+    says nothing about the command's."""
+    stripped = line.strip()
+    return stripped.endswith(("|| true", "|| :"))
+
+
+def _disables_errexit(run_text: str) -> bool:
+    """Whether the step's run text turns the shell's errexit off -- a
+    `set +e` segment, bare or chained -- so any failure inside the step
+    still ends the step green. The step's commands rerun in the runner,
+    where each command's own exit is read directly."""
+    for line in run_text.split("\n"):
+        for segment in _SEGMENT_SPLIT.split(line):
+            if segment.strip().rstrip(";").strip() == "set +e":
+                return True
+    return False
 
 
 def _step_prefix(step: Mapping[str, object]) -> str:
@@ -1343,9 +1406,12 @@ def grounding_coverage_lines(
     if ran:
         shown = "; ".join(
             f"{result.command.family} {quote(result.command.command)} "
-            f"exit {result.exit} ({result.command.scope.value}"
-            + (f"; in CI: {quote(result.via)}" if result.via else "")
-            + ")"
+            + (
+                f"the CI job passed ({result.command.scope.value}"
+                + f"; in CI: {quote(result.via)})"
+                if result.via
+                else f"exit {result.exit} ({result.command.scope.value})"
+            )
             for result in ran
         )
         lines.append(

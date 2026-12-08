@@ -1778,8 +1778,11 @@ NOTED_TIMEOUT_TOOLS = frozenset({"bash", "run_probe"})
 
 @dataclass(frozen=True)
 class LensJob:
-    """`first_turn` is fenced controller-assembled PR context; `changed` are
-    the PR's changed paths at head; `sources` is what quotes are checked
+    """`first_turn` is fenced controller-assembled PR context; `changed`
+    is what this attempt is held to: the PR's changed paths at head on a
+    first pass, the lens's own assigned subset of them on a continuation
+    round -- never the review's whole diff, which `diff` carries.
+    `sources` is what quotes are checked
     against. `diff` is the review's whole diff text; the shared prefix
     fences exactly the sections of the paths in `changed` (`diff_prefix_for`),
     so the coverage it attests is the coverage it held. The first turn's
@@ -2696,7 +2699,13 @@ def _grounding_evidence(
             from atlas_reviewer.tracing import current_review
 
             note = current_review()
-            touched = workflows_touched(job.changed)
+            # The gate reads the review's WHOLE diff, not the job's own
+            # changed set: on a continuation round the job's `changed` is
+            # the lens's narrowed assigned subset, and a narrowed scope
+            # must not reopen a gate the review's own diff holds shut.
+            touched = workflows_touched(
+                f.path for f in split_files(job.diff)
+            )  # fmt: skip
             if touched:
                 # The plan parses the merge-base tree's workflows, and the
                 # backing comes from the head's own runs: a pull request
@@ -2725,6 +2734,18 @@ def _grounding_evidence(
                 else ()
             )
             results = merge_grounding_results(plan.commands, backed, executed)
+            if note is not None:
+                swallowed = [
+                    command.command
+                    for command in plan.commands
+                    if command.failure_swallowed
+                ]
+                if swallowed:
+                    # A job green over a swallowed failure backs nothing;
+                    # the commands that rerun for that reason are named
+                    # here (trace-only, issue #926), beside the backed and
+                    # rerun lists.
+                    note.set("atlas.grounding.swallowed", "; ".join(swallowed))
             _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
