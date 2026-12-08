@@ -2909,7 +2909,17 @@ def _call_bounded(
     Returns ``(result, gap, timed_out)``. ``result`` is None on a gap or
     a timeout; a None with an empty gap is the call's own None -- the
     shared budget cannot tell those apart, so a caller whose None is a
-    legitimate answer distinguishes them by the gap."""
+    legitimate answer distinguishes them by the gap. A budget of zero
+    or less is the timeout outcome without a worker started: the read
+    its budget refuses is never issued, deterministically -- starting
+    the worker before a zero-length join would let a fast reader land
+    its result inside the wait it was refused."""
+    if budget_s <= 0:
+        return (
+            None,
+            f"the {what} exceeded its {budget_s:.0f}-second budget",
+            True,
+        )
     outcome: dict[str, object] = {}
 
     def run() -> None:

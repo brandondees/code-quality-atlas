@@ -22,6 +22,7 @@ import pytest
 from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.service import (
+    HEAD_READ_REASON,
     CommentHead,
     ServiceConfig,
     ServiceError,
@@ -623,3 +624,74 @@ def test_the_classification_gets_what_the_policy_reads_left(tmp_path, monkeypatc
     finally:
         release.set()
     assert shipped_budget >= 1.0
+
+
+def test_an_exhausted_budget_starts_no_read(tmp_path, monkeypatch):
+    """A read the shared budget cannot pay for does not start: the
+    policy read that spends the budget leaves the head read nothing, and
+    an exhausted budget yields the timeout outcome without ever calling
+    the reader -- deterministically, not by winning a race between the
+    worker's start and a zero join. Mutant: the zero-budget worker
+    started anyway, which fires the read its budget refused (#1059
+    round 2)."""
+    import threading
+
+    import atlas_reviewer.service as service_module
+
+    shipped_budget = service_module._READ_BUDGET_S
+    release = threading.Event()
+
+    def over_budget_admission(repo: str, branch: str) -> bytes | None:
+        release.wait(30)
+        return PROSE_MD.encode()
+
+    monkeypatch.setattr(service_module, "_READ_BUDGET_S", 0.2)
+    try:
+        config = _config(tmp_path, app_slug=APP_SLUG)
+        telemetry = Telemetry(SystemClock())
+        board = Board(tmp_path / "queue.json")
+        head_seen: list[tuple[str, int]] = []
+
+        def head(repo: str, number: int) -> CommentHead:
+            head_seen.append((repo, number))
+            return CommentHead(SHA_B, "open", False)
+
+        result = _deliver(
+            config,
+            board,
+            _comment_body(),
+            head_reader=head,
+            admission_reader=over_budget_admission,
+            permission_reader=_permissions(),
+            telemetry=telemetry,
+        )
+        assert result.detail == f"ignored:{HEAD_READ_REASON}"
+        assert board.states() == ()
+        assert head_seen == []
+        skips = [e for e in telemetry.events if e.step == "review skipped"]
+        assert [e.fields["reason"] for e in skips] == [HEAD_READ_REASON]
+        assert skips[0].fields.get("timed_out") == "1"
+    finally:
+        release.set()
+    assert shipped_budget >= 1.0
+
+
+def test_a_zero_budget_starts_no_worker():
+    """The bounded call's own contract: a budget of zero (or less) is
+    the timeout outcome with no worker started at all -- the read its
+    budget refuses is never issued. Mutant: the worker started before
+    the join, whose result a fast reader can still land inside the
+    zero-length wait."""
+    import atlas_reviewer.service as service_module
+
+    calls: list[int] = []
+
+    def reader() -> str:
+        calls.append(1)
+        return "answer"
+
+    result, gap, timed_out = service_module._call_bounded(reader, budget_s=0.0)
+    assert result is None
+    assert timed_out is True
+    assert gap
+    assert calls == []
