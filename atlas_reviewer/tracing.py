@@ -59,6 +59,7 @@ from atlas_reviewer.bridge import Bridge, BridgeResult
 from atlas_reviewer.bridge import Status as ToolStatus
 from atlas_reviewer.call_facts import (
     note_call,
+    take_cache_wait,
     take_call,
     take_call_retries,
     take_nudge,
@@ -512,10 +513,12 @@ class _TracedModel:
                 self._reservation = None
                 self._bound_note = ""
                 facts = take_call()
+                cache_wait = take_cache_wait()
                 _model_attributes(
                     note, self._model, request, reply, facts,
                     self._owner._clock() - start, caught, self._owner._bodies,
                     reservation, bound_note, nudge, retries, call_retries,
+                    cache_wait,
                 )  # fmt: skip
                 _join_cache_totals(facts)
                 if usage_sink() is not None and facts is not None:
@@ -614,6 +617,7 @@ def _model_attributes(
     nudge: str = "",
     timeout_retries: int = 0,
     call_retries: int = 0,
+    cache_wait_s: float = 0.0,
 ) -> None:
     model_name = model.name
     if facts is not None and facts.model:
@@ -627,6 +631,11 @@ def _model_attributes(
         # estimate, or from bytes. A wrong estimate is visible here.
         note.set("atlas.input_bound", bound_note)
     _retry_attributes(note, nudge, timeout_retries, call_retries)
+    if cache_wait_s:
+        # The seconds this first call waited for the review's prompt-cache
+        # write to land (speed item 4): the measurement the decision
+        # record reads, on the span the waited-for call produced.
+        note.set("atlas.cache_warm_wait_s", cache_wait_s)
     if facts is not None:
         _tokens(note, facts)
         if facts.finish_reason:

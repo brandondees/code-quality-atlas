@@ -181,6 +181,7 @@ from atlas_reviewer.lens_loop import (
     Limits,
     ModelTurn,
     PickerSpend,
+    SharedCacheWrite,
     SharedGrounding,
     SharedSweep,
     Spend,
@@ -1310,6 +1311,9 @@ def _review_lenses(
     # pool's lenses and their continuations.
     shared_sweep = SharedSweep()
     shared_grounding = SharedGrounding(lenses=frozenset(names))
+    # The prompt-cache write barrier (speed item 4): the review's one
+    # barrier, so the lenses' identical first calls converge on one write.
+    shared_cache_write = SharedCacheWrite()
 
     def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
         if spend.halted:
@@ -1380,6 +1384,7 @@ def _review_lenses(
             tool_log=tool_log,
             shared_sweep=shared_sweep,
             shared_grounding=shared_grounding,
+            shared_cache_write=shared_cache_write,
         )
 
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
@@ -1887,6 +1892,7 @@ def _review_one(
     tool_log: Callable[[str], None] | None = None,
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
+    shared_cache_write: SharedCacheWrite | None = None,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -2051,7 +2057,7 @@ def _review_one(
                 lens_trace.wrap_bridge(bridge), job, traced_model,
                 spend, clock, ledger, key, resolved,
                 deadline, started, session, scrub, evidence_digest,
-                shared_sweep, shared_grounding,
+                shared_sweep, shared_grounding, shared_cache_write,
             )  # fmt: skip
 
     def run_bridge_call(**overrides: Any) -> RunnerReport:
@@ -3861,6 +3867,7 @@ def _attempts(
     evidence_digest: str | None = None,
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
+    shared_cache_write: SharedCacheWrite | None = None,
 ) -> str:
     step = next_step(ledger.attempts(key), limits.retries)
     while isinstance(step, RunAttempt):
@@ -3881,6 +3888,7 @@ def _attempts(
                 secrets=secrets_seen,
                 shared_sweep=shared_sweep,
                 shared_grounding=shared_grounding,
+                shared_cache_write=shared_cache_write,
             )  # fmt: skip
         except ByokRefusedError as exc:
             # The refusal still leaves the loop, so the runner fails and

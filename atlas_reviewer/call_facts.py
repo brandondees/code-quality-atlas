@@ -39,6 +39,7 @@ _NUDGE: ContextVar[str] = ContextVar("atlas_nudge", default="")
 _PAGE_MASK: ContextVar[str] = ContextVar("atlas_page_mask", default="")
 _RETRIES: ContextVar[int] = ContextVar("atlas_timeout_retries", default=0)
 _CALL_RETRIES: ContextVar[int] = ContextVar("atlas_call_retries", default=0)
+_CACHE_WAIT: ContextVar[float] = ContextVar("atlas_cache_warm_wait", default=0.0)
 # The span wrapper is the only consumer of the facts on the production
 # path. An eval run that logs each settled model call installs a usage
 # sink here for its review's lifetime: the wrapper then hands the
@@ -193,6 +194,20 @@ def take_call_retries() -> int:
     return retries
 
 
+def note_cache_wait(seconds: float) -> None:
+    """Time the just-ended wait for the review's first prompt-cache write
+    (speed item 4): the first model call that follows carries the seconds
+    on its span, the measurement the decision record reads. Zero waits
+    are never noted -- the writer waits for nothing."""
+    _CACHE_WAIT.set(seconds)
+
+
+def take_cache_wait() -> float:
+    seconds = _CACHE_WAIT.get()
+    _CACHE_WAIT.set(0.0)
+    return seconds
+
+
 def reset_events() -> None:
     """Clear the per-context markers. `run_attempt` calls this at every
     attempt start: a follow-up turn that was queued but never ran must not
@@ -202,4 +217,5 @@ def reset_events() -> None:
     _PAGE_MASK.set("")
     _RETRIES.set(0)
     _CALL_RETRIES.set(0)
+    _CACHE_WAIT.set(0.0)
     _FACTS.set(None)
