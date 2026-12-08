@@ -5480,6 +5480,8 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
     # what a rerun entry would carry; the not-run result must not be
     # listed in either form.
     assert "ruff check --force-exclude" not in rerun
+
+
 def test_the_sweep_evidence_intro_names_the_bounded_slice():
     """The intro sentence is what tells the lens its verdicts were read
     against a bounded slice of the importing tests and that the cut is

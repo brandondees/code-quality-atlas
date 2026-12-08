@@ -5857,10 +5857,11 @@ def test_a_command_the_remaining_wall_cannot_fit_is_named_not_clamped(tmp_path):
 def test_sweep_groups_prefer_the_tests_the_pull_request_changed_and_cap():
     """Speed item 1 (2026-12-07): a widely imported module's importer set
     is most of the suite, and the sweep's wall budget died on its first
-    chunks' whole-suite runs. A group's selectors are now the test files
-    the pull request changed first, then the importers, bounded to the
-    selector cap -- and the cut is carried on the group, so the evidence
-    names what did not run instead of reading as the whole importer set."""
+    chunks' whole-suite runs. A group's selectors stay the importer set,
+    with the pull request's own changed test files among them ordered
+    first, bounded to the selector cap -- and the cut is carried on the
+    group, so the evidence names what did not run instead of reading as
+    the whole importer set."""
     from atlas_reviewer.bridge import SWEEP_SELECTOR_CAP
 
     specs = sweep_specs(SWEEP_DIFF, {"clamp.py": SWEEP_MODULE})
@@ -5969,7 +5970,7 @@ def test_the_cut_note_names_the_pull_request_s_own_changed_tests_cut(tmp_path):
     (verdicts,) = results
     assert verdicts
     assert all(
-        f"{group.changed_cut} of them the pull request's own changed test files"
-        in verdict.note
+        f"{group.changed_cut} of the cut were the pull request's own "
+        "changed test files" in verdict.note
         for verdict in verdicts
     )

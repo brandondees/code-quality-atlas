@@ -4440,7 +4440,8 @@ def _with_cut_note(verdict: SweepVerdict, group: SweepGroup) -> SweepVerdict:
     )
     if group.changed_cut:
         clause += (
-            f", {group.changed_cut} of them the pull request's own changed test files"
+            f"; {group.changed_cut} of the cut were the pull request's own "
+            "changed test files"
         )
     clause += ")"
     return replace(
