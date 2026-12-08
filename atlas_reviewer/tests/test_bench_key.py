@@ -67,9 +67,34 @@ def test_parse_row_refuses_a_label_that_is_not_one_or_zero():
         aacr.parse_row(_row(label=2), "v1.json", 0)
 
 
+def test_parse_row_refuses_a_boolean_label():
+    """True equals 1 and False equals 0, so a JSON boolean would grade
+    itself correct or incorrect; it is refused instead."""
+    with pytest.raises(EvalFormatError, match="label must be 1"):
+        aacr.parse_row(_row(label=True), "v1.json", 0)
+    with pytest.raises(EvalFormatError, match="label must be 1"):
+        aacr.parse_row(_row(label=False), "v1.json", 0)
+
+
 def test_parse_row_refuses_a_side_that_is_not_left_or_right():
     with pytest.raises(EvalFormatError, match="side must be left or right"):
         aacr.parse_row(_row(side="middle"), "v1.json", 0)
+
+
+def test_parse_row_refuses_an_unhashable_side_without_a_raw_type_error():
+    with pytest.raises(EvalFormatError, match="side must be left or right"):
+        aacr.parse_row(_row(side=["left"]), "v1.json", 0)
+    with pytest.raises(EvalFormatError, match="side must be left or right"):
+        aacr.parse_row(_row(side={"side": "left"}), "v1.json", 0)
+
+
+def test_parse_row_refuses_an_optional_field_that_is_not_a_string():
+    """The dataset serves every optional field as a string, empty where
+    there is nothing to say; anything else is refused, not blanked."""
+    with pytest.raises(EvalFormatError, match="source_model must be a string"):
+        aacr.parse_row(_row(source_model=None), "v1.json", 0)
+    with pytest.raises(EvalFormatError, match="category must be a string"):
+        aacr.parse_row(_row(category=["Code Defect"]), "v1.json", 0)
 
 
 def test_parse_row_refuses_a_pull_url_that_is_not_one():
@@ -100,6 +125,29 @@ def test_load_rows_reads_every_json_file_through_the_adapter(tmp_path: Path):
 
 def test_load_rows_refuses_an_empty_directory(tmp_path: Path):
     with pytest.raises(EvalFormatError, match="no JSON files"):
+        bench_key.load_rows(tmp_path, aacr.parse_row)
+
+
+def test_load_rows_refuses_a_file_that_is_not_json(tmp_path: Path):
+    (tmp_path / "v1.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(EvalFormatError, match="is not JSON"):
+        bench_key.load_rows(tmp_path, aacr.parse_row)
+
+
+def test_load_rows_refuses_a_file_that_is_not_an_array(tmp_path: Path):
+    (tmp_path / "v1.json").write_text(json.dumps(_ROW), encoding="utf-8")
+    with pytest.raises(EvalFormatError, match="not an array of rows"):
+        bench_key.load_rows(tmp_path, aacr.parse_row)
+
+
+def test_load_rows_refuses_a_non_object_element(tmp_path: Path):
+    (tmp_path / "v1.json").write_text(
+        json.dumps([_row(), "a bare string"]), encoding="utf-8"
+    )
+    with pytest.raises(EvalFormatError, match=r"v1\.json rows\[1\] is not an object"):
+        bench_key.load_rows(tmp_path, aacr.parse_row)
+    (tmp_path / "v1.json").write_text(json.dumps([42]), encoding="utf-8")
+    with pytest.raises(EvalFormatError, match=r"rows\[0\] is not an object"):
         bench_key.load_rows(tmp_path, aacr.parse_row)
 
 
@@ -160,3 +208,13 @@ def test_before_first_remark_returns_none_when_nothing_is_dated():
         bench_key.before_first_remark([], [], [{"created_at": "2026-01-01T00:00:00Z"}])
         is None
     )
+
+
+def test_before_first_remark_refuses_a_timestamp_it_cannot_parse():
+    """An unparseable timestamp must not survive into the comparison: a
+    value that read as earlier than everything would become the cutoff
+    and drop nothing, leaving every golden comment in the fixture."""
+    with pytest.raises(EvalFormatError, match="not an ISO-8601 instant"):
+        bench_key.before_first_remark([{"submitted_at": "-1"}], [])
+    with pytest.raises(EvalFormatError, match="not an ISO-8601 instant"):
+        bench_key.before_first_remark([], [{"created_at": "yesterday"}])

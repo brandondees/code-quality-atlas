@@ -3,7 +3,8 @@
 A small, hand-picked subset of the AACR-Bench annotations dataset, checked
 in so the adapter's and the scorer's tests run offline. Everything larger
 stays out: the full dataset is fetched at eval time into a scratch
-directory (`python -m atlas_reviewer bench-fetch`), never vendored.
+directory by the `bench-fetch` command, which arrives later in this
+stack -- never vendored.
 
 ## Source and provenance
 

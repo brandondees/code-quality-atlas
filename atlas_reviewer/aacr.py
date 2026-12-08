@@ -12,10 +12,11 @@ only correct comments, the set that tests recall.
 The adapter parses and refuses; it does not score. The record goes to
 `bench_key`, which grades with the parity gate's own span rule. The
 dataset is fetched at eval time into a scratch directory with its
-license kept alongside (`bench_fetch`); the checked-in fixture slice
-under ``fixtures/aacr/`` is a small hand-picked attribution-carrying
-subset only. The snapshots dataset's own terms differ from the
-annotations dataset's, so no snapshot content is checked in here.
+license kept alongside -- the fetcher and its command arrive later in
+this stack -- and the checked-in fixture slice under ``fixtures/aacr/``
+is a small hand-picked attribution-carrying subset only. The snapshots
+dataset's own terms differ from the annotations dataset's, so no
+snapshot content is checked in here.
 """
 
 from __future__ import annotations
@@ -63,7 +64,7 @@ def parse_row(raw: Mapping[str, Any], name: str, index: int) -> BenchRow:
     note = _text(raw.get("note"), where, "note")
     path = _text(raw.get("path"), where, "path")
     side = raw.get("side")
-    if side not in _SIDES:
+    if not isinstance(side, str) or side not in _SIDES:
         raise EvalFormatError(f"{where} side must be left or right")
     label = _label(raw.get("label"), where)
     start, end = _span(raw.get("from_line"), raw.get("to_line"), where)
@@ -81,10 +82,10 @@ def parse_row(raw: Mapping[str, Any], name: str, index: int) -> BenchRow:
         note=note,
         label=label,
         language=language,
-        category=_optional(raw.get("category")),
-        base_commit=_optional(raw.get("pr_source_commit")),
-        head_commit=_optional(raw.get("pr_target_commit")),
-        source_model=_optional(raw.get("source_model")),
+        category=_optional(raw.get("category"), where, "category"),
+        base_commit=_optional(raw.get("pr_source_commit"), where, "pr_source_commit"),
+        head_commit=_optional(raw.get("pr_target_commit"), where, "pr_target_commit"),
+        source_model=_optional(raw.get("source_model"), where, "source_model"),
     )
 
 
@@ -111,6 +112,10 @@ def _version_of(name: str) -> str:
 
 
 def _label(value: object, where: str) -> str:
+    # A bool equals 1 and 0 (True == 1, False == 0): it is refused, not
+    # graded, so a JSON true/false label cannot pose as a grade.
+    if isinstance(value, bool):
+        raise EvalFormatError(f"{where} label must be 1 (correct) or 0 (incorrect)")
     if value == 1:
         return CORRECT
     if value == 0:
@@ -134,8 +139,13 @@ def _text(value: object, where: str, field: str) -> str:
     return value
 
 
-def _optional(value: object) -> str:
-    return value if isinstance(value, str) else ""
+def _optional(value: object, where: str, field: str) -> str:
+    """An optional field the dataset always serves as a string, empty
+    where there is nothing to say (``source_model`` for a human
+    comment): anything that is not a string is refused, not blanked."""
+    if not isinstance(value, str):
+        raise EvalFormatError(f"{where} {field} must be a string")
+    return value
 
 
 def _row_id(

@@ -29,8 +29,9 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol
 
 from atlas_reviewer.eval_harness import EvalFormatError
 from atlas_reviewer.parity_key import Span, span_contains
@@ -57,8 +58,11 @@ class BenchRow:
     ``side`` is the diff side the comment anchors on: ``right`` names the
     head's lines, ``left`` the lines the pull request removes. ``label``
     is the benchmark's own grade of the comment, ``correct`` or
-    ``incorrect``. ``base_commit`` and ``head_commit`` are the commits the
-    row reviews; ``language`` is the row's project language.
+    ``incorrect``. ``head_commit`` is the revision the row was annotated
+    at -- the dataset's ``pr_target_commit``, and the head a snapshot
+    build of this row's pull request is taken at; ``base_commit`` is the
+    dataset's ``pr_source_commit``, the pull request's source side.
+    ``language`` is the row's project language.
     """
 
     dataset: str
@@ -81,10 +85,11 @@ class BenchRow:
 
 def load_rows(path: Path, parse: RowParser) -> tuple[BenchRow, ...]:
     """Every ``*.json`` file in ``path``, in file name order, through the
-    parser. Each file holds one array of the dataset's own rows; the
-    parser refuses a row that does not conform. A file that is not an
-    array, is not JSON, or cannot be read is refused, as is a directory
-    with no JSON files."""
+    parser. Each file holds one array of the dataset's own rows, every
+    element an object; the parser refuses a row that does not conform. A
+    file that is not an array, is not JSON, cannot be read, or carries a
+    non-object element is refused, as is a directory with no JSON
+    files."""
     if not path.is_dir():
         raise EvalFormatError(f"benchmark rows are not a directory: {path}")
     try:
@@ -100,11 +105,10 @@ def load_rows(path: Path, parse: RowParser) -> tuple[BenchRow, ...]:
         raise EvalFormatError(f"benchmark rows have no JSON files: {path}")
     rows: list[BenchRow] = []
     for file in files:
-        raw_rows = _read_array(file)
-        rows.extend(
-            parse(cast(Mapping[str, object], item), file.name, index)
-            for index, item in enumerate(raw_rows)
-        )
+        for index, item in enumerate(_read_array(file)):
+            if not isinstance(item, dict):
+                raise EvalFormatError(f"{file.name} rows[{index}] is not an object")
+            rows.append(parse(item, file.name, index))
     return tuple(rows)
 
 
@@ -121,9 +125,11 @@ def _read_array(path: Path) -> list[object]:
 
 
 def hits(row: BenchRow, path: str, line: int | None, end_line: int | None) -> bool:
-    """The span rule, applied to one row: a verified, line-numbered
-    candidate counts when its span sits inside the row's span. A left-side
-    row or a row without a span is not scorable and never takes a hit."""
+    """The span rule, applied to one row: a placed candidate counts when
+    its line-numbered span sits inside the row's span. Whether the
+    candidate is verified is the caller's check (the scorer's), not this
+    one's. A left-side row or a row without a span is not scorable and
+    never takes a hit."""
     if row.side != RIGHT or row.line_start is None:
         return False
     return span_contains(
@@ -150,7 +156,10 @@ def before_first_remark(
     comments never reach the reviewed model. None when the review
     listings carry no instant at all, which the caller reports rather
     than defaulting to an anchor-date cutoff: the default cutoff is the
-    anchor push, which is after the comments a benchmark grades."""
+    anchor push, which is after the comments a benchmark grades. A
+    timestamp that does not parse is refused, never passed through: a
+    value that survived unnormalized would read as an instant it is not
+    and could leave every golden comment in the fixture."""
     earliest: str | None = None
     for listing in (reviews, review_comments):
         for remark in listing:
@@ -158,7 +167,19 @@ def before_first_remark(
                 value = remark.get(field)
                 if not isinstance(value, str) or not value:
                     continue
+                if not _parseable(value):
+                    raise EvalFormatError(
+                        f"a review remark's {field} is not an ISO-8601 instant: {value}"
+                    )
                 instant = utc_z(value)
                 if earliest is None or instant < earliest:
                     earliest = instant
     return earliest
+
+
+def _parseable(instant: str) -> bool:
+    try:
+        datetime.fromisoformat(instant)
+    except ValueError:
+        return False
+    return True
