@@ -296,6 +296,7 @@ from atlas_reviewer.snapshot import (
     git_ensure_commit,
     resolve_commits,
     select_before,
+    utc_z,
     write_snapshot,
 )
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
@@ -3041,9 +3042,13 @@ def build_parser() -> argparse.ArgumentParser:
     snap.add_argument(
         "--cut-before-first-remark",
         action="store_true",
-        help="cut the fixture before the first review remark instead of the "
-        "anchor push -- a benchmark pull request's graded comments are the "
-        "answers, and the reviewed model must never read them",
+        help="cut the fixture at or before the first review remark instead of "
+        "the anchor push -- a benchmark pull request's graded comments are the "
+        "answers, and the reviewed model must never read them; the flag is "
+        "recorded in the fixture's manifest and bench-probe refuses a fixture "
+        "without it. Not covered by the flag: the PR's own body and the "
+        "commits' messages -- check those when the conversation could carry "
+        "the answers",
     )
     snap.add_argument(
         "--body-file",
@@ -3395,9 +3400,18 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     file, the vendor's published metric runs through its own judge --
     the scripted one offline, the live one from the operator's machine
     with its own key -- and the verify step feeds the golden comments
-    through the quote check and the merge call. External benchmark
-    results never gate a merge, so the command exits with the review's
-    own code, never with a score."""
+    through the quote check and the merge call. The fixture must be one
+    the leak guard recorded: a fixture whose manifest does not carry
+    `cut_before_first_remark` is refused, fail closed, because a fixture
+    built at the anchor push holds the graded comments -- the answers.
+    External benchmark results never gate a merge, so the command exits
+    with the review's own code, never with a score."""
+    if args.judge_script and args.judge_model:
+        raise UsageError("--judge-script and --judge-model are two judges: name one")
+    if args.verify_script and args.verify_model:
+        raise UsageError(
+            "--verify-script and --verify-model are two verify models: name one"
+        )
     if args.judge_model and not args.allow_live_inference:
         raise UsageError(
             "--judge-model needs --allow-live-inference: the judge "
@@ -3412,8 +3426,13 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     fixture = Path(args.fixture)
     if not (fixture / "event.json").is_file():
         raise UsageError(f"the fixture carries no event.json: {fixture}")
+    _probe_leak_guard(fixture)
     run_file = Path(args.run_file)
     run_file.parent.mkdir(parents=True, exist_ok=True)
+    # A run file a previous probe left behind is unlinked before the
+    # review, so a review that fails before writing its own cannot leave
+    # the stale one standing to be scored as this run's.
+    run_file.unlink(missing_ok=True)
     code = _probe_review(args, run, fixture)
     if not run_file.is_file():
         run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
@@ -3478,26 +3497,79 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
     return main(argv, env=run.env, out=run.out, err=run.err)
 
 
+def _probe_leak_guard(fixture: Path) -> None:
+    """The fixture must be one the leak guard recorded. A manifest
+    without the flag, or a fixture without a manifest, is refused fail
+    closed: the flag's record is what says the graded comments -- the
+    answers -- were cut out of the fixture the review reads."""
+    manifest_path = fixture / "snapshot.json"
+    if not manifest_path.is_file():
+        raise UsageError(
+            f"the fixture carries no snapshot manifest: {fixture}; build it "
+            "with snapshot-build --cut-before-first-remark"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("cut_before_first_remark") is not True:
+        raise UsageError(
+            "the fixture was not cut before the first review remark "
+            f"({fixture}): its manifest does not record "
+            "cut_before_first_remark, and a fixture built at the anchor "
+            "push carries the graded comments the reviewed model must "
+            "never read -- rebuild it with snapshot-build "
+            "--cut-before-first-remark"
+        )
+
+
 def _probe_vendor(
     args: argparse.Namespace,
     run: _Run,
     recorded: ParityRun,
     version_rows: Sequence[BenchRow],
-) -> Mapping[str, Any] | None:
-    """The vendor metric's section, or None when no judge is configured
-    and the report then says the second number was not computed."""
+) -> Mapping[str, Any]:
+    """The vendor metric's section. The section is always present: when
+    no judge is configured it carries `not_run` naming what to pass,
+    because an absent section reads as a zero, not as an uncomputed
+    number. The section records the judge itself -- the model id for the
+    live judge, the scripted marker for the offline one."""
     if args.judge_script:
-        script = json.loads(Path(args.judge_script).read_text(encoding="utf-8"))
-        judge = ScriptedJudge(
-            {note: tuple(matched) for note, matched in script.items()}
-        )
-        return bench_vendor_metric(version_rows, recorded.findings, judge)
+        judge = ScriptedJudge(_script_mapping(args.judge_script))
+        section = bench_vendor_metric(version_rows, recorded.findings, judge)
+        section["judge_model"] = None
+        return section
     if args.judge_model:
         provider = _bench_provider(run, args.judge_model)
-        return bench_vendor_metric(
+        section = bench_vendor_metric(
             version_rows, recorded.findings, OpenRouterJudge(args.judge_model, provider)
         )
-    return None
+        section["judge_model"] = args.judge_model
+        return section
+    return {
+        "not_run": "no judge configured: pass --judge-script for the offline "
+        "rehearsal, or --allow-live-inference with --judge-model for the "
+        "live judge"
+    }
+
+
+def _script_mapping(path_text: str) -> dict[str, tuple[int, ...]]:
+    """The scripted judge's script file: a JSON object mapping a
+    generated comment's text to the reference numbers it covers. A file
+    that is not JSON, or not that object, is a usage error naming the
+    file, not a raw parser error."""
+    try:
+        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"{path_text} is not JSON: {exc}") from exc
+    if not isinstance(script, dict) or any(
+        not isinstance(value, list) for value in script.values()
+    ):
+        raise UsageError(
+            f"{path_text} must be a JSON object mapping a generated "
+            "comment's text to a list of reference numbers"
+        )
+    return {
+        note: tuple(number for number in matched if isinstance(number, int))
+        for note, matched in script.items()
+    }
 
 
 def _probe_verification(
@@ -3505,20 +3577,23 @@ def _probe_verification(
 ) -> Mapping[str, Any]:
     """The verify step over the golden comments, or the named reason it
     did not run: offline without a --verify-script, there is no merge
-    call to make, and the report says so rather than scoring one."""
+    call to make, and the report says so rather than scoring one. The
+    section records which verify model ran -- the scripted marker, or
+    the live model's id."""
     script = args.verify_script
     if script is None and not args.allow_live_inference:
         return {
             "not_run": "no verify model: pass --verify-script for the offline "
-            "rehearsal, or --allow-live-inference for the live merge call"
+            "rehearsal, or --allow-live-inference for the live merge call",
+            "model": None,
         }
     if script is not None:
-        drops = json.loads(Path(script).read_text(encoding="utf-8")).get("drop", {})
-        model: ModelProvider = ScriptedVerifyModel(drops)
+        model: ModelProvider = ScriptedVerifyModel(_verify_drops(script))
+        model_name: str | None = None
     else:
-        model = _bench_provider(
-            run, args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
-        )
+        model_id = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
+        model = _bench_provider(run, model_id)
+        model_name = model_id
     event = load_event(fixture / "event.json")
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
@@ -3528,7 +3603,28 @@ def _probe_verification(
         sorted({row.path for row in pr_rows}),
     )
     nonce = secrets.token_hex(NONCE_BYTES)
-    return bench_verify_rows(pr_rows, event, sources, model, nonce)
+    report = bench_verify_rows(pr_rows, event, sources, model, nonce)
+    return {**report, "model": model_name}
+
+
+def _verify_drops(path_text: str) -> dict[str, str]:
+    """The scripted verify's drops file: a JSON object `{"drop":
+    {row_id: reason}}`. A file that is not JSON, or not that shape, is a
+    usage error naming the file."""
+    try:
+        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"{path_text} is not JSON: {exc}") from exc
+    drops = script.get("drop", {}) if isinstance(script, dict) else None
+    if not isinstance(drops, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in drops.items()
+    ):
+        raise UsageError(
+            f"{path_text} must be a JSON object of the shape "
+            '{"drop": {row_id: reason}}'
+        )
+    return drops
 
 
 def _bench_provider(run: _Run, model_id: str) -> OpenRouterProvider:
@@ -3596,23 +3692,40 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
             body=body,
         )
         data = fetch_snapshot(spec, reader)
+        cut_before_first_remark = False
         if args.cut_before_first_remark:
             # A benchmark pull request's graded comments are the answers:
-            # the fixture is cut before the first review remark, so the
-            # reviewed model never reads what it is being scored against.
-            # The value comes from the fetched listings through
+            # the fixture is cut at or before the first review remark, so
+            # the reviewed model never reads what it is being scored
+            # against. The value comes from the fetched listings through
             # `bench_key.before_first_remark`; the filtering itself stays
-            # the builder's own `select_before`.
-            remark_cutoff = before_first_remark(
-                data.reviews, data.review_comments, data.issue_comments
-            )
+            # the builder's own `select_before`. An explicit `--cutoff`
+            # still applies, as a floor: the build takes the earlier of
+            # the two instants. The flag's guarantee is only recorded
+            # when the remark scan could establish it; the pull request's
+            # own body and the commits' messages are not filtered by
+            # this flag, and a fixture for a conversation that could
+            # carry the answers needs them checked.
+            remark_cutoff = before_first_remark(data.reviews, data.review_comments)
             if remark_cutoff is None:
                 raise SnapshotFetchError(
                     "no dated review remark was fetched, so there is no "
-                    "before-first-remark cutoff; pass --cutoff explicitly"
+                    "before-first-remark cutoff"
+                    + (
+                        f"; the --cutoff you passed ({cutoff}) stands, but this "
+                        "flag's guarantee cannot be established on this fixture, "
+                        "and bench-probe will refuse it"
+                        if args.cutoff
+                        else "; pass --cutoff explicitly"
+                    )
                 )
-            spec = replace(spec, cutoff=remark_cutoff)
-            cutoff = remark_cutoff
+            cut_before_first_remark = True
+            if args.cutoff:
+                explicit = utc_z(args.cutoff)
+                cutoff = min(remark_cutoff, explicit)
+            else:
+                cutoff = remark_cutoff
+            spec = replace(spec, cutoff=cutoff)
         commits, commits_source = resolve_commits(
             repo_root, spec, data.commits_all, git_ancestors(repo_root, spec.head_sha)
         )
@@ -3647,6 +3760,7 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
                 f"source-{spec.base_sha[:7]}.tar.gz": data.base_tree,
             },
             bundle=_history_bundle(repo_root, spec.head_sha),
+            cut_before_first_remark=cut_before_first_remark,
         )
     except (subprocess.CalledProcessError, SnapshotFetchError) as exc:
         raise BoundaryError(f"the snapshot build failed: {exc}") from exc

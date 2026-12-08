@@ -143,7 +143,6 @@ _REMARK_FIELDS = ("submitted_at", "created_at")
 def before_first_remark(
     reviews: Sequence[Mapping[str, object]],
     review_comments: Sequence[Mapping[str, object]],
-    issue_comments: Sequence[Mapping[str, object]] = (),
 ) -> str | None:
     """The cutoff that keeps a benchmark snapshot free of its own answers:
     the earliest instant any review remark -- a review or a review

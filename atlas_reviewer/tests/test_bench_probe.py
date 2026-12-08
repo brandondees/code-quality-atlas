@@ -8,6 +8,9 @@ the scripted verify end to end over the sample-pr fixture."""
 import io
 import json
 import shutil
+from pathlib import Path
+
+import pytest
 
 from atlas_reviewer import bench_fetch, cli
 from atlas_reviewer.tests.test_snapshot import _FakeRouteReader, _seed_repo
@@ -104,12 +107,18 @@ def test_bench_fetch_command_writes_the_scratch_directory(tmp_path, monkeypatch)
     assert (scratch / "README.md").is_file()
 
 
-def test_snapshot_build_cut_before_first_remark_cuts_the_answers(tmp_path, monkeypatch):
-    """The benchmark snapshot's own leak guard: the fixture is cut before
-    the first review remark, so the graded comments -- the answers --
-    never reach the reviewed model. The value comes from the fetched
-    listings; the filtering stays the builder's own `select_before`."""
-    base, _first, head = _seed_repo(tmp_path / "seed")
+def _cut_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reviews: list[dict[str, object]],
+    review_comments: list[dict[str, object]],
+    extra_args: list[str],
+) -> tuple[int, Path, str]:
+    """`snapshot-build --cut-before-first-remark` over a seeded local
+    repo and a routed fake reader, with the review listings the test
+    names. Returns the exit code, the fixture directory and stderr."""
+    seed = tmp_path / f"seed-{len(list(tmp_path.glob('seed-*')))}"
+    base, _first, head = _seed_repo(seed)
     spec_repo = "o/r"
     monkeypatch.setattr(
         cli,
@@ -127,12 +136,8 @@ def test_snapshot_build_cut_before_first_remark_cuts_the_answers(tmp_path, monke
                     "draft": False,
                 },
                 f"repos/{spec_repo}/pulls/9/commits": [],
-                f"repos/{spec_repo}/pulls/9/reviews": [
-                    {"submitted_at": "2026-03-01T10:00:00Z", "body": "a review"}
-                ],
-                f"repos/{spec_repo}/pulls/9/comments": [
-                    {"created_at": "2026-03-01T09:00:00Z", "body": "the golden"}
-                ],
+                f"repos/{spec_repo}/pulls/9/reviews": reviews,
+                f"repos/{spec_repo}/pulls/9/comments": review_comments,
                 f"repos/{spec_repo}/issues/9/comments": [
                     {"created_at": "2026-02-20T08:00:00Z", "body": "conversation"}
                 ],
@@ -162,24 +167,98 @@ def test_snapshot_build_cut_before_first_remark_cuts_the_answers(tmp_path, monke
             "--branch",
             "branch",
             "--cut-before-first-remark",
+            *extra_args,
             "--out",
             str(out),
             "--repo-root",
-            str(tmp_path / "seed"),
+            str(seed),
         ],
         env={},
         out=out_io,
         err=out_err,
     )
-    assert code == cli.EXIT_OK, out_err.getvalue()
+    return code, out, out_err.getvalue()
+
+
+def test_snapshot_build_cut_before_first_remark_cuts_the_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The benchmark snapshot's own leak guard: the fixture is cut before
+    the first review remark, so the graded comments -- the answers --
+    never reach the reviewed model. The value comes from the fetched
+    listings; the filtering stays the builder's own `select_before`, and
+    the manifest records the cut so a probe can refuse a fixture built
+    without it."""
+    code, out, err = _cut_fixture(
+        tmp_path,
+        monkeypatch,
+        [{"submitted_at": "2026-03-01T10:00:00Z", "body": "a review"}],
+        [{"created_at": "2026-03-01T09:00:00Z", "body": "the golden"}],
+        [],
+    )
+    assert code == cli.EXIT_OK, err
     manifest = json.loads((out / "snapshot.json").read_text())
     # The cutoff is the first review remark's own instant: the review
     # comment at 09:00 is the earliest of the review remarks, and the
     # 02-20 conversation comment predates it and is kept.
     assert manifest["cutoff"] == "2026-03-01T09:00:00Z"
+    assert manifest["cut_before_first_remark"] is True
     assert json.loads((out / "review-comments.json").read_text()) == []
     assert json.loads((out / "reviews.json").read_text()) == []
     assert len(json.loads((out / "issue-comments.json").read_text())) == 1
+
+
+def test_snapshot_build_takes_the_earlier_of_the_two_cutoffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An explicit `--cutoff` still applies as a floor: the build takes
+    the earlier of the remark-derived instant and the one the operator
+    named, so a later --cutoff cannot loosen the leak guard."""
+    code, out, err = _cut_fixture(
+        tmp_path,
+        monkeypatch,
+        [{"submitted_at": "2026-03-01T10:00:00Z", "body": "a review"}],
+        [{"created_at": "2026-03-01T09:00:00Z", "body": "the golden"}],
+        ["--cutoff", "2026-03-05T00:00:00Z"],
+    )
+    assert code == cli.EXIT_OK, err
+    manifest = json.loads((out / "snapshot.json").read_text())
+    # The remark-derived instant wins: the later --cutoff does not
+    # loosen the guard, and the older conversation remark is kept.
+    assert manifest["cutoff"] == "2026-03-01T09:00:00Z"
+    assert manifest["cut_before_first_remark"] is True
+    assert len(json.loads((out / "issue-comments.json").read_text())) == 1
+
+
+def test_snapshot_build_refuses_when_no_remark_is_dated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """No dated review remark means the flag's guarantee cannot be
+    established: the build refuses, and the message acknowledges an
+    explicit --cutoff that was already passed."""
+    code, _out, err = _cut_fixture(tmp_path, monkeypatch, [{"body": "undated"}], [], [])
+    assert code == cli.EXIT_BOUNDARY, err
+    assert "no dated review remark" in err
+    assert "--cutoff explicitly" in err
+
+    code, _out, err = _cut_fixture(
+        tmp_path,
+        monkeypatch,
+        [],
+        [],
+        ["--cutoff", "2026-02-01T00:00:00Z"],
+    )
+    assert code == cli.EXIT_BOUNDARY, err
+    assert "no dated review remark" in err
+    assert "--cutoff you passed" in err
+
+
+def _leak_cut(fixture: Path) -> None:
+    """The fixture the probe accepts: one whose manifest records the leak
+    cut (`snapshot-build --cut-before-first-remark` writes this)."""
+    (fixture / "snapshot.json").write_text(
+        json.dumps({"cut_before_first_remark": True}), encoding="utf-8"
+    )
 
 
 def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
@@ -199,6 +278,7 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
 
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
     # The sample-pr fixture carries no head tree; the verify step's quote
     # check reads one, so the copy carries the head calc.py the diff's
     # own plus side names.
@@ -269,6 +349,9 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     # own procedure: the labels are not consulted there.
     vendor = bench["vendor_metric"]
     assert vendor["judge"] == "ScriptedJudge"
+    # The section names the model that ran: the offline rehearsal's
+    # scripted judge records no model id.
+    assert vendor["judge_model"] is None
     assert vendor["expected_notes"] == 3
     assert vendor["matched_generated_notes"] == 1
     assert vendor["file_semantic_match_rate"] == 1.0
@@ -279,6 +362,7 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     # incorrect one did not survive the quote check.
     verification = payload["verification"]
     assert verification["verify_call_applied"] is True
+    assert verification["model"] is None
     assert verification["outcomes"]["kept_correct"] == 2
     assert verification["outcomes"]["dropped_incorrect"] == 1
     assert verification["filter_precision"] == 1.0
@@ -320,6 +404,10 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
     from atlas_reviewer.tests.helpers import FIXTURE
 
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [
@@ -329,7 +417,7 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
             "--pr",
             "42",
             "--fixture",
-            str(FIXTURE),
+            str(fixture),
             "--out",
             str(tmp_path / "draft.md"),
             "--run-file",
@@ -354,7 +442,266 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
     payload = json.loads((tmp_path / "probe" / "report.json").read_text())
     assert "no verify model" in payload["verification"]["not_run"]
-    assert "vendor_metric" not in payload["benchmarks"][0]
+    assert payload["verification"]["model"] is None
+    # Both model-backed sections are always present: an uncomputed
+    # number is named, never read as a zero.
+    vendor = payload["benchmarks"][0]["vendor_metric"]
+    assert "no judge configured" in vendor["not_run"]
+
+
+def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
+    """A fixture built without `--cut-before-first-remark` carries the
+    graded comments -- the answers -- so the probe refuses it fail
+    closed, on a manifest that denies the cut and on a fixture with no
+    manifest at all."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    for index, (manifest, match) in enumerate(
+        (
+            ({"cut_before_first_remark": False}, "was not cut before"),
+            ({}, "was not cut before"),
+            (None, "carries no snapshot manifest"),
+        )
+    ):
+        fixture = tmp_path / f"fixture-{index}"
+        shutil.copytree(FIXTURE, fixture)
+        if manifest is not None:
+            (fixture / "snapshot.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+        else:
+            (fixture / "snapshot.json").unlink(missing_ok=True)
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "bench-probe",
+                "--rows",
+                str(rows),
+                "--pr",
+                "42",
+                "--fixture",
+                str(fixture),
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(tmp_path / "probe" / "run.json"),
+                "--report",
+                str(tmp_path / "probe" / "report.json"),
+                "--state-dir",
+                str(tmp_path / "probe" / "state"),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--lens-script",
+                str(FIXTURE / "scenarios" / "blocker.json"),
+            ],
+            env={},
+            out=out,
+            err=err,
+        )
+        assert code == cli.EXIT_USAGE, err.getvalue()
+        assert match in err.getvalue()
+        # The refusal happens before the review: no run file was written.
+        assert not (tmp_path / "probe" / "run.json").exists()
+
+
+def test_probe_unlinks_a_stale_run_file_before_the_review(tmp_path):
+    """A run file a previous probe left behind must not survive into a
+    review that fails before writing its own: the probe unlinks it
+    first, so what gets scored is always this review's own file."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+    run_file = tmp_path / "probe" / "run.json"
+    run_file.parent.mkdir(parents=True, exist_ok=True)
+    run_file.write_text(
+        json.dumps(
+            {
+                "pr": 999,
+                "model": "stale",
+                "repetition": 1,
+                "head_sha": "0" * 40,
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    judge_script = tmp_path / "judge.json"
+    judge_script.write_text(
+        json.dumps({"discount = round(gross * discount_pct / 100)": [1]}),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(run_file),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+            "--state-dir",
+            str(tmp_path / "probe" / "state"),
+            "--lenses",
+            "tracing-correctness-and-invariants",
+            "--depth",
+            "triage",
+            "--pool-size",
+            "1",
+            "--lens-script",
+            str(FIXTURE / "scenarios" / "blocker.json"),
+            "--judge-script",
+            str(judge_script),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_CHANGES_REQUESTED, err.getvalue()
+    # The stale run file is gone: what stands is this review's own, at
+    # the fixture's pull request.
+    fresh = json.loads(run_file.read_text(encoding="utf-8"))
+    assert fresh["pr"] == 42
+
+
+def test_probe_refuses_two_judges_or_two_verify_models(tmp_path):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    judge_script = tmp_path / "judge.json"
+    judge_script.write_text("{}", encoding="utf-8")
+    verify_script = tmp_path / "verify.json"
+    verify_script.write_text("{}", encoding="utf-8")
+    argv = [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--fixture",
+        str(tmp_path),
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "run.json"),
+        "--report",
+        str(tmp_path / "report.json"),
+        "--allow-live-inference",
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*argv, "--judge-script", str(judge_script), "--judge-model", "some/model"],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "are two judges" in err.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            *argv,
+            "--verify-script",
+            str(verify_script),
+            "--verify-model",
+            "some/model",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "are two verify models" in err.getvalue()
+
+
+def test_probe_wraps_a_malformed_script_in_a_usage_error(tmp_path):
+    """A script file that is not the shape it names is a usage error
+    naming the file, not a raw parser error reaching the operator."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    bad_judge = tmp_path / "bad-judge.json"
+    bad_judge.write_text("{not json", encoding="utf-8")
+    bad_verify = tmp_path / "bad-verify.json"
+    bad_verify.write_text(json.dumps({"drop": ["not-a-mapping"]}), encoding="utf-8")
+    common = [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--fixture",
+        str(fixture),
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "probe" / "run.json"),
+        "--report",
+        str(tmp_path / "probe" / "report.json"),
+        "--state-dir",
+        str(tmp_path / "probe" / "state"),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "blocker.json"),
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*common, "--judge-script", str(bad_judge)], env={}, out=out, err=err
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "is not JSON" in err.getvalue() and str(bad_judge) in err.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*common, "--verify-script", str(bad_verify)], env={}, out=out, err=err
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "must be a JSON object of the shape" in err.getvalue()
 
 
 def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):

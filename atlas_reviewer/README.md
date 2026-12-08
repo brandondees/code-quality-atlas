@@ -1676,20 +1676,37 @@ pinned revision, the dataset's license and card kept alongside. The
 dataset is never vendored. `snapshot-build --cut-before-first-remark`
 builds a benchmark pull request's fixture cut before the first review
 remark -- the graded comments are the answers, and the reviewed model
-must never read them.
+must never read them. The flag is recorded in the fixture's manifest,
+and `bench-probe` refuses a fixture that does not carry it, fail closed.
+Two channels the flag does not filter: the PR's own body and the
+commits' messages -- check those by hand when the conversation could
+carry the answers. An explicit `--cutoff` still applies as a floor: the
+build takes the earlier of the two instants, and refuses when no dated
+review remark was fetched, because the flag's guarantee cannot be
+established on such a fixture.
 
 `bench-probe` runs one benchmark pull request end to end -- the review
 (the product's own `eval-run` over the fixture), the span-graded score,
 the benchmark's own published metric, and the verify step -- and writes
-one report. The published metric (file-level semantic coverage:
+one report. It refuses a fixture whose manifest does not record the
+leak cut, and unlinks a stale run file before the review so a failed
+review cannot leave an old run standing to be scored as this one's.
+The published metric (file-level semantic coverage:
 grouping by path, one judge call per generated comment, greedy
 deduplication, the three rates) is computed with the benchmark's own
 judge prompt behind a judge port: a scripted judge offline, the live
 judge from the operator's machine with its own key, never recomputed
-with a different judge. The verify step feeds the golden comments
+with a different judge. Both model-backed sections name the model that
+ran -- the vendor section its judge model, the verification section its
+verify model -- and both are always present, carrying a `not_run`
+reason when nothing ran, so an uncomputed number is never read as a
+zero. The verify step feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
 verify reply fails closed and is named in the report.
+`--judge-script` and `--judge-model` are two judges, and
+`--verify-script` and `--verify-model` two verify models: each pair is
+mutually exclusive.
 
 ```sh
 python -m atlas_reviewer bench-fetch --version v1 --dest /tmp/aacr-scratch
