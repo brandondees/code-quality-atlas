@@ -100,8 +100,9 @@ whose trunk is the parent PR's branch. Today the reviewer stack is #606 → #607
   pushed (`checkout` takes a pull request number), then `gh stack rebase
   --upstack`, then `gh stack push`. Then restack any child stack rooted on a
   branch you moved: `gh stack checkout <child-pr>`, then `gh stack rebase`,
-  then `gh stack push`. Don't hand-rebase each branch with
-  `--force-with-lease`.
+  then `gh stack push`. Where `gh stack rebase` does not fit the restack —
+  see [Commits and history](#commits-and-history) for when that happens and
+  for the per-branch `git rebase --onto` alternative.
 - When the bottom PR merges, GitHub restacks its own stack by itself, so fetch
   that stack before editing it, instead of rebasing it yourself. It does not
   restack a child stack, so while the child's trunk branch still exists run
@@ -112,6 +113,35 @@ whose trunk is the parent PR's branch. Today the reviewer stack is #606 → #607
   mechanical, run `--abort` and report.
 - Merges belong to the owner. PRs land bottom-up, and merging a PR lands every
   unmerged PR below it.
+
+## Commits and history
+
+How this repo's branches move, and what launch briefs and fix rounds may
+assume instead of carrying their own rule block.
+
+- Commits carry no `Co-authored-by: Brandon Dees` trailer.
+- An agent rebases its own PR branches when the base or a lower layer has
+  moved, and pushes the result with `--force-with-lease` (never plain
+  `--force`). On a stacked PR, restack with `gh stack rebase --upstack` and
+  then `gh stack push` — it moves the whole stack in one step and keeps the
+  stack linear. Where that does not fit — a child stack after its parent's
+  history was rewritten, which can replay the parent's superseded commits and
+  hit spurious conflicts, or a retarget — restack each child branch with
+  `git rebase --onto <new parent head> <old parent head>` and push it with
+  `--force-with-lease`. A branch another session owns, and `main`, are never
+  force-pushed.
+- Around every history rewrite: record each affected branch's head SHA before
+  it; afterwards, verify each layer's diff is unchanged — `git range-diff`, or
+  `python -m tooling.rebase_identity` as the docs-only fast path below does —
+  before pushing, and report the old and new heads. A conflict that needs a
+  judgment call is a stop-and-report: push nothing partial.
+- Fix rounds land as new commits on top of the reviewed head, so reviewers see
+  each finding's fix; a rebase moves the base and leaves the commits
+  themselves.
+- Never merge `main` or a lower branch into a stacked branch, and never use
+  the Update branch button on one — restack instead.
+- Before working on an existing branch, confirm its head is the SHA the brief
+  names. If it is not, stop and report.
 
 ## Docs-only rebases (the fast path)
 
