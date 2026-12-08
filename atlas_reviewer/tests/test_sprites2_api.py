@@ -16,9 +16,12 @@ API_S = "https://api.sprites.dev"
 NAME = "cqa-rev-20261207-220000-abcdef"
 
 
-def ndjson(*events: dict):
+def ndjson(*events: dict, request_id: str | None = None):
     body = ("\n".join(json.dumps(e) for e in events) + "\n").encode()
-    return ok(body=body, headers={"Content-Type": "application/x-ndjson"})
+    headers = {"Content-Type": "application/x-ndjson"}
+    if request_id is not None:
+        headers["X-Request-Id"] = request_id
+    return ok(body=body, headers=headers)
 
 
 def exec_result(exit_status=0, stdout="", stderr="", **extra) -> dict:
@@ -96,12 +99,15 @@ def test_an_error_inside_a_200_exec_stream_fails_after_the_last_line():
             {"type": "exec_status", "status": "accepted"},
             {"type": "error", "error": {"code": "exec_failed", "message": "boom"}},
             exec_result(exit_status=1),
+            request_id="req-1",
         )
     )
     try:
         Sprites2Client(t, "t").exec(NAME, ("false",), b"", 5.0)
     except BoundaryError as exc:
         assert "exec_failed" in str(exc) and "boom" in str(exc)
+        assert exc.endpoint.startswith("POST ")
+        assert exc.request_id == "req-1"
     else:
         raise AssertionError("the in-stream error did not raise")
 
@@ -183,4 +189,27 @@ def test_write_and_policy_and_delete_shapes():
     assert sc.get_network_policy(NAME) == {"rules": list(DENY_ALL)}
     sc.delete(NAME)
     method, url, _headers, _body, _window, _max = t.requests[2]
-    assert (method, url) == ("DELETE", f"{API_S}/v1/sprites/{NAME}")
+    assert (method, url) == (
+        "DELETE",
+        f"{API_S}/v1/sprites/{NAME}/delete?stream=true",
+    )
+
+
+def test_a_delete_that_answers_an_error_stream_fails_closed():
+    """A delete that answers 200 with an NDJSON error event did not
+    delete: the adapter raises instead of reporting a cleanup that never
+    happened -- a cleanup believed verified is the worst place to fail
+    open."""
+    t = Recorder(
+        ok(
+            body=b'{"type": "error", "error": {"code": "delete_failed", "message": "busy"}}\n',
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+    )
+    try:
+        Sprites2Client(t, "t").delete(NAME)
+    except BoundaryError as exc:
+        assert "delete_failed" in str(exc)
+        assert exc.endpoint.startswith("DELETE ")
+    else:
+        raise AssertionError("the failed delete did not raise")

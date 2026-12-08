@@ -3910,6 +3910,8 @@ def test_agentic_review_validates_the_page_mask_share_flag(tmp_path):
         "--event", EVENT, "--page-mask-share", "0",
     )  # fmt: skip
     assert code == cli.EXIT_CHANGES_REQUESTED, err
+
+
 def test_the_backend_config_selects_the_adapters():
     """`ATLAS_SPRITES_BACKEND` selects the adapter family behind the one
     port: unset or `sprites1` builds the Sprites 1 client from

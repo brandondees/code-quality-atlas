@@ -61,7 +61,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 
-from atlas_reviewer.http import StreamWindow
+from atlas_reviewer.http import HttpResponse, StreamWindow
 from atlas_reviewer.ports import BoundaryError, Json
 from atlas_reviewer.runner import EXIT_MARKER
 from atlas_reviewer.sprites_api import (
@@ -173,7 +173,7 @@ class Sprites2Client(SpritesClient):
         except BoundaryError as exc:
             mark_failure(exc, "POST", request.url, None)
             raise
-        return self._exec_body(checked_response("POST", request.url, resp))
+        return self._exec_body(checked_response("POST", request.url, resp), request.url)
 
     def _exec_json(
         self,
@@ -194,17 +194,58 @@ class Sprites2Client(SpritesClient):
         except BoundaryError as exc:
             mark_failure(exc, "POST", url, None)
             raise
-        return self._exec_body(checked_response("POST", url, resp))
+        return self._exec_body(checked_response("POST", url, resp), url)
 
-    def _exec_body(self, resp) -> bytes:
+    def _exec_body(self, resp: HttpResponse, url: str) -> bytes:
         """The response's content type decides the parse: an NDJSON event
         stream is assembled into the raw-output shape the runner's decode
         and exit parse already serve; anything else is the multiplexed
         output itself, exactly what a Sprites 1 exec returns."""
         content_type = (resp.header("Content-Type") or "").lower()
         if "ndjson" in content_type:
-            return _assembled_output(resp.body)
+            return _assembled_output(resp.body, "POST", url, resp)
         return resp.body
+
+    def delete(self, name: str) -> None:
+        """The stream form of the delete: the 200 the API may answer with
+        is an NDJSON stream whose `sprite_deleted` event is the delete's
+        own answer, and whose `error` event says the delete did not
+        happen -- raised, never believed. A plain 204 answers with no
+        stream and is the delete done. A cleanup believed verified when
+        the server refused it is the worst place this adapter could fail
+        open."""
+        self._path(name)
+        url = f"{self._api_url}{self._path(name)}/delete?stream=true"
+        try:
+            resp = self._transport.stream(
+                "DELETE", url, self._headers(), None, StreamWindow(self._timeout_s)
+            )
+        except BoundaryError as exc:
+            mark_failure(exc, "DELETE", url, None)
+            raise
+        resp = checked_response("DELETE", url, resp)
+        if resp.status == 204 or not resp.body.strip():
+            return
+        content_type = (resp.header("Content-Type") or "").lower()
+        if "ndjson" not in content_type:
+            return
+        # The stream form's own answer: an `error` event says the delete
+        # did not happen -- raised, never believed; anything else is the
+        # delete's own progress and its 204-shaped end.
+        for line in resp.body.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise mark_failure(
+                    BoundaryError("a Sprites 2 delete stream line is not JSON"),
+                    "DELETE",
+                    url,
+                    resp,
+                ) from exc
+            if isinstance(event, dict) and event.get("type") == "error":
+                raise _stream_error(event, "DELETE", url, resp)
 
     def set_memory_limit(self, name: str, limit_mb: int) -> None:
         """The read-back verification in place of the resources call
@@ -240,7 +281,7 @@ def _created_ram_gb(resp) -> float | None:
     return float(ram)
 
 
-def _assembled_output(body: bytes) -> bytes:
+def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) -> bytes:
     """The NDJSON event stream read to its last line, assembled into the
     raw-output bytes the runner's decode and exit parse serve. The final
     `exec` event's own stdout and stderr are the collected output; a
@@ -261,7 +302,7 @@ def _assembled_output(body: bytes) -> bytes:
         events.append(parsed)
     for event in events:
         if event.get("type") == "error":
-            raise _stream_error(event)
+            raise _stream_error(event, method, url, resp)
     result = next((e for e in reversed(events) if e.get("type") == "exec"), None)
     if result is None:
         raise BoundaryError("a Sprites 2 exec stream ended without a result")
@@ -280,15 +321,26 @@ def _assembled_output(body: bytes) -> bytes:
     return raw
 
 
-def _stream_error(event: Json) -> BoundaryError:
+def _stream_error(
+    event: Json, method: str, url: str, resp: HttpResponse | None
+) -> BoundaryError:
     """The BoundaryError an in-stream `error` event raises, its code and
-    message named the way the adapter's other failures name theirs."""
+    message named the way the adapter's other failures name theirs, and
+    marked with the same evidence -- the endpoint and the response's own
+    request id -- so the failure telemetry traces it like every other
+    Sprites failure."""
     error = event.get("error")
     code = error.get("code") if isinstance(error, dict) else None
     message = error.get("message") if isinstance(error, dict) else None
     detail = " ".join(str(part) for part in (code, message) if part)
-    return BoundaryError(
-        "a Sprites 2 exec failed inside its 200 stream: " + (detail or "no error code")
+    return mark_failure(
+        BoundaryError(
+            "a Sprites 2 operation failed inside its 200 stream: "
+            + (detail or "no error code")
+        ),
+        method,
+        url,
+        resp,
     )
 
 
