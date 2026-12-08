@@ -787,3 +787,90 @@ def test_the_fewest_oldest_results_are_found_by_halving():
     assert len(asked) <= 4
     assert _fewest_oldest(refs, lambda taken: False) is None
     assert _fewest_oldest(refs, lambda taken: True) == []
+
+
+class _ByteModel:
+    """Names an input room and bounds a request at its results' bytes."""
+
+    def __init__(self, room):
+        self.room = room
+
+    def prefix_room_tokens(self):
+        return self.room
+
+    def input_tokens_bound(self, request):
+        return sum(
+            len(text)
+            for message in request.messages
+            if isinstance(message, ToolResults)
+            for text in message.results
+        )
+
+
+def _three_results(**progress):
+    """A conversation of three 1,000-byte results, the first two already
+    answered, against a 2,500-token room: one result over."""
+    from atlas_reviewer.lens_loop import TurnRequest, _Progress
+
+    call = ToolRequest("read_file", {"path": "a.py"})
+    messages = [UserText("review")]
+    for letter in "abc":
+        messages += [AssistantCalls((call,)), ToolResults((letter * 1000,))]
+    p = _Progress(sent_messages=5, **progress)
+    return p, messages, _ByteModel(2500), TurnRequest("system", (), ())
+
+
+def test_with_a_finalize_already_owed_results_are_taken_and_no_nudge_is_added():
+    """One reserve an attempt. When a limit has already asked for the
+    finalize, the oldest answered result still makes room for that turn,
+    the attempt is still marked with the input cap, and no second nudge
+    joins the conversation."""
+    from atlas_reviewer.lens_loop import _hold_back_for_input
+
+    p, messages, model, frame = _three_results(limit_nudged=True)
+    before = len(messages)
+    _hold_back_for_input(p, AgenticLimits().resolve(), messages, model, frame)
+    assert len(messages) == before
+    assert [text.startswith(HELD) for text in _results(frame_of(messages))] == [
+        True,
+        False,
+        False,
+    ]
+    assert p.held_back_results == 1
+    assert p.input_held
+    assert Cause.INPUT_CAP in p.causes
+    assert "input-room" not in p.nudges
+    assert p.reserve_hit is None
+
+
+def test_with_nothing_owed_the_same_conversation_gets_the_nudge():
+    from atlas_reviewer.lens_loop import _hold_back_for_input
+
+    p, messages, model, frame = _three_results()
+    _hold_back_for_input(p, AgenticLimits().resolve(), messages, model, frame)
+    assert isinstance(messages[-1], UserText)
+    assert p.nudges == ["input-room"]
+    assert p.limit_nudged
+    assert p.reserve_hit is not None
+    assert p.reserve_hit.limit == "max_input_tokens"
+
+
+def test_when_every_answered_result_is_not_enough_nothing_is_changed():
+    """The unanswered result alone is past the room: taking the others
+    cannot help, so the conversation is left for the input cap's stop."""
+    from atlas_reviewer.lens_loop import _hold_back_for_input
+
+    p, messages, model, frame = _three_results()
+    model.room = 900
+    kept = list(messages)
+    _hold_back_for_input(p, AgenticLimits().resolve(), messages, model, frame)
+    assert messages == kept
+    assert p.held_back_results == 0
+    assert not p.input_held
+    assert p.causes == set()
+
+
+def frame_of(messages):
+    from atlas_reviewer.lens_loop import TurnRequest
+
+    return TurnRequest("system", tuple(messages), ())
