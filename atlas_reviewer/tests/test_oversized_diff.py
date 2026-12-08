@@ -661,5 +661,7 @@ def test_a_turn_asking_for_every_file_at_once_is_deferred_not_refused(
     pr = oversized_pr(int(NARROW * BYTES_PER_TOKEN * share), files=files)
     outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=files)
     assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert not outcome.causes
     assert outcome.limit_hit is None
     assert model.peak_bound <= model.input_cap
