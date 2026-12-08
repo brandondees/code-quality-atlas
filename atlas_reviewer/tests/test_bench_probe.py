@@ -99,10 +99,10 @@ def test_bench_fetch_command_writes_the_scratch_directory(tmp_path, monkeypatch)
     )
     assert code == cli.EXIT_OK, err.getvalue()
     scratch = tmp_path / "scratch"
-    assert (
-        json.loads((scratch / "data/v1/dataset.json").read_text(encoding="utf-8"))
-        == _ROWS
-    )
+    # The remote layout is the dataset repository's; the local copy is
+    # the row loader's name, so the scratch directory is a rows
+    # directory eval-bench takes as is.
+    assert json.loads((scratch / "v1.json").read_text(encoding="utf-8")) == _ROWS
     assert (scratch / "LICENSE").is_file()
     assert (scratch / "README.md").is_file()
 
