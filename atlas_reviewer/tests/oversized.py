@@ -109,7 +109,9 @@ class WindowedReader:
     production meter's bound for that request passes the input cap, and a
     served turn reports the request's bytes at `bytes_per_token` as its
     `prompt_tokens`. `peak_bound` is the largest bound any priced request
-    reached, refused ones included."""
+    reached, refused ones included. It names its input room and a bound
+    for a request the way the live adapter does, so the loop's page mask
+    (D1085) runs against it; `requests` keeps each served request."""
 
     paths: tuple[str, ...]
     lens: str
@@ -121,6 +123,7 @@ class WindowedReader:
     name: str = "windowed-reader"
     peak_bound: int = 0
     turns: int = 0
+    requests: list[TurnRequest] = field(default_factory=list)
     _meter: InputTokenMeter = field(default_factory=InputTokenMeter)
     _next: dict[str, int | None] = field(default_factory=dict)
     _noted: int = 0
@@ -136,14 +139,20 @@ class WindowedReader:
         cut = request if upto is None else _cut(request, upto)
         return len(json.dumps(_messages(cut, False)))
 
-    def worst_case_usd(self, request: TurnRequest) -> Decimal:
-        if len(request.messages) < self._meter.sent_messages:
-            self._meter.reset()
-        bound, note = self._meter.bound(
+    def _bound(self, request: TurnRequest) -> tuple[int, str]:
+        return self._meter.bound(
             self._bytes(request),
             self._bytes(request, self._meter.sent_messages),
             len(request.messages),
         )
+
+    def input_tokens_bound(self, request: TurnRequest) -> int:
+        return self._bound(request)[0]
+
+    def worst_case_usd(self, request: TurnRequest) -> Decimal:
+        if len(request.messages) < self._meter.sent_messages:
+            self._meter.reset()
+        bound, note = self._bound(request)
         self.peak_bound = max(self.peak_bound, bound)
         if bound > self.input_cap:
             raise LimitRefused(
@@ -156,6 +165,7 @@ class WindowedReader:
 
     def turn(self, request: TurnRequest) -> ModelTurn:
         self.turns += 1
+        self.requests.append(request)
         self._meter.observe(
             math.ceil(self._bytes(request) / self.bytes_per_token),
             len(request.messages),

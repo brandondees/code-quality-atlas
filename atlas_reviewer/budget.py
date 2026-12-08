@@ -186,9 +186,12 @@ class InputTokenMeter:
     messages added since (`estimated_input_tokens`); the first request,
     a conversation that restarts, an unreadable or missing count, a zero
     count, and a count implausibly far below the bytes of the conversation
-    it claims to price all fall back to the byte bound. `bound` returns
-    the basis each bound came from, so a trace and a limit refusal can
-    show it."""
+    it claims to price all fall back to the byte bound. Both are upper
+    bounds, so `bound` takes the smaller: the reported baseline still
+    counts messages the loop has since shortened (a masked diff page,
+    D1085), and until the next response reports again the request's own
+    bytes can be the tighter of the two. `bound` returns the basis each
+    bound came from, so a trace and a limit refusal can show it."""
 
     last_prompt_tokens: int | None = None
     sent_messages: int = 0
@@ -245,6 +248,17 @@ class InputTokenMeter:
             )
         new_bytes = max(whole_bytes - prefix_bytes, 0)
         bound = estimated_input_tokens(baseline, new_bytes)
+        by_bytes = whole_bytes + MESSAGE_OVERHEAD_TOKENS
+        if by_bytes < bound:
+            # The request weighs less in bytes than the usage estimate
+            # says in tokens: messages the baseline priced have shrunk
+            # since. A token is at least a byte, so the bytes bound it.
+            shrunk = (
+                f"bytes {whole_bytes} + overhead {MESSAGE_OVERHEAD_TOKENS} "
+                f"(below the usage estimate {bound}: messages the last "
+                "response priced have shrunk since)"
+            )
+            return by_bytes, shrunk
         note = (
             f"usage {baseline} + {new_bytes} new bytes at 1 token per byte "
             f"+ overhead {MESSAGE_OVERHEAD_TOKENS} = {bound}"

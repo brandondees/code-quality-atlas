@@ -828,6 +828,52 @@ def test_the_diff_prefix_share_is_configurable_and_zero_turns_it_off():
         AgenticLimits(diff_prefix_share=-0.5).resolve()
 
 
+def test_the_page_mask_share_is_configurable_and_zero_turns_it_off():
+    """D1085: the share of the model's input room at which read diff
+    pages are masked is a limit like the others. 0 never masks; nothing
+    above 1 is a share."""
+    from atlas_reviewer.lens_loop import DEFAULT_PAGE_MASK_SHARE
+
+    limits = load_agentic_limits({"ATLAS_PAGE_MASK_SHARE": "0.25"}).resolve()
+    assert limits.page_mask_share == 0.25
+    off = load_agentic_limits({"ATLAS_PAGE_MASK_SHARE": "0"}).resolve()
+    assert off.page_mask_share == 0
+    default = load_agentic_limits({}).resolve()
+    assert default.page_mask_share == DEFAULT_PAGE_MASK_SHARE == 0.5
+    flagged = load_agentic_limits(
+        {"ATLAS_PAGE_MASK_SHARE": "0.9"}, page_mask_share="0"
+    ).resolve()
+    assert flagged.page_mask_share == 0
+    with pytest.raises(ValueError, match="page_mask_share"):
+        load_agentic_limits({"ATLAS_PAGE_MASK_SHARE": "1.5"})
+    with pytest.raises(ValueError, match="page_mask_share"):
+        load_agentic_limits({"ATLAS_PAGE_MASK_SHARE": "later"})
+    with pytest.raises(ValueError, match="page_mask_share"):
+        AgenticLimits(page_mask_share=True).resolve()
+    with pytest.raises(ValueError, match="page_mask_share"):
+        AgenticLimits(page_mask_share=-0.5).resolve()
+
+
+def test_a_ledger_line_from_before_the_page_mask_record_reads_as_none(tmp_path):
+    """The record is ledger state like the prefix note, and a line
+    written before the field existed reads back as no mask; a value that
+    is not text is refused like any malformed field."""
+    from atlas_reviewer.attestation import (
+        AttemptOutcome,
+        Attestation,
+        _outcome_from,
+        _outcome_json,
+    )
+
+    outcome = AttemptOutcome(Attestation.ATTESTED, page_masks="2 read diff page(s)")
+    data = _outcome_json(outcome, str)
+    assert _outcome_from(data).page_masks == "2 read diff page(s)"
+    old = {k: v for k, v in data.items() if k != "page_masks"}
+    assert _outcome_from(old).page_masks == ""
+    with pytest.raises(TypeError, match="page_masks"):
+        _outcome_from({**data, "page_masks": 2})
+
+
 def test_the_diff_prefix_note_round_trips_through_the_ledger(tmp_path):
     """D65: the prefix decision's note is ledger state like the other
     outcome fields, so a restarted controller's draft still shows why the

@@ -749,6 +749,38 @@ def test_the_input_bound_comes_from_the_reported_usage_plus_new_messages():
     assert expected < whole + 64
 
 
+def test_messages_that_shrank_since_the_last_report_are_bounded_by_bytes():
+    """D1085: the reported baseline still counts a message the loop has
+    since shortened. Both bounds are upper bounds, so once the request's
+    own bytes are the smaller the meter takes them and says so -- and
+    `input_tokens_bound` names the same number without pricing."""
+    page = "diff page " * 4000
+    usage = {"prompt_tokens": 30_000, "completion_tokens": 5, "is_byok": False}
+    lens, _fake = model(reply(completion("done", usage=usage)))
+    calls = AssistantCalls((ToolRequest("diff_stat", {}),))
+    grown = request(UserText("Review the change."), calls, ToolResults((page,)))
+    lens.worst_case_usd(grown)
+    lens.turn(grown)
+    assert "usage 30000 + 0 new bytes" in _bound_note_of(lens, grown)
+    masked = request(
+        UserText("Review the change."), calls, ToolResults(("[controller note]",))
+    )
+    whole = len(json.dumps(_payload_of(lens, masked)))
+    assert whole + 64 < 30_000
+    before = lens.bound_note
+    assert lens.input_tokens_bound(masked) == whole + 64
+    assert lens.bound_note == before
+    assert lens.worst_case_usd(masked) == worst_case_usd(
+        whole + 64, *_terms_and_bounds(lens)
+    )
+    assert f"bytes {whole} + overhead 64 (below the usage estimate" in lens.bound_note
+
+
+def _bound_note_of(lens, ask):
+    lens.worst_case_usd(ask)
+    return lens.bound_note
+
+
 def test_a_conversation_restart_falls_back_to_the_byte_bound():
     usage = {"prompt_tokens": 1000, "completion_tokens": 5, "is_byok": False}
     lens, _fake = model(reply(completion("done", usage=usage)))

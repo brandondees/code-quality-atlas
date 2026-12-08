@@ -8,7 +8,13 @@ import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
 
 from atlas_reviewer.bridge import BridgeResult, Status
-from atlas_reviewer.call_facts import CallFacts, note_call, note_nudge, take_call
+from atlas_reviewer.call_facts import (
+    CallFacts,
+    note_call,
+    note_nudge,
+    note_page_mask,
+    take_call,
+)
 from atlas_reviewer.fakes import ScriptedLensModel
 from atlas_reviewer.lens_loop import (
     FinalReply,
@@ -233,6 +239,32 @@ def test_the_span_names_the_input_bound_the_hint_and_any_nudge():
     assert attrs["atlas.input_bound"] == model.bound_note
     assert attrs["atlas.reasoning_hint"] == 8192
     assert attrs["atlas.nudge"] == "no-progress"
+
+
+def test_the_wrapper_forwards_the_input_bound_and_the_span_names_a_mask():
+    """D1085: every production lens model is wrapped, so the loop's page
+    mask must reach the model's bound through the wrapper -- a model that
+    names none answers None -- and the completion whose request had pages
+    masked says so, once."""
+    trace, exporter = memory_trace(scrub)
+    model = _Model(FinalReply("done", Decimal("0.01")))
+    try:
+        with trace.lens(LENS):
+            wrapper = trace.wrap_model(model)
+            ask = TurnRequest("system", (), ())
+            assert wrapper.input_tokens_bound(ask) is None
+            model.input_tokens_bound = lambda request: 4321
+            assert wrapper.input_tokens_bound(ask) == 4321
+            note_page_mask("3 page(s), 98304 bytes")
+            wrapper.turn(ask)
+            wrapper.turn(ask)
+    finally:
+        trace.shutdown()
+    first, second = (
+        _attrs(s) for s in exporter.get_finished_spans() if s.name == "completion"
+    )
+    assert first["atlas.page_mask"] == "3 page(s), 98304 bytes"
+    assert "atlas.page_mask" not in second
 
 
 def test_the_span_names_the_effort_the_request_sent():

@@ -3036,6 +3036,11 @@ def _agentic_limit_args(parser: argparse.ArgumentParser) -> None:
             "largest share of the per-call input cap the shared diff prefix may take; 0 pages every review through diff_file as before the shared prefix (D65)",
         ),
         (
+            "--page-mask-share",
+            "page_mask_share",
+            "share of the per-call input cap at which read diff pages are replaced by a controller note on the paged path; 0 never masks (D1085)",
+        ),
+        (
             "--per-lens-calls",
             "per_lens_calls",
             "per-lens model-call budget a multi-lens review's call cap derives from (D68)",

@@ -257,6 +257,11 @@ class AttemptOutcome:
     # resolves them against the effective set its replay reconstructs.
     withdrawn: tuple[tuple[str, str], ...] = ()
     revises: tuple[tuple[int, str, str], ...] = ()
+    # The page mask's record for this attempt (D1085), controller text:
+    # how many read diff pages were replaced by a controller note in the
+    # conversation, their bytes, and in how many passes. Empty when no
+    # page was masked, and on a ledger line from before the field existed.
+    page_masks: str = ""
 
     @property
     def state(self) -> LensState:
@@ -537,6 +542,7 @@ def _outcome_json(
         "noted_tools": [scrub(name) for name in outcome.noted_tools],
         "timed_out_tools": [scrub(name) for name in outcome.timed_out_tools],
         "diff_prefix": scrub(outcome.diff_prefix),
+        "page_masks": scrub(outcome.page_masks),
         "withdrawn": [
             [scrub(prior), scrub(reason)] for prior, reason in outcome.withdrawn
         ],
@@ -607,6 +613,9 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
     diff_prefix = data.get("diff_prefix", "")
     if not isinstance(diff_prefix, str):
         raise TypeError("diff_prefix must be a string")
+    page_masks = data.get("page_masks", "")
+    if not isinstance(page_masks, str):
+        raise TypeError("page_masks must be a string")
     return AttemptOutcome(
         Attestation[data["attestation"]],
         frozenset(Cause[c] for c in data["causes"]),
@@ -626,6 +635,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         tuple(timed_out_tools),
         _withdrawn_from(data.get("withdrawn", ())),
         _revises_from(data.get("revises", ())),
+        page_masks,
     )
 
 

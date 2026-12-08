@@ -174,6 +174,7 @@ from atlas_reviewer.budget import BudgetRefusedError, refused_bill, valid_cost
 from atlas_reviewer.call_facts import (
     note_call_retry,
     note_nudge,
+    note_page_mask,
     note_timeout_retry,
     report_call,
     reset_events,
@@ -236,6 +237,27 @@ DEFAULT_DUPLICATE_CALLS = 3
 # pages, as before the prefix existed.
 DEFAULT_DIFF_PREFIX_SHARE = 0.5
 DIFF_PREFIX_LABEL = "pull-request-diff"
+# Masking read diff pages (D1085, Q26). On the paged path every page a
+# lens reads is resent on every later turn, so a diff larger than the
+# model's window cannot be finished. Once the next request's input bound
+# reaches `page_mask_share` of the resolved per-call input cap, the pages
+# of files whose `diff_file` chain is complete are replaced, in the
+# conversation only, by a short controller note; the read record stays
+# the controller's (`_DiffPages`). Every number is a share of the room
+# the model itself names, so nothing here is sized for one model. 0
+# turns masking off and the conversation only grows, as before.
+DEFAULT_PAGE_MASK_SHARE = 0.5
+# The newest diff pages in the conversation are never masked, whatever
+# their file's state: a page is masked only after the lens has had turns
+# to work with it. Three is the Anthropic API's own default for the tool
+# uses its context editing keeps.
+PAGE_MASK_KEEP_RECENT = 3
+# A mask rewrites the provider's prompt cache from the first changed
+# message on, so pages are masked in passes, not one by one: a pass runs
+# only when it frees at least this share of the input room, counted in
+# bytes (a token is at least one byte, so the bytes over-count the room
+# freed and the threshold is the conservative direction for a pass).
+PAGE_MASK_MIN_FREED_SHARE = 0.1
 # The quote-repair turn (D64): one bounded repair turn per attempt when
 # the quote checker rejects a quote, and the ±-lines window the checker
 # searches around a citation. Both are guards against runaway repair
@@ -331,6 +353,7 @@ class Limits:
     diff_prefix_share: float
     quote_repairs: int
     quote_tolerance: int
+    page_mask_share: float = DEFAULT_PAGE_MASK_SHARE
     call_retries: int = DEFAULT_CALL_RETRIES
     min_output_tokens: int = DEFAULT_MIN_OUTPUT_TOKENS
     create_retries: int = DEFAULT_CREATE_RETRIES
@@ -366,7 +389,10 @@ class AgenticLimits:
     verified finding -- and identical calls, before one finalize nudge is
     injected. `diff_prefix_share` is the share of the model's resolved
     per-call input cap the shared diff prefix may take (D65); 0 turns the
-    shared prefix off and every review pages. `create_retries` is how
+    shared prefix off and every review pages. `page_mask_share` is the
+    share of the same input cap at which read diff pages are replaced by
+    a controller note on the paged path (D1085); 0 turns masking off.
+    `create_retries` is how
     many times a 429'd Sprite create
     waits and retries before giving up (#690; the waits double from 2s,
     capped at 60s, and a Retry-After the server names is honored up to its
@@ -401,6 +427,7 @@ class AgenticLimits:
     no_progress_turns: int | None = DEFAULT_NO_PROGRESS_TURNS
     duplicate_calls: int | None = DEFAULT_DUPLICATE_CALLS
     diff_prefix_share: float = DEFAULT_DIFF_PREFIX_SHARE
+    page_mask_share: float = DEFAULT_PAGE_MASK_SHARE
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_concurrency: int = DEFAULT_CREATE_CONCURRENCY
     quote_repairs: int = DEFAULT_QUOTE_REPAIRS
@@ -471,6 +498,22 @@ def _check_diff_prefix_share(limits: Limits) -> None:
         )
 
 
+def _check_page_mask_share(limits: Limits) -> None:
+    """The page mask's trigger share of the model's input room (D1085): a
+    number from 0 to 1, where 0 turns masking off."""
+    share = limits.page_mask_share
+    if (
+        isinstance(share, bool)
+        or not isinstance(share, int | float)
+        or not math.isfinite(share)
+        or not 0 <= share <= 1
+    ):
+        raise ValueError(
+            "page_mask_share must be a number from 0 to 1 "
+            "(0 turns the masking of read diff pages off)"
+        )
+
+
 def _check_min_output_tokens(limits: Limits) -> None:
     """The smallest output cap a reservation-short call may be fitted to
     (D50): at least 2, so a fitted call can still carry a reply. Split
@@ -511,6 +554,7 @@ def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
     ):
         raise ValueError("pool_size must be an integer from 1 to 16")
     _check_diff_prefix_share(limits)
+    _check_page_mask_share(limits)
     for name, low, high in (
         ("create_retries", 0, 24),
         ("create_concurrency", 1, 64),
@@ -1016,7 +1060,10 @@ Apply the lens body below to the pull request, whole. Read the change with
 the tools: start from the changed-file list and read every changed file's
 diff with diff_file, including every later page a truncated page names.
 Read the head file with read_file before you cite it. A head read does not
-replace the diff. Report only what you read through the tools."""
+replace the diff. Report only what you read through the tools. In a long
+review the controller may later replace a page you have read with a short
+note to make room, so work out what a page means for this lens when you
+read it; calling diff_file again with the same arguments returns the page."""
 
 _PREFIX_READING = """\
 Apply the lens body below to the pull request, whole. The whole diff of the
@@ -1735,6 +1782,21 @@ class _DiffPages:
 
 
 @dataclass
+class _PageSlot:
+    """One diff page of a changed file as the conversation holds it: the
+    call that returned it (the bridge's validated arguments), the bytes
+    of its fenced result, and where that result sits once the turn's
+    results have joined the conversation."""
+
+    path: str
+    key: tuple[str, str]
+    size: int
+    index: int = 0
+    message: int = -1
+    masked: bool = False
+
+
+@dataclass
 class _Progress:
     changed: frozenset[str] = frozenset()
     causes: set[Cause] = field(default_factory=set)
@@ -1743,6 +1805,23 @@ class _Progress:
     read_source: bool = False
     secrets: list[BridgeSecret] = field(default_factory=list)
     pages: _DiffPages = field(default_factory=_DiffPages)
+    # The page mask's bookkeeping (D1085). `page_slots` is every diff
+    # page of a changed file this attempt was shown, in conversation
+    # order, with where its result sits; `turn_pages` the ones the turn
+    # now running produced, placed once its results join the
+    # conversation. `sent_messages` is how many messages the last
+    # answered request carried: a result past it has not been in front
+    # of the model yet and is never masked. `reread_credit` holds the
+    # calls whose page has been masked: one repeat of each is a second
+    # look at text the lens no longer holds, not a duplicate.
+    page_slots: list[_PageSlot] = field(default_factory=list)
+    turn_pages: list[_PageSlot] = field(default_factory=list)
+    sent_messages: int = 0
+    reread_credit: set[tuple[str, str]] = field(default_factory=set)
+    masked_pages: int = 0
+    masked_bytes: int = 0
+    mask_passes: int = 0
+    mask_room: int = 0
     repair_sent: bool = False
     head_reads: set[str] = field(default_factory=set)
     nudges: list[str] = field(default_factory=list)
@@ -2572,8 +2651,11 @@ def run_attempt(
             lens_deadline, attempt_start,
         )  # fmt: skip
         if stopped is not None:
-            return _with_session_stop(stopped, p)
+            return _finish(stopped, p)
         if retry_request is None:
+            _mask_read_pages(
+                p, limits, messages, model, TurnRequest(system, (), tools, prefix)
+            )
             _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
@@ -2622,29 +2704,30 @@ def run_attempt(
                 lens_deadline, attempt_start,
             )  # fmt: skip
             if stopped is not None:
-                return _with_session_stop(stopped, p)
+                return _finish(stopped, p)
             note_call_retry(len(failures))
         if timeout_retry:
             continue
         if isinstance(placed, AttemptOutcome):
-            return _with_session_stop(placed, p)
+            return _finish(placed, p)
         # The loop breaks with a reply only after `_place_call` returned
         # one; the `_TimeoutRetry` break continues above.
         assert not isinstance(placed, _TimeoutRetry)
         reply = placed
         p.turns += 1
+        p.sent_messages = len(request.messages)
         _mark_held_placed(p, reply)
         if isinstance(reply, FinalReply):
             done = _accept_or_repair(job, reply.text, p, messages, limits)
             if done is not None:
-                return _with_session_stop(done, p)
+                return _finish(done, p)
             continue
         p.new_content = False
         turn_tools = _run_turn_tools(
             job, bridge, reply, p, clock, limits, review_started
         )
         if isinstance(turn_tools, AttemptOutcome):
-            return _with_session_stop(turn_tools, p)
+            return _finish(turn_tools, p)
         messages += [
             AssistantCalls(reply.calls, reply.reasoning_details),
             ToolResults(turn_tools),
@@ -2667,9 +2750,13 @@ def _run_turn_tools(
     refusals the model never saw are also the findings it never got to
     deliver. A runner deadline inside a call ends the attempt."""
     results: list[str] = []
+    p.turn_pages = []
     try:
         for call in reply.calls:
+            placed = len(p.turn_pages)
             results.append(_tool(job, bridge, call, p))
+            for slot in p.turn_pages[placed:]:
+                slot.index = len(results) - 1
     except DeadlineExceededError as exc:
         elapsed = clock.monotonic() - review_started
         found = hit("review_wall_s", limits.review_wall_s, f"{elapsed:.3f}s")
@@ -2686,8 +2773,15 @@ def _after_tool_turn(
     limits: Limits,
 ) -> None:
     """The turn-boundary work once a tool turn's results have gone back:
-    the repeated-refusal stop's finalize turn when its threshold is
-    reached (issue #693), else the no-progress detector's check."""
+    the turn's diff pages take their place in the page mask's record
+    (D1085, before any nudge is appended -- the results are the last
+    message here), then the repeated-refusal stop's finalize turn when
+    its threshold is reached (issue #693), else the no-progress
+    detector's check."""
+    for slot in p.turn_pages:
+        slot.message = len(messages) - 1
+    p.page_slots += p.turn_pages
+    p.turn_pages = []
     if not _session_limit_turn(job, attempt, bridge, p, messages):
         _inject_stall_nudge(p, limits, messages)
 
@@ -2760,6 +2854,125 @@ def _with_session_stop(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
     if done.limit_hit is None:
         return replace(done, limit_hit=stop, detail=detail)
     return replace(done, detail=detail)
+
+
+def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
+    """What the attempt hands back: the outcome with the repeated-refusal
+    stop attached (`_with_session_stop`) and, when read diff pages were
+    masked, the controller's record of it (D1085), so the ledger and the
+    draft say how much of the conversation was replaced."""
+    done = _with_session_stop(done, p)
+    if not p.mask_passes:
+        return done
+    return replace(done, page_masks=_page_mask_record(p))
+
+
+def _page_mask_record(p: _Progress) -> str:
+    return (
+        f"{p.masked_pages} read diff page(s), {p.masked_bytes} bytes, were "
+        f"replaced by a controller note in {p.mask_passes} pass(es) to keep "
+        f"the conversation inside the model's {p.mask_room}-token input room"
+    )
+
+
+def _masked_page_note(size: int) -> str:
+    """What stands in a masked page's place. Controller text only: the
+    call above it still names the path and offset in the model's own
+    words, so nothing from the pull request is repeated here."""
+    return (
+        f"[controller note] The diff_file page this call returned ({size} "
+        "bytes) was delivered in full earlier in this attempt and is "
+        "recorded as read. Its text has been removed from the conversation "
+        "to make room for the rest of the review. Calling diff_file again "
+        "with the same path and offset returns the page."
+    )
+
+
+def _input_bound_tokens(model: LensModel, request: TurnRequest) -> int | None:
+    """The input-token bound the model names for a request, or None when
+    it names none: the number the page mask compares against its share of
+    the input room. A model that cannot say is never masked."""
+    found = getattr(model, "input_tokens_bound", None)
+    if not callable(found):
+        return None
+    try:
+        bound = found(request)
+    except BoundaryError:
+        return None
+    if isinstance(bound, bool) or not isinstance(bound, int) or bound < 0:
+        return None
+    return bound
+
+
+def _maskable_pages(p: _Progress) -> list[_PageSlot]:
+    """The pages a mask may replace now: not among the newest
+    `PAGE_MASK_KEEP_RECENT` unmasked pages, already sent to the model in
+    an answered request, and of a file whose `diff_file` chain is
+    complete in the controller's record -- a file still being read keeps
+    every page, so the lens holds it whole at least once."""
+    shown = [slot for slot in p.page_slots if not slot.masked]
+    older = shown[: max(len(shown) - PAGE_MASK_KEEP_RECENT, 0)]
+    return [
+        slot
+        for slot in older
+        if slot.message < p.sent_messages and p.pages.need.get(slot.path, 0) is None
+    ]
+
+
+def _mask_read_pages(
+    p: _Progress,
+    limits: Limits,
+    messages: list[Message],
+    model: LensModel,
+    frame: TurnRequest,
+) -> None:
+    """Replace read diff pages with a controller note when the next
+    request is at `page_mask_share` of the model's input room (D1085).
+
+    A pass runs only on the paged path, only when the model names both
+    its input room and a bound for the request (`frame` with the
+    conversation as it stands), and only when it frees
+    at least `PAGE_MASK_MIN_FREED_SHARE` of that room. The tool calls
+    stay; only the result text changes, so the conversation keeps its
+    call-for-result shape. Coverage is untouched: `_DiffPages` recorded
+    each read from the bridge's result, not from the conversation. The
+    first time a call's page is masked that call earns one repeat that
+    counts as new content and not as a duplicate."""
+    share = limits.page_mask_share
+    if not share or p.prefixed:
+        return
+    slots = _maskable_pages(p)
+    if not slots:
+        return
+    room = input_room_tokens(model)
+    if room is None:
+        return
+    notes = {id(slot): _masked_page_note(slot.size) for slot in slots}
+    freed = sum(slot.size - len(notes[id(slot)].encode()) for slot in slots)
+    if freed < PAGE_MASK_MIN_FREED_SHARE * room:
+        return
+    bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
+    if bound is None or bound < share * room:
+        return
+    by_message: dict[int, list[_PageSlot]] = {}
+    for slot in slots:
+        by_message.setdefault(slot.message, []).append(slot)
+    for index, group in by_message.items():
+        message = messages[index]
+        assert isinstance(message, ToolResults)
+        results = list(message.results)
+        for slot in group:
+            results[slot.index] = notes[id(slot)]
+            slot.masked = True
+            if slot.key not in p.reread_credit:
+                p.reread_credit.add(slot.key)
+                p.seen_calls.discard(slot.key)
+        messages[index] = ToolResults(tuple(results))
+    p.masked_pages += len(slots)
+    p.masked_bytes += freed
+    p.mask_passes += 1
+    p.mask_room = room
+    note_page_mask(f"{len(slots)} page(s), {freed} bytes")
 
 
 def _inject_stall_nudge(p: _Progress, limits: Limits, messages: list[Message]) -> None:
@@ -3186,7 +3399,23 @@ def _tool(job: LensJob, bridge: Bridge, call: ToolRequest, p: _Progress) -> str:
         args = json.loads(result.args)
         if args["rev"] == Rev.HEAD:
             p.head_reads.add(args["path"])
-    return fence(UntrustedBlock("tool-result", RepoText(render(result))), job.nonce)
+    fenced = fence(UntrustedBlock("tool-result", RepoText(render(result))), job.nonce)
+    _note_page(result, fenced, job.changed, p)
+    return fenced
+
+
+def _note_page(
+    result: BridgeResult, fenced: str, changed: frozenset[str], p: _Progress
+) -> None:
+    """Record a diff page of a changed file among the turn's pages, for
+    the page mask (D1085). The shared-prefix path pages nothing."""
+    if p.prefixed or result.status is not Status.OK or result.tool != "diff_file":
+        return
+    path = json.loads(result.args)["path"]
+    if path in changed:
+        p.turn_pages.append(
+            _PageSlot(path, (result.tool, result.args), len(fenced.encode()))
+        )
 
 
 def _reads_source(result: BridgeResult, changed: frozenset[str]) -> bool:
@@ -3570,7 +3799,9 @@ def _max_repeat(p: _Progress) -> int:
     for use in p.tools:
         key = (use.tool, use.args)
         counts[key] = counts.get(key, 0) + 1
-    return max(counts.values(), default=0)
+    # A call whose page was masked has one repeat that is a second look
+    # at text the lens no longer holds (D1085); past that one it counts.
+    return max((n - (key in p.reread_credit) for key, n in counts.items()), default=0)
 
 
 def _new_findings(outcome: AttemptOutcome, p: _Progress) -> bool:
