@@ -213,7 +213,7 @@ class Telemetry:
         max_kept: int = 500,
         mirror: EventSink | None = None,
     ) -> None:
-        if sink is not None and scrub is None:
+        if (sink is not None or mirror is not None) and scrub is None:
             raise TypeError(
                 "a telemetry sink needs scrub, the controller's redactor bound "
                 "to its credentials"

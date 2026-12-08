@@ -375,7 +375,7 @@ def test_a_mirror_sink_receives_every_event_the_primary_sink_records():
 
 def test_a_mirror_sink_also_serves_a_telemetry_with_no_file_sink():
     mirror = _RecordingSink()
-    t = Telemetry(FakeClock(), None, mirror=mirror)
+    t = Telemetry(FakeClock(), None, scrub=str, mirror=mirror)
     t.record("create", "create sprite")
     assert [e.step for e in mirror.events] == ["create sprite"]
     assert list(t.events) == mirror.events
@@ -386,7 +386,7 @@ def test_a_mirror_failure_is_not_swallowed_or_retried():
         def emit(self, event: Event) -> None:
             raise RuntimeError("mirror broke")
 
-    t = Telemetry(FakeClock(), None, mirror=Exploding())
+    t = Telemetry(FakeClock(), None, scrub=str, mirror=Exploding())
     with pytest.raises(RuntimeError, match="mirror broke"):
         t.record("create", "create sprite")
 
@@ -425,3 +425,11 @@ def test_a_close_during_emit_does_not_raise_or_tear_a_line(tmp_path):
         assert lines
         for line in lines:
             assert json.loads(line)["step"] == "watchdog"
+
+
+def test_a_mirror_only_sink_needs_the_credential_scrub_too(tmp_path):
+    """The scrub requirement is about what any sink can hold, not about
+    which slot it sits in: a file sink supplied only as the mirror gets
+    the same events and needs the same redactor."""
+    with pytest.raises(TypeError, match="scrub"):
+        Telemetry(FakeClock(), None, mirror=JsonlSink(tmp_path / "events.jsonl"))

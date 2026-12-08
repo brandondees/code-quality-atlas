@@ -82,7 +82,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.ports import controller_detail
 from atlas_reviewer.redact import redact
-from atlas_reviewer.telemetry import Event, FieldValue
+from atlas_reviewer.telemetry import ERROR, Event, FieldValue
 
 ENDPOINT = "ATLAS_OTEL_ENDPOINT"
 HEADERS = "ATLAS_OTEL_HEADERS"
@@ -477,8 +477,12 @@ class TelemetrySpanSink:
         if self._tracer is None:
             return
         end = time.time_ns()
+        # The step names a span in the trace, and a step label can quote a
+        # controller-shaped value -- the setup spec's own file names -- so
+        # it is scrubbed like every other string the span carries.
         span = self._tracer.start_span(
-            event.step, start_time=end - max(int(event.duration_s * 1e9), 0)
+            self._scrub(event.step),
+            start_time=end - max(int(event.duration_s * 1e9), 0),
         )
         try:
             span.set_attribute(_KIND, "TOOL" if event.phase == "tool" else "CHAIN")
@@ -486,12 +490,11 @@ class TelemetrySpanSink:
                 if value is None or key in _RESERVED_FIELDS:
                     continue
                 span.set_attribute(f"atlas.{key}", self._field(key, value))
-            # The field loop skips the reserved names, so the phase is the
-            # event's own and the lens is the lens span's to give: under a
-            # lens span the context name wins and the field is skipped,
-            # while outside one -- the review-level records, the delta
-            # review's `lens decision` events -- the event's own `lens`
-            # field is what names the span, no context being able to.
+            # The reserved names are reserved: the phase is the event's
+            # own, and the lens is the lens span's to give -- under a lens
+            # span the context name wins and the field is skipped, while
+            # outside one the event's own `lens` field names the span, no
+            # context being able to.
             span.set_attribute("atlas.phase", self._scrub(event.phase))
             lens = _current_lens()
             if not lens:
@@ -500,10 +503,17 @@ class TelemetrySpanSink:
                     lens = self._scrub(found)
             if lens:
                 span.set_attribute("atlas.lens", lens)
-            if event.error:
-                span.set_status(
-                    Status(StatusCode.ERROR, self._scrub(event.error)[:_ERROR_CHARS])
+            # The event's own `status` decides: a failed event is an
+            # errored span whether or not it carries text (`_history_note`'s
+            # acquisition record names its reason in a field), and error
+            # text under the default OK status -- the upload fallback's
+            # fs/write-unavailable note -- is informational, not a failure.
+            # The text is only ever the status's description.
+            if event.status == ERROR:
+                description = (
+                    self._scrub(event.error)[:_ERROR_CHARS] if event.error else ""
                 )
+                span.set_status(Status(StatusCode.ERROR, description))
         finally:
             span.end(end_time=end)
 

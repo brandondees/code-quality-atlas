@@ -2184,3 +2184,41 @@ def test_a_review_level_lens_decision_event_names_its_lens():
     assert attrs["atlas.decision"] == "reuse"
     assert attrs["atlas.cites_delta"] is True
     assert attrs["atlas.phase"] == "delta review"
+
+
+def test_a_secret_shaped_step_name_is_scrubbed_before_it_names_a_span():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("setup", f"setup file {fake_token('ghp_')}.txt"))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "ghp_" not in span.name
+    assert "[REDACTED:" in span.name
+
+
+def test_an_error_status_without_text_still_makes_an_errored_span():
+    """`_history_note` records `status=ERROR` with no error text -- the
+    reason rides a field -- and its span must still be errored."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("history", "acquisition", status="error"))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert not span.status.description
+
+
+def test_error_text_under_an_ok_status_is_not_an_errored_span():
+    """The upload fallback's fs/write-unavailable note carries error text
+    under the default OK status: informational, not a failure."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "upload", "fs/write unavailable", fields={"http_status": 404},
+            error="Sprites HTTP 404 for PUT",
+        )
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code != StatusCode.ERROR
