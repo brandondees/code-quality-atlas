@@ -3167,7 +3167,12 @@ def test_equal_prefixes_carry_one_digest():
     assert first is not None and second is not None
     assert first.digest == second.digest
     other = diff_prefix_for(
-        replace(prefixed_job(), shared_context="a different context"),
+        replace(
+            prefixed_job(),
+            shared_context="a different context",
+            files_listing='<untrusted-data id="f00dfeedf00dfeed" label="changed-files">'
+            "listing</untrusted-data>",
+        ),
         LIMITS.resolve(),
         RoomModel([]),
     )[0]
