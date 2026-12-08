@@ -158,11 +158,13 @@ def resolve_commits(
     return entries, source
 
 
-def _utc_z(instant: str) -> str:
+def utc_z(instant: str) -> str:
     """One ISO-8601 instant in the shape GitHub's timestamps carry
     (`...Z`), whatever offset it was written with; a value that does not
     parse is returned unchanged, and the caller that owns the format
-    fails loudly on it instead."""
+    fails loudly on it instead. Public so the benchmark fixture's cutoff
+    (`bench_key.before_first_remark`) names its instant in the same
+    shape rather than keeping a second formatter."""
     try:
         parsed = datetime.fromisoformat(instant)
     except ValueError:
@@ -181,7 +183,7 @@ def select_before(entries: list[Json], cutoff: str, field: str) -> list[Json]:
     names. An entry whose field is absent or null -- a pending review's
     missing `submitted_at` -- is kept: it is older than any instant, the
     same reading the conversation block's ordering gives it."""
-    cutoff = _utc_z(cutoff)
+    cutoff = utc_z(cutoff)
     return [
         e
         for e in entries
@@ -622,7 +624,7 @@ def git_cutoff(repo_root: Path, head_sha: str) -> str:
     carry (`...Z`), so the `select_before` comparisons stay lexicographic
     within one format whatever offset the committer's machine wrote."""
     instant = _git(repo_root, "show", "-s", "--format=%cI", head_sha).strip()
-    return _utc_z(instant)
+    return utc_z(instant)
 
 
 def git_bundle(repo_root: Path, head_sha: str, dest: Path) -> None:

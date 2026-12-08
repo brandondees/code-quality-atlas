@@ -462,17 +462,26 @@ def _contained_any(spans: Sequence[Span], candidate: CitedFinding) -> bool:
     return any(_contains(span, candidate) for span in spans)
 
 
+def span_contains(
+    span: Span, path: str, line: int | None, end_line: int | None
+) -> bool:
+    """The grader's containment rule, public for the benchmark scorer
+    (`bench_key.hits`) so both graders share one definition of "the
+    candidate's span sits inside the reference span": the same path, a
+    line number, and both ends within the reference span's slack window.
+    An unplaced candidate is never contained."""
+    if path != span.path or line is None or span.line_start is None:
+        return False
+    end = line if end_line is None else end_line
+    return line >= span.line_start - SPAN_SLACK and end <= (
+        cast(int, span.line_end) + SPAN_SLACK
+    )
+
+
 def _contains(span: Span, candidate: CitedFinding) -> bool:
     if not _overlaps(span, candidate):
         return False
-    cand_end = (
-        candidate.end_line
-        if candidate.end_line is not None
-        else cast(int, candidate.line)
-    )
-    return cast(int, candidate.line) >= cast(int, span.line_start) - SPAN_SLACK and (
-        cand_end <= cast(int, span.line_end) + SPAN_SLACK
-    )
+    return span_contains(span, candidate.path, candidate.line, candidate.end_line)
 
 
 def _overlaps_any(spans: Sequence[Span], candidate: CitedFinding) -> bool:
