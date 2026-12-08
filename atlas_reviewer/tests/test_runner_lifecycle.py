@@ -5090,3 +5090,31 @@ def test_the_create_span_carries_the_capacity_wait_flag():
     _, events = run_traced(FakeSprites(rules=OK_RULES))
     (create,) = [e for e in events if (e.phase, e.step) == ("create", "create sprite")]
     assert create.fields == {"wait_for_capacity": True}
+
+
+def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
+    """The flag is the span's start-time fields, not a success-only `after`
+    callback: a refused create's span records it the same way a settled
+    one does, so a Phoenix query reads every create the same way."""
+    from atlas_reviewer.fakes import MemoryLedger as _Ledger
+    from atlas_reviewer.runner import RunnerJob, run_disposable
+
+    telemetry = Telemetry(FakeClock())
+    api = FakeSprites(
+        fail_on={"create": RefusedError("Sprites HTTP 409: sprite already exists")}
+    )
+    with pytest.raises(CreateRefusedError):
+        run_disposable(
+            api,
+            _Ledger(),
+            RunnerJob(SOURCE_TARBALL, TOOLS),
+            name=NAME,
+            deadline_s=600.0,
+            clock=FakeClock(),
+            telemetry=telemetry,
+        )  # fmt: skip
+    (create,) = [
+        e for e in telemetry.events if (e.phase, e.step) == ("create", "create sprite")
+    ]
+    assert create.status == "error"
+    assert create.fields == {"wait_for_capacity": True}

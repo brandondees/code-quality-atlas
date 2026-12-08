@@ -2,8 +2,10 @@
 """Live Sprites control-plane adapter (outside API only).
 
 Every request shape here is taken from the published Sprites API OpenAPI
-document, version 0.1.12 (https://docs.fly.io/sprites/api/openapi.json,
-fetched 2026-11-07), and matches the 2026-11-06 live validation:
+document (https://docs.fly.io/sprites/api/openapi.json; the document's
+own `info.version` reads 2026-01-09 as of the 2026-12-07 re-check, when
+`CreateSpriteRequest`'s `wait_for_capacity` was read off it), and the
+shapes match the 2026-11-06 live validation:
 
 - `POST /v1/sprites` `{"name", "wait_for_capacity": true}`
   (CreateSpriteRequest; `wait_for_capacity` is the document's "Wait for
@@ -38,12 +40,14 @@ fetched 2026-11-07), and matches the 2026-11-06 live validation:
   first-byte deadline and a stall keeps the bytes that did arrive.
 
 Control-plane calls go through the same streaming path as exec, with one
-wall-clock window of `timeout_s` each, because a plain socket timeout
-restarts on every byte: a trickled DELETE or existence check could
-otherwise hold cleanup (and the lock the watchdog and the final destroy
-share) open indefinitely. Each call is bounded on its own, not by the
-review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds a runner's
-cleanup as a whole, so it ends within that budget plus one such window.
+wall-clock window each -- `timeout_s` for every call but the create,
+whose held request rides the longer `CREATE_WINDOW_S` -- because a plain
+socket timeout restarts on every byte: a trickled DELETE or existence
+check could otherwise hold cleanup (and the lock the watchdog and the
+final destroy share) open indefinitely. Each call is bounded on its own,
+not by the review's remaining deadline; `runner.CLEANUP_BUDGET_S` bounds
+a runner's cleanup as a whole, so it ends within that budget plus one
+such window.
 
 The token is sent only to the control plane; no method here can pass an
 environment, a connector, or caller-controlled bytes anywhere but the

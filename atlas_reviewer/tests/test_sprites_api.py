@@ -696,3 +696,12 @@ def test_the_token_goes_only_in_the_authorization_header():
     for _, path, _, body in server.requests:
         assert token not in path
         assert body is None or token.encode() not in body
+
+
+def test_the_create_window_constant_is_pinned_over_the_general_window():
+    """The constant is the contract: the capacity horizon the create's own
+    429 schedule already waited out, and always above the 30s general
+    control window a default client uses, so a held request can never be
+    cut shorter than the window it replaced."""
+    assert CREATE_WINDOW_S == 120.0
+    assert CREATE_WINDOW_S > 30.0

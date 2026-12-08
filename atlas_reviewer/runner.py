@@ -1953,11 +1953,13 @@ def _create_attempts(run: _Run) -> None:
     while True:
         try:
             run.create.outcome = "unknown"
+            # The flag is start-time fields, not an `after` callback: a
+            # failed or held-then-timed-out create records it too.
             t.span(
                 "create",
                 "create sprite",
                 lambda: api.create(run.name),
-                after=lambda _: {"wait_for_capacity": True},
+                {"wait_for_capacity": True},
             )
             return
         except RateLimitedError as exc:
