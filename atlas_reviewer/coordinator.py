@@ -2023,7 +2023,7 @@ def _review_one(
         body,
         key.body_sha256,
         contract,
-        f"{shared_context}\n\n{files_listing}",
+        first_turn_from(shared_context, files_listing),
         scope,
         read_sources(trees.head, diff, scope),
         fence_nonce,
@@ -4190,6 +4190,13 @@ def _clipped(text: str, cap: int = 600) -> str:
     return text[: cap - 3] + "..."
 
 
+def first_turn_from(shared_context: str, files_listing: str) -> str:
+    """The first turn joined from its two halves. The one join both the
+    composer below and the job builder use, so the halves cannot drift
+    from the whole they compose (review round 1 of #1068)."""
+    return f"{shared_context}\n\n{files_listing}"
+
+
 def first_turn(
     event: PrEvent,
     diff: str,
@@ -4210,8 +4217,8 @@ def first_turn(
     of claiming the risk order. Composed from the two halves below, so
     the shared-prefix path can carry the review-stable half behind the
     cache breakpoint and the per-lens half in the message (speed item 4)."""
-    return "\n\n".join(
-        (context_turn(event, context, nonce), files_turn(diff, only, ranks, nonce))
+    return first_turn_from(
+        context_turn(event, context, nonce), files_turn(diff, only, ranks, nonce)
     )
 
 
