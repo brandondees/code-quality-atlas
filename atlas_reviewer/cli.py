@@ -3780,6 +3780,18 @@ def _bench_provider(
     key = _require_env(run.env, ENV_OPENROUTER_KEY)
     if openrouter_factory is not None:
         provider = openrouter_factory(key, CallLimits())
+        # The production factory builds the provider without a model (the
+        # review configures its own route right after); the probe's model
+        # is the one the operator named, so the route is configured here,
+        # mirroring the review's factory -> configure -> preflight order.
+        provider.configure(
+            model_route(
+                run.env,
+                model=model_id,
+                allow_safety_retention=False,
+                require_zdr=None,
+            )
+        )
     else:
         provider = OpenRouterProvider(
             UrllibTransport(), key, limits=CallLimits(), model_id=model_id

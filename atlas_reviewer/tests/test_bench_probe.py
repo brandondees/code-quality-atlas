@@ -886,13 +886,43 @@ def test_probe_refuses_a_fixture_missing_the_verify_step_s_inputs(tmp_path):
     assert "is not readable JSON" not in err.getvalue()
 
 
+def test_the_front_providers_are_configured_for_the_named_models():
+    """`_bench_provider` configures the provider's route for the model
+    the operator named -- judge and live verify both -- before the
+    preflight. The production factory builds without a model, so without
+    the configure the probe would preflight and call the default model
+    while the report recorded the requested names."""
+    import io
+
+    from atlas_reviewer.openrouter import MODEL_ID
+
+    def fake_factory(key, limits):
+        from atlas_reviewer.openrouter import OpenRouterProvider
+
+        provider = OpenRouterProvider(_NoRouteTransport(), key, limits=limits)
+        provider.preflight = lambda: None
+        return provider
+
+    run = cli._Run(
+        {"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        io.StringIO(),
+        io.StringIO(),
+        cli._Credentials({}),
+    )
+    for requested in ("fixture/judge-model", "fixture/verify-model"):
+        provider = cli._bench_provider(run, requested, fake_factory)
+        assert provider.model_id == requested
+        assert provider.model_id != MODEL_ID
+
+
 def test_probe_refuses_a_corrupt_head_tree_at_the_front(tmp_path):
     """A corrupt head tree is refused at the probe's front with the file
     named, before the review reads it: the verify step's grounding
     cannot open it, so spending the review on it would only end at the
     same refusal. Fails on revert, where the archive check ran inside
-    the verify step: the review completes first (its own grounding
-    degrades to unverified findings) and the run file is written."""
+    the verify step: the review hits its own boundary refusal (the
+    fixture loader refuses the corrupt archive before any review work)
+    and exits 3 with a different message."""
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
@@ -1017,17 +1047,21 @@ def test_probe_preflights_its_live_providers_at_the_front(tmp_path):
     report_file = tmp_path / "probe" / "report.json"
 
     prefights: list[str] = []
+    prefight_models: list[str] = []
 
     def factory(key, limits):
+        # The production factory builds without a model: the review
+        # configures its own route right after. The fake must not
+        # pre-bind one either, or the test could not catch a probe that
+        # never configures the route the operator named.
         from atlas_reviewer.openrouter import OpenRouterProvider
 
-        provider = OpenRouterProvider(
-            _NoRouteTransport(), key, limits=limits, model_id="fixture/model"
-        )
+        provider = OpenRouterProvider(_NoRouteTransport(), key, limits=limits)
         original = provider.preflight
 
         def preflight():
             prefights.append("preflight")
+            prefight_models.append(provider.model_id)
             return original()
 
         provider.preflight = preflight
@@ -1067,5 +1101,9 @@ def test_probe_preflights_its_live_providers_at_the_front(tmp_path):
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "preflight failed" in err.getvalue()
     assert len(prefights) == 1
+    # The front provider was configured for the model the operator
+    # named: the preflight ran after the route's configure, so the model
+    # it saw is the requested one, not the provider default.
+    assert prefight_models == ["fixture/judge-model"]
     assert not run_file.exists()
     assert not report_file.exists()
