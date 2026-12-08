@@ -191,8 +191,35 @@ def test_write_and_policy_and_delete_shapes():
     method, url, _headers, _body, _window, _max = t.requests[2]
     assert (method, url) == (
         "DELETE",
-        f"{API_S}/v1/sprites/{NAME}/delete?stream=true",
+        f"{API_S}/v1/sprites/{NAME}?stream=true",
     )
+
+
+def test_a_delete_that_answers_200_outside_the_stream_form_fails_closed():
+    """A 200 that is not the NDJSON stream form carries no answer the
+    adapter can act on, so it is not a delete done: the adapter fails
+    closed rather than reporting a cleanup nothing confirmed."""
+    t = Recorder(ok(body=b"deleted", headers={"Content-Type": "text/plain"}))
+    try:
+        Sprites2Client(t, "t").delete(NAME)
+    except BoundaryError as exc:
+        assert "outside its stream form" in str(exc)
+        assert exc.endpoint.startswith("DELETE ")
+    else:
+        raise AssertionError("the non-stream 200 did not raise")
+
+
+def test_a_delete_that_answers_200_with_an_empty_body_fails_closed():
+    """A 200 with an empty body is not a 204: without the stream's own
+    `sprite_deleted` event there is no confirmation, so the adapter
+    fails closed."""
+    t = Recorder(ok(body=b"", headers={"Content-Type": "application/x-ndjson"}))
+    try:
+        Sprites2Client(t, "t").delete(NAME)
+    except BoundaryError as exc:
+        assert "sprite_deleted" in str(exc)
+    else:
+        raise AssertionError("the empty-body 200 did not raise")
 
 
 def test_a_delete_that_answers_an_error_stream_fails_closed():

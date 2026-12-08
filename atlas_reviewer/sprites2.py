@@ -225,7 +225,7 @@ class Sprites2Client(SpritesClient):
         the server refused it is the worst place this adapter could fail
         open."""
         self._path(name)
-        url = f"{self._api_url}{self._path(name)}/delete?stream=true"
+        url = f"{self._api_url}{self._path(name)}?stream=true"
         try:
             resp = self._transport.stream(
                 "DELETE", url, self._headers(), None, StreamWindow(self._timeout_s)
@@ -234,11 +234,21 @@ class Sprites2Client(SpritesClient):
             mark_failure(exc, "DELETE", url, None)
             raise
         resp = checked_response("DELETE", url, resp)
-        if resp.status == 204 or not resp.body.strip():
+        if resp.status == 204:
             return
         content_type = (resp.header("Content-Type") or "").lower()
         if "ndjson" not in content_type:
-            return
+            # A 200 outside the stream form carries no answer this
+            # adapter can act on, so it is not a delete done -- failing
+            # closed here is the same rule the stream itself follows.
+            raise mark_failure(
+                BoundaryError(
+                    "a Sprites 2 delete answered 200 outside its stream form"
+                ),
+                "DELETE",
+                url,
+                resp,
+            )
         # The stream form's own answer: a `sprite_deleted` event is the
         # delete done; an `error` event says it did not happen -- raised,
         # never believed; a stream that ends without either is not an
