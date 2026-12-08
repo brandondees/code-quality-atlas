@@ -2998,19 +2998,35 @@ def test_the_prefix_with_context_is_byte_identical_across_lenses():
     other = "sweeping-for-security"
     other_body = "# Sweeping for security\n\nSweep the change for risks.\n"
     shared = "Review target (from the operator): example-org/example-app#7"
+    listing = '<untrusted-data id="f00dfeedf00dfeed" label="changed-files">listing</untrusted-data>'
     first = diff_prefix_for(
-        replace(prefixed_job(), shared_context=shared), LIMITS.resolve(), RoomModel([])
+        replace(prefixed_job(), shared_context=shared, files_listing=listing),
+        LIMITS.resolve(),
+        RoomModel([]),
     )[0]
     second = diff_prefix_for(
         replace(
             prefixed_job(lens=other, body=other_body, digest=body_digest(other_body)),
             shared_context=shared,
+            files_listing=listing,
         ),
         LIMITS.resolve(),
         RoomModel([]),
     )[0]
     assert first is not None and second is not None
     assert first == second
+
+
+def test_a_job_carrying_one_half_without_the_other_is_refused():
+    """The two halves stand or fall together: a shared context without
+    the listing would carry the context behind the breakpoint and
+    silently drop the changed-files listing from the message, and the
+    reverse would inline a listing with no review-stable half. The
+    construction refuses the mismatch instead of dropping bytes."""
+    with pytest.raises(ValueError, match="both first-turn halves or neither"):
+        replace(prefixed_job(), shared_context="context only")
+    with pytest.raises(ValueError, match="both first-turn halves or neither"):
+        replace(prefixed_job(), files_listing="listing only")
 
 
 def test_the_d65_budget_still_measures_the_diff_block_alone():
@@ -3022,7 +3038,12 @@ def test_the_d65_budget_still_measures_the_diff_block_alone():
     too would page reviews the prefix path serves today."""
     limits = replace(LIMITS, diff_prefix_share=1).resolve()
     prefix, note = diff_prefix_for(
-        replace(prefixed_job(), shared_context="context" * 10_000),
+        replace(
+            prefixed_job(),
+            shared_context="context" * 10_000,
+            files_listing='<untrusted-data id="f00dfeedf00dfeed" label="changed-files">'
+            "listing</untrusted-data>",
+        ),
         limits,
         RoomModel([], room=10**6),
     )

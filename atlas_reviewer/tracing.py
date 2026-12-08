@@ -114,10 +114,13 @@ _LENS_TOTALS: ContextVar[_LensTotals | None] = ContextVar(
 class _LensTotals:
     """The lens span's running totals over its calls' reported cache
     counts (speed item 4): accumulated by every completion span the lens
-    serves, set on the lens span when it closes."""
+    serves, set on the lens span when it closes. None is "never
+    reported": a call that reports a zero joins a zero, and the span
+    carries the zero, the way the completion spans distinguish a
+    reported zero from a count the response never named."""
 
-    reads: int = 0
-    writes: int = 0
+    reads: int | None = None
+    writes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -319,9 +322,9 @@ class ReviewTrace:
                 yield note
             finally:
                 _LENS_TOTALS.reset(token)
-                if totals.reads:
+                if totals.reads is not None:
                     note.set("atlas.cache_read_tokens", totals.reads)
-                if totals.writes:
+                if totals.writes is not None:
                     note.set("atlas.cache_write_tokens", totals.writes)
 
     def wrap_model(self, model: LensModel) -> LensModel:
@@ -515,14 +518,16 @@ def _join_cache_totals(facts: Any) -> None:
     """The served response's reported cache counts join the lens span's
     totals, so a query reads one lens's cache reads and writes from its
     own span instead of summing its completion spans (speed item 4). A
-    call with no facts -- a scripted model -- joins nothing."""
+    call with no facts -- a scripted model -- joins nothing, and a count
+    the response never named joins nothing even when the call priced:
+    None is "never reported", a reported zero is a zero."""
     lens = _LENS_TOTALS.get()
     if lens is None or facts is None:
         return
     if facts.cache_read_tokens is not None:
-        lens.reads += facts.cache_read_tokens
+        lens.reads = (lens.reads or 0) + facts.cache_read_tokens
     if facts.cache_write_tokens is not None:
-        lens.writes += facts.cache_write_tokens
+        lens.writes = (lens.writes or 0) + facts.cache_write_tokens
 
 
 def _retry_attributes(

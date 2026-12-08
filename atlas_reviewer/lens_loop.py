@@ -1724,6 +1724,20 @@ class LensJob:
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
 
+    def __post_init__(self) -> None:
+        """The two halves stand or fall together: a shared context without
+        the listing would ride behind the breakpoint while the message
+        silently dropped the changed-files listing, and the reverse would
+        inline a listing with no review-stable half to sit beside (review
+        round 1 of #1068). The construction refuses the mismatch instead
+        of dropping bytes."""
+        if bool(self.shared_context) != bool(self.files_listing):
+            raise ValueError(
+                "a LensJob carries both first-turn halves or neither: one "
+                "without the other drops the changed-files listing or "
+                "inlines a context-less listing"
+            )
+
 
 @dataclass
 class _DiffPages:

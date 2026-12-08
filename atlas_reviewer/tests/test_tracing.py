@@ -1284,6 +1284,47 @@ def test_a_lens_whose_calls_report_no_cache_counts_carries_no_totals():
     assert "atlas.cache_write_tokens" not in attrs
 
 
+def test_a_reported_zero_total_is_carried_as_a_zero():
+    """A reported zero is a fact, not an absence: a call that reports no
+    cache reads puts `atlas.cache_read_tokens: 0` on the lens span, the
+    way the completion span already distinguishes a reported zero from a
+    count the response never named."""
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            zero = CallFacts(
+                "m", 10, 4, None, "stop", None, cache_read_tokens=0, cache_write_tokens=0
+            )  # fmt: skip
+            trace.wrap_model(_Model(FinalReply("a", Decimal("0.01")), zero)).turn(
+                TurnRequest("p", (), ())
+            )
+    finally:
+        trace.shutdown()
+    lens_span = next(s for s in exporter.get_finished_spans() if s.name == "lens")
+    attrs = _attrs(lens_span)
+    assert attrs["atlas.cache_read_tokens"] == 0
+    assert attrs["atlas.cache_write_tokens"] == 0
+
+
+def test_unreported_cache_counts_stay_absent_from_the_totals():
+    """A call whose response named no cache counts joins nothing: the
+    lens span keeps the totals absent, not zero, when no call reported
+    them."""
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            unreported = CallFacts("m", 10, 4, None, "stop", None)
+            trace.wrap_model(_Model(FinalReply("a", Decimal("0.01")), unreported)).turn(
+                TurnRequest("p", (), ())
+            )
+    finally:
+        trace.shutdown()
+    lens_span = next(s for s in exporter.get_finished_spans() if s.name == "lens")
+    attrs = _attrs(lens_span)
+    assert "atlas.cache_read_tokens" not in attrs
+    assert "atlas.cache_write_tokens" not in attrs
+
+
 def test_the_serving_host_is_scrubbed_and_capped():
     secret = fake_token("zq", 24)
     host = secret + ("x" * 200)
