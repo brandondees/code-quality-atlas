@@ -45,10 +45,10 @@ from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.attestation import AttemptLedger
 from atlas_reviewer.bench_fetch import (
-    REVISION as AACR_REVISION,
+    VERSIONS as AACR_VERSIONS,
 )
 from atlas_reviewer.bench_fetch import (
-    VERSIONS as AACR_VERSIONS,
+    supplied_revision as bench_supplied_revision,
 )
 from atlas_reviewer.bench_key import BenchRow
 from atlas_reviewer.bench_key import load_rows as bench_load_rows
@@ -3228,7 +3228,11 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
             bench_report(
                 scored,
                 dataset_version=version,
-                dataset_revision=AACR_REVISION,
+                # The revision of the rows that were actually supplied --
+                # a fetched scratch directory names its own fetch's pin;
+                # anything else is the checked-in fixture slice, whose
+                # README carries the pin.
+                dataset_revision=bench_supplied_revision(Path(args.rows)),
                 runs_skipped=skipped_runs,
             )
         )
