@@ -40,6 +40,7 @@ from atlas_reviewer.lens_loop import (
     finding_contract,
     run_attempt,
 )
+from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import RunnerStatus
@@ -257,17 +258,22 @@ def _page_history(model):
     return history
 
 
-def test_a_mask_keeps_the_newest_pages_and_every_page_of_a_file_still_open(tmp_path):
+@pytest.mark.parametrize("window, pages_per_turn", [(NARROW, 1), (WIDE, 4)])
+def test_a_mask_keeps_the_newest_pages_and_every_page_of_a_file_still_open(
+    tmp_path, window, pages_per_turn
+):
     """The three rules a mask keeps, read off every request the model was
     served: a result is whole the first time it is sent; the newest
     `PAGE_MASK_KEEP_RECENT` pages are always whole; and a page is masked
-    only when its file's last page -- the one that was not cut -- had
-    already been shown."""
-    pr = diff_of(NARROW, 1.5)
-    _outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    only when its file's last page -- the one that was not cut -- was
+    already in an earlier request, one the model answered. The request
+    that first carries a file's last page still carries the whole file."""
+    pr = diff_of(window, 1.5)
+    _outcome, model = read(tmp_path, pr, window, pages_per_turn=pages_per_turn)
     history = _page_history(model)
     assert any(text.startswith(NOTE) for pages in history for _, _, text in pages)
     seen = 0
+    finished: set[str] = set()
     for pages in history:
         for _path, shown, text in pages[seen:]:
             assert text == shown and not text.startswith(NOTE)
@@ -275,12 +281,12 @@ def test_a_mask_keeps_the_newest_pages_and_every_page_of_a_file_still_open(tmp_p
         assert not any(
             text.startswith(NOTE) for _, _, text in pages[-PAGE_MASK_KEEP_RECENT:]
         )
-        finished = {
-            path for path, shown, _ in pages if "next page at offset" not in shown
-        }
         for path, _shown, text in pages:
             if text.startswith(NOTE):
                 assert path in finished
+        finished = {
+            path for path, shown, _ in pages if "next page at offset" not in shown
+        }
 
 
 def test_the_note_that_replaces_a_page_repeats_nothing_from_the_pull_request(tmp_path):
@@ -424,3 +430,27 @@ def test_a_repeat_made_before_the_mask_is_not_forgiven_by_it():
     assert _max_repeat(p) == 2
     p.tools.append(use)
     assert _max_repeat(p) == 3
+
+
+def test_an_attempt_that_fails_its_calls_after_a_mask_still_records_the_mask(tmp_path):
+    """The mask record rides on every way an attempt ends. A model that
+    starts failing every call once pages have been masked ends the
+    attempt on a model error, and the outcome still says what was
+    replaced in the conversation before that."""
+
+    class FailsAfterAMask(WindowedReader):
+        def turn(self, request):
+            if any(
+                isinstance(message, ToolResults)
+                and any(text.startswith(NOTE) for text in message.results)
+                for message in request.messages
+            ):
+                raise BoundaryError("OpenRouter HTTP 503")
+            return super().turn(request)
+
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(
+        tmp_path, pr, NARROW, pages_per_turn=1, reader=FailsAfterAMask
+    )
+    assert Cause.MODEL_ERROR in outcome.causes
+    assert outcome.page_masks.startswith("3 read diff page(s)")

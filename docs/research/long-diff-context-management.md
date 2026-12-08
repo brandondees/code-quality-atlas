@@ -498,7 +498,7 @@ The same fixture, with masking off and on:
 | 200,000 | 742 KB (1.5 windows) | 1 | input cap | read in full, 25 turns |
 | 200,000 | 742 KB (1.5 windows) | 4 | input cap | input cap, at the third request |
 | 200,000 | 298 KB (0.6 window) | 4 | input cap | read in full, 5 turns |
-| 1,000,000 | 3.7 MB (1.5 windows) | 4 | input cap | read in full, 31 turns, bound at most 870,674 of 984,000 |
+| 1,000,000 | 3.7 MB (1.5 windows) | 4 | input cap | read in full, 31 turns, bound at most 863,428 of 984,000 |
 | 1,000,000 | 3.7 MB (1.5 windows) | 1 | input cap | turn cap at 50 turns |
 
 What the runs add: the batching finding above is now the binding one

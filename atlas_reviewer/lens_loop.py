@@ -2696,7 +2696,7 @@ def run_attempt(
                 break
             failures.append(placed)
             if len(failures) > limits.call_retries:
-                return p.cut(Cause.MODEL_ERROR, _failed_calls(failures))
+                return _finish(p.cut(Cause.MODEL_ERROR, _failed_calls(failures)), p)
             # The same request is sent again after a backoff of 2s times
             # the failed calls so far, once the clocks still allow a turn
             # (D49). The resend's span names which attempt it is.
@@ -2910,14 +2910,17 @@ def _maskable_pages(p: _Progress) -> list[_PageSlot]:
     """The pages a mask may replace now: not among the newest
     `PAGE_MASK_KEEP_RECENT` unmasked pages, already sent to the model in
     an answered request, and of a file whose `diff_file` chain is
-    complete in the controller's record -- a file still being read keeps
-    every page, so the lens holds it whole at least once."""
+    complete in the controller's record and whose every page, the last
+    one included, was in an answered request -- a file still being read
+    keeps every page, and the request that first carries its last page
+    carries the whole file, so the lens holds it whole at least once."""
     shown = [slot for slot in p.page_slots if not slot.masked]
     older = shown[: max(len(shown) - PAGE_MASK_KEEP_RECENT, 0)]
+    unanswered = {slot.path for slot in p.page_slots if slot.message >= p.sent_messages}
     return [
         slot
         for slot in older
-        if slot.message < p.sent_messages and p.pages.need.get(slot.path, 0) is None
+        if slot.path not in unanswered and p.pages.need.get(slot.path, 0) is None
     ]
 
 
