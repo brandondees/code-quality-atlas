@@ -176,5 +176,7 @@ subagent -- are Q26. They are compared against the provider mechanisms,
 other harnesses and the measured evidence in
 [`long-diff-context-management.md`](long-diff-context-management.md),
 which also records two constraints this note missed: the bridge's
-1 MiB session budget binds before a 1M window does, and the input-token
-meter and the prompt cache both assume history only grows.
+session budget is a second limit on a paged read, independent of the
+window (it came first for a wide window in that note's measurement),
+and the input-token meter and the prompt cache both assume history
+only grows.

@@ -704,14 +704,15 @@ separately from compaction. A wider pass is filed as
 [`research/long-diff-context-management.md`](research/long-diff-context-management.md).
 
 Two findings change the shape of the question. Reading the loop showed
-the bridge's 1 MiB per-attempt session budget stops a paged read before
-a 1M-token window does, so the history options Q26 lists cannot finish
-an oversized diff by themselves. And the two controlled studies found
-disagree on cost: masking old tool output halved cost without prompt
-caching (*The Complexity Trap*), while under cache-aware pricing no
-deletion configuration was cheaper (*The Hidden Costs of Forgetting*),
-because every edit to earlier history re-bills what follows it. Masking
-is still the recommended first option over a summary turn, as a way to
-buy window room. Nothing found measures any of it on code review. Q26
-stays open pending the owner's call on an oversized-diff fixture as the
-first step.
+the bridge's 1 MiB per-attempt session budget is a second limit on a
+paged read, independent of the window, so the history options Q26
+lists cannot finish an oversized diff by themselves. And the two
+controlled studies found point different ways on cost: *The Complexity
+Trap* reports masking at about half the raw agent's cost, on a pricing
+basis not checked here, while *The Hidden Costs of Forgetting* found no
+deletion configuration cheaper under its cache-aware pricing model,
+because an edit to earlier history re-bills what follows it. Neither
+prices an Atlas review. Masking is still the recommended first option
+over a summary turn, as a way to buy window room. Nothing found
+measures any of it on code review. The fixture and the session-budget
+change that followed the same day are D1084.

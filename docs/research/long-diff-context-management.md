@@ -16,10 +16,12 @@
 
 - **Mask, don't summarize, and batch the masking.** The one controlled
   comparison found that replacing old tool output with a placeholder
-  matches an LLM summary on solve rate at equal or lower cost, and that
-  summaries make runs 13-15% longer. A later study found deletion is
-  safe only with a delay and a way to get the content back, and that
-  every edit to earlier history costs a prompt-cache rewrite.
+  roughly matches an LLM summary on solve rate and cost, with the
+  better of the two varying by model, and that summaries made runs
+  13-15% longer on the two models where length is reported. A later
+  study found deletion is safe only with a delay and a way to get the
+  content back, and that every edit to earlier history costs a
+  prompt-cache rewrite.
 - **Nothing server-side is reachable on today's route.** Anthropic's
   tool-result clearing and compaction are not in OpenRouter's
   chat-completions schema. A client-side version of the same shape is
@@ -27,10 +29,12 @@
 - **A bigger window is not the fix.** Agent success fell steeply as
   context grew in the one benchmark that scales it, and Claude Code now
   compacts a 1M-window model near 400K by default.
-- **In Atlas the context window is not the first limit.** One attempt
-  may be shown at most 1 MiB of tool output, so a diff past that cannot
-  finish its read chain whatever is done to history. The input-token
-  meter and the prompt cache also both assume history only grows.
+- **In Atlas the context window is not the only limit, and for a wide
+  window not the first one measured.** One attempt could be shown at
+  most 1 MiB of tool output, so a diff past that could not finish its
+  read chain whatever was done to history (changed by D1084; see the
+  measurement below). The input-token meter and the prompt cache also
+  both assume history only grows.
 - **No one has measured any of this on code review.** All the
   quantitative evidence is bug-fixing or generic agent tasks.
 
@@ -46,16 +50,23 @@ On the paged path, as the code reads:
 1. **History only grows.** `lens_loop.run_attempt` appends each turn's
    `AssistantCalls` and `ToolResults` to `messages` and sends the whole
    list next turn. Nothing removes or rewrites an earlier message.
-2. **The bridge session budget binds first for a wide-window model.**
+2. **The bridge session budget is a second, independent limit.**
    `SessionLimits` allows one attempt 64 calls and 1 MiB of shown
    output; a `diff_file` page is at most 32 KiB. A lens that read
    nothing but diff pages gets 32 full pages. Past 1 MiB the next call
    is `OVER_SESSION_LIMIT`, three of those end the attempt's tool work,
-   and the files left are `FILES_UNREAD`. For a model whose window is
-   1M tokens, 1 MiB is about 425K tokens at 2.47 bytes per token, the
-   densest trial prompt `InputTokenMeter`'s docstring records, so this
-   budget, not the window, is what stops the read. The parity-gate plan
-   already says so in one sentence
+   and the files left are `FILES_UNREAD`. Which of the two limits a
+   read meets first depends on the window, on how many pages the lens
+   reads in one turn, and on whether the last response reported usable
+   token usage: the meter counts bytes not yet priced by a response at
+   one token each, and with no usable usage it counts the whole request
+   that way. As an estimate only, for a 1M-token window read a few
+   pages a turn at 2.47 bytes per token (the densest trial prompt
+   `InputTokenMeter`'s docstring records), 1 MiB is about 425K tokens,
+   so the budget comes first; a single turn of 26 or more full pages
+   would meet the input cap instead. The measurement below is the
+   record of which came first. The parity-gate plan
+   already names the budget in one sentence
    ([`2026-11-12-reviewer-parity-gate.md`](../plans/2026-11-12-reviewer-parity-gate.md),
    requirement 2).
 3. **The input-token meter would not see a mask.** `InputTokenMeter`
@@ -207,7 +218,10 @@ non-finding, not a confirmed negative.
 ## What other harnesses do
 
 Source read at each repository's head on 2026-12-08 unless a tag is
-named.
+named. Where the page or file read has a stable address it is linked
+after the table; the Goose, Cline, Codex CLI and Aider rows were read
+from files in those projects' repositories whose addresses were not
+recorded, so those rows are `(verify)`.
 
 | Harness | Prunes tool output separately from summarizing? | What stays verbatim, and the way back |
 |---|---|---|
@@ -221,6 +235,16 @@ named.
 | Codex CLI | Summary ("CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM") | Recent user messages up to 20,000 tokens |
 | OpenHands | Both exist as condensers; the SDK default is the LLM summary | The first `keep_first` events |
 | Aider | Not applicable: file contents live outside chat history | The summary prompt forbids fenced code blocks |
+
+Sources for the rows above:
+SWE-agent, [`history_processors.py`](https://github.com/SWE-agent/SWE-agent/blob/main/sweagent/agent/history_processors.py)
+and its paper ([arXiv 2405.15793](https://arxiv.org/abs/2405.15793));
+Gemini CLI, [`configuration.md`](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md);
+opencode v1.0.0, [`compaction.ts`](https://raw.githubusercontent.com/sst/opencode/v1.0.0/packages/opencode/src/session/compaction.ts);
+OpenHands, [`context-condenser.mdx`](https://raw.githubusercontent.com/OpenHands/docs/main/sdk/guides/context-condenser.mdx);
+Codex CLI settings, [config reference](https://developers.openai.com/codex/config-reference);
+Claude Code and the Anthropic API, the pages cited in the sections
+above and in the companion note.
 
 The pattern: pruning tool output is a separate, earlier and cheaper
 stage than summarizing; the recent tail is always protected; and the
@@ -272,9 +296,14 @@ Forgetting* ([arXiv 2610.35496](https://arxiv.org/abs/2610.35496)).
   the cached prefix."
 - Its advice: "retention of these outputs until the agent uses them".
 
-So masking's cost win in the first paper does not survive prompt
-caching as measured in the second. Under caching, masking buys room in
-the window, not a cheaper run.
+The two papers price differently, and the first's pricing basis was
+not checked here beyond its reported dollar figures `(verify)`. The
+second's result is about its 42 configurations under its one
+cache-aware pricing model; it does not establish what masking would
+cost an Atlas review, where a mask is one cache rewrite against lower
+cache reads on every later turn. What can be said is narrower: a cost
+saving from masking should not be assumed, and the reason to mask is
+room in the window. Atlas's cost either way is to be measured.
 
 **Long context degrades agents** — LOCA-bench
 ([arXiv 2602.07962](https://arxiv.org/abs/2602.07962)) scales an
@@ -345,8 +374,13 @@ conversation.
   case with tools present; Cline keeps a deterministic path because
   recovery cannot depend on another model call.
 - **Thrash.** Claude Code stops compacting when one output refills the
-  window. A single file whose diff alone exceeds the window is that
-  case for a lens, and no history strategy fixes it.
+  window. No single `diff_file` result can do that to a lens: a page is
+  at most 32 KiB, and `_DiffPages` keeps each file's next offset
+  outside the history. What cannot be read is a single file whose diff
+  exceeds the window under a policy that masks a page only once its
+  file's chain is complete, which is the policy recommended below. A
+  policy that masks earlier pages of a file still being read could
+  read such a file, at the price of the lens never holding it whole.
 
 ## What this means for Q26
 
@@ -354,7 +388,7 @@ The three follow-ups Q26 lists, against the evidence:
 
 | Option | For | Against | Reading |
 |---|---|---|---|
-| 1. Mask already-read diff pages; the D42 record stays controller-side | Matches or beats summaries where measured; deterministic; placeholder is controller text; coverage and quote checks already live outside history; no route change | Costs a cache rewrite per mask, so it buys window room, not dollars; the lens keeps its conclusions only in its own reasoning; measured only on bug-fixing | **First** |
+| 1. Mask already-read diff pages; the D42 record stays controller-side | Matches or beats summaries where measured; deterministic; placeholder is controller text; coverage and quote checks already live outside history; no route change | Costs a cache rewrite per mask, so a dollar saving cannot be assumed; the lens keeps its conclusions only in its own reasoning; measured only on bug-fixing | **First** |
 | 2. A summary turn before the input cap refuses | Bounds any history, not only diff pages | Longer runs; a model call that can fail; model-written text derived from untrusted diff; alters exact detail | Last resort only, after 1, if at all |
 | 3. A per-lens subagent for a large read | Isolates one huge read; the only answer to a single file larger than the window | More calls and dollars; loses cross-file coherence; its hand-back is a summary | Defer; it is the per-file fan-out Q25 already weighs |
 | 4. Server-side clearing through OpenRouter `/messages` (not in Q26) | Same shape as 1, no client bookkeeping | Forwarding unconfirmed, least certain on Bedrock; a second request format to price, pin and test | Probe only if 1 proves awkward |

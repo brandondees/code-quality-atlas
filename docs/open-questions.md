@@ -622,14 +622,16 @@ measured evidence. What it changes about this question:
 
 - "Pool size stays 1" above is out of date: D44 made the pool
   configurable. It has no bearing on the three options.
-- The bridge's 1 MiB per-attempt session budget stops a paged read
-  before a 1M-token window does, so dropping pages from history cannot
-  finish an oversized diff on its own. That budget needs its own
-  decision.
+- The bridge's 1 MiB per-attempt session budget is a second limit on
+  a paged read, independent of the window, so dropping pages from
+  history cannot finish an oversized diff on its own. Which limit a
+  read meets first depends on the window and on how the lens batches
+  its reads. That budget needs its own decision.
 - `InputTokenMeter` and the prompt cache both assume history only
   grows. A mask must be reported to the meter, and each mask costs one
-  cache rewrite of everything after it, so masking buys window room,
-  not a cheaper review.
+  cache rewrite of everything after it, so a cheaper review cannot be
+  assumed: the one study that priced deletion with caching found no
+  saving in its own configurations, and Atlas's cost is unmeasured.
 - Anthropic's server-side clearing and compaction are not in
   OpenRouter's chat-completions schema, the route the loop uses.
 - The evidence favours masking already-read pages (controller-written
