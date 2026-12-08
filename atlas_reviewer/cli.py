@@ -2907,6 +2907,15 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--model", help="pass-through: the review's model")
     _key_ceiling_arg(probe)
     probe.add_argument(
+        "--provider",
+        choices=PROVIDER_CHOICES,
+        default=None,
+        help=(
+            "pass-through: the review's provider; a live probe defaults "
+            "to openrouter (the offline rehearsal needs none)"
+        ),
+    )
+    probe.add_argument(
         "--repetition",
         type=int,
         default=1,
@@ -3425,6 +3434,17 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         )
     if args.verify_model and not args.allow_live_inference:
         raise UsageError("--verify-model needs --allow-live-inference")
+    if args.allow_live_inference and args.lens_script:
+        raise UsageError(
+            "--lens-script is a dry-run fixture: it cannot drive a live "
+            "probe -- drop it or drop --allow-live-inference"
+        )
+    if args.provider is None and args.allow_live_inference:
+        # A live review needs a live provider: eval-run defaults to
+        # offline, which its own live branch refuses only after the
+        # probe's front pass, so the probe resolves the default the
+        # operator's live run means and forwards it.
+        args.provider = "openrouter"
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
     except EvalFormatError as exc:
@@ -3544,6 +3564,7 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
         ("--lens-script", args.lens_script),
         ("--model", args.model),
         ("--key-ceiling-usd", args.key_ceiling_usd),
+        ("--provider", args.provider),
     ):
         if value:
             argv.extend((flag, value))
