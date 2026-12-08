@@ -3289,11 +3289,24 @@ def test_a_timeout_retry_claims_nothing(tmp_path):
 def test_a_fast_path_pass_notes_no_wait():
     """An attempt that passes over the landed barrier waits for nothing,
     and its microsecond pass notes nothing: the "zero waits are never
-    noted" contract holds at the fast path, not only at the writer's."""
+    noted" contract holds at the fast path, not only at the writer's.
+    The clock ticks on every read, the way a real monotonic clock advances
+    between two reads however close together -- a clock that only moves on
+    advance reads the same value on both sides of the claim, and the r1
+    bug's elapsed-time measurement would come out as exactly 0.0 and pass
+    this test unfixed."""
     from atlas_reviewer.call_facts import take_cache_wait
 
+    class Ticking:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def monotonic(self) -> float:
+            self.t += 0.25
+            return self.t
+
     barrier = SharedCacheWrite(_landed=_LandedEvent())
-    clock = FakeClock()
+    clock = Ticking()
     prefix = SharedPrefix("system", "diff", "context")
     with _cache_write_claim(
         prefix, barrier, clock, clock.monotonic() + 600.0, True

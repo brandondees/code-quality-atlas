@@ -1274,9 +1274,9 @@ class SharedPrefix:
         cache-write barrier keys its waits on (speed item 4). Two
         byte-identical prefixes hash equal, so one write serves both; an
         attempt whose block differs cannot read the writer's cache, and
-        the barrier does not make it wait for one. The tools are part of
-        the cached region too, and are constant within a review, so the
-        three texts are the whole block's identity."""
+        the barrier does not make it wait for one. The tools sit outside
+        these three texts, and are constant within a review, so the three
+        texts are the block's whole identity within one."""
         return hashlib.sha256(
             (self.system + self.diff + self.context).encode("utf-8")
         ).hexdigest()
