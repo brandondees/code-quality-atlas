@@ -58,7 +58,7 @@ from atlas_reviewer.lens_loop import (
     ToolUse,
     UserText,
 )
-from atlas_reviewer.limit_stop import LimitRefused, hit
+from atlas_reviewer.limit_stop import LimitHit, LimitRefused, hit
 from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
@@ -2141,7 +2141,79 @@ def test_the_status_line_is_the_drafts_first_line_and_only_controller_values():
         "withdrawn": 0,
         "round_log_note": "",
         "limit_stop": None,
+        "lens_summary": [
+            {
+                "lens": LENS,
+                "index": 1,
+                "state": "clean",
+                "attempts": 1,
+                "attestation": "attested",
+                "turns": 0,
+                "tool_calls": 0,
+                "findings": 0,
+                "dropped": 0,
+                "unread_files": 0,
+                "causes": "",
+                "nudges": "",
+                "limit": "",
+                "diff_prefix": "",
+                "page_masks": "",
+            }
+        ],
     }
+
+
+def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
+    """The status line's per-lens record (D1101) is what the ledger holds
+    as counts and controller labels: the stopped lens names its causes,
+    nudges, limit and masking record, and neither its detail nor a NOT RUN
+    lens's reason is carried."""
+    hit = LimitHit("per-call input cap", "100", "250", "--max-input-bytes")
+    stopped = AttemptOutcome(
+        Attestation.ATTESTED,
+        causes=frozenset({Cause.INPUT_CAP, Cause.FILES_UNREAD}),
+        turns=7,
+        detail="MODEL-WRITTEN DETAIL",
+        unread=("a.py", "b.py"),
+        limit_hit=hit,
+        dropped=("nit",),
+        nudges=("unread-files", "input-room"),
+        diff_prefix="diff prefix off",
+        page_masks="2 read page(s) masked",
+    )
+    result = synthesize(
+        [
+            LensResult(LENS, 1, DIGEST, stopped, attempts=2),
+            LensResult("other-lens", 2, None, None, reason="PR-WRITTEN REASON"),
+        ]
+    )
+    line = status_line(result)
+    first, second = parse_status(line)["lens_summary"]
+    assert first == {
+        "lens": LENS,
+        "index": 1,
+        "state": "partial",
+        "attempts": 2,
+        "attestation": "attested",
+        "turns": 7,
+        "tool_calls": 0,
+        "findings": 0,
+        "dropped": 1,
+        "unread_files": 2,
+        "causes": "files_unread,input_cap",
+        "nudges": "unread-files,input-room",
+        "limit": "per-call input cap",
+        "diff_prefix": "diff prefix off",
+        "page_masks": "2 read page(s) masked",
+    }
+    assert second == {
+        "lens": "other-lens",
+        "index": 2,
+        "state": "not_run",
+        "attempts": 0,
+    }
+    assert "MODEL-WRITTEN" not in line
+    assert "PR-WRITTEN" not in line
 
 
 def test_the_status_line_counts_the_runs_and_survivors_over_the_lenses():

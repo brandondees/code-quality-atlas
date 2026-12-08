@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import cli, service_run
 from atlas_reviewer.attestation import (
     AttemptOutcome,
     Attestation,
@@ -872,6 +872,47 @@ def test_the_report_carries_the_drafts_trace_id():
     assert with_trace.trace_id == "c" * 32
     without = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
     assert without.trace_id == ""
+
+
+def test_the_report_carries_the_drafts_lens_summaries():
+    """The status line's per-lens records reach the report (D1101), so the
+    service can log what each lens did after the run directory is gone."""
+    outcome = AttemptOutcome(
+        Attestation.NOT_DELIVERED,
+        causes=frozenset({Cause.MODEL_ERROR}),
+        turns=3,
+        nudges=("turn-cap",),
+        page_masks="1 read page(s) masked",
+    )
+    report = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
+    (record,) = report.lens_summaries
+    assert record["lens"] == "tracing-correctness-and-invariants"
+    assert record["state"] == "failed"
+    assert record["attempts"] == 2
+    assert record["turns"] == 3
+    assert record["causes"] == "model_error"
+    assert record["nudges"] == "turn-cap"
+    assert record["page_masks"] == "1 read page(s) masked"
+
+
+def test_lens_summaries_keep_only_known_keys_of_the_promised_type():
+    """A status line the coordinator did not write cannot widen the log
+    line: unknown keys, wrong types and nameless records are dropped, and
+    a text value is cut to a fixed length."""
+    status = {
+        "lens_summary": [
+            {"lens": "a", "turns": 4, "extra": "x", "attempts": "many", "index": True},
+            {"turns": 9},
+            "not a record",
+            {"lens": "b", "page_masks": "m" * 900},
+        ]
+    }
+    first, second = service_run._lens_summaries(status)
+    assert first == {"lens": "a", "turns": 4}
+    assert second["lens"] == "b"
+    assert len(str(second["page_masks"])) == 400
+    assert service_run._lens_summaries({"lens_summary": {"lens": "a"}}) == ()
+    assert service_run._lens_summaries({}) == ()
 
 
 def test_a_trace_id_that_is_not_32_hex_carries_no_line():

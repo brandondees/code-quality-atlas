@@ -399,7 +399,13 @@ round record is never posted as a review with no prior findings.
 Setting the policy to `cancel` restores the
 blanket supersede. The decision and the review costs are telemetry
 events in `/data/service.jsonl` (`head change`, `review cost`,
-`follow-up queued`). A review
+`follow-up queued`). A finished review also writes one
+`lens summary` event per selected lens (D1101): its state, attempts,
+turns, tool calls, nudges, causes, the limit that stopped it and its
+masking record, tagged with the pull request, the head and the trace
+id. The run directory is removed when a job ends, so these lines are
+the per-lens record that remains; read them with
+`grep '"lens summary"' /data/service.jsonl`. A review
 that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
 posts no review, names the refusal or failure on the pull request through
 the status layer (the section below), and writes a telemetry event under

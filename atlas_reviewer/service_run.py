@@ -454,6 +454,13 @@ class ReviewReport:
     """The run's trace id, from the draft status line, when the review ran
     traced (issue #926): the one handle a posted comment may carry to look
     the run up by, in place of the failure text it must not carry."""
+    lens_summaries: tuple[Mapping[str, str | int], ...] = ()
+    """One record per selected lens, from the draft status line's
+    `lens_summary` (D1101): the state, the attempt, turn and tool-call
+    counts, the nudge and cause labels, the limit that stopped it and the
+    masking record. The service logs each as a `lens summary` line, so a
+    finished review keeps its per-lens record after its run directory is
+    removed. Empty on a draft from before the field existed."""
 
 
 @dataclass(frozen=True)
@@ -866,6 +873,52 @@ _AGENTIC_NON_LIMITS = (
 )
 
 
+_LENS_SUMMARY_TYPES: Mapping[str, type] = {
+    "lens": str,
+    "index": int,
+    "state": str,
+    "attempts": int,
+    "attestation": str,
+    "turns": int,
+    "tool_calls": int,
+    "findings": int,
+    "dropped": int,
+    "unread_files": int,
+    "causes": str,
+    "nudges": str,
+    "limit": str,
+    "diff_prefix": str,
+    "page_masks": str,
+}
+_LENS_SUMMARY_CHARS = 400
+
+
+def _lens_summaries(
+    status: Mapping[str, object],
+) -> tuple[Mapping[str, str | int], ...]:
+    """The status line's per-lens records (D1101), each key kept only when
+    it is one the coordinator writes and holds the type it promises, and
+    each text value cut to a fixed length. A record with no lens name is
+    dropped, and anything that is not a list of objects yields nothing."""
+    raw = status.get("lens_summary")
+    if not isinstance(raw, list):
+        return ()
+    records: list[Mapping[str, str | int]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        record: dict[str, str | int] = {}
+        for key, kind in _LENS_SUMMARY_TYPES.items():
+            value = item.get(key)
+            if kind is str and isinstance(value, str):
+                record[key] = value[:_LENS_SUMMARY_CHARS]
+            elif kind is int and isinstance(value, int) and not isinstance(value, bool):
+                record[key] = value
+        if record.get("lens"):
+            records.append(record)
+    return tuple(records)
+
+
 def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
     """The posted report from an agentic draft. A lens counts as run when
     its ledger line says it ran with its body (``clean`` or ``partial``);
@@ -929,6 +982,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         delta_note=_status_flag(status, "delta_note"),
         review_error=_review_error(status),
         trace_id=_trace_id(raw_trace),
+        lens_summaries=_lens_summaries(status),
     )
 
 

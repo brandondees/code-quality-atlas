@@ -2047,10 +2047,24 @@ class Worker:
         if self._advance_on_refusal(job, run.report, choice):
             return
         self._cost_event(job, run.report, source=source_name)
+        self._lens_summary_events(job, run.report)
         if not self._board.still_current(job):
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         self._publish(job, run.report)
+
+    def _lens_summary_events(self, job: Job, report: ReviewReport) -> None:
+        """One `lens summary` line per selected lens of a finished review
+        (D1101): the draft status line's per-lens record, logged before
+        the run directory goes, so what each lens did -- its turns, its
+        nudges, the limit that stopped it, what was masked -- outlives
+        the job whether or not a trace was exported."""
+        for record in report.lens_summaries:
+            fields: dict[str, str | int] = dict(_fields(job.event))
+            fields.update(record)
+            if report.trace_id:
+                fields["trace_id"] = report.trace_id
+            self._telemetry.record("service", "lens summary", fields)
 
     def _cost_event(
         self, job: Job, report: ReviewReport | None, *, source: str = ""
