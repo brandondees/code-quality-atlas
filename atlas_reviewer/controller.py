@@ -10,10 +10,13 @@ writes to GitHub.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 
 from atlas_reviewer.budget import CallLimits, prompt_token_room
+from atlas_reviewer.call_facts import report_call
 from atlas_reviewer.classify import classify, not_rerun_failures
 from atlas_reviewer.committed_secrets import DiffSecrets, scan_diff
 from atlas_reviewer.conversation import (
@@ -811,14 +814,29 @@ def _pick_lenses(
         picker_instructions(config.depth, shapes=shapes),
         (_pull_block(pull, deps), _paths_block(paths)),
     )
-    return select_lenses(
-        config.depth,
-        lambda: telemetry.span(
+
+    def pick() -> str:
+        started = time.monotonic()
+        reply = telemetry.span(
             "model call",
             "lens picker",
             lambda: deps.harness.pick(request),
             {"paths": len(paths)},
-        ),
+        )
+        # The picker's own served facts — the token counts the run file's
+        # totals read — are reported here, under the picker's own name:
+        # without this the facts sit noted until the first lens call's
+        # settle silently replaces them, and the picker's tokens are
+        # missing from the totals (or misattributed to that lens). The
+        # booked cost stays the review-level accounting's, which already
+        # carries the picker's own settle through the provider's budget;
+        # this line carries the served facts, not a second bill.
+        report_call("picker", 0, time.monotonic() - started, Decimal(0))
+        return reply
+
+    return select_lenses(
+        config.depth,
+        pick,
         deps.lenses,
         scrub=scrub,
         pr_text=pull.body.text,
