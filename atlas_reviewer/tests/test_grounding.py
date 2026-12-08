@@ -1907,8 +1907,8 @@ def test_the_coverage_lines_render_a_ci_backed_command_honestly():
     )
     joined = "\n".join(lines)
     assert (
-        "python3 -m pytest tests/ -q exit 0 (ran over the tree; in CI: ci / test)"
-        in joined
+        "python3 -m pytest tests/ -q the CI job passed "
+        "(ran over the tree; in CI: ci / test)" in joined
     )
     # The closing sentence must not claim the CI-backed command ran in the
     # runner's copy.
