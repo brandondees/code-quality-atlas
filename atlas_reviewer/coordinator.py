@@ -1612,6 +1612,7 @@ def _review_lenses(
         changed=changed,
         unpack=unpack,
     )
+    first_provisions = _FirstProvisions()
 
     def run(
         lens: str,
@@ -2574,6 +2575,44 @@ def _review_one(
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
+
+
+@dataclass
+class _FirstProvisions:
+    """The lenses that have provisioned once this review. The fork-based
+    flow's stickiness is per lens across the whole review, not per
+    `review_lens` call: a continuation round is a fresh call, and without
+    the review-scoped holder it would fork from the base again -- up to a
+    fork per continuation against the beta's per-minute fork budget,
+    where the record says a continuation provisions the lens's own
+    Sprite. Workers share it; `taken` marks and answers under the lock."""
+
+    _lenses: set[str] = field(default_factory=set)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def taken(self, lens: str) -> bool:
+        """Mark the lens's first provisioning taken, and answer whether it
+        already was."""
+        with self._lock:
+            was = lens in self._lenses
+            self._lenses.add(lens)
+            return was
+
+
+def _record_fleet_fallback(
+    telemetry: Telemetry | None,
+    scrub: Callable[[str], str],
+    lens: str,
+    why: str,
+) -> None:
+    """One event per lens the fork-based flow sent down the per-lens
+    provisioning path instead (the prepared base unavailable): the reason
+    is controller text, the event is what makes a fleet-less review
+    diagnosable from the events file alone."""
+    if telemetry is None:
+        return
+    telemetry.record("fleet", "provisioning this lens's own runner",
+                     {"lens": lens, "why": scrub(why)})  # fmt: skip
 
 
 def _record_lens_failure(
@@ -5446,44 +5485,10 @@ def _uncovered_lens(lenses: Sequence[LensResult]) -> bool:
     )
 
 
-@dataclass
-class _FirstProvisions:
-    """The lenses that have provisioned once this review. The fork-based
-    flow's stickiness is per lens across the whole review, not per
-    `review_lens` call: a continuation round is a fresh call, and without
-    the review-scoped holder it would fork from the base again -- up to a
-    fork per continuation against the beta's per-minute fork budget,
-    where the record says a continuation provisions the lens's own
-    Sprite. Workers share it; `taken` marks and answers under the lock."""
-
-    _lenses: set[str] = field(default_factory=set)
-    _lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def taken(self, lens: str) -> bool:
-        """Mark the lens's first provisioning taken, and answer whether it
-        already was."""
-        with self._lock:
-            was = lens in self._lenses
-            self._lenses.add(lens)
-            return was
 
 
-def _record_fleet_fallback(
-    telemetry: Telemetry | None,
-    scrub: Callable[[str], str],
-    lens: str,
-    why: str,
-) -> None:
-    """One event per lens the fork-based flow sent down the per-lens
-    provisioning path instead (the prepared base unavailable): the reason
-    is controller text, the event is what makes a fleet-less review
-    diagnosable from the events file alone."""
-    if telemetry is None:
-        return
-    telemetry.record(
-        "fleet", "provisioning this lens's own runner",
-        {"lens": lens, "why": scrub(why)},
-    )  # fmt: skip
+
+
 
 
 def _lens_gap(review: AgenticReview) -> str:
