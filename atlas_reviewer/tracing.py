@@ -481,12 +481,14 @@ class TelemetrySpanSink:
         try:
             span.set_attribute(_KIND, "TOOL" if event.phase == "tool" else "CHAIN")
             for key, value in event.fields.items():
-                if value is None:
+                if value is None or key in _RESERVED_FIELDS:
                     continue
                 span.set_attribute(f"atlas.{key}", self._field(key, value))
-            # After the field loop, so an event field named `phase` or
-            # `lens` cannot overwrite the phase or the lens this span is
-            # for.
+            # The field loop skips the reserved names, so an event field of
+            # either name can never supply the phase or the lens: the phase
+            # is the event's own, and the lens is the lens span's name when
+            # the event was recorded under one -- outside one there is no
+            # lens, and no attribute either.
             span.set_attribute("atlas.phase", self._scrub(event.phase))
             lens = _current_lens()
             if lens:
@@ -519,6 +521,11 @@ def _current_lens() -> str:
         return ""
     name = attributes.get("agent.name")
     return name if isinstance(name, str) else ""
+
+
+# Event field names the sink never passes through: they would collide
+# with the span's own ``atlas.phase`` and ``atlas.lens`` attributes.
+_RESERVED_FIELDS = frozenset({"phase", "lens"})
 
 
 class _TracedModel:

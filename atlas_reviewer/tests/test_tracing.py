@@ -2159,3 +2159,20 @@ def test_a_tool_phase_event_is_a_tool_span():
     by_name = {span.name: span for span in exporter.get_finished_spans()}
     assert _attrs(by_name["python-compileall"])["openinference.span.kind"] == "TOOL"
     assert _attrs(by_name["toolchain extract"])["openinference.span.kind"] == "CHAIN"
+
+
+def test_a_lens_field_cannot_supply_the_lens_outside_a_lens_span():
+    """The reserved names are reserved: outside a lens span there is no
+    lens, and an event field named `lens` must not stand in for one."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "create", "create sprite", fields={"lens": "spoof", "phase": "spoof"}
+        )
+    )
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    attrs = _attrs(span)
+    assert attrs["atlas.phase"] == "create"
+    assert "atlas.lens" not in attrs
