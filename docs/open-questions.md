@@ -523,6 +523,10 @@ own `### Q<N>` section further down with full context.)*
   open: several large files read side by side as their own case, an
   input-cap stop discarding the attempt, and any live measurement,
   dollars included, and whether findings on such a file hold up.
+  Update (2026-12-08, D1100): an input-cap stop now keeps the lens's
+  findings through one finalize turn, offline. Still open: several
+  large files read side by side as their own case, and any live
+  measurement.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -604,7 +608,7 @@ snapshot, and the bounded ask stays as fail-safety. The residual and the
 no-rename call are recorded in **D88's update**; §8 Q4 (operator compute
 cost; billing) stays open alongside it.
 
-### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking (D1085), page deferral and uncounted read turns (D1091) built offline; the rest not built *(new, 2026-11-12)*
+### Q26 — Should one lens compact its history so a pull request larger than the context window can still finish?  → OPEN — masking (D1085), page deferral and uncounted read turns (D1091), a file larger than the window (D1092) and a finalize turn on the input cap (D1100) built offline; the rest not built *(new, 2026-11-12)*
 
 The agentic per-call input cap is now the pinned model's context minus
 the output reserve, and a prompt that does not fit is refused before it
@@ -711,6 +715,37 @@ stop still discards the attempt; and nothing was measured live. The
 fixture prices every call at a fixed cent, so it says nothing about
 whether a long read fits the per-lens dollars or the lens clock, which
 is where D1091 expects a live one to stop first.
+
+**Update (2026-12-08, D1100) — an input-cap stop no longer discards
+the attempt ([D1100](decisions/d1100.md)).** On Brandon's go-ahead
+("Proceed in order"), offline. When the next request is bounded past
+the input room, the oldest tool results already shown to the lens are
+replaced by a controller note, as few as make room, and the next turn
+is held for a finalize. The reply is judged as usual and the outcome
+names the input cap, so the lens is partial and its findings are kept.
+After [D1092](decisions/d1092.md) a paged diff read no longer reaches
+this stop; the case left was results the page mask does not free, such
+as files read at HEAD after the diff. On the fixture that read used to
+end with no reply at the 31st request; it now ends with an attested
+reply and its finding verified. Still open: every live measurement,
+including whether a model still reports what it concluded from results
+that have since been replaced.
+
+**Live run (2026-12-08), one review of a generated 1.9 MB diff
+([#1093](https://github.com/brandondees/code-quality-atlas/pull/1093),
+never merged).** The service reviewed eight generated Go files, each
+with one planted defect, on the owner's `/atlas review`. What the
+posted review, `service.jsonl` and the round log show: 7 of the 8
+planted defects reported, from early and late files alike; 8 of 9
+changed files not read in full; no lens clean and no limit stop; 145
+model calls, $1.460949625 billed, about 25 minutes. What they do not
+show: turns per lens, the `page_masks` record, or whether any page was
+masked or deferred. The run directory is removed when a job ends, and
+no trace for the review's id was found in the collector although the
+service has an export endpoint set. So masking (D1085), deferral
+(D1091) and the open-file mask (D1092) are still unmeasured live. The
+run does say that on this diff every lens stopped reading by its own
+choice before any limit applied.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 

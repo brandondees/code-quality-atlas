@@ -42,6 +42,9 @@ from atlas_reviewer.lens_loop import (
     ToolCalls,
     ToolRequest,
     ToolResults,
+    UserText,
+    _fewest_oldest,
+    _ResultRef,
     finding_contract,
     run_attempt,
 )
@@ -50,7 +53,7 @@ from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import RunnerStatus
 
-from .agentic import BODY, DIGEST, LENS
+from .agentic import BODY, DIGEST, LENS, final, finding
 from .helpers import FakeClock, LocalSprites
 from .oversized import BYTES_PER_TOKEN, COST, WindowedReader, oversized_pr
 
@@ -645,3 +648,142 @@ def test_the_newest_pages_of_an_open_file_stay_whole(tmp_path):
     assert any(t.startswith(NOTE) for pages in history for _, _, t in pages)
     for pages in history:
         assert not any(t.startswith(NOTE) for _, _, t in pages[-PAGE_MASK_KEEP_RECENT:])
+
+
+# ------------------------------------------- the input room's reserve
+
+HELD = "[controller note] This tool result"
+
+
+class _AlsoReadsHead(WindowedReader):
+    """Reads the whole diff, then every changed file at HEAD from four
+    starting lines, one `read_file` call a turn, then finalizes with one
+    finding quoted from the first file's first line. The HEAD reads are
+    not diff pages, so no page mask frees them."""
+
+    starts = (1, 301, 601, 901)
+
+    def turn(self, request):
+        reply = super().turn(request)
+        if not isinstance(reply, FinalReply):
+            return reply
+        if len(request.messages) > 1 and isinstance(request.messages[-1], UserText):
+            return self._found()
+        made = sum(
+            call.tool == "read_file"
+            for message in request.messages
+            if isinstance(message, AssistantCalls)
+            for call in message.calls
+        )
+        plan = [(path, start) for path in self.paths for start in self.starts]
+        if made >= len(plan):
+            return self._found()
+        path, start = plan[made]
+        call = ToolRequest("read_file", {"path": path, "start": start})
+        return ToolCalls((call,), COST)
+
+    def _found(self):
+        return final(
+            finding(
+                location="ledger/part_000.py:1",
+                evidence="total_000000 = ledger.settle(account_000000, amount_000000)",
+            )
+        )
+
+
+def _results(request):
+    return [
+        text
+        for message in request.messages
+        if isinstance(message, ToolResults)
+        for text in message.results
+    ]
+
+
+def test_an_input_cap_stop_keeps_what_the_lens_found(tmp_path):
+    """A lens that reads a window of diff and then keeps reading files
+    at HEAD passes the input room on results no page mask frees. The
+    attempt used to end on the refusal with no reply. Now the oldest
+    answered results make room for one finalize turn, the reply is
+    judged, and the outcome is partial on the input cap."""
+    pr = diff_of(NARROW, 1.0)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_AlsoReadsHead)
+    assert outcome.attestation is Attestation.ATTESTED
+    (kept,) = outcome.findings
+    assert kept.source is not None, kept.problem
+    assert kept.finding.location.path == "ledger/part_000.py"
+    assert outcome.causes == {Cause.INPUT_CAP}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_input_tokens"
+    assert outcome.nudges == ("input-room",)
+    assert "older tool result(s) were replaced" in outcome.page_masks
+    assert model.peak_bound <= model.input_cap
+
+
+def test_the_reserve_takes_only_results_the_lens_was_already_shown(tmp_path):
+    """The finalize request carries the newest result whole: it had not
+    been in an answered request, so replacing it would drop text the
+    lens never saw. The results replaced are the oldest still whole,
+    and the nudge is the last message."""
+    pr = diff_of(NARROW, 1.0)
+    _outcome, model = read(
+        tmp_path, pr, NARROW, pages_per_turn=1, reader=_AlsoReadsHead
+    )
+    last = model.requests[-1]
+    assert isinstance(last.messages[-1], UserText)
+    assert "max_input_tokens is at its edge" in last.messages[-1].text
+    whole = [not text.startswith("[controller") for text in _results(last)]
+    assert whole[-1]
+    assert whole == sorted(whole)
+    held = sum(text.startswith(HELD) for text in _results(last))
+    assert 0 < held < len(whole)
+    before = _results(model.requests[-2])
+    assert not any(text.startswith(HELD) for text in before)
+
+
+def test_with_masking_off_the_reserve_is_off_too(tmp_path):
+    pr = diff_of(NARROW, 0.6)
+    outcome, _model = read(
+        tmp_path, pr, NARROW, pages_per_turn=1, limits=UNMASKED,
+        reader=_AlsoReadsHead,
+    )  # fmt: skip
+    assert outcome.attestation is Attestation.UNACKNOWLEDGED
+    assert Cause.INPUT_CAP in outcome.causes
+    assert outcome.findings == ()
+    assert outcome.page_masks == ""
+
+
+class _HeadNoBound(_AlsoReadsHead):
+    input_tokens_bound = None  # type: ignore[assignment]
+
+
+def test_a_model_that_names_no_bound_still_stops_on_the_input_cap(tmp_path):
+    pr = diff_of(NARROW, 0.6)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_HeadNoBound)
+    assert outcome.attestation is Attestation.UNACKNOWLEDGED
+    assert Cause.INPUT_CAP in outcome.causes
+    assert outcome.page_masks == ""
+
+
+def test_a_read_that_fits_is_never_held_back(tmp_path):
+    """The reserve fires only on a request bounded past the room. The
+    reads the page mask carries end clean, with no input-room nudge."""
+    for n, pr in enumerate((diff_of(NARROW, 1.5), one_file_of(NARROW, 1.5))):
+        outcome, _model = read(tmp_path / str(n), pr, NARROW, pages_per_turn=1)
+        assert outcome.causes == frozenset()
+        assert outcome.nudges == ()
+        assert "older tool result(s)" not in outcome.page_masks
+
+
+def test_the_fewest_oldest_results_are_found_by_halving():
+    refs = [_ResultRef(n, 0, 10) for n in range(7)]
+    asked = []
+
+    def fits(taken):
+        asked.append(len(taken))
+        return len(taken) >= 3
+
+    assert _fewest_oldest(refs, fits) == refs[:3]
+    assert len(asked) <= 4
+    assert _fewest_oldest(refs, lambda taken: False) is None
+    assert _fewest_oldest(refs, lambda taken: True) == []

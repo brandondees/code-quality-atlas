@@ -521,6 +521,16 @@ finishes in 121. The 0.6-window batched read now also finishes with
 masking off. The fixture prices every call at a fixed cent, so the
 dollars and minutes a long read costs are still unmeasured.
 
+## Built 2026-12-08: a finalize turn on the input cap
+
+[D1100](../decisions/d1100.md) answers "An input-cap stop discards the
+attempt" above, offline. A request bounded past the input room gives
+up its oldest answered tool results, as few as make room, and the next
+turn is a finalize, so the attempt ends with a judged reply instead of
+none. After D1092 a paged diff read no longer reaches that stop; the
+measured case is a lens that reads a window of diff and then keeps
+reading files at HEAD.
+
 ## Not confirmed
 
 - Whether OpenRouter's `/messages` endpoint forwards `context_management`

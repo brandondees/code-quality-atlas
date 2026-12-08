@@ -3153,7 +3153,13 @@ D41 records the 2026-11-12 probe that did.
   file's first is not counted against `max_turns`, nor its call
   against `max_calls`; the dollars, the clocks and the bridge budget
   still bound the read. A single file
-  larger than the window still stops on the input cap (Q26). No
+  larger than the window is read by masking its older pages as a last
+  resort (D1092). An input-cap stop keeps what the lens found (D1100):
+  when the next request is bounded past the input room, the oldest
+  tool results the lens was already shown are replaced by a controller
+  note, as few as make room, and one finalize turn is asked for. The
+  lens is partial, the stop names `max_input_tokens`, and the unread
+  list is not sent back. No
   path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to
   finalize with what it has (#693): the tools stay on the request,
