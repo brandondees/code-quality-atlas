@@ -151,20 +151,3 @@ def _row_id(
         "\x1f".join((pr, path, side, str(start), str(end), note)).encode("utf-8")
     ).hexdigest()[:12]
     return f"{DATASET}-{version}-p{pr}-{digest}"
-
-
-def pr_number(url: str) -> int:
-    """The pull request number in an AACR ``pr_url``, for the snapshot
-    build the row's review runs against."""
-    matched = _PULL_URL.fullmatch(url)
-    if matched is None:
-        raise EvalFormatError(f"pr_url is not a GitHub pull request URL: {url}")
-    return int(matched.group("pr"))
-
-
-def repo_name(url: str) -> str:
-    """The ``owner/name`` in an AACR ``pr_url``."""
-    matched = _PULL_URL.fullmatch(url)
-    if matched is None:
-        raise EvalFormatError(f"pr_url is not a GitHub pull request URL: {url}")
-    return f"{matched.group('owner')}/{matched.group('name')}"

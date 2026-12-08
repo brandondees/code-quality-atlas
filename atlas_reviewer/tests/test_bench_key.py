@@ -12,7 +12,6 @@ import pytest
 from atlas_reviewer import aacr, bench_key
 from atlas_reviewer.aacr import FIXTURE_DIR
 from atlas_reviewer.eval_harness import EvalFormatError
-from atlas_reviewer.parity_key import Span
 
 _ROW = {
     "project_main_language": "Python",
@@ -126,16 +125,6 @@ def test_hits_counts_only_a_verified_span_inside_the_golden_span():
     assert not bench_key.hits(left, "comfy_extras/nodes_string.py", 5, 5)
 
 
-def test_key_findings_carry_right_side_spans_only():
-    rows = bench_key.load_rows(FIXTURE_DIR, aacr.parse_row)
-    findings = bench_key.key_findings(rows)
-    assert all(finding.spans[0].path != "pull_request.body" for finding in findings)
-    assert len(findings) < len(rows)
-    span = findings[0].spans[0]
-    assert isinstance(span, Span)
-    assert span.line_start is not None and span.line_end is not None
-
-
 def test_fixture_slice_parses_whole_and_carries_both_labels():
     rows = bench_key.load_rows(FIXTURE_DIR, aacr.parse_row)
     labels = {row.label for row in rows}
@@ -149,7 +138,9 @@ def test_before_first_remark_is_the_earliest_review_instant():
     review_comments = [{"created_at": "2026-11-01T11:30:00+00:00"}]
     issue_comments = [{"created_at": "2026-10-30T09:00:00Z"}]
     cutoff = bench_key.before_first_remark(reviews, review_comments, issue_comments)
-    assert cutoff == "2026-10-30T09:00:00Z"
+    # The conversation comment does not set the cutoff: one posted before
+    # the first review remark cannot quote it.
+    assert cutoff == "2026-11-01T11:30:00Z"
 
 
 def test_before_first_remark_normalizes_offsets_before_comparing():
@@ -163,3 +154,9 @@ def test_before_first_remark_normalizes_offsets_before_comparing():
 def test_before_first_remark_returns_none_when_nothing_is_dated():
     assert bench_key.before_first_remark([{}], [{}], []) is None
     assert bench_key.before_first_remark([], [], []) is None
+    # A conversation comment alone sets no cutoff: it is not a review
+    # remark, and the golden comments are the review remarks.
+    assert (
+        bench_key.before_first_remark([], [], [{"created_at": "2026-01-01T00:00:00Z"}])
+        is None
+    )

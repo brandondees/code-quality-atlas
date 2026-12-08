@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from atlas_reviewer.eval_harness import EvalFormatError
-from atlas_reviewer.parity_key import KeyFinding, Span, span_contains
+from atlas_reviewer.parity_key import Span, span_contains
 from atlas_reviewer.snapshot import utc_z
 
 CORRECT = "correct"
@@ -120,41 +120,6 @@ def _read_array(path: Path) -> list[object]:
     return payload
 
 
-def group_by_pr(rows: Sequence[BenchRow]) -> dict[int, tuple[BenchRow, ...]]:
-    """The rows grouped by pull request, in load order."""
-    grouped: dict[int, list[BenchRow]] = {}
-    for row in rows:
-        grouped.setdefault(row.pr, []).append(row)
-    return {pr: tuple(items) for pr, items in grouped.items()}
-
-
-def key_findings(rows: Sequence[BenchRow]) -> tuple[KeyFinding, ...]:
-    """The scorable rows as the parity grader's own finding shape.
-
-    Only rows the span rule can grade produce a finding: a right-side row
-    with a line span. The severity is the record's neutral value -- the
-    parity gate's severity floor is about the candidate, and a benchmark
-    row carries a category, not a severity.
-    """
-    return tuple(
-        KeyFinding(
-            id=row.row_id,
-            pr=row.pr,
-            reviewed_commit=row.head_commit,
-            source=f"{row.dataset}-{row.version}",
-            severity="minor",
-            summary=row.note,
-            spans=(Span(row.path, row.line_start, row.line_end),),
-            encloses=(),
-            citations=(),
-            lenses=(),
-            needs=(),
-        )
-        for row in rows
-        if row.side == RIGHT and row.line_start is not None
-    )
-
-
 def hits(row: BenchRow, path: str, line: int | None, end_line: int | None) -> bool:
     """The span rule, applied to one row: a verified, line-numbered
     candidate counts when its span sits inside the row's span. A left-side
@@ -175,16 +140,19 @@ def before_first_remark(
     issue_comments: Sequence[Mapping[str, object]] = (),
 ) -> str | None:
     """The cutoff that keeps a benchmark snapshot free of its own answers:
-    the earliest instant any review remark was posted, in the snapshot
-    builder's timestamp shape. Passing it as the build's ``cutoff`` makes
-    the builder's own ``select_before`` drop every review, review comment
-    and later conversation remark, so the golden comments never reach the
-    reviewed model. None when the listings carry no instant at all, which
-    the caller reports rather than defaulting to an anchor-date cutoff:
-    the default cutoff is the anchor push, which is after the comments a
-    benchmark grades."""
+    the earliest instant any review remark -- a review or a review
+    comment -- was posted, in the snapshot builder's timestamp shape.
+    The conversation comments do not set the cutoff: one posted before
+    the first review comment cannot quote it, and the golden comments
+    are the review remarks. Passing the instant as the build's
+    ``cutoff`` makes the builder's own ``select_before`` drop every
+    review, review comment and later conversation remark, so the golden
+    comments never reach the reviewed model. None when the review
+    listings carry no instant at all, which the caller reports rather
+    than defaulting to an anchor-date cutoff: the default cutoff is the
+    anchor push, which is after the comments a benchmark grades."""
     earliest: str | None = None
-    for listing in (reviews, review_comments, issue_comments):
+    for listing in (reviews, review_comments):
         for remark in listing:
             for field in _REMARK_FIELDS:
                 value = remark.get(field)
