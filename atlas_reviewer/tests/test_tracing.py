@@ -2165,19 +2165,22 @@ def test_a_review_level_lens_decision_event_names_its_lens():
     """The review-level records -- the delta review's `lens decision`
     events -- run under no lens span, so the event's own `lens` field is
     what says which lens the span is about; without it, N identically
-    named spans would be indistinguishable on the trace."""
+    named spans would be indistinguishable on the trace. The reserved
+    `phase` name stays the event's own even there: a field of that name
+    cannot supply the attribute outside a lens span either."""
     trace, exporter = memory_trace(scrub)
     sink = _setup_sink(trace)
     sink.emit(
         _setup_event(
             "delta review",
             "lens decision",
-            fields={"lens": LENS, "decision": "reuse", "cites_delta": True},
+            fields={"lens": LENS, "decision": "reuse", "cites_delta": True, "phase": "spoof"},
         )
-    )
+    )  # fmt: skip
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     attrs = _attrs(span)
     assert attrs["atlas.lens"] == LENS
     assert attrs["atlas.decision"] == "reuse"
     assert attrs["atlas.cites_delta"] is True
+    assert attrs["atlas.phase"] == "delta review"
