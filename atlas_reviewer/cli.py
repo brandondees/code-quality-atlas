@@ -1734,7 +1734,10 @@ def _emit_agentic_draft(
 ) -> int:
     """The agentic draft's render and exit codes. The sessions arrive
     collected (`_cmd_agentic_review` reads each adapter once); the draft
-    orders them by lens name (round-2 review, Nit 4)."""
+    orders them by lens name (round-2 review, Nit 4). The exit follows
+    `review_exit`'s order: 4 when coverage is incomplete, whatever the
+    event; with complete coverage, 5 when the event requests changes,
+    else 0 (D55's 2026-12-09 update, issue #685)."""
     written = _emit(render_draft(review, redactor, cache=cache), args.out, out, err)
     (out if written else err).write(
         f"{_telemetry_line(run, telemetry)}"

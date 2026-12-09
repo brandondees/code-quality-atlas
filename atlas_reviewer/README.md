@@ -1631,7 +1631,9 @@ live. `--lens-script` is refused without `--dry-run`: a canned reply can
 never stand in for a live model. Nothing is read from the environment;
 the run works with an empty one, and its test runs the shipped command as
 a subprocess with exactly that. A dry run can exit 0, 4 or 5 by the same
-table as a live review; the one-shot `review --dry-run` is unchanged and
+table as a live review, in the same order: a review with both a verified
+Blocker and incomplete coverage exits 4 while its draft's event stays
+REQUEST_CHANGES (D55's 2026-12-09 update); the one-shot `review --dry-run` is unchanged and
 still always exits 4, because its offline provider reviews no file.
 
 CI runs this path through `test_dry_run_end_to_end.py`, which drives the

@@ -35,6 +35,7 @@ from atlas_reviewer.lens_loop import (
     CALL_RETRY_BACKOFF_S,
     CONTRACT_HEADING,
     DIFF_PREFIX_LABEL,
+    GROUNDING_WAIT_EXPIRED,
     HALTED_CALL,
     INSTRUCTIONS,
     PREFIX_INSTRUCTIONS,
@@ -5135,6 +5136,51 @@ def test_a_shared_grounding_failure_reaches_the_waiters():
     assert runs == [1]
     assert "The pass itself failed: the runner died" in first
     assert first == second
+
+
+def test_a_grounding_waiter_whose_wait_expires_runs_no_pass_of_its_own():
+    """Issue #874: a waiter the bounded wait expires on reads a failed
+    outcome that names the expiry -- no tool evidence, and no second pass
+    on its own runner -- while the owner's outcome stays the one the memo
+    stores. A waiter that fell back to running its own pass would record
+    a run on the waiter's bridge and render the lint hit; one that stored
+    its expiry would replace the owner's outcome in `stored()`."""
+    owner_runs: list[int] = []
+    waiter_runs: list[int] = []
+    started = threading.Event()
+    release = threading.Event()
+    share = SharedGrounding()
+
+    class SlowBridge(_grounding_bridge(owner_runs).__class__):
+        def grounding(self, commands, *, clock, budget_s=None):
+            started.set()
+            release.wait(10)
+            return super().grounding(commands, clock=clock, budget_s=budget_s)
+
+    owner_text: list[str] = []
+    owner = threading.Thread(
+        target=lambda: owner_text.append(
+            _grounding_evidence(SlowBridge(), job(), FakeClock(), share, 60)
+        ),
+        daemon=True,
+    )
+    owner.start()
+    try:
+        assert started.wait(10)
+        waited = _grounding_evidence(
+            _grounding_bridge(waiter_runs), job(), FakeClock(), share, 0.05
+        )
+    finally:
+        release.set()
+        owner.join(10)
+    assert waiter_runs == []
+    assert f"The pass itself failed: {GROUNDING_WAIT_EXPIRED}" in waited
+    assert "F401 unused" not in waited
+    assert len(owner_runs) == 1
+    assert "F401 unused" in owner_text[0]
+    stored = share.stored()
+    assert stored is not None
+    assert stored.failure == ""
 
 
 def test_the_shared_memos_selection_routes_an_orphan_familys_tail():
