@@ -1141,6 +1141,66 @@ index 1111111..2222222 100644
 READ_CLAMP = tools(("diff_file", {"path": "clamp.py"}))
 
 
+def test_the_bases_create_rides_the_gate_too(tmp_path, monkeypatch):
+    """The base's own create -- the one the whole flow depends on -- goes
+    through the same org gate as every lens's: a capacity 429 on the
+    base's create waits the schedule out under the review's deadline and
+    names the base in its event, instead of failing the prepare at the
+    first 429 and silently dropping every lens to the per-lens path
+    exactly when the org is loaded."""
+    monkeypatch.setattr(sprite_gate, "_sleep", lambda seconds: None)
+    base_name = lens_runner_name(EVENT, "fleet-base")
+    state = {"base_refused": False}
+
+    class BaseBusy(OrgSprites):
+        def create(self, name):
+            if name.startswith(base_name) and not state["base_refused"]:
+                state["base_refused"] = True
+                self._record("create", name)
+                raise RateLimitedError(
+                    "Sprites HTTP 429 for POST /v1/sprites",
+                    error_code=CONCURRENT_LIMIT_CODE,
+                )
+            return super().create(name)
+
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            from atlas_reviewer.ports import BoundaryError
+
+            raise BoundaryError("the test ends at the checkpoint")
+
+    from atlas_reviewer.fleet import ReviewFleet
+
+    clock = FakeClock()
+    telemetry = Telemetry(clock, None)
+    sprite_gate._limiters[OrgSprites.org_key] = SpriteSlotLimiter(10)
+    fleet = ReviewFleet(BaseBusy(), MemoryLedger(), clock=clock, base_name=base_name)
+    try:
+        _result, _ = _lenses(
+            tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+            diff=SWEEP_DIFF,
+            the_trees=SourceTrees(
+                source_tarball(SWEEP_BASE_FILES, TOP),
+                source_tarball(SWEEP_HEAD_FILES, TOP),
+                OLD,
+                HEAD,
+            ),
+            library=StubLibrary({LENS: BODY}), sprites=BaseBusy(), fleet=fleet,
+            telemetry=telemetry,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    waits = [
+        event
+        for event in telemetry.events
+        if event.phase == "create"
+        and event.step == "sprites 429 wait"
+        and str(event.fields.get("runner", "")).startswith(base_name)
+    ]
+    assert len(waits) == 1, [
+        (event.phase, event.step, dict(event.fields)) for event in telemetry.events
+    ]
+
+
 def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monkeypatch):
     """The background sweep's runner shares the gated api and takes no
     slot: its create waits the org's 429 out through the gate -- the
