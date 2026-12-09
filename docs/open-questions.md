@@ -531,7 +531,12 @@ own `### Q<N>` section further down with full context.)*
   stops (see D1093). Update (2026-12-08, D1100): an input-cap stop now
   keeps the lens's findings through one finalize turn, offline. Still
   open: any live measurement, dollars included, and whether findings
-  on such a file hold up.
+  on such a file hold up. Update (2026-12-09, third live run):
+  masking (D1085) ran live for the first time and three lenses read
+  the whole 2 MB diff over continuation rounds (D1130); the review
+  cost $10.28 against $2.20 and ended on the review wall clock.
+  Deferral (D1091), the open-file mask (D1092) and the finalize turn
+  (D1100) are still not seen live.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -849,6 +854,95 @@ to the existing four. See [D1130](decisions/d1130.md). Not
 measured live: whether a model that stopped after one page reads
 further when told where to resume is the next run's question. #1093
 stays open for it.
+
+**Third live run (2026-12-09), the same diff on a deploy with D1130,
+read from the exported trace.** The owner's `/atlas review` at head
+`fff4f08a` queued at 02:54:49 UTC and the review was posted at
+03:55:27. The post: `REVIEW INCOMPLETE`, 254 model calls,
+$10.276281725 settled, 8 of 9 changed files not read in full, and a
+limit stop on `review_wall_s` (configured 3600, 3314.7 s elapsed when
+another 300 s turn would not fit). Run 2 was 146 calls, $2.200 and
+about 28 minutes. Findings sit at the same eight sites, one in each
+generated file, that run 2's post reported, so all 8 planted defects
+are reported again (61 finding lines against 37).
+
+The figures below are from the trace (3,307 spans; 253 model calls,
+686 tool calls), counted by the method that reproduces run 2's
+published figures from run 2's trace. The trace holds 253 calls and
+$10.179, so one call of about $0.098 has no span, and no model call
+outside a lens run has one (run 2's trace had a $0.014 synthesis
+call). The `lens summary` lines were not read: the service's stderr
+line for them carries only `attempts`, so the Fly log shows 42 lines
+with no record in them, and the full lines are in `service.jsonl` on
+the volume. So the limit, nudge and `page_masks` fields of D1105 are
+not in this write-up; what is said about masking comes from the
+`atlas.page_mask` attribute on model-call spans.
+
+- *Continuation rounds now read on at later offsets.* Of 510
+  `diff_file` calls, 111 asked for offset 0 (run 2: 113 of 120). In
+  the continuation rounds it was 44 of 372 (run 2: 44 of 45). Of the
+  26 first-page calls in the first continuation round, 18 came from
+  two lenses with nothing to resume: `hunting-silent-failures`, whose
+  first-round run never started, and
+  `reviewing-concurrency-and-async`, which opened no diff page in the
+  first round.
+- *The first round also read further.* 71 of its 138 `diff_file`
+  calls were past offset 0, against 6 of 75 in run 2. D1130 changed
+  the unread-files nudge to give an offset per file; that the nudge
+  is the cause is not shown by one run each.
+- *Coverage.* The page results put the diff at 2,080,275 bytes in 65
+  pages of 32 KiB. Every page was read by at least one lens (run 2:
+  16 pages). Three lenses read all 65 pages across their runs and
+  ended `clean` on coverage: `reviewing-migration-and-data-safety`
+  and `sweeping-for-security` in the second continuation round,
+  `checking-restraint` in the third. Three more reached 57 to 62
+  pages; the other five 7 to 34. The post still says 8 of 9 files
+  were not read in full.
+- *How many rounds ran.* Three of the four allowed. The first round
+  ran 10 lenses; the eleventh, `hunting-silent-failures`, was not
+  started because Sprites answered the create with HTTP 429 seven
+  times on each of two runner names. Continuation rounds one and two
+  each started 11 runs. The third started 9, of which 4 made model
+  calls before the wall clock ended the review, 3 are recorded
+  not run, and 2 are recorded `partial` with no model call and no
+  child span. One entry in the second continuation round is the
+  same. The three are `reviewing-api-contract-safety` twice and
+  `reviewing-module-design` once; why is not known from the trace.
+- *What each round cost.* First round $2.506 over 69 calls (run 2:
+  $1.196 over 76). First continuation $2.548 over 69 (run 2: $0.987
+  over 68). Second continuation $4.151 over 90. Third, cut short,
+  $0.974 over 25. Of 47.2 million prompt tokens, 34.8 million were
+  cache reads and 12.4 million cache writes (run 2: 16.1, 12.6 and
+  3.5 million). The dearest single run was
+  `tracing-correctness-and-invariants` in the second continuation
+  round: 18 calls, 42 diff pages, $1.287.
+- *Masking ran live (D1085).* Seven model calls in six lens runs
+  were sent with read pages masked, 5 to 33 pages and 144 KB to 1.08
+  MB each. The first was in the first round (`sweeping-for-security`,
+  33 pages). Each followed a prompt of 510,000 to 649,000 tokens, and
+  five of the seven went out at 128,000 to 229,000 tokens. Seventeen
+  calls were sent above 436,000 tokens, the largest 648,976; D1085
+  masks only pages of a file whose chain is complete, which fits
+  masks arriving late in a run. `checking-restraint` finished `clean`
+  in a run with 28 pages masked. The only limit any lens span names
+  is the review wall clock (three runs). The trace has no attribute naming deferral (D1091), the
+  open-file mask (D1092) or the finalize turn (D1100), so the run
+  says nothing about them.
+
+What this changes. D1130's question is answered on this fixture: a
+lens told where to resume does read on, and three lenses finished a
+diff none finished before. The cost is the new limit. Reading the
+whole diff once per lens, with each page resent until it is masked,
+took the review from $2.20 to $10.28 and to the one-hour wall clock
+with eight lenses still short of the end, and it added no planted
+defect to the eight run 2 already reported (one run each; a
+generated fixture with greppable seeds). That is evidence for item
+(2) of run 2's list, the per-file fan-out case filed under Q25, and
+it is not a measure of masking's saving, since no run here had
+masking off. Not decided: whether the continuation rounds should be
+bounded by dollars or pages, and whether the `lens summary` line
+should carry its record on stderr so the Fly log is enough. #1093
+stays open and Q25 stays open.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 
