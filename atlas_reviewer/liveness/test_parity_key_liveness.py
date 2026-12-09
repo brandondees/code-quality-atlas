@@ -96,7 +96,12 @@ def _isolate_pytest_config(worktree: Path) -> None:
     live repo carried any pytest section, and an anchor commit that tracks
     its own `pytest.ini` keeps governing its own run. The file is
     untracked, so the mutant spec's `git checkout` of its target file and
-    the teardown's forced worktree removal are untouched by it."""
+    the teardown's forced worktree removal are untouched by it. Named
+    assumption: `pytest.ini` outranks a same-directory `tox.ini` or
+    `setup.cfg`, so the sentinel also shadows those — no commit in this
+    repo's history carries any pytest ini (verified at authoring time), and
+    an anchor that grows one through `pytest.ini` keeps its own config
+    through the exists() guard above."""
     ini = worktree / "pytest.ini"
     if not ini.exists():
         ini.write_text("", encoding="utf-8")

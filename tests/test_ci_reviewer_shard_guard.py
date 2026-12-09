@@ -112,6 +112,12 @@ def _suite_invocations() -> list[str]:
             if _INVOCATION.match(line.strip()):
                 invocations.append(line.strip())
     assert invocations, "the reviewer-tests job carries no suite invocation"
+    assert len(invocations) == 2, (
+        f"the reviewer-tests job carries {len(invocations)} suite "
+        "invocations, expected 2 (the pull-request arm and the full-suite "
+        "arm) -- a re-spelled invocation dropped out of every guard's walk "
+        "below; update this count with the invocations together"
+    )
     return invocations
 
 
