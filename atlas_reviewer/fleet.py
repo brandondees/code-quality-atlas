@@ -117,7 +117,21 @@ class ReviewFleet:
                     toolchain_root=toolchain_root,
                     history_bundle=history_bundle, history_base=history_base,
                     deadline_s=deadline_s, pytest_candidates=pytest_candidates,
+                    telemetry=self.telemetry,
                 )  # fmt: skip
+                if (
+                    self._prepared.status is not RunnerStatus.COMPLETED
+                    and self.telemetry is not None
+                ):
+                    self.telemetry.record(
+                        "fleet", "prepare did not complete",
+                        {
+                            "base": self.base_name,
+                            "status": self._prepared.status.value,
+                            "note": self._prepared.note,
+                        },
+                        status=ERROR,
+                    )  # fmt: skip
             except Exception as exc:  # noqa: BLE001 - any failed prepare is the fallback's trigger
                 if self.telemetry is not None:
                     self.telemetry.record(
@@ -176,6 +190,7 @@ class ReviewFleet:
         history_base: str,
         deadline_s: float,
         pytest_candidates: tuple[str, ...],
+        telemetry: Telemetry | None = None,
     ) -> PreparedSprite:
         def body(run) -> str:
             staged = stage(
@@ -212,6 +227,7 @@ class ReviewFleet:
             toolchain=toolchain,
             toolchain_root=toolchain_root,
             unique_names=True,
+            telemetry=telemetry,
         )
 
 

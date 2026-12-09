@@ -5453,10 +5453,61 @@ def test_an_ambiguous_fork_failure_keeps_the_ledger_entry(tmp_path):
     assert [c for c in api.calls if c[0] == "delete"] == []
 
 
+def test_a_refused_lease_hands_the_runner_to_the_task_hold():
+    """A lease the API refuses outright -- a 4xx, final, never retried --
+    is recorded and reported: the run continues, and the report the
+    coordinator reads carries the lease-lost verdict, so the
+    controller-held task hold takes over for this runner instead of the
+    fork running with no wakefulness mechanism at all."""
+    from atlas_reviewer.runner import LEASE_LOST
+
+    class LeaseRefused(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            self._record("keep_awake", name, str(duration_ms))
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = LeaseRefused(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert LEASE_LOST.get() is True
+
+
+def test_a_transient_lease_loss_is_retried_and_the_lease_lands(monkeypatch):
+    """The lease rides the verdict schedule like every control-plane
+    call: a 5xx on the first keep-awake is retried, the second lands,
+    and no lease-lost verdict is reported -- the fork keeps its own
+    wakefulness mechanism."""
+    from atlas_reviewer.runner import LEASE_LOST
+
+    attempts: list[str] = []
+
+    class LeaseTransient(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            if len(attempts) == 1:
+                raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
+            return FakeSprites.keep_awake(self, name, duration_ms)
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = LeaseTransient(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+    assert LEASE_LOST.get() is False
+
+
 def test_a_failed_keep_awake_lease_does_not_fail_the_fork():
-    """The lease is latency insurance, not correctness: a lease the API
-    refuses is recorded and the run continues, because the fork's own
-    execs keep it awake too."""
+    """A lease the API refuses is recorded and the run continues -- and
+    the lease-lost verdict rides with the run, so the coordinator keeps
+    the controller-held task hold for this runner."""
 
     class LeaseFails(FakeSprites):
         def keep_awake(self, name, duration_ms):

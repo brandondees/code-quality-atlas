@@ -256,6 +256,7 @@ from atlas_reviewer.rounds import (
 )
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
+    LEASE_LOST,
     TOOLCHAIN_ROOT,
     CreateRefusedError,
     SetupSpec,
@@ -2486,7 +2487,7 @@ def _review_one(
         digest = name.rsplit("-", 1)[-1]
         hold = (
             lens_hold(bridge.session, digest, task_socket)
-            if hold_now[0]
+            if hold_now[0] or LEASE_LOST.get()
             else nullcontext()
         )
         with hold:

@@ -98,6 +98,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
@@ -218,6 +219,11 @@ def toolchain_archive_path(runner_name: str) -> str:
 
 
 EXIT_MARKER = "__ATLAS_EXIT__="
+# Whether this run's keep-awake lease could not be had: the coordinator
+# reads it so the forked runner that lost its lease keeps the
+# controller-held task hold instead of running with no wakefulness
+# mechanism at all (round-8 review of #1071).
+LEASE_LOST: ContextVar[bool] = ContextVar("atlas-lease-lost", default=False)
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
 PROBE_TAG = "atlas-probe"
@@ -2375,6 +2381,7 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
     failure is the fork's own answer: the run fails closed, and the
     review's bounded fallback owns the recovery."""
     api, t = run.api, run.telemetry
+    LEASE_LOST.set(False)
     run.deadline.check("fork")
     try:
         _fork_with_backoff(run, base_name, checkpoint_id)
@@ -2412,18 +2419,25 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
     try:
         t.span(
             "keep-awake", "lease the run",
-            lambda: api.keep_awake(run.name, lease),
+            lambda: _control_retries(
+                run, "keep-awake", "lease",
+                lambda: api.keep_awake(run.name, lease),
+            ),
             {"duration_ms": lease},
         )  # fmt: skip
     except BoundaryError as exc:
-        # The lease is latency insurance, not correctness: the fork's own
-        # execs keep it awake too, so a refused lease is recorded and the
-        # run continues, the way the runner's other diagnostics do.
+        # The lease is the fork's wakefulness mechanism: a refused or lost
+        # one is retried on the verdict schedule, and one that still fails
+        # is recorded and reported -- the coordinator reads the report and
+        # keeps the controller-held task hold for this runner, so a fork
+        # never runs with no wakefulness mechanism at all (round-8 review
+        # of #1071).
         t.record(
-            "keep-awake", "lease failed; the run continues on its own execs",
+            "keep-awake", "lease failed; the controller's task hold takes over",
             {"duration_ms": lease},
             status=ERROR, error=str(exc),
         )  # fmt: skip
+        LEASE_LOST.set(True)
 
 
 def _lease_ms(run: _Run) -> int:

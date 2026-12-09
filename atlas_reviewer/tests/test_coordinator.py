@@ -3448,6 +3448,7 @@ def _lenses(
             **kw,
         )
     finally:
+        _lenses.hold_order = list(tasks.order)
         tasks.close()
         assert tasks.tasks == {}, tasks.order
     return result, sprites
@@ -4327,6 +4328,47 @@ def test_a_review_whose_lenses_are_all_reused_prepares_no_base(tmp_path):
     assert creates == [], api.calls[:4]
     forks = [c for c in api.calls if c[0] == "fork"]
     assert forks == [], forks
+
+
+def test_a_forked_runner_whose_lease_fails_still_runs_held(tmp_path):
+    """The lease is the fork's wakefulness mechanism, and the controller's
+    task hold is its fallback: a fork whose keep-awake lease the API
+    refuses runs anyway -- the run continues -- and the coordinator's
+    hold wraps that runner's session, so the Sprite has a wakefulness
+    mechanism either way instead of pausing under a quiet exec."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.local_runner import LocalSprites
+    from atlas_reviewer.ports import RefusedError
+
+    base_name = _sprite_name("fleet-base")
+
+    class LeaseRefused(LocalSprites):
+        def keep_awake(self, name, duration_ms):
+            # The base's own lease lands; only the forks' leases are
+            # refused -- the finding is about a forked lens whose lease
+            # could not be had, not about a prepare that fails.
+            if not name.startswith(base_name):
+                self._record("keep_awake", name, str(duration_ms))
+                raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+            return LocalSprites.keep_awake(self, name, duration_ms)
+
+    api = LeaseRefused()
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    try:
+        result, _ = _lenses(
+            tmp_path, PLAN, ScriptedLensModel([READ_ALL, _acknowledge]),
+            models=[ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN],
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    # The hold was taken for the forked runners: the tasks server saw the
+    # hold's own POST and DELETE around each lens's work.
+    assert _lenses.hold_order, _lenses.hold_order
+    assert _lenses.hold_order[0] == "POST"
+    assert _lenses.hold_order[-1] == "DELETE"
 
 
 def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
