@@ -561,8 +561,14 @@ PR, and SHA>`. The same name is the `runner` field on the `runner named`
 line in `/data/service.jsonl`, which the ssh tail earlier in this runbook
 shows while the Machine is up. A name that is still running can also be
 read in the Sprites console by the `cqa-rev-` prefix. Sweep each leftover
-with `--runner` and that name, from a machine that holds
-`ATLAS_SPRITES_TOKEN`. The run directory is removed when the job ends, so
+with `--runner` and that name, from a machine that holds the token of
+the organization the review ran on: `ATLAS_SPRITES_TOKEN` for the
+default backend, or `ATLAS_SPRITES_BACKEND=sprites2` and
+`ATLAS_SPRITES2_TOKEN` for a beta review -- a sweep talks to one
+organization, and its 404 clears a ledger record only for runners that
+backend could have created, so sweeping a beta leftover against the
+default organization reports verified absent while the beta Sprite is
+still billable. The run directory is removed when the job ends, so
 this teardown does not copy an event file and does not use `--event`. The
 sweep prints `verified absent` for each name. `NOT verified` means that
 Sprite is still billable. Run that name again. Destroy the app only after
