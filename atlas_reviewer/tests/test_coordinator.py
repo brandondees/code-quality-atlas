@@ -5258,6 +5258,68 @@ def test_a_sibling_lens_failure_still_deletes_every_runner(tmp_path):
     assert set(created) <= set(deleted)
 
 
+def test_a_lens_that_settles_after_a_fatal_error_is_still_collected(tmp_path):
+    """One lens raises and the other settles after it (#668). At a pool
+    of one the second lens cannot start until the first one's future is
+    done; the halted spend then settles it as not run. Its progress
+    record is written before the first lens's exception is raised.
+    Kills raising at the first exception, which leaves the review with
+    no lens-settled record at all."""
+    from atlas_reviewer.head_change import (
+        FIELD_LENS,
+        FIELD_LENSES_TOTAL,
+        LENS_SETTLED_STEP,
+        PROGRESS_PHASE,
+    )
+    from atlas_reviewer.telemetry import Telemetry
+
+    def broken(request):
+        raise RuntimeError("an unexpected bug in the lens")
+
+    telemetry = Telemetry(FakeClock())
+    with pytest.raises(RuntimeError, match="unexpected bug"):
+        _lenses(
+            tmp_path,
+            [LENS, OTHER],
+            ScriptedLensModel([broken]),
+            telemetry=telemetry,
+        )
+    settled = [
+        event
+        for event in telemetry.events
+        if event.phase == PROGRESS_PHASE and event.step == LENS_SETTLED_STEP
+    ]
+    assert [event.fields[FIELD_LENS] for event in settled] == [OTHER]
+    assert settled[0].fields[FIELD_LENSES_TOTAL] == 2
+
+
+def test_a_second_lens_error_is_named_on_the_one_that_is_raised(tmp_path):
+    """Two lenses raise in one pool (#668): the barrier holds each
+    model call until both lenses are in theirs, so neither is stopped
+    by the other's halt first. One exception is raised and the other's
+    type name is a note on it. Kills dropping the later exception, and
+    raising at the first one, which leaves no note."""
+
+    class OtherBug(Exception):
+        pass
+
+    both = threading.Barrier(2, timeout=5)
+
+    def broken(request):
+        both.wait()
+        raise RuntimeError("an unexpected bug in the lens")
+
+    def also_broken(request):
+        both.wait()
+        raise OtherBug("a second unexpected bug")
+
+    models = [ScriptedLensModel([broken]), ScriptedLensModel([also_broken])]
+    with pytest.raises((RuntimeError, OtherBug)) as caught:
+        _lenses(tmp_path, [LENS, OTHER], models[0], pool=2, models=models)
+    other = OtherBug if isinstance(caught.value, RuntimeError) else RuntimeError
+    assert caught.value.__notes__ == [f"1 more lens future(s) raised: {other.__name__}"]
+
+
 def _clean_pair():
     return [
         ScriptedLensModel([READ_ALL, _acknowledge]),
@@ -8934,3 +8996,25 @@ def test_only_an_accepted_replys_entry_hands_on_its_offsets():
     none = SimpleNamespace(lens=LENS, outcome=None)
     assert _resume_by_lens([cut, wrong, none]) == {}
     assert _resume_by_lens([accepted, cut, further, wrong]) == {LENS: {"calc.py": 160}}
+
+
+def test_a_fatal_exit_names_the_lens_errors_held_before_it(monkeypatch):
+    """``_each_settled`` holds an Exception back until every future has
+    completed, but raises a BaseException that is not an Exception at
+    once. One that dropped the held errors there would raise the
+    KeyboardInterrupt with no note, and the earlier lens error would be
+    lost unseen (#668). The order the futures are yielded in is fixed
+    here, since ``as_completed`` gives no order for futures that are
+    already done."""
+    from concurrent.futures import Future
+
+    from atlas_reviewer import coordinator
+
+    failed: Future = Future()
+    failed.set_exception(ValueError("lens"))
+    stopped: Future = Future()
+    stopped.set_exception(KeyboardInterrupt())
+    monkeypatch.setattr(coordinator, "as_completed", iter)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        list(coordinator._each_settled([failed, stopped]))
+    assert caught.value.__notes__ == ["1 lens future(s) raised before it: ValueError"]

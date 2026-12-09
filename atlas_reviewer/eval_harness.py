@@ -47,10 +47,16 @@ _SEVERITIES = frozenset({"blocker", "major", "minor", "nit"})
 _ROUND = re.compile(r"^## Round\s+(\d+)\s+[—–-]\s+(.*)\s*$", re.MULTILINE)
 _MARKER = re.compile(r"<!--\s*atlas-review round:(\d+)\b")
 _HEADING = re.compile(r"^\*\*(Blocker|Major|Minor|Nit)\s*·\s*([^*\n]+?)\*\*\s*(.*)$")
-_NONE = re.compile(
-    r"no new findings|nothing new at or above|no findings\b|without findings"
-    r"|zero findings|\b0 findings\b",
-    re.IGNORECASE,
+# A round title is read in parts: an em or en dash, a spaced hyphen, a
+# semicolon or a colon ends one part and starts the next.
+# The pattern takes no whitespace itself (the caller strips each part),
+# so a long run of spaces is not rescanned from every position.
+_TITLE_PART = re.compile(r"[—–;:]|(?<=\s)-(?=\s)")
+# A part says there are none when it is a none phrase and nothing more,
+# or a none phrase and its floor (``at or above ...``).
+_NONE_PART = re.compile(
+    r"(?i)(?:(?:no new findings|no findings|without findings|zero findings"
+    r"|0 findings)(?:\s+at\s+or\s+above\b.*)?|nothing new at or above\b.*)"
 )
 # A sentence opens with the canonical lead. A sentence that only
 # contains the phrase does not.
@@ -437,17 +443,36 @@ def _opens_canonical(sentence: str) -> bool:
     return _CANONICAL_LEAD.match(sentence) is not None
 
 
+def _title_says_none(title: str) -> bool:
+    return any(
+        _NONE_PART.fullmatch(part.strip().rstrip(".!"))
+        for part in _TITLE_PART.split(title)
+    )
+
+
 def findings_expected(title: str, body: str = "") -> bool:
     """Zero parsed findings is a gap unless this round says there are none.
 
-    The none-assertion is the title, or a sentence in the first
-    paragraph after the round heading that opens with the canonical
-    lead: ``No findings at or above``, ``No new findings at or above``,
-    or ``Nothing new at or above``, optionally bold. HTML comments are
-    not part of that paragraph. A later paragraph does not clear the
-    gap, and neither does a sentence that only contains the phrase.
+    The none-assertion is a part of the title that is a none phrase
+    (``no findings``, ``no new findings``, ``nothing new at or above``,
+    ``without findings``, ``zero findings`` or ``0 findings``, in any
+    letter case) with nothing after it but an ``at or above ...`` floor
+    and a closing full stop or exclamation mark, or a sentence in the first paragraph after
+    the round heading that opens with the canonical lead: ``No
+    findings at or above``, ``No new findings at or above``, or
+    ``Nothing new at or above``, optionally bold. The title's parts are
+    the text between dashes, spaced hyphens, semicolons and colons, so
+    ``APPROVE — no findings`` clears the gap. A part that only
+    contains a none phrase, such as ``3 findings, last round had no
+    findings`` or ``notes: no findings rule discussion``, does not
+    (issue #671); a comma or a parenthesis does not end a part, so
+    ``APPROVE, no findings`` does not clear it either. The other parts
+    are not read: ``3 findings — no findings at or above Major`` still
+    clears the gap. HTML comments are
+    not part of the first paragraph. A later paragraph does not clear
+    the gap, and neither does a sentence that only contains the phrase.
     """
-    if _NONE.search(title) is not None:
+    if _title_says_none(title):
         return False
     return not any(
         _opens_canonical(sentence) for sentence in _sentences(_first_paragraph(body))

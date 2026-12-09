@@ -42,6 +42,7 @@ import atexit
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -279,7 +280,16 @@ class ReviewTrace:
         if processor is not None and batch is None:
             raise RuntimeError("span processor has no bounded flush")
         if batch is not None:
-            _bounded(lambda: batch.shutdown(timeout_millis=_FLUSH_MS))
+            # The shutdown's own wait for its export worker is also
+            # ``_FLUSH_MS``, so it can return just inside the outer wait
+            # with the worker still exporting: a live worker is read as
+            # the same failure as a shutdown that outlasts the wait.
+            failure = _flush_failure(lambda: batch.shutdown(timeout_millis=_FLUSH_MS))
+            worker = getattr(batch, "_worker_thread", None)
+            if not failure and worker is not None and worker.is_alive():
+                failure = f"did not finish in {_FLUSH_MS / 1000:g} s"
+            if failure:
+                _warn_flush(failure)
         if provider is not None:
             provider.shutdown()
 
@@ -290,10 +300,22 @@ class ReviewTrace:
         wait is bounded here: the flush runs on its own thread and this
         call joins it for ``_FLUSH_MS``. An export still in flight against
         a slow collector keeps running in the background instead of
-        blocking the review's exit."""
+        blocking the review's exit.
+
+        A flush that returns ``False``, raises, or is still running when
+        the wait ends writes one line to stderr (issue #670). Nothing is
+        written when it returns anything else, and nothing is returned
+        to the caller either way. On SDK 1.45.2 the batch processor
+        returns ``False`` only when it is already shut down, and logs an
+        exporter's exception itself and returns ``True``, so this line
+        does not report a batch the collector refused. ``shutdown``
+        writes the same line when its last export raises or is still
+        running when the wait ends."""
         processor = self._processor
         if processor is not None and hasattr(processor, "force_flush"):
-            _bounded(processor.force_flush)
+            failure = _flush_failure(processor.force_flush)
+            if failure:
+                _warn_flush(failure)
 
     def with_scrub(self, scrub: Scrub, *, bodies: bool | None = None) -> ReviewTrace:
         """A view with this scrubber. It does not own the provider, so
@@ -851,6 +873,46 @@ def _bounded(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> No
     thread.join(timeout_s)
 
 
+def _flush_failure(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> str:
+    """Run a forced flush like ``_bounded`` and say how it failed, or "".
+
+    The answer is one of three fixed phrases plus, for a raise, the
+    exception's type name. The exception's message is not read: it can
+    quote a collector URL or header. The raise is caught on the flush
+    thread, so the interpreter's thread hook does not print its
+    traceback. A flush still running when the wait ends is reported as
+    timed out and left to finish on its daemon thread."""
+    outcome: list[str] = []
+
+    def run() -> None:
+        try:
+            result = call()
+        except BaseException as exc:  # noqa: BLE001 -- reported by type name; a daemon thread has no caller to re-raise to
+            outcome.append(f"raised {type(exc).__name__}")
+            return
+        outcome.append("returned False" if result is False else "")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if not outcome:
+        return f"did not finish in {timeout_s:g} s"
+    return outcome[0]
+
+
+def _warn_flush(failure: str) -> None:
+    """Write the one stderr line for a failed flush. Never raises.
+
+    The callers run under ``shutdown_shared``, which has no telemetry sink, so
+    stderr is the place. A missing, closed or broken stderr drops the
+    line: a failed write must not turn a clean exit into an error."""
+    try:
+        sys.stderr.write(f"atlas_reviewer: trace flush {failure}\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 -- any failed write drops the line (see above)
+        return
+
+
 def _openinference_provider(name: str) -> str | None:
     """A known OpenRouter slug, including a regional ``provider/region``."""
     key = name.strip().lower()
@@ -1054,7 +1116,11 @@ def shutdown_shared() -> None:
     So is each provider an endpoint change retired while a review held
     it: that review may still write to it, so it is flushed too, stays
     retired, and is shut down by ``release_shared``. Each flush waits up
-    to ``_FLUSH_MS``, one after another.
+    to ``_FLUSH_MS``, one after another, and one that returns ``False``,
+    raises or outlasts its wait writes one line to stderr
+    (``ReviewTrace.flush``). The real shutdown below writes the same
+    line when it raises, outlasts its wait, or returns with its export
+    worker still running; the export itself is still abandoned.
     A real shutdown clears the provider so the next caller builds a new
     one. ``TracerProvider(shutdown_on_exit=False)`` does not do this, so
     a process that exits inside the batch delay would drop the review span.

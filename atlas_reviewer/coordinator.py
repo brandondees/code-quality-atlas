@@ -77,8 +77,8 @@ import re
 import secrets
 import tarfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
@@ -1803,8 +1803,7 @@ def _review_lenses(
         # the draft's ordering, mint ids and clean-run supersession are
         # exactly what they were.
         completed: dict[int, _LensRun] = {}
-        for future in as_completed(futures):
-            ran = future.result()
+        for ran in _each_settled(futures):
             completed[ran.result.index] = ran
             runs = [completed[index] for index in sorted(completed)]
             _record_progress(
@@ -2305,6 +2304,39 @@ class _LensRun:
     """This lens's earlier runners' reports, when the lens was
     re-provisioned: every runner's report is kept, so an unverified
     delete of any of them is named in the draft."""
+
+
+def _each_settled(futures: Sequence[Future[_LensRun]]) -> Iterator[_LensRun]:
+    """Each lens future's run, as the futures complete, and then the
+    first unexpected exception (#668).
+
+    Every future is collected before an exception is raised: raising at
+    the first one left the lenses that settled after it with no progress
+    record, and dropped any later exception unseen. The exception
+    raised is still the first one ``as_completed`` yields (completion
+    order for the futures still running when collection starts), once
+    every future has completed, with the type names of the later ones
+    as a note on it. A BaseException that is not an Exception is not
+    held back: it is raised when its future completes, and it carries
+    the type names of any exceptions held before it as a note."""
+    raised: list[Exception] = []
+    for future in as_completed(futures):
+        exc = future.exception()
+        if exc is None:
+            yield future.result()
+        elif isinstance(exc, Exception):
+            raised.append(exc)
+        else:
+            if raised:
+                kinds = ", ".join(type(held).__name__ for held in raised)
+                exc.add_note(f"{len(raised)} lens future(s) raised before it: {kinds}")
+            raise exc
+    if raised:
+        first, later = raised[0], raised[1:]
+        if later:
+            kinds = ", ".join(type(exc).__name__ for exc in later)
+            first.add_note(f"{len(later)} more lens future(s) raised: {kinds}")
+        raise first
 
 
 def _record_progress(

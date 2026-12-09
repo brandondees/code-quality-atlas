@@ -758,11 +758,12 @@ def stage_copy_steps(
     not by the `HEAD` symref the staging repository leaves at its unborn
     default branch. The scratch root and the index file live under
     `slot`-suffixed names (`/scratch<slot>`, `index-stage<slot>`): two
-    copies built at once -- a retry started while the attempt it retries
-    still runs in the guest -- must not share paths, or one attempt's
+    copies built at once -- a sweep chunk exec started while an earlier
+    one still runs in the guest -- must not share paths, or one exec's
     staging can race the other's and a half-written copy reads as a
-    verdict. The default slot is the one shared shape every single-exec
-    caller has always used."""
+    verdict. The bridge's sweep passes a slot of its own for every exec
+    (issue #1001). The default slot is the one shared shape every
+    single-exec caller has always used."""
     g = _git_cmd(git, root)
     scratch_root = f"{root}/{SCRATCH_DIR}{slot}"
     index = f"GIT_INDEX_FILE={quote(root)}/index-stage{slot}"

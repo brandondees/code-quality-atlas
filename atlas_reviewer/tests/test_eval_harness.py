@@ -512,6 +512,59 @@ def test_zero_findings_are_a_gap_unless_the_round_says_there_are_none():
     )
 
 
+def test_a_title_clears_the_gap_only_when_a_part_of_it_is_a_none_phrase():
+    """A none phrase inside a title part is not the title's own statement.
+
+    ``findings_expected`` that searched the whole title for the phrase
+    (issue #671) would return False for every title in the second loop,
+    and a round whose findings the parser missed would not be a parse
+    gap. A title split that did not break at a dash, semicolon or colon
+    would return True for the titles in the first loop that open with
+    a verdict.
+    A part read by its opening words alone would return False for
+    ``notes: no findings rule discussion``.
+    """
+    from atlas_reviewer.eval_harness import reference_row
+
+    for title in (
+        "no new findings at or above this round's floor",
+        "No findings",
+        "APPROVE — no findings",
+        "APPROVE – nothing new at or above Minor",
+        "APPROVE - zero findings",
+        "APPROVE: 0 findings",
+        "APPROVE (own-PR, posted as comment); without findings",
+        "APPROVE — No new findings at or above Minor.",
+        "3 findings — no findings at or above Major",
+    ):
+        assert findings_expected(title, "unrelated body") is False, title
+    for title in (
+        "3 findings, last round had no findings",
+        "Major findings after a round with no new findings",
+        "notes on the no findings rule",
+        "10 findings",
+        "follow-up to the zero findings round",
+        "re-review of a branch merged without findings",
+        "at-or-above - style no-findings check",
+        "notes: no findings rule discussion",
+        "APPROVE — no findings in the tests, two in the service",
+        "APPROVE, no findings",
+        "APPROVE (no findings)",
+        "REQUEST_CHANGES-no findings",
+    ):
+        assert findings_expected(title, "unrelated body") is True, title
+    incidental = reference_row(
+        {"number": 1, "head": {"sha": "abc"}, "base": {"repo": {"full_name": "o/r"}}},
+        {
+            "state": "COMMENTED",
+            "commit_id": "abc",
+            "body": "## Round 2 — 3 findings, last round had no findings\n",
+        },
+        [],
+    )
+    assert incidental is not None and incidental["metadata"]["parse_gap"] is True
+
+
 def test_a_bold_lead_closed_with_stars_splits_before_the_next_sentence():
     from atlas_reviewer.eval_harness import _sentences
 
