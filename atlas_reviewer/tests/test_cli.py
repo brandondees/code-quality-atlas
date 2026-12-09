@@ -3585,6 +3585,25 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
     assert len(routes) == 1
 
 
+def test_a_dry_run_applies_the_installations_tier_floor(tmp_path):
+    """D1180 end to end: the floor reaches the review through its
+    environment and raises a repo that set no tier of its own."""
+    fixtures = _fixture_copy(tmp_path)
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={
+            "ATLAS_INSTALLATION_MODEL_TIER_FLOOR": "strong",
+            "ATLAS_MODEL_STRONG": "vendor/large-1",
+        },
+    )
+    assert code == cli.EXIT_OK, err
+    assert "the review ran on the strong model tier, vendor/large-1" in out
+    assert "installation's settings-page tier floor is strong" in out
+
+
 def test_an_agentic_review_refuses_an_unusable_operator_max(tmp_path):
     """The operator's own setting is validated where the limits are: an
     unusable `ATLAS_REPO_CEILING_MAX_USD` is a clean usage error before

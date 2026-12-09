@@ -86,6 +86,7 @@ from atlas_reviewer.lens_loop import (
     Limits,
     _check_cross_limits,
 )
+from atlas_reviewer.model_tier import TIERS
 
 # The per-lens defaults are the 2026-11-11 review-wide defaults re-scoped
 # per lens, so an unconfigured one-lens review keeps the numbers it always
@@ -153,6 +154,8 @@ INSTALLATION_SOURCE = "the installation's settings-page default"
 # does not pass through a value it finds in its own environment.
 ENV_INSTALLATION_CEILING_USD = "ATLAS_INSTALLATION_REVIEW_CEILING_USD"
 ENV_INSTALLATION_WALL_S = "ATLAS_INSTALLATION_REVIEW_WALL_S"
+# The installation's model-tier floor (D1180), handed over the same way.
+ENV_INSTALLATION_TIER_FLOOR = "ATLAS_INSTALLATION_MODEL_TIER_FLOOR"
 
 
 @dataclass(frozen=True)
@@ -164,6 +167,10 @@ class InstallationLimits:
 
     ceiling: Decimal | None = None
     wall_s: float | None = None
+    # D1180: the lowest model tier the installation's reviews may run
+    # on, one of `model_tier.TIERS`. Unlike the two defaults above it
+    # binds: a repo's own tier line cannot go below it.
+    tier_floor: str | None = None
 
 
 def installation_limits(env: Mapping[str, str]) -> InstallationLimits:
@@ -194,7 +201,13 @@ def installation_limits(env: Mapping[str, str]) -> InstallationLimits:
                 f"{ENV_INSTALLATION_WALL_S} must be a positive number of "
                 f"seconds, not {raw!r}"
             )
-    return InstallationLimits(ceiling, wall)
+    floor = env.get(ENV_INSTALLATION_TIER_FLOOR, "") or None
+    if floor is not None and floor not in TIERS:
+        raise ValueError(
+            f"{ENV_INSTALLATION_TIER_FLOOR} must be one of "
+            f"{', '.join(TIERS)}, not {floor!r}"
+        )
+    return InstallationLimits(ceiling, wall, floor)
 
 
 def pick_ceiling(

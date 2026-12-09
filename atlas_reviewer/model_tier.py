@@ -91,6 +91,7 @@ def choose_tier(
     *,
     model_flag: bool = False,
     tenant: bool = False,
+    floor: str | None = None,
 ) -> TierChoice:
     """The tier for one review, and the model to switch to.
 
@@ -102,7 +103,12 @@ def choose_tier(
     (an explicit `--model`) and `tenant` (the installation's own
     endpoint, which has one model) both leave the model alone and say
     so. The note names tiers, counts and operator settings only, never a
-    path or a pattern."""
+    path or a pattern.
+
+    D1180: `floor` is the installation's tier floor, set by its admin on
+    the settings page. It is applied last and only raises: a repo below
+    the floor runs at the floor, and a repo at or above it is left
+    alone. A repo cannot lower it."""
     wanted = repo_tier or STANDARD
     why = "the reviewed repo's merge-base REVIEW.md sets review_model_tier:"
     sensitive = matching_paths(paths, strong_paths)
@@ -112,8 +118,17 @@ def choose_tier(
             f"{sensitive} changed file(s) match the reviewed repo's "
             "merge-base REVIEW.md review_strong_paths:"
         )
-    elif repo_tier is None:
-        return TierChoice(STANDARD, None, "")
+    if floor is not None and TIERS.index(floor) > TIERS.index(wanted):
+        if wanted == FAST and floor == STANDARD:
+            return TierChoice(
+                STANDARD,
+                None,
+                "the reviewed repo's merge-base REVIEW.md asks for the fast "
+                "model tier, but the installation's tier floor is standard, "
+                "so the review ran on the standard model",
+            )
+        wanted = floor
+        why = f"the installation's settings-page tier floor is {floor}"
     if wanted == STANDARD:
         return TierChoice(STANDARD, None, "")
     asked = f"the {wanted} model tier was asked for ({why})"

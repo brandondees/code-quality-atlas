@@ -1366,3 +1366,16 @@ def test_the_installations_defaults_are_read_from_the_reviews_environment():
 def test_an_unusable_installation_default_names_its_variable(name, raw):
     with pytest.raises(ValueError, match=name):
         installation_limits({name: raw})
+
+
+def test_the_installations_tier_floor_is_read_from_the_reviews_environment():
+    """D1180."""
+    from atlas_reviewer.review_wide import ENV_INSTALLATION_TIER_FLOOR
+
+    assert installation_limits({ENV_INSTALLATION_TIER_FLOOR: ""}).tier_floor is None
+    assert (
+        installation_limits({ENV_INSTALLATION_TIER_FLOOR: "strong"}).tier_floor
+        == "strong"
+    )
+    with pytest.raises(ValueError, match=ENV_INSTALLATION_TIER_FLOOR):
+        installation_limits({ENV_INSTALLATION_TIER_FLOOR: "opus"})

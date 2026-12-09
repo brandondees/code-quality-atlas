@@ -37,6 +37,7 @@ ACTIONS = (
     "revoke-credentials",
     "set-cap",
     "set-review-limits",
+    "set-tier-floor",
     "delete-installation",
     "login",
 )

@@ -840,3 +840,44 @@ def test_a_record_with_an_unusable_review_limit_fails_closed(tmp_path, extra):
     )
     with pytest.raises(InstallationStoreError, match="corrupt"):
         _store(tmp_path).load("12345")
+
+
+def test_the_tier_floor_is_set_cleared_and_survives_other_writes(tmp_path):
+    """D1180."""
+    store = _store(tmp_path)
+    assert store.set_tier_floor("12345", "strong").model_tier_floor == "strong"
+    store.set_review_limits("12345", Decimal(15), None)
+    store.set_cap("12345", Decimal(5))
+    loaded = store.load("12345")
+    assert loaded is not None
+    assert loaded.model_tier_floor == "strong"
+    assert loaded.review_ceiling_usd == Decimal(15)
+    assert store.set_tier_floor("12345", None).model_tier_floor is None
+    assert store.load("12345").review_ceiling_usd == Decimal(15)
+
+
+@pytest.mark.parametrize("floor", ["opus", "", "STRONG", 2, "vendor/large-1"])
+def test_an_unknown_tier_floor_is_refused_and_nothing_is_written(tmp_path, floor):
+    store = _store(tmp_path)
+    with pytest.raises(InstallationStoreError, match="model-tier floor"):
+        store.set_tier_floor("12345", floor)
+    assert store.load("12345") is None
+
+
+@pytest.mark.parametrize("raw", ["opus", 3, ""])
+def test_a_record_with_an_unknown_tier_floor_fails_closed(tmp_path, raw):
+    _seed_raw(
+        tmp_path,
+        "12345",
+        {
+            "base_url": "",
+            "key": "",
+            "model": "",
+            "daily_cap_usd": None,
+            "consent_acknowledged_at": None,
+            "updated_at": NOW.isoformat(),
+            "model_tier_floor": raw,
+        },
+    )
+    with pytest.raises(InstallationStoreError, match="corrupt"):
+        _store(tmp_path).load("12345")
