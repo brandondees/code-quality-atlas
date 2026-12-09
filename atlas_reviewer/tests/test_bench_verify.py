@@ -292,6 +292,46 @@ def test_the_removed_side_verifies_against_the_diff():
     assert report["rows_scored"] == 1
 
 
+def test_a_left_side_span_bounded_by_removed_blank_lines_is_normalized():
+    """The left side trims the same way the head side does: a correct
+    golden whose span starts and ends on removed blank lines is kept, and
+    the verify call is handed the span its text actually quotes. The
+    removed-lines quote check matches text, not line numbers, so the
+    outcome alone cannot see the trim; the citation the verify call
+    reads can (the mutant that trims only the head side's span cites
+    `app.py:2-5` and fails here)."""
+    # Old lines 2 and 5 are removed blank lines; the removed function
+    # sits at 3-4. The golden's span (2,5) starts and ends on a blank.
+    diff = (
+        "--- a/app.py\n+++ b/app.py\n@@ -1,5 +1,1 @@\n import os\n"
+        "-\n-def gone_func():\n-    return 1\n-\n"
+    )
+    tarball = source_tarball({"app.py": b"import os\n"})
+    merge = ScriptedMerge()
+    report = bench_verify.verify_rows(
+        [
+            _row(
+                note="the function redefines the route",
+                side="left",
+                from_line=2,
+                to_line=5,
+            )
+        ],
+        _EVENT,
+        read_sources(tarball, diff, ("app.py",)),
+        merge,
+        _NONCE,
+        diff=diff,
+    )
+    assert report["outcomes"]["kept_correct"] == 1
+    (row,) = report["rows"]
+    assert row["verified"] is True
+    assert row["quote_source"] == "removed lines"
+    (prompt,) = merge.prompts
+    assert " app.py:3-4 " in prompt
+    assert "    evidence: def gone_func():\n    return 1\n" in prompt
+
+
 def test_a_left_side_span_absent_from_the_diff_is_not_grounded():
     tarball = source_tarball({"app.py": b"import os\n"})
     report = bench_verify.verify_rows(
