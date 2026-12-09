@@ -52,6 +52,9 @@ _NONE = re.compile(
     r"|zero findings|\b0 findings\b",
     re.IGNORECASE,
 )
+# A round title is read in parts: an em or en dash, a spaced hyphen, a
+# semicolon or a colon ends one part and starts the next.
+_TITLE_PART = re.compile(r"\s*[—–]\s*|\s+-\s+|\s*[;:]\s*")
 # A sentence opens with the canonical lead. A sentence that only
 # contains the phrase does not.
 _CANONICAL_LEAD = re.compile(
@@ -437,17 +440,28 @@ def _opens_canonical(sentence: str) -> bool:
     return _CANONICAL_LEAD.match(sentence) is not None
 
 
+def _title_says_none(title: str) -> bool:
+    return any(_NONE.match(part.strip()) for part in _TITLE_PART.split(title))
+
+
 def findings_expected(title: str, body: str = "") -> bool:
     """Zero parsed findings is a gap unless this round says there are none.
 
-    The none-assertion is the title, or a sentence in the first
-    paragraph after the round heading that opens with the canonical
-    lead: ``No findings at or above``, ``No new findings at or above``,
-    or ``Nothing new at or above``, optionally bold. HTML comments are
-    not part of that paragraph. A later paragraph does not clear the
-    gap, and neither does a sentence that only contains the phrase.
+    The none-assertion is a part of the title that opens with a none
+    phrase (``no findings``, ``no new findings``, ``nothing new at or
+    above``, ``without findings``, ``zero findings`` or ``0 findings``,
+    in any letter case), or a sentence in the first paragraph after
+    the round heading that opens with the canonical lead: ``No
+    findings at or above``, ``No new findings at or above``, or
+    ``Nothing new at or above``, optionally bold. The title's parts are
+    the text between dashes, spaced hyphens, semicolons and colons, so
+    ``APPROVE — no findings`` clears the gap. A title that only
+    contains a none phrase inside a part, such as ``3 findings, last
+    round had no findings``, does not (issue #671). HTML comments are
+    not part of the first paragraph. A later paragraph does not clear
+    the gap, and neither does a sentence that only contains the phrase.
     """
-    if _NONE.search(title) is not None:
+    if _title_says_none(title):
         return False
     return not any(
         _opens_canonical(sentence) for sentence in _sentences(_first_paragraph(body))
