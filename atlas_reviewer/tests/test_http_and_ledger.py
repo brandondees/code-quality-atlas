@@ -211,6 +211,26 @@ def test_a_ledger_named_like_its_temp_file_still_clears(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["runners.tmp"]
 
 
+@pytest.mark.parametrize("mode", ["a", "w"])
+def test_a_synced_write_does_not_follow_a_symlink_at_its_path(tmp_path, mode):
+    """`_write_synced` called directly, in both of its modes: a symlink
+    at the path is refused with an OSError, and the file it points at
+    keeps its bytes and its mode. Without `O_NOFOLLOW` the write lands
+    in the target and the `fchmod` narrows it to 0600 (issue #673)."""
+    from atlas_reviewer.ledger import _write_synced
+
+    target = tmp_path / "target"
+    target.write_text("kept\n", encoding="utf-8")
+    target.chmod(0o644)
+    link = tmp_path / "runners.ledger"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        _write_synced(link, mode, "written\n")
+    assert target.read_text(encoding="utf-8") == "kept\n"
+    assert oct(target.stat().st_mode & 0o777) == "0o644"
+    assert link.is_symlink()
+
+
 def test_only_one_review_at_a_time(tmp_path):
     lock = tmp_path / "review.lock"
     with (

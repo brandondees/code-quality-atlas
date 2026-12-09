@@ -1124,6 +1124,85 @@ def test_an_off_api_link_is_refused_and_not_followed(tmp_path):
     assert [call[0] for call in github.calls] == ["GET"]
 
 
+def _review_creates(github: GitHub) -> list[tuple[str, str, bytes | None]]:
+    return [
+        call for call in github.calls if call[0] == "POST" and "/reviews?" in call[1]
+    ]
+
+
+def test_a_post_the_ledger_already_holds_sends_no_request(tmp_path):
+    """`ReviewPoster.post` twice on one poster. The second call returns
+    True and adds no entry to the fake's call list, not even the review
+    list GET: the ledger answers before any request. With the ledger
+    check removed the marker scan still returns True, after a GET."""
+    poster, github = _poster(tmp_path)
+    assert poster.post(EVENT, REPORT) is False
+    sent = len(github.calls)
+    assert len(_review_creates(github)) == 1
+    assert poster.post(EVENT, REPORT) is True
+    assert len(github.calls) == sent
+
+
+def test_a_review_list_past_the_page_cap_stops_the_post(tmp_path):
+    """`max_pages=1` and a review list whose every page names a next
+    one: the post raises instead of taking the unread pages as holding
+    no earlier post, and no review is created. Without the raise the
+    scan returns nothing found and the create is sent."""
+
+    class Paged(GitHub):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            response = super().request(method, url, headers, body, timeout_s, max_bytes)
+            if method == "GET" and "/reviews?" in url:
+                link = f'<{url}&page=2>; rel="next"'
+                return HttpResponse(200, {"Link": link}, response.body)
+            return response
+
+    github = Paged()
+    poster = ReviewPoster(
+        github,
+        Tokens(),
+        PostLedger(tmp_path / "posted.json"),
+        lambda text: text,
+        bot_login="code-quality-atlas[bot]",
+        max_pages=1,
+    )
+    with pytest.raises(BoundaryError, match="cut off"):
+        poster.post(EVENT, REPORT)
+    assert [call[0] for call in github.calls] == ["GET"]
+
+
+def test_a_ledger_write_that_fails_after_the_create_does_not_post_twice(
+    tmp_path, monkeypatch
+):
+    """The ledger file's `os.replace` fails once, after GitHub accepted
+    the review. `post` raises that OSError: `PostLedger.record` has no
+    handler, and one that swallowed it would let `post` return False.
+    Nothing is on disk, so a poster built on a fresh `PostLedger` at the
+    same path -- the state after a restart -- has no ledger entry. It
+    finds the review by its marker in the review list, returns True and
+    sends no second create; with the marker scan removed it would."""
+    from atlas_reviewer import service_post
+
+    real = service_post.os.replace
+    failures = [OSError(28, "No space left on device")]
+
+    def replace_once(src, dst):
+        if failures:
+            raise failures.pop()
+        return real(src, dst)
+
+    monkeypatch.setattr(service_post.os, "replace", replace_once)
+    poster, github = _poster(tmp_path)
+    with pytest.raises(OSError, match="No space left"):
+        poster.post(EVENT, REPORT)
+    assert len(_review_creates(github)) == 1
+    assert not (tmp_path / "posted.json").exists()
+    restarted, _ = _poster(tmp_path, github)
+    assert restarted.post(EVENT, REPORT) is True
+    assert len(_review_creates(github)) == 1
+    assert PostLedger(tmp_path / "posted.json").seen(post_key(EVENT)) == 9
+
+
 def test_a_rate_limit_is_not_retried_as_a_server_error(tmp_path):
     github = GitHub(post_status=429)
     github_headers = {"Retry-After": "12", "x-ratelimit-reset": "1"}
@@ -1758,8 +1837,13 @@ def test_a_rejected_post_fails_without_a_retry(tmp_path):
 
 
 def test_the_service_log_scrubs_the_sprites_and_openrouter_secrets(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
+    """One event carrying both secrets, in its error text and in a
+    field, is recorded on the telemetry `serve` built, while its sink
+    is open. Neither secret is in the `service.jsonl` line or in the
+    stderr line of the default `log`. A `serve` that built its
+    telemetry without the scrub would write both to both."""
     captured: dict[str, object] = {}
 
     def fake_init(self, config, board, log):
@@ -1768,8 +1852,22 @@ def test_the_service_log_scrubs_the_sprites_and_openrouter_secrets(
         self.log = log
         self.worker = None
 
+    sprite = "org/1/sprites-secret-value"
+    model = "sk-or-v1-secret-value"
+
+    def plant(self):
+        # Stands in for the serving loop: the sink is open only while
+        # `serve` is inside it.
+        self.telemetry.record(
+            "service",
+            "planted",
+            {"reason": f"field {sprite} {model}"},
+            status="error",
+            error=f"boom {sprite} {model}",
+        )
+
     monkeypatch.setattr(ReviewServer, "__init__", fake_init)
-    monkeypatch.setattr(ReviewServer, "serve_forever", lambda self: None)
+    monkeypatch.setattr(ReviewServer, "serve_forever", plant)
     monkeypatch.setattr(ReviewServer, "server_close", lambda self: None)
     monkeypatch.setattr(Worker, "start", lambda self: None)
     monkeypatch.setattr(Worker, "stop", lambda self, timeout=30: None)
@@ -1780,8 +1878,6 @@ def test_the_service_log_scrubs_the_sprites_and_openrouter_secrets(
         return real(clock, sink=sink, scrub=scrub, max_kept=max_kept)
 
     monkeypatch.setattr("atlas_reviewer.service.Telemetry", capture)
-    sprite = "org/1/sprites-secret-value"
-    model = "sk-or-v1-secret-value"
     env = {
         "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
         "ATLAS_SERVICE_PROVIDER": "offline",
@@ -1795,6 +1891,14 @@ def test_the_service_log_scrubs_the_sprites_and_openrouter_secrets(
     text = scrub(f"see {sprite} and {model}")
     assert sprite not in text
     assert model not in text
+    written = (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+    printed = capsys.readouterr().err
+    for output in (written, printed):
+        assert "planted" in output
+        assert "boom" in output
+        assert "field" in output
+        assert sprite not in output
+        assert model not in output
 
 
 def _minting_poster(tmp_path: Path, status: int, body: bytes) -> ReviewPoster:

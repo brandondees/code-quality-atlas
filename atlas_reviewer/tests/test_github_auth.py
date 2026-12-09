@@ -310,3 +310,22 @@ def test_the_wait_for_the_mint_lock_comes_out_of_the_workers_limit(monkeypatch):
     thread.join(timeout=5.0)
     assert len(done) == 1 and str(done[0]).startswith("ghs_"), done
     assert minter.timeouts == [3.0]
+
+
+def test_a_negative_mint_limit_is_clamped_to_zero():
+    """`limit_timeout(-1)` then one mint: the transport is handed a
+    timeout of 0.0, not -1. A caller whose deadline has already passed
+    computes a negative remainder; without the clamp that number
+    reaches the transport as its timeout."""
+    clock = FakeClock()
+    seen: list[float] = []
+
+    class TimedMinter(Minter):
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            seen.append(timeout_s)
+            return super().request(method, url, headers, body, timeout_s, max_bytes)
+
+    source = tokens(TimedMinter(clock), clock)
+    source.limit_timeout(-1)
+    source.token()
+    assert seen == [0.0]

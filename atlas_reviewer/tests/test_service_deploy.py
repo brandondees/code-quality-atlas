@@ -20,9 +20,12 @@ RUNBOOK = (ROOT / "atlas_reviewer" / "deploy-service.md").read_text(encoding="ut
 ENTRYPOINT = ROOT / "atlas_reviewer" / "docker-entrypoint.sh"
 
 
-def test_the_service_app_stays_up_and_the_one_off_publishes_nothing():
+def test_the_service_app_has_its_own_name_and_region():
     assert SERVICE["app"] == "atlas-reviewer-service"
     assert SERVICE["primary_region"] == "iad"
+
+
+def test_the_http_service_stays_up_and_runs_serve():
     http = SERVICE["http_service"]
     assert http["internal_port"] == 8080
     assert http["force_https"] is True
@@ -30,24 +33,41 @@ def test_the_service_app_stays_up_and_the_one_off_publishes_nothing():
     assert http["auto_start_machines"] is False
     assert http["processes"] == ["app"]
     assert SERVICE["processes"] == {"app": "serve"}
+
+
+def test_the_service_vm_size():
     vm = SERVICE["vm"][0]
     assert vm["size"] == "shared-cpu-1x"
     assert vm["memory"] == "1024mb"
+
+
+def test_the_service_env_sets_the_state_dir_and_host_and_no_port():
     assert SERVICE["env"]["ATLAS_REVIEWER_STATE_DIR"] == "/data"
     assert SERVICE["env"]["ATLAS_SERVICE_HOST"] == "0.0.0.0"
     assert "ATLAS_SERVICE_PORT" not in SERVICE["env"]
-    assert http["internal_port"] == 8080
+
+
+def test_the_state_volume_is_mounted_at_the_state_dir():
     mounts = SERVICE["mounts"]
     assert mounts["source"] == "atlas_reviewer_state"
     assert mounts["destination"] == "/data"
     assert mounts["initial_size"] == "1gb"
     assert mounts["processes"] == ["app"]
+
+
+def test_the_health_check_is_a_get_on_health():
     check = SERVICE["http_service"]["checks"][0]
     assert check["path"] == "/health"
     assert check["method"] == "GET"
+
+
+def test_the_one_off_app_publishes_nothing():
     assert "http_service" not in ONE_OFF
     assert "services" not in ONE_OFF
     assert ONE_OFF["app"] == "atlas-reviewer"
+
+
+def test_the_service_kill_settings():
     assert SERVICE["kill_signal"] == "SIGINT"
     assert SERVICE["kill_timeout"] == "120s"
 

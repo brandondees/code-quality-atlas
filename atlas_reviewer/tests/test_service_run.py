@@ -1672,17 +1672,26 @@ def test_exits_0_4_and_5_are_postable_and_3_is_not(tmp_path):
 
 
 def test_the_child_is_stopped_at_the_deadline(tmp_path):
+    """The child never exits and nothing cancels it, so only the
+    deadline ends the wait. The sleeper counts the polls and fails the
+    test after 50: with the deadline check removed, the loop would
+    otherwise spin forever instead of failing."""
     clock = {"t": 0.0}
+    polls: list[float] = []
 
     def now():
         clock["t"] += 1000.0
         return clock["t"]
 
+    def sleeper(seconds):
+        polls.append(seconds)
+        assert len(polls) < 50, "the deadline never stopped the child"
+
     result = make_runner(
         RunConfig("offline", False, tmp_path),
         {},
         popen=lambda *args, **kwargs: _Proc(None),
-        sleeper=lambda _seconds: None,
+        sleeper=sleeper,
         deadline_s=1.0,
         clock=now,
     )(PrEvent(REPO, 7, SHA), threading.Event())

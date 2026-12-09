@@ -190,6 +190,19 @@ def test_an_existing_0644_log_is_forced_to_0600_on_append(tmp_path):
     assert oct(path.stat().st_mode & 0o777) == "0o600"
 
 
+def test_an_append_does_not_follow_a_symlink_at_the_log_path(tmp_path):
+    """A symlink where the round log should be: `append` raises an
+    OSError and the file the link points at is left as it was. A write
+    that followed the link would add the record to that file."""
+    target = tmp_path / "elsewhere"
+    target.write_text("kept\n", encoding="utf-8")
+    path = tmp_path / "rounds.jsonl"
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        RoundLog(path).append(record())
+    assert target.read_text(encoding="utf-8") == "kept\n"
+
+
 def test_an_undecodable_file_is_quarantined_and_the_next_read_starts_fresh(
     tmp_path,
 ):
