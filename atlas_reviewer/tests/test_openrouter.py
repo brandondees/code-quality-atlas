@@ -2680,3 +2680,36 @@ def test_the_pin_boundary_is_the_anthropic_prefix_not_a_substring():
         OpenRouterFake(reply(completion())), KEY, model_id="anthropicx/claude-5"
     )
     assert lookalike_provider._providers == PINNED_PROVIDERS
+
+
+def test_a_step_sized_provider_runs_past_the_review_cap_and_a_review_s_does_not():
+    """The same provider port under two budgets: the probe's step sizing
+    -- the one non-review construction, `per_review=False` -- completes
+    past the per-review cap, while a provider built the way the review
+    builds its own -- the default `CallLimits()` -- still refuses the
+    fourth completion with D25's message, retries included. Fails on
+    revert, where the step-sized limits cannot be constructed at all;
+    it also fails on any "fix" that widened the ceilings for reviews
+    instead of adding the named flag, where the review-shaped provider
+    stops refusing."""
+    from atlas_reviewer.budget import CallLimits
+
+    step = CallLimits(max_calls=6, budget_usd=Decimal("10.00"), per_review=False)
+    step_fake = OpenRouterFake(*[reply(completion()) for _ in range(6)])
+    stepped = OpenRouterProvider(step_fake, KEY, limits=step)
+    stepped.preflight()
+    for _ in range(6):
+        stepped.complete(SMALL)
+    assert len(step_fake.chat_requests()) == 6
+
+    review_fake = OpenRouterFake(*[reply(completion()) for _ in range(4)])
+    review = OpenRouterProvider(review_fake, KEY, limits=CallLimits())
+    review.preflight()
+    for _ in range(3):
+        review.complete(SMALL)
+    with pytest.raises(
+        BudgetRefusedError,
+        match="call cap reached: 3 model calls per review, retries included",
+    ):
+        review.complete(SMALL)
+    assert len(review_fake.chat_requests()) == 3

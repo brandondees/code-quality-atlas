@@ -1532,3 +1532,364 @@ def test_probe_refuses_a_lens_script_on_a_live_probe(tmp_path):
     assert "cannot drive a live probe" in err.getvalue()
     assert not (tmp_path / "probe" / "run.json").exists()
     assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def _live_probe_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    """The rows and the passing fixture a live-provider probe test needs:
+    the same rows directory and head tree the offline end-to-end rehearsal
+    uses, so both right-side goldens ground and the verify step's merge
+    call has something to judge."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    gross = price_cents * quantity\n"
+                    b"    discount = round(gross * discount_pct / 100)\n"
+                    b"    return gross - discount\n"
+                )
+            }
+        )
+    )
+    return rows, fixture
+
+
+def _live_probe_argv(rows: Path, fixture: Path, tmp_path: Path) -> list[str]:
+    return [
+        "bench-probe",
+        "--rows",
+        str(rows),
+        "--pr",
+        "42",
+        "--fixture",
+        str(fixture),
+        "--out",
+        str(tmp_path / "draft.md"),
+        "--run-file",
+        str(tmp_path / "probe" / "run.json"),
+        "--report",
+        str(tmp_path / "probe" / "report.json"),
+        "--state-dir",
+        str(tmp_path / "probe" / "state"),
+        "--lenses",
+        "tracing-correctness-and-invariants",
+        "--depth",
+        "triage",
+        "--pool-size",
+        "1",
+        "--allow-live-inference",
+        "--judge-model",
+        "fixture/judge-model",
+    ]
+
+
+def test_a_probe_judge_needing_more_calls_than_a_review_completes(
+    tmp_path, monkeypatch
+):
+    """The probe's judge and verify step are not reviews: each carries its
+    own budget, sized to the calls its inputs need -- the judge one call
+    per generated comment each dataset version with rows for the PR
+    grades -- so a probe whose judge makes more calls than a review's
+    per-review cap allows completes and writes its report. Fails on
+    revert, where the providers kept the review's default limits: the
+    judge's next call past that cap is refused, the probe exits at the
+    boundary, and no report is written."""
+    from atlas_reviewer.openrouter import MODEL_ID, OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        completion,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
+            encoding="utf-8",
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    # One ZDR list serving both providers' routes: the judge's named
+    # model and the verify step's default.
+    zdr = {
+        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+    }
+    fake = OpenRouterFake(
+        # The chat list is shared and popped in order: the judge's
+        # replies first, then the verify step's, then spares.
+        *[reply(completion(model=judge_id)) for _ in range(5)],
+        reply(completion()),
+        reply(completion()),
+        reply(completion(model=judge_id)),
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+    built: list[OpenRouterProvider] = []
+
+    def factory(key, limits):
+        provider = OpenRouterProvider(fake, key, limits=limits)
+        built.append(provider)
+        return provider
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _live_probe_argv(rows, fixture, tmp_path),
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    report = json.loads((tmp_path / "probe" / "report.json").read_text())
+    assert report["pr"] == 42
+    judge = next(provider for provider in built if provider.model_id == judge_id)
+    verify = next(provider for provider in built if provider.model_id == MODEL_ID)
+    # The judge made one call per generated comment -- past the cap a
+    # review allows -- and the verify step made its one merge call.
+    assert len(judge.budget.calls) == 5
+    assert len(verify.budget.calls) == 1
+    assert len(fake.chat_requests()) == 6
+    # Each step's own budget, sized from its planned calls with one
+    # retry allowance per planned call, at the probe ceiling: not the
+    # review's limits.
+    assert judge.budget.limits.max_calls == 10
+    assert verify.budget.limits.max_calls == 2
+    assert judge.budget.limits.per_review is False
+    assert judge.budget.limits.budget_usd == cli.DEFAULT_PROBE_CEILING_USD
+    assert verify.budget.limits.budget_usd == cli.DEFAULT_PROBE_CEILING_USD
+
+
+def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
+    tmp_path, monkeypatch
+):
+    """The probe's dollar ceiling on the judge's and the verify step's
+    spend: the planned calls' worst case is priced before the first one
+    is sent, and a plan over ``--probe-ceiling-usd`` refuses with exit 2
+    naming the setting, no model call made. The judge's workload is the
+    review's output, so the plan is computable only after the review --
+    the refusal fires there, before the judge's or the verify step's
+    first paid call. Fails on revert, where nothing priced the plan
+    against a probe-level ceiling: the probe runs on and spends."""
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
+            encoding="utf-8",
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    zdr = {
+        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+    }
+    fake = OpenRouterFake(
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+
+    def factory(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*_live_probe_argv(rows, fixture, tmp_path), "--probe-ceiling-usd", "0.000001"],
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "planned judge and verify calls" in err.getvalue()
+    assert "--probe-ceiling-usd" in err.getvalue()
+    assert "over the" in err.getvalue()
+    # The refusal fired before any judge or verify call: no chat request
+    # left the probe, and no report claims a score.
+    assert fake.chat_requests() == []
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+    # The env sets the same ceiling when the flag is unset: the same
+    # refusal, naming the setting.
+    fake = OpenRouterFake(
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+
+    def factory_env(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _live_probe_argv(rows, fixture, tmp_path),
+        env={
+            "ATLAS_OPENROUTER_API_KEY": "sk-test",
+            "ATLAS_PROBE_CEILING_USD": "0.000001",
+        },
+        out=out,
+        err=err,
+        openrouter_factory=factory_env,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "planned judge and verify calls" in err.getvalue()
+    assert "ATLAS_PROBE_CEILING_USD" in err.getvalue()
+    assert fake.chat_requests() == []
+
+
+def test_the_probe_ceiling_resolves_from_the_flag_over_the_env():
+    """``--probe-ceiling-usd`` over ``ATLAS_PROBE_CEILING_USD`` over the
+    decided default; unlike the key ceiling there is no unset state --
+    the ceiling is the probe's spend control -- and an unusable value is
+    a usage error naming the setting."""
+    unset = argparse.Namespace(probe_ceiling_usd=None)
+    assert cli._probe_ceiling(unset, {}) == cli.DEFAULT_PROBE_CEILING_USD
+    assert cli._probe_ceiling(unset, {"ATLAS_PROBE_CEILING_USD": "2.50"}) == Decimal(
+        "2.50"
+    )
+    assert cli._probe_ceiling(
+        argparse.Namespace(probe_ceiling_usd="3"),
+        {"ATLAS_PROBE_CEILING_USD": "2.50"},
+    ) == Decimal(3)
+    with pytest.raises(cli.UsageError, match="ATLAS_PROBE_CEILING_USD"):
+        cli._probe_ceiling(unset, {"ATLAS_PROBE_CEILING_USD": "0"})
+    with pytest.raises(cli.UsageError, match="--probe-ceiling-usd"):
+        cli._probe_ceiling(argparse.Namespace(probe_ceiling_usd="not-a-number"), {})
+    with pytest.raises(cli.UsageError, match="--probe-ceiling-usd"):
+        cli._probe_ceiling(argparse.Namespace(probe_ceiling_usd=""), {})
+
+
+def test_probe_step_limits_size_the_calls_their_inputs_need():
+    """One probe step's own limits: the planned count plus one retry
+    allowance per planned call, never below the one call the machinery
+    requires, at the ceiling given -- never a fixed larger figure, and
+    never a review's limits."""
+    limits = cli._probe_step_limits(5, Decimal(10))
+    assert limits.max_calls == 10
+    assert limits.budget_usd == Decimal(10)
+    assert limits.per_review is False
+    assert cli._probe_step_limits(0, Decimal(10)).max_calls == 1
+    assert cli._probe_step_limits(1, Decimal(10)).max_calls == 2
+    # The token fields are untouched: the step's calls are checked and
+    # priced exactly as the review's are.
+    assert limits.max_input_tokens == 200_000
+    assert limits.max_output_tokens == 24_000
+
+
+def test_the_planned_judge_prompts_are_the_ones_the_metric_sends():
+    """The sizing plan and the vendor metric share one entry definition:
+    the prompts `planned_judge_prompts` prices are the prompts the
+    metric's judge actually receives, in generation order -- a generated
+    comment with no reference comments in its file, or one whose cleaned
+    note or path is empty, is planned and judged alike as no call. Fails
+    on revert with the import: the planner does not exist there."""
+    from atlas_reviewer.bench_judge import (
+        planned_judge_prompts,
+        vendor_metric,
+        vendor_prompt,
+    )
+    from atlas_reviewer.parity_key import CitedFinding
+
+    parsed = [aacr.parse_row(row, "v1.json", index) for index, row in enumerate(_ROWS)]
+    findings = [
+        CitedFinding(
+            "calc.py",
+            f"generated comment {number} about the rounding",
+            "major",
+            True,
+            line=3,
+            end_line=3,
+        )
+        for number in range(3)
+    ] + [
+        # No reference comments in this file: no call, planned or sent.
+        CitedFinding("other.py", "a comment whose file has no goldens", "minor", True),
+        # An empty cleaned note: no call either.
+        CitedFinding("calc.py", "   ", "minor", True),
+    ]
+    sent: list[str] = []
+
+    class RecordingJudge:
+        model = "recording-judge"
+
+        def match(
+            self,
+            path,
+            generated_note,
+            generated_lines,
+            reference_notes,
+            reference_lines,
+        ):
+            sent.append(
+                vendor_prompt(
+                    path,
+                    generated_note,
+                    generated_lines,
+                    reference_notes,
+                    reference_lines,
+                )
+            )
+            return ()
+
+    vendor_metric(parsed, findings, RecordingJudge())
+    assert sent == planned_judge_prompts(parsed, findings)
+    assert len(sent) == 3

@@ -936,6 +936,23 @@ class OpenRouterProvider:
         self.name = f"openrouter:{route.model_id}"
         self._loaded = None
 
+    def install_limits(self, limits: CallLimits) -> None:
+        """Replace this provider's budget with one carrying `limits`,
+        before the provider's first completion.
+
+        The bench probe sizes the judge's and the verify step's own
+        budgets from the calls their inputs need -- which the review's
+        output determines for the judge -- and installs them here after
+        the front preflight, which reads the key and the catalog and
+        reserves nothing. A budget that has already recorded a call or a
+        refusal is not replaced: re-capping a step mid-run is a
+        programming error, refused fail closed."""
+        if self.budget.calls or self.budget.refusals:
+            raise BoundaryError(
+                "the budget already carries calls or refusals; it is not replaced"
+            )
+        self.budget = ReviewBudget(limits)
+
     @property
     def model_id(self) -> str:
         return self._route.model_id

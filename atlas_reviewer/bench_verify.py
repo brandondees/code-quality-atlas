@@ -153,55 +153,27 @@ def verify_rows(
         for row, reason in ((row, verify_skip_reason(row)) for row in rows)
         if reason is not None
     ]
-    outcomes: list[RowOutcome] = []
-    minted: list[MintedFinding] = []
-    for row in in_scope:
-        grounded = _grounded(row, sources, old_lines)
-        evidence, norm_start, norm_end = (
-            grounded
-            if grounded is not None
-            else ("", row.line_start or 1, row.line_end or 1)
+    staged = _stage(in_scope, sources, old_lines)
+    outcomes = [
+        RowOutcome(
+            row=item.row,
+            verified=isinstance(item.check, Verified),
+            quote_source=(
+                str(item.check.source)
+                if isinstance(item.check, Verified)
+                else ("not grounded" if item.check is None else "not verified")
+            ),
+            kept=False,
+            grounded=item.check is not None,
+            check_reason=(
+                item.check.reason if isinstance(item.check, Unverified) else ""
+            ),
         )
-        finding = _golden_finding(row, evidence, norm_start, norm_end)
-        check: QuoteCheck | None = (
-            None if grounded is None else check_quote(finding, sources)
-        )
-        verified = isinstance(check, Verified)
-        if check is not None:
-            minted.append(
-                MintedFinding(
-                    id=row.row_id,
-                    lens=LENS,
-                    finding=finding,
-                    verified=isinstance(check, Verified),
-                    source=(
-                        str(check.source)
-                        if isinstance(check, Verified)
-                        else "not verified"
-                    ),
-                    problem=(
-                        ""
-                        if isinstance(check, Verified)
-                        else "the quote check did not verify it"
-                    ),
-                    drift=check.drift if isinstance(check, Verified) else 0,
-                )
-            )
-        outcomes.append(
-            RowOutcome(
-                row=row,
-                verified=verified,
-                quote_source=(
-                    str(check.source)
-                    if isinstance(check, Verified)
-                    else ("not grounded" if check is None else "not verified")
-                ),
-                kept=False,
-                grounded=check is not None,
-                check_reason=(check.reason if isinstance(check, Unverified) else ""),
-            )
-        )
-    kept, drop_reasons, refusal, called, not_run = _verify(minted, event, model, nonce)
+        for item in staged
+    ]
+    kept, drop_reasons, refusal, called, not_run = _verify(
+        _minted(staged), event, model, nonce
+    )
     final = tuple(
         RowOutcome(
             row=outcome.row,
@@ -215,6 +187,101 @@ def verify_rows(
         for outcome in outcomes
     )
     return _score(final, refusal, skipped, called, not_run)
+
+
+@dataclass(frozen=True)
+class _Staged:
+    """One in-scope golden through the grounding and the quote check:
+    the row, the check's verdict (`None` when the span grounded on
+    nothing, so there was nothing to check), and the finding the check
+    judged."""
+
+    row: BenchRow
+    check: QuoteCheck | None
+    finding: Finding
+
+
+def _stage(
+    rows: Sequence[BenchRow],
+    sources: SourceText,
+    old_lines: Mapping[str, Mapping[int, str]],
+) -> list[_Staged]:
+    """The in-scope goldens through the grounding and the quote check,
+    in row order -- the staging `verify_rows` reports and
+    `planned_verify_prompt` sizes from, one definition of what reaches
+    the verify call."""
+    staged: list[_Staged] = []
+    for row in rows:
+        grounded = _grounded(row, sources, old_lines)
+        evidence, norm_start, norm_end = (
+            grounded
+            if grounded is not None
+            else ("", row.line_start or 1, row.line_end or 1)
+        )
+        finding = _golden_finding(row, evidence, norm_start, norm_end)
+        check: QuoteCheck | None = (
+            None if grounded is None else check_quote(finding, sources)
+        )
+        staged.append(_Staged(row=row, check=check, finding=finding))
+    return staged
+
+
+def _minted(staged: Sequence[_Staged]) -> list[MintedFinding]:
+    """The staged goldens the verify step holds as findings: every staged
+    row the quote check graded, verified or not -- an unverified one is
+    named as such in the merge block, because a proposal against it
+    judges a finding the quote gate already refused."""
+    minted: list[MintedFinding] = []
+    for item in staged:
+        check = item.check
+        if check is None:
+            continue
+        minted.append(
+            MintedFinding(
+                id=item.row.row_id,
+                lens=LENS,
+                finding=item.finding,
+                verified=isinstance(check, Verified),
+                source=(
+                    str(check.source) if isinstance(check, Verified) else "not verified"
+                ),
+                problem=(
+                    ""
+                    if isinstance(check, Verified)
+                    else "the quote check did not verify it"
+                ),
+                drift=check.drift if isinstance(check, Verified) else 0,
+            )
+        )
+    return minted
+
+
+def planned_verify_prompt(
+    rows: Sequence[BenchRow],
+    event: PrEvent,
+    sources: SourceText,
+    diff: str,
+    nonce: str,
+) -> str | None:
+    """The merge prompt the verify step will send for these inputs,
+    computed before any call: the one merge turn over the goldens that
+    ground and survive the quote check -- the same staging gate and the
+    same prompt builders `verify_rows` sends it with -- or `None` when
+    no golden survives, which is the gate that leaves the verify call
+    unmade. The bench probe sizes the verify step's own call budget from
+    this before the call is made. A nonce of the run's own length prices
+    the same prompt either way: the bound counts bytes."""
+    old_lines = old_lines_from_diff(diff)
+    staged = _stage(
+        [row for row in rows if verify_skip_reason(row) is None],
+        sources,
+        old_lines,
+    )
+    verified = [finding for finding in _minted(staged) if finding.verified]
+    if not verified:
+        return None
+    block = findings_block(verified)
+    return merge_system(nonce) + merge_turn(event, block, None, (), nonce)
 
 
 def _grounded(
