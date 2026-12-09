@@ -2043,7 +2043,17 @@ def _create_attempts(run: _Run) -> None:
             # outcome unknown and stops, the delete staying with the
             # sweep (#934 fix round 1). A body whose own `retryable` is
             # false is the server's word that no retry would succeed,
-            # whatever the status.
+            # whatever the status. A create refusal -- every
+            # `CreateRefusedError` subclass, the org gate's exhausted
+            # queue among them -- is definitive in the direction D62
+            # gives a 429-derived ending: the server did not act, so
+            # nothing of this create exists, and the outcome returns to
+            # `not started` before the raise, so the destroyer reports
+            # NOT_CREATED and the ledger entry clears instead of a
+            # phantom may-exist name and a `sweep --force-live` target
+            # for a Sprite that never was.
+            if isinstance(exc, CreateRefusedError):
+                run.create.outcome = "not started"
             if (
                 not run.owned_names
                 or not _is_verdict_loss(exc)

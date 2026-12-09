@@ -14,13 +14,15 @@ import pytest
 
 from atlas_reviewer import sprite_gate
 from atlas_reviewer.attestation import LensState
+from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.coordinator import (
     SPRITE_QUEUE_REASON,
     SPRITE_QUEUE_REPROVISION_REASON,
 )
+from atlas_reviewer.domain import CleanupStatus
 from atlas_reviewer.fakes import ScriptedLensModel
-from atlas_reviewer.ports import RateLimitedError, RefusedError
-from atlas_reviewer.runner import RETRY_AFTER_CAP_S
+from atlas_reviewer.ports import BoundaryError, RateLimitedError, RefusedError
+from atlas_reviewer.runner import RETRY_AFTER_CAP_S, lens_runner_name
 from atlas_reviewer.sprite_gate import (
     CONCURRENT_LIMIT_CODE,
     RATE_LIMIT_CODE,
@@ -35,9 +37,10 @@ from atlas_reviewer.sprite_gate import (
 )
 from atlas_reviewer.telemetry import Telemetry
 
-from .agentic import BODY, LENS, LIMITS, READ_ALL
-from .helpers import FakeClock, LocalSprites, StubLibrary
+from .agentic import BODY, LENS, LIMITS, READ_ALL, TOP, tools
+from .helpers import HEAD, OLD, FakeClock, LocalSprites, StubLibrary, source_tarball
 from .test_coordinator import (
+    EVENT,
     OTHER,
     OTHER_BODY,
     PLAN,
@@ -392,6 +395,21 @@ def test_a_429_that_never_clears_is_not_run_with_its_reason(tmp_path, monkeypatc
         if event.phase == "create" and event.step == "sprite queue exhausted"
     ]  # fmt: skip
     assert len(exhausted) >= 1, [event.step for event in telemetry.events]
+    # The exhausted create is definitive that nothing was made: the
+    # destroyer reports NOT_CREATED -- the outcome returned to `not
+    # started` on the refusal -- not the DESTROY_UNVERIFIED an unknown
+    # outcome would render, and the ledger entry clears with it (the
+    # runner's own suite pins that pairing), so no phantom may-exist
+    # name and no `sweep --force-live` target survives a Sprite no 429
+    # ever made.
+    destroy_outcomes = [
+        event.fields["cleanup"]
+        for event in telemetry.events
+        if event.phase == "destroy" and event.step == "outcome"
+    ]  # fmt: skip
+    assert destroy_outcomes and all(
+        cleanup == CleanupStatus.NOT_CREATED.value for cleanup in destroy_outcomes
+    ), destroy_outcomes
 
 
 def test_the_gate_waits_a_concurrent_429_out_and_tries_again():
@@ -839,8 +857,9 @@ def test_a_running_limit_setting_is_validated(monkeypatch):
 
 def test_one_org_shares_one_limiter_and_another_gets_its_own():
     """The registry is keyed by the org: two reviews of one org queue on
-    one line; a second org's reviews -- the fork flow's -- queue on
-    their own and never wait on the first org's slots."""
+    one line; a second org's key -- what the fork-per-lens flow's client
+    will carry when its layers wire it -- queues on its own line and
+    never waits on the first org's slots."""
     first = limiter_for("sprites-org-a")
     second = limiter_for("sprites-org-a")
     other = limiter_for("sprites-org-b")
@@ -912,3 +931,97 @@ def test_a_queue_that_runs_out_records_its_exhaustion():
         if event.phase == "sprite slot" and event.step == "queue exhausted"
     ]  # fmt: skip
     assert len(exhausted) == 1
+
+
+# The sweep test's own change: a module whose `if` line the diff rewrites,
+# so the review's background sweep has a spec to run.
+SWEEP_BASE_FILES = {
+    "clamp.py": b"def clamp(x):\n    if x > 10:\n        return 10\n    return x\n"
+}
+SWEEP_HEAD_FILES = {
+    "clamp.py": b"def clamp(x):\n    if x >= 10:\n        return 10\n    return x\n"
+}
+SWEEP_DIFF = """diff --git a/clamp.py b/clamp.py
+index 1111111..2222222 100644
+--- a/clamp.py
++++ b/clamp.py
+@@ -1,4 +1,4 @@
+ def clamp(x):
+-    if x > 10:
++    if x >= 10:
+         return 10
+     return x
+"""
+READ_CLAMP = tools(("diff_file", {"path": "clamp.py"}))
+
+
+def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monkeypatch):
+    """The background sweep's runner shares the gated api and takes no
+    slot: its create waits the org's 429 out through the gate -- the
+    `sprites 429 wait` event names the sweep's runner -- and the sweep
+    still runs while every lens is queued out by the full cap. Kills the
+    wiring's two reverts: with the sweep built before the gate wraps the
+    api, the sweep's 429 goes to the runner's own count-bounded loop and
+    no gate wait event names it; with the sweep taking a slot, the full
+    cap queues the sweep out too and no sweep create happens at all."""
+    clock = FakeClock()
+
+    class FullLimiter(SpriteSlotLimiter):
+        def __init__(self):
+            super().__init__(1)
+
+        def acquire(self, remaining):
+            return False
+
+    sprite_gate._limiters[OrgSprites.org_key] = FullLimiter()
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+    state = {"sweep_refused": False}
+
+    class SweepBusy(OrgSprites):
+        def create(self, name):
+            if name.startswith(sweep_base) and not state["sweep_refused"]:
+                state["sweep_refused"] = True
+                self._record("create", name)
+                raise RateLimitedError(
+                    "Sprites HTTP 429 for POST /v1/sprites",
+                    error_code=CONCURRENT_LIMIT_CODE,
+                )
+            return super().create(name)
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if name.startswith(sweep_base):
+                # The sweep's body ends at its first exec, so this test
+                # measures the create's path, not the mutation run.
+                raise BoundaryError("Sprites HTTP 500 for POST (the sweep ends here)")
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    monkeypatch.setattr(sprite_gate, "_sleep", lambda seconds: None)
+    telemetry = Telemetry(clock, None)
+    trees = SourceTrees(
+        source_tarball(SWEEP_BASE_FILES, TOP),
+        source_tarball(SWEEP_HEAD_FILES, TOP),
+        OLD,
+        HEAD,
+    )
+    result, sprites = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_CLAMP, _acknowledge]),
+        models=[ScriptedLensModel([READ_CLAMP, _acknowledge])],
+        diff=SWEEP_DIFF, the_trees=trees, library=StubLibrary({LENS: BODY}),
+        sprites=SweepBusy(), clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    sweep_waits = [
+        event for event in telemetry.events
+        if event.phase == "create"
+        and event.step == "sprites 429 wait"
+        and str(event.fields.get("runner", "")).startswith(sweep_base)
+    ]  # fmt: skip
+    assert len(sweep_waits) == 1, [
+        (event.step, dict(event.fields))
+        for event in telemetry.events
+        if event.phase == "create"
+    ]
+    created = [call[1] for call in sprites.calls if call[0] == "create"]
+    assert any(name.startswith(sweep_base) for name in created), created
+    lens = result.lenses[0]
+    assert lens.state is LensState.NOT_RUN
+    assert lens.reason == SPRITE_QUEUE_REASON
