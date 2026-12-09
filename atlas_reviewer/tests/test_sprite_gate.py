@@ -39,6 +39,7 @@ from atlas_reviewer.redact import Redactor, redact
 from atlas_reviewer.runner import (
     RETRY_AFTER_CAP_S,
     TOOLCHAIN_ROOT,
+    CreateRefusedError,
     lens_runner_name,
 )
 from atlas_reviewer.sprite_gate import (
@@ -371,6 +372,38 @@ def test_a_halted_review_spends_no_reprovision():
     assert report.status is RunnerStatus.FAILED
     assert "halted" in note, note
     assert len(earlier) == 1
+
+
+def test_a_halted_review_spends_no_reprovision_on_a_refused_first_create():
+    """A halt that lands before a refused first create is answered leaves
+    the re-provision unspent: the refusal propagates as the first
+    create's own, and no second create is attempted. Kills the refused
+    branch's halt clause: without it the second provision call runs, so
+    two creates are counted and the refusal that propagates is the
+    re-provision's own subclass -- which a bare `pytest.raises` on the
+    base class would still accept, so the count and the exact type are
+    what fail."""
+    spend = Spend(LIMITS.resolve())
+    provisioned: list[int] = []
+
+    def provision():
+        provisioned.append(1)
+        raise CreateRefusedError("refused")
+
+    spend.halt("model key out of credit")
+    with pytest.raises(CreateRefusedError) as excinfo:
+        _provisioned_report(
+            provision,
+            turns=(),
+            deadline=FakeClock().monotonic() + 600.0,
+            clock=FakeClock(),
+            scrub=redact,
+            telemetry=None,
+            lens=LENS,
+            spend=spend,
+        )
+    assert provisioned == [1]
+    assert type(excinfo.value) is CreateRefusedError
 
 
 def test_a_sweep_thread_starting_after_a_halt_creates_nothing():

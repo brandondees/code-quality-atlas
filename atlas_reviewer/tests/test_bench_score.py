@@ -192,6 +192,10 @@ def test_a_fetched_scratch_directory_is_a_rows_directory_the_scorer_takes(
         ),
         encoding="utf-8",
     )
+    # The marker is rewritten to a pin that is not the module's own, so
+    # the assertion below tells a report that read the marker from one
+    # that named `bench_fetch.REVISION`.
+    (dest / "REVISION").write_text("f" * 40 + "\n", encoding="utf-8")
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         ["eval-bench", "--runs", str(runs), "--rows", str(dest), "--version", "v1"],
@@ -205,8 +209,8 @@ def test_a_fetched_scratch_directory_is_a_rows_directory_the_scorer_takes(
     (result,) = report["results"]
     assert result["own_score"]["hits_on_correct"] == 1
     # The report names the revision the supplied rows were read at: the
-    # fetched scratch directory carries its fetch's pin.
-    assert report["dataset_revision"] == bench_fetch.REVISION
+    # pin the scratch directory's marker carries.
+    assert report["dataset_revision"] == "f" * 40
 
 
 def test_eval_bench_names_the_checked_in_slice_when_the_rows_carry_no_pin(

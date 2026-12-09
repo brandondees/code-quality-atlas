@@ -508,12 +508,19 @@ class TelemetrySpanSink:
             # acquisition record names its reason in a field), and error
             # text under the default OK status -- the upload fallback's
             # fs/write-unavailable note -- is informational, not a failure.
-            # The text is only ever the status's description.
+            # Under ERROR the text is the status's description; under any
+            # other status it stays on the span as `atlas.error_note`,
+            # scrubbed and cut to the same length, so the note can be read
+            # in the trace without the span being errored (issue #1094).
             if event.status == ERROR:
                 description = (
                     self._scrub(event.error)[:_ERROR_CHARS] if event.error else ""
                 )
                 span.set_status(Status(StatusCode.ERROR, description))
+            elif event.error:
+                span.set_attribute(
+                    "atlas.error_note", self._scrub(event.error)[:_ERROR_CHARS]
+                )
         finally:
             span.end(end_time=end)
 
@@ -541,8 +548,10 @@ def _current_lens() -> str:
 
 
 # Event field names the sink never passes through: they would collide
-# with the span's own ``atlas.phase`` and ``atlas.lens`` attributes.
-_RESERVED_FIELDS = frozenset({"phase", "lens"})
+# with the span's own ``atlas.phase`` and ``atlas.lens`` attributes, or
+# with ``atlas.error_note``, which only a non-error event's own error text
+# sets.
+_RESERVED_FIELDS = frozenset({"phase", "lens", "error_note"})
 
 
 class _TracedModel:

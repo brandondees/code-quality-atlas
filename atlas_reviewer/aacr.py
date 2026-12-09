@@ -143,15 +143,22 @@ def _span(start: object, end: object, where: str) -> tuple[int | None, int | Non
     # -- so the span is completed and normalized instead of refusing the
     # row. A row with neither endpoint stays spanless: the vendor's
     # sentence names neither shape, and the scorer skips it.
+    # Each supplied endpoint is checked under its own field name before
+    # the fill, so a malformed to_line is not reported as from_line.
     if start is None:
-        start = end
+        first = last = _line(end, where, "to_line")
     elif end is None:
-        end = start
-    if isinstance(start, bool) or not isinstance(start, int) or start < 1:
-        raise EvalFormatError(f"{where} from_line must be a positive integer")
-    if isinstance(end, bool) or not isinstance(end, int) or end < 1:
-        raise EvalFormatError(f"{where} to_line must be a positive integer")
-    return min(start, end), max(start, end)
+        first = last = _line(start, where, "from_line")
+    else:
+        first = _line(start, where, "from_line")
+        last = _line(end, where, "to_line")
+    return min(first, last), max(first, last)
+
+
+def _line(value: object, where: str, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise EvalFormatError(f"{where} {field} must be a positive integer")
+    return value
 
 
 def _text(value: object, where: str, field: str) -> str:

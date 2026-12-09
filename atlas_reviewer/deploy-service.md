@@ -108,7 +108,9 @@ standing in for it is what people request or assign. Unset, the native
 trigger is off and the comment trigger is the only way to ask. A
 repository adds team identities with the `review_request_teams:` line
 of its default-branch `REVIEW.md` (`<org>/<slug>` entries, matched
-against the payload's `requested_team` alone), and may restrict which
+from the payload alone, with no membership lookup: the `requested_team`
+slug against an entry's slug, and the repository's own owner against
+its org), and may restrict which
 of the two native actions apply with `review_request_actions:`
 (`review_requested`, `assigned`; both by default). The native trigger
 runs the same requester gate the comment trigger does -- the

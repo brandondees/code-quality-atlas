@@ -184,9 +184,17 @@ def test_a_fenced_example_is_not_live_config():
     assert admission.notes == ()
     # An unbalanced fence skips the rest of the file -- the same
     # bounded, fail-open shape the review-side scan accepts: a missed
-    # line, never a wrong value.
-    unbalanced = parse_repo_admission("~~~\nreview_requesters: owner, user:anyone\n")
+    # line, never a wrong value. The skip is named in the notes (issue
+    # #1082), so the operator's record says why the keys did not apply.
+    # Mutant: the end-of-text check removed, which drops the lines with
+    # no note at all.
+    unbalanced = parse_repo_admission(
+        "~~~\nreview_requesters: owner, user:anyone\nreview_skip_events: opened\n"
+    )
     assert unbalanced.requesters == ()
+    assert unbalanced.skip_events == frozenset()
+    assert len(unbalanced.notes) == 1
+    assert "opens a code fence that never closes" in unbalanced.notes[0]
 
 
 def test_more_entries_than_the_cap_is_unusable():

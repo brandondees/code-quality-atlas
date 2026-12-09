@@ -2857,6 +2857,17 @@ def _grounding_evidence(
                     # nothing and rerun; the span names them (trace-only,
                     # issue #926), beside the backed and rerun lists.
                     note.set("atlas.grounding.swallowed", "; ".join(swallowed))
+                step_gated = [
+                    command.command for command in plan.commands if command.step_skipped
+                ]
+                if step_gated:
+                    # Commands whose step carries an `if:` or runs under a
+                    # `shell:` other than bash -- the two causes
+                    # `GroundingCommand.step_skipped` merges -- back
+                    # nothing either; they get their own list so a trace
+                    # can tell them from the swallowed ones (trace-only,
+                    # issue #1092).
+                    note.set("atlas.grounding.step_gated", "; ".join(step_gated))
             _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass

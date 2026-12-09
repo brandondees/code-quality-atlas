@@ -1362,9 +1362,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         if not isinstance(ref, str) or not ref:
             raise UsageError("the pull request has no base ref")
         # The source archive's limits, read once here and threaded through
-        # every check of the run (the repo-config read now; the runners,
-        # the quote checker and the staging as the slices land), the same
-        # parse the other commands do.
+        # every check of the run (the source fetch, the repo-config read,
+        # and the runners, the quote checker and the staging through
+        # `review_lenses`' `unpack`), the same parse the other commands do.
         _source_limits = _configured_source_limits(env)
         trees = fetch_sources(
             github, event.repo, ref, event.head_sha, unpack=_source_limits
@@ -3764,6 +3764,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         verify_plan,
         ceiling,
         judge_provider,
+        limits,
     )
     payload = {
         "informational": True,
@@ -3788,6 +3789,7 @@ def _probe_verify_section(
     verify_plan: tuple[CallLimits, Decimal, str | None] | None,
     ceiling: Decimal,
     judge_provider: OpenRouterProvider | None,
+    limits: UnpackLimits,
 ) -> Mapping[str, Any]:
     """The report's verify section: the verify step run under its own
     budget, or the named reason it did not run.
@@ -3797,19 +3799,42 @@ def _probe_verify_section(
     pass the ceiling together. A ceiling the judge's calls spent past the
     verify step's plan degrades the verify step to `not_run` with that
     named -- the judge's results are already paid for, so they stay in
-    the report -- rather than refusing and losing the paid work."""
+    the report -- rather than refusing and losing the paid work.
+
+    `limits` is the source caps the probe's front pass parsed: the verify
+    step reads the head tree under the same object the grounding check
+    used, not a second parse of the environment."""
     if verify_provider is None:
-        return _probe_verification(args, run, pr_rows, fixture, verify_drops, None)
+        return _probe_verification(
+            args, run, pr_rows, fixture, verify_drops, None, limits
+        )
     assert verify_plan is not None, "the sizing pass sized the verify step's budget"
     verify_limits, verify_planned, nonce = verify_plan
     not_run_reason = _install_verify_budget(
         ceiling, judge_provider, verify_provider, verify_limits, verify_planned
     )
     if not_run_reason is not None:
-        return {"not_run": not_run_reason, "model": None}
+        return {
+            "not_run": not_run_reason,
+            "model": None,
+            "cost_usd": _verify_cost_usd(verify_provider),
+        }
     return _probe_verification(
-        args, run, pr_rows, fixture, verify_drops, verify_provider, nonce
+        args, run, pr_rows, fixture, verify_drops, verify_provider, limits, nonce
     )
+
+
+def _verify_cost_usd(verify_provider: OpenRouterProvider | None) -> float | None:
+    """The verify section's `cost_usd`: the dollars the live verify
+    provider's own budget has committed -- each call at its settled
+    actual when one was reported, at its reservation otherwise, a held
+    reservation included -- or None when no live verify provider exists
+    (the scripted verify model, or no verify model at all), so an
+    unmeasured spend is never read as a zero. Dollars only: the budget
+    keeps no token totals."""
+    if verify_provider is None:
+        return None
+    return float(verify_provider.budget.committed_usd())
 
 
 def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
@@ -4015,6 +4040,7 @@ def _probe_verification(
     fixture: Path,
     verify_drops: Mapping[str, str] | None,
     verify_provider: OpenRouterProvider | None,
+    limits: UnpackLimits,
     nonce: str | None = None,
 ) -> Mapping[str, Any]:
     """The verify step over the golden comments, or the named reason it
@@ -4023,7 +4049,9 @@ def _probe_verification(
     section records which verify model ran -- the scripted marker, or
     the live model's id. The grounding inputs and the live providers
     were checked and preflighted at the probe's front; here they are
-    used and read.
+    used and read, and `limits` is the source caps that front pass
+    parsed. The section's `cost_usd` is the live verify provider's
+    committed dollars, None when no live provider exists.
 
     A live model call that fails -- a timeout, or a reservation the
     step's own budget refuses -- is a boundary, and the report names it
@@ -4035,6 +4063,7 @@ def _probe_verification(
             "not_run": "no verify model: pass --verify-script for the offline "
             "rehearsal, or --allow-live-inference for the live merge call",
             "model": None,
+            "cost_usd": None,
         }
     head_tree = fixture / "source.tar.gz"
     pull_diff = fixture / "pull.diff"
@@ -4053,7 +4082,7 @@ def _probe_verification(
         head_tree.read_bytes(),
         diff,
         sorted({row.path for row in pr_rows}),
-        source_limits(run.env),
+        limits,
     )
     if nonce is None:
         nonce = secrets.token_hex(NONCE_BYTES)
@@ -4063,8 +4092,13 @@ def _probe_verification(
         return {
             "not_run": f"the verify step's model call failed: {exc}",
             "model": model_name,
+            "cost_usd": _verify_cost_usd(verify_provider),
         }
-    return {**report, "model": model_name}
+    return {
+        **report,
+        "model": model_name,
+        "cost_usd": _verify_cost_usd(verify_provider),
+    }
 
 
 class ScriptedVerifyModel:
@@ -4139,14 +4173,20 @@ def _bench_provider(
         # review configures its own route right after); the probe's model
         # is the one the operator named, so the route is configured here,
         # mirroring the review's factory -> configure -> preflight order.
-        provider.configure(
-            model_route(
+        # A route the environment's settings cannot build -- a malformed
+        # provider allowlist, say -- is the operator's input, refused as
+        # a usage error like every other front-pass refusal, not as a
+        # boundary failure.
+        try:
+            route = model_route(
                 run.env,
                 model=model_id,
                 allow_safety_retention=False,
                 require_zdr=None,
             )
-        )
+        except BoundaryError as exc:
+            raise UsageError(f"the probe model's route is unusable: {exc}") from exc
+        provider.configure(route)
     else:
         provider = OpenRouterProvider(
             UrllibTransport(), key, limits=CallLimits(), model_id=model_id

@@ -32,10 +32,12 @@ outcomes the labels read:
 - dropped on an incorrect-labeled golden: the step caught it.
 
 The mode runs offline against a scripted model; the real merge call is
-the operator's, the same way the review's own is. The verify call makes
-no spend accounting in this mode -- the calls go through the bare
-provider port, not the review's budget -- which is a known gap, not a
-decision.
+the operator's, the same way the review's own is. This module keeps no
+spend accounting of its own: it calls the model through the bare
+provider port. `bench-probe` gives its live verify provider a budget
+sized to the step (D1117) and reports that budget's committed dollars
+as the verification section's `cost_usd`; the scripted model has no
+budget and reports none.
 """
 
 from __future__ import annotations

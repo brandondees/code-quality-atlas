@@ -2232,3 +2232,51 @@ def test_error_text_under_an_ok_status_is_not_an_errored_span():
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     assert span.status.status_code != StatusCode.ERROR
+    # The note is kept, as an attribute: dropping the `elif event.error`
+    # branch leaves the span with no trace of the text and fails here.
+    assert span.attributes["atlas.error_note"] == "Sprites HTTP 404 for PUT"
+
+
+def test_an_ok_event_s_error_note_is_scrubbed_and_cut_to_the_error_length():
+    """The note is event text like any other the span carries: a secret in
+    it is redacted before it is set, and it is cut to the status
+    description's length. Setting the raw `event.error` fails the first
+    two asserts; dropping the cut fails the last."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event("upload", "fs/write unavailable", error=f"PUT {SECRET} " + "x" * 400)
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    note = span.attributes["atlas.error_note"]
+    assert SECRET not in note
+    assert "[REDACTED:" in note
+    assert len(note) == 200
+
+
+def test_an_errored_event_carries_its_text_as_the_status_not_as_a_note():
+    """Under ERROR the text is the status description only. An
+    unconditional `atlas.error_note` would repeat it on every failed span
+    that has text and fails here."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("create", "create sprite", status="error", error="boom"))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "boom"
+    assert "atlas.error_note" not in span.attributes
+
+
+def test_an_event_field_cannot_stand_in_for_the_error_note():
+    """`error_note` is a reserved field name: an event with no error text
+    and a field of that name sets no `atlas.error_note`, so the attribute
+    is only ever the event's own error text. Removing the name from the
+    reserved set passes the field through and fails here."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("upload", "put", fields={"error_note": "from a field"}))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "atlas.error_note" not in span.attributes

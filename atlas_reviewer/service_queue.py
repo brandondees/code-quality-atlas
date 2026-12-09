@@ -83,7 +83,7 @@ class Job:
     # that the head was never requested.
     requested_reviewer: str = ""
     # The send's final-read mark (#1052): set, in memory only, by the
-    # board when the worker takes the identity it will remove, so an
+    # board when the worker takes its final read of the identity, so an
     # attach landing after that read is refused into the remover instead
     # of promising a cleanup nothing will do. Not persisted: a restart
     # forgets it, and the already-posted retry re-decides, which is what
@@ -470,9 +470,12 @@ class Board:
         with the send's own final read (`begin_cleanup`): before that
         read, the attach lands and the in-flight send removes the pin;
         after it, the decision is closed and the attach is refused into
-        the remover, whose ledger gate -- the head was just posted --
-        removes the pin the refused request left. Either way the pin
-        does not outlive the review that served it. A re-request of the
+        the remover. After a served review the remover's ledger gate
+        -- the head was just posted -- removes the pin the refused
+        request left, so the pin does not outlive the review that
+        served it. After a refused send (#1087) the ledger does not
+        carry the head, and the remover records the pin as kept. A
+        re-request of the
         identity the job already carries attaches cleanly: it is the
         same request delivered twice."""
         with self._cv:
@@ -501,12 +504,16 @@ class Board:
             return "none", ""
 
     def begin_cleanup(self, job: Job) -> str:
-        """The send's final read of the pending-review identity it will
-        remove (#1052), taken under the queue lock together with the
-        decision that the read is final: an attach landing before this
-        call is honored by the send, an attach landing after it is
-        refused into the remover, whose ledger gate -- the head was just
-        posted -- removes the pin the refused request left. The mark is
+        """The send's final read of the pending-review identity (#1052),
+        taken under the queue lock together with the decision that the
+        read is final: an attach landing before this call is honored by
+        the send, an attach landing after it is refused into the
+        remover. A served review's send removes the identity it read,
+        and the remover's ledger gate -- the head was just posted --
+        removes the pin a refused request left. A refused send (#1087)
+        takes the same read and removes nothing: it records the pin as
+        kept, and so does the remover, whose ledger does not carry the
+        head. The mark is
         in-memory only: a restart forgets it, and the already-posted
         retry re-decides, which is what heals a crash between the read
         and the removal."""
