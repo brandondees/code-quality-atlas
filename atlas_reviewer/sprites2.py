@@ -100,8 +100,8 @@ DEFAULT_RAM_GB = 1.0
 RAM_TOLERANCE_GB = 0.001
 # The read-after-delete lag the 2026-12-09 sweep measured against the
 # beta: a delete stream's `sprite_deleted` event landed and a GET of the
-# same name still listed the Sprite for a short while after -- all 41
-# runners of that morning's review were gone when the org was listed
+# same name still listed the Sprite for a short while after -- every
+# runner of that morning's review was gone when the org was listed
 # minutes later, so the record lagged, not the delete. This many
 # re-checks of the existence check, on the runner's bounded settle
 # schedule (`runner`'s `DELETE_SETTLE_*` constants), stand between a
