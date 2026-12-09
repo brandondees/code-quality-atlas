@@ -259,7 +259,6 @@ from atlas_reviewer.review_wide import (
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
-    EXEC_STDIN_MAX_BYTES,
     FIRST_FRAME_BUDGET_S,
     SETUP_FILE_MAX_BYTES,
     TOOLCHAIN_ROOT,
@@ -298,7 +297,7 @@ from atlas_reviewer.snapshot import (
     utc_z,
     write_snapshot,
 )
-from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.source_limits import source_limits
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
@@ -3748,9 +3747,9 @@ def _probe_grounding_inputs(fixture: Path) -> None:
             "fixture with snapshot-build"
         )
     data = head_tree.read_bytes()
-    refused = refused_archive(data)
+    refused = refused_archive(data, DEFAULT_UNPACK)
     if refused is not None:
-        if len(data) > EXEC_STDIN_MAX_BYTES:
+        if len(data) > DEFAULT_UNPACK.max_archive_bytes:
             # The tree was built with snapshot-build: the cap is the
             # review's own, and rebuilding cannot shrink the target
             # repo's tree. Raising the cap is a pending design decision.

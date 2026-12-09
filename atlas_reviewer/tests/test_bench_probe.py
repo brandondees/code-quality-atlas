@@ -1272,7 +1272,9 @@ def test_the_probe_judge_preflight_takes_the_key_ceiling():
         )
 
 
-def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
+def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(
+    tmp_path, monkeypatch
+):
     """A head tree over the review's archive cap is refused with what
     actually went wrong: the target repo's tree is over the review's
     limit and snapshot-build cannot shrink it -- the fixture *was* built
@@ -1282,16 +1284,21 @@ def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
-    from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
+    from atlas_reviewer.source_archive import UnpackLimits
     from atlas_reviewer.tests.helpers import FIXTURE
+
+    # The cap is the archive limits' own (`max_archive_bytes`), 128 MiB by
+    # default; a small one here keeps the over-cap file small.
+    cap = 4096
+    monkeypatch.setattr(cli, "DEFAULT_UNPACK", UnpackLimits(max_archive_bytes=cap))
 
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
     _leak_cut(fixture)
     # The size cap is checked before the archive is parsed, so the bytes
-    # only have to be over it -- one byte over the review's own upload
+    # only have to be over it -- one byte over the review's own archive
     # limit, as test_runner_lifecycle drives refused_archive itself.
-    (fixture / "source.tar.gz").write_bytes(b"\0" * (EXEC_STDIN_MAX_BYTES + 1))
+    (fixture / "source.tar.gz").write_bytes(b"\0" * (cap + 1))
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [
