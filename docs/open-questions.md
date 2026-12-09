@@ -805,7 +805,9 @@ more call cannot be settled: the first run exported no trace to
 compare against.
 
 What the exported trace adds (1,608 spans; 145 model calls, 267 tool
-calls):
+calls). The post counts 146 calls and $2.200 settled; the trace holds
+145 and $2.198, so one call of about $0.002 has no span, and which
+one is not known:
 
 - *The context bound is measured, not only inferred.* The largest
   prompt any call sent was 298,556 tokens, under the 436,000 share.
@@ -829,8 +831,7 @@ calls):
 So the continuation round cost 45% of the review and bought one new
 diff page. All eight defects were still reported, which on a
 generated fixture with greppable seeds says little about recall on a
-real diff of this size.
-One run each; a generated diff.
+real diff of this size (one run each; a generated diff).
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 
