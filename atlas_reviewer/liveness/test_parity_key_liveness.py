@@ -76,6 +76,32 @@ def _ensure_commit(commit: str) -> None:
         _git("fetch", "origin", commit)
 
 
+def _isolate_pytest_config(worktree: Path) -> None:
+    """Stop pytest's inifile discovery at the worktree's own root.
+
+    The worktrees live under this repo's `.git/`, so the worktree tree is
+    nested inside the live checkout -- and pytest, finding no ini of its
+    own in a worktree of an older commit, keeps searching upward and adopts
+    the *live* repo's `pyproject.toml` as its configfile (and its rootdir)
+    the moment that file gains a `[tool.pytest.ini_options]` section. Every
+    config setting the live repo carries then applies to the anchor suite's
+    run of the anchor tree -- the sharding PR's repo-wide
+    `error::pytest.PytestUnhandledThreadExceptionWarning` filter reached the
+    anchor commits' own racy leak that way and turned a warning-only noise
+    into mutant-run-only failures, staling the mutant spans (round-2 review
+    on the sharding PR) -- and any future repo-level pytest option would
+    leak the same way. An empty `pytest.ini` in the worktree root ends the
+    upward search: rootdir and configfile become the worktree itself, which
+    is exactly the no-config-at-all behavior the anchor runs had before the
+    live repo carried any pytest section, and an anchor commit that tracks
+    its own `pytest.ini` keeps governing its own run. The file is
+    untracked, so the mutant spec's `git checkout` of its target file and
+    the teardown's forced worktree removal are untouched by it."""
+    ini = worktree / "pytest.ini"
+    if not ini.exists():
+        ini.write_text("", encoding="utf-8")
+
+
 def _worktree(commit: str) -> Path:
     if commit in _WORKTREES:
         return _WORKTREES[commit]
@@ -83,6 +109,7 @@ def _worktree(commit: str) -> Path:
     target = _REPO / ".git" / "liveness-worktrees" / commit[:12]
     target.parent.mkdir(parents=True, exist_ok=True)
     _git("worktree", "add", "--quiet", str(target), commit, "--detach")
+    _isolate_pytest_config(target)
     _WORKTREES[commit] = target
     return target
 
