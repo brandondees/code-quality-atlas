@@ -9,6 +9,7 @@ and reports information only -- there is no gate field to pass or fail.
 
 import io
 import json
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -257,6 +258,65 @@ def test_eval_bench_names_the_checked_in_slice_when_the_rows_carry_no_pin(
     payload = json.loads(out.getvalue())
     (report,) = payload["benchmarks"]
     assert report["dataset_revision"].startswith("the checked-in fixture slice")
+
+
+@pytest.mark.parametrize("content", ["", "\n", " \t\n"])
+def test_supplied_revision_refuses_an_empty_marker(tmp_path: Path, content: str):
+    """A `REVISION` file that is empty or holds only whitespace is
+    refused with the file named: the directory claims a fetch and names
+    no revision. Fails on revert, where `supplied_revision` fell through
+    and returned the checked-in fixture slice's sentence. A directory
+    with no marker at all still reads as the fixture slice."""
+    marker = tmp_path / "REVISION"
+    marker.write_text(content, encoding="utf-8")
+    with pytest.raises(EvalFormatError, match="is empty") as refused:
+        bench_fetch.supplied_revision(tmp_path)
+    assert str(marker) in str(refused.value)
+    marker.unlink()
+    assert bench_fetch.supplied_revision(tmp_path).startswith(
+        "the checked-in fixture slice"
+    )
+
+
+def test_eval_bench_refuses_an_empty_revision_marker_as_usage(tmp_path: Path):
+    """`eval-bench` over a rows directory whose `REVISION` file is
+    whitespace-only exits 2 naming the file and writes no report. Fails
+    on revert, where the report was written with the fixture slice's
+    sentence as its `dataset_revision`, and on a mutant that drops the
+    command's `EvalFormatError` mapping for the revision read, where
+    the refusal escapes as a traceback instead of exit 2."""
+    rows = tmp_path / "rows"
+    shutil.copytree(aacr.FIXTURE_DIR, rows)
+    (rows / "REVISION").write_text("  \n", encoding="utf-8")
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 7952,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "4936d01872b8719ede33f9a11dc8e898c33d39e4",
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["eval-bench", "--runs", str(runs), "--rows", str(rows), "--version", "v1"],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert str(rows / "REVISION") in err.getvalue()
+    assert out.getvalue() == ""
 
 
 def test_fetch_dataset_pins_the_revision_in_its_urls():

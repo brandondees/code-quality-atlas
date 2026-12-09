@@ -166,14 +166,24 @@ def supplied_revision(rows_dir: Path) -> str:
     """The revision the supplied rows were read at, for the report's
     ``dataset_revision``. A fetched scratch directory carries its
     fetch's pinned revision (the marker ``fetch_dataset`` writes beside
-    the files); any other rows directory is the checked-in fixture
-    slice, whose README carries the pin -- reported as that, never as a
-    fetched revision the directory cannot name."""
+    the files). A rows directory with no marker file is the checked-in
+    fixture slice, whose README carries the pin -- reported as that,
+    never as a fetched revision the directory cannot name. A marker
+    file that is empty or holds only whitespace raises
+    ``EvalFormatError`` naming the file: it says the directory was
+    fetched and names no revision, so neither answer is known to be
+    true of the rows."""
     marker = rows_dir / _REVISION_FILE
     if marker.is_file():
         revision = marker.read_text(encoding="utf-8").strip()
-        if revision:
-            return revision
+        if not revision:
+            raise EvalFormatError(
+                f"{marker} is empty: a fetched rows directory names its "
+                "revision there; re-fetch into a fresh scratch directory, "
+                "or remove the file if these rows are the checked-in "
+                "fixture slice"
+            )
+        return revision
     return "the checked-in fixture slice (atlas_reviewer/fixtures/aacr/README.md carries the pin)"
 
 

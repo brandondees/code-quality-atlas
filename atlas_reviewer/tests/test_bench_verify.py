@@ -355,6 +355,52 @@ def test_a_left_side_span_absent_from_the_diff_is_not_grounded():
     assert "grounds on nothing among the diff's removed lines" in row["drop_reason"]
 
 
+def test_a_mixed_left_side_span_is_named_as_its_own_gap_class():
+    """A left-side golden whose span takes in a context line and two
+    removed lines is not grounded on its removed run -- it never reaches
+    the verify call and is dropped -- and the report names it as a mixed
+    span: its row id under `mixed_left_spans` and its own drop reason. A
+    left-side span with no removed line at all keeps the general
+    ungrounded reason and stays out of the list, and so does a span
+    made only of removed lines, which grounds. Mutants: `mixed_span`
+    never set (the list is empty and the reason is the general one);
+    the class widened to every ungrounded left-side span (row 90 joins
+    the list); a mixed span grounded on its removed run (the row reads
+    verified and the merge prompt cites it)."""
+    # Old line 1 is context; old lines 2-3 are removed.
+    diff = (
+        "--- a/app.py\n+++ b/app.py\n@@ -1,3 +1,1 @@\n import os\n"
+        "-def gone_func():\n-    return 1\n"
+    )
+    tarball = source_tarball({"app.py": b"import os\n"})
+    merge = ScriptedMerge()
+    rows = [
+        _row(note="mixed", side="left", from_line=1, to_line=3),
+        _row(note="absent", side="left", from_line=90, to_line=90),
+        _row(note="removed", side="left", from_line=2, to_line=3),
+    ]
+    report = bench_verify.verify_rows(
+        rows,
+        _EVENT,
+        read_sources(tarball, diff, ("app.py",)),
+        merge,
+        _NONCE,
+        diff=diff,
+    )
+    mixed, absent, removed = report["rows"]
+    assert report["mixed_left_spans"] == [mixed["row_id"]]
+    assert mixed["verified"] is False
+    assert mixed["quote_source"] == "not grounded"
+    assert mixed["outcome"] == "dropped_correct"
+    assert "mixed left-side span" in mixed["drop_reason"]
+    assert "mixed left-side span" not in absent["drop_reason"]
+    assert "grounds on nothing among the diff's removed lines" in absent["drop_reason"]
+    assert removed["verified"] is True
+    (prompt,) = merge.prompts
+    assert " app.py:2-3 " in prompt
+    assert " app.py:1-3 " not in prompt
+
+
 def test_a_cluster_reply_merges_goldens_with_the_merge_named():
     """A cluster's merged-away golden is not a silent drop: its outcome
     is dropped with the merge named, so the filter's counts read what

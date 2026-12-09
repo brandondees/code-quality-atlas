@@ -3651,6 +3651,12 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
         recorded = load_runs(Path(args.runs))
+        # The revision of the rows that were actually supplied -- a
+        # fetched scratch directory names its own fetch's pin; a
+        # directory with no marker is the checked-in fixture slice,
+        # whose README carries the pin; an empty marker is refused here
+        # with the file named.
+        revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(str(exc)) from exc
     versions = (args.version,) if args.version else _row_versions(rows)
@@ -3678,11 +3684,7 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
             bench_report(
                 scored,
                 dataset_version=version,
-                # The revision of the rows that were actually supplied --
-                # a fetched scratch directory names its own fetch's pin;
-                # anything else is the checked-in fixture slice, whose
-                # README carries the pin.
-                dataset_revision=bench_supplied_revision(Path(args.rows)),
+                dataset_revision=revision,
                 runs_skipped=skipped_runs,
             )
         )
@@ -3754,6 +3756,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         args.provider = "openrouter"
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+        # The rows' revision is read here, at the front pass, not where
+        # the report is built: an empty revision marker refuses before
+        # the review, the judge or the verify step spends anything.
+        revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(f"--rows {args.rows}: {exc}") from exc
     pr_rows = [row for row in rows if row.pr == args.pr]
@@ -3846,7 +3852,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
             bench_report(
                 [scored],
                 dataset_version=version,
-                dataset_revision=bench_supplied_revision(Path(args.rows)),
+                dataset_revision=revision,
                 vendor=vendor,
             )
         )

@@ -1709,11 +1709,17 @@ judged. Every row the scorer leaves out is named with the reason -- the
 scored slice's scope (Python first), a left-side span, no line span --
 and the per-review cost readout (dollars, tokens, wall time) comes from
 the run file's own recorded usage. Exit 2 is a run or row file that does
-not parse; every report exits 0.
+not parse, or an empty `REVISION` file beside the rows (below); every
+report exits 0.
 
 `bench-fetch` fetches one dataset version into a scratch directory at a
 pinned revision, the dataset's license and card kept alongside. The
-dataset is never vendored. `snapshot-build --cut-before-first-remark`
+dataset is never vendored. The fetch writes a `REVISION` file beside the
+rows, and `eval-bench` and `bench-probe` report its content as the
+report's `dataset_revision`; a rows directory with no `REVISION` file is
+reported as the checked-in fixture slice. A `REVISION` file that is empty
+or holds only whitespace is refused with exit 2 and the file named, by
+`bench-probe` before the review runs. `snapshot-build --cut-before-first-remark`
 builds a benchmark pull request's fixture cut before the first review
 remark -- the graded comments are the answers, and the reviewed model
 must never read them. The flag is recorded in the fixture's manifest,
@@ -1750,7 +1756,12 @@ exists, and it is dollars only, with no token count. The judge's spend
 is not in the report. The verify step feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
-verify reply fails closed and is named in the report.
+verify reply fails closed and is named in the report. A left-side golden
+whose span mixes removed lines with lines the diff does not remove is not
+grounded on its removed run: it is dropped before the verify call like
+any other ungrounded golden, and a section built from the staged rows
+names it as its own class, by row id under `mixed_left_spans` and with
+its own `drop_reason`.
 `--judge-script` and `--judge-model` are two judges, and
 `--verify-script` and `--verify-model` two verify models: each pair is
 mutually exclusive.
@@ -1956,6 +1967,9 @@ entries of at most 1 MiB and 64 MiB in all; paths of plain segments, within
 directory listed as an entry before it (so unpacking creates no directory
 the walk did not count); and zero padding after the end block. Every other
 header is refused (D39, raised by D1111).
+The two archive-wide totals above are the defaults: `ATLAS_MAX_MEMBERS` set
+above 200,000 raises both with the member count (the variable table below
+gives the rates).
 
 `probe-runner --sequence setup-timing` times the repo's declared setup
 (D1014, slice 3 of the post-#966 plan): the spec is parsed from the local
@@ -2080,7 +2094,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_TEST_TIMEOUT_S` | `agentic-review` | One test process's wall clock for `run_tests` and `mutate` (D80's 2026-11-26 environment update), 30 to 600 seconds. Unset is 180 — the repo's own full suite takes about 74 seconds on the box, so a whole-suite baseline under `mutate` (two processes, one call) cannot fit under the old 60-second cap; the review's wall clocks still bound everything above this. A value that is not an integer in those bounds fails the lens's run with the variable named |
 | `ATLAS_MAX_ARCHIVE_BYTES` | every entry | The compressed source archive's cap in bytes (D1111; default 128 MiB, 1 MiB to 1 GiB). The cap the pre-runner check, the runner's own check, the quote checker, the repo-config read, the bridge staging and the tarball fetch's read bound all hold. Unset keeps the default; a value that is not a plain integer in those bounds is refused with the variable named |
 | `ATLAS_MAX_UNPACKED_BYTES` | every entry | The unpacked source tree's cap in bytes (default 1 GiB, 1 MiB to 4 GiB), the same limits object's field; the unpack time budget scales from it at the measured rate |
-| `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A value above the default scales the archive-wide metadata total with the count (384 bytes a member), so the ceiling can bind; a value at or below the default keeps the default total |
+| `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A value above the default scales the archive-wide metadata total with the count (384 bytes a member) and the path-segment total with it (20 segments a member), so the ceiling can bind; a value at or below the default keeps both default totals |
 | `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. Unset is 16,000 |
 | `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | Opt-in: the most the OpenRouter key's own credit limit may be. Unset, the key's limit is not checked and the per-review budgets cap the spend; set, a higher key -- or an unlimited one -- is refused before inference, and the refusal names this variable |
 | `ATLAS_HEAD_CHANGE_POLICY` | webhook service | The keep-or-cancel policy for a push that lands mid-review (#702, D79): `keep` (the default) decides per push and queues a kept head as the settled review's follow-up; `cancel` restores the blanket supersede. An unknown value refuses to start |

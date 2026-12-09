@@ -50,6 +50,10 @@ MIN_UNPACKED_BYTES = 1024 * 1024
 MAX_UNPACKED_BYTES_CEILING = 4 * 1024 * 1024 * 1024
 MIN_MEMBERS = 1_000
 MAX_MEMBERS_CEILING = 2_000_000
+# The average path depth the default segment total allows at the default
+# member count (4,000,000 segments over 200,000 members). A member count
+# raised above the default scales the segment total at this rate.
+SEGMENTS_PER_MEMBER = 20
 
 
 def source_limits(env: Mapping[str, str]) -> UnpackLimits:
@@ -63,7 +67,10 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
     `ATLAS_MAX_UNPACKED_BYTES` is the unpacked tree's, between
     `MIN_UNPACKED_BYTES` and `MAX_UNPACKED_BYTES_CEILING`; and
     `ATLAS_MAX_MEMBERS` is the member count's, between `MIN_MEMBERS` and
-    `MAX_MEMBERS_CEILING`. An unset or empty variable keeps that field's
+    `MAX_MEMBERS_CEILING`. A member count above the default also raises
+    the archive-wide metadata total and the path-segment total with the
+    count; a count at or below the default leaves both at their
+    defaults. An unset or empty variable keeps that field's
     default; anything else that does not parse as an integer inside the
     bounds raises `ValueError` naming the variable."""
     limits = DEFAULT_UNPACK
@@ -86,17 +93,30 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
     raw = env.get(MEMBERS_ENV, "")
     if raw != "":
         members = _bounded_int(MEMBERS_ENV, raw, MIN_MEMBERS, MAX_MEMBERS_CEILING)
-        # The archive-wide metadata total is sized for the member count
-        # (about 384 bytes of pax metadata a member), so a raised member
-        # count scales it with the count: a fixed total would refuse at
-        # the metadata cap long before the member cap a deployment
-        # configured could ever bind. Only a count above the default
-        # scales it: a count at or below the default keeps the default
-        # total, so setting the variable to its default changes nothing.
+        # The archive-wide metadata total and the path-segment total are
+        # both sized for the member count, so a raised member count
+        # scales each with the count: a fixed metadata total would
+        # refuse long before the member cap a deployment configured
+        # could ever bind, and a fixed segment total allows an average
+        # depth of only 2 at the member ceiling. The metadata
+        # total scales at 384 bytes a member (the default total is
+        # about 335 bytes a member, see `MAX_METADATA_TOTAL_BYTES`),
+        # and the segment total at the default's own average depth,
+        # `SEGMENTS_PER_MEMBER`. Only a count above the default scales
+        # them: a count at or below the default keeps both defaults, so
+        # setting the variable to its default changes nothing and a
+        # lowered count never lowers either total.
         total = DEFAULT_UNPACK.max_metadata_total_bytes
+        components = DEFAULT_UNPACK.max_path_components
         if members > DEFAULT_UNPACK.max_members:
             total = members * 384
-        limits = replace(limits, max_members=members, max_metadata_total_bytes=total)
+            components = members * SEGMENTS_PER_MEMBER
+        limits = replace(
+            limits,
+            max_members=members,
+            max_metadata_total_bytes=total,
+            max_path_components=components,
+        )
     return limits
 
 

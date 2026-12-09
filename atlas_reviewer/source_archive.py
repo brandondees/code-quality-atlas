@@ -68,7 +68,11 @@ DEFAULT_ARCHIVE_BYTES = 128 * 1024 * 1024
 MIN_ARCHIVE_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES_CEILING = 1024 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
-# 200,000 members each carrying a pax path of about 300 bytes.
+# About 335 bytes of pax metadata a member at the default 200,000
+# members (64 MiB / 200,000). `source_limits` scales a member count
+# raised above the default at 384 bytes a member instead: the two
+# figures are separate choices, neither derived from the other, so the
+# total steps up from 64 MiB to 76,800,384 bytes at 200,001 members.
 MAX_METADATA_TOTAL_BYTES = 64 * 1024 * 1024
 # PATH_MAX; a longer name is never a source path.
 MAX_PATH_BYTES = 4096
@@ -76,7 +80,9 @@ MAX_PATH_BYTES = 4096
 # dependency trees reach the 30s.
 MAX_PATH_DEPTH = 64
 # Segments over all members: 200,000 members at an average depth of 20,
-# where this repo's 1,281-member archive averages 5.
+# where this repo's 1,281-member archive averages 5. `source_limits`
+# raises this total at the same 20 a member when `ATLAS_MAX_MEMBERS` is
+# set above the default member count.
 MAX_PATH_COMPONENTS = 4_000_000
 # GNU tar and `git archive` pad the end to a 10 KiB record; zero padding up
 # to this is accepted after the end block, and anything else is refused.
