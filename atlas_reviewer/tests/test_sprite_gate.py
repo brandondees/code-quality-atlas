@@ -364,8 +364,9 @@ def test_an_api_read_that_fails_falls_back_to_the_default():
 
 def test_a_body_without_a_readable_limit_is_not_used():
     """`running_limit` must be a positive integer for the gate to cap on
-    it: a string, a boolean, a missing key or a failed read all leave
-    the read unused."""
+    it: a null (the document types the field integer-or-null), a string,
+    a boolean, a missing key or a failed read all leave the read
+    unused."""
 
     class Shaped:
         org_key = "sprites-org-shaped"
@@ -378,6 +379,7 @@ def test_a_body_without_a_readable_limit_is_not_used():
 
     for body in (
         {},
+        {"running_limit": None},
         {"running_limit": "6"},
         {"running_limit": True},
         {"running_limit": 0},
