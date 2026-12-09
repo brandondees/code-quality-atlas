@@ -1,4 +1,4 @@
-// Package ledger holds the types the settlement operations share.
+// Package ledger holds the types shared by the settlement operations.
 package ledger
 
 import (
