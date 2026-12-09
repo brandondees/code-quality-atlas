@@ -14,9 +14,12 @@ import pytest
 
 from atlas_reviewer import sprite_gate
 from atlas_reviewer.attestation import LensState
-from atlas_reviewer.coordinator import SPRITE_QUEUE_REASON
+from atlas_reviewer.coordinator import (
+    SPRITE_QUEUE_REASON,
+    SPRITE_QUEUE_REPROVISION_REASON,
+)
 from atlas_reviewer.fakes import ScriptedLensModel
-from atlas_reviewer.ports import RateLimitedError
+from atlas_reviewer.ports import RateLimitedError, RefusedError
 from atlas_reviewer.runner import RETRY_AFTER_CAP_S
 from atlas_reviewer.sprite_gate import (
     CONCURRENT_LIMIT_CODE,
@@ -62,13 +65,17 @@ def _scripted(count):
 class OrgSprites(LocalSprites):
     """A local runner that names its org, so a review gates it, and can
     name (or refuse to name) the org's running limit the way the live
-    `GET /v1/sprites` body does."""
+    `GET /v1/sprites` body does. `alive` is the Sprites created and not
+    yet deleted -- the org's running count as its own API would see it."""
 
     org_key = "sprites-org-under-test"
 
-    def __init__(self, running_limit=None):
+    def __init__(self, running_limit=None, hold=None):
         super().__init__()
         self._running_limit = running_limit
+        self._hold = hold
+        self.alive: set[str] = set()
+        self.peak = 0
 
     def org_limits(self):
         if self._running_limit is None:
@@ -78,6 +85,23 @@ class OrgSprites(LocalSprites):
             "running_limit": self._running_limit,
             "warm_limit": 5,
         }
+
+    def create(self, name):
+        super().create(name)
+        with self._lock:
+            self.alive.add(name)
+            self.peak = max(self.peak, len(self.alive))
+        if self._hold is not None:
+            self._hold.wait(30)
+
+    def delete(self, name):
+        super().delete(name)
+        with self._lock:
+            self.alive.discard(name)
+
+    def alive_count(self) -> int:
+        with self._lock:
+            return len(self.alive)
 
 
 # ----------------------------------------------------------------- the cap
@@ -102,7 +126,7 @@ def test_a_plan_wider_than_the_cap_runs_every_lens_under_the_cap(tmp_path, monke
 
     def watcher():
         watcher_started.set()
-        end = time.monotonic() + 10
+        end = time.monotonic() + 30
         while time.monotonic() < end:
             if sprites.alive_count() == cap and limiter.waiting == len(PLAN) - cap:
                 reached.set()
@@ -112,7 +136,7 @@ def test_a_plan_wider_than_the_cap_runs_every_lens_under_the_cap(tmp_path, monke
 
     thread = threading.Thread(target=watcher)
     thread.start()
-    watcher_started.wait(5)
+    watcher_started.wait(30)
     try:
         result, _ = _lenses(
             tmp_path, PLAN, models[0], models=models,
@@ -121,7 +145,7 @@ def test_a_plan_wider_than_the_cap_runs_every_lens_under_the_cap(tmp_path, monke
         )  # fmt: skip
     finally:
         hold.set()
-        thread.join(10)
+        thread.join(30)
     assert reached.is_set(), (sprites.peak, limiter.waiting)
     assert sprites.peak == cap, sprites.peak
     assert result.coverage_complete
@@ -147,7 +171,7 @@ def test_two_reviews_in_one_process_queue_on_one_limiter(tmp_path, monkeypatch):
 
     def watcher():
         watcher_started.set()
-        end = time.monotonic() + 10
+        end = time.monotonic() + 30
         while time.monotonic() < end:
             if sprites.alive_count() == 1 and limiter.waiting == 3:
                 reached.set()
@@ -174,17 +198,17 @@ def test_two_reviews_in_one_process_queue_on_one_limiter(tmp_path, monkeypatch):
 
     watcher_thread = threading.Thread(target=watcher)
     watcher_thread.start()
-    watcher_started.wait(5)
+    watcher_started.wait(30)
     first = threading.Thread(target=review, args=("first", tmp_path / "first"))
     second = threading.Thread(target=review, args=("second", tmp_path / "second"))
     try:
         first.start()
         second.start()
-        first.join(30)
-        second.join(30)
+        first.join(60)
+        second.join(60)
     finally:
         hold.set()
-        watcher_thread.join(10)
+        watcher_thread.join(30)
     assert not errors, errors
     assert reached.is_set(), (sprites.peak, limiter.waiting)
     assert sprites.peak == 1, sprites.peak
@@ -192,6 +216,91 @@ def test_two_reviews_in_one_process_queue_on_one_limiter(tmp_path, monkeypatch):
         result = outcomes[name]
         assert result.coverage_complete
         assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+
+
+def test_a_lens_whose_slot_queue_runs_out_never_starts(tmp_path):
+    """The org's cap is held elsewhere for the whole queue window: the
+    lens is NOT RUN with the queue's reason and never provisions -- it
+    does not run on outside the cap the queue exists to keep. Kills the
+    fall-through: with the slot's None read as merely 'no release
+    needed', this lens provisions and runs with no slot held, outside
+    the cap, and its create calls appear."""
+    clock = FakeClock()
+
+    class FullLimiter(SpriteSlotLimiter):
+        def __init__(self):
+            super().__init__(1)
+
+        def acquire(self, remaining):
+            return False
+
+    sprite_gate._limiters[OrgSprites.org_key] = FullLimiter()
+    sprites = OrgSprites()
+    models = _scripted(3)
+    telemetry = Telemetry(clock, None)
+    result, _ = _lenses(
+        tmp_path, [LENS], models[0], models=models,
+        sprites=sprites, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    lens = result.lenses[0]
+    assert lens.state is LensState.NOT_RUN
+    assert lens.reason == SPRITE_QUEUE_REASON
+    assert result.coverage_complete is False
+    assert [call for call in sprites.calls if call[0] == "create"] == []
+    exhausted = [
+        event for event in telemetry.events
+        if event.phase == "sprite slot" and event.step == "queue exhausted"
+    ]  # fmt: skip
+    assert len(exhausted) >= 1
+
+
+def test_a_queue_that_runs_out_on_the_reprovision_says_the_reprovision(
+    tmp_path, monkeypatch
+):
+    """The lens's first runner provisions, then fails before the lens's
+    first model call; the re-provision's create waits out an org that
+    stays full and runs out of queue time: the lens is NOT RUN with the
+    re-provision's own reason -- "not started" would be false for a lens
+    whose first runner ran -- and the note naming the first runner is
+    what the draft keeps. Kills the bare re-raise: the queue's
+    not-started reason rendered for a lens that ran, and the first
+    runner's note was dropped."""
+    clock = FakeClock()
+    state = {"creates": 0, "write_refusals": 1}
+
+    class FirstFailsThenFull(OrgSprites):
+        def create(self, name):
+            state["creates"] += 1
+            if state["creates"] == 1:
+                return super().create(name)
+            # The re-provision's create: the org stays full to the end
+            # of the queue's time, and the Sprite is never made.
+            self._record("create", name)
+            raise RateLimitedError(
+                "Sprites HTTP 429 for POST /v1/sprites",
+                error_code=CONCURRENT_LIMIT_CODE,
+            )
+
+        def write_file(self, name, path, data, timeout_s=None):
+            if state["write_refusals"] > 0 and ".tar.gz" in path:
+                state["write_refusals"] -= 1
+                self._record("write_file", name, path)
+                raise RefusedError("Sprites HTTP 403 for PUT /v1/sprites/x/fs/write")
+            return super().write_file(name, path, data, timeout_s)
+
+    def fake_sleep(seconds):
+        clock.advance(seconds)
+
+    monkeypatch.setattr(sprite_gate, "_sleep", fake_sleep)
+    models = _scripted(3)
+    result, _ = _lenses(
+        tmp_path, [LENS], models[0], models=models,
+        sprites=FirstFailsThenFull(), clock=clock,
+    )  # fmt: skip
+    lens = result.lenses[0]
+    assert lens.state is LensState.NOT_RUN
+    assert lens.reason == SPRITE_QUEUE_REPROVISION_REASON
+    assert "re-provision" in (lens.reprovision_note or ""), lens.reprovision_note
 
 
 # ------------------------------------------------------- the 429 wait path

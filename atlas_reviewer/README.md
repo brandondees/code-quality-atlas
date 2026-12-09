@@ -3055,7 +3055,11 @@ D41 records the 2026-11-12 probe that did.
   bounded schedule instead of failing its lens; a creation-rate 429
   waits the seconds the 429's body names. A lens the queue ran past the
   time the review can still fund is NOT RUN with the queue named, and
-  every wait is a telemetry event.
+  every wait is a telemetry event. The background sweep's runner shares
+  the gated create -- its 429s are waited out the same way -- but takes
+  no slot from the lens cap, because it is not a lens Sprite; the
+  headroom is what keeps a sweep alongside its review inside the org's
+  limits.
   The per-call
   input cap is the pinned model's catalog context minus the output
   reserve, and the output cap is the model's completion limit. An
