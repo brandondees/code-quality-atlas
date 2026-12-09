@@ -7887,3 +7887,15 @@ def test_the_limits_resolver_raises_on_a_broken_store(tmp_path):
     )
     with pytest.raises(InstallationStoreError):
         source()
+
+
+def test_the_limits_resolver_answers_the_stored_tier_floor(tmp_path):
+    """D1173."""
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    store.set_tier_floor(str(_INSTALLATION), "strong")
+    source = _installation_limits_source(
+        store, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    )
+    assert source().tier_floor == "strong"

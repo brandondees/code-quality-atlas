@@ -117,3 +117,45 @@ def test_every_source_serving_the_standard_model_must_serve_each_tier():
     tiers_fit_sources("vendor/base-1", {FAST: "vendor/small-1"}, (only_vendor,))
     with pytest.raises(ValueError, match=ENV_MODEL_STRONG):
         tiers_fit_sources("vendor/base-1", tiers, (anything, only_vendor))
+
+
+def test_an_installation_floor_raises_a_lower_tier_and_leaves_a_higher_one():
+    """D1173: the floor only raises, and a repo cannot go below it."""
+    raised = choose_tier(None, (), PATHS, TIERED, floor=STRONG)
+    assert (raised.tier, raised.model) == (STRONG, "vendor/large-1")
+    assert "installation's settings-page tier floor is strong" in raised.note
+    from_fast = choose_tier(FAST, (), PATHS, TIERED, floor=STRONG)
+    assert from_fast.model == "vendor/large-1"
+    kept = choose_tier(STRONG, (), PATHS, TIERED, floor=STANDARD)
+    assert kept.model == "vendor/large-1"
+    assert "review_model_tier:" in kept.note
+    sensitive = choose_tier(None, ("auth/*",), PATHS, TIERED, floor=STANDARD)
+    assert "review_strong_paths:" in sensitive.note
+
+
+def test_a_standard_floor_stops_a_repo_from_choosing_fast_and_says_so():
+    choice = choose_tier(FAST, (), PATHS, TIERED, floor=STANDARD)
+    assert (choice.tier, choice.model) == (STANDARD, None)
+    assert "tier floor is standard" in choice.note
+    assert choose_tier(None, (), PATHS, TIERED, floor=STANDARD) == TierChoice(
+        STANDARD, None, ""
+    )
+
+
+def test_a_fast_floor_and_no_floor_change_nothing():
+    for floor in (None, FAST):
+        assert choose_tier(None, (), PATHS, TIERED, floor=floor) == TierChoice(
+            STANDARD, None, ""
+        )
+        assert choose_tier(FAST, (), PATHS, TIERED, floor=floor).model == (
+            "vendor/small-1"
+        )
+
+
+def test_a_floor_with_no_model_or_on_a_tenant_endpoint_is_named_not_served():
+    unset = choose_tier(None, (), PATHS, {}, floor=STRONG)
+    assert unset.model is None
+    assert ENV_MODEL_STRONG in unset.note
+    tenant = choose_tier(None, (), PATHS, TIERED, floor=STRONG, tenant=True)
+    assert tenant.model is None
+    assert "has one model" in tenant.note

@@ -17,6 +17,7 @@ from atlas_settings.phrases import (
     CONSENT_STATEMENT,
     DELETE_CONFIRM_PROMPT,
     LIMITS_STATEMENT,
+    TIER_FLOOR_STATEMENT,
 )
 
 
@@ -87,6 +88,7 @@ def settings_page(
     csrf: str,
     review_ceiling_usd: str | None = None,
     review_wall_s: int | None = None,
+    model_tier_floor: str | None = None,
     flash: str | None = None,
     prefill_base_url: str = "",
     prefill_model: str = "",
@@ -103,6 +105,7 @@ def settings_page(
     sections.append(_consent_section(consent_acknowledged_at, csrf))
     sections.append(_cap_section(daily_cap_usd, csrf))
     sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf))
+    sections.append(_tier_floor_section(model_tier_floor, csrf))
     sections.append(
         _credentials_form_section(
             csrf,
@@ -207,6 +210,31 @@ def _limits_section(
  value="{esc_attr("" if review_wall_s is None else str(review_wall_s))}"
  placeholder="e.g. 5400"></label>
 <button type="submit">Set review limits</button>
+</form>
+</section>"""
+
+
+_TIER_OPTIONS = ("", "fast", "standard", "strong")
+
+
+def _tier_floor_section(model_tier_floor: str | None, csrf: str) -> str:
+    """The model-tier floor (D1173): a closed list, so the page never
+    renders a stored value it did not offer."""
+    current = model_tier_floor if model_tier_floor in _TIER_OPTIONS else ""
+    options = "".join(
+        f'<option value="{option}"{" selected" if option == current else ""}>'
+        f"{option or 'no floor'}</option>"
+        for option in _TIER_OPTIONS
+    )
+    return f"""<section id="tier-floor">
+<h2>Model tier floor</h2>
+<p>Current floor: {current or "none set"}</p>
+<p>{esc(TIER_FLOOR_STATEMENT)}</p>
+<form method="post" action="/settings/tier-floor">
+<input type="hidden" name="csrf" value="{esc_attr(csrf)}">
+<label>Lowest model tier
+<select name="tier_floor">{options}</select></label>
+<button type="submit">Set tier floor</button>
 </form>
 </section>"""
 

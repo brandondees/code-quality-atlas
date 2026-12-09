@@ -1434,7 +1434,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # and the changed paths, before the picker or any lens calls the
         # model. The route's other parts are the ones the review started
         # with; only the model moves.
-        tier = _model_tier(args, env, config, diff_paths(diff), tier_provider)
+        tier = _model_tier(
+            args, env, config, diff_paths(diff), tier_provider, installation.tier_floor
+        )
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -2119,6 +2121,7 @@ def _model_tier(
     config: RepoConfig,
     paths: Sequence[str],
     provider: OpenRouterProvider | None,
+    floor: str | None = None,
 ) -> TierChoice:
     """The review's model tier (D1172), applied to the live OpenRouter
     provider when the tier has a model of its own. Only the route's
@@ -2135,6 +2138,7 @@ def _model_tier(
             env,
             model_flag=args.model is not None,
             tenant=args.provider == "tenant",
+            floor=floor,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc

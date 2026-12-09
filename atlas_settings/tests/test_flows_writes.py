@@ -624,3 +624,50 @@ def test_a_refused_review_limit_changes_nothing(tmp_path: Path) -> None:
     assert record.review_ceiling_usd == Decimal(12)
     assert record.review_wall_s == 900
     assert len(world.app.audit.entries("42", "set-review-limits")) == 1
+
+
+def test_the_admin_sets_and_clears_the_tier_floor(tmp_path: Path) -> None:
+    """D1173: a closed list of tier names, audited as its own action."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    assert "Current floor: none set" in world.page_text()
+    response = world.app.post(
+        "/settings/tier-floor",
+        {"csrf": world.csrf(), "tier_floor": "strong"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert response.status == 303
+    record = world.app.store.load("42")
+    assert record is not None
+    assert record.model_tier_floor == "strong"
+    page = world.page_text()
+    assert "Current floor: strong" in page
+    assert '<option value="strong" selected>' in page
+    assert len(world.app.audit.entries("42", "set-tier-floor")) == 1
+    world.app.post(
+        "/settings/tier-floor",
+        {"csrf": world.csrf(), "tier_floor": ""},
+        world.cookie,
+        "1.2.3.4",
+    )
+    record = world.app.store.load("42")
+    assert record is not None
+    assert record.model_tier_floor is None
+
+
+def test_an_unknown_tier_floor_is_refused_and_changes_nothing(tmp_path: Path) -> None:
+    from atlas_settings.phrases import TIER_FLOOR_REFUSED
+
+    world = build_world(tmp_path)
+    sign_in(world)
+    refused = world.app.post(
+        "/settings/tier-floor",
+        {"csrf": world.csrf(), "tier_floor": "vendor/large-1"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert refused.status == 400
+    assert TIER_FLOOR_REFUSED in refused.body.decode()
+    assert world.app.store.load("42") is None
+    assert world.app.audit.entries("42", "set-tier-floor") == []

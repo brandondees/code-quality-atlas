@@ -119,6 +119,21 @@ LIMITS_REFUSED = (
     "for no default. Nothing was changed"
 )
 
+# The model-tier floor (D1173): what it does, and the refusal for a
+# value that is not one of the page's own options.
+TIER_FLOOR_STATEMENT = (
+    "The lowest model tier a review of any repository this installation "
+    "covers may run on. A repository's REVIEW.md may ask for a higher "
+    "tier and cannot go below this one. The operator decides which model "
+    "serves each tier; where the operator has set no model for a tier, "
+    "the review runs on the standard model and says so. A review on this "
+    "installation's own model endpoint uses that endpoint's one model."
+)
+TIER_FLOOR_REFUSED = (
+    "the model-tier floor must be fast, standard or strong, or no floor. "
+    "Nothing was changed"
+)
+
 # The fixed texts whose words a tenant key must not collide with (D89's
 # r2 record, n-c: refusing colliding keys is part B's intake check). The
 # service's fixed refusals are the log text that is guaranteed to
@@ -141,6 +156,8 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     CAP_REFUSED,
     LIMITS_STATEMENT,
     LIMITS_REFUSED,
+    TIER_FLOOR_STATEMENT,
+    TIER_FLOOR_REFUSED,
     STORE_REFUSED_PREFIX,
     ENDPOINT_REFUSED_PREFIX,
     MODEL_REFUSED_PREFIX,
