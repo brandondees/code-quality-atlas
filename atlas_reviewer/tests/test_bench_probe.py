@@ -8,6 +8,7 @@ the scripted verify end to end over the sample-pr fixture."""
 import argparse
 import io
 import json
+import re
 import shutil
 from decimal import Decimal
 from pathlib import Path
@@ -2007,3 +2008,191 @@ def test_a_judges_spend_past_its_plan_degrades_the_verify_step(tmp_path, monkeyp
     # The verify step made no call: only the judge's chat requests left
     # the probe.
     assert len(fake.chat_requests()) == 5
+
+
+def test_a_verify_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
+    """A live verify call that fails once it runs -- here an attempt that
+    times out, whose reservation the budget holds, and whose retry the
+    step's own budget then refuses -- is named in the report as the
+    verify step that did not run: the report is still written with the
+    judge's paid benchmarks in it, and the probe exits with the review's
+    own code. The held reservation stays held and the ceiling is not
+    raised. Fails on revert, where the failure escaped the verify step:
+    the probe exits at the boundary and the judge's results are lost
+    with no report."""
+    from atlas_reviewer.openrouter import MODEL_ID, OpenRouterProvider
+    from atlas_reviewer.ports import BoundaryError
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        completion,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
+            encoding="utf-8",
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    zdr = {
+        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+    }
+    # The judge's settled spend sits just under the ceiling, so the
+    # verify step's cap is what is left: enough for one attempt, not for
+    # the retry a timed-out attempt's held reservation would need.
+    overrun = reply(
+        completion(
+            model=judge_id,
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 8.9},
+        )
+    )
+    fake = OpenRouterFake(
+        *[reply(completion(model=judge_id)) for _ in range(4)],
+        overrun,
+        BoundaryError("timed out"),
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+    built: list[OpenRouterProvider] = []
+
+    def factory(key, limits):
+        provider = OpenRouterProvider(fake, key, limits=limits)
+        built.append(provider)
+        return provider
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _live_probe_argv(rows, fixture, tmp_path),
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    report = json.loads((tmp_path / "probe" / "report.json").read_text())
+    verification = report["verification"]
+    assert "the verify step's model call failed" in verification["not_run"]
+    assert verification["model"] == MODEL_ID
+    # The judge's paid benchmarks are in the report.
+    (bench,) = report["benchmarks"]
+    assert bench["vendor_metric"]["judge_model"] == judge_id
+    # The verify call's reservation is held, not released, and the
+    # ceiling is unchanged.
+    verify = next(provider for provider in built if provider.model_id == MODEL_ID)
+    assert verify.budget.calls[0].held is True
+    judge = next(provider for provider in built if provider.model_id == judge_id)
+    assert (
+        judge.budget.committed_usd() + verify.budget.committed_usd()
+        <= cli.DEFAULT_PROBE_CEILING_USD
+    )
+    assert len(fake.chat_requests()) == 6
+
+
+def test_the_verify_plan_is_priced_with_the_run_s_own_nonce(tmp_path, monkeypatch):
+    """The fence hides nonce occurrences from the block content, so a
+    placeholder nonce could measure a verify prompt shorter than the one
+    the call sends whenever a golden note happens to contain it. The
+    plan is therefore priced with the run's own nonce, which the verify
+    call then executes under -- the planned prompt is the prompt. Fails
+    on revert, where the plan was priced with the fixed probe nonce and
+    the executed call drew its own."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        completion,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
+            encoding="utf-8",
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    zdr = {
+        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+    }
+    fake = OpenRouterFake(
+        *[reply(completion(model=judge_id)) for _ in range(5)],
+        reply(completion()),
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+
+    def factory(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    planned_with: list[str] = []
+    original = cli.planned_verify_prompt
+
+    def spy(rows, event, sources, diff, nonce):
+        planned_with.append(nonce)
+        return original(rows, event, sources, diff, nonce)
+
+    monkeypatch.setattr(cli, "planned_verify_prompt", spy)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _live_probe_argv(rows, fixture, tmp_path),
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    # The executed verify request carries its nonce in the fence rule.
+    (_method, _url, _headers, body) = fake.chat_requests()[-1]
+    executed_nonce = re.search(
+        r'id="([0-9a-f]{16})"', json.loads(body)["messages"][0]["content"]
+    ).group(1)
+    assert planned_with == [executed_nonce]

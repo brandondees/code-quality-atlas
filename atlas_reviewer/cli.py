@@ -3642,7 +3642,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # ceiling's plan refusal must fire before the first judge or verify
     # call spends. The verify step's cap is set later, at what the
     # ceiling has left after the judge's calls settle.
-    verify_plan: tuple[CallLimits, Decimal] | None = None
+    verify_plan: tuple[CallLimits, Decimal, str | None] | None = None
     if judge_provider is not None or verify_provider is not None:
         verify_plan = _size_probe_steps(
             ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded
@@ -3699,7 +3699,7 @@ def _probe_verify_section(
     fixture: Path,
     verify_drops: Mapping[str, str] | None,
     verify_provider: OpenRouterProvider | None,
-    verify_plan: tuple[CallLimits, Decimal] | None,
+    verify_plan: tuple[CallLimits, Decimal, str | None] | None,
     ceiling: Decimal,
     judge_provider: OpenRouterProvider | None,
 ) -> Mapping[str, Any]:
@@ -3715,13 +3715,14 @@ def _probe_verify_section(
     if verify_provider is None:
         return _probe_verification(args, run, pr_rows, fixture, verify_drops, None)
     assert verify_plan is not None, "the sizing pass sized the verify step's budget"
+    verify_limits, verify_planned, nonce = verify_plan
     not_run_reason = _install_verify_budget(
-        ceiling, judge_provider, verify_provider, *verify_plan
+        ceiling, judge_provider, verify_provider, verify_limits, verify_planned
     )
     if not_run_reason is not None:
         return {"not_run": not_run_reason, "model": None}
     return _probe_verification(
-        args, run, pr_rows, fixture, verify_drops, verify_provider
+        args, run, pr_rows, fixture, verify_drops, verify_provider, nonce
     )
 
 
@@ -3918,6 +3919,7 @@ def _probe_verification(
     fixture: Path,
     verify_drops: Mapping[str, str] | None,
     verify_provider: OpenRouterProvider | None,
+    nonce: str | None = None,
 ) -> Mapping[str, Any]:
     """The verify step over the golden comments, or the named reason it
     did not run: offline without a --verify-script, there is no merge
@@ -3925,7 +3927,13 @@ def _probe_verification(
     section records which verify model ran -- the scripted marker, or
     the live model's id. The grounding inputs and the live providers
     were checked and preflighted at the probe's front; here they are
-    used and read."""
+    used and read.
+
+    A live model call that fails -- a timeout, or a reservation the
+    step's own budget refuses -- is a boundary, and the report names it
+    as the verify step it did not run rather than escaping: the judge's
+    results are already paid for, and the failed attempt's reservation
+    stays as the budget holds it, the ceiling unchanged."""
     if verify_drops is None and not args.allow_live_inference:
         return {
             "not_run": "no verify model: pass --verify-script for the offline "
@@ -3951,8 +3959,15 @@ def _probe_verification(
         sorted({row.path for row in pr_rows}),
         source_limits(run.env),
     )
-    nonce = secrets.token_hex(NONCE_BYTES)
-    report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
+    if nonce is None:
+        nonce = secrets.token_hex(NONCE_BYTES)
+    try:
+        report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
+    except BoundaryError as exc:
+        return {
+            "not_run": f"the verify step's model call failed: {exc}",
+            "model": model_name,
+        }
     return {**report, "model": model_name}
 
 
@@ -4076,10 +4091,11 @@ def _size_probe_steps(
     pr_rows: Sequence[BenchRow],
     fixture: Path,
     recorded: ParityRun,
-) -> tuple[CallLimits, Decimal]:
+) -> tuple[CallLimits, Decimal, str | None]:
     """The probe steps' own budgets, sized before either step's first
     call: the judge's is installed here, the verify step's is returned
-    for the cap it takes once the judge's calls have settled.
+    for the cap it takes once the judge's calls have settled, with the
+    nonce the verify call will run under.
 
     The judge and the verify step are not reviews: D25's per-review cap
     governs the review, and each step gets its own limits, sized to the
@@ -4092,13 +4108,14 @@ def _size_probe_steps(
     The ceiling is then enforced across the two steps as they run
     (`_install_verify_budget`): the judge's budget caps at the ceiling,
     and the verify step's cap is the ceiling minus what the judge's
-    calls committed, so the two steps' committed spend cannot pass the
-    ceiling together."""
+    calls committed, so the reservations the two steps make cannot pass
+    the ceiling together."""
     judge_prompts: list[str] = []
     if judge_provider is not None:
         for version in _row_versions(pr_rows):
             version_rows = [row for row in pr_rows if row.version == version]
             judge_prompts.extend(planned_judge_prompts(version_rows, recorded.findings))
+    nonce: str | None = None
     verify_prompts: list[str] = []
     if verify_provider is not None:
         event = load_event(fixture / "event.json")
@@ -4107,11 +4124,15 @@ def _size_probe_steps(
             (fixture / "source.tar.gz").read_bytes(),
             diff,
             sorted({row.path for row in pr_rows}),
+            source_limits(run.env),
         )
-        # The plan's nonce is the fixed probe nonce, the run's own being
-        # drawn later to the same length: the byte bound prices both the
-        # same.
-        prompt = planned_verify_prompt(pr_rows, event, sources, diff, _NONCE_PROBE)
+        # The plan is priced with the run's own nonce, which the verify
+        # call below will use too: the fence hides nonce occurrences from
+        # the block content, so a placeholder nonce could measure a
+        # prompt shorter than the one the call sends whenever a golden
+        # note happens to contain it.
+        nonce = secrets.token_hex(NONCE_BYTES)
+        prompt = planned_verify_prompt(pr_rows, event, sources, diff, nonce)
         if prompt is not None:
             verify_prompts.append(prompt)
     judge_limits = _probe_step_limits(len(judge_prompts), ceiling)
@@ -4145,7 +4166,7 @@ def _size_probe_steps(
         )
     if judge_provider is not None:
         judge_provider.install_limits(judge_limits)
-    return verify_limits, verify_planned
+    return verify_limits, verify_planned, nonce
 
 
 def _install_verify_budget(
@@ -4160,10 +4181,13 @@ def _install_verify_budget(
 
     The judge runs first, so its settled spend is final when the verify
     step's cap is set: the ceiling minus what the judge committed is the
-    cap the verify step's reservations are refused past, and the two
-    steps' committed spend cannot pass the probe ceiling together --
-    retries included, a reservation the plan did not price eating room
-    the verify step no longer has.
+    cap the verify step's reservations are refused past, and the
+    reservations the two steps make cannot pass the probe ceiling
+    together -- retries included, a reservation the plan did not price
+    eating room the verify step no longer has. A settled actual above
+    its reservation is the one way past it: the budget records that cost
+    rather than clamping it, so committed spend can pass the ceiling by
+    exactly that much.
 
     Returns the verify step's `not_run` reason when the ceiling cannot
     cover it -- the judge's calls, paid and settled, having eaten the

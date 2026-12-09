@@ -269,8 +269,11 @@ def planned_verify_prompt(
     same prompt builders `verify_rows` sends it with -- or `None` when
     no golden survives, which is the gate that leaves the verify call
     unmade. The bench probe sizes the verify step's own call budget from
-    this before the call is made. A nonce of the run's own length prices
-    the same prompt either way: the bound counts bytes."""
+    this before the call is made. The caller passes the nonce the run
+    will execute under: the fence hides nonce occurrences from the block
+    content, so a placeholder nonce could measure a prompt shorter than
+    the one the call sends whenever a golden note happens to contain
+    it."""
     old_lines = old_lines_from_diff(diff)
     staged = _stage(
         [row for row in rows if verify_skip_reason(row) is None],
