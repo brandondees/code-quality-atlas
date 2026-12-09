@@ -114,11 +114,12 @@ class JwtEncoder(Protocol):
 
 @dataclass
 class GitHubClient:
-    """The page's GitHub reads. One client per process; the installation
-    token sources mint and cache under their own locks, and the
-    re-verification on every write re-runs the API checks even when the
-    token is cached — the token being fresh never stands in for the
-    check being fresh."""
+    """The page's GitHub reads. One client per process. `_mint` builds
+    a new installation token source on every call, so each check that
+    needs an installation token (the organization membership read in
+    `admin_status` and the listing in `installation_repositories`)
+    mints a fresh one, and the client keeps no installation token
+    between checks (issue #818)."""
 
     transport: Transport
     clock: Clock

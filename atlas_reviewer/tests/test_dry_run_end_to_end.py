@@ -188,6 +188,36 @@ def test_a_dropped_finding_is_named_and_blocks_approval(tmp_path):
     assert "raw severity 'severe'" in out
 
 
+def test_a_verified_blocker_with_a_dropped_finding_exits_incomplete(tmp_path):
+    """D55's 2026-12-09 update (issue #685): when one agentic review has
+    both a verified Blocker and a dropped finding, the exit is 4 while
+    the draft's event stays REQUEST_CHANGES -- the same order `review`
+    documents. Swapping the two checks in `_emit_agentic_draft` would
+    exit 5 here; an incomplete review that downgraded the Blocker's event
+    would report COMMENT."""
+    blocker = json.loads((SCENARIOS / "blocker.json").read_text(encoding="utf-8"))
+    drop = json.loads((SCENARIOS / "drop.json").read_text(encoding="utf-8"))
+    lens = "tracing-correctness-and-invariants"
+    both = tmp_path / "blocker-and-drop.json"
+    both.write_text(
+        json.dumps(
+            {
+                "findings": {lens: blocker["findings"][lens] + drop["findings"][lens]},
+                "unread": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run_dry_run(tmp_path, "--lens-script", str(both))
+    assert code == cli.EXIT_INCOMPLETE, err
+    status = status_line(out)
+    assert status["coverage_complete"] is False
+    assert status["review_event"] == "REQUEST_CHANGES"
+    assert status["verified_findings"] == 1
+    assert "## Dropped findings (left out of this review)" in out
+    assert "raw severity 'severe'" in out
+
+
 def test_a_scenario_file_outside_the_contract_is_refused_before_a_run(tmp_path):
     broken = tmp_path / "broken.json"
     broken.write_text(

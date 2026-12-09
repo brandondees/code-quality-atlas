@@ -11,7 +11,9 @@ issues/PRs — check these before reporting nothing's queued:
 - [`docs/open-questions.md`](docs/open-questions.md) — the decisions log
   (`D1`-`D20`+) and the live "Genuinely still open (undecided)" list. Start here.
   New decisions (from 2026-12-04) are one file each under
-  [`docs/decisions/`](docs/decisions/), named by the PR that lands them.
+  [`docs/decisions/`](docs/decisions/), named by the PR that lands them (a
+  branch reopened under a new PR keeps the first PR's number; the Decisions
+  preamble has the rule).
 - [`docs/plans/`](docs/plans/) — dated, scoped design docs, each carrying its
   own `**Status:**` header; check that header per file rather than assuming
   the whole directory is a live work queue or a historical record.

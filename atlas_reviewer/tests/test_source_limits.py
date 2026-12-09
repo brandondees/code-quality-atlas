@@ -24,6 +24,7 @@ from atlas_reviewer.source_limits import (
     MEMBERS_ENV,
     MIN_MEMBERS,
     MIN_UNPACKED_BYTES,
+    SEGMENTS_PER_MEMBER,
     UNPACKED_BYTES_ENV,
     source_limits,
 )
@@ -123,7 +124,7 @@ def test_the_unpack_variables_set_their_own_fields():
     )
     assert limits.max_bytes == 2 * 1024 * 1024 * 1024
     assert limits.max_members == 300_000
-    # The archive cap rides unchanged: each variable sets one field.
+    # The archive cap rides unchanged: no unpack variable moves it.
     assert limits.max_archive_bytes == DEFAULT_UNPACK.max_archive_bytes
 
 
@@ -138,10 +139,29 @@ def test_a_raised_member_count_scales_the_metadata_total():
     assert unset.max_metadata_total_bytes == DEFAULT_UNPACK.max_metadata_total_bytes
 
 
+def test_a_raised_member_count_scales_the_path_segment_total():
+    """The path-segment total is sized for the member count at an
+    average depth of 20, the default's own rate, so a member count above
+    the default raises it with the count. Fails on revert to the fixed
+    total, which leaves 4,000,000 segments at 2,000,000 members (an
+    average depth of 2), and on a mutant that scales at any count,
+    which lowers the total for a member count below the default."""
+    assert DEFAULT_UNPACK.max_path_components == (
+        DEFAULT_UNPACK.max_members * SEGMENTS_PER_MEMBER
+    )
+    raised = source_limits({MEMBERS_ENV: str(MAX_MEMBERS_CEILING)})
+    assert raised.max_path_components == 40_000_000
+    one_over = source_limits({MEMBERS_ENV: str(DEFAULT_UNPACK.max_members + 1)})
+    assert one_over.max_path_components == 4_000_020
+    lowered = source_limits({MEMBERS_ENV: str(MIN_MEMBERS)})
+    assert lowered.max_path_components == DEFAULT_UNPACK.max_path_components
+    assert lowered.max_metadata_total_bytes == DEFAULT_UNPACK.max_metadata_total_bytes
+
+
 def test_the_member_variable_at_its_default_is_the_default_limits():
     """Setting `ATLAS_MAX_MEMBERS` to exactly the default member count
-    is the unset limits, metadata total included: only a count above
-    the default scales the total. Fails on revert, where any set value
+    is the unset limits, metadata total and path-segment total
+    included: only a count above the default scales them. Fails on revert, where any set value
     took `members * 384` when that was the larger -- 76,800,000 bytes
     at the default count, against the default 64 MiB."""
     limits = source_limits({MEMBERS_ENV: str(DEFAULT_UNPACK.max_members)})

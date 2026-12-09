@@ -105,6 +105,9 @@ class RowOutcome:
     # is the quote check's own reason; an ungrounded one's is the
     # caller's.
     grounded: bool = False
+    # An ungrounded left-side span some of whose lines are removed
+    # lines and some are not: its own gap class in the report.
+    mixed_span: bool = False
     check_reason: str = ""
     drop_reason: str = ""
 
@@ -141,7 +144,11 @@ def verify_rows(
     grounds on the head's. A golden whose span grounds on nothing -- a
     path the head tree does not carry, a span that runs past the file,
     removed lines the diff does not hold -- is unverified with that
-    named, and never reaches the verify call. A grounded span the quote
+    named, and never reaches the verify call. A left-side span that
+    mixes removed lines with lines the diff does not remove is one of
+    these: it is not grounded on its removed run, and the report names
+    it as its own class (``mixed_left_spans``, and its own drop
+    reason). A grounded span the quote
     check itself refuses -- a span whose lines quote to nothing, such as
     an empty line -- is unverified with the check's own reason. The
     merge call's reply is the model's own; a reply the controller
@@ -167,6 +174,7 @@ def verify_rows(
             ),
             kept=False,
             grounded=item.check is not None,
+            mixed_span=item.check is None and _mixed_left_span(item.row, old_lines),
             check_reason=(
                 item.check.reason if isinstance(item.check, Unverified) else ""
             ),
@@ -183,6 +191,7 @@ def verify_rows(
             quote_source=outcome.quote_source,
             kept=_kept(outcome, kept),
             grounded=outcome.grounded,
+            mixed_span=outcome.mixed_span,
             check_reason=outcome.check_reason,
             drop_reason=_drop_reason(outcome, kept, drop_reasons),
         )
@@ -302,8 +311,9 @@ def _grounded(
     span starts or ends on blank lines is checked at the span its text
     actually quotes, not refused by a trim the citation never learned
     about. None when the span grounds on nothing -- the path is absent,
-    the span runs past what the tree carries, or every line it names is
-    blank -- which is the quote check's own honest refusal, named in the
+    the span runs past what the tree carries, a left-side span names a
+    line that is not a removed line, or every line it names is blank --
+    which is the quote check's own honest refusal, named in the
     row's outcome rather than smothered under a prose quote."""
     start, end = row.line_start, row.line_end
     if start is None or end is None or start < 1 or end < start:
@@ -332,6 +342,19 @@ def _grounded(
         return None
     evidence = "\n".join(span[lead:tail])
     return evidence, start + lead, start + tail - 1
+
+
+def _mixed_left_span(row: BenchRow, old_lines: Mapping[str, Mapping[int, str]]) -> bool:
+    """Whether a left-side span names at least one removed line of its
+    path and at least one line that is not a removed line there."""
+    start, end = row.line_start, row.line_end
+    if row.side == RIGHT or start is None or end is None:
+        return False
+    file_lines = old_lines.get(row.path, {})
+    # Counted over the diff's removed lines, not over the span: the span's
+    # width is the dataset row's to choose.
+    removed = sum(1 for line in file_lines if start <= line <= end)
+    return 0 < removed < end - start + 1
 
 
 def old_lines_from_diff(diff: str) -> dict[str, dict[int, str]]:
@@ -391,23 +414,30 @@ def _drop_reason(
         # is the check's, never the ungrounded one.
         if outcome.grounded:
             return outcome.check_reason
-        return _ungrounded_reason(outcome.row)
+        return _ungrounded_reason(outcome.row, outcome.mixed_span)
     if outcome.row.row_id not in kept:
         return drop_reasons.get(outcome.row.row_id, "")
     return ""
 
 
-def _ungrounded_reason(row: BenchRow) -> str:
+def _ungrounded_reason(row: BenchRow, mixed_span: bool) -> str:
     if row.side == RIGHT:
         return (
             "the golden's span grounds on nothing in the head tree -- the "
             "path is absent, the span runs past the file, or every line it "
             "names is blank"
         )
+    if mixed_span:
+        return (
+            "the golden's span is a mixed left-side span -- some of the "
+            "lines it names are among the diff's removed lines and others "
+            "are not, and a left-side span grounds only when every line it "
+            "names is a removed line"
+        )
     return (
         "the golden's span grounds on nothing among the diff's removed "
-        "lines -- the path is absent, the span runs past the removed run, "
-        "or every line it names is blank"
+        "lines -- the path has no removed line in the diff, no line the "
+        "span names is a removed line, or every line it names is blank"
     )
 
 
@@ -508,6 +538,13 @@ def _score(
         "verify_call_applied": called and not refusal,
         "refusal": refusal,
         "outcomes": counts,
+        # The ungrounded left-side goldens whose spans mix removed lines
+        # with lines the diff does not remove, by row id: their own gap
+        # class, counted among the dropped outcomes above like every
+        # other ungrounded golden.
+        "mixed_left_spans": [
+            outcome.row.row_id for outcome in outcomes if outcome.mixed_span
+        ],
         # Of the comments the step kept, the share that are real
         # findings; and of the real findings, the share that survived.
         "filter_precision": _ratio(counts["kept_correct"], kept),

@@ -1016,6 +1016,45 @@ def test_probe_names_a_malformed_rows_file_and_refuses_before_anything_runs(
     assert not (tmp_path / "probe" / "report.json").exists()
 
 
+def test_probe_refuses_an_empty_revision_marker_at_the_front(tmp_path):
+    """A rows directory whose `REVISION` file is empty is a usage error
+    naming `--rows` and the file, refused where the rows are loaded --
+    ahead of the fixture checks, so ahead of the review, the judge and
+    the verify step. The fixture here carries no `event.json`: on
+    revert, where the marker was read only while the report was built,
+    the probe refuses the fixture instead and never names the marker."""
+    rows = tmp_path / "rows"
+    shutil.copytree(aacr.FIXTURE_DIR, rows)
+    (rows / "REVISION").write_text("", encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "--rows" in err.getvalue()
+    assert str(rows / "REVISION") in err.getvalue()
+    assert "event.json" not in err.getvalue()
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
 def test_probe_refuses_a_live_judge_without_the_live_review(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()

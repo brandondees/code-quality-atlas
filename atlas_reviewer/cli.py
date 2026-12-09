@@ -1742,7 +1742,10 @@ def _emit_agentic_draft(
 ) -> int:
     """The agentic draft's render and exit codes. The sessions arrive
     collected (`_cmd_agentic_review` reads each adapter once); the draft
-    orders them by lens name (round-2 review, Nit 4)."""
+    orders them by lens name (round-2 review, Nit 4). The exit follows
+    `review_exit`'s order: 4 when coverage is incomplete, whatever the
+    event; with complete coverage, 5 when the event requests changes,
+    else 0 (D55's 2026-12-09 update, issue #685)."""
     written = _emit(render_draft(review, redactor, cache=cache), args.out, out, err)
     (out if written else err).write(
         f"{_telemetry_line(run, telemetry)}"
@@ -3669,6 +3672,12 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
         recorded = load_runs(Path(args.runs))
+        # The revision of the rows that were actually supplied -- a
+        # fetched scratch directory names its own fetch's pin; a
+        # directory with no marker is the checked-in fixture slice,
+        # whose README carries the pin; an empty marker is refused here
+        # with the file named.
+        revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(str(exc)) from exc
     versions = (args.version,) if args.version else _row_versions(rows)
@@ -3696,11 +3705,7 @@ def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
             bench_report(
                 scored,
                 dataset_version=version,
-                # The revision of the rows that were actually supplied --
-                # a fetched scratch directory names its own fetch's pin;
-                # anything else is the checked-in fixture slice, whose
-                # README carries the pin.
-                dataset_revision=bench_supplied_revision(Path(args.rows)),
+                dataset_revision=revision,
                 runs_skipped=skipped_runs,
             )
         )
@@ -3772,6 +3777,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         args.provider = "openrouter"
     try:
         rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+        # The rows' revision is read here, at the front pass, not where
+        # the report is built: an empty revision marker refuses before
+        # the review, the judge or the verify step spends anything.
+        revision = bench_supplied_revision(Path(args.rows))
     except EvalFormatError as exc:
         raise UsageError(f"--rows {args.rows}: {exc}") from exc
     pr_rows = [row for row in rows if row.pr == args.pr]
@@ -3864,7 +3873,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
             bench_report(
                 [scored],
                 dataset_version=version,
-                dataset_revision=bench_supplied_revision(Path(args.rows)),
+                dataset_revision=revision,
                 vendor=vendor,
             )
         )

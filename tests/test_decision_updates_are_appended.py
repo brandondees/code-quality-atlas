@@ -17,7 +17,8 @@ rather than letting the later line win.
 Entries live in two places under the same rule: the legacy list in
 `docs/open-questions.md` (`D1` onward) and, for decisions from 2026-12-04,
 one file per decision under `docs/decisions/` (`d<PR>.md`, the id being the
-landing PR's number). The fragment arm adds two more enforced properties: a
+landing PR's number, or the first proposing PR's when a closed branch is
+reopened under a new one, as the Decisions preamble says). The fragment arm adds two more enforced properties: a
 fragment present on the base survives as a byte-identical prefix of its
 branch copy, and a fragment's id must match its own file name -- so a
 renamed-away id or a stray `README.md` in the folder fails, not only an

@@ -2718,6 +2718,13 @@ def _cache_write_claim(
             shared.land()
 
 
+GROUNDING_WAIT_EXPIRED = (
+    "this lens's wait for the review's shared grounding pass ran out "
+    "before the pass finished, so no tool evidence reached this lens"
+)
+"""The failure a `SharedGrounding` waiter reads when its wait expires."""
+
+
 @dataclass
 class SharedGrounding:
     """One review's shared grounding pre-pass: the declared CI tooling
@@ -2728,10 +2735,18 @@ class SharedGrounding:
     which the render reads to tell a family's owner is selected from an
     orphan family the selection names none for; empty means the render
     falls back to the routing table's own lenses. The waiter's wait is
-    bounded by the review's remaining wall; a waiter whose wait expires
-    runs its own pass, and a failed pass is shared as the review's
-    outcome, named in the evidence block, because every lens would fail
-    it the same way."""
+    the bound its caller passes -- `run_attempt` passes the review's
+    remaining wall -- and a waiter whose wait expires reads a failed
+    outcome that names the expiry instead of running its own pass, as
+    `SharedSweep`'s expired waiter runs no sweep (issue #874): under
+    `run_attempt`'s bound, expiry means the review deadline has passed
+    and the lens stops at its first clock check, while a pass started
+    then could run for the whole grounding budget past that deadline.
+    The expired waiter's outcome is its own and is not stored, so
+    `stored()` reads the owner's once its pass finishes (None until
+    then). A failed pass is shared as the
+    review's outcome, named in the evidence block, because every lens
+    would fail it the same way."""
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entry: _GroundingEntry | None = None
@@ -2743,8 +2758,9 @@ class SharedGrounding:
         wait_s: float,
     ) -> GroundingOutcome:
         """The review's grounding outcome, computed once: the first caller
-        owns the run; the rest wait `wait_s` for it, then fall back to
-        running their own."""
+        owns the run; the rest wait `wait_s` for it, and a waiter the
+        wait expires on gets a failed outcome naming the expiry -- `run`
+        is not invoked for it."""
         with self._lock:
             if self._entry is None:
                 self._entry = _GroundingEntry(threading.Event(), None)
@@ -2762,7 +2778,11 @@ class SharedGrounding:
             return entry.outcome
         assert entry is not None
         if not entry.done.wait(wait_s):
-            return run()
+            # The owner has not finished inside the bound: no tool
+            # evidence for this waiter, and the block says why.
+            return GroundingOutcome(
+                GroundingPlan((), ()), (), failure=GROUNDING_WAIT_EXPIRED
+            )
         assert entry.outcome is not None
         return entry.outcome
 

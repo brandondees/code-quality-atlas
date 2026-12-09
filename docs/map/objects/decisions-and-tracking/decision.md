@@ -40,7 +40,9 @@ Both marker forms below are `Decision` instances, as defined by
   (`docs/decisions/d<PR>.md`, from 2026-12-04): the file opens with a
   `# DN — title` line and carries the entry in the same bullet shape as
   the `DN` bullets in `docs/open-questions.md`; its number is the pull
-  request that lands it, unique by construction. A `DN` and `QN` about the
+  request that lands it, unique by construction (a branch reopened under a
+  new PR keeps the number of the PR that first proposed it -- see the
+  Decisions preamble). A `DN` and `QN` about the
   same question cross-reference each other by number exactly as before.
 - **`QN` — a `### QN — Title` header under `## Open questions`**
   (`docs/open-questions.md::## Open questions` onward). May be marked
@@ -79,13 +81,15 @@ Both marker forms below are `Decision` instances, as defined by
 | Root `CLAUDE.md`/`AGENTS.md` orientation | points new sessions here first |
 | `docs/session-log.md` | narrates *how* a decision got made, dated |
 | `docs/map-gaps.md` | a `Gap` entry often resolves by becoming a `Decision` |
-| `docs/decisions/` | one file per decision from 2026-12-04, named by its landing PR |
+| `docs/decisions/` | one file per decision from 2026-12-04, named by its landing PR (the first proposing PR's when a closed branch is reopened) |
 
 ## See
 
 - Source: `docs/open-questions.md`; `docs/decisions/`
 - Verified 2026-12-04 — added the `docs/decisions/` fragment form (one
-  file per decision, its number the landing PR's); the legacy list is
+  file per decision, its number the landing PR's, or the first
+  proposing PR's when a closed branch is reopened -- see the Decisions
+  preamble); the legacy list is
   unchanged and keeps the append-only rule
 - Verified 2026-09-14 (#503) — migrated the three `docs/open-questions.md`
   line citations above to `::` heading/phrase anchors, immune to the same
