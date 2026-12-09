@@ -5065,7 +5065,7 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
         def head_files(self):
             from atlas_reviewer.tests.agentic import CHANGED
 
-            return {path: b"" for path in CHANGED}
+            return dict.fromkeys(CHANGED, b"")
 
         def grounding(self, commands, *, clock, budget_s=None):
             clock.advance(100.0)

@@ -629,7 +629,7 @@ class MemoryLedger:
         return tuple(sorted(self.names))
 
     def backends(self) -> dict[str, str | None]:
-        return {name: None for name in self.names}
+        return dict.fromkeys(self.names)
 
 
 @dataclass(frozen=True)

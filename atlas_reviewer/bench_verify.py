@@ -492,15 +492,9 @@ def _score(
     called: bool,
     not_run: str,
 ) -> dict[str, Any]:
-    counts = {
-        name: 0
-        for name in (
-            "kept_correct",
-            "kept_incorrect",
-            "dropped_correct",
-            "dropped_incorrect",
-        )
-    }
+    counts = dict.fromkeys(
+        ("kept_correct", "kept_incorrect", "dropped_correct", "dropped_incorrect"), 0
+    )
     for outcome in outcomes:
         counts[outcome.outcome] += 1
     kept = counts["kept_correct"] + counts["kept_incorrect"]
