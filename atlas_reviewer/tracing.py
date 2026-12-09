@@ -341,6 +341,27 @@ class ReviewTrace:
                 if totals.writes is not None:
                     note.set("atlas.cache_write_tokens", totals.writes)
 
+    @contextmanager
+    def controller_completion(self, call: str, model_name: str) -> Iterator[_Note]:
+        """A `completion` span for a model call that does not go through
+        a wrapped `LensModel` -- the lens picker's, which the provider
+        makes directly. The review's count of model calls includes that
+        call, so without this span the trace held one LLM span fewer
+        than the review reported. `call` names which call it is. The
+        caller sets the cost; no token facts are recorded on this path."""
+        start = self._clock()
+        with self._span("completion", {}) as note:
+            note.set(_KIND, "LLM")
+            note.set("atlas.call", call)
+            note.set("llm.model_name", model_name)
+            try:
+                yield note
+            except Exception as exc:
+                _caught(note, exc)
+                raise
+            finally:
+                note.set("atlas.latency_s", self._clock() - start)
+
     def wrap_model(self, model: LensModel) -> LensModel:
         if self._tracer is None:
             return model

@@ -877,6 +877,67 @@ def test_the_picker_runs_inside_the_cli_review_span_and_the_hold_is_released(
     assert tracing._HOLDERS == 0
     reviews = [s for s in exporter.get_finished_spans() if s.name == "review"]
     assert len(reviews) == 1
+    # The picker's call is counted as a model call of the review, so the
+    # trace holds a completion span for it, under the review span.
+    picks = [
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "completion" and _attrs(s).get("atlas.call") == "lens picker"
+    ]
+    assert len(picks) == 1
+    assert picks[0].parent.span_id == reviews[0].context.span_id
+    attrs = _attrs(picks[0])
+    assert attrs["openinference.span.kind"] == "LLM"
+    assert attrs["llm.model_name"] == "picks"
+    assert "llm.cost.total" not in attrs
+
+
+def test_the_picker_span_carries_the_calls_cost_and_a_failure(monkeypatch):
+    """The span's cost is what the call added to the picker's committed
+    spend; a call that raises still closes its span, with the error on it
+    and whatever it had committed."""
+    from decimal import Decimal
+
+    from atlas_reviewer import cli
+    from atlas_reviewer.budget import CallRecord, ReviewBudget
+
+    trace, exporter = _memory_shared(monkeypatch)
+
+    class Billed:
+        name = "openrouter:some/model"
+
+        def __init__(self, fail=False):
+            self.budget = ReviewBudget()
+            self.fail = fail
+
+        def complete(self, prompt):
+            self.budget.calls.append(CallRecord(Decimal("0.5"), Decimal("0.002")))
+            if self.fail:
+                raise RuntimeError("the picker call failed")
+            return "reply"
+
+    class Harness:
+        def __init__(self, provider):
+            self.provider = provider
+
+        def pick(self, request):
+            return self.provider.complete(request)
+
+    try:
+        ok = Billed()
+        assert cli._traced_pick(Harness(ok), object(), ok, scrub) == "reply"
+        bad = Billed(fail=True)
+        with pytest.raises(RuntimeError):
+            cli._traced_pick(Harness(bad), object(), bad, scrub)
+    finally:
+        trace.shutdown()
+    spans = [s for s in exporter.get_finished_spans() if s.name == "completion"]
+    first, second = [_attrs(s) for s in spans]
+    assert first["atlas.call"] == second["atlas.call"] == "lens picker"
+    assert first["llm.model_name"] == "openrouter:some/model"
+    assert first["atlas.cost_usd"] == second["atlas.cost_usd"] == "0.002"
+    assert first["llm.cost.total"] == 0.002
+    assert "the picker call failed" in spans[1].status.description
 
 
 def test_a_continuation_is_a_lens_span_under_the_same_review_span(tmp_path):

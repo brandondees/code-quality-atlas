@@ -1860,7 +1860,15 @@ def _continuation_rounds(
     not shrink the gap ends it earlier. A continuation is handed where the
     lens's earlier entries stopped in each file (D1130), so it reads on
     from there; a round that finishes no file but moves a file's chain
-    forward has shrunk the gap."""
+    forward has shrunk the gap.
+
+    A round runs when any lens moved, so a lens whose own last
+    continuation moved nothing would be handed the same files at the
+    same offsets again. That hand-off is the ledger entry it has already
+    settled: it would be reused without a model call and listed as a new
+    entry that repeats the last one's counts. Such a lens is left out of
+    the round; its files stay unread on the entry that did run."""
+    handed: dict[str, tuple[frozenset[str], tuple[tuple[str, int], ...]]] = {}
     for _ in range(MAX_CONTINUATIONS):
         if spend.halted:
             break
@@ -1884,6 +1892,9 @@ def _continuation_rounds(
                 for path, offset in sorted(resume.get(lens, {}).items())
                 if path in paths
             )
+            if handed.get(lens) == (paths, at):
+                continue
+            handed[lens] = (paths, at)
             runs.append(run(lens, paths, len(runs) + 1, at))
             _record_progress(
                 telemetry, names, runs, spend, changed, funding_source=funding_source
