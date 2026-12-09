@@ -82,10 +82,23 @@ IDENTITY_CHARS = 64
 # chunked exec-stdin upload carries any size, so this bounds a
 # misconfiguration, not the transport.
 TOOLCHAIN_ARCHIVE_MAX_BYTES = 48 * 1024 * 1024
-# The unpacked payload's caps: a venv of the repo's full requirements is
-# tens of thousands of files and can exceed the source tree's working
-# defaults, so the byte cap is raised and the rest stand.
-TOOLCHAIN_UNPACK = UnpackLimits(max_bytes=1024 * 1024 * 1024)
+# The unpacked payload's caps, pinned to their own values: the baked
+# toolchain is the repo's full requirements in a venv, tens of thousands
+# of files and over a gigabyte unpacked, and its caps must not ride the
+# source tree's -- the source caps are the configured, raised ones
+# (D1111), sized for benchmark-scale repositories a toolchain is not.
+# A new UnpackLimits field the source side gains is named explicitly here,
+# so the toolchain's bounds move only when someone decides they should.
+TOOLCHAIN_UNPACK = UnpackLimits(
+    max_bytes=1024 * 1024 * 1024,
+    max_members=50_000,
+    max_directories=50_000,
+    max_metadata_bytes=1024 * 1024,
+    max_metadata_total_bytes=16 * 1024 * 1024,
+    max_path_bytes=4096,
+    max_path_depth=64,
+    max_path_components=1_000_000,
+)
 # How much of the manifest the parse reads: the manifest is four fields.
 MANIFEST_MAX_BYTES = 64 * 1024
 # One manifest path field's bound.

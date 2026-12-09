@@ -3790,6 +3790,34 @@ def test_a_key_refused_mid_review_halts_and_posts_the_error(tmp_path, monkeypatc
     assert len(fake.chat_requests()) == 1
 
 
+def test_agentic_review_reads_the_source_limits_from_the_environment(tmp_path):
+    """The agentic review reads the source caps the way every other
+    command does: a mistyped variable is a usage error naming it, before
+    any of the review's work."""
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path),
+        "agentic-review",
+        "--dry-run",
+        "--event",
+        EVENT,
+        env={"ATLAS_MAX_ARCHIVE_BYTES": "huge"},
+    )
+    assert code == cli.EXIT_USAGE
+    assert "ATLAS_MAX_ARCHIVE_BYTES" in err
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path),
+        "agentic-review",
+        "--dry-run",
+        "--event",
+        EVENT,
+        env={"ATLAS_MAX_MEMBERS": "many"},
+    )
+    assert code == cli.EXIT_USAGE
+    assert "ATLAS_MAX_MEMBERS" in err
+
+
 def test_agentic_review_validates_the_diff_prefix_share_flag(tmp_path):
     """D65: the share is a limit flag like the others -- a value outside
     0 to 1 is a usage error, and 0 is accepted (it pages every review)."""

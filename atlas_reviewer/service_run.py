@@ -159,6 +159,8 @@ _CHILD_ALLOWED = frozenset(
         # cap and the unpack caps, settings a deployment raises for
         # larger repositories, not credentials.
         "ATLAS_MAX_ARCHIVE_BYTES",
+        "ATLAS_MAX_UNPACKED_BYTES",
+        "ATLAS_MAX_MEMBERS",
         # Which lenses the controller's mutant pre-pass runs for (D80's
         # 2026-11-26 sweep): a setting, not a credential; empty disables.
         "ATLAS_SWEEP_LENSES",

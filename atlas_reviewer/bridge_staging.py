@@ -29,6 +29,7 @@ from types import MappingProxyType
 from atlas_reviewer.bridge_args import Rev
 from atlas_reviewer.guest_unpack import (
     KILL_AFTER_S,
+    tar_timeout_s,
     unpack_refusal,
     unpack_script,
 )
@@ -1023,7 +1024,10 @@ def stage(
         "stage repository",
         stage_script(root, git, revs, unpack, digests=digests),
         stage="bridge staging",
-        budget_s=UNPACK_BUDGET_S,
+        # Two trees' three tar passes each, over the floor: a raised
+        # unpack cap scales the budget with the bytes it admits, the way
+        # the one-shot unpack's does.
+        budget_s=max(UNPACK_BUDGET_S, 6 * tar_timeout_s(unpack)),
     )
     commits = parse_staged(code, text, revs, unpack)
     collection_ok, collection_note = True, ""

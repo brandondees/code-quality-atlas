@@ -105,7 +105,11 @@ from typing import Literal
 
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerReport, RunnerStatus
-from atlas_reviewer.guest_unpack import unpack_refusal, unpack_script
+from atlas_reviewer.guest_unpack import (
+    unpack_exec_s,
+    unpack_refusal,
+    unpack_script,
+)
 from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
@@ -3697,7 +3701,11 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
                     "unpack",
                     "source unpack",
                     source_unpack_script(limits),
-                    budget_s=UNPACK_BUDGET_S,
+                    # The three tar passes' scaled clocks over the floor:
+                    # a raised unpack cap scales the budget with the
+                    # bytes it admits, at the measured rate the pass
+                    # clocks assume.
+                    budget_s=unpack_exec_s(limits, UNPACK_BUDGET_S),
                     idempotent=True,
                 ),
             ),

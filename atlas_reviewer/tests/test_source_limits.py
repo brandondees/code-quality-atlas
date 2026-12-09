@@ -17,7 +17,16 @@ from atlas_reviewer.source_archive import (
     MIN_ARCHIVE_BYTES,
     UnpackLimits,
 )
-from atlas_reviewer.source_limits import ARCHIVE_BYTES_ENV, source_limits
+from atlas_reviewer.source_limits import (
+    ARCHIVE_BYTES_ENV,
+    MAX_MEMBERS_CEILING,
+    MAX_UNPACKED_BYTES_CEILING,
+    MEMBERS_ENV,
+    MIN_MEMBERS,
+    MIN_UNPACKED_BYTES,
+    UNPACKED_BYTES_ENV,
+    source_limits,
+)
 
 from .helpers import source_tarball
 
@@ -75,6 +84,82 @@ def test_the_bounds_themselves_are_accepted():
     for raw in (str(MIN_ARCHIVE_BYTES), str(MAX_ARCHIVE_BYTES_CEILING)):
         limits = source_limits({ARCHIVE_BYTES_ENV: raw})
         assert limits.max_archive_bytes == int(raw)
+
+
+def test_the_unpack_defaults_cover_the_benchmark_repositories():
+    """The raised unpack defaults (the D39 caps were working defaults
+    sized to this repo's own archive) admit ragflow-scale source: the
+    compressed head tarball alone is about 47 MB, and the unpacked tree
+    is a multiple of it."""
+    from atlas_reviewer.source_archive import (
+        MAX_DIRECTORIES as DEFAULT_DIRECTORIES,
+    )
+    from atlas_reviewer.source_archive import (
+        MAX_MEMBERS as DEFAULT_MEMBERS,
+    )
+    from atlas_reviewer.source_archive import (
+        MAX_UNPACKED_BYTES as DEFAULT_UNPACKED,
+    )
+
+    assert DEFAULT_UNPACKED >= 4 * RAGFLOW_SCALE
+    assert DEFAULT_UNPACK.max_bytes == DEFAULT_UNPACKED
+    assert DEFAULT_UNPACK.max_members == DEFAULT_MEMBERS == 200_000
+    assert DEFAULT_UNPACK.max_directories == DEFAULT_DIRECTORIES == 100_000
+    assert DEFAULT_UNPACK.max_metadata_total_bytes == 64 * 1024 * 1024
+    assert DEFAULT_UNPACK.max_path_components == 4_000_000
+
+
+def test_an_unset_or_empty_unpack_variable_is_that_field_s_default():
+    limits = source_limits({UNPACKED_BYTES_ENV: "", MEMBERS_ENV: ""})
+    assert limits == DEFAULT_UNPACK
+
+
+def test_the_unpack_variables_set_their_own_fields():
+    limits = source_limits(
+        {
+            UNPACKED_BYTES_ENV: str(2 * 1024 * 1024 * 1024),
+            MEMBERS_ENV: "300000",
+        }
+    )
+    assert limits.max_bytes == 2 * 1024 * 1024 * 1024
+    assert limits.max_members == 300_000
+    # The archive cap rides unchanged: each variable sets one field.
+    assert limits.max_archive_bytes == DEFAULT_UNPACK.max_archive_bytes
+
+
+def test_a_raised_member_count_scales_the_metadata_total():
+    """The archive-wide metadata total is sized for the member count
+    (about 384 bytes of pax metadata a member): a fixed total would
+    refuse at the metadata cap around a quarter million members, long
+    before a configured member cap near the ceiling could ever bind."""
+    limits = source_limits({MEMBERS_ENV: str(2_000_000)})
+    assert limits.max_metadata_total_bytes == 2_000_000 * 384
+    unset = source_limits({})
+    assert unset.max_metadata_total_bytes == DEFAULT_UNPACK.max_metadata_total_bytes
+
+
+def test_a_bad_unpack_variable_is_refused_naming_the_variable():
+    for name, raw in (
+        (UNPACKED_BYTES_ENV, "big"),
+        (UNPACKED_BYTES_ENV, str(MIN_UNPACKED_BYTES - 1)),
+        (UNPACKED_BYTES_ENV, str(MAX_UNPACKED_BYTES_CEILING + 1)),
+        (MEMBERS_ENV, "many"),
+        (MEMBERS_ENV, str(MIN_MEMBERS - 1)),
+        (MEMBERS_ENV, str(MAX_MEMBERS_CEILING + 1)),
+    ):
+        with pytest.raises(ValueError, match=name):
+            source_limits({name: raw})
+
+
+def test_the_member_cap_refuses_at_the_limits_object_s_value():
+    """A member cap the configuration lowers refuses a real archive that
+    would fit the defaults, naming the count; the same archive the
+    defaults admit."""
+    archive = source_tarball({f"m{n}.py": b"x = {n}\n" for n in range(12)})
+    assert refused_archive(archive) is None
+    refusal = refused_archive(archive, UnpackLimits(max_members=10))
+    assert refusal is not None
+    assert "over 10 members" in refusal
 
 
 def test_the_archive_check_refuses_at_the_limits_object_s_cap():

@@ -76,6 +76,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
+from atlas_reviewer.source_archive import UnpackLimits
 from atlas_reviewer.sprites_api import parse_retry_after
 from atlas_reviewer.synthesis import MERGE_TARGET_PREFIX
 from atlas_reviewer.verdict import ReviewEvent, parse_status
@@ -3493,6 +3494,27 @@ def test_a_continuation_that_makes_no_progress_stops(tmp_path):
     assert len(result.lenses) == 2
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert len(created) == 2
+
+
+def test_a_lens_review_refuses_its_trees_at_the_configured_unpack(tmp_path):
+    """The configured limits ride `review_lenses` into the lens's runner
+    (`run_bridge`'s staging check holds the same object): a lowered cap
+    refuses the trees with the configured number named on the draft's
+    lens line, and the lens never runs -- under the defaults the same
+    trees are admitted, so the test dies if the threading is dropped."""
+    result, _sprites = _lenses(
+        tmp_path,
+        [LENS],
+        ScriptedLensModel([final()]),
+        unpack=UnpackLimits(max_archive_bytes=10),
+    )
+    assert all(lens.state is LensState.NOT_RUN for lens in result.lenses)
+    line = next(
+        line
+        for line in render_draft(result, Redactor()).splitlines()
+        if line.startswith(f"- L1 {LENS}:")
+    )
+    assert "over the 10-byte upload cap" in line
 
 
 def test_a_file_one_lens_left_unread_is_not_covered_by_another_lens(tmp_path):
