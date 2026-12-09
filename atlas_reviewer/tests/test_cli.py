@@ -3358,7 +3358,7 @@ def test_a_dry_run_clamps_a_repo_ceiling_to_the_operator_max(tmp_path):
 
 
 def test_a_dry_run_clamps_a_repo_wall_to_the_operators_longest_wall(tmp_path):
-    """D1168 end to end: a merge-base `review_wall_seconds:` above the
+    """D1165 end to end: a merge-base `review_wall_seconds:` above the
     operator's longest wall runs under the longest wall, and the draft
     names the clamp beside the ceiling's note."""
     fixtures = _fixture_copy(tmp_path)

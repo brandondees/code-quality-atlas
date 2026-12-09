@@ -205,7 +205,7 @@ def clamp_repo_wall(
     repo_wall_s: float, lens_wall_s: float, longest_s: float
 ) -> tuple[float, str]:
     """The reviewed repo's wall, held inside what the operator allows
-    (D1168). Below `lens_wall_s` it is raised to it: the review wall must
+    (D1165). Below `lens_wall_s` it is raised to it: the review wall must
     cover one lens attempt (D40's cross-limit rule), and a repo that
     wants a shorter review still gets the shortest one that can run.
     Above `longest_s` it is clamped to it. Returns the wall and the note
@@ -299,7 +299,7 @@ def derive_review_wide(
     An explicit review-wide value still wins for its limit, and size
     never lowers anything.
 
-    D1168: `repo_wall_s` is the reviewed repo's own wall
+    D1165: `repo_wall_s` is the reviewed repo's own wall
     (`review_wall_seconds:`). It replaces the wall this function would
     otherwise return, the operator's explicit one included, the way the
     repo's ceiling replaces the configured ceiling, and it is not scaled

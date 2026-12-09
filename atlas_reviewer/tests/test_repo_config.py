@@ -837,7 +837,7 @@ def test_repeated_patterns_deduplicate_in_file_order():
     assert read.ranks == PathRanks(include=("src/**", "docs/"))
 
 
-# ------------------------------------------------------------- wall (D1168)
+# ------------------------------------------------------------- wall (D1165)
 
 
 def test_the_reviewed_repos_review_md_sets_the_wall():

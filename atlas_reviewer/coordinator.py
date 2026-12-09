@@ -1001,7 +1001,7 @@ def review_lens(
 
 def _limits_note(derivation: Derivation) -> str:
     """The draft's controller text about the review's limits: the
-    ceiling's note (D68) and the repo wall's (D1168), which names a wall
+    ceiling's note (D68) and the repo wall's (D1165), which names a wall
     the operator's bounds moved."""
     return " ".join(
         note for note in (derivation.ceiling_note, derivation.wall_note) if note
@@ -1172,7 +1172,7 @@ def review_lenses(
             repo_ceiling_note=" ".join(
                 note for note in (read.note, clamp_note, config.wall.note) if note
             ),
-            # D1168: the repo's own wall, from the same merge-base read.
+            # D1165: the repo's own wall, from the same merge-base read.
             repo_wall_s=config.wall.value,
             # D1163: a diff past the base size scales the derived limits,
             # up to the operator's max per review and longest wall. A

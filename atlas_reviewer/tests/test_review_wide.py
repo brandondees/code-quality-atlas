@@ -1177,7 +1177,7 @@ def test_a_slow_history_acquisition_comes_off_the_walls_cap(tmp_path, monkeypatc
     assert ran["wall"] == 800.0
 
 
-# ------------------------------------------------ the repo's wall (D1168)
+# ------------------------------------------------ the repo's wall (D1165)
 
 
 def test_a_repo_wall_replaces_the_derived_wall_and_is_not_size_scaled():

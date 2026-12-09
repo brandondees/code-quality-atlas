@@ -165,7 +165,7 @@ REVIEW_MD = "REVIEW.md"
 # with no value matches too -- a line present with nothing usable in it.
 CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The `REVIEW.md` line the reviewed repo sets its review's wall time
-# with (D1168): whole seconds, the ceiling line's value grammar.
+# with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
@@ -199,7 +199,7 @@ _UNUSABLE_NOTE = (
     "review_ceiling_usd: line that is not a positive dollar amount; it is "
     "ignored and the configured ceiling (default $10) stands"
 )
-# What a seen-but-unusable wall line says (D1168): fail-open, named.
+# What a seen-but-unusable wall line says (D1165): fail-open, named.
 _UNUSABLE_WALL_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_wall_seconds: line that is not a whole number of seconds from 1 "
@@ -727,7 +727,7 @@ class CeilingRead:
 @dataclass(frozen=True)
 class WallRead:
     """What the reviewed repo's merge-base `REVIEW.md` said about the
-    review's wall time (D1168): `value` is the repo's wall in seconds,
+    review's wall time (D1165): `value` is the repo's wall in seconds,
     None when there is none; `note` is controller text, non-empty only
     when a wall line was seen and ignored."""
 
@@ -817,7 +817,7 @@ def _ceiling_value(text: str) -> CeilingRead:
 
 
 def _wall_value(text: str) -> WallRead:
-    """The `review_wall_seconds:` line's value (D1168). One line, one
+    """The `review_wall_seconds:` line's value (D1165). One line, one
     value; no line reads as absent (empty note); a line that is present
     but not a whole number of seconds in range -- or more than one line
     -- reads as unusable, with the note that says so. Fence-blind, as
