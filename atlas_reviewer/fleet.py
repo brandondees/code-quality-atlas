@@ -98,7 +98,8 @@ class ReviewFleet:
     # signature trips the breaker: no further re-provision of that
     # failure, and the review's continuation rounds stop handing fresh
     # runners to lenses that never ran. Without the trip the #1093 review
-    # burned about forty Sprites repeating one broken step.
+    # burned a round of fallback Sprites per lens repeating one broken
+    # step.
     _fallback_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _base_lost: bool = field(default=False, init=False)
     _failure: str = field(default="", init=False)
