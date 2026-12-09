@@ -42,7 +42,7 @@ from atlas_reviewer.conversation import (
 from atlas_reviewer.conversation import (
     SOURCE as CONVERSATION_SOURCE,
 )
-from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.domain import Missing, PrEvent, SourceKey, SourceKind
 from atlas_reviewer.evidence import parse_pull
 from atlas_reviewer.gather import Collected, IngestConfig
 from atlas_reviewer.github_fixture import FixtureGitHub
@@ -1104,6 +1104,42 @@ def test_the_body_citations_reach_the_first_turns_fenced_block(tmp_path):
             "the evidence." in section
         )
         assert base_sha[:8] not in section
+
+
+def test_an_omission_detail_fails_closed_on_a_reason_it_does_not_know():
+    """The omission detail the post renders is controller text by
+    allow-list (issue #1050): a cap or page cut's "not read: ..." reason
+    stays, and every other reason -- a fetch failure's, and a prefix no
+    one has named yet -- maps to the fixed detail, so a reason added
+    later cannot carry its text into the post (the mutant that maps only
+    the known fetch and parse prefixes posts the new reason raw and
+    fails here)."""
+    key = SourceKey(SourceKind.LISTING, "check runs")
+    out = Collected()
+    out.failures.extend(
+        [
+            Missing(key, "not read: page limit of 3"),
+            Missing(key, "could not fetch: HTTP 502 for https://api.example/x"),
+            Missing(key, "timed out reading: https://api.example/y"),
+        ]
+    )
+    _, omissions = ci_block(
+        EVENT_OBJ,
+        "fix/discount-rounding",
+        FixtureGitHub(FIXTURE),
+        Redactor(),
+        SystemClock(),
+        None,
+        IngestConfig(),
+        out,
+    )
+    fixed = (
+        "the response could not be used; what it would have held is UNKNOWN "
+        "in the evidence above"
+    )
+    details = [o.detail for o in omissions if o.limit == "fetch failed"]
+    assert details[:3] == ["not read: page limit of 3", fixed, fixed]
+    assert not any("api.example" in o.detail for o in omissions)
 
 
 def _ci_block_at(fixtures: Path, fit: int | None):

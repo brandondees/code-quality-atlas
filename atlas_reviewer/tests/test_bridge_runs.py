@@ -77,8 +77,10 @@ from atlas_reviewer.bridge_staging import (
     collection_script,
     git_resolve_script,
     guarded_env_exports,
+    history_fetch_stale,
     parse_collection,
     parse_history,
+    restage_stale,
     stage_copy_steps,
 )
 from atlas_reviewer.domain import CleanupStatus, RunnerStatus
@@ -5281,6 +5283,20 @@ def test_the_history_survives_a_restage(tmp_path):
     assert "the change under review" in log.content.text
     assert blame.status is Status.OK
     assert blame.content.text.count("rounded later") == 1
+
+
+def test_the_stale_verdicts_are_matched_on_their_own_line():
+    """The re-stage and keeper re-fetch stale verdicts are line-anchored,
+    like `parse_history`'s (issue #1023): guest output that quotes the
+    tag inside a longer line -- a file name a `git add` warning echoes --
+    is not the verdict, while the tag on its own line among other output
+    is (the mutant that matches the tag as a substring reads the quoted
+    line as stale and fails here)."""
+    quoted = "warning: adding embedded repository: {}.txt\nstaged\n"
+    assert not restage_stale(quoted.format("atlas-restage:stale"))
+    assert not history_fetch_stale(quoted.format("atlas-history:stale"))
+    assert restage_stale("checking\natlas-restage:stale\n")
+    assert history_fetch_stale("checking\natlas-history:stale\n")
 
 
 def test_parse_history_refuses_a_wrong_head_verdict():

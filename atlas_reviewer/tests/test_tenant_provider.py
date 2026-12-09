@@ -850,6 +850,10 @@ def test_the_adapter_span_records_the_finish_reason():
     assert facts.finish_reason == "stop"
     assert facts.prompt_tokens == 10
     assert facts.completion_tokens == 5
+    # The tenant path sends no reasoning request and records neither
+    # reasoning fact (#975, issue #991).
+    assert facts.reasoning_hint is None
+    assert facts.reasoning_effort is None
 
 
 def test_a_step_budget_bounds_each_tenant_attempt_at_its_own_allowance():
