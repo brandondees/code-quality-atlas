@@ -220,7 +220,7 @@ _REQUEST_TIMEOUT_S = 20.0
 _BODY_BUDGET_S = _REQUEST_TIMEOUT_S
 _MAX_HTTP_HANDLERS = 16
 
-Publisher = Callable[[PrEvent, ReviewReport], bool | None]
+Publisher = Callable[[PrEvent, ReviewReport], bool]
 Runner = Callable[[PrEvent, threading.Event], ReviewRun]
 
 
@@ -242,7 +242,7 @@ class PostPublisher(Protocol):
         report: ReviewReport,
         post_config: PostConfigSource | None = ...,
         stale_report: Callable[[Sequence[str]], None] | None = ...,
-    ) -> bool | None: ...
+    ) -> bool: ...
 
 
 # The default-branch ``REVIEW.md`` fetch behind the repo's own post
@@ -1698,7 +1698,7 @@ class Worker:
         if job is None:
             return False
         if self._stop.is_set():
-            self._stored_supersede(job, self._board.release_claim(job))
+            self._release_stopped(job, _fields(job.event))
             return False
         try:
             self._execute(job)
@@ -2039,7 +2039,7 @@ class Worker:
             # after the check above is SUPERSEDED, and that directory
             # still has to go.
             self._cost_event(job, None, source=source_name)
-            self._stored_supersede(job, self._board.release_claim(job))
+            self._release_stopped(job, fields)
             return
         if not run.ok or run.report is None:
             self._cost_event(job, None, source=source_name)
@@ -2620,6 +2620,18 @@ class Worker:
             self._stored_supersede(job, stored)
             return
         if stored in {JobState.QUEUED, JobState.POST_PENDING}:
+            self._telemetry.record("service", "review stopped", fields)
+
+    def _release_stopped(self, job: Job, fields: dict[str, str | int]) -> None:
+        """A stop found this claimed job before its review ran, or after
+        its runner returned with the job's cancel set: the claim is
+        released, and a job the Board put back to ``queued`` is logged as
+        stopped (issue #675). A job the Board stored as superseded gets
+        the supersede cleanup and that line instead, and a job that was
+        not running gets no line."""
+        stored = self._board.release_claim(job)
+        self._stored_supersede(job, stored)
+        if stored is JobState.QUEUED:
             self._telemetry.record("service", "review stopped", fields)
 
     def _settle(self, job: Job, state: JobState, *, covered: bool = True) -> JobState:
@@ -3776,7 +3788,7 @@ def _post_config_publisher(
     if publisher is None or fetcher is None:
         return publisher
 
-    def posted(event: PrEvent, report: ReviewReport) -> bool | None:
+    def posted(event: PrEvent, report: ReviewReport) -> bool:
         return publisher(
             event,
             report,

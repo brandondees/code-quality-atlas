@@ -389,6 +389,36 @@ def test_packed_prior_text_stays_within_the_budget_including_separators():
     assert "\n\n" not in blocks[0].content.text
 
 
+def test_a_third_record_is_charged_for_both_separators():
+    """Three records at the head under review, and a budget one character
+    short of the three joined by two separators. The oldest is left out
+    and named as an omission. Adding only the record's own length to the
+    running total, without the separator before it, keeps all three and
+    packs one character over the budget."""
+    head = "b" * 40
+    records = tuple(
+        record(head_sha=head, findings=(mark,))
+        for mark in ("oldest-block", "middle-block", "newest-block")
+    )
+    lengths = []
+    for item in records:
+        (alone,), _ = prior_blocks(
+            (item,), head, 10**6, unreadable=(), scrub=lambda text: text
+        )
+        lengths.append(len(alone.content.text))
+    budget = sum(lengths) + 3
+    blocks, omissions = prior_blocks(
+        records, head, budget, unreadable=(), scrub=lambda text: text
+    )
+    assert len(blocks) == 1
+    text = blocks[0].content.text
+    assert len(text) <= budget
+    assert "middle-block" in text
+    assert "newest-block" in text
+    assert "oldest-block" not in text
+    assert len(omissions) == 1
+
+
 def test_an_empty_head_sha_is_not_a_record():
     raw = json.dumps(_dump(record()), sort_keys=True)
     data = json.loads(raw)

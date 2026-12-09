@@ -4966,12 +4966,7 @@ def _log_write_cause(exc: OSError) -> str:
     name = type(exc).__name__
     detail = exc.strerror or ""
     if not detail:
-        filename = "" if exc.filename is None else str(exc.filename)
-        parts = [
-            str(arg)
-            for arg in exc.args
-            if not isinstance(arg, int) and str(arg) != filename
-        ]
+        parts = [str(arg) for arg in exc.args if not isinstance(arg, int)]
         detail = "; ".join(parts)
     return f"{name}: {detail}" if detail else name
 

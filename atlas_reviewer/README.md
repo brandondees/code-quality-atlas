@@ -3447,7 +3447,12 @@ D41 records the 2026-11-12 probe that did.
   built; there is no public fork API (Fly support, 2026-11-06).
 - **The draft** (`coordinator.render_draft`).
   - **Status line.** The first line is a status line: `"mode": "agentic"`,
-    `coverage_complete`, `changed_files`, `unreviewed_files`,
+    `review_event` and `proposed_event` (the event the verdict maps to
+    is `proposed_event`; `review_event` is that event, except that an
+    APPROVE on incomplete coverage is COMMENT), `coverage_complete`,
+    `verified_findings` and `unverified_findings` (the counts of the
+    review's findings that are marked verified and that are not),
+    `changed_files`, `unreviewed_files`,
     `test_runs` and `mutants_survived` (D80: the summed counts over the
     lenses' outcomes -- the `run_tests` calls that came back with a run,
     and the mutants whose verdict was survived; zero on an attempt that
@@ -3463,8 +3468,10 @@ D41 records the 2026-11-12 probe that did.
     how many prior findings a re-assessment annotated -- a D73
     withdrawal or revision -- which removes nothing, so it is an
     annotation count (round-1 review of #731, M2). `round_log_note` is
-    empty, or the error class and its strerror when the log could not be
-    written. `limit_stop` is the first limit that stopped a lens -- a
+    empty, or, when the log could not be written, the text
+    `the round log was not written:` followed by a space, the error
+    class and its strerror (the class and the error's non-integer
+    arguments when it has no strerror). `limit_stop` is the first limit that stopped a lens -- a
     lens's own run, or its latest re-assessment's refused reservation or
     spent-out call cap (round-1 review of #731, N4) -- or null. Paths
     stay out of the line. `lens_summary` (D1105) is one record per

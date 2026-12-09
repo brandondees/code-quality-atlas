@@ -1414,7 +1414,10 @@ def _raise_for_status(response: HttpResponse, what: str) -> None:
     if response.status == 422:
         raise PostRejected(f"{what} HTTP 422")
     wait = _retry_wait(response)
-    if _secondary_limit(response):
+    # GitHub answers a secondary rate limit with 403 or 429. The phrase in
+    # the body of another status does not make it one: a 401 is a bad
+    # credential and must not be retried as a rate limit (issue #675).
+    if response.status in {403, 429} and _secondary_limit(response):
         wait = min(max(wait or 0.0, _SECONDARY_FLOOR_S), _MAX_RETRY_AFTER_S)
         raise RateLimited(f"{what} HTTP {response.status}", wait)
     if response.status == 429 or (response.status == 403 and wait is not None):

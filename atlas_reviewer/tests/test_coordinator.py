@@ -1878,6 +1878,43 @@ def test_the_status_line_names_a_log_error_without_its_path(tmp_path):
     assert "Round log, quoted:" in draft
 
 
+def test_the_drafts_round_log_note_is_one_inert_code_span(tmp_path):
+    """The log error's own text carries a backtick pair and an HTML
+    comment opener. The draft's round-log line holds it as one code span
+    with neither left raw. Rendering the note without `quote_untrusted`
+    puts both on the line as written."""
+    from atlas_reviewer.rounds import RoundLog
+
+    class Broken(RoundLog):
+        def append(self, record):
+            raise OSError("full `x` <!-- end -->")
+
+    result, _, _ = review(
+        tmp_path,
+        [READ_ALL, final()],
+        round_log=Broken(tmp_path / "state" / "rounds.jsonl"),
+    )
+    assert "full `x` <!-- end -->" in result.round_log_note
+    draft = render_draft(result, Redactor())
+    label = "Round log, quoted: "
+    (line,) = [row for row in draft.splitlines() if row.startswith(label)]
+    span = line[len(label) :]
+    assert span.startswith("`") and span.endswith("`")
+    assert "`" not in span[1:-1]
+    assert "<!--" not in span
+    assert "\\u0060x\\u0060" in span
+
+
+def test_a_log_error_with_no_strerror_names_only_its_class():
+    """`_log_write_cause` called directly: an `OSError` built with an
+    errno, an empty strerror and a filename reads as its class name, with
+    no path. Joining the filename into the cause puts the path on the
+    status line."""
+    from atlas_reviewer.coordinator import _log_write_cause
+
+    assert _log_write_cause(OSError(28, "", "/secret/path")) == "OSError"
+
+
 def test_other_pull_requests_are_on_the_status_line(tmp_path):
     from atlas_reviewer.rounds import RoundLog, RoundRecord
 

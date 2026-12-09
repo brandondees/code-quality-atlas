@@ -257,6 +257,7 @@ def test_a_moved_head_supersedes_the_old_review(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -298,6 +299,7 @@ def test_an_older_redelivery_does_not_cancel_the_newer_head(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -345,7 +347,7 @@ def test_a_failed_review_is_recorded_and_not_published(tmp_path):
     worker = _worker(
         board,
         runner,
-        lambda event, report: published.append(event.head_sha),
+        lambda event, report: published.append(event.head_sha) or False,
         tmp_path,
         telemetry=telemetry,
     )
@@ -1193,6 +1195,7 @@ def test_a_publisher_that_ignores_the_recheck_is_not_called_once_superseded(tmp_
 
     def publish(event, report):
         called.append(event.head_sha)
+        return False
 
     worker = _worker(
         board, lambda event, cancel: ReviewRun(True, REPORT), publish, tmp_path
@@ -1820,7 +1823,7 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
 
         class _Poster:
             def post(self, event, report):
-                return None
+                return False
 
             def credential_secrets(self):
                 return ("minted-app-credential",)
@@ -2011,7 +2014,7 @@ def test_a_bad_status_line_removes_the_run_directory(tmp_path):
     worker = _worker(
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
-        publisher=lambda event, report: None,
+        publisher=lambda event, report: False,
         root=tmp_path,
     )
     worker._retry_post()
@@ -2198,7 +2201,7 @@ def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
 
         class _Poster:
             def post(self, event, report):
-                return None
+                return False
 
             def credential_secrets(self):
                 return ()
@@ -3179,7 +3182,7 @@ def test_a_failing_summary_write_still_publishes_the_review(tmp_path):
     worker = _worker(
         board,
         lambda event, cancel: ReviewRun(True, report),
-        publisher=lambda event, got: published.append(got),
+        publisher=lambda event, got: published.append(got) or False,
         root=tmp_path,
         telemetry=telemetry,
     )
@@ -4634,6 +4637,7 @@ def test_a_retarget_to_an_excluded_base_leaves_a_running_review_alone(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -4683,6 +4687,7 @@ def test_a_retarget_while_a_review_runs_dedupes_against_it(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -4786,6 +4791,7 @@ def test_a_settled_review_is_not_re_run_by_a_retarget(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -4973,6 +4979,7 @@ def test_the_wrapped_publisher_resolves_the_config_and_hands_the_source():
 
     def publisher(event, report, source, stale_report=None):
         seen.append((event, report, source, stale_report))
+        return False
 
     def fetcher(repo: str) -> bytes | None:
         return b"review_severity_floor: minor\n"
@@ -5132,6 +5139,7 @@ def test_the_wrapped_publisher_hands_the_poster_a_post_config_read():
 
     def publisher(event, report, source, stale_report=None):
         seen.append(source())
+        return False
 
     def fetcher(repo: str) -> bytes | None:
         return b"review_post_verbosity: brief\n"
