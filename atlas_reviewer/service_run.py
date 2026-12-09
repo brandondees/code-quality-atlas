@@ -14,8 +14,8 @@ per-review ceiling included). The per-tenant bound the child clamps a
 repo-raised ceiling with, ``ATLAS_REPO_CEILING_MAX_USD`` (config slice
 S9), rides along too, and so does the cap on a big diff's scaled review
 wall, ``ATLAS_REVIEW_WALL_MAX_S`` (D1163), which ``child_env`` sets from
-an explicit parent deadline below the default cap when the operator set
-none; the daily budget is the parent's own admission
+an explicit parent deadline, less headroom, when the operator set none
+and the default cap would not fit under it; the daily budget is the parent's own admission
 bound and is not passed. The tenant-supplied model credentials (config
 slice S10) ride as three variables -- the key ``ATLAS_TENANT_MODEL_KEY``
 (the one credential variable the allowlist gains), and the settings
@@ -225,6 +225,13 @@ POSTABLE_EXITS = frozenset({0, 4, 5})
 _SPRITE_CALL_S = 30.0
 CLEANUP_WAIT_S = CLEANUP_BUDGET_S + _SPRITE_CALL_S
 _KILL_WAIT_S = 5.0
+# What the parent's deadline must leave after a size-scaled review wall
+# (D1163): at the wall the child still has to end its lenses and write
+# its draft before it exits, and a wall equal to the deadline races the
+# SIGTERM. The figure is the cleanup wait, the one measured bound this
+# module has for a child winding down; how long a draft takes after a
+# wall stop was not measured.
+WALL_CAP_HEADROOM_S = CLEANUP_WAIT_S
 _QUOTED = re.compile(r"`(\"(?:\\.|[^\"\\])*\")`")
 
 Popen = Callable[..., Any]
@@ -386,21 +393,22 @@ def service_deadline(
 
 
 def _wall_cap_within(env: Mapping[str, str], deadline: float) -> None:
-    """Refuse a configured `ATLAS_REVIEW_WALL_MAX_S` above the parent's
-    deadline (D1163): a big diff's scaled wall could then outlast the
-    parent's own, and the review would be SIGTERMed with no post. An
-    unset cap is not checked here: its default is under the default
-    deadline, and under an explicit lower deadline `child_env` hands the
-    deadline to the child as the cap."""
+    """Refuse a configured `ATLAS_REVIEW_WALL_MAX_S` that leaves less than
+    `WALL_CAP_HEADROOM_S` under the parent's deadline (D1163): a big
+    diff's scaled wall would then reach the SIGTERM with no time to write
+    a draft, and the review would post nothing. An unset cap is not
+    checked here: its default is well under the default deadline, and
+    under an explicit lower deadline `child_env` hands the child the
+    deadline less the headroom as the cap."""
     if not env.get(ENV_REVIEW_WALL_MAX_S):
         return
     cap = operator_review_wall_max(env)
-    if cap > deadline:
+    if cap + WALL_CAP_HEADROOM_S > deadline:
         raise ValueError(
-            f"{ENV_REVIEW_WALL_MAX_S} ({cap:.0f} s) must not be above the "
-            f"parent's deadline ({deadline:.0f} s, {SERVICE_DEADLINE_ENV}): a "
-            "review that scales its wall past it is SIGTERMed and posts no "
-            "review"
+            f"{ENV_REVIEW_WALL_MAX_S} ({cap:.0f} s) must be at least "
+            f"{WALL_CAP_HEADROOM_S:.0f} s below the parent's deadline "
+            f"({deadline:.0f} s, {SERVICE_DEADLINE_ENV}): a review that "
+            "scales its wall to the deadline is SIGTERMed and posts no review"
         )
 
 
@@ -581,11 +589,13 @@ def review_argv(
 
 def _deadline_wall_cap(env: Mapping[str, str]) -> str:
     """The cap the child's size-scaled wall gets from the parent's own
-    deadline (D1163), or "" when none is needed. The operator set the
-    parent's wall below the default cap and named no cap of their own:
-    the parent's wall is then the cap, so a big diff cannot scale a
-    review past the SIGTERM. A deadline that is not a number is the boot
-    check's to refuse, not this function's."""
+    deadline (D1163), or "" when none is needed. The operator set a
+    parent wall that does not leave `WALL_CAP_HEADROOM_S` above the
+    default cap and named no cap of their own: the cap is then the
+    deadline less the headroom, so a big diff cannot scale a review up to
+    the SIGTERM. The cap bounds only the size's raise, so a figure below
+    the configured wall lowers nothing. A deadline that is not a number
+    is the boot check's to refuse, not this function's."""
     raw = env.get(SERVICE_DEADLINE_ENV, "")
     if not raw or env.get(ENV_REVIEW_WALL_MAX_S):
         return ""
@@ -593,7 +603,10 @@ def _deadline_wall_cap(env: Mapping[str, str]) -> str:
         deadline = float(raw)
     except ValueError:
         return ""
-    return raw if 0 < deadline < DEFAULT_REVIEW_WALL_MAX_S else ""
+    cap = deadline - WALL_CAP_HEADROOM_S
+    if not math.isfinite(cap) or cap >= DEFAULT_REVIEW_WALL_MAX_S:
+        return ""
+    return f"{max(cap, 1.0):.0f}"
 
 
 def child_env(

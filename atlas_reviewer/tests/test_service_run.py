@@ -630,9 +630,21 @@ def test_a_wall_cap_above_the_parents_deadline_refuses_at_boot():
         service_deadline({ENV_REVIEW_WALL_MAX_S: "20000"}, mode=MODE_AGENTIC)
     with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
         service_deadline({ENV_REVIEW_WALL_MAX_S: "abc"}, mode=MODE_AGENTIC)
-    assert (
+    # A cap equal to the deadline leaves the child no time to write its
+    # draft: the wall stop and the SIGTERM race. The headroom is required.
+    with pytest.raises(ValueError, match="90 s below"):
         service_deadline(
             {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7200"},
+            mode=MODE_AGENTIC,
+        )
+    with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7111"},
+            mode=MODE_AGENTIC,
+        )
+    assert (
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7110"},
             mode=MODE_AGENTIC,
         )
         == 7200.0
@@ -642,12 +654,22 @@ def test_a_wall_cap_above_the_parents_deadline_refuses_at_boot():
     assert service_deadline({SERVICE_DEADLINE_ENV: "5000"}, mode=MODE_AGENTIC) == 5000
 
 
-def test_the_child_gets_the_parents_deadline_as_its_wall_cap():
+def test_the_child_gets_the_parents_deadline_less_headroom_as_its_wall_cap():
     from atlas_reviewer.review_wide import ENV_REVIEW_WALL_MAX_S
+    from atlas_reviewer.service_run import WALL_CAP_HEADROOM_S
 
     assert ENV_REVIEW_WALL_MAX_S not in child_env({})
     capped = child_env({SERVICE_DEADLINE_ENV: "5000"})
-    assert capped[ENV_REVIEW_WALL_MAX_S] == "5000"
+    # The deadline less the headroom: a wall equal to the deadline would
+    # race the parent's SIGTERM.
+    assert capped[ENV_REVIEW_WALL_MAX_S] == "4910"
+    assert WALL_CAP_HEADROOM_S == 90
+    # A deadline equal to the default cap is capped too; one that leaves
+    # the headroom above it is not.
+    assert child_env({SERVICE_DEADLINE_ENV: "10800"})[ENV_REVIEW_WALL_MAX_S] == "10710"
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "10890"})
+    # The smallest deadline still yields a positive cap.
+    assert child_env({SERVICE_DEADLINE_ENV: "60"})[ENV_REVIEW_WALL_MAX_S] == "1"
     assert SERVICE_DEADLINE_ENV not in capped
     # A deadline at or above the default cap leaves the default in force.
     assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "14400"})
