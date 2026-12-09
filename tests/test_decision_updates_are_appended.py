@@ -2,10 +2,10 @@
 """The decision log's append-only rule, where a review can actually catch a
 violation: every decision entry present on the base must carry the base's
 whole text -- its first line plus its continuation lines -- as a
-byte-identical prefix, with any update appended after it, and a branch that
-leaves an entry alone passes unchanged. A stray edit inside a frozen body -- a
-lost bold marker, a reworded sentence, a changed sub-bullet -- fails here, not
-only in review.
+byte-identical prefix, with any update appended after the entry's last line,
+and a branch that leaves an entry alone passes unchanged. A stray edit inside
+a frozen body -- a lost bold marker, a reworded sentence, a changed
+sub-bullet -- fails here, not only in review.
 
 An entry is a bullet in the house heading shape `- **D<n> — ` (the later
 sections use other bullet shapes, such as `- **D7 portability.**`, which are
@@ -200,7 +200,8 @@ def _violation(frozen: str, current: str) -> str | None:
     if not current.startswith(frozen):
         return (
             "the frozen body was edited: the base entry must be a "
-            "byte-identical prefix, with any update appended after it"
+            "byte-identical prefix, with any update appended after the "
+            "entry's last line"
         )
     appended = current[len(frozen) :]
     if appended and not appended.startswith(("\n", " ")):
@@ -473,7 +474,8 @@ def test_an_edited_or_removed_fragment_fails_the_guard() -> None:
     assert problems == [
         (
             "docs/decisions/d991.md: the frozen body was edited: the base entry "
-            "must be a byte-identical prefix, with any update appended after it"
+            "must be a byte-identical prefix, with any update appended after "
+            "the entry's last line"
         )
     ]
     only_first = {"docs/decisions/d991.md": base["docs/decisions/d991.md"]}

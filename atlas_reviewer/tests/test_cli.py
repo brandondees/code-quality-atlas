@@ -361,6 +361,54 @@ def test_no_require_zdr_is_wired_from_the_flag(tmp_path):
     assert held["provider"]._route.require_zdr is False
 
 
+@pytest.mark.parametrize(
+    ("flag", "env", "ceiling"),
+    [
+        (["--key-ceiling-usd", "12.5"], {}, Decimal("12.5")),
+        ([], {cli.ENV_KEY_CEILING_USD: "20"}, Decimal(20)),
+    ],
+    ids=["flag", "env"],
+)
+def test_the_key_ceiling_is_wired_to_the_provider(tmp_path, flag, env, ceiling):
+    """`_select_provider`, called directly: the ceiling `_key_ceiling`
+    reads from the flag or the environment is set on the OpenRouter
+    provider it returns (issue #678). Without that assignment the provider
+    keeps `key_ceiling = None`, which is no ceiling at all."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.telemetry import Telemetry
+
+    from .test_openrouter import KEY, OpenRouterFake
+
+    held = {}
+
+    def factory(key, limits):
+        provider = OpenRouterProvider(OpenRouterFake(), key, limits=limits)
+        held["provider"] = provider
+        return provider
+
+    args = cli.build_parser().parse_args(
+        [
+            "--state-dir",
+            str(tmp_path),
+            "review",
+            "--event",
+            EVENT,
+            "--provider",
+            "openrouter",
+            "--allow-live-inference",
+            *flag,
+        ]
+    )
+    cli._select_provider(
+        args,
+        {cli.ENV_OPENROUTER_KEY: KEY, **env},
+        factory,
+        Telemetry(FakeClock()),
+        CallLimits(max_calls=3),
+    )
+    assert held["provider"].key_ceiling == ceiling
+
+
 def test_agentic_review_accepts_no_require_zdr(tmp_path):
     args = cli.build_parser().parse_args(
         [

@@ -2023,6 +2023,26 @@ def test_a_review_carries_the_diffs_flagged_values_to_the_draft(tmp_path):
     assert TOKEN not in repr(result)
 
 
+def test_the_round_record_is_scrubbed_of_the_values_the_review_flagged(tmp_path):
+    """`_record_round`, called directly: the scrubber it builds for the
+    record adds the review's own flagged values to the redactor's (issue
+    #678). The marker matches no secret pattern, so only `review.flagged`
+    can remove it; a scrubber built without `*review.flagged` writes it to
+    the log."""
+    from atlas_reviewer.coordinator import _record_round
+    from atlas_reviewer.rounds import RoundLog
+
+    marker = "plain-marker-value-7731"
+    result, _, _ = review(
+        tmp_path, [READ_ALL, final(finding(finding=f"uses {marker} here"))]
+    )
+    path = tmp_path / "state" / "rounds.jsonl"
+    _record_round(RoundLog(path), EVENT, replace(result, flagged=(marker,)), Redactor())
+    text = path.read_text()
+    assert "L1-F1" in text
+    assert marker not in text
+
+
 def test_a_clean_outcome_without_a_file_count_cannot_approve():
     result = synthesize([lens_result(AttemptOutcome(Attestation.ATTESTED))])
     assert not result.coverage_complete
