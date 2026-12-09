@@ -8063,3 +8063,28 @@ def test_a_first_pass_listing_names_no_offset():
     assert ") -- read on from offset 80\n" in resumed
     assert _scope_digest(scope, ()) == _scope_digest(scope)
     assert _scope_digest(scope, (("calc.py", 80),)) != _scope_digest(scope)
+
+
+def test_only_an_accepted_replys_entry_hands_on_its_offsets():
+    """An attempt that was cut, or whose reply was not accepted, reported
+    nothing on the pages it read: its offsets are not handed on, so the
+    next entry reads those pages again. The furthest accepted offset
+    stands."""
+    from types import SimpleNamespace
+
+    from atlas_reviewer.attestation import AttemptOutcome
+    from atlas_reviewer.coordinator import _resume_by_lens
+
+    def entry(attestation, offset):
+        outcome = AttemptOutcome(
+            attestation, unread=("calc.py",), resume=(("calc.py", offset),)
+        )
+        return SimpleNamespace(lens=LENS, outcome=outcome)
+
+    accepted = entry(Attestation.ATTESTED, 80)
+    further = entry(Attestation.ATTESTED, 160)
+    cut = entry(Attestation.UNACKNOWLEDGED, 240)
+    wrong = entry(Attestation.MISACKNOWLEDGED, 320)
+    none = SimpleNamespace(lens=LENS, outcome=None)
+    assert _resume_by_lens([cut, wrong, none]) == {}
+    assert _resume_by_lens([accepted, cut, further, wrong]) == {LENS: {"calc.py": 160}}

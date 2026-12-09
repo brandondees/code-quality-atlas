@@ -5088,13 +5088,17 @@ def _resume_by_lens(lenses: Sequence[LensResult]) -> dict[str, dict[str, int]]:
     they left unread (D1130): the furthest offset any of its entries
     recorded for the path. A continuation's chain starts where the entry
     before it stopped, so the furthest offset is the end of one unbroken
-    run of pages from the file's start."""
+    run of pages from the file's start. Only an entry whose final reply
+    was accepted counts: an attempt cut by a limit, or one whose reply was
+    not accepted, reported nothing on the pages it read, so the lens's
+    next entry reads them again."""
     resume: dict[str, dict[str, int]] = {}
     for result in lenses:
-        if result.outcome is None:
+        outcome = result.outcome
+        if outcome is None or outcome.attestation is not Attestation.ATTESTED:
             continue
         at = resume.setdefault(result.lens, {})
-        for path, offset in result.outcome.resume:
+        for path, offset in outcome.resume:
             at[path] = max(offset, at.get(path, 0))
     return resume
 
