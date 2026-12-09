@@ -2353,6 +2353,17 @@ def _place_call(
             held,
         )
 
+    def settle_served(reported: Any) -> None:
+        """Settle a served call that failed: at the cost its response
+        priced when that is a valid cost, otherwise at the kept
+        reservation (D43)."""
+        if reported is not None and valid_cost(reported):
+            spend.settle(worst, reported)
+            usage(reported)
+        else:
+            spend.settle(worst, None)
+            usage(worst)
+
     try:
         reply = model.turn(send)
     except LimitRefused as exc:
@@ -2360,13 +2371,7 @@ def _place_call(
         # the cost its own usage priced (issue #913) -- the reservation
         # stays the bill only when the response carried no usable usage
         # (D43), not when the refusal just discarded a priced one.
-        reported = exc.reported_cost
-        if reported is not None and valid_cost(reported):
-            spend.settle(worst, reported)
-            usage(reported)
-        else:
-            spend.settle(worst, None)
-            usage(worst)
+        settle_served(exc.reported_cost)
         return p.cut(*_stopped(exc.hit))
     except KeyRefusedError as exc:
         # A refused key is a review error, not a spend (D92): the settle
@@ -2423,16 +2428,11 @@ def _place_call(
         # response that never arrived -- a non-retryable status that
         # refused the request before any body was served -- is a failed
         # call, released at $0.
-        reported = exc.reported_cost
-        if reported is not None and valid_cost(reported):
-            spend.settle(worst, reported)
-            usage(reported)
-        elif reported is not None:
-            spend.settle(worst, None)
-            usage(worst)
-        else:
+        if exc.reported_cost is None:
             spend.settle_failure(worst, None)
             usage(Decimal(0))
+        else:
+            settle_served(exc.reported_cost)
         if _refusal_cause(exc) == Cause.MODEL_REFUSED:
             # A ZDR or a worst-case pricing refusal is a decision, not a
             # failure: it is not retried (D49).

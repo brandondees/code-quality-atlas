@@ -1850,6 +1850,7 @@ python -m atlas_reviewer review --event event.json   # GitHub App + Sprites, off
 python -m atlas_reviewer review --event event.json \
   --provider openrouter --allow-live-inference       # plus one capped OpenRouter review
 python -m atlas_reviewer probe-runner                # Sprites protocol, tool and stdin check, nothing from a PR
+python -m atlas_reviewer probe-runner --concurrency 3   # Sprites probed at once: default 3, 1 to 16
 python -m atlas_reviewer probe-runner --sequence review --tarball checkout.tar.gz
                                                      # the review's exact exec sequence on a real checkout, no model
 python -m atlas_reviewer probe-runner --sequence setup-timing
@@ -1939,6 +1940,14 @@ a stalled detached wait, a runner that never completed -- exits 3. Run it
 against the checkout a deploy will review from, before the deploy: a setup
 stall shows up here without spending a review on it, and one runner is the
 default because those failures all show on one.
+
+The protocol probe (`probe-runner` with no `--sequence`) probes 3 fresh
+runners at once by default. `--concurrency` sets the count, from 1 to 16
+(a value outside that range is the usage error, exit 2); `--sequence
+setup-timing` takes the same option with a default of 1. With more than
+one runner the report carries one section per runner, headed
+`== probe N of M: <runner name> ==`, and the protocol probe exits 3 when
+any one runner's outcome fails the checks below.
 
 `probe-runner` exits 3 when the runner did not complete or, for the
 protocol probe, the stdin round-trip did not come back `ok`, the upload
@@ -2726,7 +2735,9 @@ idempotent execs (the probes, the interpreter resolution, the tool version
 checks, the upload's digest read-back) retry the same losses. The upload
 itself is one `fs/write` request verified by a `sha256sum` read-back
 against the digest of the bytes sent: a lost write, a short reported
-size, or a digest that comes back different is retried as a whole-file
+size, a digest that comes back different, or a digest read-back that
+cannot produce a digest (no file, an unreadable answer, a transport loss
+the read's own retries could not recover) is retried as a whole-file
 rewrite, bounded, before the upload fails closed. Only an API without
 the write endpoint (a 404 or 405) falls back to the chunked exec-stdin
 upload, whose chunk retries re-sync the file to the last confirmed byte
@@ -2879,8 +2890,10 @@ a `Bridge` to the caller.
   S7, an optional `command` naming one of the run's pre-approved
   allow-list proposals, which takes no selector and runs the proposal's
   own bridge-built argv) and `mutate`
-  (`path`, `line`, `operator` — `negate-condition` or `remove-guard` —
-  and an optional `tests` selector its two runs share). `rev` is BASE,
+  (`path`, `line`, `operator` — `negate-condition`, `remove-guard`,
+  `drop-operand`, `break-continue` or `flip-compare` — an `operand`
+  index that `drop-operand` requires and no other operator takes, and an
+  optional `tests` selector its two runs share). `rev` is BASE,
   HEAD, a staged DEFAULT, or MUTANT once a `mutate` call has committed
   one. Anything else is rejected before an exec, with a fixed
   code and a controller-written reason that echoes neither the tool name
@@ -3642,7 +3655,8 @@ offline only. Before another live review:
 
 1. **Sprites protocol check.** With only `ATLAS_SPRITES_TOKEN` set, run
    `python -m atlas_reviewer probe-runner` from a trusted machine. It
-   creates one runner, sets and reads back deny-all, probes the default
+   creates three runners by default (`--concurrency`) and, on each, sets
+   and reads back deny-all, probes the default
    tools, runs `echo atlas-framing-check` and prints the raw response bytes,
    then sends 3 MiB over exec stdin through the same `head -c` mechanism
    (the chunked fallback's transport, still the exec channel's own

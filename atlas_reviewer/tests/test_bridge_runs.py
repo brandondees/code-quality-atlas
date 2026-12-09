@@ -23,6 +23,7 @@ import pytest
 
 from atlas_reviewer.approval import ApprovalOutcome, RunApprovals
 from atlas_reviewer.bridge import (
+    _WRITE_REFUSAL,
     DEFAULT_LIMITS,
     EXEC_SLACK_S,
     GROUNDING_RUN_BOUND_S,
@@ -67,6 +68,7 @@ from atlas_reviewer.bridge import (
 )
 from atlas_reviewer.bridge_args import MAX_BASH_CHARS, Rev, validate
 from atlas_reviewer.bridge_staging import (
+    COLLECTION_BOUND_S,
     DROP_SHIM,
     NOBODY_UID,
     SYSTEM_PYTHON,
@@ -91,6 +93,7 @@ from atlas_reviewer.fakes import (
     MemoryLedger,
 )
 from atlas_reviewer.grounding import GroundingOutcome
+from atlas_reviewer.guest_unpack import KILL_AFTER_S
 from atlas_reviewer.interpreter import TrustedPython
 from atlas_reviewer.local_runner import LocalSprites
 from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
@@ -355,12 +358,30 @@ def test_an_unwritable_copy_is_refused_without_a_partial_write(tmp_path):
     finally:
         tmp_path.chmod(0o755)
     status, rest = payload_of(result)
-    assert (status, base64.b64decode(rest).decode()) == (
-        "no",
-        "the copy could not be written",
-    )
+    assert (status, base64.b64decode(rest).decode()) == ("no", _WRITE_REFUSAL)
     assert path.read_text() == CALC
     assert not (tmp_path / "m.py.atlas-mutant").exists()
+
+
+def test_the_scripts_write_refusal_is_the_callers_own_constant(tmp_path):
+    """The script's write refusal and the constant the caller compares a
+    refusal against are one text: the script is run for real with a
+    directory where its temporary file goes, so the write raises an
+    OSError under any uid (uid 0 included, which the chmod-based test
+    above skips), and the reason it prints is `_WRITE_REFUSAL`. A script
+    that carries its own copy of the text can drift from the constant,
+    and a drifted write refusal would be read as a mis-aim. The file is
+    left as it was."""
+    path = tmp_path / "m.py"
+    path.write_text(CALC, encoding="utf-8")
+    (tmp_path / "m.py.atlas-mutant").mkdir()
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", MUTATION_SCRIPT, str(path), "2", "remove-guard"],
+        check=False, capture_output=True, text=True,
+    )  # fmt: skip
+    status, rest = payload_of(result)
+    assert (status, base64.b64decode(rest).decode()) == ("no", _WRITE_REFUSAL)
+    assert path.read_text() == CALC
 
 
 def test_a_multi_line_statement_is_cited_whole(tmp_path):
@@ -2120,7 +2141,33 @@ def test_the_controller_splice_matches_the_runner_script(tmp_path):
             "negate-condition",
             None,
         ),
+        # The same operator with the multi-byte character inside the
+        # mutated span: the shape above mutates a pure-ASCII line, so
+        # only this one moves when the conversion is dropped.
+        ("if f(é) == 2:\n    pass\n", 1, "negate-condition", None),
     )
+    # The multi-byte shapes' exact replacement and mutated file. Parity
+    # alone passes when both implementations drop the conversion
+    # together and misread the same way; these fail then.
+    exact = {
+        ("def f(é, ready):\n    return é or ready\n", "drop-operand", 2): (
+            "ready",
+            "def f(é, ready):\n    return ready\n",
+        ),
+        ("def f(é, ready):\n    return é or ready\n", "drop-operand", 1): (
+            "é",
+            "def f(é, ready):\n    return é\n",
+        ),
+        ("value = f(é)\nif value == 2:\n    pass\n", "negate-condition", None): (
+            "not (value == 2)",
+            "value = f(é)\nif not (value == 2):\n    pass\n",
+        ),
+        ("if f(é) == 2:\n    pass\n", "negate-condition", None): (
+            "not (f(é) == 2)",
+            "if not (f(é) == 2):\n    pass\n",
+        ),
+    }
+    checked = set()
     for text, line, operator, operand in shapes:
         result, path = edit(tmp_path, text, line, operator, operand)
         status, rest = payload_of(result)
@@ -2137,17 +2184,19 @@ def test_the_controller_splice_matches_the_runner_script(tmp_path):
         before_b64, after_b64 = rest.split(" ")
         mutated, before, after = spliced
         assert path.read_bytes() == mutated, (text, line, operator)
-        # The kept operand's own characters, not a byte-shifted misread
-        # of them: the mutant's replacement text is the operand the
-        # grammar named, byte-converted.
-        if operator == "drop-operand" and status == "ok":
-            after_decoded = base64.b64decode(after_b64).decode()
-            assert "\u00e9" not in after_decoded or operand == 1, (
-                text,
-                after_decoded,
-            )
         assert base64.b64decode(before_b64).decode() == before
         assert base64.b64decode(after_b64).decode() == after
+        # The replacement's own characters, not a byte-shifted misread
+        # of them (`eady` for `ready`): the script's printed replacement,
+        # the controller's, and the file the script wrote are each the
+        # text the grammar named.
+        if (text, operator, operand) in exact:
+            replacement, mutated_text = exact[(text, operator, operand)]
+            assert base64.b64decode(after_b64).decode() == replacement
+            assert after == replacement
+            assert path.read_text(encoding="utf-8") == mutated_text
+            checked.add((text, operator, operand))
+    assert checked == set(exact)
 
 
 def test_a_run_that_writes_into_the_repos_objects_does_not_reach_the_reads(tmp_path):
@@ -2301,9 +2350,11 @@ def test_the_resolve_exec_widens_the_ancestor_chain_it_creates_the_root_under(
 ):
     """The widening is a filesystem fact, not a script shape: the resolve
     exec runs for real over a 0700 ancestor chain -- the shape a root
-    caller's own tmp_path has, and one any uid can build -- and the
-    ancestors below `/` are read back through the filesystem afterwards,
-    each carrying search-for-others. This pin does not depend on the
+    caller's own tmp_path has, and one any uid can build -- and three
+    directories are read back through the filesystem afterwards, each
+    carrying search-for-others: `tmp_path` and the two 0700 directories
+    built under it. The climb above `tmp_path` is not asserted. This pin
+    does not depend on the
     runner's uid: a non-root CI runner fails it when the widening is
     deleted, where the exec-backed pins above pass vacuously (the
     dropped subprocess is the caller's own uid there and needs no
@@ -2325,6 +2376,47 @@ def test_the_resolve_exec_widens_the_ancestor_chain_it_creates_the_root_under(
     climbed = (tmp_path, tmp_path / "private", deep)
     for directory in climbed:
         assert os.stat(directory).st_mode & stat.S_IXOTH, directory
+
+
+def test_a_refused_ancestor_chmod_does_not_fail_the_resolve_exec(tmp_path):
+    """A chmod the exec's user cannot make is tolerated, not staged as a
+    failure: the resolve exec runs for real with a `chmod` first on PATH
+    that records the directory it was asked to widen, complains on
+    stderr and exits 1. The exec still exits 0 with its `atlas-git:`
+    answer and an empty stderr, and the climb goes on past each refusal:
+    the marker file's first three lines are the root, its parent and
+    the temporary folder, in order; the climb above that folder is not
+    asserted. The marker is the only proof the refusing `chmod` ran, since
+    the fragment silences its stderr. Dropping a redirect puts the
+    complaint on stderr; chaining the root's chmod to the climb with
+    `&&` leaves the directories above the root out of the marker; the
+    same `&&` inside the loop never advances it, and the exec times
+    out. What a refused chmod leaves the modes at is not asserted
+    here."""
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    marker = tmp_path / "chmod-calls"
+    chmod = shims / "chmod"
+    chmod.write_text(
+        f'#!/bin/sh\necho "$2" >> {shlex.quote(str(marker))}\n'
+        "echo 'chmod: Operation not permitted' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    os.chmod(chmod, 0o755)
+    root = tmp_path / "a" / "bridge"
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert done.returncode == 0, done.stderr
+    assert "atlas-git:" in done.stdout
+    assert done.stderr == ""
+    asked = marker.read_text(encoding="utf-8").splitlines()
+    assert asked[:3] == [str(root), str(tmp_path / "a"), str(tmp_path)]
 
 
 def test_the_ancestor_climb_terminates_for_a_relative_root():
@@ -2949,7 +3041,7 @@ def test_a_machinery_write_refusal_stays_inconclusive_and_charges(tmp_path):
 
     def answer(script):
         if "__ATLAS_MUT__" in script:
-            reason = base64.b64encode(b"the copy could not be written").decode()
+            reason = base64.b64encode(_WRITE_REFUSAL.encode()).decode()
             return (
                 staged()
                 + framed(0, out)
@@ -2966,7 +3058,7 @@ def test_a_machinery_write_refusal_stays_inconclusive_and_charges(tmp_path):
     # REJECTED the caps would treat as free.
     assert result.status is Status.OK
     assert result.outcome is MutantOutcome.INCONCLUSIVE
-    assert "the copy could not be written" in (result.outcome_reason or "")
+    assert _WRITE_REFUSAL in (result.outcome_reason or "")
 
 
 def test_a_parser_resource_failure_in_the_preflight_is_a_named_gap(
@@ -4011,7 +4103,9 @@ def test_the_sweep_without_a_staged_pytest_is_inconclusive_by_name(tmp_path):
     assert run_tests.status is Status.UNAVAILABLE
 
 
-def _sweep_sprites(baseline_answer, spec_answer=None, spec_rule=None):
+def _sweep_sprites(
+    baseline_answer, spec_answer=None, spec_rule=None, baseline_rule=None
+):
     return FakeSprites(
         rules=(
             ReplyRule(
@@ -4032,7 +4126,8 @@ def _sweep_sprites(baseline_answer, spec_answer=None, spec_rule=None):
             # The sweep runs one exec per chunk: the baseline chunk's
             # script carries the atlas-baseline tag, a mutant chunk's
             # carries the atlas-sweep tag; each answers its own tag line.
-            ReplyRule("atlas-baseline", lambda _script: baseline_answer),
+            baseline_rule
+            or ReplyRule("atlas-baseline", lambda _script: baseline_answer),
             spec_rule or ReplyRule("atlas-sweep", lambda _script: spec_answer),
         )
     )
@@ -4350,6 +4445,153 @@ def test_a_retry_the_wall_cannot_fit_starts_no_second_exec(tmp_path):
         if c[0] == "exec" and "atlas-detach-launch" in c[2] and "atlas-sweep" in c[2]
     ]
     assert len(spec_launches) == 1  # the retry never started
+
+
+class ScriptedChunkRule:
+    """A sweep chunk's exec that plays one scripted ending per attempt:
+    `raise` is the stream going silent before the exit marker, `tagless`
+    is an exec that answers with no tag line. `advance` is the wall each
+    attempt costs on `clock`, when the test gives one."""
+
+    def __init__(self, match, steps, clock=None, advance=0.0):
+        self.match = match
+        self.steps = list(steps)
+        self.clock = clock
+        self.advance = advance
+        self.calls = 0
+
+    def handler(self, script, _stdin):
+        step = self.steps[self.calls]
+        self.calls += 1
+        if self.clock is not None:
+            self.clock.advance(self.advance)
+        if step == "raise":
+            raise StreamTimeoutError(
+                "exec / mutant sweep: output stopped before the exit marker",
+                received=b"",
+                first_byte=False,
+            )
+        return "the exec answered and named no tag\n", 0
+
+
+def _one_mutant_sweep_note(tmp_path, chunk, rule, clock, budget_s=None):
+    """The note of the one mutant CALC_SWEEP_DIFF plans, swept with `rule`
+    answering the `chunk` named (`baseline` or `spec`) and a passing
+    answer for the other."""
+    sprites = _sweep_sprites(
+        "atlas-baseline:calc.py:0:\n",
+        "atlas-sweep:0:0:\n",
+        spec_rule=rule if chunk == "spec" else None,
+        baseline_rule=rule if chunk == "baseline" else None,
+    )
+    results = []
+
+    def body(bridge):
+        extra = {} if budget_s is None else {"budget_s": budget_s}
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=clock, **extra)
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees(SUITE),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name=f"cqa-sweep-ending-{chunk}",
+        deadline_s=60,
+        clock=clock,
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    ((verdict,),) = results
+    assert verdict.outcome == "inconclusive"
+    return verdict.note
+
+
+@pytest.mark.parametrize(
+    ("chunk", "match"), [("spec", "atlas-sweep"), ("baseline", "atlas-baseline")]
+)
+@pytest.mark.parametrize("steps", [("raise", "tagless"), ("tagless", "raise")])
+def test_one_raised_attempt_and_one_tagless_answer_do_not_read_as_failed_twice(
+    tmp_path, chunk, match, steps
+):
+    """Issue #1002: a chunk whose one attempt raised and whose other
+    attempt answered with no tag ends as the no-verdict note with the one
+    error named beside it, in either order. Before the fix the
+    raised-then-tagless order recorded only the error, so the note said
+    the exec "failed twice" though one exec raised; the tagless-then-raised
+    order already read correctly and is pinned here so the two stay
+    alike."""
+    rule = ScriptedChunkRule(match, steps)
+    note = _one_mutant_sweep_note(tmp_path, chunk, rule, FakeClock())
+    assert rule.calls == 2
+    assert "failed twice" not in note
+    assert "gave no verdict" in note
+    assert "(an attempt also failed: " in note
+    assert "output stopped before the exit marker" in note
+
+
+@pytest.mark.parametrize(
+    ("chunk", "match", "plain"),
+    [
+        ("spec", "atlas-sweep", "the sweep exec gave no verdict for this mutant"),
+        (
+            "baseline",
+            "atlas-baseline",
+            (
+                "the sweep's baseline chunk gave no verdict, so no mutant could be "
+                "read against it"
+            ),
+        ),
+    ],
+)
+def test_two_tagless_answers_name_no_failed_attempt(tmp_path, chunk, match, plain):
+    """Both attempts answered and named no tag: the note is the plain
+    no-verdict sentence, whole. Each tagless answer now leaves its own
+    empty entry (issue #1002), and a note built from the entry count
+    instead of the raised errors would add "failed twice" or an empty
+    "(an attempt also failed: )" here."""
+    rule = ScriptedChunkRule(match, ("tagless", "tagless"))
+    note = _one_mutant_sweep_note(tmp_path, chunk, rule, FakeClock())
+    assert rule.calls == 2
+    assert note == plain
+
+
+@pytest.mark.parametrize(
+    ("chunk", "match", "chunk_budget_s", "ending"),
+    [
+        (
+            "spec",
+            "atlas-sweep",
+            SWEEP_SPEC_CHUNK_BUDGET_S,
+            "could not fit this mutant's retry",
+        ),
+        (
+            "baseline",
+            "atlas-baseline",
+            SWEEP_BASELINE_CHUNK_BUDGET_S,
+            "could not fit this baseline chunk's retry",
+        ),
+    ],
+)
+def test_a_tagless_attempt_the_wall_cannot_retry_ends_its_note_without_a_colon(
+    tmp_path, chunk, match, chunk_budget_s, ending
+):
+    """Issue #1002: a first attempt that answered with no tag has no error
+    to name, so when the wall cannot fit the retry the note ends at the
+    wall sentence. Before the fix the note appended ": " and the empty
+    entry the tagless answer left, ending in a dangling colon. No second
+    exec starts."""
+    clock = FakeClock()
+    rule = ScriptedChunkRule(match, ("tagless",), clock=clock, advance=150.0)
+    note = _one_mutant_sweep_note(
+        tmp_path, chunk, rule, clock, budget_s=chunk_budget_s + 100.0
+    )
+    assert rule.calls == 1
+    assert note.endswith(ending), note
 
 
 def test_a_failed_baseline_runs_no_mutant_and_names_the_group(tmp_path):
@@ -5393,6 +5635,31 @@ def test_the_bash_script_carries_the_no_root_guard():
     )
     assert "atlas-privilege-drop failed" in script  # the guard wraps the run
     assert "timeout -k 2 60" in script  # the same clock the run tools use
+
+
+def test_the_collection_script_carries_the_no_root_guard_and_its_bound():
+    """The collection probe runs repository code (pytest imports the
+    copy's conftest and test modules), so its script carries the same
+    two structural facts the bash script's pin names: the guard shim
+    wraps the pytest run, and the run sits under the probe's own
+    `timeout`. Pinned by the script's text and order -- bound, then
+    guard, then the collection argv -- because a run on a non-root
+    runner cannot tell a missing guard apart. Dropping `as_nobody`
+    removes the script's only guard marker; replacing the bound with a
+    bare `exec` removes the prefix."""
+    script = collection_script(
+        "/tmp/bridge",
+        "/usr/bin/git",
+        "/tmp/bridge/scratch/work",
+        "h" * 40,
+        TrustedPython(SYSTEM_PYTHON, "3.12.3"),
+    )
+    marker = "atlas-privilege-drop failed"
+    bound = f"exec timeout -k {KILL_AFTER_S} {COLLECTION_BOUND_S} "
+    assert script.count(marker) == 1
+    assert script.count(bound) == 1
+    assert script.index(bound) < script.index(marker)
+    assert script.index(marker) < script.index("-m pytest --co -q")
 
 
 def test_a_bash_command_runs_in_the_copy_as_the_non_root_user(tmp_path):

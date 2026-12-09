@@ -23,6 +23,7 @@ contract, never a failed run."""
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +33,10 @@ from atlas_reviewer.bridge_staging import HISTORY_BUNDLE_MAX_BYTES
 
 # The ref name the staging's fetch step expects the bundle to carry.
 ATLAS_HISTORY_REF = "refs/heads/atlas-history"
+
+# The shape a fixture's `history-base.txt` must hold: the commit id
+# pattern the staging checks its own base against (`bridge_staging._SHA`).
+_BASE_SHA = re.compile(r"[0-9a-f]{40}")
 
 # The phase a failed acquisition's reason is recorded under: never the
 # service's `progress` phase, whose records the keep-or-cancel reader
@@ -258,12 +263,20 @@ def fixture_history(fixtures: Path) -> HistoryBundle | None:
     real commits), and `history-base.txt` carries the merge-base commit
     the tools' `base..head` range is built on. A fixture that ships
     neither is the ordinary no-bundle run: the history tools report the
-    named gap, exactly as a live review whose acquisition found nothing."""
+    named gap, exactly as a live review whose acquisition found nothing.
+
+    A fixture that ships both but whose `history-base.txt` is not UTF-8,
+    or is not one 40-character lowercase hex commit id once surrounding
+    whitespace is stripped, raises `ValueError` naming the file. The
+    message never echoes the file's content."""
     bundle = fixtures / "history.bundle"
     base = fixtures / "history-base.txt"
     if not bundle.is_file() or not base.is_file():
         return None
-    return HistoryBundle(
-        bundle=bundle.read_bytes(),
-        base_sha=base.read_text(encoding="utf-8").strip(),
-    )
+    try:
+        base_sha = base.read_bytes().decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise ValueError(f"{base} is not UTF-8 text") from None
+    if not _BASE_SHA.fullmatch(base_sha):
+        raise ValueError(f"{base} does not hold a 40-character lowercase hex commit id")
+    return HistoryBundle(bundle=bundle.read_bytes(), base_sha=base_sha)

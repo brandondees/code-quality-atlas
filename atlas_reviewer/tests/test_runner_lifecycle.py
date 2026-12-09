@@ -3059,6 +3059,12 @@ def test_an_unreadable_digest_exhausting_the_budget_fails_closed(monkeypatch):
         "the guest does not hold the bytes sent after 4 whole-file writes"
         in outcome.report.note
     )
+    # The exhaustion names the last read's own failure, so the note says
+    # why no write verified and not only that none did.
+    assert (
+        "; the last digest read: source upload: the digest read-back failed"
+        in outcome.report.note
+    )
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     reads = [e for e in telemetry.events if e.step == "digest read failed"]
     assert [e.fields["attempt"] for e in reads] == [1, 2, 3, 4]
@@ -3129,6 +3135,34 @@ def test_the_chunked_fallback_quotes_the_paths_it_builds(monkeypatch):
     assert span.fields["runner_received"] == len(payload)
     assert span.fields["digest"] == "verified"
     assert seen[path] == payload
+
+
+def test_the_fake_removes_a_quoted_path_from_its_file_model(monkeypatch):
+    """The fake's `rm -f` answer unquotes the path the way its read-backs
+    do: a file written under a path with a space is gone from the fake's
+    guest after the quoted `rm -f` exec. A handler that pops the quoted
+    token as the key leaves the file in place, and the model would then
+    answer a later read-back from a file the guest no longer holds."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = FakeSprites(rules=OK_RULES)
+    path = "/tmp/atlas-upload dir with space.tar"
+
+    seen: list[bool] = []
+
+    def body(session):
+        session.upload(b"payload", path, "space-path upload")
+        seen.append(path in api._get(NAME).files)
+        code, _ = session.exec("removal", f"rm -f {shlex.quote(path)}")
+        assert code == 0
+        seen.append(path in api._get(NAME).files)
+        return "removed"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0,
+        clock=FakeClock(), telemetry=Telemetry(FakeClock()),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert seen == [True, False]
 
 
 def test_a_404_from_the_digest_readback_is_not_a_fallback_trigger(monkeypatch):

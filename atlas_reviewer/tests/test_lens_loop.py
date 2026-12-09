@@ -3699,6 +3699,13 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
     assert "Mutate each changed condition" not in flat(PREFIX_INSTRUCTIONS)
     assert "exercise each changed guard" not in flat(INSTRUCTIONS)
     assert "exercise each changed guard" not in flat(PREFIX_INSTRUCTIONS)
+    # The cut gap-finding class (issue #981): both of the cut draft's
+    # wordings named an "unexercised construct", and the later one opened
+    # "A gap finding's class is fixed".
+    assert "unexercised construct" not in flat(INSTRUCTIONS)
+    assert "unexercised construct" not in flat(PREFIX_INSTRUCTIONS)
+    assert "A gap finding's class is fixed" not in flat(INSTRUCTIONS)
+    assert "A gap finding's class is fixed" not in flat(PREFIX_INSTRUCTIONS)
 
     # Outside the reading paragraphs the two texts are identical: the
     # sentences both layouts carry are composed from one source each.

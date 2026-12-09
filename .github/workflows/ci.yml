@@ -63,16 +63,22 @@ on:
 # The group therefore carries the event name, separating the scheduled runs
 # (weekly pip-audit, daily liveness) from main pushes entirely: a push can
 # neither cancel (fact: cancel-in-progress is false for non-PR events) nor
-# supersede a pending audit, and within the schedule group consecutive
-# scheduled runs can never overlap, so pending-supersession there is
-# harmless. Superseded *pending* main pushes being replaced is accepted for
-# the same reason: the newest head's result
-# is the one that matters, and any head that reaches the front of its group
-# still gets a complete, recorded run. PR runs keep the cancel: they are
+# supersede a pending audit. The group also carries the schedule's own cron
+# string (`github.event.schedule`, empty for every other event), so the
+# weekly and the daily schedule each have their own group (issue #872). On
+# Mondays the two fire 30 minutes apart; in one shared group, a daily run
+# arriving while the weekly run sat pending behind an earlier scheduled run
+# would replace it by fact 1 and lose that week's pip-audit. With separate
+# groups a daily run can only supersede a pending daily run and a weekly
+# run a pending weekly one, where the newer run does the same work, and the
+# two Monday runs can execute at the same time. Superseded *pending* main
+# pushes being replaced is accepted for a like reason: the newest head's
+# result is the one that matters, and any head that reaches the front of its
+# group still gets a complete, recorded run. PR runs keep the cancel: they are
 # far more frequent, superseding one is unambiguous, and a superseded PR
 # run's result is worth nothing once the newer head has its own.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

@@ -314,6 +314,27 @@ def test_the_fixture_loader_reads_the_bundle_and_its_base(tmp_path):
     assert loaded == HistoryBundle(bundle=b"bundle bytes", base_sha="a" * 40)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [b"\xff\xfe", b"not-a-sha\n", b"A" * 40 + b"\n", b"a" * 39 + b"\n"],
+    ids=["not-utf8", "not-hex", "uppercase", "short"],
+)
+def test_the_fixture_loader_refuses_a_malformed_base_by_file_name(tmp_path, raw):
+    """A `history-base.txt` that is not UTF-8, or not one 40-character
+    lowercase hex commit id, is refused with a `ValueError` that names
+    the file and does not echo its content (issue #909). Without the
+    decode guard the first case raises a raw `UnicodeDecodeError`;
+    without the shape check the other three load as a base the tools'
+    range would be built on."""
+    (tmp_path / "history.bundle").write_bytes(b"bundle bytes")
+    (tmp_path / "history-base.txt").write_bytes(raw)
+    with pytest.raises(ValueError, match="history-base.txt") as caught:
+        fixture_history(tmp_path)
+    assert not isinstance(caught.value, UnicodeDecodeError)
+    assert "not-a-sha" not in str(caught.value)
+    assert "A" * 40 not in str(caught.value)
+
+
 def test_a_fixture_without_history_is_the_ordinary_no_bundle_run(tmp_path):
     assert fixture_history(tmp_path) is None
     (tmp_path / "history.bundle").write_bytes(b"x")
