@@ -5499,6 +5499,75 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
     assert "ruff check --force-exclude" not in rerun
 
 
+def test_the_span_names_step_gated_and_swallowed_commands_in_separate_lists():
+    """A command whose step carries an `if:` (or a non-bash `shell:`) and a
+    command whose failure is swallowed both back nothing, for different
+    reasons, and the review span names each in its own list. Dropping the
+    `atlas.grounding.step_gated` write is a KeyError here; filtering it
+    on `failure_swallowed`, or the swallowed list on `step_skipped`, puts
+    a command in the wrong list and fails the equalities; and the plain
+    command is in neither."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    workflow = ".github/workflows/ci.yml"
+    gated = "python3 -m pytest tests_gated/ -q"
+    swallowed = "python3 -m pytest tests_swallowed/ -q || true"
+    plain = "python3 -m pytest tests_plain/ -q"
+
+    class GatedBridge:
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test", gated, "pytest", workflow,
+                        ci_job="ci / test", step_skipped=True,
+                    ),
+                    GroundingCommand(
+                        "test", swallowed, "pytest", workflow,
+                        ci_job="ci / test", failure_swallowed=True,
+                    ),
+                    GroundingCommand(
+                        "test", plain, "pytest", workflow, ci_job="ci / test"
+                    ),
+                )
+            )  # fmt: skip
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            return tuple(GroundingResult(command, exit=0) for command in commands)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    the_job = replace(job(), changed=frozenset({"calc.py"}))
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            _grounding_evidence(
+                GatedBridge(), the_job, FakeClock(),
+                ci_backing={(workflow, "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert attributes["atlas.grounding.step_gated"] == gated
+    assert attributes["atlas.grounding.swallowed"] == swallowed
+    # The green job backs only the plain command; the other two rerun.
+    assert attributes["atlas.grounding.ci_backed"] == plain
+    assert attributes["atlas.grounding.rerun"] == f"{gated}; {swallowed}"
+
+
 def test_the_sweep_evidence_intro_names_the_bounded_slice():
     """The intro sentence is what tells the lens its verdicts were read
     against a bounded slice of the importing tests and that the cut is

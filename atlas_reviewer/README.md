@@ -1822,8 +1822,9 @@ wait, the Sprite create and its retries, the policies, the toolchain and
 setup phases, the uploads and the unpack, the staging, the pre-passes'
 command runs, the CI-evidence fetches -- as are the review body's execs
 and tools and the teardown, so one Phoenix query can break a lens's
-critical path down. A failed event is an errored span. The JSONL file
-holds the same events either way.
+critical path down. A failed event is an errored span. An event that is
+not failed but carries error text keeps that text on its span as
+`atlas.error_note`. The JSONL file holds the same events either way.
 
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` are
 removed from the process environment while the exporter is built, so

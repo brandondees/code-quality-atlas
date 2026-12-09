@@ -2170,28 +2170,60 @@ def test_the_repo_s_own_ci_yml_s_gated_commands_are_not_backable():
     repo's own ci.yml gates its ruff, format, mypy and pytest steps on
     the paths filter and its pytest steps on the event, so every command
     the parse lifts from it must be marked not CI-backable -- a green job
-    there never proved any of them ran at the head."""
+    there never proved any of them ran at the head.
+
+    The expectation is read from the file, not from literal step texts
+    (issue #1092): each lifted command -- the ones the pass cannot
+    reproduce included, since the reviewer suite's `${{ matrix.shard }}`
+    steps land there -- is mapped back to the steps whose `run:` has the
+    line the command ends with, and a command all of whose steps carry
+    an `if:` must be marked. A command that maps to no step fails, and so
+    does a file with no gated command, so a reworded ci.yml cannot empty
+    the loop. Making the parse's `step_skipped` False fails here. The
+    unmarked direction is asserted only while the file has a plain step
+    -- no `if:`, no `shell:`, a one-line run that is the whole command."""
+    import yaml
+
     repo = Path(__file__).resolve().parents[2]
     data = (repo / ".github/workflows/ci.yml").read_bytes()
     plan = grounding_plan({".github/workflows/ci.yml": data})
-    shapes = _swallow_shapes(plan.commands)
-    assert shapes, "the repo's own ci.yml must parse to commands"
-    for command in (
-        "ruff check .",
-        "ruff format --check .",
-        "mypy",
-        "python -m pytest tests/ -q --cov=tooling",
-    ):
-        assert shapes.get(command) is True, (command, shapes)
-    for command, marked in shapes.items():
-        if "atlas_reviewer/tests -q --cov=atlas_reviewer" in command:
-            assert marked, command
-    # The file's one unconditional step -- the anchors suite -- stays
-    # backable: a plain step's green job is its command's own evidence.
-    assert (
-        shapes["python -m pytest atlas_reviewer/liveness/test_sweep_plan_anchors.py -q"]
-        is False
-    )
+    workflow = yaml.safe_load(data)
+    steps = [
+        (job, step)
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", ())
+        if isinstance(step.get("run"), str)
+    ]
+    gated: list[str] = []
+    for command in (*plan.commands, *plan.unreproducible):
+        text = command.command
+        owners = [
+            (job, step)
+            for job, step in steps
+            if any(
+                line.strip() and text.endswith(line.strip())
+                for line in step["run"].split("\n")
+            )
+        ]
+        assert owners, f"no ci.yml step owns the lifted command {text!r}"
+        marked = command.failure_swallowed or command.step_skipped
+        if all("if" in step for _, step in owners):
+            gated.append(text)
+            assert marked, text
+        # A plain step's green job is its command's own evidence: it
+        # stays unmarked.
+        if all(
+            "if" not in step
+            and "shell" not in step
+            and "continue-on-error" not in step
+            and "continue-on-error" not in job
+            and "defaults" not in job
+            and step["run"].strip() == text
+            for job, step in owners
+        ):
+            assert "defaults" not in workflow
+            assert not marked, text
+    assert gated, "the repo's own ci.yml must lift a command from an `if:` step"
 
 
 def test_the_backing_gates_on_listing_completeness_and_block_presence():
