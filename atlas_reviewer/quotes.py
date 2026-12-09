@@ -55,6 +55,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
 )
 from atlas_reviewer.runner import refused_archive
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 MIN_FRAGMENT_CHARS = 8
 # A whole-line quote may sit this many lines off the citation: the
@@ -110,13 +111,19 @@ class SourceText:
     unreadable: str = ""
 
 
-def read_sources(head_tarball: bytes, diff: str, paths: Iterable[str]) -> SourceText:
+def read_sources(
+    head_tarball: bytes,
+    diff: str,
+    paths: Iterable[str],
+    limits: UnpackLimits = DEFAULT_UNPACK,
+) -> SourceText:
     """The head files at `paths` (repository-relative; the tarball's one
     top-level directory is dropped) and the diff's removed lines. The
     tarball is checked with the same fail-closed archive check as an
-    upload before any member is read."""
+    upload — at the run's configured caps (`limits`) — before any member
+    is read."""
     removed, diffed = _removed_runs(diff)
-    refused = refused_archive(head_tarball)
+    refused = refused_archive(head_tarball, limits)
     if refused is not None:
         return SourceText({}, removed, diffed, f"the head tree is refused: {refused}")
     try:
@@ -127,7 +134,10 @@ def read_sources(head_tarball: bytes, diff: str, paths: Iterable[str]) -> Source
 
 
 def with_head_files(
-    sources: SourceText, head_tarball: bytes, paths: Iterable[str]
+    sources: SourceText,
+    head_tarball: bytes,
+    paths: Iterable[str],
+    limits: UnpackLimits = DEFAULT_UNPACK,
 ) -> SourceText:
     """`sources` plus the head lines of `paths` it does not already hold:
     files the lens read at head that the pull request does not change.
@@ -135,7 +145,7 @@ def with_head_files(
     extra = frozenset(paths) - set(sources.head)
     if not extra or not head_tarball or sources.unreadable:
         return sources
-    if refused_archive(head_tarball) is not None:
+    if refused_archive(head_tarball, limits) is not None:
         return sources
     try:
         found = _head_lines(head_tarball, extra)

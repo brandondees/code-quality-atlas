@@ -43,12 +43,17 @@ def test_members_and_declared_bytes_are_counted():
     assert measure(data) == Unpacked(4, 15)
 
 
-def test_the_working_defaults_are_256_mib_and_50000_members():
-    assert (MAX_UNPACKED_BYTES, MAX_MEMBERS) == (256 * 1024 * 1024, 50_000)
+def test_the_working_defaults_are_1_gib_and_200000_members():
+    """The D39 working defaults, raised for the benchmark repositories'
+    scale (D1111's follow-up): ragflow's compressed head tarball alone is
+    about 47 MB, which the old 256 MiB unpack cap could refuse."""
+    assert (MAX_UNPACKED_BYTES, MAX_MEMBERS) == (1024 * 1024 * 1024, 200_000)
 
 
 def test_a_header_past_the_byte_cap_is_refused_before_its_data_is_read():
-    with pytest.raises(BoundaryError, match="unpacks to over 268435456 bytes"):
+    with pytest.raises(
+        BoundaryError, match=f"unpacks to over {MAX_UNPACKED_BYTES} bytes"
+    ):
         measure(declared_only(MAX_UNPACKED_BYTES + 1))
 
 
@@ -164,7 +169,9 @@ def test_a_header_in_a_later_member_is_refused_once_its_size_is_seen():
     data = gzip.compress(header("a")) + gzip.compress(
         header("b", MAX_UNPACKED_BYTES + 1)
     )
-    with pytest.raises(BoundaryError, match="unpacks to over 268435456 bytes"):
+    with pytest.raises(
+        BoundaryError, match=f"unpacks to over {MAX_UNPACKED_BYTES} bytes"
+    ):
         measure(data)
 
 
@@ -400,11 +407,14 @@ def many_long_names(count, size=MIB):
 
 
 def test_metadata_past_the_archive_wide_total_is_refused_before_it_is_read():
-    data = many_long_names(MAX_METADATA_TOTAL_BYTES // MIB + 1)
-    assert len(data) < 64 * 1024
-    with pytest.raises(BoundaryError, match="over 16777216 bytes in all; not read"):
+    many = MAX_METADATA_TOTAL_BYTES // MIB + 1
+    data = many_long_names(many)
+    assert len(data) < 128 * 1024
+    with pytest.raises(
+        BoundaryError, match=f"over {MAX_METADATA_TOTAL_BYTES} bytes in all; not read"
+    ):
         measure(data)
-    assert MAX_METADATA_TOTAL_BYTES == 16 * MIB
+    assert MAX_METADATA_TOTAL_BYTES == 64 * MIB
 
 
 def test_the_metadata_total_is_a_limit():
@@ -603,7 +613,7 @@ def test_the_path_working_defaults():
     assert (MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_PATH_COMPONENTS) == (
         4096,
         64,
-        1_000_000,
+        4_000_000,
     )
 
 

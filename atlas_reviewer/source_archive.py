@@ -2,7 +2,8 @@
 """Bound a source tarball's unpacked size before it reaches a runner (D39).
 
 The upload cap bounds the compressed bytes only, and gzip packs a run of
-one byte about 1,000 to 1: a 9 MiB archive can unpack to about 9 GiB.
+one byte about 1,000 to 1: a small archive can unpack to a thousand
+times its size.
 `measure` walks the tar stream in memory, counting members and summing
 their sizes, and refuses the archive at the first header over a cap,
 before that member's data is decompressed. `GzipFile` decompresses every
@@ -47,9 +48,12 @@ from dataclasses import dataclass, field
 
 from atlas_reviewer.ports import BoundaryError
 
-# Working defaults pending the owner (D39).
-MAX_UNPACKED_BYTES = 256 * 1024 * 1024
-MAX_MEMBERS = 50_000
+# Working defaults pending the owner (D39), raised for the benchmark
+# repositories' scale by D1111's follow-up slice: the unpacked cap the
+# old 256 MiB default set refused ragflow-scale source, whose compressed
+# head tarball alone is about 47 MB.
+MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
+MAX_MEMBERS = 200_000
 # The compressed source archive's own cap: refused before a runner exists,
 # and no longer the exec request's 10 MiB stdin limit, which the fs/write
 # upload does not ride under (issue #1033). Sized for the benchmark
@@ -60,16 +64,16 @@ DEFAULT_ARCHIVE_BYTES = 128 * 1024 * 1024
 MIN_ARCHIVE_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES_CEILING = 1024 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
-# 50,000 members each carrying a pax path of about 300 bytes.
-MAX_METADATA_TOTAL_BYTES = 16 * 1024 * 1024
+# 200,000 members each carrying a pax path of about 300 bytes.
+MAX_METADATA_TOTAL_BYTES = 64 * 1024 * 1024
 # PATH_MAX; a longer name is never a source path.
 MAX_PATH_BYTES = 4096
 # Segments in one path. The deepest path in this repo is 8; vendored
 # dependency trees reach the 30s.
 MAX_PATH_DEPTH = 64
-# Segments over all members: 50,000 members at an average depth of 20,
+# Segments over all members: 200,000 members at an average depth of 20,
 # where this repo's 1,281-member archive averages 5.
-MAX_PATH_COMPONENTS = 1_000_000
+MAX_PATH_COMPONENTS = 4_000_000
 # GNU tar and `git archive` pad the end to a 10 KiB record; zero padding up
 # to this is accepted after the end block, and anything else is refused.
 MAX_TRAILING_ZERO_BYTES = 1024 * 1024

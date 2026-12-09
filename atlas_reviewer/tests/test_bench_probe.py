@@ -1282,16 +1282,19 @@ def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
     rows = tmp_path / "rows"
     rows.mkdir()
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
-    from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
     from atlas_reviewer.tests.helpers import FIXTURE
 
     fixture = tmp_path / "fixture"
     shutil.copytree(FIXTURE, fixture)
     _leak_cut(fixture)
     # The size cap is checked before the archive is parsed, so the bytes
-    # only have to be over it -- one byte over the review's own upload
-    # limit, as test_runner_lifecycle drives refused_archive itself.
-    (fixture / "source.tar.gz").write_bytes(b"\0" * (EXEC_STDIN_MAX_BYTES + 1))
+    # only have to be over it -- one byte over the review's own archive
+    # cap, which the configured limits lower to the parse floor here: the
+    # hint's threshold is the configured cap (`_probe_grounding_inputs`'s
+    # limits), not a fixed constant, so the test proves the hint follows
+    # the configuration. As test_runner_lifecycle drives refused_archive
+    # itself.
+    (fixture / "source.tar.gz").write_bytes(b"\0" * (1024 * 1024 + 1))
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
         [
@@ -1309,7 +1312,7 @@ def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
             "--report",
             str(tmp_path / "probe" / "report.json"),
         ],
-        env={},
+        env={"ATLAS_MAX_ARCHIVE_BYTES": str(1024 * 1024)},
         out=out,
         err=err,
     )

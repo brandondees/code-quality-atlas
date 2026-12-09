@@ -259,7 +259,6 @@ from atlas_reviewer.review_wide import (
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
-    EXEC_STDIN_MAX_BYTES,
     FIRST_FRAME_BUDGET_S,
     SETUP_FILE_MAX_BYTES,
     TOOLCHAIN_ROOT,
@@ -1305,6 +1304,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             lens_model = live_model()
             model_factory = live_model
 
+        # The source archive's limits, read once here and threaded through
+        # every check of the run (`fetch_sources`, the runners, the quote
+        # checker), the same parse the other commands do.
+        _source_limits = _configured_source_limits(env)
+
         clock = SystemClock()
         pull = github.get_pull(event.repo, event.pr_number)
         _require_head(pull, event, "the PR head is no longer the event SHA")
@@ -1323,7 +1327,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # the quote checker and the staging as the slices land), the same
         # parse the other commands do.
         _source_limits = _configured_source_limits(env)
-        trees = fetch_sources(github, event.repo, ref, event.head_sha)
+        trees = fetch_sources(
+            github, event.repo, ref, event.head_sha, unpack=_source_limits
+        )
         # The pull request's real history (D80's wiring): the eval's own
         # bundle comes from the fixture; a live review's from one
         # controller-side fetch of the PR head, with the tools' range
@@ -1586,6 +1592,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     pr_body=pr_text,
                     tool_log=tool_log_sink,
                     ci_backing=ci_grounding,
+                    unpack=_source_limits,
                 )
                 review = replace(
                     review,
@@ -2262,10 +2269,7 @@ def _probe_review_sequence(
     on a real checkout, with no model call and no evidence gathering."""
     env, credentials = run.env, run.credentials
     tarball = _probe_source(args, env, telemetry, credentials)
-    try:
-        limits = source_limits(env)
-    except ValueError as exc:
-        raise UsageError(str(exc)) from exc
+    limits = _configured_source_limits(env)
     if len(tarball) > limits.max_archive_bytes:
         raise UsageError(
             f"tarball is {len(tarball)} bytes, over {limits.max_archive_bytes}"
@@ -3510,7 +3514,12 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # verify step cannot ground. The archive is opened and checked here
     # too -- a corrupt tree is refused with the file named, before the
     # review reads it.
-    _probe_grounding_inputs(fixture)
+    # The source limits are parsed at the front pass too, the way the
+    # providers are: a mistyped cap variable refuses before anything
+    # spends, and the grounding check and the review's eval-run
+    # subprocess read the same caps.
+    limits = _configured_source_limits(run.env)
+    _probe_grounding_inputs(fixture, limits)
     # The live providers are built and preflighted here as well: a
     # missing key or env refuses before the review spends.
     judge_provider = (
@@ -3728,13 +3737,14 @@ def _reference_number(value: object, path_text: str) -> int:
     )
 
 
-def _probe_grounding_inputs(fixture: Path) -> None:
+def _probe_grounding_inputs(fixture: Path, unpack: UnpackLimits) -> None:
     """The verify step's grounding inputs, checked before any review or
     judge work: a missing one is refused with the file named, never
     silently read as empty -- an empty tree or diff would name every
     golden span ungrounded and every drop the verify call's own. The
-    tree's own bytes are checked too -- a corrupt archive is refused
-    here, with the file named, before the review reads it. The check
+    tree's own bytes are checked too -- a corrupt or over-cap archive is
+    refused here, with the file named, before the review reads it, at
+    the run's configured caps (`unpack`). The check
     runs at the probe's front so a live probe's paid review and paid
     judge never run on a fixture whose verify step cannot ground; a
     missing ``pull.diff`` would also be named by the review itself, but
@@ -3748,9 +3758,9 @@ def _probe_grounding_inputs(fixture: Path) -> None:
             "fixture with snapshot-build"
         )
     data = head_tree.read_bytes()
-    refused = refused_archive(data)
+    refused = refused_archive(data, unpack)
     if refused is not None:
-        if len(data) > EXEC_STDIN_MAX_BYTES:
+        if len(data) > unpack.max_archive_bytes:
             # The tree was built with snapshot-build: the cap is the
             # review's own, and rebuilding cannot shrink the target
             # repo's tree. Raising the cap is a pending design decision.
@@ -3809,6 +3819,7 @@ def _probe_verification(
         head_tree.read_bytes(),
         diff,
         sorted({row.path for row in pr_rows}),
+        source_limits(run.env),
     )
     nonce = secrets.token_hex(NONCE_BYTES)
     report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)

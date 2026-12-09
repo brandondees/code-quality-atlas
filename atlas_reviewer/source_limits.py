@@ -40,28 +40,58 @@ from atlas_reviewer.source_archive import (
 )
 
 ARCHIVE_BYTES_ENV = "ATLAS_MAX_ARCHIVE_BYTES"
+UNPACKED_BYTES_ENV = "ATLAS_MAX_UNPACKED_BYTES"
+MEMBERS_ENV = "ATLAS_MAX_MEMBERS"
+
+# The unpack caps' own bounds: the guest holds the unpacked tree on its
+# disk and the walk holds only counters, so the ceiling is the disk the
+# runner image can hold, not the controller's memory.
+MIN_UNPACKED_BYTES = 1024 * 1024
+MAX_UNPACKED_BYTES_CEILING = 4 * 1024 * 1024 * 1024
+MIN_MEMBERS = 1_000
+MAX_MEMBERS_CEILING = 2_000_000
 
 
 def source_limits(env: Mapping[str, str]) -> UnpackLimits:
-    """`DEFAULT_UNPACK` with the environment's archive cap applied: the
-    one limits object every source-archive check of the run reads, so
-    the controller's pre-runner refusal, the runner's own check, the
-    quote checker and the bridge staging refuse at the same cap.
+    """`DEFAULT_UNPACK` with the environment's caps applied: the one
+    limits object every source-archive check of the run reads, so the
+    controller's pre-runner refusal, the runner's own check, the quote
+    checker and the bridge staging refuse at the same caps.
 
     `ATLAS_MAX_ARCHIVE_BYTES` is the compressed source archive's cap in
-    bytes, between `MIN_ARCHIVE_BYTES` and `MAX_ARCHIVE_BYTES_CEILING`.
-    An unset or empty variable is the default; anything else that does
-    not parse as an integer inside the bounds raises `ValueError` naming
-    the variable."""
+    bytes, between `MIN_ARCHIVE_BYTES` and `MAX_ARCHIVE_BYTES_CEILING`;
+    `ATLAS_MAX_UNPACKED_BYTES` is the unpacked tree's, between
+    `MIN_UNPACKED_BYTES` and `MAX_UNPACKED_BYTES_CEILING`; and
+    `ATLAS_MAX_MEMBERS` is the member count's, between `MIN_MEMBERS` and
+    `MAX_MEMBERS_CEILING`. An unset or empty variable keeps that field's
+    default; anything else that does not parse as an integer inside the
+    bounds raises `ValueError` naming the variable."""
+    limits = DEFAULT_UNPACK
     raw = env.get(ARCHIVE_BYTES_ENV, "")
-    if raw == "":
-        return DEFAULT_UNPACK
-    return replace(
-        DEFAULT_UNPACK,
-        max_archive_bytes=_bounded_int(
-            ARCHIVE_BYTES_ENV, raw, MIN_ARCHIVE_BYTES, MAX_ARCHIVE_BYTES_CEILING
-        ),
-    )
+    if raw != "":
+        limits = replace(
+            limits,
+            max_archive_bytes=_bounded_int(
+                ARCHIVE_BYTES_ENV, raw, MIN_ARCHIVE_BYTES, MAX_ARCHIVE_BYTES_CEILING
+            ),
+        )
+    raw = env.get(UNPACKED_BYTES_ENV, "")
+    if raw != "":
+        limits = replace(
+            limits,
+            max_bytes=_bounded_int(
+                UNPACKED_BYTES_ENV, raw, MIN_UNPACKED_BYTES, MAX_UNPACKED_BYTES_CEILING
+            ),
+        )
+    raw = env.get(MEMBERS_ENV, "")
+    if raw != "":
+        limits = replace(
+            limits,
+            max_members=_bounded_int(
+                MEMBERS_ENV, raw, MIN_MEMBERS, MAX_MEMBERS_CEILING
+            ),
+        )
+    return limits
 
 
 def _bounded_int(name: str, raw: str, low: int, high: int) -> int:

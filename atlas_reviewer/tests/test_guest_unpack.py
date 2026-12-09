@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -295,9 +296,9 @@ def test_an_archive_tar_cannot_read_fails_without_a_tree(tmp_path):
 
 def test_the_runner_limits_follow_the_controller_caps():
     script = unpack_script("a.tgz", "d")
-    assert "head -c 268435457 " in script
-    assert "-v max=50000 -v depth=64 " in script
-    assert "ulimit -f 524288 " in script
+    assert f"head -c {DEFAULT_UNPACK.max_bytes + 1} " in script
+    assert f"-v max={DEFAULT_UNPACK.max_members} -v depth=64 " in script
+    assert f"ulimit -f {file_size_blocks(DEFAULT_UNPACK.max_bytes)} " in script
 
 
 @pytest.mark.parametrize(
@@ -393,25 +394,27 @@ def deep_bomb(members=1_000, depth=64):
 
 
 BOMB = deep_bomb()
+# The bomb is held against the pre-D1111 member cap: the raised default (200,000) admits it, so the protection is pinned at a lowered cap the configuration can carry.
+BOMB_LIMITS = replace(DEFAULT_UNPACK, max_members=50_000)
 IMPLIED = "its paths nest over 64 deep or imply over 50000 directories"
 
 
 def test_the_bomb_is_small_and_names_more_directories_than_the_cap():
     assert len(BOMB) < 256 * 1024
-    assert DEFAULT_UNPACK.max_members < 1_000 * 63
+    assert BOMB_LIMITS.max_members < 1_000 * 63
 
 
 def test_staging_refuses_the_implied_directory_bomb_with_measure_bypassed(
     tmp_path, unchecked
 ):
-    report = staging(tmp_path, BOMB, limits=DEFAULT_UNPACK)
+    report = staging(tmp_path, BOMB, limits=BOMB_LIMITS)
     assert report.status is RunnerStatus.FAILED
     assert f"bridge staging failed (exit 3): {REFUSED}{IMPLIED}" in report.note
     assert not (tmp_path / "bridge" / "trees" / "head").exists()
 
 
 def test_the_one_shot_unpack_refuses_the_implied_directory_bomb(tmp_path, unchecked):
-    outcome = one_shot(tmp_path, BOMB, DEFAULT_UNPACK)
+    outcome = one_shot(tmp_path, BOMB, BOMB_LIMITS)
     assert outcome.report.status is RunnerStatus.FAILED
     assert f"source unpack failed (exit 3): {REFUSED}{IMPLIED}" in outcome.report.note
     assert not (tmp_path / "work").exists()
