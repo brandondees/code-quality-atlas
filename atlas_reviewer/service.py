@@ -1581,6 +1581,21 @@ def _key_refusal_report(cause: str) -> ReviewReport:
     )
 
 
+def _posted_phase(report: ReviewReport) -> str:
+    """The check-run phase a posted review closes with, read off the
+    draft's own status line -- the review's observable output, not its
+    internals (the 2026-12-09 live review): no lens in `lenses_run`
+    means nothing judged the code (`no-lens`); a coverage flag that says
+    False means the review posted with files unread (`incomplete`); a
+    draft that does not say (`None`, a pre-#702 draft) or says True is
+    the completed review it always was."""
+    if not report.lenses_run:
+        return service_status.NO_LENS
+    if report.coverage_complete is False:
+        return service_status.INCOMPLETE
+    return service_status.COMPLETED
+
+
 class Worker:
     """Claims queued jobs and runs them. A publisher, when set, is called
     only after a review that was not superseded and did not fail."""
@@ -2371,8 +2386,14 @@ class Worker:
                 covered_by_post=True,
             )
         else:
-            # Completion is tied to the posted review (issue #910).
-            self._status_update(job.event, service_status.COMPLETED)
+            # Completion is tied to the posted review (issue #910), and
+            # its honesty rides the draft's own status line (the
+            # 2026-12-09 live review): a review whose every lens failed
+            # to run is a `no-lens` check (failure -- the service ran
+            # nothing that judged the code), an incomplete one is
+            # `incomplete` (neutral -- partially judged), and only a
+            # fully covered review concludes success.
+            self._status_update(job.event, _posted_phase(report))
 
     def _cleanup_request(
         self, job: Job, report: ReviewReport, fields: dict[str, str | int]

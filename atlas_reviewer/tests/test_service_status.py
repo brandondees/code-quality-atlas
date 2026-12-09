@@ -36,8 +36,10 @@ from atlas_reviewer.service_status import (
     CHECK_NAME,
     COMPLETED,
     FAILED,
+    INCOMPLETE,
     INTERNAL_ERROR,
     KEY_REFUSED,
+    NO_LENS,
     POST_FAILED,
     REFUSED,
     SIZE_CAP,
@@ -67,7 +69,7 @@ BOT = "code-quality-atlas[bot]"
 APP_ID = "12345"
 EVENT = PrEvent(REPO, 7, SHA_A)
 REPORT = ReviewReport(
-    (),
+    ("hunting-silent-failures",),
     (),
     "Diff coverage after the model calls: COMPLETE.",
     (),
@@ -412,6 +414,24 @@ def test_the_conclusions_map_the_outcomes():
     assert conclusion_for(SUPERSEDED) == "neutral"
 
 
+def test_the_partial_reviews_map_to_the_honest_conclusions():
+    """The 2026-12-09 live review's honesty rule: a review that posted
+    with every lens unrun never concludes success, and one that posted
+    with some lenses run but files unread is neutral -- partially judged,
+    the same convention that makes a refusal neutral."""
+    assert conclusion_for(NO_LENS) == "failure"
+    assert conclusion_for(INCOMPLETE) == "neutral"
+
+
+def test_the_partial_reviews_have_their_own_fixed_sentences():
+    for phase in (INCOMPLETE, NO_LENS):
+        body = status_body(EVENT, phase)
+        assert EVENT.head_sha[:12] in body
+        assert status_marker_for(status_key(EVENT)) in body
+    assert "no lens" in check_summary(EVENT, NO_LENS).lower()
+    assert "incomplete" in check_summary(EVENT, INCOMPLETE).lower()
+
+
 def test_the_status_body_is_fixed_text_and_the_marker():
     body = status_body(EVENT, REFUSED, SIZE_CAP)
     assert status_marker_for(status_key(EVENT)) in body
@@ -554,6 +574,28 @@ def test_a_posted_review_closes_the_check_run_as_success(monkeypatch):
     )
     assert created["conclusion"] == "success"
     assert created["status"] == "completed"
+
+
+def test_the_partial_completions_close_the_status_review(monkeypatch):
+    """A partial completion is a completion: on the comment path it
+    updates the head's status review in place with its own sentence --
+    never a second entry, and never a review where none exists."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="comment")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, NO_LENS) == ""
+    assert publisher.publish(EVENT, INCOMPLETE) == ""
+    puts = [
+        json.loads(body)
+        for method, url, body in github.calls
+        if method == "PUT" and "/reviews/" in url
+    ]
+    assert [body["body"] for body in puts] == [
+        status_body(EVENT, NO_LENS),
+        status_body(EVENT, INCOMPLETE),
+    ]
+    # And no second status review was ever created.
+    assert _review_calls(github).count(("POST", _REVIEWS_URL)) == 1
 
 
 def test_a_refused_check_run_write_degrades_to_the_comment_path(monkeypatch):
@@ -1458,6 +1500,71 @@ def test_a_posted_review_completes_the_status(tmp_path):
     _worker(
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, COMPLETED, "", False),
+    ]
+
+
+def test_a_review_that_ran_no_lens_closes_failure_not_success(tmp_path):
+    """The 2026-12-09 live review's honesty defect, through the worker's
+    observable output: a review whose every lens failed to run posted
+    through exit 4 (a postable exit) and its check run concluded
+    success. A posted draft that names no lens run closes the check run
+    `failure` -- the service ran nothing that judged the code."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    ran_none = replace(REPORT, lenses_run=(), coverage_complete=False)
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, ran_none),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, NO_LENS, "", False),
+    ]
+
+
+def test_an_incomplete_review_closes_neutral(tmp_path):
+    """Some lenses ran and the draft's coverage flag says files were
+    left unread: the check run is `neutral` -- partially judged -- the
+    convention the refusal phases already keep."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    partial = replace(REPORT, coverage_complete=False)
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, partial),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, INCOMPLETE, "", False),
+    ]
+
+
+def test_a_draft_that_does_not_say_coverage_still_completes(tmp_path):
+    """A pre-#702 draft's status line names no coverage flag: the
+    completed review it always was, the report's unknown coverage not
+    turned into a verdict the draft never made."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    unsaid = replace(REPORT, coverage_complete=None)
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, unsaid),
         publisher=lambda event, report: False,
         status=status,
         root=tmp_path,
