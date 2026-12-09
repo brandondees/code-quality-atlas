@@ -2369,12 +2369,23 @@ class Worker:
         taken under the queue lock together with the decision that the
         read is final, so an attach landing mid-send is honored here and
         an attach landing after it is refused into the remover, whose
-        ledger gate matches the state this send left."""
-        if report.review_error:
-            return
+        ledger gate matches the state this send left. A refused review
+        takes the same final read (issue #1087): without it a
+        re-request landing between this call and the settle would be
+        recorded as attached to a send that removes nothing. The
+        identity a refused send read is recorded as kept, through the
+        isolated `_record` helper, and the cleaner is not called."""
         identity = self._board.begin_cleanup(job)
-        if identity:
-            self._remove_request(job, fields, identity)
+        if not identity:
+            return
+        if report.review_error:
+            _record(
+                self._telemetry,
+                "review request kept",
+                {**fields, "reviewer": identity},
+            )
+            return
+        self._remove_request(job, fields, identity)
 
     def _remove_request(
         self, job: Job, fields: dict[str, str | int], identity: str

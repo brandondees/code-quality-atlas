@@ -553,7 +553,9 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
     code block is a repo documenting a key, not configuring one: lines
     inside a fence are skipped, the way the review-side parse skips
     them, so a fenced ``review_requesters:`` example cannot widen who
-    may ask for a paid review."""
+    may ask for a paid review. A fence still open at the end of the
+    text has skipped every line after its opener; ``notes`` names that
+    (issue #1082), whether or not a skipped line carried a key."""
     if text is None:
         return NO_NARROWING
     values: dict[str, tuple[str, ...]] = {}
@@ -590,6 +592,8 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
             notes.append(_unusable_note(key))
             continue
         values[key] = entries
+    if fence is not None:
+        notes.append(_UNCLOSED_FENCE_NOTE)
     return RepoAdmission(
         base_include=values.get("review_base_include", ()),
         base_exclude=values.get("review_base_exclude", ()),
@@ -623,6 +627,13 @@ def _matching_key(line: str) -> tuple[str, str | None] | None:
         if match is not None:
             return key, match.group(1)
     return None
+
+
+_UNCLOSED_FENCE_NOTE = (
+    f"the reviewed repo's default-branch {REVIEW_MD} opens a code fence that "
+    "never closes; every line after it is read as fenced, and no admission "
+    "line there applies"
+)
 
 
 def _unusable_note(key: str) -> str:

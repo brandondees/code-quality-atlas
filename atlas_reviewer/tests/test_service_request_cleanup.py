@@ -226,6 +226,63 @@ def test_a_refused_review_leaves_the_request_pending(tmp_path):
     assert seen == []
 
 
+def test_a_refused_send_records_the_request_it_keeps(tmp_path):
+    """A refused send that carries a requested identity names the pin it
+    leaves (issue #1087): one \"review request kept\" record with the
+    reviewer, and no call to the cleaner. Mutant: the refused branch
+    returning with no record, which leaves the last word on the pin to
+    whatever \"attached\" record came before it."""
+    board = Board(tmp_path / "queue.json")
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    job = _queued_job(board)
+    refused = replace(REPORT, review_error="KEY_AUTH_REFUSED")
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) or True,
+        telemetry=telemetry,
+    )
+    worker._publish(job, refused)
+    assert job.state is JobState.DONE
+    assert seen == []
+    kept = [e for e in telemetry.events if e.step == "review request kept"]
+    assert len(kept) == 1
+    assert kept[0].fields.get("reviewer") == DECOY
+
+
+def test_an_attach_after_a_refused_sends_read_goes_to_the_remover(tmp_path):
+    """A refused send closes the attach decision like a served one
+    (issue #1087): a re-request landing after its cleanup step, while
+    the job is still posting, is not recorded as attached to a send
+    that removes nothing. It goes to the remover, whose answer is the
+    record. Mutant: the refused branch returning before the final read,
+    which records \"review request attached\" and never asks the
+    remover."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    job = board.claim()
+    assert job is not None
+    telemetry = Telemetry(SystemClock())
+    seen: list[tuple[PrEvent, str]] = []
+    worker = _worker(
+        board,
+        tmp_path,
+        cleaner=lambda event, identity: seen.append((event, identity)) and False,
+        telemetry=telemetry,
+    )
+    assert board.begin_post(job) is True
+    refused = replace(REPORT, review_error="KEY_AUTH_REFUSED")
+    worker._cleanup_request(job, refused, {})
+    assert job.state is JobState.POSTING
+    worker.attach_or_remove_request(EVENT, DECOY)
+    assert job.requested_reviewer == ""
+    assert seen == [(EVENT, DECOY)]
+    steps = [e.step for e in telemetry.events]
+    assert "review request attached" not in steps
+    assert steps.count("review request kept") == 1
+
+
 def test_a_cleanup_failure_is_recorded_and_settles_nothing_else(tmp_path):
     """A failing removal is the telemetry's problem, not the review's:
     the post stays posted, the job settles DONE, and the gap is named on
