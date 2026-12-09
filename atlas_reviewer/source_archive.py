@@ -54,6 +54,10 @@ from atlas_reviewer.ports import BoundaryError
 # head tarball alone is about 47 MB.
 MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
 MAX_MEMBERS = 200_000
+# Half the member cap: a directory member costs a disk block whatever
+# it holds, so the directory budget is its own number, not the member
+# cap's.
+MAX_DIRECTORIES = 100_000
 # The compressed source archive's own cap: refused before a runner exists,
 # and no longer the exec request's 10 MiB stdin limit, which the fs/write
 # upload does not ride under (issue #1033). Sized for the benchmark
@@ -120,6 +124,11 @@ class UnpackLimits:
     max_archive_bytes: int = DEFAULT_ARCHIVE_BYTES
     max_bytes: int = MAX_UNPACKED_BYTES
     max_members: int = MAX_MEMBERS
+    # Directories the extract creates cost disk blocks the byte cap does
+    # not see, so they carry their own budget, counted in the walk and in
+    # the guest's listing alike (the raised member default would
+    # otherwise admit an empty-directory bomb that fills the disk).
+    max_directories: int = MAX_DIRECTORIES
     max_metadata_bytes: int = MAX_METADATA_BYTES
     max_metadata_total_bytes: int = MAX_METADATA_TOTAL_BYTES
     max_path_bytes: int = MAX_PATH_BYTES
@@ -131,6 +140,7 @@ class UnpackLimits:
             self.max_archive_bytes,
             self.max_bytes,
             self.max_members,
+            self.max_directories,
             self.max_metadata_bytes,
             self.max_metadata_total_bytes,
             self.max_path_bytes,
@@ -161,6 +171,7 @@ class _Walk:
 
     limits: UnpackLimits
     members: int = 0
+    dir_members: int = 0
     total: int = 0
     metadata: int = 0
     components: int = 0
@@ -323,8 +334,15 @@ def _member(block: bytes, size: int, stream: io.BufferedIOBase, walk: _Walk) -> 
     if size and kind not in _FILE_TYPES:
         raise _refusal("a non-file member declares data")
     walk.members += 1
+    if kind == b"5":
+        walk.dir_members += 1
     walk.total += size
     _within(walk.members, walk.total, walk.limits)
+    if walk.dir_members > walk.limits.max_directories:
+        raise BoundaryError(
+            f"source archive holds over {walk.limits.max_directories} "
+            "directory members; not unpacked"
+        )
     _place(_path(block, walk), kind == b"5", walk)
     walk.pending = frozenset()
     walk.name = None

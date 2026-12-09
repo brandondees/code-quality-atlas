@@ -1108,7 +1108,11 @@ def review_lenses(
     limits refuse, or a reply that does not reconcile, fails the review
     closed with the findings standing unmerged."""
     funding = noted_funding_source()
-    read = review_md_ceiling(trees.base)
+    # The ceiling read holds the run's configured limits: a big
+    # merge-base tarball the run accepted is not re-refused at a default
+    # here, which would silently stand the default ceiling up for
+    # exactly the big repositories the raise exists for.
+    read = review_md_ceiling(trees.base, unpack=unpack)
     effective, clamp_note = clamp_repo_ceiling(read.value, operator_ceiling_max)
     derived, derivation = derive_review_wide(
         limits,

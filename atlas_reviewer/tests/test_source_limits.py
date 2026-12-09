@@ -92,6 +92,9 @@ def test_the_unpack_defaults_cover_the_benchmark_repositories():
     compressed head tarball alone is about 47 MB, and the unpacked tree
     is a multiple of it."""
     from atlas_reviewer.source_archive import (
+        MAX_DIRECTORIES as DEFAULT_DIRECTORIES,
+    )
+    from atlas_reviewer.source_archive import (
         MAX_MEMBERS as DEFAULT_MEMBERS,
     )
     from atlas_reviewer.source_archive import (
@@ -101,6 +104,7 @@ def test_the_unpack_defaults_cover_the_benchmark_repositories():
     assert DEFAULT_UNPACKED >= 4 * RAGFLOW_SCALE
     assert DEFAULT_UNPACK.max_bytes == DEFAULT_UNPACKED
     assert DEFAULT_UNPACK.max_members == DEFAULT_MEMBERS == 200_000
+    assert DEFAULT_UNPACK.max_directories == DEFAULT_DIRECTORIES == 100_000
     assert DEFAULT_UNPACK.max_metadata_total_bytes == 64 * 1024 * 1024
     assert DEFAULT_UNPACK.max_path_components == 4_000_000
 
@@ -121,6 +125,17 @@ def test_the_unpack_variables_set_their_own_fields():
     assert limits.max_members == 300_000
     # The archive cap rides unchanged: each variable sets one field.
     assert limits.max_archive_bytes == DEFAULT_UNPACK.max_archive_bytes
+
+
+def test_a_raised_member_count_scales_the_metadata_total():
+    """The archive-wide metadata total is sized for the member count
+    (about 384 bytes of pax metadata a member): a fixed total would
+    refuse at the metadata cap around a quarter million members, long
+    before a configured member cap near the ceiling could ever bind."""
+    limits = source_limits({MEMBERS_ENV: str(2_000_000)})
+    assert limits.max_metadata_total_bytes == 2_000_000 * 384
+    unset = source_limits({})
+    assert unset.max_metadata_total_bytes == DEFAULT_UNPACK.max_metadata_total_bytes
 
 
 def test_a_bad_unpack_variable_is_refused_naming_the_variable():

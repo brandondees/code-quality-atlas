@@ -85,10 +85,17 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
         )
     raw = env.get(MEMBERS_ENV, "")
     if raw != "":
+        members = _bounded_int(MEMBERS_ENV, raw, MIN_MEMBERS, MAX_MEMBERS_CEILING)
+        # The archive-wide metadata total is sized for the member count
+        # (about 384 bytes of pax metadata a member), so a raised member
+        # count scales it with the count: a fixed total would refuse at
+        # the metadata cap long before the member cap a deployment
+        # configured could ever bind.
         limits = replace(
             limits,
-            max_members=_bounded_int(
-                MEMBERS_ENV, raw, MIN_MEMBERS, MAX_MEMBERS_CEILING
+            max_members=members,
+            max_metadata_total_bytes=max(
+                DEFAULT_UNPACK.max_metadata_total_bytes, members * 384
             ),
         )
     return limits

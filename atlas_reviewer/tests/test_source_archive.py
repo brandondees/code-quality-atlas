@@ -75,6 +75,39 @@ def test_more_members_than_the_cap_are_refused():
         measure(data, UnpackLimits(max_members=3))
 
 
+def test_more_directories_than_the_cap_are_refused():
+    """Directory members carry their own budget: they cost disk blocks
+    the byte cap does not see, so the walk refuses them separately from
+    the member count."""
+    data = source_tarball({f"d{i}/f": b"" for i in range(5)})
+    with pytest.raises(BoundaryError, match="over 3 directory members"):
+        measure(data, UnpackLimits(max_directories=3))
+    assert measure(data, UnpackLimits(max_directories=6)).members == 11
+
+
+def test_the_toolchain_unpack_caps_are_its_own():
+    """The baked toolchain's unpack limits are pinned explicitly, not
+    rides on the source tree's: the source caps are the configured,
+    raised ones (D1111), sized for benchmark-scale repositories a
+    toolchain archive is not, and a field the source side gains moves
+    the toolchain's bounds only when someone decides they should."""
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+    from atlas_reviewer.toolchain import TOOLCHAIN_UNPACK
+
+    assert TOOLCHAIN_UNPACK.max_bytes == 1024 * 1024 * 1024
+    assert TOOLCHAIN_UNPACK.max_members == 50_000
+    assert TOOLCHAIN_UNPACK.max_directories == 50_000
+    assert TOOLCHAIN_UNPACK.max_metadata_total_bytes == 16 * 1024 * 1024
+    assert TOOLCHAIN_UNPACK.max_path_components == 1_000_000
+    # The coupling this pin exists for: the toolchain's bounds differ
+    # from the source side's raised defaults, so a silent ride would
+    # fail these.
+    assert TOOLCHAIN_UNPACK.max_members != DEFAULT_UNPACK.max_members
+    assert TOOLCHAIN_UNPACK.max_metadata_total_bytes != (
+        DEFAULT_UNPACK.max_metadata_total_bytes
+    )
+
+
 @pytest.mark.parametrize(
     # mtime=0: without it gzip.compress stamps the header with the current
     # time, so the derived param id churns every second -- harmless alone,

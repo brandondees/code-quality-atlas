@@ -1304,11 +1304,6 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             lens_model = live_model()
             model_factory = live_model
 
-        # The source archive's limits, read once here and threaded through
-        # every check of the run (`fetch_sources`, the runners, the quote
-        # checker), the same parse the other commands do.
-        _source_limits = _configured_source_limits(env)
-
         clock = SystemClock()
         pull = github.get_pull(event.repo, event.pr_number)
         _require_head(pull, event, "the PR head is no longer the event SHA")
