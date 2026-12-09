@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model tiers (D1172): three names for the model a review runs on.
+"""Model tiers (D1172, D1180): three names for the model a review runs on.
 
 The operator names the models. `ATLAS_MODEL` is the **standard** tier, as
 it always was; `ATLAS_MODEL_FAST` and `ATLAS_MODEL_STRONG` name a cheaper
@@ -13,8 +13,12 @@ merge-base `REVIEW.md` (`repo_config.ModelTierRead`):
 - `review_model_tier:` is the tier its reviews run on.
 - `review_strong_paths:` lists path patterns. A change that touches a
   matching path runs on the strong tier whatever the first line says.
+- `review_fast_paths:` (D1180) lists the low-risk path patterns. A
+  change whose every changed path matches one runs on the fast tier
+  whatever the first line says. A strong path wins over it, and so
+  does the installation's tier floor.
 
-Both are read from the merge-base tree, so a pull request cannot lower
+All three are read from the merge-base tree, so a pull request cannot lower
 the tier of its own review. One model serves the whole review: the tier
 is chosen once, before the picker runs.
 
@@ -92,12 +96,15 @@ def choose_tier(
     model_flag: bool = False,
     tenant: bool = False,
     floor: str | None = None,
+    fast_paths: Sequence[str] = (),
 ) -> TierChoice:
     """The tier for one review, and the model to switch to.
 
     The repo's `review_model_tier:` is the starting tier, standard when
-    it set none. A changed path that matches `review_strong_paths:`
-    raises it to strong. Then the tier needs a model: the operator's for
+    it set none. D1180: when every changed path matches
+    `review_fast_paths:`, the change is low-risk by the repo's own rule
+    and the tier is fast. A changed path that matches
+    `review_strong_paths:` makes it strong, over both. Then the tier needs a model: the operator's for
     that tier, or the standard model when the operator set none, with a
     note that says the tier was asked for and not served. `model_flag`
     (an explicit `--model`) and `tenant` (the installation's own
@@ -111,6 +118,12 @@ def choose_tier(
     alone. A repo cannot lower it."""
     wanted = repo_tier or STANDARD
     why = "the reviewed repo's merge-base REVIEW.md sets review_model_tier:"
+    if paths and fast_paths and matching_paths(paths, fast_paths) == len(paths):
+        wanted = FAST
+        why = (
+            f"all {len(paths)} changed file(s) match the reviewed repo's "
+            "merge-base REVIEW.md review_fast_paths:"
+        )
     sensitive = matching_paths(paths, strong_paths)
     if sensitive:
         wanted = STRONG
@@ -119,16 +132,15 @@ def choose_tier(
             "merge-base REVIEW.md review_strong_paths:"
         )
     if floor is not None and TIERS.index(floor) > TIERS.index(wanted):
-        if wanted == FAST and floor == STANDARD:
+        why = (
+            f"the installation's settings-page tier floor is {floor}, above "
+            f"the {wanted} tier asked for: {why}"
+        )
+        if floor == STANDARD:
             return TierChoice(
-                STANDARD,
-                None,
-                "the reviewed repo's merge-base REVIEW.md asks for the fast "
-                "model tier, but the installation's tier floor is standard, "
-                "so the review ran on the standard model",
+                STANDARD, None, f"the review ran on the standard model ({why})"
             )
         wanted = floor
-        why = f"the installation's settings-page tier floor is {floor}"
     if wanted == STANDARD:
         return TierChoice(STANDARD, None, "")
     asked = f"the {wanted} model tier was asked for ({why})"

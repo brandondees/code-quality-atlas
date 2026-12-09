@@ -61,9 +61,12 @@ Today's keys:
   are read from) through `parse_post_config`, whose read this module
   shares; the merge-base reads below neither honor nor name these two.
 
-- `review_model_tier:` / `review_strong_paths:` (D1172) -- the model
+- `review_model_tier:` / `review_strong_paths:` (D1172) /
+  `review_fast_paths:` (D1180) -- the model
   tier the repo's reviews run on, one of the three names `model_tier`
-  defines, and the path patterns whose changes run on the strong tier.
+  defines, the path patterns whose changes run on the strong tier, and
+  the low-risk patterns a change must match in full to run on the fast
+  tier.
   A tier name, never a model id. Read from the merge-base tree.
 
 - `review_path_include:` / `review_path_exclude:` /
@@ -181,6 +184,7 @@ MODEL_TIER_LINE = re.compile(r"^review_model_tier:(?:[ \t]*([^#]*?))?[ \t]*(?:#.
 STRONG_PATHS_LINE = re.compile(
     r"^review_strong_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
+FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
@@ -857,30 +861,54 @@ _UNUSABLE_STRONG_PATHS_NOTE = (
     "line that is not a comma-separated list of path patterns, or has more "
     "than one; it was ignored, so no path raises the model tier"
 )
+_UNUSABLE_FAST_PATHS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_fast_paths: "
+    "line that is not a comma-separated list of path patterns, or has more "
+    "than one; it was ignored, so no path lowers the model tier"
+)
 
 
 @dataclass(frozen=True)
 class ModelTierRead:
-    """The repo's model-tier lines (D1172): the tier its reviews run on,
-    None when it set none, and the path patterns whose changes run on
-    the strong tier. `note` names a line that was present and unusable,
-    without echoing its value."""
+    """The repo's model-tier lines (D1172, D1180): the tier its reviews
+    run on, None when it set none, the path patterns whose changes run
+    on the strong tier, and the low-risk patterns a change must match in
+    full to run on the fast tier. `note` names a line that was present
+    and unusable, without echoing its value."""
 
     tier: str | None = None
     strong_paths: tuple[str, ...] = ()
     note: str = ""
+    fast_paths: tuple[str, ...] = ()
+
+
+class _PathList:
+    """One path-list key's read: at most one usable line."""
+
+    def __init__(self) -> None:
+        self.paths: tuple[str, ...] = ()
+        self.bad = False
+        self._seen = False
+
+    def read(self, raw: str | None) -> None:
+        parsed = _path_patterns(raw)
+        if self._seen or parsed is None:
+            self.bad = True
+            self.paths = ()
+        else:
+            self.paths = tuple(parsed)
+        self._seen = True
 
 
 def _model_tier(text: str) -> ModelTierRead:
-    """The `review_model_tier:` and `review_strong_paths:` lines' values
-    (D1172). One line per key. Each key is read on its own: an unusable
-    tier line does not drop a usable path list, because the path list
-    only ever raises the tier."""
+    """The `review_model_tier:`, `review_strong_paths:` and
+    `review_fast_paths:` lines' values (D1172, D1180). One line per key.
+    Each key is read on its own: an unusable tier line does not drop a
+    usable strong list, because that list only ever raises the tier."""
     tier: str | None = None
     tier_bad = False
-    paths: list[str] | None = None
-    paths_bad = False
-    seen_paths = False
+    strong = _PathList()
+    fast = _PathList()
     for line in text.splitlines():
         match = MODEL_TIER_LINE.match(line)
         if match is not None:
@@ -892,24 +920,25 @@ def _model_tier(text: str) -> ModelTierRead:
             continue
         match = STRONG_PATHS_LINE.match(line)
         if match is not None:
-            parsed = _path_patterns(match.group(1))
-            if seen_paths or parsed is None:
-                paths_bad = True
-            else:
-                paths = parsed
-            seen_paths = True
+            strong.read(match.group(1))
+            continue
+        match = FAST_PATHS_LINE.match(line)
+        if match is not None:
+            fast.read(match.group(1))
     notes = [
         note
         for bad, note in (
             (tier_bad, _UNUSABLE_TIER_NOTE),
-            (paths_bad, _UNUSABLE_STRONG_PATHS_NOTE),
+            (strong.bad, _UNUSABLE_STRONG_PATHS_NOTE),
+            (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
         )
         if bad
     ]
     return ModelTierRead(
         None if tier_bad else tier,
-        () if paths_bad or paths is None else tuple(paths),
+        strong.paths,
         " ".join(notes),
+        fast.paths,
     )
 
 
@@ -1106,6 +1135,7 @@ _KNOWN_KEYS = frozenset(
         "review_wall_seconds",
         "review_model_tier",
         "review_strong_paths",
+        "review_fast_paths",
         "review_lens_include",
         "review_lens_exclude",
         "review_path_include",
@@ -1272,8 +1302,8 @@ def read_repo_config(
                 "derived review wall stands",
             ),
             model_tier=ModelTierRead(
-                note=bound + "review_model_tier: and review_strong_paths: "
-                "lines, if any, were not read; the standard model tier stands",
+                note=bound + "review_model_tier:, review_strong_paths: and "
+                "review_fast_paths: lines, if any, were not read; the standard model tier stands",
             ),
         )
     if text is None:

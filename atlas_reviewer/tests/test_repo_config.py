@@ -945,3 +945,32 @@ def test_an_over_bound_file_names_the_model_tier_keys():
     assert over.tier is None
     assert "review_model_tier:" in over.note
     assert "were not read" in over.note
+
+
+def test_the_reviewed_repos_review_md_names_its_fast_paths():
+    """D1180: the low-risk list, read beside the other two tier lines."""
+    read = read_repo_config(
+        _tarball(
+            {
+                "REVIEW.md": b"review_fast_paths: docs/*, *.md\n"
+                b"review_strong_paths: auth/*\n"
+            }
+        )
+    )
+    assert read.model_tier == ModelTierRead(None, ("auth/*",), "", ("docs/*", "*.md"))
+    assert read.unsupported_notes == ()
+
+
+def test_an_unusable_fast_paths_line_is_ignored_and_lowers_nothing():
+    for raw in (
+        b"review_fast_paths:\n",
+        b"review_fast_paths: [a-z]*\n",
+        b"review_fast_paths: docs/*\nreview_fast_paths: site/*\n",
+    ):
+        read = read_repo_config(
+            _tarball({"REVIEW.md": b"review_strong_paths: auth/*\n" + raw})
+        ).model_tier
+        assert read.fast_paths == (), raw
+        assert read.strong_paths == ("auth/*",)
+        assert "review_fast_paths:" in read.note
+        assert "site" not in read.note

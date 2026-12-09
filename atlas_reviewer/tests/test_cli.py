@@ -6092,3 +6092,19 @@ def test_the_fleet_is_built_only_for_the_backend_that_forks():
 class _NoTransport:
     def stream(self, *a, **k):  # pragma: no cover - never called
         raise AssertionError("no request is made here")
+
+
+def test_a_dry_run_routes_a_wholly_low_risk_change_to_the_fast_tier(tmp_path):
+    """D1180 end to end: every changed path matches the merge-base
+    `review_fast_paths:`, so the review asks for the fast tier."""
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: strong\nreview_fast_paths: *\n", encoding="utf-8"
+    )
+    script = ("--lens-script", str(FIXTURE / "scenarios" / "approve.json"))
+    code, out, err = _agentic_on(
+        tmp_path, fixtures, *script, env={"ATLAS_MODEL_FAST": "vendor/small-1"}
+    )
+    assert code == cli.EXIT_OK, err
+    assert "the review ran on the fast model tier, vendor/small-1" in out
+    assert "review_fast_paths:" in out

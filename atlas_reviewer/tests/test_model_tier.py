@@ -159,3 +159,37 @@ def test_a_floor_with_no_model_or_on_a_tenant_endpoint_is_named_not_served():
     tenant = choose_tier(None, (), PATHS, TIERED, floor=STRONG, tenant=True)
     assert tenant.model is None
     assert "has one model" in tenant.note
+
+
+def test_a_change_wholly_inside_the_fast_paths_runs_on_the_fast_tier():
+    """D1180: every changed file must match; the repo's own tier line
+    does not hold a low-risk change on a higher tier."""
+    docs = ("docs/a.md", "README.md")
+    for repo_tier in (None, STRONG):
+        choice = choose_tier(repo_tier, (), docs, TIERED, fast_paths=("docs/*", "*.md"))
+        assert (choice.tier, choice.model) == (FAST, "vendor/small-1")
+        assert "all 2 changed file(s)" in choice.note
+        assert "review_fast_paths:" in choice.note
+        assert "docs/" not in choice.note
+
+
+def test_one_file_outside_the_fast_paths_keeps_the_repos_tier():
+    mixed = ("docs/a.md", "src/app.py")
+    assert choose_tier(None, (), mixed, TIERED, fast_paths=("docs/*",)) == TierChoice(
+        STANDARD, None, ""
+    )
+    assert choose_tier(None, (), (), TIERED, fast_paths=("*",)).tier == STANDARD
+
+
+def test_a_strong_path_and_the_floor_both_win_over_the_fast_paths():
+    docs = ("docs/auth.md",)
+    strong = choose_tier(None, ("*auth*",), docs, TIERED, fast_paths=("docs/*",))
+    assert strong.model == "vendor/large-1"
+    floored = choose_tier(
+        None, (), docs, TIERED, fast_paths=("docs/*",), floor=STANDARD
+    )
+    assert (floored.tier, floored.model) == (STANDARD, None)
+    assert "tier floor is standard" in floored.note
+    assert "review_fast_paths:" in floored.note
+    top = choose_tier(None, (), docs, TIERED, fast_paths=("docs/*",), floor=STRONG)
+    assert top.model == "vendor/large-1"

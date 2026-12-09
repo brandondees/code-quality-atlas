@@ -2139,6 +2139,7 @@ def _model_tier(
             model_flag=args.model is not None,
             tenant=args.provider == "tenant",
             floor=floor,
+            fast_paths=config.model_tier.fast_paths,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
