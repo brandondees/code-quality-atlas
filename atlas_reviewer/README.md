@@ -1995,6 +1995,8 @@ Environment variables (names only; never commit values):
 | `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
+| `ATLAS_SPRITES_RUNNING_LIMIT` | Sprites gate | The org's running-Sprite limit the gate caps the lens Sprites one process holds at once. Unset, the gate reads `running_limit` off `GET /v1/sprites`; a read it cannot trust leaves the default of 10. The setting wins over the API read |
+| `ATLAS_SPRITES_HEADROOM` | Sprites gate | Running slots one process leaves unborrowed for the reviews other processes run, subtracted from the org's running limit (default 2; the share never falls below 1) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
 | `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |
 | `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
@@ -3046,6 +3048,14 @@ D41 records the 2026-11-12 probe that did.
   default 16, the pool ceiling it serves); a pooled review passes a gate
   of that size to every lens
   run, and a lens that waits for a slot has the wait in its telemetry.
+  Below all of it sits the org's Sprite gate: a live Sprites client is
+  gated by the org it names, so a review never holds more running lens
+  Sprites than its share of the org allows, and a create the org
+  refuses with a concurrent-capacity 429 waits for a slot on the same
+  bounded schedule instead of failing its lens; a creation-rate 429
+  waits the seconds the 429's body names. A lens the queue ran past the
+  time the review can still fund is NOT RUN with the queue named, and
+  every wait is a telemetry event.
   The per-call
   input cap is the pinned model's catalog context minus the output
   reserve, and the output cap is the model's completion limit. An
