@@ -99,7 +99,10 @@ from atlas_reviewer.repo_config import (
     PostConfigRead,
     parse_post_config,
 )
-from atlas_reviewer.review_wide import operator_repo_ceiling_max
+from atlas_reviewer.review_wide import (
+    operator_repo_ceiling_max,
+    operator_review_wall_max,
+)
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service_admit import (
     COMMENT_EVENT,
@@ -2944,6 +2947,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # Validated here so a mistyped per-tenant bound stops the service
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
+        operator_review_wall_max(env)
         sources = load_funding_sources(env)
         if sources is not None:
             sources_cover(sources, configured_model(env, MODEL_ID))

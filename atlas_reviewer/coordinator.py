@@ -302,7 +302,11 @@ NONCE_BYTES = 8
 # to it, with the truncation marker (#702, D83).
 # Continuation rounds per review. Each round re-runs the lenses that still
 # have unread files; a round that does not shrink the gap ends it earlier.
-MAX_CONTINUATIONS = 4
+# The count is a backstop, not the working limit (D1163): the review's
+# dollars and wall clock are what bound the rounds, and both scale with
+# the diff. At 4 the count itself stopped a 2 MB diff's review with
+# lenses still moving (Q26's third live run started all four rounds).
+MAX_CONTINUATIONS = 12
 HALTED_REASON = (
     "not started: an earlier call in this review stopped it "
     "(BYOK, a refused key, or a failed lens)"
@@ -1025,6 +1029,7 @@ def review_lenses(
     delta: DeltaScope | None = None,
     path_ranks: PathRanks | None = None,
     operator_ceiling_max: Decimal | None = None,
+    operator_wall_max: float | Callable[[], float] | None = None,
     run_proposals: tuple[CommandProposal, ...] = (),
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
@@ -1090,6 +1095,13 @@ def review_lenses(
     to the operator's max per review, and the clamp is named through
     D68's ceiling note.
 
+    D1163: the diff's size scales the derived review-wide limits past
+    `review_wide.SIZE_BASE_BYTES`. `operator_ceiling_max` also caps the
+    size-scaled default ceiling, and `operator_wall_max` caps the
+    size-scaled wall. Given as a callable it is read again after the
+    history acquisition, the last slow step before the review clock
+    starts.
+
     D73: `evidence_digest` is the digest of the evidence snapshot this
     review gathered (the CI block's and the conversation's gathered data,
     `reassess.snapshot_digest`). It is stored with every attempt this
@@ -1139,16 +1151,31 @@ def review_lenses(
     # exactly the big repositories the raise exists for.
     read = review_md_ceiling(trees.base, unpack=unpack)
     effective, clamp_note = clamp_repo_ceiling(read.value, operator_ceiling_max)
-    derived, derivation = derive_review_wide(
-        limits,
-        len(lenses),
-        picker_spend[0],
-        picker_spend[1],
-        repo_ceiling=effective,
-        repo_ceiling_note=(
-            f"{read.note} {clamp_note}".strip() if clamp_note else read.note
-        ),
-    )
+
+    def derive() -> tuple[Limits, Derivation]:
+        return derive_review_wide(
+            limits,
+            len(lenses),
+            picker_spend[0],
+            picker_spend[1],
+            repo_ceiling=effective,
+            repo_ceiling_note=(
+                f"{read.note} {clamp_note}".strip() if clamp_note else read.note
+            ),
+            # D1163: a diff past the base size scales the derived limits,
+            # up to the operator's max per review and longest wall. A
+            # callable cap is read at each derivation: it is what is left
+            # of a cap counted from the command's start.
+            diff_bytes=len(diff.encode("utf-8")),
+            ceiling_max=operator_ceiling_max,
+            wall_max_s=(
+                operator_wall_max()
+                if callable(operator_wall_max)
+                else operator_wall_max
+            ),
+        )
+
+    derived, derivation = derive()
     refusal = _credit_refusal(model, derivation.per_lens_usd)
     if refusal:
         # The key's remaining credit cannot fund the review's smallest
@@ -1219,6 +1246,11 @@ def review_lenses(
     # silently dropped the fixture's bundle on the eval path).
     if history_source is not None:
         history = history_source(event)
+        if callable(operator_wall_max):
+            # The acquisition can take minutes and the review clock has
+            # not started: derive again so the time it took comes off
+            # what is left of the wall's cap (D1163, review round 3).
+            derived, derivation = derive()
     try:
         return _traced_review(
             event,

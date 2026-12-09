@@ -679,6 +679,25 @@ class Derivation:
     reservation_derived: bool
     clamped: bool
     ceiling_note: str = ""
+    diff_bytes: int = 0
+    size_factor: Decimal = Decimal(1)
+    """D1163: the diff's size past the base size the per-lens budgets
+    were set for, as the multiplier on the derived call budget, the
+    derived reservation, the default ceiling and the derived wall. 1 for
+    a diff at or under the base size."""
+    ceiling_scaled: bool = False
+    """True when `ceiling` is the default ceiling raised by `size_factor`
+    (capped at the operator's max per review)."""
+
+    def _size_term(self) -> str:
+        """The size multiplier as a term of a derived formula, empty for
+        a diff the derivation did not scale."""
+        if self.size_factor <= 1:
+            return ""
+        return (
+            f" x {self.size_factor} for a "
+            f"{self.diff_bytes / (1024 * 1024):.2f} MiB diff"
+        )
 
     def calls_configured(self) -> str:
         """The configured value a `max_calls` stop names: the number, and
@@ -694,7 +713,7 @@ class Derivation:
         lens = "lens" if self.planned_lenses == 1 else "lenses"
         return (
             f"{self.max_calls} ({self.per_lens_calls} per lens x "
-            f"{self.planned_lenses} planned {lens}{picker}; the "
+            f"{self.planned_lenses} planned {lens}{self._size_term()}{picker}; the "
             f"${self.ceiling:.2f} per-review dollar ceiling bounds the spend)"
         )
 
@@ -711,12 +730,14 @@ class Derivation:
     def reservation_configured(self) -> str:
         """The configured value a `reservation_usd` stop names: the effective
         reservation, with its derivation and the absolute ceiling."""
-        derived = self.per_lens_usd * self.planned_lenses + self.picker_usd
+        derived = (
+            self.per_lens_usd * self.planned_lenses * self.size_factor + self.picker_usd
+        )
         lens = "lens" if self.planned_lenses == 1 else "lenses"
         if self.reservation_derived:
             formula = (
                 f"derived ${derived:.2f} = ${self.per_lens_usd:.2f} per lens x "
-                f"{self.planned_lenses} planned {lens}"
+                f"{self.planned_lenses} planned {lens}{self._size_term()}"
                 + (
                     f" + ${self.picker_usd:.2f} the picker committed"
                     if self.picker_usd
@@ -731,6 +752,11 @@ class Derivation:
             tail = f"; the ${self.ceiling:.2f} per-review ceiling is above it"
         else:
             tail = f", which is the ${self.ceiling:.2f} per-review ceiling"
+        if self.ceiling_scaled:
+            tail += (
+                " (the default ceiling scaled by the diff's size, up to the "
+                "operator's max per review, ATLAS_REPO_CEILING_MAX_USD)"
+            )
         return f"${self.reservation_usd:.2f} ({formula}{tail})"
 
     def reservation_setting(self) -> str:

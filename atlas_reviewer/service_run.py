@@ -12,7 +12,10 @@ the model key, the Sprites token, a read-only installation token,
 variables (``agentic_config.ENV``, D68's derived limits and the $10
 per-review ceiling included). The per-tenant bound the child clamps a
 repo-raised ceiling with, ``ATLAS_REPO_CEILING_MAX_USD`` (config slice
-S9), rides along too; the daily budget is the parent's own admission
+S9), rides along too, and so does the cap on a big diff's scaled review
+wall, ``ATLAS_REVIEW_WALL_MAX_S`` (D1163), which ``child_env`` sets from
+an explicit parent deadline, less headroom, when the operator set none
+and the default cap would not fit under it; the daily budget is the parent's own admission
 bound and is not passed. The tenant-supplied model credentials (config
 slice S10) ride as three variables -- the key ``ATLAS_TENANT_MODEL_KEY``
 (the one credential variable the allowlist gains), and the settings
@@ -85,7 +88,12 @@ from atlas_reviewer.openrouter import (
 )
 from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
-from atlas_reviewer.review_wide import ENV_REPO_CEILING_MAX_USD
+from atlas_reviewer.review_wide import (
+    DEFAULT_REVIEW_WALL_MAX_S,
+    ENV_REPO_CEILING_MAX_USD,
+    ENV_REVIEW_WALL_MAX_S,
+    operator_review_wall_max,
+)
 from atlas_reviewer.runner import CLEANUP_BUDGET_S
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
@@ -143,6 +151,8 @@ _CHILD_ALLOWED = frozenset(
         # The per-tenant bound the child clamps a repo-raised ceiling with
         # (config slice S9): a setting, not a credential.
         ENV_REPO_CEILING_MAX_USD,
+        # The longest size-scaled review wall (D1163): a setting too.
+        ENV_REVIEW_WALL_MAX_S,
         # The tenant-supplied model credentials (config slice S10): the
         # key is the one credential variable the allowlist gains, the
         # way the operator key above is held; the endpoint base URL and
@@ -215,6 +225,13 @@ POSTABLE_EXITS = frozenset({0, 4, 5})
 _SPRITE_CALL_S = 30.0
 CLEANUP_WAIT_S = CLEANUP_BUDGET_S + _SPRITE_CALL_S
 _KILL_WAIT_S = 5.0
+# What the parent's deadline must leave after a size-scaled review wall
+# (D1163): at the wall the child still has to end its lenses and write
+# its draft before it exits, and a wall equal to the deadline races the
+# SIGTERM. The figure is the cleanup wait, the one measured bound this
+# module has for a child winding down; how long a draft takes after a
+# wall stop was not measured.
+WALL_CAP_HEADROOM_S = CLEANUP_WAIT_S
 _QUOTED = re.compile(r"`(\"(?:\\.|[^\"\\])*\")`")
 
 Popen = Callable[..., Any]
@@ -347,11 +364,12 @@ def service_deadline(
                 f"{SERVICE_DEADLINE_ENV} value can cover a review this "
                 "child would run; lower ATLAS_REVIEW_WALL_S"
             )
-        if not raw:
-            return MAX_SERVICE_DEADLINE_S
-        value = _deadline_value(raw)
+        value = MAX_SERVICE_DEADLINE_S if not raw else _deadline_value(raw)
         if not math.isfinite(value):
             raise ValueError(_deadline_bounds_message(raw))
+        if not raw:
+            _wall_cap_within(env, value)
+            return value
         if value < wall:
             raise ValueError(
                 f"{SERVICE_DEADLINE_ENV} must be at least the agentic "
@@ -361,6 +379,7 @@ def service_deadline(
             )
         if value > MAX_SERVICE_DEADLINE_S:
             raise ValueError(_deadline_bounds_message(raw))
+        _wall_cap_within(env, value)
         return value
     if not raw:
         return REVIEW_DEADLINE_S
@@ -371,6 +390,26 @@ def service_deadline(
     ):
         raise ValueError(_deadline_bounds_message(raw))
     return value
+
+
+def _wall_cap_within(env: Mapping[str, str], deadline: float) -> None:
+    """Refuse a configured `ATLAS_REVIEW_WALL_MAX_S` that leaves less than
+    `WALL_CAP_HEADROOM_S` under the parent's deadline (D1163): a big
+    diff's scaled wall would then reach the SIGTERM with no time to write
+    a draft, and the review would post nothing. An unset cap is not
+    checked here: its default is well under the default deadline, and
+    under an explicit lower deadline `child_env` hands the child the
+    deadline less the headroom as the cap."""
+    if not env.get(ENV_REVIEW_WALL_MAX_S):
+        return
+    cap = operator_review_wall_max(env)
+    if cap + WALL_CAP_HEADROOM_S > deadline:
+        raise ValueError(
+            f"{ENV_REVIEW_WALL_MAX_S} ({cap:.0f} s) must be at least "
+            f"{WALL_CAP_HEADROOM_S:.0f} s below the parent's deadline "
+            f"({deadline:.0f} s, {SERVICE_DEADLINE_ENV}): a review that "
+            "scales its wall to the deadline is SIGTERMed and posts no review"
+        )
 
 
 def _deadline_value(raw: str) -> float:
@@ -548,6 +587,28 @@ def review_argv(
     return argv
 
 
+def _deadline_wall_cap(env: Mapping[str, str]) -> str:
+    """The cap the child's size-scaled wall gets from the parent's own
+    deadline (D1163), or "" when none is needed. The operator set a
+    parent wall that does not leave `WALL_CAP_HEADROOM_S` above the
+    default cap and named no cap of their own: the cap is then the
+    deadline less the headroom, so a big diff cannot scale a review up to
+    the SIGTERM. The cap bounds only the size's raise, so a figure below
+    the configured wall lowers nothing. A deadline that is not a number
+    is the boot check's to refuse, not this function's."""
+    raw = env.get(SERVICE_DEADLINE_ENV, "")
+    if not raw or env.get(ENV_REVIEW_WALL_MAX_S):
+        return ""
+    try:
+        deadline = float(raw)
+    except ValueError:
+        return ""
+    cap = deadline - WALL_CAP_HEADROOM_S
+    if not math.isfinite(cap) or cap >= DEFAULT_REVIEW_WALL_MAX_S:
+        return ""
+    return f"{max(cap, 1.0):.0f}"
+
+
 def child_env(
     env: Mapping[str, str],
     *,
@@ -565,6 +626,9 @@ def child_env(
     tenant run drops that name too: the installation's review never
     sees which operator key the parent holds."""
     cleaned = {key: value for key, value in env.items() if key in _CHILD_ALLOWED}
+    capped = _deadline_wall_cap(env)
+    if capped:
+        cleaned[ENV_REVIEW_WALL_MAX_S] = capped
     # The image starts as root, so HOME can still be /root after the
     # uid drop. The child must not inherit a home it cannot write.
     if cleaned.get("HOME") == "/root":
