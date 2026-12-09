@@ -2821,7 +2821,7 @@ a `Bridge` to the caller.
   upload and `probe-runner` are checked the same way, so they now also
   refuse a non-gzip archive, a repository of over the configured member
   cap (files, directories and links), which can fit well under the
-    compressed cap, and one
+  compressed cap, and one
   with a member whose parent directory is not an earlier entry. Each is
   uploaded through the source-upload exec shape, then all are committed in
   one exec into a bare repository with a fixed identity and date. That
