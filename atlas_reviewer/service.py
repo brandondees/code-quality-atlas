@@ -2990,7 +2990,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
         operator_review_wall_max(env)
-        # D1175: a mistyped tier model stops the service at boot too, and
+        # D1172: a mistyped tier model stops the service at boot too, and
         # so does a tier model the chosen funding source could not pay
         # for.
         tiers = tier_models(env)

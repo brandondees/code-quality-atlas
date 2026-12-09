@@ -148,7 +148,7 @@ _CHILD_ALLOWED = frozenset(
         "ATLAS_SPRITES2_TOKEN",
         READ_TOKEN_ENV,
         ENV_MODEL,
-        # The fast and strong tiers' models (D1175): settings, like the
+        # The fast and strong tiers' models (D1172): settings, like the
         # standard model above. The child picks the tier.
         ENV_MODEL_FAST,
         ENV_MODEL_STRONG,

@@ -1345,7 +1345,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # prompt-cache section covers each lens's own (#695). Dry-run and
         # scripted models record none.
         live_models: list[OpenRouterLensModel | TenantLensModel] = []
-        # The live OpenRouter provider, kept so the model tier (D1175)
+        # The live OpenRouter provider, kept so the model tier (D1172)
         # can switch its model once the merge-base REVIEW.md is read.
         tier_provider: OpenRouterProvider | None = None
         if args.dry_run:
@@ -1430,7 +1430,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # configured archive limits, so a big repository's config read is
         # not refused at a default the run's cap had raised.
         config = read_repo_config(trees.base, unpack=_source_limits)
-        # D1175: the model tier, chosen once from the merge-base config
+        # D1172: the model tier, chosen once from the merge-base config
         # and the changed paths, before the picker or any lens calls the
         # model. The route's other parts are the ones the review started
         # with; only the model moves.
@@ -2117,7 +2117,7 @@ def _model_tier(
     paths: Sequence[str],
     provider: OpenRouterProvider | None,
 ) -> TierChoice:
-    """The review's model tier (D1175), applied to the live OpenRouter
+    """The review's model tier (D1172), applied to the live OpenRouter
     provider when the tier has a model of its own. Only the route's
     model moves; its providers and data policy are read as they were
     when the review started. An operator tier variable that is not a

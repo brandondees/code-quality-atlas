@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model tiers (D1175): three names for the model a review runs on.
+"""Model tiers (D1172): three names for the model a review runs on.
 
 The operator names the models. `ATLAS_MODEL` is the **standard** tier, as
 it always was; `ATLAS_MODEL_FAST` and `ATLAS_MODEL_STRONG` name a cheaper

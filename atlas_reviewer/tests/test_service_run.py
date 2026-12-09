@@ -2480,7 +2480,7 @@ def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
 
 
 def test_the_child_env_carries_the_tier_models():
-    """D1175: the child picks the tier, so it needs the operator's models."""
+    """D1172: the child picks the tier, so it needs the operator's models."""
     env = child_env(
         {
             "PATH": "/usr/bin",

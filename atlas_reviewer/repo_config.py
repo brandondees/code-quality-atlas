@@ -61,7 +61,7 @@ Today's keys:
   are read from) through `parse_post_config`, whose read this module
   shares; the merge-base reads below neither honor nor name these two.
 
-- `review_model_tier:` / `review_strong_paths:` (D1175) -- the model
+- `review_model_tier:` / `review_strong_paths:` (D1172) -- the model
   tier the repo's reviews run on, one of the three names `model_tier`
   defines, and the path patterns whose changes run on the strong tier.
   A tier name, never a model id. Read from the merge-base tree.
@@ -175,7 +175,7 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # The `REVIEW.md` lines the reviewed repo names its review's model tier
-# with (D1175): one of the three tier names, and a comma-separated list
+# with (D1172): one of the three tier names, and a comma-separated list
 # of path patterns whose changes run on the strong tier.
 MODEL_TIER_LINE = re.compile(r"^review_model_tier:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 STRONG_PATHS_LINE = re.compile(
@@ -861,7 +861,7 @@ _UNUSABLE_STRONG_PATHS_NOTE = (
 
 @dataclass(frozen=True)
 class ModelTierRead:
-    """The repo's model-tier lines (D1175): the tier its reviews run on,
+    """The repo's model-tier lines (D1172): the tier its reviews run on,
     None when it set none, and the path patterns whose changes run on
     the strong tier. `note` names a line that was present and unusable,
     without echoing its value."""
@@ -873,7 +873,7 @@ class ModelTierRead:
 
 def _model_tier(text: str) -> ModelTierRead:
     """The `review_model_tier:` and `review_strong_paths:` lines' values
-    (D1175). One line per key. Each key is read on its own: an unusable
+    (D1172). One line per key. Each key is read on its own: an unusable
     tier line does not drop a usable path list, because the path list
     only ever raises the tier."""
     tier: str | None = None

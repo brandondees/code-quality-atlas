@@ -3495,7 +3495,7 @@ def test_an_agentic_review_refuses_an_unusable_installation_default(tmp_path):
 
 
 def test_a_dry_run_names_the_model_tier_a_sensitive_path_asked_for(tmp_path):
-    """D1175 end to end: a merge-base `review_strong_paths:` pattern that
+    """D1172 end to end: a merge-base `review_strong_paths:` pattern that
     a changed path matches asks for the strong tier, and the draft says
     which model served it, or that the operator set none."""
     fixtures = _fixture_copy(tmp_path)

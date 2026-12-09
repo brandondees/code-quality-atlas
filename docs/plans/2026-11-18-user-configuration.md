@@ -127,7 +127,7 @@ repo's `review_ceiling_usd:` may also raise its own per-review ceiling —
 but the effective value is clamped to the operator's **max per review**,
 one of the two per-tenant spend bounds the owner added on 2026-11-18
 (3:39 PM CT): an operator max per review and a per-repo daily budget.
-*(Amended 2026-12-09 by D1175: a repo may name a model tier, one of
+*(Amended 2026-12-09 by D1172: a repo may name a model tier, one of
 three the operator defines, and never a model id; the providers and the
 data policy stay out of user config.)*
 Nothing in user config can change the model, providers, or data policy,

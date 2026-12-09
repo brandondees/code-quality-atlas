@@ -891,7 +891,7 @@ def test_a_funding_key_is_scrubbed_and_boot_does_not_probe(tmp_path, monkeypatch
 
 
 def test_a_tier_model_a_standard_source_cannot_serve_is_a_boot_failure(tmp_path):
-    """D1175: the service picks the funding source by the standard model
+    """D1172: the service picks the funding source by the standard model
     before the review picks its tier, so a tier model that source's
     filter refuses stops the process, and a mistyped one does too."""
     from atlas_reviewer.service import ServiceError, config_from_env

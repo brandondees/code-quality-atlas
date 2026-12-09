@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model tiers (D1175): the operator names the models, the repo names a
+"""Model tiers (D1172): the operator names the models, the repo names a
 tier, and a sensitive path raises it."""
 
 from __future__ import annotations

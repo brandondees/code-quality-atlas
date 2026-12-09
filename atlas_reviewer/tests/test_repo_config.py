@@ -892,7 +892,7 @@ def test_the_wall_key_is_not_named_unsupported_and_an_over_bound_file_names_it()
 
 
 def test_the_reviewed_repos_review_md_names_its_model_tier_and_strong_paths():
-    """D1175: a tier name and a pattern list, each on its own line."""
+    """D1172: a tier name and a pattern list, each on its own line."""
     read = read_repo_config(
         _tarball(
             {
