@@ -1709,13 +1709,26 @@ with a different judge. Both model-backed sections name the model that
 ran -- the vendor section its judge model, the verification section its
 verify model -- and both are always present, carrying a `not_run`
 reason when nothing ran, so an uncomputed number is never read as a
-zero. The verify step feeds the golden comments
+zero. The verification section also carries `cost_usd`, the dollars the
+live verify step's own budget committed (a call with no reported cost
+counts at its reservation); it is `null` when no live verify model
+exists, and it is dollars only, with no token count. The judge's spend
+is not in the report. The verify step feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
 verify reply fails closed and is named in the report.
 `--judge-script` and `--judge-model` are two judges, and
 `--verify-script` and `--verify-model` two verify models: each pair is
 mutually exclusive.
+
+The report is written once, at the end, after the review, the judge and
+the verify step. A probe that stops before then leaves no report: a
+review that writes no run file, a run file the loader refuses, a judge
+and verify plan refused over the probe ceiling, or an interrupted run.
+When the review did write its `--run-file`, that file is the artifact
+to keep: put it in a directory of runs and score it with `eval-bench`.
+A failed judge or verify model call is the exception: it does not stop
+the probe, and the report names it in that section as `not_run`.
 
 ```sh
 python -m atlas_reviewer bench-fetch --version v1 --dest /tmp/aacr-scratch

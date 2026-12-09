@@ -388,6 +388,9 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     verification = payload["verification"]
     assert verification["verify_call_applied"] is True
     assert verification["model"] == "scripted-verify"
+    # The scripted verify model has no budget: its spend is reported as
+    # unmeasured, not as a zero.
+    assert verification["cost_usd"] is None
     assert verification["outcomes"]["kept_correct"] == 2
     assert verification["outcomes"]["dropped_incorrect"] == 1
     assert verification["filter_precision"] == 1.0
@@ -486,6 +489,8 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
     payload = json.loads((tmp_path / "probe" / "report.json").read_text())
     assert "no verify model" in payload["verification"]["not_run"]
     assert payload["verification"]["model"] is None
+    # No verify model ran, so no spend was measured: None, not a zero.
+    assert payload["verification"]["cost_usd"] is None
     # Both model-backed sections are always present: an uncomputed
     # number is named, never read as a zero.
     vendor = payload["benchmarks"][0]["vendor_metric"]
@@ -1699,6 +1704,11 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
         judge.budget.committed_usd() + verify.budget.committed_usd()
         <= cli.DEFAULT_PROBE_CEILING_USD
     )
+    # The verify section carries the verify step's own spend: the cost
+    # the merge call's reply reported, as the step's budget settled it.
+    # Fails on revert, where the section carries no cost_usd at all.
+    assert verify.budget.committed_usd() == Decimal("0.0123")
+    assert report["verification"]["cost_usd"] == 0.0123
 
 
 def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
@@ -2001,6 +2011,9 @@ def test_a_judges_spend_past_its_plan_degrades_the_verify_step(tmp_path, monkeyp
     assert "probe ceiling cannot cover the verify step" in verification["not_run"]
     assert "--probe-ceiling-usd" in verification["not_run"]
     assert verification["model"] is None
+    # The live verify provider exists and its budget committed nothing:
+    # a measured zero, not the unmeasured None of a scripted step.
+    assert verification["cost_usd"] == 0.0
     # The judge's benchmarks are in the report: the vendor section names
     # the live judge that ran them.
     (bench,) = report["benchmarks"]
@@ -2105,6 +2118,11 @@ def test_a_verify_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     # ceiling is unchanged.
     verify = next(provider for provider in built if provider.model_id == MODEL_ID)
     assert verify.budget.calls[0].held is True
+    # The failed step's spend is still reported: the held reservation,
+    # which the budget counts as committed. Fails on revert, where the
+    # not_run section carries no cost_usd.
+    assert verify.budget.committed_usd() > 0
+    assert verification["cost_usd"] == float(verify.budget.committed_usd())
     judge = next(provider for provider in built if provider.model_id == judge_id)
     assert (
         judge.budget.committed_usd() + verify.budget.committed_usd()
@@ -2274,3 +2292,78 @@ def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     assert report["benchmarks"][0]["results"][0]["own_score"]["hits_on_correct"] == 5
     # The verify step still ran its merge call.
     assert len(fake.chat_requests()) == 2
+
+
+def test_the_verify_step_reads_sources_under_the_front_parsed_limits(
+    tmp_path, monkeypatch
+):
+    """The verify step unpacks the head tree under the source limits the
+    probe's front pass parsed and handed it -- the same object the
+    grounding check used -- not a second parse of the environment. The
+    env here parses to the default caps while the passed limits are a
+    distinct object, so the two are told apart by identity. Fails on
+    revert, where the step called `source_limits(run.env)` itself:
+    `read_sources` receives the env's default caps, not the passed
+    object."""
+    import dataclasses
+
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+
+    _rows, fixture = _live_probe_fixture(tmp_path)
+    pr_rows = [aacr.parse_row(row, "v1.json", index) for index, row in enumerate(_ROWS)]
+    passed = dataclasses.replace(
+        DEFAULT_UNPACK, max_archive_bytes=DEFAULT_UNPACK.max_archive_bytes - 1
+    )
+    seen = []
+    original = cli.read_sources
+
+    def recording(archive, diff, paths, limits):
+        seen.append(limits)
+        return original(archive, diff, paths, limits)
+
+    monkeypatch.setattr(cli, "read_sources", recording)
+    run = cli._Run({}, io.StringIO(), io.StringIO(), cli._Credentials({}))
+    section = cli._probe_verification(
+        argparse.Namespace(allow_live_inference=False),
+        run,
+        pr_rows,
+        fixture,
+        {},
+        None,
+        passed,
+    )
+    assert section["verify_call_applied"] is True
+    assert len(seen) == 1
+    assert seen[0] is passed
+
+
+def test_a_malformed_route_setting_refuses_the_probe_provider_as_usage():
+    """A route the environment's settings cannot build -- here a provider
+    allowlist with an empty slug -- refuses the probe's provider as a
+    usage error naming the route, before the provider's preflight sends
+    anything: the operator's input is at fault, as with every other
+    front-pass refusal. Fails on revert, where `model_route`'s refusal
+    escaped `_bench_provider` unwrapped: it is a boundary error, not
+    `UsageError`, and the probe exits 3 instead of 2."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import OpenRouterFake
+
+    fake = OpenRouterFake()
+
+    def factory(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    run = cli._Run(
+        {"ATLAS_OPENROUTER_API_KEY": "sk-test", "ATLAS_PROVIDERS": "a,,b"},
+        io.StringIO(),
+        io.StringIO(),
+        cli._Credentials({}),
+    )
+    with pytest.raises(cli.UsageError, match="route is unusable.*empty slug"):
+        cli._bench_provider(
+            run,
+            "fixture/judge-model",
+            argparse.Namespace(key_ceiling_usd=None),
+            factory,
+        )
+    assert fake.requests == []
