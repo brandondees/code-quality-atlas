@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from atlas_reviewer.ports import BoundaryError, RateLimitedError
+from atlas_reviewer.ports import BoundaryError, RateLimitedError, RefusedError
 from atlas_reviewer.sprites_api import SpritesClient
 
 from .helpers import Recorder, ok
@@ -68,6 +68,47 @@ def test_an_unreadable_429_body_carries_no_code_and_no_seconds():
     assert caught.value.retry_after is None
 
 
+@pytest.mark.parametrize("body", [[], None, "x", 5, True])
+def test_a_429_body_that_is_not_an_object_carries_neither_field(body):
+    transport = Recorder(ok(body=json.dumps(body).encode(), status=429))
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code is None
+    assert caught.value.retry_after is None
+
+
+@pytest.mark.parametrize("seconds", [True, False, -1, "soon", None])
+def test_a_retry_after_seconds_that_is_not_a_finite_wait_is_not_carried(seconds):
+    transport = Recorder(
+        ok({"error": _RATE, "retry_after_seconds": seconds}, status=429)
+    )
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code == _RATE
+    assert caught.value.retry_after is None
+
+
+def test_a_429s_infinity_and_nan_seconds_are_not_a_wait():
+    # `json.loads` accepts the non-standard Infinity/NaN literals; no
+    # wait can honor either, so neither is carried.
+    for literal in (b"Infinity", b"-Infinity", b"NaN"):
+        transport = Recorder(
+            ok(body=b'{"error": "' + _RATE.encode() + b'", "retry_after_seconds": '
+               + literal + b"}", status=429)
+        )  # fmt: skip
+        with pytest.raises(RateLimitedError) as caught:
+            SpritesClient(transport, "t").create("cqa-rev-x")
+        assert caught.value.retry_after is None, literal
+
+
+@pytest.mark.parametrize("code", [5, "", None, True])
+def test_an_error_code_that_is_not_a_string_is_not_carried(code):
+    transport = Recorder(ok({"error": code}, status=429))
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code is None
+
+
 def test_a_429_body_with_an_unreadable_seconds_is_carried_as_none():
     transport = Recorder(
         ok({"error": _RATE, "retry_after_seconds": "soon"}, status=429)
@@ -96,9 +137,15 @@ def test_an_unreadable_org_limits_body_is_a_boundary_error():
         SpritesClient(transport, "t").org_limits()
 
 
+def test_an_org_limits_body_that_is_not_an_object_is_a_boundary_error():
+    transport = Recorder(ok(body=b"[]"))
+    with pytest.raises(BoundaryError):
+        SpritesClient(transport, "t").org_limits()
+
+
 def test_an_org_limits_read_refused_is_its_own_refusal():
     transport = Recorder(ok(status=403))
-    with pytest.raises(BoundaryError):
+    with pytest.raises(RefusedError):
         SpritesClient(transport, "t").org_limits()
 
 

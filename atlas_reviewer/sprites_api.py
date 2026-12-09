@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -224,10 +225,16 @@ def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
     `limit`) is the org's running Sprites being full, and
     `sprite_creation_rate_limited` (with `limit`, `window_seconds` and
     `retry_after_seconds`) is the creation rate. An unreadable body --
-    none, a truncated one, a plain-text error -- is `(None, None)`, and
-    the caller's status-based read stays in charge; a `code` that is not
-    one of the two documented codes is still carried, so a caller can
-    see what the server actually said."""
+    none, a truncated one, a plain-text error, JSON that is not an
+    object -- is `(None, None)`, and the caller's status-based read
+    stays in charge; a `code` that is not one of the two documented
+    codes is still carried, so a caller can see what the server
+    actually said. A `retry_after_seconds` must be a finite,
+    non-negative number to be a wait: `Infinity` and `NaN` -- which
+    `json.loads` accepts and no wait can honor -- are unreadable, None,
+    and the schedule stands in. A finite value, however large, is
+    passed through as the server named it; what bounds the wait it
+    becomes is the caller's own cap, not this read."""
     try:
         data = json.loads(resp.body)
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
@@ -241,6 +248,7 @@ def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
         seconds
         if isinstance(seconds, (int, float))
         and not isinstance(seconds, bool)
+        and math.isfinite(seconds)
         and seconds >= 0
         else None
     )
