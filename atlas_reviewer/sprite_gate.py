@@ -19,10 +19,11 @@ lifecycle and schedules are untouched:
   A lens worker acquires its slot before it provisions and holds it to
   the attempt's end, so both in-flight creates and running lens Sprites
   stay under the cap, and lenses beyond it queue in arrival order
-  instead of all hammering create. The cap is the org's `running_limit`
-  read off `GET /v1/sprites` when the client can read it, else the
-  `ATLAS_SPRITES_RUNNING_LIMIT` setting, else the plan's default -- and
-  a headroom (`ATLAS_SPRITES_HEADROOM`) is left for the reviews another
+  instead of all hammering create. The cap is the
+  `ATLAS_SPRITES_RUNNING_LIMIT` setting when one is set, else the org's
+  `running_limit` read off `GET /v1/sprites` when the client can read
+  it, else the plan's default -- and a headroom
+  (`ATLAS_SPRITES_HEADROOM`) is left for the reviews another
   process runs, because two processes share no memory: the limiter is
   shared across every review in one process, keyed by the org identity
   the live client carries, and across processes the honest sharing is
@@ -32,11 +33,14 @@ lifecycle and schedules are untouched:
   is a rate refusal the server can lift, never a verdict on the
   request, so the create retries on the create backoff's schedule --
   bounded waits, jitter, the server's own wait honored when it names
-  one -- until the org frees a slot or the review's remaining time can
-  no longer fund the lens's own work. The body's `error` code says
-  which scarcity the wait is against -- `concurrent_sprite_limit_exceeded`
-  is the org's running Sprites full, `sprite_creation_rate_limited`
-  names `retry_after_seconds`, and that is the wait -- and the code is
+  one worth pacing by, at or above the schedule's base; a smaller named
+  wait, a 0 included, paces nothing, and the schedule's own jittered
+  wait stands in -- until the org frees a slot or the review's remaining
+  time can no longer fund the lens's own work. The body's `error` code
+  says which scarcity the wait is against --
+  `concurrent_sprite_limit_exceeded` is the org's running Sprites full,
+  `sprite_creation_rate_limited` names `retry_after_seconds`, which is
+  the wait when it names one worth pacing by -- and the code is
   recorded on every wait event; an unclassified 429 waits on the same
   schedule with its code recorded as unknown. When the wait runs out,
   the lens counts as not run with its honest reason; a body whose own
@@ -47,9 +51,10 @@ limits; the headroom is what keeps a second process's reviews possible;
 the 429 wait is what keeps any review -- here or in another process --
 from failing lenses over a busy org that is about to free a slot.
 
-The fork-per-lens flow gates through the same seam: a fork flow's
-client carries its own org identity, so it shares its own org's limiter
-and waits its own 429s out, whatever the main flow's process is doing.
+The fork-per-lens flow is the seam's next consumer, not a wired one:
+when that flow's client carries its own org identity, it will share its
+own org's limiter and wait its own 429s out through this same gate,
+whatever the main flow's process is doing; nothing wires it yet.
 """
 
 from __future__ import annotations
@@ -67,7 +72,11 @@ from atlas_reviewer.ports import (
     RateLimitedError,
     SpritesApi,
 )
-from atlas_reviewer.runner import CREATE_BACKOFF, CreateRefusedError
+from atlas_reviewer.runner import (
+    _QUEUED_NOTE_S,
+    CREATE_BACKOFF,
+    CreateRefusedError,
+)
 from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
 
 # The two 429 codes the Sprites create-a-sprite document defines. The
@@ -84,9 +93,6 @@ DEFAULT_HEADROOM = 2
 # safety net for a waiter whose notify raced the queue's front, bounded
 # so a wait never overshoots its caller's remaining time by much.
 SLOT_POLL_S = 0.2
-# Below this a wait is not worth an event; the same threshold the
-# runner's own create-slot wait records at.
-_QUEUED_NOTE_S = 0.1
 
 
 def _sleep(seconds: float) -> None:
@@ -354,14 +360,18 @@ class ReviewGate:
         rate refusal the server can lift, never a verdict on the
         request, so the create retries on the create backoff's schedule
         -- bounded waits with jitter, the server's own wait honored when
-        it names one -- until the org frees a slot or the review's
-        remaining time can no longer fund the lens's own work; a body
-        whose `error` is `sprite_creation_rate_limited` names
-        `retry_after_seconds`, and that is the wait. An unclassified 429
-        waits the same schedule, its code recorded as unknown. A body
-        whose own `retryable` is false is final without a wait. When the
-        wait runs out the lens counts as not run with its honest reason,
-        and the refusal keeps the runner's own cleanup rules."""
+        it names one worth pacing by, at or above the schedule's base; a
+        smaller named wait, a 0 included, paces nothing and the
+        schedule's own jittered wait stands in -- until the org frees a
+        slot or the review's remaining time can no longer fund the
+        lens's own work; a body whose `error` is
+        `sprite_creation_rate_limited` names `retry_after_seconds`,
+        which is the wait when it names one worth pacing by. An
+        unclassified 429 waits the same schedule, its code recorded as
+        unknown. A body whose own `retryable` is false is final without
+        a wait. When the wait runs out the lens counts as not run with
+        its honest reason, and the refusal keeps the runner's own
+        cleanup rules."""
         attempt = 0
         while True:
             try:

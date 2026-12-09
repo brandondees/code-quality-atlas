@@ -261,6 +261,10 @@ from atlas_reviewer.runner import (
     lens_runner_name,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
+from atlas_reviewer.sprite_gate import (
+    SpriteQueueExhausted,
+    review_gate,
+)
 from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
     MergeResult,
@@ -307,6 +311,23 @@ SANDBOX_REFUSED_REASON = "not started: the sandbox could not be created"
 refusal's own text -- exception message and Sprites API URL -- is debug
 detail, kept on the trace and the telemetry; the draft and the post
 render this."""
+SPRITE_QUEUE_REASON = (
+    "not started: no Sprite slot freed before the review's deadline "
+    "reserved for the lens's own work"
+)
+"""The fixed reason a lens whose create waited out the org's capacity
+429s and ran out of queue time renders: the wait's own record -- the
+codes, the attempts, the seconds -- is on the trace and the telemetry,
+and the draft and the post render this."""
+SPRITE_QUEUE_REPROVISION_REASON = (
+    "not run: its re-provision found no Sprite slot before the review's "
+    "deadline reserved for the lens's own work"
+)
+"""The fixed reason a lens whose first runner already ran and failed,
+whose re-provision's create then waited out the org's capacity 429s and
+ran out of queue time, renders: "not started" would be false for a lens
+whose first runner ran, so this reason says the re-provision, and the
+note naming that runner is what the draft keeps beside it."""
 NO_ATTEMPT_REASON = "no attempt was recorded"
 """The fixed reason a lens whose runner left no attempt renders (issue
 #926): the runner's own note -- its error text -- stays on the Runner
@@ -1390,19 +1411,28 @@ def _start_background_sweep(
             # after `complete`: the event is already set.
             shared_sweep.finish_background()
 
-    _start_sweep_thread(run, shared_sweep, telemetry)
+    _start_sweep_thread(run, shared_sweep, telemetry, spend)
 
 
 def _start_sweep_thread(
     run: Callable[[], None],
     shared_sweep: SharedSweep,
     telemetry: Telemetry | None,
+    spend: Spend,
 ) -> None:
     """The background sweep's thread launch: a daemon thread running the
-    sweep under the review's own span context, and a start that raised --
-    thread exhaustion, an interpreter already shutting down -- releasing
-    the waiters itself, because a sweep nobody will run must not park
-    them; the outcome is named in the telemetry."""
+    sweep under the review's own span context, a halt that landed between
+    the review's own off-decision and this launch -- a concurrent lens's
+    refusal can land that fast -- starting no sweep at all, because a
+    stopped review provisions no Sprite for its optional pre-pass, and a
+    start that raised -- thread exhaustion, an interpreter already
+    shutting down -- releasing the waiters itself, because a sweep nobody
+    will run must not park them; the outcome is named in the telemetry."""
+    if spend.halted:
+        shared_sweep.finish_background()
+        if telemetry is not None:
+            telemetry.record("mutant sweep", "background skipped", {"why": "halted"})
+        return
     context = copy_context()
     thread = threading.Thread(
         target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
@@ -1507,6 +1537,21 @@ def _review_lenses(
         names = planned
 
     gate = threading.BoundedSemaphore(resolved.create_concurrency)
+    # The org's Sprite gate, when the api is a live Sprites client: the
+    # lens workers queue for its slots in fair order, and every create
+    # this review sends waits the org's capacity 429s out under the
+    # review's own deadline instead of failing lenses over a busy org.
+    # A client that names no org -- a fake, the local runner -- is gated
+    # by nothing, and keeps the behavior it tests.
+    org_gate = review_gate(
+        sprites,
+        clock=clock,
+        deadline=deadline,
+        reserve_s=resolved.lens_wall_s,
+        telemetry=telemetry,
+    )
+    if org_gate is not None:
+        sprites = org_gate
     runner_setup = setup
     # The controller's pre-passes run once per review, not once per lens:
     # the first lens to reach each runs it on its own runner and the
@@ -1552,26 +1597,22 @@ def _review_lenses(
             return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
         if clock.monotonic() >= deadline:
             return _not_run(trace, lens, index, assigned, LATE_REASON, spend)
+        slot = org_gate.acquire_slot(lens) if org_gate is not None else None
+        if org_gate is not None and slot is None:
+            return _queued_out_lens_run(trace, lens, index, assigned, spend, telemetry)
         try:
-            return _run_lens(lens, assigned, index, resume)
-        except CreateRefusedError as exc:
-            # A capacity refusal on one lens's runner is that lens's
-            # problem (#690): the review keeps every other lens's result,
-            # and this one is NOT RUN with why, so the draft cannot approve.
-            # A refusal of the re-provision's own create carries the
-            # re-provision note, so the draft still names it. The refusal's
-            # own text is debug detail (issue #926): the fixed reason is
-            # what the draft and the post render, and the trace and the
-            # telemetry keep the refusal itself.
-            return _not_run(
-                trace, lens, index, assigned, SANDBOX_REFUSED_REASON, spend,
-                reprovision_note=getattr(exc, "reprovision_note", ""),
-                telemetry=telemetry,
-                recorded=str(exc),
-            )  # fmt: skip
-        except BaseException:
-            spend.halt()
-            raise
+            return _granted_lens_run(
+                trace,
+                lens,
+                index,
+                assigned,
+                spend,
+                telemetry,
+                lambda: _run_lens(lens, assigned, index, resume),
+            )
+        finally:
+            if slot is not None:
+                slot.release()
 
     def _run_lens(
         lens: str,
@@ -1976,6 +2017,105 @@ class _ReprovisionedRefusal(CreateRefusedError):
         self.reprovision_note = reprovision_note
 
 
+class SpriteReprovisionQueueExhausted(SpriteQueueExhausted):
+    """The slot queue ran out on the re-provision's own create: the
+    lens's first runner already ran and failed, so the lens did not go
+    unstarted, and the note naming that runner is what the draft keeps
+    beside the queue's own reason."""
+
+    def __init__(self, message: str, reprovision_note: str = "") -> None:
+        super().__init__(message)
+        self.reprovision_note = reprovision_note
+
+
+def _queue_reason(exc: CreateRefusedError) -> str:
+    """The queue exhaustion's fixed reason: a queue that ran out before
+    the lens's first create says not started; one that ran out on the
+    re-provision's own create says the re-provision, because that lens's
+    first runner already ran."""
+    if isinstance(exc, SpriteReprovisionQueueExhausted):
+        return SPRITE_QUEUE_REPROVISION_REASON
+    return SPRITE_QUEUE_REASON
+
+
+def _queued_out_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    spend: Spend,
+    telemetry: Telemetry | None,
+) -> _LensRun:
+    """The queue ran past the reserve: no slot, no attempt. Running on
+    would put this lens's Sprite outside the cap the queue exists to
+    keep, inside the wall the reserve protects -- the exhaustion is
+    already in the telemetry, and the queue's own reason is what the
+    draft renders."""
+    return _not_run(
+        trace, lens, index, assigned, SPRITE_QUEUE_REASON, spend,
+        telemetry=telemetry,
+    )  # fmt: skip
+
+
+def _granted_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    spend: Spend,
+    telemetry: Telemetry | None,
+    run: Callable[[], _LensRun],
+) -> _LensRun:
+    """One granted lens's attempt. A halt that landed while the lens
+    queued for its org slot is observed here, at the grant -- the review
+    that stopped provisions no Sprite -- and a create refusal is that
+    lens's NOT RUN, mapped by `_refused_lens_run`; any other failure
+    halts the spend and propagates."""
+    if spend.halted:
+        return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
+    try:
+        return run()
+    except CreateRefusedError as exc:
+        return _refused_lens_run(trace, lens, index, assigned, exc, spend, telemetry)
+    except BaseException:
+        spend.halt()
+        raise
+
+
+def _refused_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    exc: CreateRefusedError,
+    spend: Spend,
+    telemetry: Telemetry | None,
+) -> _LensRun:
+    """A create refused on one lens's runner is that lens's problem
+    (#690): the review keeps every other lens's result, and this one is
+    NOT RUN with why, so the draft cannot approve. A refusal of the
+    re-provision's own create carries the re-provision note, so the
+    draft still names it. A queue that ran past the reserve is its own
+    reason: the org never gave this lens a slot in time, and the reason
+    says that, not the sandbox -- and a queue that ran out on the
+    re-provision's own create says the lens's first runner, because that
+    lens did start. The refusal's own text is debug detail (issue #926):
+    the fixed reason is what the draft and the post render, and the
+    trace and the telemetry keep the refusal itself."""
+    if isinstance(exc, SpriteQueueExhausted):
+        return _not_run(
+            trace, lens, index, assigned, _queue_reason(exc), spend,
+            reprovision_note=getattr(exc, "reprovision_note", ""),
+            telemetry=telemetry, recorded=str(exc),
+        )  # fmt: skip
+    return _not_run(
+        trace, lens, index, assigned, SANDBOX_REFUSED_REASON, spend,
+        reprovision_note=getattr(exc, "reprovision_note", ""),
+        telemetry=telemetry,
+        recorded=str(exc),
+    )  # fmt: skip
+
+
 @dataclass
 class _LensRun:
     result: LensResult
@@ -2352,6 +2492,7 @@ def _review_one(
         scrub=scrub,
         telemetry=telemetry,
         lens=lens,
+        spend=spend,
     )
     result = replace(
         _result(key, ledger.attempts(key), resolved, index),
@@ -2413,11 +2554,14 @@ def _provisioned_report(
     scrub: Callable[[str], str],
     telemetry: Telemetry | None,
     lens: str,
+    spend: Spend | None,
 ) -> tuple[RunnerReport, str, tuple[RunnerReport, ...]]:
     """One provisioning of the lens's runner, with the one re-provision
     behind it: a runner that failed -- or whose create was refused --
     before the lens's first model call is provisioned once more on a
-    fresh Sprite, bounded by what the review's wall has left. Returns the
+    fresh Sprite, bounded by what the review's wall has left -- and not
+    spent at all when the review has halted in the meantime, because a
+    stopped review provisions no Sprite. Returns the
     standing report, the re-provision note (empty when there was none),
     and the earlier runners' reports -- every runner's report is kept, so
     an unverified delete of the first reaches the draft. A refusal the
@@ -2427,11 +2571,24 @@ def _provisioned_report(
     earlier: tuple[RunnerReport, ...] = ()
     try:
         first = provision()
-    except CreateRefusedError:
+    except CreateRefusedError as exc:
+        # A queue that ran past the reserve is not a refused create: the
+        # org had no slot to give and the wall no longer funds an
+        # attempt, so a re-provision can only repeat the wait against a
+        # smaller reserve -- the lens's NOT RUN handling owns it.
+        if isinstance(exc, SpriteQueueExhausted):
+            raise
         # A refused create can land after the wall -- the create loop's
         # give-up carries no trailing deadline check -- and with no time
         # left there is nothing to re-provision across.
-        if clock.monotonic() >= deadline or len(turns):
+        if (
+            clock.monotonic() >= deadline
+            or len(turns)
+            or (spend is not None and spend.halted)
+        ):
+            # A halt that landed before the re-provision is the same
+            # answer as a spent wall: the refusal propagates, and the
+            # stopped review creates no fresh Sprite.
             raise
         if telemetry is not None:
             telemetry.record(
@@ -2447,10 +2604,21 @@ def _provisioned_report(
         try:
             return provision(), note, earlier
         except CreateRefusedError as later:
+            if isinstance(later, SpriteQueueExhausted):
+                # The queue ran out on the re-provision's own create: the
+                # note naming the refused first create is what the draft
+                # keeps beside the queue's reason.
+                raise SpriteReprovisionQueueExhausted(str(later), note) from later
             raise _ReprovisionedRefusal(str(later), note) from later
     first_failure = _re_provision_note(first, len(turns), deadline, clock, scrub)
     if first_failure is None:
         return first, note, earlier
+    if spend is not None and spend.halted:
+        # The review stopped while this lens's first runner ran: the
+        # re-provision would create a Sprite the halted review will
+        # never use, so the failed first report stands and the note
+        # names the halt instead of a fresh Sprite.
+        return first, "the review halted before its re-provision", (first,)
     if telemetry is not None:
         telemetry.record(
             "runner", "re-provisioned", {"lens": lens, "why": first_failure}
@@ -2463,6 +2631,12 @@ def _provisioned_report(
     try:
         return provision(), note, (first,)
     except CreateRefusedError as exc:
+        if isinstance(exc, SpriteQueueExhausted):
+            # The queue ran out on the re-provision's own create: the
+            # lens's first runner already ran and failed, so "not
+            # started" would be false -- the re-provision's own reason
+            # says that, and the note naming the first runner is kept.
+            raise SpriteReprovisionQueueExhausted(str(exc), note) from exc
         raise _ReprovisionedRefusal(str(exc), note) from exc
 
 
