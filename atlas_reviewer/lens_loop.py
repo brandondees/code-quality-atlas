@@ -4419,8 +4419,11 @@ def _held_with(
     causes and detail folded on. The reply it came from is attested, so
     its verified findings are the attempt's evidence whatever the turns
     after it did; the tools, turns, unread list and nudges are the
-    attempt's current ones."""
+    attempt's current ones. The resume offsets stay the held reply's own
+    (D1130): a page read after it was reported on by no accepted reply,
+    so the lens's next entry reads it again."""
     causes = frozenset(held.causes) | frozenset(extra_causes)
+    unread = p.unread()
     both = (
         f"{held.detail}; {detail}" if held.detail and detail else (detail or held.detail)
     )  # fmt: skip
@@ -4429,8 +4432,8 @@ def _held_with(
         causes=causes,
         tools=tuple(p.tools),
         turns=p.turns,
-        unread=p.unread(),
-        resume=p.resume(),
+        unread=unread,
+        resume=tuple(pair for pair in held.resume if pair[0] in unread),
         detail=both,
         nudges=tuple(p.nudges),
     )

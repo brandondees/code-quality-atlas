@@ -5742,3 +5742,22 @@ def test_a_resumed_chain_is_not_moved_by_reading_the_first_page_again():
     pages.note(first, CHANGED)
     assert pages.resume(CHANGED) == (("calc.py", 160),)
     assert "calc.py" in pages.unread(CHANGED)
+
+
+def test_a_held_reply_keeps_its_own_offsets_when_the_follow_up_read_further():
+    """The held reply reported on the pages read before it. A follow-up
+    turn that read further and was not accepted moves the chain in the
+    progress, not in what the lens hands on; a file the follow-up
+    finished drops out with the unread list."""
+    from atlas_reviewer.lens_loop import _held_with
+
+    held = AttemptOutcome(
+        Attestation.ATTESTED,
+        unread=("calc.py", "config/keys.py"),
+        resume=(("calc.py", 80), ("config/keys.py", 80)),
+    )
+    p = _Progress(changed=CHANGED)
+    p.pages.need.update({"calc.py": 160, "config/keys.py": None})
+    kept = _held_with(held, p)
+    assert kept.unread == ("calc.py",)
+    assert kept.resume == (("calc.py", 80),)
