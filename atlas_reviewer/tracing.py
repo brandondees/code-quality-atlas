@@ -61,6 +61,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import Status, StatusCode, Tracer
 
+from atlas_reviewer.attestation import Cause
 from atlas_reviewer.bridge import Bridge, BridgeResult
 from atlas_reviewer.bridge import Status as ToolStatus
 from atlas_reviewer.call_facts import (
@@ -103,11 +104,11 @@ _AMBIENT_HEADERS = (
 )
 _LIMITS = frozenset(
     {
-        "the per-lens turn cap was reached",
-        "the review's model-call cap was reached",
-        "the review's dollar reservation was reached",
-        "the per-lens wall clock ran out",
-        "the review wall clock ran out",
+        Cause.TURN_CAP.value,
+        Cause.CALL_CAP.value,
+        Cause.BUDGET.value,
+        Cause.LENS_CLOCK.value,
+        Cause.REVIEW_CLOCK.value,
     }
 )
 
@@ -1035,6 +1036,10 @@ def shutdown_shared() -> None:
     """Flush the process-wide exporter. The wait is ``_FLUSH_MS``.
 
     A review that still holds the provider is flushed and left running.
+    So is each provider an endpoint change retired while a review held
+    it: that review may still write to it, so it is flushed too, stays
+    retired, and is shut down by ``release_shared``. Each flush waits up
+    to ``_FLUSH_MS``, one after another.
     A real shutdown clears the provider so the next caller builds a new
     one. ``TracerProvider(shutdown_on_exit=False)`` does not do this, so
     a process that exits inside the batch delay would drop the review span.
@@ -1045,6 +1050,7 @@ def shutdown_shared() -> None:
             current: ReviewTrace | None = _SHARED
             dying = None
             retired: list[ReviewTrace] = []
+            held = list(_RETIRED)
         else:
             current = None
             dying = _SHARED
@@ -1052,9 +1058,11 @@ def shutdown_shared() -> None:
             _SHARED_ENDPOINT = None
             retired = list(_RETIRED)
             _RETIRED.clear()
+            held = []
     if current is not None:
         current.flush()
-        return
+    for old in held:
+        old.flush()
     if dying is not None:
         dying.shutdown()
     for old in retired:

@@ -3512,6 +3512,9 @@ D41 records the 2026-11-12 probe that did.
     touched, which only a lens that ran this round can have read, so an
     uncovered one is unreviewed and the review cannot approve (round-1
     review of #760, Major A).
+    A non-empty `context_omissions` list also makes coverage incomplete
+    (the gap `coordinator._lens_gap` names "partial context"), so the
+    review cannot approve.
     Otherwise a REVIEW INCOMPLETE
     warning follows, and the
     review never approves. A failed runner's note is quoted in the draft.

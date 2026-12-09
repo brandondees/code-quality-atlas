@@ -50,6 +50,28 @@ def test_a_round_is_stored_0600_and_a_torn_line_is_counted(tmp_path):
     assert loaded.unreadable == ()
 
 
+def test_an_append_after_a_torn_tail_starts_on_its_own_line(tmp_path):
+    """A fragment with no trailing newline does not swallow the next record.
+
+    An `append` that wrote straight after the fragment would put both on
+    one line that does not parse, and `read` would return the first
+    record only.
+    """
+    path = tmp_path / "rounds.jsonl"
+    log = RoundLog(path)
+    first, second = record(), record(head_sha="b" * 40)
+    log.append(first)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"repo": "example-org/exa')
+    log.append(second)
+    loaded = log.read()
+    assert loaded.records == (first, second)
+    assert loaded.unattributed == 1
+    assert loaded.unreadable == ()
+    log.append(first)
+    assert path.read_text(encoding="utf-8").count("\n") == 4
+
+
 def test_a_record_over_the_cap_keeps_no_finding_prefix(tmp_path):
     huge = "y" * (RECORD_CHARS + 50)
     stored = fit_record(record(findings=(huge,)))
