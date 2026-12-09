@@ -285,13 +285,11 @@ def test_every_decision_entry_appends_to_its_frozen_body() -> None:
             )
         pytest.skip("no base branch text is readable here")
     failures = _failures(base, _read())
-    message = (
-        "the append-only rule is violated:\n" + "\n".join(failures)
-        if failures
-        else ""
-    )  # fmt: skip
-    if failures and not _under_ci():
-        message += f"\n({_FETCH_HINT}.)"
+    message = ""
+    if failures:
+        message = "the append-only rule is violated:\n" + "\n".join(failures)
+        if not _under_ci():
+            message += f"\n({_FETCH_HINT}.)"
     assert not failures, message
 
 
@@ -421,10 +419,13 @@ def test_every_decision_fragment_appends_and_carries_its_own_id() -> None:
     the base has survives as a byte-identical prefix, and every fragment in
     the working tree -- base's or new -- names exactly its own id (the
     file-name rule, the one-entry rule, no id twice, no id colliding with
-    a legacy entry). Without a readable base outside CI the prefix half
-    skips, the id half still runs; under CI a missing base fails, same as
-    the legacy guard."""
+    a legacy entry). Without a readable base outside CI the id half still
+    runs against an empty base and its failures still fail the test; when
+    it passes, the test then reports a skip that names the prefix half as
+    not run, instead of a pass. Under CI a missing base fails, same as the
+    legacy guard."""
     base = _base_fragment_texts()
+    base_missing = base is None
     if base is None:
         if _under_ci():
             pytest.fail(
@@ -433,14 +434,17 @@ def test_every_decision_fragment_appends_and_carries_its_own_id() -> None:
             )
         base = {}
     failures = _fragment_failures(base, _current_fragments())
-    message = (
-        "the decision-fragment guard is violated:\n" + "\n".join(failures)
-        if failures
-        else ""
-    )  # fmt: skip
-    if failures and not _under_ci():
-        message += f"\n({_FETCH_HINT}.)"
+    message = ""
+    if failures:
+        message = "the decision-fragment guard is violated:\n" + "\n".join(failures)
+        if not _under_ci():
+            message += f"\n({_FETCH_HINT}.)"
     assert not failures, message
+    if base_missing:
+        pytest.skip(
+            "no base branch text is readable here: the fragment prefix half "
+            "did not run (the id half passed)"
+        )
 
 
 def test_the_fragment_guard_accepts_a_new_fragment_and_an_appended_update() -> None:
@@ -588,22 +592,74 @@ def test_a_missing_base_fails_the_fragment_guard_closed_under_ci(
     assert "the guard must run" in str(raised.value)
 
 
-def test_an_unreadable_base_fragment_is_not_silently_dropped(
+def test_a_missing_base_outside_ci_skips_the_fragment_guard_by_name(
     monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outside CI a base that cannot be read ends the fragment guard as a
+    skip that names the prefix half as not run, the same outcome the legacy
+    guard reports there (issue #1006). A guard that fell back to an empty
+    base and returned would pass here with the prefix half never run, and
+    this test would fail on the missing skip. The guard runs its id half on
+    the working tree's real fragments first, so this pins the skip for a
+    tree whose fragments pass that half."""
+    import sys
+
+    guard = sys.modules[__name__]
+
+    monkeypatch.setattr(guard, "_base_fragment_texts", lambda: None)
+    monkeypatch.setattr(guard, "_under_ci", lambda: False)
+    with pytest.raises(BaseException) as raised:
+        guard.test_every_decision_fragment_appends_and_carries_its_own_id()
+    assert raised.type is pytest.skip.Exception, f"the guard raised {raised.type}"
+    assert "the fragment prefix half did not run" in str(raised.value)
+
+
+def test_a_missing_base_outside_ci_still_fails_on_a_bad_fragment_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The skip above never hides the id half: with no readable base
+    outside CI, a working-tree fragment whose entry claims another file's
+    id fails the guard as an assertion, not a skip. A guard that skipped
+    as soon as the base was missing would raise Skipped here."""
+    import sys
+
+    guard = sys.modules[__name__]
+
+    monkeypatch.setattr(guard, "_base_fragment_texts", lambda: None)
+    monkeypatch.setattr(guard, "_under_ci", lambda: False)
+    monkeypatch.setattr(
+        guard,
+        "_current_fragments",
+        lambda: {"docs/decisions/d991.md": "- **D992 — Misnamed.** Text.\n"},
+    )
+    with pytest.raises(BaseException) as raised:
+        guard.test_every_decision_fragment_appends_and_carries_its_own_id()
+    assert raised.type is AssertionError, f"the guard raised {raised.type}"
+    assert "the entry claims D992" in str(raised.value)
+
+
+def test_an_unreadable_base_fragment_is_not_silently_dropped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A base that lists a fragment it then cannot read is an unreadable
     base (None), not a base minus that fragment: the silent drop would skip
     exactly that fragment's prefix check. The fake fabricates the whole
     exchange -- the listing and the failed read are both its own outputs,
-    with no real git call involved -- so the test's outcome comes from the
-    branch it fabricates, never from a real failure on a path this
-    checkout happens to lack."""
+    with no real git call involved -- and the root is a temporary folder
+    holding a `.git` entry, so the helper's no-`.git` early return, which
+    also answers None, is not the path taken. The recorded calls show a
+    listing ran and the fabricated fragment's read was attempted after
+    each listing, so the None comes from the failed read."""
     import sys
     from types import SimpleNamespace
 
     guard = sys.modules[__name__]
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(guard, "ROOT", tmp_path)
+    calls: list[list[str]] = []
 
     def fake_run(args: list[str], **kwargs: object) -> object:
+        calls.append(args)
         if args[:3] == ["git", "ls-tree", "-r"]:
             return SimpleNamespace(
                 returncode=0, stdout="docs/decisions/fabricated.md\n"
@@ -614,3 +670,7 @@ def test_an_unreadable_base_fragment_is_not_silently_dropped(
 
     monkeypatch.setattr(guard.subprocess, "run", fake_run)
     assert guard._base_fragment_texts() is None
+    listings = [args for args in calls if args[:3] == ["git", "ls-tree", "-r"]]
+    reads = [args for args in calls if args[:2] == ["git", "show"]]
+    assert listings, "no listing ran: the None came from somewhere else"
+    assert len(reads) == len(listings), "a listed fragment's read was not attempted"

@@ -4011,7 +4011,9 @@ def test_the_sweep_without_a_staged_pytest_is_inconclusive_by_name(tmp_path):
     assert run_tests.status is Status.UNAVAILABLE
 
 
-def _sweep_sprites(baseline_answer, spec_answer=None, spec_rule=None):
+def _sweep_sprites(
+    baseline_answer, spec_answer=None, spec_rule=None, baseline_rule=None
+):
     return FakeSprites(
         rules=(
             ReplyRule(
@@ -4032,7 +4034,8 @@ def _sweep_sprites(baseline_answer, spec_answer=None, spec_rule=None):
             # The sweep runs one exec per chunk: the baseline chunk's
             # script carries the atlas-baseline tag, a mutant chunk's
             # carries the atlas-sweep tag; each answers its own tag line.
-            ReplyRule("atlas-baseline", lambda _script: baseline_answer),
+            baseline_rule
+            or ReplyRule("atlas-baseline", lambda _script: baseline_answer),
             spec_rule or ReplyRule("atlas-sweep", lambda _script: spec_answer),
         )
     )
@@ -4350,6 +4353,153 @@ def test_a_retry_the_wall_cannot_fit_starts_no_second_exec(tmp_path):
         if c[0] == "exec" and "atlas-detach-launch" in c[2] and "atlas-sweep" in c[2]
     ]
     assert len(spec_launches) == 1  # the retry never started
+
+
+class ScriptedChunkRule:
+    """A sweep chunk's exec that plays one scripted ending per attempt:
+    `raise` is the stream going silent before the exit marker, `tagless`
+    is an exec that answers with no tag line. `advance` is the wall each
+    attempt costs on `clock`, when the test gives one."""
+
+    def __init__(self, match, steps, clock=None, advance=0.0):
+        self.match = match
+        self.steps = list(steps)
+        self.clock = clock
+        self.advance = advance
+        self.calls = 0
+
+    def handler(self, script, _stdin):
+        step = self.steps[self.calls]
+        self.calls += 1
+        if self.clock is not None:
+            self.clock.advance(self.advance)
+        if step == "raise":
+            raise StreamTimeoutError(
+                "exec / mutant sweep: output stopped before the exit marker",
+                received=b"",
+                first_byte=False,
+            )
+        return "the exec answered and named no tag\n", 0
+
+
+def _one_mutant_sweep_note(tmp_path, chunk, rule, clock, budget_s=None):
+    """The note of the one mutant CALC_SWEEP_DIFF plans, swept with `rule`
+    answering the `chunk` named (`baseline` or `spec`) and a passing
+    answer for the other."""
+    sprites = _sweep_sprites(
+        "atlas-baseline:calc.py:0:\n",
+        "atlas-sweep:0:0:\n",
+        spec_rule=rule if chunk == "spec" else None,
+        baseline_rule=rule if chunk == "baseline" else None,
+    )
+    results = []
+
+    def body(bridge):
+        extra = {} if budget_s is None else {"budget_s": budget_s}
+        results.append(
+            bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=clock, **extra)
+        )
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees(SUITE),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name=f"cqa-sweep-ending-{chunk}",
+        deadline_s=60,
+        clock=clock,
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    ((verdict,),) = results
+    assert verdict.outcome == "inconclusive"
+    return verdict.note
+
+
+@pytest.mark.parametrize(
+    ("chunk", "match"), [("spec", "atlas-sweep"), ("baseline", "atlas-baseline")]
+)
+@pytest.mark.parametrize("steps", [("raise", "tagless"), ("tagless", "raise")])
+def test_one_raised_attempt_and_one_tagless_answer_do_not_read_as_failed_twice(
+    tmp_path, chunk, match, steps
+):
+    """Issue #1002: a chunk whose one attempt raised and whose other
+    attempt answered with no tag ends as the no-verdict note with the one
+    error named beside it, in either order. Before the fix the
+    raised-then-tagless order recorded only the error, so the note said
+    the exec "failed twice" though one exec raised; the tagless-then-raised
+    order already read correctly and is pinned here so the two stay
+    alike."""
+    rule = ScriptedChunkRule(match, steps)
+    note = _one_mutant_sweep_note(tmp_path, chunk, rule, FakeClock())
+    assert rule.calls == 2
+    assert "failed twice" not in note
+    assert "gave no verdict" in note
+    assert "(an attempt also failed: " in note
+    assert "output stopped before the exit marker" in note
+
+
+@pytest.mark.parametrize(
+    ("chunk", "match", "plain"),
+    [
+        ("spec", "atlas-sweep", "the sweep exec gave no verdict for this mutant"),
+        (
+            "baseline",
+            "atlas-baseline",
+            (
+                "the sweep's baseline chunk gave no verdict, so no mutant could be "
+                "read against it"
+            ),
+        ),
+    ],
+)
+def test_two_tagless_answers_name_no_failed_attempt(tmp_path, chunk, match, plain):
+    """Both attempts answered and named no tag: the note is the plain
+    no-verdict sentence, whole. Each tagless answer now leaves its own
+    empty entry (issue #1002), and a note built from the entry count
+    instead of the raised errors would add "failed twice" or an empty
+    "(an attempt also failed: )" here."""
+    rule = ScriptedChunkRule(match, ("tagless", "tagless"))
+    note = _one_mutant_sweep_note(tmp_path, chunk, rule, FakeClock())
+    assert rule.calls == 2
+    assert note == plain
+
+
+@pytest.mark.parametrize(
+    ("chunk", "match", "chunk_budget_s", "ending"),
+    [
+        (
+            "spec",
+            "atlas-sweep",
+            SWEEP_SPEC_CHUNK_BUDGET_S,
+            "could not fit this mutant's retry",
+        ),
+        (
+            "baseline",
+            "atlas-baseline",
+            SWEEP_BASELINE_CHUNK_BUDGET_S,
+            "could not fit this baseline chunk's retry",
+        ),
+    ],
+)
+def test_a_tagless_attempt_the_wall_cannot_retry_ends_its_note_without_a_colon(
+    tmp_path, chunk, match, chunk_budget_s, ending
+):
+    """Issue #1002: a first attempt that answered with no tag has no error
+    to name, so when the wall cannot fit the retry the note ends at the
+    wall sentence. Before the fix the note appended ": " and the empty
+    entry the tagless answer left, ending in a dangling colon. No second
+    exec starts."""
+    clock = FakeClock()
+    rule = ScriptedChunkRule(match, ("tagless",), clock=clock, advance=150.0)
+    note = _one_mutant_sweep_note(
+        tmp_path, chunk, rule, clock, budget_s=chunk_budget_s + 100.0
+    )
+    assert rule.calls == 1
+    assert note.endswith(ending), note
 
 
 def test_a_failed_baseline_runs_no_mutant_and_names_the_group(tmp_path):

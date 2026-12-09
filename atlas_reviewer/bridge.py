@@ -2673,7 +2673,7 @@ class Bridge:
                 remaining = budget_s - (clock.monotonic() - started)
                 if remaining < SWEEP_BASELINE_CHUNK_BUDGET_S:
                     note = "the sweep's remaining wall could not fit this baseline chunk's retry"
-                    if failures:
+                    if failures and failures[-1]:
                         note = f"{note}: {failures[-1]}"
                     return None, note
             try:
@@ -2693,14 +2693,17 @@ class Bridge:
             # The exec answered and named no tag: not a failure to retry
             # on blindly -- but the retry is cheap and the answer may have
             # been a one-off framing loss, so the second attempt runs.
-            if not failures:
-                failures.append("")
+            # Each attempt leaves one entry -- its error, or "" for an
+            # answer with no tag -- so "failed twice" is said only of two
+            # execs that raised.
+            failures.append("")
         note = "the sweep's baseline chunk gave no verdict, so no mutant could be read against it"
-        if any(failures):
-            if all(failures):
-                note = f"the sweep's baseline chunk's exec failed twice: {failures[-1]}"
+        raised = [failure for failure in failures if failure]
+        if raised:
+            if len(raised) == len(failures):
+                note = f"the sweep's baseline chunk's exec failed twice: {raised[-1]}"
             else:
-                note = f"{note} (an attempt also failed: {failures[-1]})"
+                note = f"{note} (an attempt also failed: {raised[-1]})"
         return None, note
 
     def _sweep_spec(
@@ -2740,7 +2743,7 @@ class Bridge:
                     note = (
                         "the sweep's remaining wall could not fit this mutant's retry"
                     )
-                    if failures:
+                    if failures and failures[-1]:
                         note = f"{note}: {failures[-1]}"
                     return SweepVerdict(spec, "inconclusive", note=note)
             try:
@@ -2759,22 +2762,24 @@ class Bridge:
                 return verdict
             # The exec answered and named no tag: the retry is cheap and
             # the answer may have been a one-off framing loss, so the
-            # second attempt runs.
-            if not failures:
-                failures.append("")
-        if any(failures):
-            if all(failures):
+            # second attempt runs. Each attempt leaves one entry -- its
+            # error, or "" for an answer with no tag -- so "failed twice"
+            # is said only of two execs that raised.
+            failures.append("")
+        raised = [failure for failure in failures if failure]
+        if raised:
+            if len(raised) == len(failures):
                 return SweepVerdict(
                     spec,
                     "inconclusive",
-                    note=f"the sweep exec failed twice for this mutant: {failures[-1]}",
+                    note=f"the sweep exec failed twice for this mutant: {raised[-1]}",
                 )
             return SweepVerdict(
                 spec,
                 "inconclusive",
                 note=(
                     "the sweep exec gave no verdict for this mutant "
-                    f"(an attempt also failed: {failures[-1]})"
+                    f"(an attempt also failed: {raised[-1]})"
                 ),
             )
         return SweepVerdict(
