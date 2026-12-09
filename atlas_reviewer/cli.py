@@ -1590,10 +1590,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 else:
                     used = sum(len(b.content.text.encode("utf-8")) for b in context)
                     prior = min(PRIOR_ROUND_CHARS, max(1, fit - used))
-                runner_ledger = FileLedger(
-                    _state_dir(args, env) / "runners.ledger",
-                    backend=_sprites_backend(env),
-                )
+                runner_ledger = _runner_ledger(args, env)
                 review = review_lenses(
                     event,
                     names,
@@ -1605,7 +1602,6 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     ledger=ledger,
                     sprites=sprites,
                     runner_ledger=runner_ledger,
-                    runner_ledger=_runner_ledger(args, env),
                     fleet=_fleet_for(
                         env,
                         sprites,
@@ -1613,7 +1609,6 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                         event,
                         telemetry,
                         runner_ledger,
-                        _runner_ledger(args, env),
                     ),
                     redactor=redactor,
                     clock=clock,
@@ -2210,7 +2205,9 @@ def _runner_ledger(args: argparse.Namespace, env: Mapping[str, str]) -> FileLedg
     the review must share ONE instance, because the ledger's lock is per
     instance and two instances writing one file can drop an entry
     between one instance's read and its replace."""
-    return FileLedger(_state_dir(args, env) / "runners.ledger")
+    return FileLedger(
+        _state_dir(args, env) / "runners.ledger", backend=_sprites_backend(env)
+    )
 
 
 def _fleet_for(
