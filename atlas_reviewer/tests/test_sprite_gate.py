@@ -1017,6 +1017,41 @@ def test_one_org_shares_one_limiter_and_another_gets_its_own():
     assert first is second and first is not other
 
 
+def test_the_gate_delegates_the_fork_flow_operations():
+    """The gate wraps the review's api without hiding it: the fork flow's
+    three operations -- checkpoint, fork, keep-awake -- delegate to the
+    wrapped api, so a gated beta review forks through the gate, and a
+    Sprites 1 api's own typed refusal reaches the caller as itself
+    instead of the gate inventing an answer."""
+    calls: list[str] = []
+
+    class Recording:
+        org_key = "sprites-org-unit"
+
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            calls.append(("checkpoint", checkpoint_id))
+            return checkpoint_id
+
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            calls.append(("fork", new_name))
+            return new_name
+
+        def keep_awake(self, name, duration_ms):
+            calls.append(("keep-awake", duration_ms))
+
+    gate = ReviewGate(
+        Recording(), SpriteSlotLimiter(1), FakeClock(), 600.0, 300.0, None,
+    )  # fmt: skip
+    assert gate.checkpoint("cqa-rev-x", "review", 60.0) == "review"
+    assert gate.fork("cqa-rev-x", "review", "cqa-rev-y", 60.0) == "cqa-rev-y"
+    gate.keep_awake("cqa-rev-x", 600_000)
+    assert calls == [
+        ("checkpoint", "review"),
+        ("fork", "cqa-rev-y"),
+        ("keep-awake", 600_000),
+    ]
+
+
 def test_a_client_that_names_no_org_gets_no_gate():
     """A fake or the local runner names no org, so it gets no gate and
     keeps the behavior the rest of the suite tests it for."""

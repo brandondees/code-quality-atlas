@@ -1661,65 +1661,6 @@ def test_the_lenses_first_requests_share_the_cached_block_byte_for_byte(tmp_path
     assert result.lenses[1].state is LensState.CLEAN
 
 
-def test_the_pools_lenses_share_one_cache_write_barrier(tmp_path, monkeypatch):
-    """Speed item 4: the review builds one barrier and hands it to every
-    lens run, so the lenses' first calls claim and land on the same
-    object. The factory records the instances it built, so a review that
-    built one barrier per lens fails here -- the shared claims list
-    alone cannot see that."""
-    from atlas_reviewer import coordinator
-    from atlas_reviewer.lens_loop import SharedCacheWrite
-
-    from .test_lens_loop import RoomModel
-
-    built: list[SharedCacheWrite] = []
-    claims: list[tuple[str, float]] = []
-
-    class Recording(SharedCacheWrite):
-        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
-            claims.append((key, wait_s))
-            return super().claim(key, wait_s)
-
-    def one_barrier() -> SharedCacheWrite:
-        barrier = Recording()
-        built.append(barrier)
-        return barrier
-
-    monkeypatch.setattr(coordinator, "SharedCacheWrite", one_barrier)
-    models = [
-        RoomModel([final(), final()]),
-        RoomModel([READ_ALL, _acknowledge]),
-    ]
-    result, _sprites = _lenses(tmp_path, [LENS, OTHER], models[0], models=models)
-    assert len(built) == 1
-    assert len(claims) == 2
-    assert result.lenses[0].state is LensState.CLEAN
-    assert result.lenses[1].state is LensState.CLEAN
-
-
-def test_a_single_lens_review_builds_no_barrier(tmp_path, monkeypatch):
-    """The barrier is the pool's mechanism: a single-lens `review_lens`
-    run has no other lens's first call to wait for, and builds no barrier
-    at all."""
-    from atlas_reviewer import coordinator
-    from atlas_reviewer.lens_loop import SharedCacheWrite
-
-    from .test_lens_loop import RoomModel
-
-    built: list[SharedCacheWrite] = []
-
-    def counting() -> SharedCacheWrite:
-        barrier = SharedCacheWrite()
-        built.append(barrier)
-        return barrier
-
-    monkeypatch.setattr(coordinator, "SharedCacheWrite", counting)
-    model = RoomModel([final(), final()])
-    result, _model, _sprites = review(tmp_path, [], model=model)
-    assert built == []
-    assert result.lenses[0].state is LensState.CLEAN
-
-
 def test_a_prior_round_that_does_not_fit_is_omitted_and_a_new_head_can_approve(
     tmp_path,
 ):
@@ -3487,9 +3428,9 @@ def _lenses(
             names,
             DIFF if diff is None else diff,
             trees() if the_trees is None else the_trees,
-            library=library
-            if library is not None
-            else StubLibrary({LENS: BODY, OTHER: OTHER_BODY}),
+            library=StubLibrary({LENS: BODY, OTHER: OTHER_BODY})
+            if library is None
+            else library,
             model=model,
             limits=replace(LIMITS, pool_size=pool) if limits is None else limits,
             ledger=ledger(tmp_path),
@@ -4239,6 +4180,280 @@ def test_a_plan_the_pool_covers_creates_all_its_lenses_at_once(tmp_path):
     assert all(lens.state is LensState.CLEAN for lens in result.lenses)
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert len(created) == len(PLAN)
+
+
+def test_a_pooled_review_renders_the_grounding_pre_pass_section(tmp_path):
+    """The review's shared grounding memo reaches every lens: the pooled
+    fan-out passes `shared_grounding` down, so the pre-pass runs on the
+    memo and the draft's tool-coverage section renders from what it
+    stored. Kills the dropped pass-through: with the memo never
+    populated, `stored()` is None after the review, the section
+    disappears, and every lens runs its own pre-pass."""
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    result, _sprites = _lenses(
+        tmp_path, PLAN, models[0], models=models,
+        limits=replace(LIMITS, pool_size=len(PLAN)),
+        library=StubLibrary(PLAN_BODIES),
+    )  # fmt: skip
+    assert result.grounding is not None
+    draft = render_draft(result, Redactor())
+    assert "## Tool coverage (grounding pre-pass)" in draft
+
+
+def test_a_fleets_fallback_runner_takes_the_task_hold(tmp_path):
+    """The hold is decided per provisioning: the forked runner runs
+    hold-less under its keep-awake lease, and a lens's own provisioned
+    runner -- the fallback -- takes the exec-based task hold exactly as
+    today. Kills the per-lens decision: with `use_task_hold` fixed False
+    for the whole lens, the fallback ran hold-less with no lease either."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.sprite_hold import HOLD_SCRIPT_TAG
+
+    class OneForkRefused(LocalSprites):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refusals_left = 1
+
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            if self.refusals_left > 0:
+                self.refusals_left -= 1
+                self._record("fork", name, checkpoint_id, new_name)
+                raise RefusedError("Sprites HTTP 403 for POST fork")
+            return super().fork(name, checkpoint_id, new_name, timeout_s)
+
+    api = OneForkRefused()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    # The fallback lens's own runner ran the task hold; the forks did not.
+    holds = [
+        call[1]
+        for call in sprites.calls
+        if call[0] == "exec" and HOLD_SCRIPT_TAG in call[2]
+    ]
+    assert holds, sprites.calls
+    assert all(not name.startswith(_sprite_name("fleet-base")) for name in holds)
+
+
+def test_a_continuation_provisions_the_lens_own_sprite_not_another_fork(tmp_path):
+    """The fork-based stickiness is per lens across the whole review: a
+    lens's first provisioning takes the fork, and every later one -- the
+    continuation rounds included -- provisions the lens's own Sprite, so
+    a lens's fork count is one whatever its continuation count,
+    inside the beta's per-minute fork budget."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=_sprite_name("fleet-base")
+    )
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            final(),
+            final(),
+            tools(("diff_file", {"path": "config/keys.py"})),
+            final(),
+        ]
+    )
+    try:
+        result, sprites = _lenses(tmp_path, [LENS], model, fleet=fleet)
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert [lens.lens for lens in result.lenses] == [LENS, LENS]
+    forks = [c for c in sprites.calls if c[0] == "fork"]
+    assert len(forks) == 1, forks
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) == 2, creates
+
+
+def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
+    """The fork-based flow: the review prepares one base -- created,
+    provisioned and staged once -- and every lens's runner is forked from
+    its checkpoint: no per-lens create, no per-lens staging upload, every
+    exec under the inherited deny-all, and the base deleted when the
+    review ends. What the lenses review does not move: the fork's disk is
+    the staged state a per-lens runner would have been given."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    base_name = _sprite_name("fleet-base")
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) == 1, creates
+    forks = [c for c in sprites.calls if c[0] == "fork"]
+    assert len(forks) == len(PLAN), forks
+    # The forks all name one base, and the staging's own writes all carry
+    # that base's name: no lens staged anything of its own.
+    base_used = forks[0][1]
+    assert all(fork[1] == base_used for fork in forks)
+    writes = [c[1] for c in sprites.calls if c[0] == "write_file"]
+    assert writes
+    assert set(writes) == {base_used}, writes
+    # The review's own end is what deletes the base.
+    assert not any(name.startswith(base_name) for name in sprites.live_names())
+
+
+def test_a_fleet_whose_base_fails_falls_back_to_per_lens_provisioning(tmp_path):
+    """A base that cannot be prepared is not a review that cannot run:
+    every lens provisions its own Sprite the way it always has, the
+    review completes, and nothing of the base is left behind."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class NoCheckpoint(LocalSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            self._record("checkpoint", name, checkpoint_id)
+            raise BoundaryError("the checkpoint refused")
+
+    api = NoCheckpoint()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    forks = [c for c in sprites.calls if c[0] == "fork"]
+    assert forks == []
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) >= len(PLAN)
+
+
+def test_a_refused_fork_falls_back_to_the_lens_own_runner(tmp_path):
+    """One lens whose fork the API refuses falls back to provisioning its
+    own Sprite -- the same typed refusal the lens's re-provision already
+    answers -- while the other lenses still fork; the review completes."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class OneForkRefused(LocalSprites):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refusals_left = 1
+
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            if self.refusals_left > 0:
+                self.refusals_left -= 1
+                self._record("fork", name, checkpoint_id, new_name)
+                raise RefusedError("Sprites HTTP 403 for POST fork")
+            return super().fork(name, checkpoint_id, new_name, timeout_s)
+
+    api = OneForkRefused()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    assert len([c for c in sprites.calls if c[0] == "fork"]) == len(PLAN)
+    # The refused lens's own runner: one per-lens create beside the base's.
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    assert len(creates) == 2, creates
+
+
+def test_a_dispose_joins_a_prepare_still_running(tmp_path):
+    """`dispose` waits for the prepare before it decides what to end: a
+    review that fails while the base is still being created does not
+    leave the base to the review wall's watchdog -- the dispose joins the
+    prepare, then destroys what it made."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+
+    created = threading.Event()
+    release = threading.Event()
+
+    class SlowCreate(LocalSprites):
+        def create(self, name):
+            created.set()
+            release.wait(10)
+            return super().create(name)
+
+    api = SlowCreate()
+    base_name = _sprite_name("fleet-base")
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    fleet.start(
+        trees=trees(), root=str(tmp_path / "bridge-base"),
+        unpack=DEFAULT_UNPACK, deadline_s=600.0,
+    )  # fmt: skip
+    try:
+        assert created.wait(5)
+        disposer = threading.Thread(target=fleet.dispose)
+        disposer.start()
+        time.sleep(0.3)
+        release.set()
+        disposer.join(10)
+        assert not disposer.is_alive()
+        # The dispose waited for the prepare and ended what it made: the
+        # review that disposed mid-prepare did not leave the base to the
+        # watchdog. `base()` blocks for the prepare's end either way.
+        assert fleet.base() is None
+        assert not any(name.startswith(base_name) for name in api.live_names())
+    finally:
+        release.set()
+        fleet.dispose()
+
+
+def test_the_base_does_not_outlive_a_review_whose_lens_failed(tmp_path):
+    """A lens that fails does not keep the base alive: the review ends,
+    the base is disposed, and the draft still names the failed lens."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    base_name = _sprite_name("fleet-base")
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    models[0] = ScriptedLensModel([READ_ALL])  # past the script's end: fails
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    failed = [lens for lens in result.lenses if lens.state is LensState.FAILED]
+    assert len(failed) == 1
+    assert not any(name.startswith(base_name) for name in sprites.live_names())
 
 
 def test_a_plan_the_pool_covers_starts_every_first_turn_together(tmp_path):

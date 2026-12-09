@@ -705,3 +705,19 @@ def test_the_create_window_constant_is_pinned_over_the_general_window():
     cut shorter than the window it replaced."""
     assert CREATE_WINDOW_S == 120.0
     assert CREATE_WINDOW_S > 30.0
+
+
+def test_the_no_fork_refusals_are_typed_refusals():
+    """The Sprites 1 adapter answers the fork flow's three operations with
+    `RefusedError` -- the typed refusal a 4xx carries -- so the fork
+    phase's own mapping turns a fork flow mis-selected onto Sprites 1
+    into the same `CreateRefusedError` a refused create raises, and the
+    review's bounded fallback speaks one dialect."""
+    t = Recorder()
+    sc = SpritesClient(t, "t")
+    with pytest.raises(RefusedError):
+        sc.checkpoint(NAME, "review", 5.0)
+    with pytest.raises(RefusedError):
+        sc.fork(NAME, "review", "cqa-rev-fork", 5.0)
+    with pytest.raises(RefusedError):
+        sc.keep_awake(NAME, 60_000)
