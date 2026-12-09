@@ -1268,7 +1268,8 @@ def review_lenses(
                 tool_log=tool_log,
                 ci_backing=ci_backing,
                 fleet=fleet,
-            unpack=unpack,            ),
+                unpack=unpack,
+            ),
         )
     finally:
         if fleet is not None:
