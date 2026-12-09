@@ -1189,9 +1189,9 @@ def test_a_repo_wall_replaces_the_derived_wall_and_is_not_size_scaled():
             together, 11, diff_bytes=2 * MIB, repo_wall_s=wall
         )
         assert derived.review_wall_s == wall
-        assert (record.repo_wall, record.wall_note) == (True, "")
-    plain, record = derive_review_wide(together, 11, diff_bytes=2 * MIB)
-    assert (plain.review_wall_s, record.repo_wall) == (7200, False)
+        assert record.wall_note == ""
+    plain, _ = derive_review_wide(together, 11, diff_bytes=2 * MIB)
+    assert plain.review_wall_s == 7200
 
 
 def test_a_repo_wall_replaces_the_operators_explicit_wall():

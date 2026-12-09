@@ -390,7 +390,6 @@ def derive_review_wide(
         diff_bytes=diff_bytes,
         size_factor=factor,
         ceiling_scaled=ceiling_scaled,
-        repo_wall=repo_wall_s is not None,
         wall_note=wall_note,
     )
     return derived, record
