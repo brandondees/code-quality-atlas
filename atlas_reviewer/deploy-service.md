@@ -416,7 +416,11 @@ attempt only. A lens a delta review reused has no event. The run
 directory is removed when a job ends, so these lines are the per-lens
 record that remains; read them with
 `grep -h '"lens summary"' /data/service.jsonl.1 /data/service.jsonl 2>/dev/null`
-(the first file exists once the log has rotated). A review
+(the first file exists once the log has rotated). The service's
+stderr line for the event prints the same record as `key=value` pairs
+after the job id (`attempts` once, empty values left out, and
+`trace_id`), so `fly logs` shows it without a shell on the Machine.
+A review
 that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
 posts no review, names the refusal or failure on the pull request through
 the status layer (the section below), and writes a telemetry event under

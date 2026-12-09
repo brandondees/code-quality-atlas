@@ -4310,6 +4310,88 @@ def test_the_operator_log_line_carries_a_skip_reason():
     assert "reason=repo-skip-event" in lines[0]
 
 
+def _summary_line(fields):
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import Event, NullSink
+
+    lines: list[str] = []
+    _LoggingSink(NullSink(), lines.append).emit(
+        Event(
+            seq=1,
+            phase="service",
+            step="lens summary",
+            status="ok",
+            start_s=0.0,
+            duration_s=0.0,
+            fields={"pr": 7, "sha12": "aaaaaaaaaaaa", **fields},
+        )
+    )
+    assert len(lines) == 1
+    return lines[0]
+
+
+def test_the_operator_log_line_carries_the_lens_summary_record():
+    """The platform's log is where a live run is read from, and the line
+    there held only `attempts=` (the third and fourth #1093 runs could
+    not read deferral or the mask tier from it). The record's own keys
+    reach the line, a value with spaces as one quoted field. Mutant: the
+    record left off the line, as before."""
+    line = _summary_line(
+        {
+            "lens": "tracing",
+            "index": 3,
+            "state": "partial",
+            "attempts": 1,
+            "turns": 7,
+            "unread_files": 8,
+            "causes": "files_unread",
+            "limit": "",
+            "page_masks": "2 pass(es) masked 9 page(s)",
+            "trace_id": "c" * 32,
+        }
+    )
+    assert line.startswith(
+        "atlas-reviewer: lens summary status=ok pr=7 sha=aaaaaaaaaaaa attempts=1"
+    )
+    assert " lens=tracing index=3 state=partial turns=7 unread_files=8" in line
+    assert " causes=files_unread" in line
+    assert ' page_masks="2 pass(es) masked 9 page(s)"' in line
+    assert line.endswith(" trace_id=" + "c" * 32)
+    # An empty value prints nothing, and attempts prints once.
+    assert "limit=" not in line
+    assert line.count("attempts=") == 1
+
+
+def test_the_lens_summary_line_prints_only_the_records_own_keys():
+    """The line is built from the record's fixed key list, so a field the
+    event carries that is not one of them stays off it. Mutant: every
+    field of the event printed."""
+    line = _summary_line({"lens": "tracing", "detail": "model text", "turns": 0})
+    assert "detail" not in line and "model text" not in line
+    assert " lens=tracing turns=0" in line
+
+
+def test_another_step_does_not_print_lens_summary_keys():
+    """Only the `lens summary` step prints the record: another event that
+    happens to carry one of its keys keeps its line as it was."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import Event, NullSink
+
+    lines: list[str] = []
+    _LoggingSink(NullSink(), lines.append).emit(
+        Event(
+            seq=1,
+            phase="service",
+            step="review cost",
+            status="ok",
+            start_s=0.0,
+            duration_s=0.0,
+            fields={"pr": 7, "sha12": "aaaaaaaaaaaa", "state": "x", "turns": 3},
+        )
+    )
+    assert lines == ["atlas-reviewer: review cost status=ok pr=7 sha=aaaaaaaaaaaa"]
+
+
 def test_the_admission_read_shares_the_handlers_read_budget(tmp_path, monkeypatch):
     """Minor 2 (round-1 review of #756): the admission read and the
     head-change classification share one handler read budget, so the two

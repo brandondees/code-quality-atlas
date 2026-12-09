@@ -134,6 +134,7 @@ from atlas_reviewer.service_run import (
     APP_KEY_ENV,
     CLEANUP_WAIT_S,
     DEFAULT_SERVICE_MODE,
+    LENS_SUMMARY_KEYS,
     MAX_SERVICE_DEADLINE_S,
     MIN_SERVICE_DEADLINE_S,
     MODE_AGENTIC,
@@ -2066,7 +2067,7 @@ class Worker:
             fields.update(record)
             if report.trace_id:
                 fields["trace_id"] = report.trace_id
-            _record(self._telemetry, "lens summary", fields)
+            _record(self._telemetry, LENS_SUMMARY_STEP, fields)
 
     def _cost_event(
         self, job: Job, report: ReviewReport | None, *, source: str = ""
@@ -3115,9 +3116,41 @@ class _LoggingSink:
             # config; it is what tells a rule-based skip apart from the
             # service being down.
             line += f" reason={reason}"
+        if event.step == LENS_SUMMARY_STEP:
+            line += _lens_summary_text(event.fields)
         if event.error:
             line += f" error={event.error}"
         self._log(line)
+
+
+LENS_SUMMARY_STEP = "lens summary"
+
+
+def _lens_summary_text(fields: Mapping[str, object]) -> str:
+    """The `lens summary` record (D1105) as ` key=value` pairs for the
+    operator log line, so the platform's log holds what each lens run
+    did and not only that a line was written. Only the record's own keys
+    are printed, in the coordinator's order, plus the trace id; a text
+    value is JSON-quoted so one that holds spaces stays one field.
+    `attempts` is left to the line's own `attempts=` field. The values
+    reach here already bounded and scrubbed: the service reads them from
+    the status line through a typed key list with a length cut, and the
+    telemetry scrubber has run over the event."""
+    text = ""
+    for key in (*LENS_SUMMARY_KEYS, "trace_id"):
+        value = fields.get(key, "")
+        if key == "attempts" or value == "":
+            continue
+        text += f" {key}={_log_value(value)}"
+    return text
+
+
+def _log_value(value: object) -> object:
+    if isinstance(value, str) and (
+        not value.isprintable() or " " in value or '"' in value
+    ):
+        return json.dumps(value)
+    return value
 
 
 def serve(

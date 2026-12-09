@@ -903,6 +903,9 @@ _LENS_SUMMARY_TYPES: Mapping[str, type] = {
     "page_masks": str,
 }
 _LENS_SUMMARY_CHARS = 400
+LENS_SUMMARY_KEYS: tuple[str, ...] = tuple(_LENS_SUMMARY_TYPES)
+"""The record's keys in the order the coordinator writes them: the fixed
+list the service's operator log line prints a `lens summary` event by."""
 
 
 def _lens_summaries(
