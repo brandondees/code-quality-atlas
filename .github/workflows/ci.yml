@@ -1121,13 +1121,20 @@ jobs:
     # The suite runs as parallel shards instead of one job: the whole suite
     # measured ~10m30s of pytest wall time on the hosted runner's two xdist
     # workers (run 48191900661, attempt 2), the slowest required check on
-    # every PR. Six shards put the mean shard near two minutes of pytest;
-    # the split itself lives in atlas_reviewer/tests/conftest.py
-    # (`--shard=I/N`, a stable hash of the node id), so the matrix's shard
-    # count here and the count the invocation names must stay in lockstep --
-    # tests/test_ci_reviewer_shard_guard.py reads the matrix from this file
-    # and proves the shards partition the suite's collected tests exactly
-    # once. fail-fast false, as in the `liveness` matrix: a shard failing is
+    # every PR. Six shards put the whole path -- the slowest shard plus the
+    # coverage combine -- at about two and a half minutes (run 48203086567,
+    # shard jobs 1m39s-2m13s). The split is a stable hash of the node id
+    # (atlas_reviewer/tests/conftest.py's `--shard=I/N`), so the matrix's
+    # shard count here and the count the invocation names must stay in
+    # lockstep -- tests/test_ci_reviewer_shard_guard.py reads the matrix
+    # from this file and proves the shards partition the suite's collected
+    # tests exactly once. The hash balances test counts, not durations: its
+    # balance rests on no single test dominating the suite, which the first
+    # sharded run disproved (one test waited out its retry paths' real
+    # backoff for ~395 seconds and dragged its shard to about four times
+    # the fastest) and this PR's test fix restored -- a future test that
+    # dominant again shows up as one shard's wall time far past the rest.
+    # fail-fast false, as in the `liveness` matrix: a shard failing is
     # independent evidence, and the coverage-combine job below still runs
     # only when every shard is green.
     strategy:
@@ -1212,7 +1219,6 @@ jobs:
         run: >-
           python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
           --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
-          --durations=0 --durations-min=0
           --deselect "atlas_reviewer/tests/test_snapshot.py::test_the_anchor_fixture_runs_offline_through_eval_run"
       - name: reviewer service tests (atlas_reviewer, with the honest anchor eval-run)
         # The full-suite arm: every non-PR trigger (pushes to main,
