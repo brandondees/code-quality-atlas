@@ -385,6 +385,14 @@ class GitHubReader(Protocol):
     def get_file(self, repo: str, ref: str, path: str, max_bytes: int) -> bytes: ...
 
 
+# The adapter families behind the one `SpritesApi` port. The default is
+# the Sprites 1 organization the service has always run on; `sprites2`
+# selects the beta organization's adapter, so switching back is
+# configuration, not a code deploy.
+BACKEND_SPRITES1 = "sprites1"
+BACKEND_SPRITES2 = "sprites2"
+
+
 class SpritesApi(Protocol):
     """The outside (control-plane) Sprites API. Only the controller holds
     it; nothing running inside a Sprite ever sees its credential."""
@@ -435,6 +443,12 @@ class RunnerLedger(Protocol):
     def clear(self, name: str) -> None: ...
 
     def pending(self) -> tuple[str, ...]: ...
+
+    def backends(self) -> dict[str, str | None]:
+        """Each pending name's sandbox-backend annotation, None for a
+        record written before annotations existed (the default backend's
+        era). The sweep reads it so a 404 from one organization never
+        clears another organization's record."""
 
 
 class ModelProvider(Protocol):

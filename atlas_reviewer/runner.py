@@ -126,6 +126,7 @@ from atlas_reviewer.interpreter import (
     with_python,
 )
 from atlas_reviewer.ports import (
+    BACKEND_SPRITES1,
     BoundaryError,
     Clock,
     Json,
@@ -1074,10 +1075,15 @@ def destroy_runner(
 
 @dataclass(frozen=True)
 class Swept:
-    """`deleted` is False when the runner was already absent."""
+    """`deleted` is False when the runner was already absent. `kept` is
+    set when the record was left alone because it belongs to another
+    sandbox backend's organization: a 404 from this backend's
+    organization is not evidence about that one, so this sweep neither
+    destroys nor clears it."""
 
     cleanup: CleanupStatus
     deleted: bool
+    kept: str | None = None
 
 
 def _sweep_one(
@@ -3822,14 +3828,40 @@ def _first_line(text: str) -> str:
 
 
 def sweep(
-    api: SpritesApi, ledger: RunnerLedger, telemetry: Telemetry | None = None
+    api: SpritesApi,
+    ledger: RunnerLedger,
+    telemetry: Telemetry | None = None,
+    backend: str | None = None,
 ) -> dict[str, Swept]:
-    """Destroy every runner a previous (possibly crashed) review left behind.
+    """Destroy every runner a previous (possibly crashed) review left
+    behind -- this backend's runners only.
 
     Precondition: no review is running against this ledger. It records
     names only, not an owner or a deadline, so a sweep cannot tell a
     crashed review's runner from a live one and would destroy a live
     one. The caller holds `ledger.single_review_lock` for the sweep, as
-    for a review; that lock, not this function, keeps the two apart."""
+    for a review; that lock, not this function, keeps the two apart.
+
+    The backend argument is the organization this sweep's API talks to.
+    A record annotated with another backend is left exactly as it is --
+    a 404 from this organization proves nothing about a runner another
+    organization may still host, and clearing it on that 404 is how a
+    backend switch leaks billed runners with a clean teardown report.
+    An unannotated record predates the second organization, so only the
+    default backend's sweep may take its 404 as absence; `backend=None`
+    behaves as that default."""
     t = telemetry or _quiet()
-    return {name: _sweep_one(api, ledger, name, t) for name in ledger.pending()}
+    effective = backend or BACKEND_SPRITES1
+    results: dict[str, Swept] = {}
+    for name, recorded in ledger.backends().items():
+        if recorded is not None and recorded != effective:
+            results[name] = Swept(
+                CleanupStatus.NOT_CREATED, False, f"recorded under {recorded}"
+            )
+        elif recorded is None and effective != BACKEND_SPRITES1:
+            results[name] = Swept(
+                CleanupStatus.NOT_CREATED, False, "recorded before backends"
+            )
+        else:
+            results[name] = _sweep_one(api, ledger, name, t)
+    return results

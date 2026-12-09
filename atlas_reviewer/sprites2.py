@@ -33,10 +33,13 @@ https://api.sprites.dev/openapi.json?version=beta-2026-12-01, fetched
   `application/x-ndjson` is the event stream, anything else the raw
   multiplexed output. A result the server marked `truncated` fails
   closed -- an answer that dropped bytes is not the command's answer --
-  and the exit status the final `exec` event carries is appended in the
-  same in-band marker form the guest prints on the binary path
-  (`runner.EXIT_MARKER`), so the runner's one exit parse serves both
-  backends. The adapter sends no `timeout_ms`: the largest accepted
+  and, when the collected output carries no in-band marker of its own
+  (an unwrapped call), the exit status the final `exec` event carries is
+  appended in the same marker form the guest prints on the framed path
+  (`runner.EXIT_MARKER`) -- one framing contract for both adapters: the
+  runner's wrapper keeps the wrapped script's status in its own marker,
+  the adapter never shadows it with a second one, and the runner's one
+  exit parse strips the framing exactly once. The adapter sends no `timeout_ms`: the largest accepted
   value is undocumented (a 900000 ms probe was refused with
   `timeout_ms_too_large`), and the transport window plus the runner's
   own verdict-loss schedule bound an exec the way they bound a
@@ -336,25 +339,59 @@ def _assembled_output(body: bytes, method: str, url: str, resp: HttpResponse) ->
         try:
             parsed = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise BoundaryError("a Sprites 2 exec stream line is not JSON") from exc
+            raise mark_failure(
+                BoundaryError("a Sprites 2 exec stream line is not JSON"),
+                method,
+                url,
+                resp,
+            ) from exc
         if not isinstance(parsed, dict):
-            raise BoundaryError("a Sprites 2 exec stream line is not an object")
+            raise mark_failure(
+                BoundaryError("a Sprites 2 exec stream line is not an object"),
+                method,
+                url,
+                resp,
+            )
         events.append(parsed)
     for event in events:
         if event.get("type") == "error":
             raise _stream_error(event, method, url, resp)
     result = next((e for e in reversed(events) if e.get("type") == "exec"), None)
     if result is None:
-        raise BoundaryError("a Sprites 2 exec stream ended without a result")
+        raise mark_failure(
+            BoundaryError("a Sprites 2 exec stream ended without a result"),
+            method,
+            url,
+            resp,
+        )
     if result.get("truncated") is True:
-        raise BoundaryError(
-            "a Sprites 2 exec's answer was truncated; the bytes the runner "
-            "would read are not the command's full output"
+        raise mark_failure(
+            BoundaryError(
+                "a Sprites 2 exec's answer was truncated; the bytes the runner "
+                "would read are not the command's full output"
+            ),
+            method,
+            url,
+            resp,
         )
     output = _text(result.get("stdout")) + _text(result.get("stderr"))
     raw = output.encode("utf-8", errors="replace")
     exit_status = result.get("exit_status")
-    if isinstance(exit_status, int) and not isinstance(exit_status, bool):
+    if (
+        isinstance(exit_status, int)
+        and not isinstance(exit_status, bool)
+        and not any(
+            line.startswith(EXIT_MARKER)
+            for line in raw.decode("utf-8", errors="replace").splitlines()
+        )
+    ):
+        # One framing contract for both adapters: when the runner's own
+        # wrapper framed the command, its in-band marker already carries
+        # the wrapped script's status -- the framed shell's own exit is
+        # the last `echo`, not the script's -- and appending the API's
+        # exit status after it would make `parse_exit` read the framing's
+        # zero over the script's failure. The adapter's marker is for the
+        # unwrapped call, whose status otherwise has no in-band carrier.
         if raw and not raw.endswith(b"\n"):
             raw += b"\n"
         raw += f"{EXIT_MARKER}{exit_status}\n".encode()

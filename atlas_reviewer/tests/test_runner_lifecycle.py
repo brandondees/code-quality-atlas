@@ -2038,6 +2038,64 @@ def test_network_policy_sent_is_deny_all():
     assert api.policies_sent == [(NAME, [{"action": "deny", "domain": "*"}])]
 
 
+def test_a_sweep_leaves_another_backends_record_alone(tmp_path):
+    """A 404 from one organization is not evidence about another: a
+    record annotated with a different backend stays in the ledger
+    untouched -- not checked, not cleared -- and the result says why,
+    so a backend switch cannot leak the other org's billed runners
+    behind a clean teardown report."""
+    from atlas_reviewer.ledger import FileLedger
+
+    path = tmp_path / "runners.ledger"
+    path.write_text(
+        "cqa-rev-20261207-220000-aaaaaa sprites1\ncqa-rev-20261207-220000-bbbbbb\n",
+        encoding="utf-8",
+    )
+    api = FakeSprites()
+    ledger = FileLedger(path, backend="sprites2")
+    ledger.record(NAME)  # this sweep's own backend
+    results = sweep(api, ledger, backend="sprites2")
+    assert results[NAME] == Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False)
+    assert results["cqa-rev-20261207-220000-aaaaaa"].kept == "recorded under sprites1"
+    assert results["cqa-rev-20261207-220000-bbbbbb"].kept == "recorded before backends"
+    assert set(ledger.pending()) == {
+        "cqa-rev-20261207-220000-aaaaaa",
+        "cqa-rev-20261207-220000-bbbbbb",
+    }
+
+
+def test_the_default_backends_sweep_still_clears_a_legacy_record(tmp_path):
+    """A record written before backends existed belongs to the default
+    organization's era, so the default backend's sweep treats its 404 as
+    absence exactly as it always did."""
+    from atlas_reviewer.ledger import FileLedger
+
+    path = tmp_path / "runners.ledger"
+    path.write_text("cqa-rev-20261207-220000-bbbbbb\n", encoding="utf-8")
+    api = FakeSprites()
+    results = sweep(api, FileLedger(path), backend="sprites1")
+    assert results == {
+        "cqa-rev-20261207-220000-bbbbbb": Swept(
+            CleanupStatus.DESTROYED_VERIFIED, deleted=False
+        )
+    }
+    assert FileLedger(path).pending() == ()
+
+
+def test_a_sweep_clears_a_record_annotated_for_its_own_backend(tmp_path):
+    """A record annotated with the sweeping backend is this sweep's
+    business: the 404 is absence in the organization the record names,
+    and the record clears."""
+    from atlas_reviewer.ledger import FileLedger
+
+    path = tmp_path / "runners.ledger"
+    path.write_text(f"{NAME} sprites2\n", encoding="utf-8")
+    api = FakeSprites()
+    results = sweep(api, FileLedger(path, backend="sprites2"), backend="sprites2")
+    assert results == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False)}
+    assert FileLedger(path, backend="sprites2").pending() == ()
+
+
 def test_destroy_is_idempotent_and_sweep_clears_leftovers():
     api, ledger = FakeSprites(), MemoryLedger()
     api.create(NAME)

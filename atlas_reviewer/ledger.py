@@ -21,23 +21,36 @@ class ReviewInProgressError(RuntimeError):
 
 
 class FileLedger:
-    """One runner name per line. `record` is fsynced, file and directory,
-    before the caller creates anything remotely, so a crash leaves a
-    sweepable trail; `clear` syncs its replacement the same way, so a
-    crash mid-clear cannot leave an empty ledger. `clear` rewrites the
-    file from what it read, so `record` and `clear` share one lock: lenses
-    run in parallel threads, and an append landing between that read and
-    the replace would drop a live runner from the record."""
+    """One runner name per line, optionally annotated with the sandbox
+    backend whose organization the name lives in (`name sprites2`), so a
+    sweep against one backend never takes a 404 from that organization
+    as absence of a runner another organization still hosts. `record` is
+    fsynced, file and directory, before the caller creates anything
+    remotely, so a crash leaves a sweepable trail; `clear` syncs its
+    replacement the same way, so a crash mid-clear cannot leave an empty
+    ledger. `clear` rewrites the file from what it read, so `record` and
+    `clear` share one lock: lenses run in parallel threads, and an append
+    landing between that read and the replace would drop a live runner
+    from the record."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, backend: str | None = None) -> None:
         self._path = path
+        self.backend = backend
         self._lock = threading.Lock()
 
     def record(self, name: str) -> None:
+        line = name if self.backend is None else f"{name} {self.backend}"
         with self._lock:
             _make_dirs_synced(self._path.parent)
-            _write_synced(self._path, "a", name + "\n")
+            _write_synced(self._path, "a", line + "\n")
             _sync_dir(self._path.parent)
+
+    def backends(self) -> dict[str, str | None]:
+        """Each pending name's backend annotation: None for a record
+        written before annotations existed -- every such record predates
+        the second organization, so only the default backend's sweep may
+        take its 404 as absence."""
+        return {name: backend for name, backend in self._entries()}
 
     def clear(self, name: str) -> None:
         with self._lock:
@@ -48,10 +61,15 @@ class FileLedger:
             _sync_dir(self._path.parent)
 
     def pending(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(name for name, _ in self._entries()))
+
+    def _entries(self) -> Iterator[tuple[str, str | None]]:
         if not self._path.exists():
-            return ()
-        lines = self._path.read_text(encoding="utf-8").splitlines()
-        return tuple(dict.fromkeys(n.strip() for n in lines if n.strip()))
+            return
+        for line in self._path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split(" ", 1)
+            if parts[0]:
+                yield parts[0], (parts[1] if len(parts) == 2 else None)
 
 
 def _write_synced(path: Path, mode: str, text: str) -> None:

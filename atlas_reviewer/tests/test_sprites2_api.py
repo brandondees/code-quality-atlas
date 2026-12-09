@@ -279,3 +279,93 @@ def test_an_in_stream_error_carries_the_events_own_request_id():
         assert exc.request_id == "event-side-id"
     else:
         raise AssertionError("the in-stream error did not raise")
+
+
+def test_a_wrapped_failing_command_keeps_the_wrappers_status():
+    """One framing contract for both adapters: when the runner's own
+    wrapper framed the command, its in-band marker already carries the
+    wrapped script's status -- the framed shell's own exit is the last
+    `echo`, not the script's -- so the adapter adds no marker of its own
+    and the runner's `parse_exit` reads the script's failure, not the
+    framing's success."""
+    from atlas_reviewer.runner import parse_exit
+
+    wrapped_failure = b"__ATLAS_START__\nbefore\n__ATLAS_EXIT__=1\n"
+    t = Recorder(
+        ndjson(
+            {"type": "exec_status", "status": "accepted"},
+            exec_result(exit_status=0, stdout=wrapped_failure.decode(), stderr=""),
+        )
+    )
+    out = Sprites2Client(t, "t").exec(NAME, ("/bin/sh", "-c", "false"), b"", 5.0)
+    status, text = parse_exit(out.decode())
+    assert status == 1
+    assert text.count(EXIT_MARKER) == 0
+    assert out.decode().count(f"{EXIT_MARKER}") == 1
+
+
+def test_a_wrapped_successful_command_stays_successful():
+    """The wrapped success case: the wrapper's own zero survives the
+    single-marker contract, and the adapter adds no second marker whose
+    zero would be indistinguishable from the script's."""
+    from atlas_reviewer.runner import parse_exit
+
+    t = Recorder(
+        ndjson(
+            {"type": "exec_status", "status": "accepted"},
+            exec_result(
+                exit_status=0,
+                stdout="__ATLAS_START__\nhi\n__ATLAS_EXIT__=0\n",
+                stderr="",
+            ),
+        )
+    )
+    out = Sprites2Client(t, "t").exec(NAME, ("/bin/sh", "-c", "true"), b"", 5.0)
+    status, _text = parse_exit(out.decode())
+    assert status == 0
+    assert out.decode().count(f"{EXIT_MARKER}") == 1
+
+
+def test_an_unwrapped_call_still_carries_the_apis_exit_status():
+    """Without the runner's wrapper there is no in-band carrier, so the
+    adapter's own marker is what hands the API's exit status to the one
+    exit parse both adapters serve."""
+    from atlas_reviewer.runner import parse_exit
+
+    t = Recorder(
+        ndjson(
+            {"type": "exec_status", "status": "accepted"},
+            exec_result(exit_status=3, stdout="out\n", stderr=""),
+        )
+    )
+    out = Sprites2Client(t, "t").exec(NAME, ("/bin/true",), b"", 5.0)
+    status, text = parse_exit(out.decode())
+    assert status == 3
+    assert "out" in text
+    assert text.count(EXIT_MARKER) == 0
+
+
+def test_an_exec_parser_failure_carries_the_response_evidence():
+    """A truncated result, a non-JSON line and a resultless stream are
+    Sprites failures like any other: each raises with the endpoint and
+    the response's request id attached, so the service's failure relay
+    carries them instead of dropping them."""
+    for stream in (
+        ndjson(
+            exec_result(exit_status=0, stdout="partial", truncated=True),
+            request_id="req-9",
+        ),
+        ok(
+            body=b"not json\n",
+            headers={"Content-Type": "application/x-ndjson", "X-Request-Id": "req-9"},
+        ),
+        ndjson({"type": "exec_status", "status": "accepted"}, request_id="req-9"),
+    ):
+        t = Recorder(stream)
+        try:
+            Sprites2Client(t, "t").exec(NAME, ("/bin/true",), b"", 5.0)
+        except BoundaryError as exc:
+            assert exc.endpoint.startswith("POST ")
+            assert exc.request_id == "req-9"
+        else:
+            raise AssertionError("the parser failure did not raise")

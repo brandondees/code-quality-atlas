@@ -1816,7 +1816,7 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     code, out, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_INCOMPLETE, err
     assert "destroy was NOT verified" in out
-    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name}\n"
+    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name} sprites1\n"
 
     FakeSprites.create(api, sprite_name)
     err = io.StringIO()
@@ -3941,6 +3941,19 @@ def test_a_sprites2_backend_without_its_own_token_is_refused():
             {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES_TOKEN": "t"}
         )
     assert "ATLAS_SPRITES2_TOKEN" in str(exc.value)
+
+
+def test_a_blank_backend_value_selects_the_default():
+    """A present-but-empty `ATLAS_SPRITES_BACKEND` selects the default,
+    like every other optional setting: a deploy template imported with
+    the line left blank (Fly stores the empty secret) is the operator
+    declining to choose, not a misspelling, so the default
+    organization's reviews run instead of every call stopping."""
+    one = cli._live_sprites(
+        {"ATLAS_SPRITES_BACKEND": "", "ATLAS_SPRITES_TOKEN": "org/1/sprites-secret"}
+    )
+    assert isinstance(one, SpritesClient)
+    assert not isinstance(one, Sprites2Client)
 
 
 def test_an_unknown_backend_value_is_refused():

@@ -236,6 +236,8 @@ from atlas_reviewer.picker import (
     shape_facts,
 )
 from atlas_reviewer.ports import (
+    BACKEND_SPRITES1,
+    BACKEND_SPRITES2,
     BoundaryError,
     Clock,
     GitHubReader,
@@ -362,8 +364,6 @@ ENV_SPRITES_BACKEND = "ATLAS_SPRITES_BACKEND"
 # selects the beta organization's adapter (the fork-based review flow
 # selects on the same variable), so switching back is configuration,
 # not a code deploy.
-BACKEND_SPRITES1 = "sprites1"
-BACKEND_SPRITES2 = "sprites2"
 ENV_OPENROUTER_KEY = "ATLAS_OPENROUTER_API_KEY"
 ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 # The baked toolchain archive's path on the controller host (issue #819,
@@ -860,7 +860,10 @@ def _live_wiring(
     deps = Deps(
         github=GitHubClient(transport, tokens),
         sprites=sprites,
-        ledger=FileLedger(_state_dir(args, env) / "runners.ledger"),
+        ledger=FileLedger(
+            _state_dir(args, env) / "runners.ledger",
+            backend=_sprites_backend(env),
+        ),
         harness=SkillBundleHarness(provider, load_bundle(), redactor),
         clock=clock,
         redactor=redactor,
@@ -1596,7 +1599,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     limits=limits,
                     ledger=ledger,
                     sprites=sprites,
-                    runner_ledger=FileLedger(_state_dir(args, env) / "runners.ledger"),
+                    runner_ledger=FileLedger(
+                        _state_dir(args, env) / "runners.ledger",
+                        backend=_sprites_backend(env),
+                    ),
                     redactor=redactor,
                     clock=clock,
                     telemetry=telemetry,
@@ -2160,7 +2166,11 @@ def _sprites_backend(env: Mapping[str, str]) -> str:
     families this deployment ships are accepted, so a misspelling stops
     the command instead of silently selecting whichever backend the typo
     falls nearest."""
-    value = env.get(ENV_SPRITES_BACKEND, BACKEND_SPRITES1)
+    # A present-but-empty value selects the default, like every other
+    # optional setting here: a template line imported blank (Fly stores
+    # the empty secret) is the operator declining to choose, not a
+    # misspelling, and must not stop every review on the default org.
+    value = env.get(ENV_SPRITES_BACKEND, BACKEND_SPRITES1) or BACKEND_SPRITES1
     if value not in (BACKEND_SPRITES1, BACKEND_SPRITES2):
         raise UsageError(
             f"{ENV_SPRITES_BACKEND} must be {BACKEND_SPRITES1} or "
@@ -2190,20 +2200,24 @@ def _cmd_sweep(args: argparse.Namespace, run: _Run) -> int:
     # The ledger lists a live review's runner too; sweeping during a review
     # would destroy it mid-run, so sweep waits its turn like review does.
     with _review_lock(args, env):
-        ledger = FileLedger(_state_dir(args, env) / "runners.ledger")
+        backend = _sprites_backend(env)
+        ledger = FileLedger(_state_dir(args, env) / "runners.ledger", backend=backend)
         _require_force_live(args, ledger.pending())
         for name in named:
             ledger.record(name)
-        results = sweep(api, ledger)
+        results = sweep(api, ledger, backend=backend)
     out.writelines(f"{name}: {_swept_line(r)}\n" for name, r in results.items())
     out.write(f"{len(results)} runner(s) in the ledger\n")
     verified = all(
-        r.cleanup is CleanupStatus.DESTROYED_VERIFIED for r in results.values()
+        r.kept is None and r.cleanup is CleanupStatus.DESTROYED_VERIFIED
+        for r in results.values()
     )
     return EXIT_OK if verified else EXIT_BOUNDARY
 
 
 def _swept_line(result: Swept) -> str:
+    if result.kept is not None:
+        return f"kept in the ledger: {result.kept} -- sweep that backend"
     if result.cleanup is CleanupStatus.DESTROYED_VERIFIED and not result.deleted:
         return "already absent, nothing deleted (verified absent)"
     return result.cleanup.value
@@ -2327,7 +2341,9 @@ def _probe_protocol(
 ) -> bool:
     env = run.env
     clock: Clock = SystemClock()
-    ledger = FileLedger(_state_dir(args, env) / "runners.ledger")
+    ledger = FileLedger(
+        _state_dir(args, env) / "runners.ledger", backend=_sprites_backend(env)
+    )
     concurrency = _probe_concurrency(args)
     names = [runner_name(clock) for _ in range(concurrency)]
     if len(set(names)) != len(names):
@@ -2378,7 +2394,10 @@ def _probe_review_sequence(
     tools = DEFAULT_TOOLS if args.tools == "review" else (TRIVIAL_TOOL,)
     outcome = run_disposable(
         args.sprites_factory(env),
-        FileLedger(_state_dir(args, env) / "runners.ledger"),
+        FileLedger(
+            _state_dir(args, env) / "runners.ledger",
+            backend=_sprites_backend(env),
+        ),
         RunnerJob(tarball, tools, diagnose=True, unpack=limits),
         name=runner_name(clock),
         deadline_s=args.deadline_seconds,
@@ -2536,7 +2555,10 @@ def _probe_setup_timing(
     under."""
     spec = _local_setup_spec(args)
     clock: Clock = SystemClock()
-    ledger = FileLedger(_state_dir(args, run.env) / "runners.ledger")
+    ledger = FileLedger(
+        _state_dir(args, run.env) / "runners.ledger",
+        backend=_sprites_backend(run.env),
+    )
     names = [runner_name(clock) for _ in range(_probe_concurrency(args))]
     if len(set(names)) != len(names):
         raise UsageError("the concurrent probes' runner names collided; rerun")
