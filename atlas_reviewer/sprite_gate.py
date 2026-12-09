@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: MIT
+"""The org-wide Sprite concurrency gate: one process runs at most its
+share of the org's running Sprites, and a create the org refuses with a
+429 is waited out, not failed.
+
+One review starts one Sprite per lens, so a review whose planned lenses
+outnumber the org's running limit alone asks for more Sprites than the
+org allows, and two reviews -- the service and a bench probe, or two
+pull requests -- compete for the same slots whatever either does alone.
+The 2026-12-08 live review showed the shape: its creates drew
+`concurrent_sprite_limit_exceeded` 429s while another review held the
+org's running Sprites, lenses that exhausted their waits were never run,
+and the review still posted with incomplete coverage.
+
+The gate has two halves, both below the runner so the runner's own
+lifecycle and schedules are untouched:
+
+- `SpriteSlotLimiter` caps the lens Sprites one process holds at once.
+  A lens worker acquires its slot before it provisions and holds it to
+  the attempt's end, so both in-flight creates and running lens Sprites
+  stay under the cap, and lenses beyond it queue in arrival order
+  instead of all hammering create. The cap is the org's `running_limit`
+  read off `GET /v1/sprites` when the client can read it, else the
+  `ATLAS_SPRITES_RUNNING_LIMIT` setting, else the plan's default -- and
+  a headroom (`ATLAS_SPRITES_HEADROOM`) is left for the reviews another
+  process runs, because two processes share no memory: the limiter is
+  shared across every review in one process, keyed by the org identity
+  the live client carries, and across processes the honest sharing is
+  the 429 wait below, not a lock this process cannot see the others
+  through.
+- `ReviewGate` wraps the Sprites API and waits a create out: a 429 the
+  body classifies `concurrent_sprite_limit_exceeded` means a slot is
+  busy elsewhere, so the create retries on the create backoff's
+  schedule -- bounded waits, jitter, the server's own wait honored when
+  it names one -- until a slot frees or the review's remaining time can
+  no longer fund the lens's own work; a 429 the body classifies
+  `sprite_creation_rate_limited` names `retry_after_seconds`, and that
+  is the wait. When the wait runs out, the lens counts as not run with
+  its honest reason; a body whose own `retryable` is false is final
+  without a wait, the #1034 rule.
+
+The per-process cap keeps a review's own fan-out inside the org's
+limits; the headroom is what keeps a second process's reviews possible;
+the 429 wait is what keeps any review -- here or in another process --
+from failing lenses over a busy org that is about to free a slot.
+
+The fork-per-lens flow gates through the same seam: a fork flow's
+client carries its own org identity, so it shares its own org's limiter
+and waits its own 429s out, whatever the main flow's process is doing.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+
+from atlas_reviewer.ports import (
+    BoundaryError,
+    Clock,
+    Json,
+    RateLimitedError,
+    SpritesApi,
+)
+from atlas_reviewer.runner import CREATE_BACKOFF, CreateRefusedError
+from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
+
+CONCURRENT_LIMIT_CODE = "concurrent_sprite_limit_exceeded"
+RATE_LIMIT_CODE = "sprite_creation_rate_limited"
+RUNNING_LIMIT_ENV = "ATLAS_SPRITES_RUNNING_LIMIT"
+HEADROOM_ENV = "ATLAS_SPRITES_HEADROOM"
+DEFAULT_RUNNING_LIMIT = 10
+DEFAULT_HEADROOM = 2
+# The slot queue's wake poll: a release notifies, and the poll is the
+# safety net for a waiter whose notify raced the queue's front, bounded
+# so a wait never overshoots its caller's remaining time by much.
+SLOT_POLL_S = 0.2
+# Below this a wait is not worth an event; the same threshold the
+# runner's own create-slot wait records at.
+_QUEUED_NOTE_S = 0.1
+
+
+def _sleep(seconds: float) -> None:
+    """The gate's own sleep, as a module function so the tests can
+    advance a fake clock through it the way they do the runner's."""
+    time.sleep(seconds)
+
+
+class SpriteQueueExhausted(CreateRefusedError):
+    """The create waited out every org capacity 429 and the review's
+    remaining time can no longer fund the lens's own work: the lens
+    counts as not run, the caller's fixed reason says why, and the
+    details stay on the trace and the telemetry."""
+
+
+def org_key(api: SpritesApi) -> str | None:
+    """The org identity the client carries, or None when it names none:
+    a fake, a local runner or an api from another path is gated by its
+    own object, not by an org it cannot name."""
+    key = getattr(api, "org_key", None)
+    return key if isinstance(key, str) and key else None
+
+
+def running_limit_of(api: SpritesApi) -> int | None:
+    """The org's `running_limit` read off the api's org-limits call, or
+    None when the client carries no such read, the read fails, or the
+    body does not name a positive integer limit -- a read the gate
+    cannot trust is a read it does not use."""
+    source = getattr(api, "org_limits", None)
+    if source is None:
+        return None
+    try:
+        limits = source()
+    except BoundaryError:
+        return None
+    if not isinstance(limits, Mapping):
+        return None
+    value = limits.get("running_limit")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+class SpriteSlotLimiter:
+    """A fair FIFO cap on the lens Sprites one process holds against one
+    org: `acquire` queues the caller behind the waiters already in line
+    and serves the front of the line when a slot frees; a release wakes
+    the queue. A waiter whose caller's remaining time runs out leaves
+    the line and reports it, so a queued lens's own deadline is honest
+    about the wait instead of unbounded."""
+
+    def __init__(self, limit: int) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("the Sprite slot limit must be a positive integer")
+        self._limit = limit
+        self._held = 0
+        self._cond = threading.Condition()
+        self._line: deque[object] = deque()
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def waiting(self) -> int:
+        with self._cond:
+            return len(self._line)
+
+    def acquire(self, remaining: Callable[[], float]) -> bool:
+        """Take a slot, in queue order, or report the queue ran past the
+        caller's remaining time. `remaining` is read fresh on every
+        wait, so a caller whose deadline moves out from under it -- the
+        review's clock -- waits against the time it actually has."""
+        ticket: object = object()
+        with self._cond:
+            self._line.append(ticket)
+        try:
+            while True:
+                with self._cond:
+                    if self._held < self._limit and (
+                        not self._line or self._line[0] is ticket
+                    ):
+                        self._held += 1
+                        if self._line and self._line[0] is ticket:
+                            self._line.popleft()
+                        return True
+                    left = remaining()
+                    if left <= 0:
+                        return False
+                    self._cond.wait(timeout=min(left, SLOT_POLL_S))
+        finally:
+            with self._cond:
+                if ticket in self._line:
+                    self._line.remove(ticket)
+                self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            self._held = max(self._held - 1, 0)
+            self._cond.notify_all()
+
+
+_limiters: dict[str, SpriteSlotLimiter] = {}
+_registry_lock = threading.Lock()
+
+
+def limiter_for(
+    key: str, running_limit: Callable[[], int | None] | None = None
+) -> SpriteSlotLimiter:
+    """The org's limiter for this process: the first caller resolves the
+    cap and every later caller shares it, so concurrent reviews in one
+    process queue on one line. The probe runs before the registry says
+    the limiter exists, so the api read decides the cap only when no
+    limiter was built yet."""
+    with _registry_lock:
+        found = _limiters.get(key)
+        if found is not None:
+            return found
+    limit = _resolve_limit(running_limit)
+    with _registry_lock:
+        return _limiters.setdefault(key, SpriteSlotLimiter(limit))
+
+
+def _resolve_limit(running_limit: Callable[[], int | None] | None) -> int:
+    """The per-process share of the org's running limit: the org's own
+    number (the setting first, else the API's read, else the plan's
+    default) less the headroom left for the reviews other processes
+    run, never below one."""
+    org = _org_limit(running_limit)
+    return max(1, org - _headroom())
+
+
+def _org_limit(running_limit: Callable[[], int | None] | None) -> int:
+    raw = os.environ.get(RUNNING_LIMIT_ENV)
+    if raw is not None:
+        return _positive_int(RUNNING_LIMIT_ENV, raw)
+    read = running_limit() if running_limit is not None else None
+    return read if read is not None else DEFAULT_RUNNING_LIMIT
+
+
+def _headroom() -> int:
+    raw = os.environ.get(HEADROOM_ENV)
+    if raw is None:
+        return DEFAULT_HEADROOM
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{HEADROOM_ENV} must be a non-negative integer") from exc
+    if value < 0:
+        raise ValueError(f"{HEADROOM_ENV} must be a non-negative integer")
+    return value
+
+
+def _positive_int(name: str, raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+class SpriteSlot:
+    """One lens's held slot; released when the lens's attempt ends,
+    whatever ended it."""
+
+    def __init__(self, limiter: SpriteSlotLimiter) -> None:
+        self._limiter = limiter
+
+    def release(self) -> None:
+        self._limiter.release()
+
+
+class ReviewGate:
+    """One review's gate over one Sprites API: the create waits the
+    org's 429s out under the review's own deadline, and the lens
+    workers take their slots from the org limiter in fair order.
+
+    The slot is held by the lens worker from before its first create to
+    the attempt's end, so the cap counts a lens's whole Sprite life --
+    the create, the runner, the destroy -- and an in-flight create is
+    never a second count on top of the Sprite it becomes."""
+
+    def __init__(
+        self,
+        api: SpritesApi,
+        limiter: SpriteSlotLimiter,
+        clock: Clock,
+        deadline: float,
+        reserve_s: float,
+        telemetry: Telemetry | None,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        self._api = api
+        self._limiter = limiter
+        self._clock = clock
+        self._deadline = deadline
+        self._reserve_s = reserve_s
+        self._telemetry = telemetry
+        self._sleep = sleep or _sleep
+
+    @property
+    def limit(self) -> int:
+        return self._limiter.limit
+
+    def remaining(self) -> float:
+        """The time left that may be spent waiting: the review's wall
+        less the reserve the lens's own work needs, so queueing never
+        spends the room a lens attempt would run in."""
+        return self._deadline - self._clock.monotonic() - self._reserve_s
+
+    def acquire_slot(self, purpose: str) -> SpriteSlot | None:
+        """Take the next slot for one lens, queued in fair order, or
+        None when the queue ran past the review's remaining time. The
+        wait, when it was one worth naming, is the event's own record,
+        tagged with the lens that waited."""
+        queued_at = self._clock.monotonic()
+        if not self._limiter.acquire(self.remaining):
+            if self._telemetry is not None:
+                self._telemetry.record(
+                    "sprite slot",
+                    "queue exhausted",
+                    {"purpose": purpose},
+                    status=ERROR,
+                )
+            return None
+        waited = self._clock.monotonic() - queued_at
+        if self._telemetry is not None and waited >= _QUEUED_NOTE_S:
+            self._telemetry.record(
+                "sprite slot",
+                "waited",
+                {"purpose": purpose, "waited_s": round(waited, 1)},
+            )
+        return SpriteSlot(self._limiter)
+
+    def create(self, name: str) -> None:
+        """The create, with the org's 429s waited out: a concurrent
+        capacity 429 waits on the create backoff's schedule -- bounded
+        waits with jitter, the server's own wait honored when it names
+        one -- until the org frees a slot or the review's remaining time
+        can no longer fund the lens's own work; a creation-rate 429
+        waits what the body's `retry_after_seconds` asks. A body whose
+        own `retryable` is false is final without a wait. When the wait
+        runs out the lens counts as not run with its honest reason, and
+        the refusal keeps the runner's own cleanup rules."""
+        attempt = 0
+        while True:
+            try:
+                self._api.create(name)
+                return
+            except RateLimitedError as exc:
+                if exc.retryable is False:
+                    raise
+                delay = CREATE_BACKOFF.wait(attempt, exc.retry_after)
+                left = self.remaining()
+                if left <= 0:
+                    self._exhausted(name, exc, attempt)
+                waited = min(delay, left)
+                self._waited(name, exc, attempt, waited)
+                self._sleep(waited)
+                attempt += 1
+
+    def _waited(
+        self, name: str, exc: RateLimitedError, attempt: int, waited: float
+    ) -> None:
+        if self._telemetry is None:
+            return
+        self._telemetry.record(
+            "create",
+            "sprites 429 wait",
+            {
+                "runner": name,
+                "code": exc.error_code or "unclassified",
+                "attempt": attempt + 1,
+                "wait_s": round(waited, 1),
+                "retry_after_s": (
+                    None if exc.retry_after is None else round(exc.retry_after, 1)
+                ),
+                **failure_evidence(exc),
+            },
+        )
+
+    def _exhausted(self, name: str, exc: RateLimitedError, attempt: int) -> None:
+        if self._telemetry is not None:
+            self._telemetry.record(
+                "create",
+                "sprite queue exhausted",
+                {
+                    "runner": name,
+                    "code": exc.error_code or "unclassified",
+                    "attempts": attempt + 1,
+                    **failure_evidence(exc),
+                },
+                status=ERROR,
+                error=str(exc),
+            )
+        raise SpriteQueueExhausted(
+            f"no Sprite slot freed for runner {name} before the review's "
+            "deadline reserved for the lens's own work"
+        ) from exc
+
+    def set_network_policy(self, name: str, rules: Sequence[Json]) -> None:
+        self._api.set_network_policy(name, rules)
+
+    def get_network_policy(self, name: str) -> Json:
+        return self._api.get_network_policy(name)
+
+    def set_memory_limit(self, name: str, limit_mb: int) -> None:
+        self._api.set_memory_limit(name, limit_mb)
+
+    def exec(
+        self,
+        name: str,
+        argv: Sequence[str],
+        stdin: bytes,
+        timeout_s: float,
+        first_byte_s: float | None = None,
+    ) -> bytes:
+        return self._api.exec(name, argv, stdin, timeout_s, first_byte_s)
+
+    def write_file(
+        self, name: str, path: str, data: bytes, timeout_s: float | None = None
+    ) -> int | None:
+        return self._api.write_file(name, path, data, timeout_s)
+
+    def delete(self, name: str) -> None:
+        self._api.delete(name)
+
+    def exists(self, name: str) -> bool:
+        return self._api.exists(name)
+
+
+def review_gate(
+    api: SpritesApi,
+    *,
+    clock: Clock,
+    deadline: float,
+    reserve_s: float,
+    telemetry: Telemetry | None,
+    sleep: Callable[[float], None] | None = None,
+) -> ReviewGate | None:
+    """The review's gate over `api`, or None when the api is not a live
+    Sprites client: a client that names no org gets no gate, so the
+    fakes and the local runner keep the behavior they test, and the
+    gate's own tests bring the gate in through the org identity they
+    name. The limiter is the org's shared one for this process; the cap
+    it was built with stands for the process's lifetime, because a cap
+    that moves under queued reviews is not a cap."""
+    key = org_key(api)
+    if key is None:
+        return None
+    limiter = limiter_for(key, running_limit=lambda: running_limit_of(api))
+    return ReviewGate(api, limiter, clock, deadline, reserve_s, telemetry, sleep=sleep)
+
+
+def reset_registry() -> None:
+    """Empty the limiter registry: the tests' seam, so a suite that
+    shares one process starts each case's org from a fresh cap."""
+    with _registry_lock:
+        _limiters.clear()
