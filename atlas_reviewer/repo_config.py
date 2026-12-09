@@ -62,7 +62,7 @@ Today's keys:
   shares; the merge-base reads below neither honor nor name these two.
 
 - `review_model_tier:` / `review_strong_paths:` (D1172) /
-  `review_fast_paths:` (D1180) -- the model
+  `review_fast_paths:` (D1175) -- the model
   tier the repo's reviews run on, one of the three names `model_tier`
   defines, the path patterns whose changes run on the strong tier, and
   the low-risk patterns a change must match in full to run on the fast
@@ -870,7 +870,7 @@ _UNUSABLE_FAST_PATHS_NOTE = (
 
 @dataclass(frozen=True)
 class ModelTierRead:
-    """The repo's model-tier lines (D1172, D1180): the tier its reviews
+    """The repo's model-tier lines (D1172, D1175): the tier its reviews
     run on, None when it set none, the path patterns whose changes run
     on the strong tier, and the low-risk patterns a change must match in
     full to run on the fast tier. `note` names a line that was present
@@ -902,7 +902,7 @@ class _PathList:
 
 def _model_tier(text: str) -> ModelTierRead:
     """The `review_model_tier:`, `review_strong_paths:` and
-    `review_fast_paths:` lines' values (D1172, D1180). One line per key.
+    `review_fast_paths:` lines' values (D1172, D1175). One line per key.
     Each key is read on its own: an unusable tier line does not drop a
     usable strong list, because that list only ever raises the tier."""
     tier: str | None = None

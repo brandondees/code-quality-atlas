@@ -162,7 +162,7 @@ def test_a_floor_with_no_model_or_on_a_tenant_endpoint_is_named_not_served():
 
 
 def test_a_change_wholly_inside_the_fast_paths_runs_on_the_fast_tier():
-    """D1180: every changed file must match; the repo's own tier line
+    """D1175: every changed file must match; the repo's own tier line
     does not hold a low-risk change on a higher tier."""
     docs = ("docs/a.md", "README.md")
     for repo_tier in (None, STRONG):

@@ -6095,7 +6095,7 @@ class _NoTransport:
 
 
 def test_a_dry_run_routes_a_wholly_low_risk_change_to_the_fast_tier(tmp_path):
-    """D1180 end to end: every changed path matches the merge-base
+    """D1175 end to end: every changed path matches the merge-base
     `review_fast_paths:`, so the review asks for the fast tier."""
     fixtures = _fixture_copy(tmp_path)
     (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model tiers (D1172, D1180): three names for the model a review runs on.
+"""Model tiers (D1172, D1175): three names for the model a review runs on.
 
 The operator names the models. `ATLAS_MODEL` is the **standard** tier, as
 it always was; `ATLAS_MODEL_FAST` and `ATLAS_MODEL_STRONG` name a cheaper
@@ -13,7 +13,7 @@ merge-base `REVIEW.md` (`repo_config.ModelTierRead`):
 - `review_model_tier:` is the tier its reviews run on.
 - `review_strong_paths:` lists path patterns. A change that touches a
   matching path runs on the strong tier whatever the first line says.
-- `review_fast_paths:` (D1180) lists the low-risk path patterns. A
+- `review_fast_paths:` (D1175) lists the low-risk path patterns. A
   change whose every changed path matches one runs on the fast tier
   whatever the first line says. A strong path wins over it, and so
   does the installation's tier floor.
@@ -101,7 +101,7 @@ def choose_tier(
     """The tier for one review, and the model to switch to.
 
     The repo's `review_model_tier:` is the starting tier, standard when
-    it set none. D1180: when every changed path matches
+    it set none. D1175: when every changed path matches
     `review_fast_paths:`, the change is low-risk by the repo's own rule
     and the tier is fast. A changed path that matches
     `review_strong_paths:` makes it strong, over both. Then the tier needs a model: the operator's for

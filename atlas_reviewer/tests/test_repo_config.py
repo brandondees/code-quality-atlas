@@ -948,7 +948,7 @@ def test_an_over_bound_file_names_the_model_tier_keys():
 
 
 def test_the_reviewed_repos_review_md_names_its_fast_paths():
-    """D1180: the low-risk list, read beside the other two tier lines."""
+    """D1175: the low-risk list, read beside the other two tier lines."""
     read = read_repo_config(
         _tarball(
             {
