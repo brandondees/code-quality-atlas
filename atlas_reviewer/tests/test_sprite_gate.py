@@ -19,16 +19,28 @@ from atlas_reviewer.coordinator import (
     HALTED_REASON,
     SPRITE_QUEUE_REASON,
     SPRITE_QUEUE_REPROVISION_REASON,
+    _provisioned_report,
+    _start_background_sweep,
 )
-from atlas_reviewer.domain import CleanupStatus
-from atlas_reviewer.fakes import ScriptedLensModel
+from atlas_reviewer.domain import (
+    CleanupStatus,
+    RunnerReport,
+    RunnerStatus,
+)
+from atlas_reviewer.fakes import MemoryLedger, ScriptedLensModel
+from atlas_reviewer.lens_loop import SharedSweep, Spend
 from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
     RateLimitedError,
     RefusedError,
 )
-from atlas_reviewer.runner import RETRY_AFTER_CAP_S, lens_runner_name
+from atlas_reviewer.redact import Redactor, redact
+from atlas_reviewer.runner import (
+    RETRY_AFTER_CAP_S,
+    TOOLCHAIN_ROOT,
+    lens_runner_name,
+)
 from atlas_reviewer.sprite_gate import (
     CONCURRENT_LIMIT_CODE,
     RATE_LIMIT_CODE,
@@ -324,6 +336,99 @@ def test_a_queue_that_runs_out_on_the_reprovision_says_the_reprovision(
     assert CleanupStatus.DESTROY_UNVERIFIED.value not in destroy_outcomes, (
         destroy_outcomes
     )  # fmt: skip
+
+
+def test_a_halted_review_spends_no_reprovision():
+    """A halt that lands between the first runner's failure and the
+    re-provision leaves the re-provision unspent: no second create is
+    even attempted, and the note names the halt instead of a fresh
+    Sprite. Kills the unguarded re-provision: the second provision call
+    would run and the halt note would never appear."""
+    spend = Spend(LIMITS.resolve())
+    provisioned: list[int] = []
+
+    def provision():
+        provisioned.append(1)
+        return RunnerReport(
+            RunnerStatus.FAILED,
+            CleanupStatus.DESTROYED_VERIFIED,
+            "cqa-rev-x",
+            "the runner failed",
+        )
+
+    spend.halt("model key out of credit")
+    report, note, earlier = _provisioned_report(
+        provision,
+        turns=(),
+        deadline=FakeClock().monotonic() + 600.0,
+        clock=FakeClock(),
+        scrub=redact,
+        telemetry=None,
+        lens=LENS,
+        spend=spend,
+    )
+    assert provisioned == [1]
+    assert report.status is RunnerStatus.FAILED
+    assert "halted" in note, note
+    assert len(earlier) == 1
+
+
+def test_a_sweep_thread_starting_after_a_halt_creates_nothing():
+    """A halt that lands between the review's off-decision and the sweep
+    thread's start stops the sweep too: no Sprite is created for an
+    optional pre-pass of a review that stopped, and the waiting lenses
+    read a finished memo instead of parking."""
+    spend = Spend(LIMITS.resolve())
+    sprites = OrgSprites()
+    telemetry = Telemetry(FakeClock(), None)
+    trees = SourceTrees(
+        source_tarball(SWEEP_BASE_FILES, TOP),
+        source_tarball(SWEEP_HEAD_FILES, TOP),
+        OLD,
+        HEAD,
+    )
+
+    class HaltingClaim(SharedSweep):
+        """The memo whose claim is the moment the halt lands: the review's
+        own off-decision has already passed, so the thread launch is the
+        next reader of the halt."""
+
+        def claim_background(self):
+            spend.halt("model key out of credit")
+            return True
+
+    shared = HaltingClaim()
+    _start_background_sweep(
+        EVENT,
+        SWEEP_DIFF,
+        trees,
+        (LENS,),
+        shared,
+        sprites=sprites,
+        runner_ledger=MemoryLedger(),
+        redactor=Redactor(),
+        clock=FakeClock(),
+        telemetry=telemetry,
+        deadline=FakeClock().monotonic() + 600.0,
+        gate=None,
+        create_retries=0,
+        bridge_root="/tmp/does-not-matter",
+        setup=None,
+        python_candidates=None,
+        toolchain=None,
+        toolchain_root=TOOLCHAIN_ROOT,
+        spend=spend,
+        changed=frozenset({"clamp.py"}),
+    )
+    for thread in threading.enumerate():
+        if thread.name == "atlas-mutant-sweep":
+            thread.join(30)
+    assert [call for call in sprites.calls if call[0] == "create"] == []
+    skipped = [
+        event for event in telemetry.events
+        if event.phase == "mutant sweep" and event.step == "background skipped"
+    ]  # fmt: skip
+    assert len(skipped) == 1, [event.step for event in telemetry.events]
 
 
 def test_a_halt_that_lands_during_the_slot_wait_never_provisions(tmp_path, monkeypatch):

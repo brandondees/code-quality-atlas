@@ -1411,19 +1411,28 @@ def _start_background_sweep(
             # after `complete`: the event is already set.
             shared_sweep.finish_background()
 
-    _start_sweep_thread(run, shared_sweep, telemetry)
+    _start_sweep_thread(run, shared_sweep, telemetry, spend)
 
 
 def _start_sweep_thread(
     run: Callable[[], None],
     shared_sweep: SharedSweep,
     telemetry: Telemetry | None,
+    spend: Spend,
 ) -> None:
     """The background sweep's thread launch: a daemon thread running the
-    sweep under the review's own span context, and a start that raised --
-    thread exhaustion, an interpreter already shutting down -- releasing
-    the waiters itself, because a sweep nobody will run must not park
-    them; the outcome is named in the telemetry."""
+    sweep under the review's own span context, a halt that landed between
+    the review's own off-decision and this launch -- a concurrent lens's
+    refusal can land that fast -- starting no sweep at all, because a
+    stopped review provisions no Sprite for its optional pre-pass, and a
+    start that raised -- thread exhaustion, an interpreter already
+    shutting down -- releasing the waiters itself, because a sweep nobody
+    will run must not park them; the outcome is named in the telemetry."""
+    if spend.halted:
+        shared_sweep.finish_background()
+        if telemetry is not None:
+            telemetry.record("mutant sweep", "background skipped", {"why": "halted"})
+        return
     context = copy_context()
     thread = threading.Thread(
         target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
@@ -2483,6 +2492,7 @@ def _review_one(
         scrub=scrub,
         telemetry=telemetry,
         lens=lens,
+        spend=spend,
     )
     result = replace(
         _result(key, ledger.attempts(key), resolved, index),
@@ -2544,11 +2554,14 @@ def _provisioned_report(
     scrub: Callable[[str], str],
     telemetry: Telemetry | None,
     lens: str,
+    spend: Spend | None,
 ) -> tuple[RunnerReport, str, tuple[RunnerReport, ...]]:
     """One provisioning of the lens's runner, with the one re-provision
     behind it: a runner that failed -- or whose create was refused --
     before the lens's first model call is provisioned once more on a
-    fresh Sprite, bounded by what the review's wall has left. Returns the
+    fresh Sprite, bounded by what the review's wall has left -- and not
+    spent at all when the review has halted in the meantime, because a
+    stopped review provisions no Sprite. Returns the
     standing report, the re-provision note (empty when there was none),
     and the earlier runners' reports -- every runner's report is kept, so
     an unverified delete of the first reaches the draft. A refusal the
@@ -2568,7 +2581,14 @@ def _provisioned_report(
         # A refused create can land after the wall -- the create loop's
         # give-up carries no trailing deadline check -- and with no time
         # left there is nothing to re-provision across.
-        if clock.monotonic() >= deadline or len(turns):
+        if (
+            clock.monotonic() >= deadline
+            or len(turns)
+            or (spend is not None and spend.halted)
+        ):
+            # A halt that landed before the re-provision is the same
+            # answer as a spent wall: the refusal propagates, and the
+            # stopped review creates no fresh Sprite.
             raise
         if telemetry is not None:
             telemetry.record(
@@ -2593,6 +2613,12 @@ def _provisioned_report(
     first_failure = _re_provision_note(first, len(turns), deadline, clock, scrub)
     if first_failure is None:
         return first, note, earlier
+    if spend is not None and spend.halted:
+        # The review stopped while this lens's first runner ran: the
+        # re-provision would create a Sprite the halted review will
+        # never use, so the failed first report stands and the note
+        # names the halt instead of a fresh Sprite.
+        return first, "the review halted before its re-provision", (first,)
     if telemetry is not None:
         telemetry.record(
             "runner", "re-provisioned", {"lens": lens, "why": first_failure}
