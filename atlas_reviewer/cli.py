@@ -2403,10 +2403,12 @@ SETUP_TIMING_NOTE = "setup timed; the review body did not run"
 class _SetupWait:
     """One setup command's detached-wait record, read back from the
     runner's telemetry: the wait the launch-to-exit-marker poll loop
-    measured, the polls it took, and the command's exit status."""
+    measured, the polls it took, and the command's exit status. A wait
+    the record did not carry as a number is None, never zero: an
+    unmeasured wait cannot sit under the ceiling."""
 
     command: int
-    waited_s: float
+    waited_s: float | None
     polls: int
     exit_status: int | None
 
@@ -2433,7 +2435,9 @@ def _setup_waits(events: Sequence[Event]) -> tuple[_SetupWait, ...]:
         waits.append(
             _SetupWait(
                 int(match[1]),
-                float(waited) if isinstance(waited, (int, float)) else 0.0,
+                float(waited)
+                if isinstance(waited, (int, float)) and not isinstance(waited, bool)
+                else None,
                 polls if isinstance(polls, int) and not isinstance(polls, bool) else 0,
                 exit_status
                 if isinstance(exit_status, int) and not isinstance(exit_status, bool)
@@ -2512,18 +2516,22 @@ def _probe_setup_timing(
         ok = _setup_timing_usable(
             report, waits, len(spec.commands), args.setup_ceiling_seconds
         )
+        measured = [w.waited_s for w in waits if w.waited_s is not None]
+        fields: dict[str, str | int | float] = {
+            "runner": name,
+            "status": report.status.value,
+            "commands_timed": len(waits),
+            "waits_unmeasured": len(waits) - len(measured),
+            "polls": sum(w.polls for w in waits),
+        }
+        if measured or not waits:
+            # The longest measured wait. With waits recorded and none of
+            # them measured the field is absent, not zero: a zero here
+            # would read as a zero-second wait.
+            fields["waited_s"] = max(measured, default=0.0)
         telemetry.record(
-            "setup-timing",
-            f"runner {name}",
-            {
-                "runner": name,
-                "status": report.status.value,
-                "commands_timed": len(waits),
-                "waited_s": max((w.waited_s for w in waits), default=0.0),
-                "polls": sum(w.polls for w in waits),
-            },
-            status=OK if ok else ERROR,
-        )  # fmt: skip
+            "setup-timing", f"runner {name}", fields, status=OK if ok else ERROR
+        )
         usable = ok and usable
     return usable
 
@@ -2624,10 +2632,16 @@ def _write_setup_timing(
         out.write(f"== {header} ==\n")
     _write_report(report, out)
     for wait in waits:
-        over = f" -- over the {ceiling:g}s ceiling" if wait.waited_s > ceiling else ""
+        if wait.waited_s is None:
+            waited, over = "wait not measured", " -- no usable wait was recorded"
+        else:
+            waited = f"waited {wait.waited_s:.1f}s"
+            over = (
+                f" -- over the {ceiling:g}s ceiling" if wait.waited_s > ceiling else ""
+            )
         out.write(
             f"setup command {wait.command}: exit {wait.exit_status}, "
-            f"waited {wait.waited_s:.1f}s over {wait.polls} "
+            f"{waited} over {wait.polls} "
             f"poll{'s' if wait.polls != 1 else ''}{over}\n"
         )
 
@@ -2641,7 +2655,12 @@ def _setup_timing_usable(
     return (
         report.status is RunnerStatus.COMPLETED
         and len(waits) == commands
-        and all(wait.exit_status == 0 and wait.waited_s <= ceiling for wait in waits)
+        and all(
+            wait.exit_status == 0
+            and wait.waited_s is not None
+            and wait.waited_s <= ceiling
+            for wait in waits
+        )
     )
 
 

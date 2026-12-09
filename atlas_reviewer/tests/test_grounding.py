@@ -1489,9 +1489,12 @@ def test_the_cap_holds_per_lens_with_a_cut_named():
 
 def test_an_owned_clean_run_shows_its_exit_only():
     """A clean run's silence is not evidence: the owning lens's block ends
-    the command at its exit line, whatever passing output the tool printed
-    -- pytest's pass summary would otherwise spend the block's evidence
-    budget on output that says nothing."""
+    the command at its exit line and drops the passing output the tool
+    printed -- pytest's pass summary would otherwise spend the block's
+    evidence budget on output that says nothing. The one thing a clean
+    run still carries, in its owning lens's block, is the coverage
+    summary its own coverage config printed (D110); this run printed
+    none."""
     plan = grounding_plan(WORKFLOW)
 
     def run(commands):

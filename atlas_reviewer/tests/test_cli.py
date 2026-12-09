@@ -1246,6 +1246,54 @@ def test_probe_runner_setup_timing_exits_3_over_the_ceiling(tmp_path, monkeypatc
     assert api.live_names() == ()
 
 
+@pytest.mark.parametrize("recorded", [None, "12.0", True], ids=repr)
+def test_probe_runner_setup_timing_exits_3_on_an_unmeasured_wait(
+    tmp_path, monkeypatch, recorded
+):
+    """A setup-wait record whose `waited_s` is missing, not a number, or
+    a bool is a failed measurement, like its neighbors `polls` and
+    `exit_status`: the probe exits 3 instead of reading the wait as zero
+    seconds, which would sit under any ceiling (the mutant that coerces
+    such a wait to 0.0 passes the probe and fails here). The probe's own
+    telemetry record says the same: the wait is counted unmeasured and
+    carries no `waited_s`, never a zero."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    review_md = setup_spec_dir(tmp_path)
+    real = Telemetry.record
+
+    def record(self, phase, step, fields=None, **kwargs):
+        if fields is not None and "waited_s" in fields and "(detached)" in step:
+            fields = {k: v for k, v in fields.items() if k != "waited_s"}
+            if recorded is not None:
+                fields["waited_s"] = recorded
+        return real(self, phase, step, fields, **kwargs)
+
+    monkeypatch.setattr(Telemetry, "record", record)
+    api = FakeSprites(rules=(ExecRule("pip install", "", 0),))
+    events = tmp_path / "e.jsonl"
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--events", str(events)],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_BOUNDARY
+    text = out.getvalue()
+    assert "status: completed" in text
+    assert "setup command 1: exit 0, wait not measured over " in text
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+    (timing,) = [
+        record
+        for record in map(json.loads, events.read_text().splitlines())
+        if record["phase"] == "setup-timing"
+    ]
+    assert timing["waits_unmeasured"] == 1
+    assert "waited_s" not in timing
+
+
 def test_probe_runner_setup_timing_scrubs_the_setup_output(tmp_path):
     """A setup command that fails quoting a credential hands that text to
     the run's note, and the note reaches the report: it is scrubbed the

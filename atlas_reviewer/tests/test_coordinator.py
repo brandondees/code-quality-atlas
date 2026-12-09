@@ -318,6 +318,28 @@ def test_a_failed_lens_is_recorded_in_the_telemetry_with_its_cause(tmp_path):
     assert not [e for e in clean_telemetry.events if e.step == "failed"]
 
 
+def test_a_reused_settled_lens_failure_records_no_new_failed_event(tmp_path):
+    """D1042's update, pinned (issue #1046): the failure event belongs to
+    the run that failed. A later review that reuses the lens's settled
+    failure from the ledger makes no model call and records no new
+    `lens / failed` event (the mutant that records the failure on the
+    reuse branch too writes a second event here and fails)."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    bad = finding(note="x")
+    turn = final(finding(severity="nit"), bad)
+    first = Telemetry(FakeClock())
+    review(tmp_path, [READ_ALL, turn, turn] * 2, telemetry=first)
+    assert len([e for e in first.events if e.step == "failed"]) == 1
+
+    again = Telemetry(FakeClock())
+    result, _model, _ = review(tmp_path, [], telemetry=again)
+    (lens,) = result.lenses
+    assert lens.state is LensState.FAILED
+    # The empty script answers no call: the reuse made none.
+    assert not [e for e in again.events if e.step == "failed"]
+
+
 def test_a_failed_lens_reason_is_on_its_trace_span(tmp_path):
     """#926, Brandon's scope: the failed lens's own why lives on its trace
     span -- the place debug detail is allowed -- so the posted comment can
@@ -2404,6 +2426,34 @@ def test_a_timed_out_command_partial_with_a_clean_sibling_cannot_hold_the_review
     assert "Every selected lens ran whole" not in draft
     assert "ended partial on a timeout" in draft
     assert "the clean lenses' reads cover the change" in draft
+
+
+def test_the_timeout_headline_names_the_reused_lenses_beside_the_partial_one():
+    """A delta review with a timeout-partial lens and a reused one (#942,
+    issue #984): the headline's timeout sentence is followed by the
+    reused-lens sentence, so the reused lens -- which has no lens entry
+    -- is still accounted for (the mutant that drops the reused-lens
+    append on the timeout branch leaves the headline silent about it and
+    fails here)."""
+    from atlas_reviewer.delta import LensDecision
+
+    result = replace(
+        synthesize(
+            [timed_out(LENS, OTHER_READ, tools=("run_tests",)), clean_sibling()]
+        ),
+        lens_decisions=(
+            LensDecision("reused-lens", True, "the delta does not touch its files"),
+        ),
+    )
+    assert result.reused_lenses == frozenset({"reused-lens"})
+    assert result.coverage_complete
+    draft = render_draft(result, Redactor())
+    assert (
+        "ended partial on a timeout (named in the lens lines); the clean "
+        "lenses' reads cover the change. Every other planned lens ran "
+        "attested or was reused from the earlier review's settled result "
+        "(1 reused)." in draft
+    )
 
 
 def test_a_recovered_timeout_partial_is_not_named_in_the_headline():

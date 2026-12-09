@@ -65,11 +65,13 @@ from atlas_reviewer.redact import (
 
 SOURCE = "CI evidence"
 LABEL = "ci-evidence"
-# The reason prefixes whose text is the adapter exception's own -- a URL,
-# an error message -- and map to the fixed omission detail (issue #926).
-# A cap or page cut's reason ("not read: ...") is controller text and
-# stays.
-_UNUSABLE_PREFIXES = ("could not fetch: ", "malformed: ")
+# The one reason prefix whose text is the controller's own -- a cap or
+# page cut ("not read: ...") -- and stays in the omission. Every other
+# reason maps to the fixed detail (issue #926): a fetch or parse
+# failure's reason carries the adapter exception's text (a URL, an error
+# message), and a reason prefix added later is unposted until it is
+# named here (issue #1050).
+_CONTROLLER_PREFIX = "not read: "
 _UNUSABLE_DETAIL = (
     "the response could not be used; what it would have held is UNKNOWN "
     "in the evidence above"
@@ -79,11 +81,12 @@ _UNUSABLE_DETAIL = (
 def _omission_detail(failure: Missing) -> str:
     """The omission's detail, for the post: a cap or page cut's reason is
     controller text and stays; a fetch or parse failure's reason carries
-    the adapter exception's own text and maps to the fixed detail. The
-    full reason stays on the Missing item, UNKNOWN in the evidence."""
-    if failure.reason.startswith(_UNUSABLE_PREFIXES):
-        return _UNUSABLE_DETAIL
-    return failure.reason
+    the adapter exception's own text and maps to the fixed detail, and so
+    does any reason this function does not know. The full reason stays on
+    the Missing item, UNKNOWN in the evidence."""
+    if failure.reason.startswith(_CONTROLLER_PREFIX):
+        return failure.reason
+    return _UNUSABLE_DETAIL
 
 
 def ci_block(
