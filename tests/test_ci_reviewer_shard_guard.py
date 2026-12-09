@@ -17,6 +17,7 @@ over the suite's real collected node ids, the plugin hook that enforces
 it, and the matrix/invocation lockstep in ci.yml -- in the repo's
 established `test_ci_*` shape."""
 
+import re
 import subprocess
 import sys
 from functools import lru_cache
@@ -34,6 +35,7 @@ E2E_ID = (
     "atlas_reviewer/tests/test_snapshot.py"
     "::test_the_anchor_fixture_runs_offline_through_eval_run"
 )
+_INVOCATION = re.compile(r"^python -m pytest atlas_reviewer/tests(?:\s|$)")
 
 
 @lru_cache(maxsize=1)
@@ -99,11 +101,16 @@ def test_the_matrix_and_the_invocations_agree_on_the_shard_count():
 
 
 def _suite_invocations() -> list[str]:
-    invocations = [
-        step["run"]
-        for step in _reviewer_tests_job()["steps"]
-        if "pytest atlas_reviewer/tests" in (step.get("run") or "")
-    ]
+    """The reviewer-tests job's suite commands, matched exactly: a step's
+    `run` counts here only where a line opens with the literal interpreter
+    plus module plus path -- a mention in prose, an option value or a
+    differently rooted invocation must not inflate the count the guards
+    below walk."""
+    invocations = []
+    for step in _reviewer_tests_job()["steps"]:
+        for line in (step.get("run") or "").splitlines():
+            if _INVOCATION.match(line.strip()):
+                invocations.append(line.strip())
     assert invocations, "the reviewer-tests job carries no suite invocation"
     return invocations
 
@@ -213,10 +220,25 @@ def test_the_hook_enforces_the_partition_it_defines():
         assert shard_of(node_id, 2) == (0 if node_id in first else 1), node_id
 
 
-def test_the_hook_rejects_a_malformed_shard_spec():
-    """A malformed `--shard` (out-of-range index) must be a usage error,
-    not a silently full or silently empty run -- an empty run would report
-    a green shard that tested nothing."""
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "7/6",  # index past the total
+        "6/6",  # the first invalid index a count drift would produce
+        "0/0",  # a zero-shard total
+        "2/0",  # the same, written the way a matrix edit might leave it
+        "x/6",  # a non-integer index
+        "1/x",  # a non-integer total
+        "1",  # a bare index with no total
+        "/6",  # a bare total with no index
+        "1/",  # a trailing separator with no total
+    ],
+)
+def test_the_hook_rejects_a_malformed_shard_spec(spec):
+    """A malformed `--shard` -- out-of-range index, zero total, non-integer
+    half, missing half -- must be a usage error, not a silently full or
+    silently empty run: an empty run would report a green shard that
+    tested nothing, and a full run would quietly drop the split."""
     completed = subprocess.run(
         [
             sys.executable,
@@ -226,7 +248,7 @@ def test_the_hook_rejects_a_malformed_shard_spec():
             "--collect-only",
             "-q",
             "--shard",
-            "7/6",
+            spec,
             "-p",
             "no:cacheprovider",
         ],
@@ -237,9 +259,35 @@ def test_the_hook_rejects_a_malformed_shard_spec():
         check=False,
     )
     assert completed.returncode == pytest.ExitCode.USAGE_ERROR, (
-        f"an out-of-range --shard exited {completed.returncode}, not a "
-        f"usage error:\n{completed.stdout}\n{completed.stderr}"
+        f"--shard={spec!r} exited {completed.returncode}, not a usage "
+        f"error:\n{completed.stdout}\n{completed.stderr}"
     )
+
+
+def test_the_zero_based_boundary_spec_is_valid():
+    """`0/6` is the valid lower boundary of the 0-based split -- pinned
+    here so a future validation tightening cannot turn the first shard
+    into a usage error and empty the matrix's first entry."""
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            SMALL_MODULE,
+            "--collect-only",
+            "-q",
+            "--shard",
+            "0/6",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_the_gate_requires_the_shards_and_the_combine_job():
@@ -273,3 +321,38 @@ def test_the_gate_requires_the_shards_and_the_combine_job():
             f"the gate's fail-check ignores a {result} reviewer-coverage "
             "job -- a coverage-floor regression would not fail the gate"
         )
+
+
+def test_the_combine_job_combines_and_reports_from_the_config_floor():
+    """The combine job's enforcement step must stay exactly the pair that
+    makes the combined total the floor's judge: a `coverage combine` over
+    the uploaded shard files, then a bare `coverage report` that reads
+    `fail_under` from pyproject.toml. A dropped combine would report one
+    shard's partial data; a `--fail-under` flag on the report would let
+    the CI floor drift from the config table the local gate reads -- the
+    single source of truth this wiring exists to keep."""
+    ci = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
+    steps = {
+        step.get("name", ""): step for step in ci["jobs"]["reviewer-coverage"]["steps"]
+    }
+    enforce = next(
+        (name for name in steps if name.startswith("Combine the shards' coverage")),
+        None,
+    )
+    assert enforce is not None, (
+        "the reviewer-coverage job no longer carries the combine-and-enforce "
+        "step -- the coverage floor has no CI enforcement point"
+    )
+    run_text = steps[enforce].get("run") or ""
+    lines = [line.strip() for line in run_text.splitlines() if line.strip()]
+    assert "coverage combine coverage-shards/coverage-shard-*.coverage" in lines, (
+        f"the combine step no longer folds the uploaded shard files: {lines!r}"
+    )
+    assert "coverage report" in lines, (
+        f"the combine step no longer runs the report that enforces the floor: {lines!r}"
+    )
+    assert not any("--fail-under" in line for line in lines), (
+        "the combine step carries a --fail-under flag -- the floor must come "
+        "from pyproject.toml's [tool.coverage.report], the same table the "
+        "local gate reads, not from a ci.yml literal that can drift"
+    )

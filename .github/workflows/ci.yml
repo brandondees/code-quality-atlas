@@ -1276,11 +1276,13 @@ jobs:
           merge-multiple: true
       - name: Combine the shards' coverage and enforce the floor
         # `coverage combine` folds every shard's data file into one .coverage;
-        # the shards ran in identical checkouts (same absolute paths on the
-        # hosted runners), so the recorded file paths line up without path
-        # aliasing. `coverage report` then enforces fail_under from
-        # pyproject.toml -- no --fail-under flag here, so the floor stays
-        # wherever the config says and cannot drift from the local gate.
+        # the data files record repo-relative paths ([tool.coverage.run]
+        # relative_files), so the combine matches by repo-relative path and
+        # does not depend on the shards and this job checking the repo out
+        # to identical absolute directories. `coverage report` then
+        # enforces fail_under from pyproject.toml -- no --fail-under flag
+        # here, so the floor stays wherever the config says and cannot
+        # drift from the local gate.
         run: |
           coverage combine coverage-shards/coverage-shard-*.coverage
           coverage report
