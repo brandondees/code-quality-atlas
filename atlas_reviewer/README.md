@@ -1542,7 +1542,10 @@ the lenses end to end through a scripted reviewer, and can exit 0, 4 or 5
   digest read-back, so a write that lands short fails in the probe and
   not in a paid run.
 
-Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`.
+Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`. CI
+runs this suite as parallel shards selected with `--shard=I/N` (a stable
+hash of each node id assigns every test to exactly one shard; the shard
+count and the coverage combine live in `.github/workflows/ci.yml`).
 
 ## The agentic dry run reaches and runs the lenses
 

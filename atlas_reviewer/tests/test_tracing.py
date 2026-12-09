@@ -1909,7 +1909,17 @@ def test_a_dead_collector_does_not_hold_process_exit():
             capture_output=True,
         )
     finally:
+        # The join comes before any close: the accept loop times out every
+        # 0.2s, so it observes `stop` within that bound -- closing the
+        # listening socket while the thread sat inside `accept()` would
+        # instead raise `OSError: [Errno 9] Bad file descriptor` in the
+        # thread and surface as a PytestUnhandledThreadExceptionWarning,
+        # which the pytest config turns into an error. If the thread ever
+        # fails to stop within the bound, the closes below still run and
+        # the error filter -- not this test's assertions -- is what turns
+        # the hang into a visible failure.
         stop.set()
+        thread.join(timeout=10)
         sock.close()
         for conn in held:
             conn.close()

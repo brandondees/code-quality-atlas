@@ -1077,8 +1077,10 @@ jobs:
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
     # fast suites behind it. A separate service boundary with its own suite
-    # and its own coverage run against the same [tool.coverage.report] floor
-    # (docs/plans/2026-11-06-manual-reviewer-service.md). Fully offline:
+    # and its own coverage run against the same [tool.coverage.report]
+    # floor (docs/plans/2026-11-06-manual-reviewer-service.md) -- collected
+    # here per shard and enforced over the combined total by the
+    # `reviewer-coverage` job below. Fully offline:
     # GitHub is a fixture directory, the Sprites runner is the in-memory
     # fake, the model provider is the offline one (OpenRouter, GitHub
     # App minting and Sprites are driven only through recorded fakes) --
@@ -1112,8 +1114,33 @@ jobs:
     # suite with the honest anchor eval-run, whose grounding pre-pass runs
     # the anchor tree's own declared CI commands under their own bounds --
     # with headroom for runner variance, without letting a hung run eat
-    # hours.
+    # hours. The honest anchor eval-run is itself the slowest single thing
+    # that can land in one shard (the split is by node id, so it sits in
+    # exactly one), so the bound is per shard and unchanged.
     timeout-minutes: 30
+    # The suite runs as parallel shards instead of one job: the whole suite
+    # measured ~10m30s of pytest wall time on the hosted runner's two xdist
+    # workers (run 48191900661, attempt 2), the slowest required check on
+    # every PR. Six shards put the whole path -- the slowest shard plus the
+    # coverage combine -- at about two and a half minutes (run 48203086567,
+    # shard jobs 1m39s-2m13s). The split is a stable hash of the node id
+    # (atlas_reviewer/tests/conftest.py's `--shard=I/N`), so the matrix's
+    # shard count here and the count the invocation names must stay in
+    # lockstep -- tests/test_ci_reviewer_shard_guard.py reads the matrix
+    # from this file and proves the shards partition the suite's collected
+    # tests exactly once. The hash balances test counts, not durations: its
+    # balance rests on no single test dominating the suite, which the first
+    # sharded run disproved (one test waited out its retry paths' real
+    # backoff for ~395 seconds and dragged its shard to about four times
+    # the fastest) and this PR's test fix restored -- a future test that
+    # dominant again shows up as one shard's wall time far past the rest.
+    # fail-fast false, as in the `liveness` matrix: a shard failing is
+    # independent evidence, and the coverage-combine job below still runs
+    # only when every shard is green.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1153,27 +1180,45 @@ jobs:
       # PATH for every later step (pip-tools, pip-audit, ruff, pytest,
       # tooling.cli included).
       - run: pip install --require-hashes --ignore-installed -r requirements.txt
+      # `--shard=${{ matrix.shard }}/6` selects this job's partition of the
+      # suite (the conftest hook above); the count must stay in lockstep
+      # with the matrix's `shard:` list -- the shard guard reads the matrix
+      # from this file and proves the partition over the collected ids.
       - name: reviewer service tests (atlas_reviewer)
-        # `-n auto`: the suite spreads over the runner's cores. pytest-cov
-        # merges coverage across the xdist workers into one report, so the
-        # same [tool.coverage.report] floor is enforced over the whole
-        # suite as before -- verified against live runs, including
-        # order-shuffled ones. The suite is offline and its tests share no
-        # mutable state (the per-context markers and facts are reset per
-        # test), which is what makes worker parallelism safe here; the
-        # shuffle runs are also what surfaced and pinned the reset_events
-        # gap this PR fixes in call_facts.py.
+        # `-n auto`: the shard spreads over the runner's cores, so the
+        # matrix's shards and xdist's workers parallelize at two levels.
+        # Coverage is collected but NOT judged here: a single shard holds
+        # only a fraction of the suite's data, so the shared floor could
+        # only fail against it meaninglessly -- `--cov-report=` suppresses
+        # the report and `--cov-fail-under=0` keeps pytest-cov's own
+        # fail_under application (which reads the same pyproject table and
+        # fires on the data even with the report suppressed, the round-1
+        # blocker on the sharding PR) from exiting the shard. Each shard's
+        # data file is uploaded and the `reviewer-coverage` job below
+        # combines all six and enforces the same [tool.coverage.report]
+        # floor over the combined total, the number the unsharded run used
+        # to enforce.
+        # The suite is offline and its tests share no mutable state (the
+        # per-context markers and facts are reset per test), which is what
+        # makes worker parallelism safe here; the shuffle runs are also
+        # what surfaced and pinned the reset_events gap a past PR fixed in
+        # call_facts.py.
         #
         # The pull-request arm deselects the honest anchor eval-run: the
         # pre-pass's real declared-command executions it alone carries are
         # the anchor tree's own full test suite and type check, and PRs
         # exercise that wiring scaled down instead (the same module's
-        # scaled runs) while pushes to main pay it whole.
+        # scaled runs) while pushes to main pay it whole. The deselection
+        # carries into every shard (each shard deselects the same id), and
+        # the node-id split means the honest run itself sits in exactly one
+        # shard -- on the push arm it runs exactly once across the matrix,
+        # where it ran before sharding.
         # tests/test_ci_reviewer_e2e_selection.py keeps the deselected id
         # pointing at a test that exists.
         if: github.event_name == 'pull_request'
         run: >-
-          python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer -n auto
+          python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
+          --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
           --deselect "atlas_reviewer/tests/test_snapshot.py::test_the_anchor_fixture_runs_offline_through_eval_run"
       - name: reviewer service tests (atlas_reviewer, with the honest anchor eval-run)
         # The full-suite arm: every non-PR trigger (pushes to main,
@@ -1181,7 +1226,73 @@ jobs:
         # suite with the honest anchor eval-run included, so its failure
         # fails this job and the gate, never a silent skip.
         if: github.event_name != 'pull_request'
-        run: python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer -n auto
+        run: >-
+          python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
+          --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
+      - name: Rename the shard's coverage data file for upload
+        # The un-prefixed `.coverage` is a dotfile, which artifact upload
+        # skips unless told otherwise -- renaming sidesteps the flag and
+        # gives each shard's file a name the combine step can list.
+        run: mv .coverage "coverage-shard-${{ matrix.shard }}.coverage"
+      - name: Upload the shard's coverage data
+        # Uploaded only when the shard's pytest passed (a later step after
+        # a failed one is skipped): the combine job runs on success of the
+        # whole matrix, so data from a red shard would never be read.
+        # if-no-files-found: error keeps a silently empty upload (a future
+        # rename of the data file, a changed COVERAGE_FILE default) from
+        # shrinking the combined denominator to green.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reviewer-coverage-${{ matrix.shard }}
+          path: coverage-shard-${{ matrix.shard }}.coverage
+          if-no-files-found: error
+
+  reviewer-coverage:
+    # Combines the `reviewer-tests` shards' coverage data files and
+    # enforces the same [tool.coverage.report] floor over the combined
+    # total -- the enforcement point the sharded shards cannot each carry
+    # (a shard holds a fraction of the suite's data). Runs only when the
+    # whole matrix succeeded: a red shard fails the gate through
+    # `reviewer-tests` itself, and there is no honest combined figure to
+    # report from a partial matrix. When `reviewer-tests` skips -- the
+    # path filters on a docs-only PR, or the restack-skip -- this job
+    # skips with it and the `gate` aggregator counts the skip as passing,
+    # exactly as it counts the skipped shards.
+    needs: reviewer-tests
+    if: needs.reviewer-tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # The checkout exists for the coverage config: `coverage report` reads
+      # the [tool.coverage.report] floor (and the run section's branch mode
+      # and omits) from pyproject.toml at the repo root, the same
+      # single-source floor the suites enforce locally.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+      - run: pip install --require-hashes --ignore-installed -r requirements.txt
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: reviewer-coverage-*
+          path: coverage-shards
+          merge-multiple: true
+      - name: Combine the shards' coverage and enforce the floor
+        # `coverage combine` folds every shard's data file into one .coverage;
+        # the data files record repo-relative paths ([tool.coverage.run]
+        # relative_files), so the combine matches by repo-relative path and
+        # does not depend on the shards and this job checking the repo out
+        # to identical absolute directories. `coverage report` then
+        # enforces fail_under from pyproject.toml -- no --fail-under flag
+        # here, so the floor stays wherever the config says and cannot
+        # drift from the local gate.
+        run: |
+          coverage combine coverage-shards/coverage-shard-*.coverage
+          coverage report
 
   liveness-shards:
     # Computes the liveness matrix from the parity key itself, so a new
@@ -1374,7 +1485,7 @@ jobs:
     # counts as passing -- the skipped-means-passing semantics that
     # preserves #339's per-step gating at job granularity (a docs-only PR
     # skips the Python jobs and the gate still goes green).
-    needs: [changes, lint, tests, reviewer-tests, liveness-shards, liveness, sweep-plan-pins]
+    needs: [changes, lint, tests, reviewer-tests, reviewer-coverage, liveness-shards, liveness, sweep-plan-pins]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1389,11 +1500,12 @@ jobs:
           needs.lint.result == 'failure' || needs.lint.result == 'cancelled' ||
           needs.tests.result == 'failure' || needs.tests.result == 'cancelled' ||
           needs.reviewer-tests.result == 'failure' || needs.reviewer-tests.result == 'cancelled' ||
+          needs.reviewer-coverage.result == 'failure' || needs.reviewer-coverage.result == 'cancelled' ||
           needs.liveness-shards.result != 'success' ||
           needs.liveness.result == 'failure' || needs.liveness.result == 'cancelled' ||
           needs.sweep-plan-pins.result == 'failure' || needs.sweep-plan-pins.result == 'cancelled'
         run: |
-          echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} reviewer-tests=${{ needs.reviewer-tests.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
+          echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
           exit 1
       - name: Materialize the pass-marker file
         # The restack-skip marker's write side (the read side is the

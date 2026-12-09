@@ -3719,9 +3719,16 @@ def test_a_rate_limited_create_degrades_only_that_lens(tmp_path, monkeypatch):
     assert "not started: the sandbox could not be created" in draft
 
 
-def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(tmp_path):
+def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(
+    tmp_path, monkeypatch
+):
     """A 502 on one lens's tree upload fails that runner; the review keeps
     the other lens's result and cannot approve on the gap."""
+    # The retry paths below wait out their real backoff otherwise, and the
+    # retry schedule's sleeps are not what this test exercises -- every
+    # neighboring failure-path test in this file stands the sleeps down
+    # the same way.
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
     refused_names = {_sprite_name(f"{OTHER}:{i}") for i in range(2, 8)}
 
     class Lost(LocalSprites):
