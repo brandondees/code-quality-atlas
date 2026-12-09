@@ -142,7 +142,12 @@ otherwise. `ATLAS_MODEL` and `ATLAS_PROVIDERS` select the model and the
 `provider.only` pin. The webhook service's review child, the
 `python -m atlas_reviewer review` process, receives `ATLAS_MODEL`,
 `ATLAS_PROVIDERS`, `ATLAS_ALLOW_SAFETY_RETENTION`, `ATLAS_REQUIRE_ZDR`,
-and `ATLAS_KEY_CEILING_USD`. It does not receive
+`ATLAS_KEY_CEILING_USD`, and the source tree's size limits,
+`ATLAS_MAX_ARCHIVE_BYTES`, `ATLAS_MAX_UNPACKED_BYTES` and
+`ATLAS_MAX_MEMBERS` (`source_limits`: the compressed archive's cap,
+default 128 MiB, and the unpacked tree's, default 1 GiB and 200,000
+members, each refused outside its bounds with the variable named). It
+does not receive
 `ATLAS_MAX_OUTPUT_TOKENS`, the webhook secret, or the App private key.
 The one-off Machine is the review process itself, not that child.
 

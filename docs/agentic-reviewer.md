@@ -272,9 +272,12 @@ None of them changes the one-shot path's behaviour except phase 1, which
 improves the context both paths share, and phase 2's archive check (D39),
 which the one-shot source upload now also passes: it refuses, before any
 runner is created, an archive that is not a readable gzip tar, that unpacks
-past 256 MiB, that has more than 50,000 members (files, directories and
+past the configured unpack cap (default 1 GiB, `ATLAS_MAX_UNPACKED_BYTES`),
+that has more than the configured member cap (default 200,000,
+`ATLAS_MAX_MEMBERS`; files, directories and
 links), or that holds a member whose parent directory is not an earlier
-entry, which a repository can reach well under the 9 MiB compressed cap. Live runs need a fresh yes from the
+entry, which a repository can reach well under the compressed cap
+(default 128 MiB, `ATLAS_MAX_ARCHIVE_BYTES`). Live runs need a fresh yes from the
 owner at every phase.
 
 | Phase | Scope | Gate to start |

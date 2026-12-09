@@ -1875,19 +1875,25 @@ fetched with the GitHub App (`--event`, needing the three `ATLAS_GITHUB_*`
 variables). On Fly the image has no checkout tarball, so
 `--sequence review` there uses `--event` and `ATLAS_EVENT_JSON` instead
 of `--tarball`. Those commands are in
-[`deploy-fly.md`](deploy-fly.md). Both sources are held to the review's caps: 9 MiB compressed, and
-256 MiB or 50,000 members unpacked, counted from the tar headers across
-every gzip member before any runner exists (`source_archive.py`); an
-archive past them, or not a gzip tar, is refused. The header walk fails
+[`deploy-fly.md`](deploy-fly.md). Both sources are held to the review's caps:
+128 MiB compressed by default, and 1 GiB or 200,000 members unpacked,
+counted from the tar headers across every gzip member before any runner
+exists (`source_archive.py`); an archive past them, or not a gzip tar, is
+refused, with the cap named. The compressed cap and the two unpack caps are
+settings: `ATLAS_MAX_ARCHIVE_BYTES`, `ATLAS_MAX_UNPACKED_BYTES` and
+`ATLAS_MAX_MEMBERS` raise or lower them for the deployment (`source_limits`),
+and every check of a run — the pre-runner refusal, the runner's own, the
+quote checker, the bridge staging — reads the same configured object. The
+header walk fails
 closed: it reads the blocks itself and accepts only what `git archive`
 writes, in a form GNU tar reads the same way. That means plain-octal
 header numbers; member types `git archive` writes; a pax global `comment`
 and per-member `path`, `linkpath` and `mtime`, each at most once; metadata
-entries of at most 1 MiB and 16 MiB in all; paths of plain segments, within
-4,096 bytes, 64 deep and 1,000,000 segments in all, each member's parent
+entries of at most 1 MiB and 64 MiB in all; paths of plain segments, within
+4,096 bytes, 64 deep and 4,000,000 segments in all, each member's parent
 directory listed as an entry before it (so unpacking creates no directory
 the walk did not count); and zero padding after the end block. Every other
-header is refused (D39).
+header is refused (D39, raised by D1111).
 
 `probe-runner --sequence setup-timing` times the repo's declared setup
 (D1014, slice 3 of the post-#966 plan): the spec is parsed from the local
@@ -2802,13 +2808,15 @@ a `Bridge` to the caller.
 - **Staging** (`bridge_staging.py`, D31 Option B). git is found at
   `/usr/bin/git` or `/bin/git` before anything is uploaded. The merge-base
   and head tarballs, plus an optional default-branch tarball, are each at
-  most 9 MiB compressed and 256 MiB or 50,000 members unpacked
-  (`source_archive.py`, counted from the tar headers in memory across every
-  gzip member, refusing any header it cannot fully read), and any
+  most 128 MiB compressed (the configured cap, `ATLAS_MAX_ARCHIVE_BYTES`)
+  and 1 GiB or 200,000 members unpacked (`source_archive.py`, counted from
+  the tar headers in memory across every gzip member, refusing any header
+  it cannot fully read), and any
   other is refused before a runner exists. The one-shot reviewer's source
   upload and `probe-runner` are checked the same way, so they now also
-  refuse a non-gzip archive, a repository of over 50,000 members
-  (files, directories and links), which can fit well under 9 MiB, and one
+  refuse a non-gzip archive, a repository of over the configured member
+  cap (files, directories and links), which can fit well under the
+  compressed cap, and one
   with a member whose parent directory is not an earlier entry. Each is
   uploaded through the source-upload exec shape, then all are committed in
   one exec into a bare repository with a fixed identity and date. That
