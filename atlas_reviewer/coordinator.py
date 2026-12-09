@@ -1118,7 +1118,7 @@ def review_lenses(
     history acquisition, the last slow step before the review clock
     starts.
 
-    D1170: `installation` carries the installation's settings-page
+    D1169: `installation` carries the installation's settings-page
     defaults for the ceiling and the wall. Each applies only when the
     reviewed repo's `REVIEW.md` does not set that value, and is clamped
     and noted the way the repo's own value is.
@@ -1189,7 +1189,7 @@ def review_lenses(
                 note for note in (read.note, clamp_note, config.wall.note) if note
             ),
             # D1165: the repo's own wall, from the same merge-base read;
-            # D1170: else the installation's default.
+            # D1169: else the installation's default.
             repo_wall_s=wall_set,
             repo_wall_source=wall_source,
             # D1163: a diff past the base size scales the derived limits,

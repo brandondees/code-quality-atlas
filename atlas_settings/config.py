@@ -69,7 +69,7 @@ _MIN_SESSION_KEY_CHARS = 32
 _CAP_RE = re.compile(r"\A[0-9]{1,7}(\.[0-9]{1,2})?\Z")
 
 
-# The review wall's shape (D1170): the digits a repo's own
+# The review wall's shape (D1169): the digits a repo's own
 # `review_wall_seconds:` line takes.
 _WALL_RE = re.compile(r"\A[0-9]{1,6}\Z")
 
@@ -256,7 +256,7 @@ def parse_review_limits(
     raw_ceiling: str, raw_wall: str
 ) -> tuple[Decimal | None, int | None]:
     """The submitted review-limit defaults as the store takes them
-    (D1170): the per-review ceiling in the daily cap's grammar and
+    (D1169): the per-review ceiling in the daily cap's grammar and
     bounds, and the review wall as a whole number of seconds. An empty
     field is None, "no default". Either field failing refuses both with
     the fixed phrase, so one submit is one write or none."""

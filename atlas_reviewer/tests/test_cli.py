@@ -3428,7 +3428,7 @@ def test_a_dry_run_clamps_a_repo_wall_to_the_operators_longest_wall(tmp_path):
 def test_a_dry_run_applies_the_installations_defaults_where_the_repo_set_none(
     tmp_path,
 ):
-    """D1170 end to end: the installation's wall and ceiling defaults
+    """D1169 end to end: the installation's wall and ceiling defaults
     reach the review through its environment, are clamped like a repo's
     own values, and the draft names the installation as their source."""
     fixtures = _fixture_copy(tmp_path)

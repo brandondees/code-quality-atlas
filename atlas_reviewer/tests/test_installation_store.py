@@ -741,7 +741,7 @@ def test_credentials_without_consent_are_refused_at_commit(tmp_path):
 def test_the_review_limits_are_set_without_credentials_and_survive_other_writes(
     tmp_path,
 ):
-    """D1170: the two defaults are installation state in their own
+    """D1169: the two defaults are installation state in their own
     right, and no other write drops them."""
     store = _store(tmp_path)
     record = store.set_review_limits("12345", Decimal("15.00"), 5400)

@@ -1305,7 +1305,7 @@ def test_the_coordinator_reads_the_repos_wall_from_the_merge_base(
 
 
 def test_the_installations_defaults_stand_in_where_the_repo_set_none():
-    """D1170: the repo's own value wins, then the installation's
+    """D1169: the repo's own value wins, then the installation's
     default, and the source names who set it."""
     org = InstallationLimits(Decimal(15), 5400.0)
     assert pick_ceiling(Decimal(8), org) == (Decimal(8), REPO_SOURCE)

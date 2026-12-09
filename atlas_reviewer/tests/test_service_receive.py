@@ -7796,7 +7796,7 @@ def test_a_set_app_slug_leaves_no_guard_gap_at_boot(tmp_path, monkeypatch):
 
 
 def test_the_limits_resolver_answers_the_stored_review_limits(tmp_path):
-    """D1170: the stored defaults, with or without credentials; nothing
+    """D1169: the stored defaults, with or without credentials; nothing
     for an installation with no record, an unconfigured store, or a
     deployment with no installation id."""
     from atlas_reviewer.installation_store import InstallationStore

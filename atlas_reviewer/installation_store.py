@@ -79,7 +79,7 @@ _PAYLOAD_FIELDS = (
     "consent_acknowledged_at",
     "updated_at",
 )
-# The review-limit defaults (D1170) joined the record after records were
+# The review-limit defaults (D1169) joined the record after records were
 # already on disk, so a document without them is still one this store
 # wrote: it reads as "none set".
 _OPTIONAL_PAYLOAD_FIELDS = ("review_ceiling_usd", "review_wall_s")
@@ -188,7 +188,7 @@ class InstallationRecord:
     daily_cap_usd: Decimal | None
     consent_acknowledged_at: datetime | None
     updated_at: datetime
-    # The installation's review-limit defaults (D1170): the per-review
+    # The installation's review-limit defaults (D1169): the per-review
     # dollar ceiling and the review wall its repos run under when their
     # own `REVIEW.md` sets none. None means none set.
     review_ceiling_usd: Decimal | None = None
@@ -439,7 +439,7 @@ class InstallationStore:
         ceiling_usd: Decimal | None,
         wall_s: int | None,
     ) -> InstallationRecord:
-        """Set or clear the installation's review-limit defaults (D1170):
+        """Set or clear the installation's review-limit defaults (D1169):
         the per-review dollar ceiling and the review wall its repos run
         under when their own `REVIEW.md` sets none. Each is a positive
         value or nothing, and the two are written together, so the

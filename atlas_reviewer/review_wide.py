@@ -141,13 +141,13 @@ def operator_repo_ceiling_max(env: Mapping[str, str]) -> Decimal:
     return value
 
 
-# Who set a ceiling or a wall that replaces the operator's (D1170): the
+# Who set a ceiling or a wall that replaces the operator's (D1169): the
 # words a clamp note opens with. The reviewed repo's line wins over the
 # installation's default.
 REPO_SOURCE = "the reviewed repo's merge-base REVIEW.md"
 INSTALLATION_SOURCE = "the installation's settings-page default"
 
-# The installation's review-limit defaults (D1170), as the service hands
+# The installation's review-limit defaults (D1169), as the service hands
 # them to the review it starts. The service reads them from the
 # installation store; they are not operator settings, so the service
 # does not pass through a value it finds in its own environment.
@@ -158,7 +158,7 @@ ENV_INSTALLATION_WALL_S = "ATLAS_INSTALLATION_REVIEW_WALL_S"
 @dataclass(frozen=True)
 class InstallationLimits:
     """The review-limit defaults an installation's admin set on the
-    settings page (D1170): the per-review dollar ceiling and the review
+    settings page (D1169): the per-review dollar ceiling and the review
     wall, each None when not set. They apply to every repo the
     installation covers whose own `REVIEW.md` does not set that value."""
 
@@ -168,7 +168,7 @@ class InstallationLimits:
 
 def installation_limits(env: Mapping[str, str]) -> InstallationLimits:
     """The installation's defaults from the review's environment
-    (D1170). An unset or empty variable is "none set"; a set value that
+    (D1169). An unset or empty variable is "none set"; a set value that
     is not a positive figure raises `ValueError` naming the variable."""
     ceiling: Decimal | None = None
     raw = env.get(ENV_INSTALLATION_CEILING_USD, "")
@@ -201,7 +201,7 @@ def pick_ceiling(
     repo_ceiling: Decimal | None, installation: InstallationLimits | None
 ) -> tuple[Decimal | None, str]:
     """The ceiling that replaces the operator's, with who set it
-    (D1170): the reviewed repo's own, else the installation's default,
+    (D1169): the reviewed repo's own, else the installation's default,
     else None."""
     if repo_ceiling is not None or installation is None:
         return repo_ceiling, REPO_SOURCE
@@ -211,7 +211,7 @@ def pick_ceiling(
 def pick_wall(
     repo_wall_s: float | None, installation: InstallationLimits | None
 ) -> tuple[float | None, str]:
-    """The wall that replaces the operator's, with who set it (D1170):
+    """The wall that replaces the operator's, with who set it (D1169):
     the reviewed repo's own, else the installation's default, else
     None."""
     if repo_wall_s is not None or installation is None:
@@ -239,7 +239,7 @@ def clamp_repo_ceiling(
     clamp, empty when nothing was clamped.
 
     Only a ceiling a **repo or its installation** set runs through here
-    (D1170 adds the installation's default; `source` names which): the
+    (D1169 adds the installation's default; `source` names which): the
     operator's own configured ceiling and the default are the operator's
     own choices, and this knob bounds what a repo or an installation may
     raise *to*, not what the operator may configure. Both figures the
@@ -295,7 +295,7 @@ def clamp_repo_wall(
     Above `longest_s` it is clamped to it. Returns the wall and the note
     naming the move, empty when the value stood. The figures the note
     names are the parsed number and the operator's settings, and
-    `source` (D1170: the repo, or its installation's default) is one of
+    `source` (D1169: the repo, or its installation's default) is one of
     this module's two constants, so it is controller text."""
     if repo_wall_s < lens_wall_s:
         return lens_wall_s, _WALL_RAISED_NOTE.format(
@@ -394,7 +394,7 @@ def derive_review_wide(
     review would have had without it; `Derivation.wall_note` names a
     value that was moved.
 
-    D1170: `repo_ceiling` and `repo_wall_s` are also where an
+    D1169: `repo_ceiling` and `repo_wall_s` are also where an
     installation's settings-page default arrives when the repo set none
     (`pick_ceiling`, `pick_wall`); it is treated exactly as the repo's
     own value is, and `repo_wall_source` names who set the wall in the

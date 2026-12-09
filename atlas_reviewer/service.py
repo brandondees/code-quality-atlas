@@ -3106,7 +3106,7 @@ def _tenant_credentials_source(
 def _installation_limits_source(
     store: InstallationStore, env: Mapping[str, str]
 ) -> Callable[[], InstallationLimits]:
-    """The review-limit resolver the runner calls at run time (D1170):
+    """The review-limit resolver the runner calls at run time (D1169):
     the configured installation's stored ceiling and wall defaults, on
     the operator path and the tenant path alike. A store that cannot be
     read raises, and the runner fails the review with the reason named.

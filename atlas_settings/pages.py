@@ -183,7 +183,7 @@ def _cap_section(daily_cap_usd: str | None, csrf: str) -> str:
 def _limits_section(
     review_ceiling_usd: str | None, review_wall_s: int | None, csrf: str
 ) -> str:
-    """The review-limit defaults (D1170). Both fields are refilled with
+    """The review-limit defaults (D1169). Both fields are refilled with
     the stored values, because one submit writes both: an admin changing
     one must not clear the other by leaving it empty."""
     ceiling = (

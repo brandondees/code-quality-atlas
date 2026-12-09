@@ -1458,7 +1458,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             derive_review_wide(
                 limits,
                 1,
-                # D1170: the installation's default stands in where the
+                # D1169: the installation's default stands in where the
                 # repo set none, as it will in the review.
                 repo_ceiling=pick_ceiling(config.ceiling.value, installation)[0],
                 # D1165: the repo's wall replaces the configured one, so
@@ -2091,7 +2091,7 @@ def _wall_left(wall_max: float, launched: float) -> float:
 
 
 def _installation_limits(env: Mapping[str, str]) -> InstallationLimits:
-    """The installation's review-limit defaults (D1170), validated with
+    """The installation's review-limit defaults (D1169), validated with
     the other limits so an unusable value is a clean usage error before
     anything runs."""
     try:

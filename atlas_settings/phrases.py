@@ -100,7 +100,7 @@ CAP_REFUSED = (
     "max per review remain the outer bounds either way)"
 )
 
-# The review-limit defaults (D1170): what the two values do, and the
+# The review-limit defaults (D1169): what the two values do, and the
 # refusal `config.parse_review_limits` raises with. The bounds it names
 # are `config.MAX_CAP_USD` and the store's `MAX_REVIEW_WALL_S`; the test
 # pins them together so they cannot drift.

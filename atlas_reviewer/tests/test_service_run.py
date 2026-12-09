@@ -2394,7 +2394,7 @@ def test_a_line_that_is_not_a_finding_line_parses_to_none():
 
 
 def test_the_child_env_carries_the_installations_review_limits():
-    """D1170: the parent hands the stored defaults to the child, and a
+    """D1169: the parent hands the stored defaults to the child, and a
     value in the parent's own environment is not the installation's."""
     parent = {
         "PATH": "/usr/bin",

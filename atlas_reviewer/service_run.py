@@ -630,7 +630,7 @@ def child_env(
     tenant run drops that name too: the installation's review never
     sees which operator key the parent holds.
 
-    ``installation`` (D1170) is the installation's review-limit
+    ``installation`` (D1169) is the installation's review-limit
     defaults, read from the installation store for this run. They are
     set here and are not in ``_CHILD_ALLOWED``: a value in the parent's
     own environment is not the installation's and does not pass."""
@@ -691,7 +691,7 @@ def make_runner(
     a store this parent cannot read might hold credentials, and the
     routing rule does not guess.
 
-    ``limits_source`` (D1170) resolves the installation's review-limit
+    ``limits_source`` (D1169) resolves the installation's review-limit
     defaults the same way, fresh at run time. A store it cannot read
     fails the review with the failure named: an unreadable store is not
     evidence that the installation set no limit."""

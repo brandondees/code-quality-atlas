@@ -565,7 +565,7 @@ def _socket_surface(server: Any, path: str, cookie: str | None) -> str:
 
 
 def test_the_admin_sets_and_clears_the_review_limits(tmp_path: Path) -> None:
-    """D1170: one submit writes both defaults, the page shows them and
+    """D1169: one submit writes both defaults, the page shows them and
     refills the form, and the write leaves its own audit line."""
     world = build_world(tmp_path)
     sign_in(world)
