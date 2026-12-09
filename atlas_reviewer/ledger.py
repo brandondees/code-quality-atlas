@@ -61,11 +61,12 @@ class FileLedger:
             # default organization as absence of a runner the beta
             # organization may still host.
             seen: set[str] = set()
-            remaining = [
-                f"{n} {b}" if b else n
-                for n, b in self._entries()
-                if n != name and not (n in seen or seen.add(n))
-            ]
+            remaining = []
+            for n, b in self._entries():
+                if n == name or n in seen:
+                    continue
+                seen.add(n)
+                remaining.append(f"{n} {b}" if b else n)
             tmp = self._path.with_name(self._path.name + ".clearing")
             _write_synced(tmp, "w", "".join(n + "\n" for n in remaining))
             tmp.replace(self._path)
