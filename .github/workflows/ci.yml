@@ -1212,6 +1212,7 @@ jobs:
         run: >-
           python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
           --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
+          --durations=0 --durations-min=0
           --deselect "atlas_reviewer/tests/test_snapshot.py::test_the_anchor_fixture_runs_offline_through_eval_run"
       - name: reviewer service tests (atlas_reviewer, with the honest anchor eval-run)
         # The full-suite arm: every non-PR trigger (pushes to main,
