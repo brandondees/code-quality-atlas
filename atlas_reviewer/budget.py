@@ -149,6 +149,12 @@ class CallLimits:
     because the step is not a review -- its call cap is sized to the
     calls its own inputs need, and the probe's dollar ceiling is its
     spend control. A review's limits never set it."""
+    attempts_per_call: int | None = None
+    """The attempt loop's per-completion bound on a step budget: one
+    planned call plus its retry allowance, so one call's burst of
+    retryable failures cannot spend a later planned call's slots. None on
+    a review's limits: the attempt loop's bound stays the whole call cap,
+    retries drawing from it as they always have."""
 
     def __post_init__(self) -> None:
         if min(self.max_calls, self.max_input_tokens, self.reasoning_max_tokens) < 1:
@@ -157,6 +163,8 @@ class CallLimits:
             raise ValueError("max_output_tokens must exceed the reasoning budget")
         if self.budget_usd <= 0:
             raise ValueError("budget must be positive")
+        if self.attempts_per_call is not None and self.attempts_per_call < 1:
+            raise ValueError("the per-call attempt bound must be positive")
         if self.per_review:
             if self.max_calls > MAX_CALLS_CEILING:
                 raise ValueError(f"at most {MAX_CALLS_CEILING} model calls per review")

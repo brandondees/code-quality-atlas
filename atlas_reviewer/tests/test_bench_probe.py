@@ -1836,6 +1836,9 @@ def test_probe_step_limits_size_the_calls_their_inputs_need():
     assert limits.max_calls == 10
     assert limits.budget_usd == Decimal(10)
     assert limits.per_review is False
+    # One retry allowance per planned call, bounded per completion: one
+    # call's retries cannot spend a later planned call's slots.
+    assert limits.attempts_per_call == 2
     assert cli._probe_step_limits(0, Decimal(10)).max_calls == 1
     assert cli._probe_step_limits(1, Decimal(10)).max_calls == 2
     # The token fields are untouched: the step's calls are checked and
@@ -1904,18 +1907,22 @@ def test_the_planned_judge_prompts_are_the_ones_the_metric_sends():
     assert len(sent) == 3
 
 
-def test_a_judges_spend_past_its_plan_eats_the_verify_step_s_room(
-    tmp_path, monkeypatch
-):
+def test_a_judges_spend_past_its_plan_degrades_the_verify_step(tmp_path, monkeypatch):
     """The probe ceiling is one ceiling on the judge's and the verify
     step's spend together, not one per step: the verify step's budget is
     capped at what the ceiling has left after the judge's calls settled,
     so a judge whose settled spend grew past what the plan priced --
     here, a served reply whose reported cost settles above its
     reservation, the tripwire the budget itself records -- leaves the
-    verify step only the remainder. Fails on revert, where each step's
-    budget carried the whole ceiling and the verify step could reserve
-    past the combined bound."""
+    verify step only the remainder. A ceiling the judge's calls spent
+    past the verify step's plan degrades the verify step to not_run with
+    that named: the judge's results are already paid for, so the report
+    still carries its benchmarks and the probe exits with the review's
+    own code, rather than ending the way the live run did -- a paid
+    judge, a boundary exit, no report. Fails on revert, where each
+    step's budget carried the whole ceiling and the verify step reserved
+    past the combined bound; it also fails on the raise this test
+    replaces, where the probe exits at the boundary with no report."""
     from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
@@ -1985,10 +1992,18 @@ def test_a_judges_spend_past_its_plan_eats_the_verify_step_s_room(
         err=err,
         openrouter_factory=factory,
     )
-    assert code == cli.EXIT_BOUNDARY, err.getvalue()
-    assert "probe ceiling cannot cover the verify step" in err.getvalue()
-    assert "--probe-ceiling-usd" in err.getvalue()
-    # The refusal fired before the verify step's first call: only the
-    # judge's chat requests left the probe, and no report was written.
+    # The review's own exit code: the judge's paid work is not lost to
+    # the verify step's ceiling.
+    assert code == cli.EXIT_OK, err.getvalue()
+    report = json.loads((tmp_path / "probe" / "report.json").read_text())
+    verification = report["verification"]
+    assert "probe ceiling cannot cover the verify step" in verification["not_run"]
+    assert "--probe-ceiling-usd" in verification["not_run"]
+    assert verification["model"] is None
+    # The judge's benchmarks are in the report: the vendor section names
+    # the live judge that ran them.
+    (bench,) = report["benchmarks"]
+    assert bench["vendor_metric"]["judge_model"] == judge_id
+    # The verify step made no call: only the judge's chat requests left
+    # the probe.
     assert len(fake.chat_requests()) == 5
-    assert not (tmp_path / "probe" / "report.json").exists()

@@ -1135,7 +1135,18 @@ class OpenRouterProvider:
             remaining = self._key_status.limit_remaining
         last: BoundaryError | None = None
         retry_after: str | None = None
-        for attempt in range(self.budget.limits.max_calls):
+        # A step budget bounds each completion's attempts at one planned
+        # call plus its retry allowance, so one call's burst of retryable
+        # failures cannot spend a later planned call's slots; a review's
+        # limits keep the whole call cap as the bound, retries drawing
+        # from it as they always have.
+        per_call = self.budget.limits.attempts_per_call
+        attempts = (
+            self.budget.limits.max_calls
+            if per_call is None
+            else min(self.budget.limits.max_calls, per_call)
+        )
+        for attempt in range(attempts):
             if attempt:
                 self._sleep(_retry_wait(retry_after, attempt))
             try:
