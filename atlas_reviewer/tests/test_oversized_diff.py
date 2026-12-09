@@ -650,6 +650,26 @@ def test_the_newest_pages_of_an_open_file_stay_whole(tmp_path):
         assert not any(t.startswith(NOTE) for _, _, t in pages[-PAGE_MASK_KEEP_RECENT:])
 
 
+# ---------------------------- the room check prices the calls still to run
+
+
+@pytest.mark.parametrize("files, share", [(12, 3), (16, 4), (24, 2), (30, 3)])
+def test_a_turn_asking_for_every_file_at_once_is_deferred_not_refused(
+    tmp_path, files, share
+):
+    """D1093. Every changed file asked for in one turn on a 200,000-token
+    window. The room check priced the calls not yet run as empty
+    results, but each is answered with the deferral note at the least:
+    the notes were past the cap and the attempt ended with nothing. The calls still to run are now priced as the note."""
+    pr = oversized_pr(int(NARROW * BYTES_PER_TOKEN * share), files=files)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=files)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert not outcome.causes
+    assert outcome.limit_hit is None
+    assert model.peak_bound <= model.input_cap
+
+
 # ------------------------------------------- the input room's reserve
 
 HELD = "[controller note] This tool result"
