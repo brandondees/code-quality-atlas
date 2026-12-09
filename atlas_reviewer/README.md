@@ -2160,9 +2160,10 @@ turn's assistant message in the next request (the same document's
 only, reaching no file, draft, trace or log, and a response without a
 non-empty `reasoning_details` array of objects (none, an empty one, a
 non-array, or one carrying a non-object entry) produces the assistant
-message the service always sent. `cache_control` is sent on every Anthropic-family
-route (`anthropic/...`) even when no row lists it. OpenRouter does not
-advertise the parameter, and a ZDR Bedrock endpoint still honors it.
+message the service always sent. `cache_control` is sent on every
+Anthropic-family route (`anthropic/...`) even when no row lists it.
+OpenRouter does not advertise the parameter, and a ZDR Bedrock endpoint
+still honors it.
 Other models keep the intersection. Turning ZDR off does not change
 that. `max_tokens` is always the configured output
 cap. `require_parameters` stays true. On the agentic path the unset
