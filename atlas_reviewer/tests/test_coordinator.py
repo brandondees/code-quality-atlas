@@ -4280,6 +4280,55 @@ def test_a_continuation_provisions_the_lens_own_sprite_not_another_fork(tmp_path
     assert len(creates) == 2, creates
 
 
+def test_a_review_whose_lenses_are_all_reused_prepares_no_base(tmp_path):
+    """The fleet starts only for lenses that will actually run: a delta
+    review whose coordinator reuses every planned lens creates, stages,
+    checkpoints and leases nothing -- the prepare's whole cost would buy
+    a base no lens forks, and the dispose would then park on that
+    prepare at the review's end."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    log.append(
+        RoundRecord(
+            EVENT.repo,
+            EVENT.pr_number,
+            OLD,
+            ",".join(PLAN),
+            "COMMENT",
+            (),
+            False,
+            clean_lenses=tuple(PLAN),
+        )
+    )
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=_sprite_name("fleet-base")
+    )
+    reuse = [
+        {
+            "lens": lens,
+            "decision": "reuse",
+            "reason": "the delta touches no file the lens's concern reads",
+        }
+        for lens in PLAN
+    ]
+    try:
+        _result, _ = _lenses(
+            tmp_path, PLAN, ScriptedLensModel([], decisions=tuple(reuse)),
+            models=[ScriptedLensModel([], decisions=tuple(reuse))] * len(PLAN),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            round_log=log, delta=_delta_scope(),
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    creates = [c for c in api.calls if c[0] == "create"]
+    assert creates == [], api.calls[:4]
+    forks = [c for c in api.calls if c[0] == "fork"]
+    assert forks == [], forks
+
+
 def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     """The fork-based flow: the review prepares one base -- created,
     provisioned and staged once -- and every lens's runner is forked from

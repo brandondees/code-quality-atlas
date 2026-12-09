@@ -1521,23 +1521,6 @@ def _review_lenses(
     spend = spend_for_picker(resolved, picker_spend, derivation=derivation)
     started = clock.monotonic()
     deadline = started + resolved.review_wall_s
-    if fleet is not None:
-        # The base's prepare starts here, the review's first moment with
-        # its trees and its setup: it runs in the fleet's own thread while
-        # the delta prelude and the fan-out happen, and the lenses wait on
-        # it only as long as it is still running (fleet.base()).
-        fleet.start(
-            trees=trees,
-            root=f"{bridge_root}-base",
-            unpack=DEFAULT_UNPACK,
-            setup=setup,
-            python_candidates=python_candidates,
-            toolchain=toolchain,
-            toolchain_root=toolchain_root,
-            history_bundle=history.bundle if history is not None else None,
-            history_base=history.base_sha if history is not None else "",
-            deadline_s=max(deadline - clock.monotonic(), 0.0),
-        )  # fmt: skip
     runs: list[_LensRun] = []
     planned = tuple(lenses)
     decisions, prior_records, prior_note, decision_failure = _delta_prelude(
@@ -1578,6 +1561,29 @@ def _review_lenses(
     )
     if org_gate is not None:
         sprites = org_gate
+    if fleet is not None and names:
+        # The base's prepare starts after the delta prelude names the
+        # lenses that will actually run: a review whose every lens is
+        # reused creates, stages and checkpoints nothing. It runs in the
+        # fleet's own thread while the pool spins up and the lenses make
+        # their first model calls, and the lenses wait on it only as long
+        # as it is still running (fleet.base()). The fleet takes the
+        # gated api, so the base's create waits the org's capacity 429s
+        # out under the review's deadline exactly as every lens's does.
+        fleet.api = sprites
+        fleet.api = sprites
+        fleet.start(
+            trees=trees,
+            root=f"{bridge_root}-base",
+            unpack=DEFAULT_UNPACK,
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            history_bundle=history.bundle if history is not None else None,
+            history_base=history.base_sha if history is not None else "",
+            deadline_s=max(deadline - clock.monotonic(), 0.0),
+        )  # fmt: skip
     runner_setup = setup
     # The controller's pre-passes run once per review, not once per lens:
     # the first lens to reach each runs it on its own runner and the
