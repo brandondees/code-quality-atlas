@@ -762,6 +762,77 @@ within two limits: a lens that ran again as a continuation has one
 line per run, and each line describes that run's last attempt, so
 masking on an attempt that was retried is not shown.
 
+**Second live run (2026-12-09), the same diff at a new head, read from
+the D1105 lines.** A one-line commit gave #1093 a new head
+(`c6498458`); the owner's `/atlas review` queued an ordinary full
+review, not a delta. A repeat command on the first head had been
+dropped as a duplicate
+([#1112](https://github.com/brandondees/code-quality-atlas/issues/1112)).
+The posted review: all 8 planted defects reported (the first run
+missed one), 8 of 9 changed files not read in full, 146 model calls,
+$2.199743910 settled, about 28 minutes. This time the trace was
+exported. What the 20 `lens summary` lines show:
+
+- *Ten lenses, each run twice.* Entries 1-10 are the first round and
+  11-20 a continuation round over the files left unread. This is why
+  the post lists each lens twice under "Lenses run".
+- *No masking, deferral or held-back result on any run.* `page_masks`
+  is empty on all 20 and no run names a limit.
+- *Why: the diff is not larger than this model's window.* Every line
+  records an input room of 872,000 tokens and a 436,000-token share
+  for the mask to start at. The busiest run made 26 tool calls. Had
+  every one been a full 32 KiB diff page, that is 832 KiB, about 345,000
+  tokens at 2.47 bytes a token, still under the share. So a 1.9 MB
+  diff does not exercise D1085, D1091, D1092 or D1100 on the model the
+  service runs, and both live runs say nothing about them.
+- *Every run stopped reading by its own choice.* All 20 are partial
+  on `files_unread` alone (two also carry `tool_gap`), all 20 answered
+  the unread-files nudge, and all 20 still ended with 8 files unread,
+  after 4 to 13 turns and 3 to 26 tool calls. No turn cap, clock or
+  dollar limit stopped any of them.
+- *The continuation round did not improve coverage.* Ten more runs,
+  68 of the 144 lens turns, and the unread count did not move. It did
+  add findings.
+
+What this leaves open. (1) Masking and its successors are still
+unmeasured live. Measuring them needs the room made smaller than the
+diff, by `ATLAS_MAX_INPUT_TOKENS` or a model with a smaller window,
+not a larger fixture. (2) On a very large diff the binding limit is
+how much a lens chooses to read, which no context mechanism changes;
+that is the case the Q25 note files under per-file fan-out. (3) Why
+the second run cost about half as much again as the first for one
+more call cannot be settled: the first run exported no trace to
+compare against.
+
+What the exported trace adds (1,608 spans; 145 model calls, 267 tool
+calls). The post counts 146 calls and $2.200 settled; the trace holds
+145 and $2.198, so one call of about $0.002 has no span, and which
+one is not known:
+
+- *The context bound is measured, not only inferred.* The largest
+  prompt any call sent was 298,556 tokens, under the 436,000 share.
+- *Almost every diff read was a first page.* Of 120 `diff_file`
+  calls, 113 asked for offset 0. Eleven runs paged the first 32 KiB
+  of each of the eight large files and stopped there. One first-round
+  run (`hunting-silent-failures`) went on to six later pages and one
+  continuation run to one. Across all 20 runs the distinct pages
+  opened come to about 480 KiB, roughly a quarter of the diff.
+- *The continuation round re-read the same first pages.* Four of its
+  ten runs paged the first page of all eight large files again, two
+  opened no diff at all, and it reached one page the first round had
+  not. The unread-files nudge names files, not the offsets already
+  read, so a continuation has nothing telling it where to resume.
+- *Where the money went.* First round $1.196 over 76 calls,
+  continuation $0.987 over 68, synthesis $0.014 over one. Of 16.1
+  million prompt tokens, 12.6 million were cache reads and 3.5
+  million cache writes. A run's cost follows how many diff pages it
+  loaded: $0.015 for a run that opened none, up to $0.19.
+
+So the continuation round cost 45% of the review and bought one new
+diff page. All eight defects were still reported, which on a
+generated fixture with greppable seeds says little about recall on a
+real diff of this size (one run each; a generated diff).
+
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 
 **Trigger.** PR [#605](https://github.com/brandondees/code-quality-atlas/pull/605)'s second review round found renames ranked by their new path only (`src/auth.py` → `docs/changelog.md` ranked as docs). The owner then asked for a documented plan for content-based ranking, and for the open question to cover the reverse failure mode below. Docs only; no code behaviour changes with this entry.
