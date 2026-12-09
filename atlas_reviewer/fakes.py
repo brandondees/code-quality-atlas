@@ -117,8 +117,10 @@ _RESYNC_RE = re.compile(
 _RESYNC_EMPTY_RE = re.compile(
     "rm -f " + _TOKEN + r" && cat (>{1,2}) \1 && wc -c < \1\n\}"
 )
-# A bare read-back exec (`wc -c < path` last before the closing brace),
-# answered from the same file model.
+# A read-back exec, answered from the same file model. The pattern is
+# searched, so it matches any script that has `wc -c < path` last before
+# the wrapper's closing brace, whatever comes before it; `_file_answer`
+# tries it only after the re-sync, upload, guarded-read and digest shapes.
 _WC_READ_RE = re.compile("wc -c < " + _TOKEN + r"\n\}")
 # The settle gate's guarded read-back (`_received_total`): the
 # script maps an absent file to zero itself.

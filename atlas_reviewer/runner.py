@@ -172,6 +172,11 @@ MEMORY_LIMIT_MB = 1024
 # covers the benchmark repositories' scale -- ragflow's compressed head
 # tarball is about 47 MB, refused under the old 9 MiB cap -- and the
 # operator raises or lowers it with `ATLAS_MAX_ARCHIVE_BYTES`.
+# 64,000 sits about 3,000 bytes under the roughly 67,000-byte floor of
+# that measured truncation window. The fallback's exec count is not fixed
+# by a constant: `_upload_chunked` computes it as
+# ceil(size / UPLOAD_CHUNK_BYTES), at least 1, and refuses the upload when
+# that many `UPLOAD_CHUNK_FLOOR_S` exchanges exceed the time it has left.
 UPLOAD_CHUNK_BYTES = 64_000
 # The floor cost one chunk exec costs the run even when every byte moves:
 # one HTTP exchange's overhead. The measured points are a 3 MiB stdin

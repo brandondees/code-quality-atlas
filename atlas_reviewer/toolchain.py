@@ -650,7 +650,6 @@ def bake_toolchain(
     workspace: Path,
     python: str,
     runner: BakeCommands,
-    venv_command: Sequence[str] | None = None,
 ) -> ToolchainArchive:
     """The trusted host's bake (issue #819, D95's archive stand-in): the
     setup spec's commands, run once against a venv the bake scaffolds,
@@ -664,11 +663,6 @@ def bake_toolchain(
     The declared files are written into the workspace under their own
     names before the first command, exactly as the setup phase's uploads
     are, so a relative `-r requirements.txt` resolves.
-
-    `venv_command`, when given, replaces the standard
-    `python -m venv` scaffolding step -- the one seam a caller with its
-    own provisioning uses; the tests' fast fake step is its only current
-    caller.
 
     Fail closed: an empty spec bakes nothing, a command that fails or
     cannot run ends the bake with no archive, and a workspace that
@@ -693,12 +687,7 @@ def bake_toolchain(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     venv_python = tree / "bin" / "python3"
-    runner.run(
-        list(venv_command)
-        if venv_command is not None
-        else [python, "-m", "venv", TOOLCHAIN_DIR],
-        cwd=workspace,
-    )
+    runner.run([python, "-m", "venv", TOOLCHAIN_DIR], cwd=workspace)
     for command in commands:
         argv = [
             str(venv_python) if token == PYTHON_PLACEHOLDER else token

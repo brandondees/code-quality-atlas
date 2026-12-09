@@ -740,6 +740,26 @@ def test_live_eval_run_wiring_uses_the_fixture_history_without_the_network(
     assert bundle == HistoryBundle(bundle=b"bundle bytes", base_sha="a" * 40)
 
 
+@pytest.mark.parametrize(
+    "raw", [b"\xff\xfe", b"not-a-sha\n"], ids=["not-utf8", "not-hex"]
+)
+def test_the_history_wiring_turns_a_malformed_fixture_base_into_a_usage_error(
+    tmp_path, raw
+):
+    """`_history_wiring` raises `UsageError` naming `history-base.txt`
+    when the fixture's base file is malformed, on the dry-run path this
+    test drives (issue #909). Without the wiring's `except ValueError`
+    the loader's `ValueError` leaves the wiring as it is, which is not
+    one of the errors `main` maps to an exit code."""
+    (tmp_path / "history.bundle").write_bytes(b"bundle bytes")
+    (tmp_path / "history-base.txt").write_bytes(raw)
+    with pytest.raises(cli.UsageError, match="history-base.txt"):
+        cli._history_wiring(
+            _history_args(tmp_path, dry_run=True), {}, SourceTrees(b"", b"", "b" * 40, "c" * 40),
+            ExitStack(), lambda reason: None,
+        )  # fmt: skip
+
+
 def test_live_wiring_fetches_the_pr_head_and_notes_every_failure(tmp_path, monkeypatch):
     """The live source fetches the pull request's own head ref from the
     repo's HTTPS URL, with the trees' merge-base as the range's base --
@@ -1058,6 +1078,77 @@ def test_probe_runner_exits_nonzero_when_the_stdin_check_mismatches(tmp_path):
     assert code == cli.EXIT_BOUNDARY
     assert "stdin round-trip: MISMATCH" in out.getvalue()
     assert "probe: FAILED" in out.getvalue()
+
+
+def test_probe_runner_fails_when_one_runner_among_several_is_unusable(
+    tmp_path, monkeypatch
+):
+    """One unusable runner among three fails the whole probe, and every
+    runner's section is still printed (issue #928). The unusable runner
+    is the first of the three by position, so a verdict that kept only
+    the last runner's result -- `usable = _probe_outcome_usable(outcome)`
+    without the `and usable` -- would exit 0 here."""
+    names = iter(["cqa-rev-probe-a", "cqa-rev-probe-b", "cqa-rev-probe-c"])
+    monkeypatch.setattr(cli, "runner_name", lambda clock: next(names))
+
+    class FirstRunnerShortStdin(FakeSprites):
+        current = threading.local()
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            self.current.name = name
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+        def _answer(self, script, stdin):
+            if "wc -c" in script and self.current.name == "cqa-rev-probe-a":
+                return "12", 0
+            return super()._answer(script, stdin)
+
+    api = FirstRunnerShortStdin()
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "3"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    text = out.getvalue()
+    assert code == cli.EXIT_BOUNDARY, text
+    assert text.count("== probe ") == 3
+    assert text.count("stdin round-trip: MISMATCH") == 1
+    assert text.count("stdin round-trip: ok:") == 2
+    first, second = text.index("== probe 1 of 3"), text.index("== probe 2 of 3")
+    assert first < text.index("stdin round-trip: MISMATCH") < second
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+
+
+def test_probe_runner_exits_nonzero_when_the_upload_round_trip_fails(
+    tmp_path, monkeypatch
+):
+    """A probe whose only failure is the upload round-trip exits
+    `EXIT_BOUNDARY` (issue #909): the write answers success but the fake
+    guest holds 60,000 bytes of each payload, so the upload check reports
+    FAILED while the runner completes, the stdin check passes and egress
+    stays closed. Without the `upload_check` line in
+    `_probe_outcome_usable` this probe would exit 0."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class TruncatingWrite(FakeSprites):
+        def write_file(self, name, path, data, timeout_s=None):
+            return super().write_file(name, path, data[:60_000])
+
+    api = TruncatingWrite()
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "1"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    text = out.getvalue()
+    assert code == cli.EXIT_BOUNDARY, text
+    assert "upload round-trip: FAILED uploading 75200 bytes" in text
+    assert "status: completed" in text
+    assert "stdin round-trip: ok:" in text
+    assert "outbound connection: OPEN" not in text
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
 
 
 def test_probe_runner_exits_nonzero_when_the_runner_fails(tmp_path):

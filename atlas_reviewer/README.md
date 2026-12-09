@@ -1847,6 +1847,7 @@ python -m atlas_reviewer review --event event.json   # GitHub App + Sprites, off
 python -m atlas_reviewer review --event event.json \
   --provider openrouter --allow-live-inference       # plus one capped OpenRouter review
 python -m atlas_reviewer probe-runner                # Sprites protocol, tool and stdin check, nothing from a PR
+python -m atlas_reviewer probe-runner --concurrency 3   # Sprites probed at once: default 3, 1 to 16
 python -m atlas_reviewer probe-runner --sequence review --tarball checkout.tar.gz
                                                      # the review's exact exec sequence on a real checkout, no model
 python -m atlas_reviewer probe-runner --sequence setup-timing
@@ -1936,6 +1937,14 @@ a stalled detached wait, a runner that never completed -- exits 3. Run it
 against the checkout a deploy will review from, before the deploy: a setup
 stall shows up here without spending a review on it, and one runner is the
 default because those failures all show on one.
+
+The protocol probe (`probe-runner` with no `--sequence`) probes 3 fresh
+runners at once by default. `--concurrency` sets the count, from 1 to 16
+(a value outside that range is the usage error, exit 2); `--sequence
+setup-timing` takes the same option with a default of 1. With more than
+one runner the report carries one section per runner, headed
+`== probe N of M: <runner name> ==`, and the protocol probe exits 3 when
+any one runner's outcome fails the checks below.
 
 `probe-runner` exits 3 when the runner did not complete or, for the
 protocol probe, the stdin round-trip did not come back `ok`, the upload
@@ -3643,7 +3652,8 @@ offline only. Before another live review:
 
 1. **Sprites protocol check.** With only `ATLAS_SPRITES_TOKEN` set, run
    `python -m atlas_reviewer probe-runner` from a trusted machine. It
-   creates one runner, sets and reads back deny-all, probes the default
+   creates three runners by default (`--concurrency`) and, on each, sets
+   and reads back deny-all, probes the default
    tools, runs `echo atlas-framing-check` and prints the raw response bytes,
    then sends 3 MiB over exec stdin through the same `head -c` mechanism
    (the chunked fallback's transport, still the exec channel's own
