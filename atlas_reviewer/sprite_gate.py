@@ -184,8 +184,15 @@ class SpriteSlotLimiter:
                 self._cond.notify_all()
 
     def release(self) -> None:
+        """Give the slot back and wake the queue. A release with no slot
+        held is a programming error this class refuses to absorb: the
+        count would fall under what is really held and the process would
+        run more Sprites than the cap with nothing saying so -- it raises
+        instead."""
         with self._cond:
-            self._held = max(self._held - 1, 0)
+            if self._held <= 0:
+                raise ValueError("released a Sprite slot that was not held")
+            self._held -= 1
             self._cond.notify_all()
 
 
@@ -194,37 +201,45 @@ _registry_lock = threading.Lock()
 
 
 def limiter_for(
-    key: str, running_limit: Callable[[], int | None] | None = None
+    key: str,
+    running_limit: Callable[[], int | None] | None = None,
+    telemetry: Telemetry | None = None,
 ) -> SpriteSlotLimiter:
     """The org's limiter for this process: the first caller resolves the
     cap and every later caller shares it, so concurrent reviews in one
     process queue on one line. The probe runs before the registry says
     the limiter exists, so the api read decides the cap only when no
-    limiter was built yet."""
+    limiter was built yet; the cap that landed, and the source that set
+    it, are one telemetry event at creation, so a cap pinned by a failed
+    probe is visible as the default it fell back to."""
     with _registry_lock:
         found = _limiters.get(key)
         if found is not None:
             return found
-    limit = _resolve_limit(running_limit)
+    limit, source = _resolve_cap(running_limit)
     with _registry_lock:
-        return _limiters.setdefault(key, SpriteSlotLimiter(limit))
+        limiter = _limiters.setdefault(key, SpriteSlotLimiter(limit))
+    if telemetry is not None and limiter.limit == limit:
+        telemetry.record(
+            "sprite slot",
+            "cap resolved",
+            {"org": key, "limit": limit, "source": source},
+        )
+    return limiter
 
 
-def _resolve_limit(running_limit: Callable[[], int | None] | None) -> int:
-    """The per-process share of the org's running limit: the org's own
-    number (the setting first, else the API's read, else the plan's
-    default) less the headroom left for the reviews other processes
-    run, never below one."""
-    org = _org_limit(running_limit)
-    return max(1, org - _headroom())
-
-
-def _org_limit(running_limit: Callable[[], int | None] | None) -> int:
+def _resolve_cap(running_limit: Callable[[], int | None] | None) -> tuple[int, str]:
+    """The per-process share of the org's running limit, and the source
+    that set it: the setting first, else the API's read, else the plan's
+    default, less the headroom left for the reviews other processes run,
+    never below one."""
     raw = os.environ.get(RUNNING_LIMIT_ENV)
     if raw is not None:
-        return _positive_int(RUNNING_LIMIT_ENV, raw)
+        return max(1, _positive_int(RUNNING_LIMIT_ENV, raw) - _headroom()), "setting"
     read = running_limit() if running_limit is not None else None
-    return read if read is not None else DEFAULT_RUNNING_LIMIT
+    if read is not None:
+        return max(1, read - _headroom()), "api"
+    return max(1, DEFAULT_RUNNING_LIMIT - _headroom()), "default"
 
 
 def _headroom() -> int:
@@ -252,12 +267,18 @@ def _positive_int(name: str, raw: str) -> int:
 
 class SpriteSlot:
     """One lens's held slot; released when the lens's attempt ends,
-    whatever ended it."""
+    whatever ended it. A release is once: a second one is a no-op, so a
+    caller that both releases explicitly and releases in a `finally`
+    cannot decrement another lens's live slot."""
 
     def __init__(self, limiter: SpriteSlotLimiter) -> None:
         self._limiter = limiter
+        self._released = False
 
     def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
         self._limiter.release()
 
 
@@ -442,12 +463,16 @@ def review_gate(
     key = org_key(api)
     if key is None:
         return None
-    limiter = limiter_for(key, running_limit=lambda: running_limit_of(api))
+    limiter = limiter_for(
+        key, running_limit=lambda: running_limit_of(api), telemetry=telemetry
+    )
     return ReviewGate(api, limiter, clock, deadline, reserve_s, telemetry, sleep=sleep)
 
 
 def reset_registry() -> None:
-    """Empty the limiter registry: the tests' seam, so a suite that
-    shares one process starts each case's org from a fresh cap."""
+    """Empty the limiter registry: the tests' seam, the same shape
+    `call_facts.reset_events` gives the suite -- a per-process registry
+    needs a per-test emptying, and the seam lives beside the state it
+    empties."""
     with _registry_lock:
         _limiters.clear()

@@ -18,6 +18,7 @@ from atlas_reviewer.sprite_gate import (
     CONCURRENT_LIMIT_CODE,
     RATE_LIMIT_CODE,
     ReviewGate,
+    SpriteSlot,
     SpriteSlotLimiter,
     limiter_for,
     org_key,
@@ -276,6 +277,60 @@ def test_a_waiter_whose_time_runs_out_leaves_the_line():
     assert limiter.waiting == 0
     limiter.release()
     assert limiter.acquire(lambda: 1.0)
+
+
+def test_a_double_release_cannot_steal_another_lens_slot():
+    """A slot's release is once: a caller that both releases explicitly
+    and releases in a `finally` must not decrement the slot another lens
+    holds -- the old clamping release absorbed the second call and lent
+    the difference to the next acquirer, so the process ran past its cap
+    with nothing saying so."""
+    limiter = SpriteSlotLimiter(2)
+    assert limiter.acquire(lambda: 1.0)
+    assert limiter.acquire(lambda: 1.0)
+    slot = SpriteSlot(limiter)
+    slot.release()
+    slot.release()  # the second is a no-op, not another decrement
+    third = limiter.acquire(lambda: 1.0)
+    fourth = limiter.acquire(lambda: 0.0)
+    assert third and fourth is False
+
+
+def test_a_release_with_nothing_held_is_refused():
+    """A release with no slot held is a programming error the limiter
+    refuses to absorb: the count falling under what is really held would
+    run the process past its cap with nothing saying so."""
+    limiter = SpriteSlotLimiter(1)
+    with pytest.raises(ValueError, match="not held"):
+        limiter.release()
+
+
+def test_the_cap_resolution_names_its_source_once():
+    """The cap that landed, and the source that set it, are one telemetry
+    event at the limiter's creation -- so a cap pinned by a failed probe
+    is visible as the default it fell back to -- and a later review that
+    shares the limiter resolves nothing again."""
+    telemetry = Telemetry(FakeClock(), None)
+    limiter_for("sprites-org-src", running_limit=lambda: 6, telemetry=telemetry)
+    events = [
+        event for event in telemetry.events if event.step == "cap resolved"
+    ]  # fmt: skip
+    assert len(events) == 1
+    assert events[0].fields["source"] == "api"
+    assert events[0].fields["limit"] == 4  # the org's 6 less 2 of headroom
+    limiter_for("sprites-org-src", running_limit=lambda: 6, telemetry=telemetry)
+    assert len(events) == 1
+
+
+def test_the_cap_resolution_names_the_default_a_failed_probe_fell_back_to():
+    telemetry = Telemetry(FakeClock(), None)
+    limiter_for("sprites-org-src2", running_limit=lambda: None, telemetry=telemetry)
+    events = [
+        event for event in telemetry.events if event.step == "cap resolved"
+    ]  # fmt: skip
+    assert len(events) == 1
+    assert events[0].fields["source"] == "default"
+    assert events[0].fields["limit"] == 8  # the default 10 less 2 of headroom
 
 
 # ------------------------------------------------------- the cap's source
