@@ -181,6 +181,8 @@ _POST_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
 _SERVICE_LOG_BYTES = 64 * 1024 * 1024
 _BACKOFF_JITTER = 0.2
 
+LENS_SUMMARY_STEP = "lens summary"
+
 
 class PostNotCurrent(Exception):
     """The head moved, or a stop landed, before the review was sent."""
@@ -3139,9 +3141,6 @@ class _LoggingSink:
         self._log(line)
 
 
-LENS_SUMMARY_STEP = "lens summary"
-
-
 def _lens_summary_text(fields: Mapping[str, object]) -> str:
     """The `lens summary` record (D1105) as ` key=value` pairs for the
     operator log line, so the platform's log holds what each lens run
@@ -3163,7 +3162,7 @@ def _lens_summary_text(fields: Mapping[str, object]) -> str:
 
 def _log_value(value: object) -> object:
     if isinstance(value, str) and (
-        not value.isprintable() or " " in value or '"' in value
+        not value.isprintable() or " " in value or '"' in value or "=" in value
     ):
         return json.dumps(value)
     return value

@@ -420,8 +420,7 @@ record that remains; read them with
 stderr line for the event prints the same record as `key=value` pairs
 after the job id (`attempts` once, empty values left out, and
 `trace_id`), so `fly logs` shows it without a shell on the Machine.
-A review
-that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
+A review that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
 posts no review, names the refusal or failure on the pull request through
 the status layer (the section below), and writes a telemetry event under
 the Machine's state directory.
