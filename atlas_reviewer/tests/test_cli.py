@@ -52,6 +52,16 @@ def run_cli(*argv, env=None):
     return code, out.getvalue(), err.getvalue()
 
 
+def test_the_scaled_walls_cap_is_counted_from_the_commands_start(monkeypatch):
+    """D1163, review round 2: the service's deadline runs from launch, and
+    the review clock starts after the fetches and the picker. The cap the
+    derivation gets is what is left of it then."""
+    monkeypatch.setattr(cli.time, "monotonic", lambda: 1120.0)
+    assert cli._wall_left(4910.0, 1000.0) == 4790.0
+    # Nothing left: the derivation's max() keeps the count-derived wall.
+    assert cli._wall_left(100.0, 1000.0) == -20.0
+
+
 def test_funding_spend_prints_each_source_and_refuses_an_unreadable_ledger(
     tmp_path, monkeypatch
 ):
