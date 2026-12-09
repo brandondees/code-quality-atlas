@@ -416,8 +416,11 @@ attempt only. A lens a delta review reused has no event. The run
 directory is removed when a job ends, so these lines are the per-lens
 record that remains; read them with
 `grep -h '"lens summary"' /data/service.jsonl.1 /data/service.jsonl 2>/dev/null`
-(the first file exists once the log has rotated). A review
-that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
+(the first file exists once the log has rotated). The service's
+stderr line for the event prints the same record as `key=value` pairs
+after the job id (`attempts` once, empty values left out, and
+`trace_id`), so `fly logs` shows it without a shell on the Machine.
+A review that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
 posts no review, names the refusal or failure on the pull request through
 the status layer (the section below), and writes a telemetry event under
 the Machine's state directory.
@@ -441,7 +444,14 @@ repository, from a requester the repository's requester policy admits
 `ATLAS_REVIEW_COMMAND_LOGIN` names), whose trimmed body is exactly
 `/atlas review`, queues the usual review of the pull request's current
 head — the queue's dedupe and the head-change policy decide from there
-exactly as a `pull_request` delivery's would. A comment whose requester
+as a `pull_request` delivery's would, with one difference (issue #1112):
+a comment on a current head whose review has already finished queues
+that head again. The second review is a whole review, not a delta. It
+posts its own review beside the first, opens its own `atlas-reviewer`
+check run, and its telemetry events carry `rerun=<comment id>`. A
+comment that arrives while a review of the head is queued, running or
+posting is a duplicate, and so is a redelivery of a comment the queue
+already acted on. A comment whose requester
 is the service's own bot login is dropped before any policy check, even
 when the policy names that login. The comment payload names
 the issue but not the head, so the service reads the current head with

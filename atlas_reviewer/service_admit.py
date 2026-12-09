@@ -331,12 +331,15 @@ class CommentTrigger:
     builds the ``PrEvent`` from it. ``requester`` is the comment's
     ``user.login``, the identity the requester policy decides on.
     ``updated_at`` is the comment's own ``created_at``, the time the
-    request was made."""
+    request was made. ``comment_id`` is the comment's own id, 0 when the
+    payload carries none: it names the request when the head it asks
+    about was already reviewed (#1112)."""
 
     repo: str
     pr_number: int
     requester: str = ""
     updated_at: datetime | None = None
+    comment_id: int = 0
 
 
 def admit_comment(
@@ -395,8 +398,15 @@ def admit_comment(
     number = issue.get("number")
     if isinstance(number, bool) or not isinstance(number, int) or number < 1:
         return Ignored("event")
+    comment_id = comment.get("id")
+    if isinstance(comment_id, bool) or not isinstance(comment_id, int):
+        comment_id = 0
     return CommentTrigger(
-        repo, number, requester, _updated_at(comment.get("created_at"))
+        repo,
+        number,
+        requester,
+        _updated_at(comment.get("created_at")),
+        max(comment_id, 0),
     )
 
 

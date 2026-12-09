@@ -281,6 +281,29 @@ def test_a_repeat_post_is_logged_as_already_posted(tmp_path):
     )
 
 
+def test_a_review_asked_for_again_posts_beside_the_first(tmp_path):
+    """#1112: the head's first post does not answer for the review the
+    requester asked for again -- it has its own ledger key and marker --
+    and that second post is itself posted once."""
+    github = GitHub()
+    poster, _ = _poster(tmp_path, github)
+    again = replace(EVENT, rerun=31)
+    assert post_key(again) == f"{post_key(EVENT)}#rerun-31"
+    assert poster.post(EVENT, REPORT) is False
+    assert poster.post(again, REPORT) is False
+    assert poster.post(again, REPORT) is True
+    assert poster.post(EVENT, REPORT) is True
+    bodies = [
+        json.loads(call[2])["body"]
+        for call in github.calls
+        if call[0] == "POST" and "/reviews?" in call[1]
+    ]
+    assert len(bodies) == 2
+    assert marker_for(post_key(EVENT)) in bodies[0]
+    assert marker_for(post_key(again)) in bodies[1]
+    assert marker_for(post_key(EVENT)) not in bodies[1]
+
+
 def test_a_marker_already_on_the_pr_is_logged_as_already_posted(tmp_path):
     board = Board(tmp_path / "queue.json")
     github = GitHub()

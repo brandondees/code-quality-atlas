@@ -134,6 +134,7 @@ from atlas_reviewer.service_run import (
     APP_KEY_ENV,
     CLEANUP_WAIT_S,
     DEFAULT_SERVICE_MODE,
+    LENS_SUMMARY_KEYS,
     MAX_SERVICE_DEADLINE_S,
     MIN_SERVICE_DEADLINE_S,
     MODE_AGENTIC,
@@ -179,6 +180,8 @@ _POST_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
 # own log retention, which keeps about a minute.
 _SERVICE_LOG_BYTES = 64 * 1024 * 1024
 _BACKOFF_JITTER = 0.2
+
+LENS_SUMMARY_STEP = "lens summary"
 
 
 class PostNotCurrent(Exception):
@@ -655,9 +658,14 @@ def _comment_command(
     A read that fails, times out, or names no head ignores the comment
     with the fixed reason and the gap on the telemetry. The policy's
     reads and the head read share the handler's one read budget. The
-    queue's own dedupe then decides, exactly as a ``pull_request``
-    delivery would: a head already settled is a duplicate, a newer head
-    decides keep-or-cancel under the configured policy."""
+    queue's own dedupe then decides as a ``pull_request`` delivery's
+    would -- a head with a review in progress is a duplicate, a newer
+    head decides keep-or-cancel under the configured policy -- with one
+    difference (#1112): a comment on the current head whose review
+    already finished queues that head again as a re-review, because the
+    comment is a request and not a redelivered event. The comment's id
+    names the re-review, and a redelivery of a comment the queue already
+    acted on stays a duplicate."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
     trigger = admit_comment(payload, config.allowlist, _bot_logins(config))
     if isinstance(trigger, Ignored):
@@ -749,6 +757,7 @@ def _comment_command(
         classifier=classifier,
         telemetry=telemetry,
         read_started=read_started,
+        request_id=trigger.comment_id,
     )
 
 
@@ -1239,6 +1248,7 @@ def _admit_to_queue(
     telemetry: Telemetry | None,
     read_started: float | None = None,
     requested_reviewer: str = "",
+    request_id: int = 0,
 ) -> HttpResult:
     """Queue an admitted delivery, deciding keep-or-cancel first (#702).
 
@@ -1254,7 +1264,10 @@ def _admit_to_queue(
     `requested_reviewer` is the pending review-request identity a native
     trigger named (#1052), recorded on the job for the post's cleanup;
     a head kept as a pending follow-up does not carry it -- the follow-up
-    is the keep policy's own review, not the requested one."""
+    is the keep policy's own review, not the requested one.
+    `request_id` is the id of the `/atlas review` comment behind the
+    delivery, 0 for any other: it lets the queue review an
+    already-reviewed head again on that explicit request (#1112)."""
     settled: list[Job] = []
     candidate = (
         board.head_change_candidate(decision.event, at=decision.updated_at)
@@ -1267,6 +1280,7 @@ def _admit_to_queue(
             at=decision.updated_at,
             superseded=settled,
             requested_reviewer=requested_reviewer,
+            request_id=request_id,
         )
     else:
         budget = (
@@ -1283,6 +1297,7 @@ def _admit_to_queue(
                 at=decision.updated_at,
                 superseded=settled,
                 requested_reviewer=requested_reviewer,
+                request_id=request_id,
             )
         else:
             result = board.keep_head(
@@ -2066,7 +2081,7 @@ class Worker:
             fields.update(record)
             if report.trace_id:
                 fields["trace_id"] = report.trace_id
-            _record(self._telemetry, "lens summary", fields)
+            _record(self._telemetry, LENS_SUMMARY_STEP, fields)
 
     def _cost_event(
         self, job: Job, report: ReviewReport | None, *, source: str = ""
@@ -2677,6 +2692,10 @@ def _fields(event: PrEvent) -> dict[str, str | int]:
     }
     if event.delta_from:
         fields["delta_from"] = event.delta_from[:12]
+    if event.rerun:
+        # The comment that asked for an already-reviewed head again
+        # (#1112): it tells the second review's events from the first's.
+        fields["rerun"] = event.rerun
     return fields
 
 
@@ -3115,9 +3134,38 @@ class _LoggingSink:
             # config; it is what tells a rule-based skip apart from the
             # service being down.
             line += f" reason={reason}"
+        if event.step == LENS_SUMMARY_STEP:
+            line += _lens_summary_text(event.fields)
         if event.error:
             line += f" error={event.error}"
         self._log(line)
+
+
+def _lens_summary_text(fields: Mapping[str, object]) -> str:
+    """The `lens summary` record (D1105) as ` key=value` pairs for the
+    operator log line, so the platform's log holds what each lens run
+    did and not only that a line was written. Only the record's own keys
+    are printed, in the coordinator's order, plus the trace id; a text
+    value is JSON-quoted so one that holds spaces stays one field.
+    `attempts` is left to the line's own `attempts=` field. The values
+    reach here already bounded and scrubbed: the service reads them from
+    the status line through a typed key list with a length cut, and the
+    telemetry scrubber has run over the event."""
+    text = ""
+    for key in (*LENS_SUMMARY_KEYS, "trace_id"):
+        value = fields.get(key, "")
+        if key == "attempts" or value == "":
+            continue
+        text += f" {key}={_log_value(value)}"
+    return text
+
+
+def _log_value(value: object) -> object:
+    if isinstance(value, str) and (
+        not value.isprintable() or " " in value or '"' in value or "=" in value
+    ):
+        return json.dumps(value)
+    return value
 
 
 def serve(

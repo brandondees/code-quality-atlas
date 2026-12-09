@@ -6,6 +6,7 @@ a review failure."""
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -197,6 +198,13 @@ class GitHub:
                 return HttpResponse(override, {}, b"")
         return None
 
+    def _patch_check(self, url, body):
+        check_id = int(url.rsplit("/", 1)[1])
+        for run in self.check_runs:
+            if run["id"] == check_id:
+                run["status"] = json.loads(body).get("status", run.get("status"))
+        return HttpResponse(200, {}, json.dumps({"id": check_id}).encode())
+
     def request(self, method, url, headers, body, timeout_s, max_bytes=None):
         self.calls.append((method, url, body))
         self.limits.append((url, max_bytes))
@@ -225,18 +233,21 @@ class GitHub:
             )
         if method == "POST" and url.endswith("/check-runs"):
             payload = json.loads(body)
+            # The first run keeps the id the older tests name; a head
+            # reviewed again (#1112) gains a second, newer run.
+            check_id = 55 + len(self.check_runs)
             self.check_runs.append(
                 {
-                    "id": 55,
+                    "id": check_id,
                     "name": payload["name"],
                     "head_sha": payload["head_sha"],
                     "app": {"id": int(APP_ID)},
                     "status": payload.get("status", "queued"),
                 }
             )
-            return HttpResponse(201, {}, b'{"id": 55}')
+            return HttpResponse(201, {}, json.dumps({"id": check_id}).encode())
         if method == "PATCH" and "/check-runs/" in url:
-            return HttpResponse(200, {}, b'{"id": 55}')
+            return self._patch_check(url, body)
         if method == "GET" and _is_review_list(url):
             if self.review_list_status != 200:
                 return HttpResponse(self.review_list_status, {}, b"")
@@ -444,6 +455,60 @@ def test_the_ack_creates_one_in_progress_check_run(monkeypatch):
     assert EVENT.head_sha[:12] in posts[0]["output"]["summary"]
     # With the check tier up, the conversation stays clean: no review.
     assert _review_calls(github) == []
+
+
+def test_a_review_asked_for_again_starts_its_own_check_run(monkeypatch):
+    """#1112: the head's finished run stays as the first review's result;
+    the second review's ack creates a new run, and its own terminal
+    state updates that new run, not the first."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    again = replace(EVENT, rerun=31)
+    assert publisher.publish(again, STARTED) == ""
+    assert [run["id"] for run in github.check_runs] == [55, 56]
+    assert publisher.publish(again, COMPLETED) == ""
+    assert _check_calls(github).count(("POST", f"{_BASE}/check-runs")) == 2
+    patched = [
+        url.rsplit("/", 1)[1]
+        for method, url, _body in github.calls
+        if method == "PATCH" and "/check-runs/" in url
+    ]
+    assert patched == ["55", "56"]
+    assert [run["status"] for run in github.check_runs] == ["completed", "completed"]
+
+
+def test_a_retry_of_a_review_asked_for_again_keeps_its_run(monkeypatch):
+    """The second review's own retry finds its run still in progress and
+    updates it; only a completed run is left behind."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    again = replace(EVENT, rerun=31)
+    assert publisher.publish(again, STARTED) == ""
+    assert publisher.publish(again, STARTED) == ""
+    assert [run["id"] for run in github.check_runs] == [55, 56]
+
+
+def test_a_first_review_never_starts_a_second_check_run(monkeypatch):
+    """Without the re-review mark a completed run is updated in place, as
+    a redelivered or retried head always was."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert [run["id"] for run in github.check_runs] == [55]
+
+
+def test_a_review_asked_for_again_has_its_own_status_key():
+    again = replace(EVENT, rerun=31)
+    assert status_key(again) == f"{status_key(EVENT)}#rerun-31"
+    assert status_marker_for(status_key(EVENT)) not in status_marker_for(
+        status_key(again)
+    )
 
 
 def test_a_terminal_state_updates_the_same_check_run(monkeypatch):

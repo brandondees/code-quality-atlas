@@ -1161,6 +1161,30 @@ def _conversation_block(
     return block, (*collected.omissions, *omissions)
 
 
+def _traced_pick(
+    harness: SkillBundleHarness,
+    request: PickRequest,
+    picker_provider: ModelProvider,
+    scrub: Callable[[str], str],
+) -> str:
+    """The picker's call inside a completion span of its own. The call is
+    in the review's model-call count, and the provider makes it directly,
+    not through the wrapped model the lens, merge and carry-forward calls
+    get their spans from. The span's cost is what the call added to the
+    picker's committed spend, when it added any."""
+    before = _picker_spend(picker_provider)[1]
+    with opening_trace(None, scrub).controller_completion(
+        "lens picker", picker_provider.name
+    ) as note:
+        try:
+            return harness.pick(request)
+        finally:
+            cost = _picker_spend(picker_provider)[1] - before
+            if cost > 0:
+                note.set("llm.cost.total", float(cost))
+                note.set("atlas.cost_usd", format(cost, "f"))
+
+
 def _picker_spend(picker_provider: ModelProvider) -> PickerSpend:
     """The picker's finished calls as (count, committed, held) (D68, D93).
 
@@ -1468,18 +1492,17 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 if pull_info is not None
                 else UntrustedBlock("pull-request", redactor(str(pull.get("title") or "")))
             )  # fmt: skip
-            return harness.pick(
-                PickRequest(
-                    event.repo,
-                    event.pr_number,
-                    event.head_sha,
-                    picker_instructions(depth, lens_preferences.preferences, shapes),
-                    (
-                        pull_view,
-                        UntrustedBlock("changed-paths", RepoText(shown)),
-                    ),
-                )
+            request = PickRequest(
+                event.repo,
+                event.pr_number,
+                event.head_sha,
+                picker_instructions(depth, lens_preferences.preferences, shapes),
+                (
+                    pull_view,
+                    UntrustedBlock("changed-paths", RepoText(shown)),
+                ),
             )
+            return _traced_pick(harness, request, picker_provider, scrub)
 
         acquire_shared()
         names: tuple[str, ...] = ()

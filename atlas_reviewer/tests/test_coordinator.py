@@ -8127,6 +8127,32 @@ def test_a_round_that_moves_a_chain_without_finishing_the_file_is_progress(
     assert 0 < offsets[1] < offsets[2]
 
 
+def test_a_lens_handed_the_same_continuation_again_is_not_entered_again(
+    tmp_path, monkeypatch
+):
+    """One lens reads a page of calc.py each round, so the rounds go on;
+    the other never reads a file. Its first continuation moves nothing,
+    so the next round would hand it the same files at the same offsets
+    -- the same ledger entry, which would be reused without a model call
+    and listed as a new entry that never ran. It is left out instead."""
+    _small_diff_pages(monkeypatch)
+
+    def step(request):
+        match = _MARKER.search(request.system)
+        assert match is not None
+        if len(request.messages) > 1 or match.group(1) != OTHER:
+            return _acknowledge(request)
+        offset = _listed_offset(request, "calc.py") or 0
+        return tools(("diff_file", {"path": "calc.py", "offset": offset}))
+
+    monkeypatch.setattr("atlas_reviewer.coordinator.MAX_CONTINUATIONS", 3)
+    result, _ = _lenses(tmp_path, [LENS, OTHER], ScriptedLensModel([step] * 60))
+    entries = [lens.lens for lens in result.lenses]
+    assert entries.count(OTHER) == 4
+    assert entries.count(LENS) == 2
+    assert all(lens.outcome.turns for lens in result.lenses)
+
+
 def test_a_first_pass_listing_names_no_offset():
     from atlas_reviewer.coordinator import _scope_digest, files_turn
 
