@@ -37,6 +37,8 @@ from atlas_reviewer.runner import (
     EGRESS_TAG,
     event_runner_name,
 )
+from atlas_reviewer.sprites2 import Sprites2Client
+from atlas_reviewer.sprites_api import SpritesClient
 
 from .helpers import FIXTURE, HEAD, SOURCE_TARBALL, FakeClock, fake_token
 from .test_setup_phase import DENY_EGRESS
@@ -1814,7 +1816,7 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     code, out, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_INCOMPLETE, err
     assert "destroy was NOT verified" in out
-    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name}\n"
+    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name} sprites1\n"
 
     FakeSprites.create(api, sprite_name)
     err = io.StringIO()
@@ -3910,6 +3912,74 @@ def test_agentic_review_validates_the_page_mask_share_flag(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
 
 
+def test_the_backend_config_selects_the_adapters():
+    """`ATLAS_SPRITES_BACKEND` selects the adapter family behind the one
+    port: unset or `sprites1` builds the Sprites 1 client from
+    `ATLAS_SPRITES_TOKEN`; `sprites2` builds the Sprites 2 client from
+    `ATLAS_SPRITES2_TOKEN` -- the separate beta organization's own token,
+    never the Sprites 1 one -- so a deployment switches back and forth by
+    configuration alone, with no code deploy."""
+    one = cli._live_sprites({"ATLAS_SPRITES_TOKEN": "org/1/sprites-secret"})
+    assert isinstance(one, SpritesClient)
+    assert not isinstance(one, Sprites2Client)
+    two = cli._live_sprites(
+        {
+            "ATLAS_SPRITES_BACKEND": "sprites2",
+            "ATLAS_SPRITES2_TOKEN": "org2/secret",
+        }
+    )
+    assert isinstance(two, Sprites2Client)
+
+
+def test_a_sprites2_backend_without_its_own_token_is_refused():
+    """The selected backend's own token is the one required: a `sprites2`
+    selection without `ATLAS_SPRITES2_TOKEN` stops the command with the
+    variable named, so a misconfigured deployment fails fast instead of
+    silently reviewing on the other Fly organization."""
+    with pytest.raises(cli.UsageError) as exc:
+        cli._live_sprites(
+            {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES_TOKEN": "t"}
+        )
+    assert "ATLAS_SPRITES2_TOKEN" in str(exc.value)
+
+
+def test_a_blank_backend_value_selects_the_default():
+    """A present-but-empty `ATLAS_SPRITES_BACKEND` selects the default,
+    like every other optional setting: a deploy template imported with
+    the line left blank (Fly stores the empty secret) is the operator
+    declining to choose, not a misspelling, so the default
+    organization's reviews run instead of every call stopping."""
+    one = cli._live_sprites(
+        {"ATLAS_SPRITES_BACKEND": "", "ATLAS_SPRITES_TOKEN": "org/1/sprites-secret"}
+    )
+    assert isinstance(one, SpritesClient)
+    assert not isinstance(one, Sprites2Client)
+
+
+def test_an_unknown_backend_value_is_refused():
+    """A backend value the selector does not name is a configuration
+    error, not a fallback: an operator who misspells the value must see
+    that, not whichever backend the typo falls nearest."""
+    with pytest.raises(cli.UsageError) as exc:
+        cli._live_sprites(
+            {"ATLAS_SPRITES_BACKEND": "sprites3", "ATLAS_SPRITES_TOKEN": "t"}
+        )
+    assert "ATLAS_SPRITES_BACKEND" in str(exc.value)
+
+
+def test_the_selected_backend_requires_its_own_token():
+    """The token requirement one call serves both the wiring and the
+    factory: `sprites2` needs `ATLAS_SPRITES2_TOKEN`, the default needs
+    `ATLAS_SPRITES_TOKEN`, so a v2-only deployment holds no Sprites 1
+    secret and the wiring cannot demand one."""
+    with pytest.raises(cli.UsageError) as exc:
+        cli._require_sprites_token({"ATLAS_SPRITES_BACKEND": "sprites2"})
+    assert "ATLAS_SPRITES2_TOKEN" in str(exc.value)
+    with pytest.raises(cli.UsageError) as exc:
+        cli._require_sprites_token({})
+    assert "ATLAS_SPRITES_TOKEN" in str(exc.value)
+
+
 def test_the_agentic_command_default_pool_covers_the_plan():
     """The review starts every planned lens at once (the all-at-once
     decision): the command replaces an unset pool with the pool ceiling,
@@ -4230,6 +4300,12 @@ def test_select_provider_refuses_tenant_without_live_inference(tmp_path):
 
 def test_the_tenant_key_is_a_scrubbed_secret():
     assert "ATLAS_TENANT_MODEL_KEY" in cli.SECRET_ENV
+
+
+def test_the_sprites2_token_is_a_scrubbed_secret():
+    """The beta organization's token is a credential the command's own
+    output scrub covers, the way the Sprites 1 token is."""
+    assert "ATLAS_SPRITES2_TOKEN" in cli.SECRET_ENV
 
 
 def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):

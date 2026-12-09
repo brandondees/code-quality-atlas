@@ -1246,6 +1246,7 @@ def test_a_minted_token_in_the_report_does_not_reach_the_comment(tmp_path, monke
             "ATLAS_GITHUB_APP_SLUG": "code-quality-atlas",
             "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
             "ATLAS_SPRITES_TOKEN": "org/1/sprites-secret-value",
+            "ATLAS_SPRITES2_TOKEN": "org2-beta-secret-value",
             "ATLAS_OPENROUTER_API_KEY": "sk-or-v1-secret-value",
         },
         frozenset({REPO}),
@@ -1254,7 +1255,10 @@ def test_a_minted_token_in_the_report_does_not_reach_the_comment(tmp_path, monke
         clock=SystemClock(),
     )
     report = ReviewReport(
-        (f"leaked {minted} org/1/sprites-secret-value sk-or-v1-secret-value",),
+        (
+            f"leaked {minted} org/1/sprites-secret-value "
+            + "org2-beta-secret-value sk-or-v1-secret-value",
+        ),
         (),
         "note",
         (),
@@ -1266,6 +1270,7 @@ def test_a_minted_token_in_the_report_does_not_reach_the_comment(tmp_path, monke
     body = _posted_body(github)["body"]
     assert minted not in body
     assert "sprites-secret-value" not in body
+    assert "org2-beta-secret-value" not in body
     assert "sk-or-v1-secret-value" not in body
 
 

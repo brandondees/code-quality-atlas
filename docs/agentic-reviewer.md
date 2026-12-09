@@ -188,7 +188,10 @@ D31's "every bridge result is redacted":
 ### 4. Keys stay on the controller; the Sprite is deny-all and credential-free
 
 The controller is the only trusted process. It holds the OpenRouter key,
-the GitHub App key and the Sprites token, and it places every model call.
+the GitHub App key and the Sprites token — the selected backend's own:
+`sprites1` by default, or the Sprites 2 beta organization's
+`ATLAS_SPRITES2_TOKEN` when `ATLAS_SPRITES_BACKEND` selects `sprites2` —
+and it places every model call.
 The model never names a shell command. The controller validates each tool
 call, runs a fixed argv in the Sprite, caps and fences the output, and
 returns it. The Sprite has the checkout and tools, deny-all egress, no

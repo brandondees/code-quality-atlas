@@ -137,6 +137,23 @@ def test_the_child_receives_only_the_allowlist():
     }
 
 
+def test_the_child_env_carries_the_backend_selection_and_the_beta_token():
+    """The Sprites 2 selection reaches the review child: the backend
+    variable and the beta organization's token are both on the allowlist,
+    so a deployment that selects `sprites2` on the service does not have
+    the child silently fall back to Sprites 1 and then fail demanding the
+    Sprites 1 token a v2-only deployment does not hold."""
+    env = child_env(
+        {
+            "ATLAS_SPRITES_BACKEND": "sprites2",
+            "ATLAS_SPRITES2_TOKEN": "org2-secret-value",
+            "PATH": "/usr/bin",
+        },
+    )
+    assert env["ATLAS_SPRITES_BACKEND"] == "sprites2"
+    assert env["ATLAS_SPRITES2_TOKEN"] == "org2-secret-value"
+
+
 def test_the_child_env_gains_the_openinference_export_settings():
     """When the operator sets the OpenInference export settings, the
     agentic child receives them and exports its spans to Phoenix
