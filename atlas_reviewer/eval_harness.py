@@ -49,7 +49,9 @@ _MARKER = re.compile(r"<!--\s*atlas-review round:(\d+)\b")
 _HEADING = re.compile(r"^\*\*(Blocker|Major|Minor|Nit)\s*·\s*([^*\n]+?)\*\*\s*(.*)$")
 # A round title is read in parts: an em or en dash, a spaced hyphen, a
 # semicolon or a colon ends one part and starts the next.
-_TITLE_PART = re.compile(r"\s*[—–]\s*|\s+-\s+|\s*[;:]\s*")
+# The pattern takes no whitespace itself (the caller strips each part),
+# so a long run of spaces is not rescanned from every position.
+_TITLE_PART = re.compile(r"[—–;:]|(?<=\s)-(?=\s)")
 # A part says there are none when it is a none phrase and nothing more,
 # or a none phrase and its floor (``at or above ...``).
 _NONE_PART = re.compile(

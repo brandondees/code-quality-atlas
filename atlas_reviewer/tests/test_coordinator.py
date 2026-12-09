@@ -8998,27 +8998,23 @@ def test_only_an_accepted_replys_entry_hands_on_its_offsets():
     assert _resume_by_lens([accepted, cut, further, wrong]) == {LENS: {"calc.py": 160}}
 
 
-def test_a_fatal_exit_names_the_lens_errors_held_before_it():
+def test_a_fatal_exit_names_the_lens_errors_held_before_it(monkeypatch):
     """``_each_settled`` holds an Exception back until every future has
     completed, but raises a BaseException that is not an Exception at
     once. One that dropped the held errors there would raise the
     KeyboardInterrupt with no note, and the earlier lens error would be
-    lost unseen (#668)."""
-    import threading
+    lost unseen (#668). The order the futures are yielded in is fixed
+    here, since ``as_completed`` gives no order for futures that are
+    already done."""
     from concurrent.futures import Future
 
-    from atlas_reviewer.coordinator import _each_settled
+    from atlas_reviewer import coordinator
 
     failed: Future = Future()
     failed.set_exception(ValueError("lens"))
     stopped: Future = Future()
-    # Still running when collection starts, so it is yielded after the
-    # future that has already failed.
-    timer = threading.Timer(0.2, stopped.set_exception, [KeyboardInterrupt()])
-    timer.start()
-    try:
-        with pytest.raises(KeyboardInterrupt) as caught:
-            list(_each_settled([failed, stopped]))
-    finally:
-        timer.join()
+    stopped.set_exception(KeyboardInterrupt())
+    monkeypatch.setattr(coordinator, "as_completed", iter)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        list(coordinator._each_settled([failed, stopped]))
     assert caught.value.__notes__ == ["1 lens future(s) raised before it: ValueError"]
