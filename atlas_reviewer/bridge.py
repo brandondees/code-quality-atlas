@@ -39,7 +39,7 @@ import os
 import re
 import tarfile
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -2422,6 +2422,14 @@ class Bridge:
     _sweep_cache: dict[tuple[SweepSpec, ...], tuple[SweepVerdict, ...]] = field(
         default_factory=dict, repr=False
     )
+    # Numbers every sweep chunk exec this bridge launches (issue #1001):
+    # each exec's scratch root and index are suffixed with its number,
+    # so no two of this bridge's sweep execs share them. It lives on
+    # the bridge, not in one `sweep` call, so a chunk a first call left
+    # hung in the guest cannot meet a later call's first chunk either.
+    _sweep_execs: Iterator[int] = field(
+        default_factory=lambda: itertools.count(1), repr=False
+    )
     # The mutation a `mutate` call applied and committed, if one did: a
     # re-stage re-applies it deterministically, so the recorded mutant id
     # and the tree it names survive the rebuild.
@@ -2663,15 +2671,17 @@ class Bridge:
         None. The caller then reports the group inconclusive and runs no
         mutant against an unknown baseline. The caller has already fitted
         the first attempt's budget; the retry re-checks the wall before
-        it starts. Each attempt builds its copy under its own
-        attempt-suffixed scratch root and index (`slot`), because the
-        first attempt's detached command can still be running in the
-        guest when the retry starts -- the budget's expiry raises to the
-        controller, it does not stop the command -- and two attempts
-        staging one shared copy can race a half-written tree into a
-        false verdict. The residue is named in D114: the hung attempt
-        keeps consuming the guest until its own `timeout -k` bounds end
-        it; no guest-side kill is added here."""
+        it starts. Each exec builds its copy under its own scratch root
+        and index, suffixed with the bridge's sweep exec number (`slot`,
+        issue #1001), because an exec's detached command can still be
+        running in the guest when the next exec starts -- the budget's
+        expiry raises to the controller, it does not stop the command --
+        and two execs staging one shared copy can race a half-written
+        tree into a false verdict. That next exec can be this chunk's
+        retry or a later chunk's first attempt, which is why the suffix
+        is per exec and not per attempt. The residue is named in D114:
+        the hung exec keeps consuming the guest until its own
+        `timeout -k` bounds end it; no guest-side kill is added here."""
         failures: list[str] = []
         for attempt in (1, 2):
             if attempt > 1:
@@ -2684,7 +2694,9 @@ class Bridge:
             try:
                 _code, text = self.session.exec(
                     "mutant sweep baseline",
-                    sweep_baseline_script(self.staged, group, limits, f"-a{attempt}"),
+                    sweep_baseline_script(
+                        self.staged, group, limits, f"-e{next(self._sweep_execs)}"
+                    ),
                     stage="bridge",
                     budget_s=SWEEP_BASELINE_CHUNK_BUDGET_S,
                 )
@@ -2731,15 +2743,17 @@ class Bridge:
         (the convention the grounding pass's own failure note uses), a
         reply that named no tag says so, and a retry the wall could not
         fit says that. The caller has already fitted the first attempt's
-        budget; the retry re-checks the wall before it starts. Each
-        attempt builds its copy under its own attempt-suffixed scratch
-        root and index (`slot`), because the first attempt's detached
-        command can still be running in the guest when the retry starts
-        -- the budget's expiry raises to the controller, it does not stop
-        the command -- and two attempts staging one shared copy can race
-        a half-written tree into a false verdict. The residue is named in
-        D114: the hung attempt keeps consuming the guest until its own
-        `timeout -k` bounds end it; no guest-side kill is added here."""
+        budget; the retry re-checks the wall before it starts. Each exec
+        builds its copy under its own scratch root and index, suffixed
+        with the bridge's sweep exec number (`slot`, issue #1001), for
+        the reason the baseline chunk's docstring gives: an exec's
+        detached command can still be running in the guest when the next
+        exec starts -- this mutant's retry, or a later chunk's first
+        attempt -- and two execs staging one shared copy can race a
+        half-written tree into a false verdict.
+        The residue is named in D114: the hung exec keeps consuming the
+        guest until its own `timeout -k` bounds end it; no guest-side
+        kill is added here."""
         failures: list[str] = []
         for attempt in (1, 2):
             if attempt > 1:
@@ -2754,7 +2768,13 @@ class Bridge:
             try:
                 _code, text = self.session.exec(
                     "mutant sweep",
-                    sweep_spec_script(self.staged, group, spec, limits, f"-a{attempt}"),
+                    sweep_spec_script(
+                        self.staged,
+                        group,
+                        spec,
+                        limits,
+                        f"-e{next(self._sweep_execs)}",
+                    ),
                     stage="bridge",
                     budget_s=SWEEP_SPEC_CHUNK_BUDGET_S,
                 )
@@ -4543,8 +4563,9 @@ def _sweep_run_line(
     shared by the baseline and a mutant's chunk, which build the same
     run around different copies. The callers refuse a staged runner
     without both interpreters before they build a chunk, and name the
-    copy's own work path (slotted for a retry), which is both the run's
-    working directory and the safe-directory value the copy declares."""
+    copy's own work path (slotted per exec by the bridge's sweep), which
+    is both the run's working directory and the safe-directory value the
+    copy declares."""
     assert staged.pytest is not None
     assert staged.shim_python is not None
     scratch = quote(scratch_work)
@@ -4577,11 +4598,15 @@ def sweep_baseline_script(
     #958 loss shape). The copy is built from the repository's objects and
     thrown away after its run, so nothing the tests write reaches the
     next chunk or any later call. `slot` suffixes the copy's scratch root
-    and index (`stage_copy_steps`): a retried chunk whose first attempt
-    still runs in the guest builds its copy under its own paths, so the
-    two attempts cannot race one staging against another and read a
-    half-written copy as a verdict; each attempt's answer is its own
-    exec's, read from that attempt's own detached directory."""
+    and index (`stage_copy_steps`), and the closing step removes both:
+    a caller that gives every exec its own slot (the bridge's sweep
+    does, issue #1001) lets an exec that starts while an earlier one
+    still runs in the guest build its copy under its own paths, so the
+    two cannot race one staging against another and read a half-written
+    copy as a verdict; each exec's answer is its own, read from that
+    exec's own detached directory. The `base_out`/`base_err` capture
+    files are not slotted: every baseline chunk run in one bridge root
+    writes the same two names."""
     root = quote(staged.root)
     scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
     assert staged.pytest is not None
@@ -4602,7 +4627,10 @@ def sweep_baseline_script(
                 '| tail -c 200 | base64 -w0)"'
             ),
             "fi",
-            f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} base_out base_err",
+            (
+                f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} "
+                f"{quote(f'{staged.root}/index-stage{slot}')} base_out base_err"
+            ),
         )
     )
 
@@ -4625,8 +4653,10 @@ def sweep_spec_script(
     before it names the mutant inconclusive. Every copy is built from the
     repository's objects and thrown away after its run, so nothing a
     mutant's tests write reaches the next chunk or any later call.
-    `slot` suffixes the copy's scratch root and index, for the same
-    attempt-isolation the baseline chunk's docstring names."""
+    `slot` suffixes the copy's scratch root and index, and the closing
+    step removes both, for the same isolation between execs the baseline
+    chunk's docstring names; `mut_out`/`mut_err` are not slotted
+    either."""
     root = quote(staged.root)
     scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
     scratch = quote(scratch_work)
@@ -4663,7 +4693,10 @@ def sweep_spec_script(
             ),
             "  fi",
             "fi",
-            f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} mut_out mut_err",
+            (
+                f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} "
+                f"{quote(f'{staged.root}/index-stage{slot}')} mut_out mut_err"
+            ),
         )
     )
 

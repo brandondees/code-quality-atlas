@@ -11,6 +11,7 @@ staged copy."""
 
 import base64
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -3484,6 +3485,33 @@ def test_the_sweep_chunk_scripts_stage_copy_edit_run_and_clean_up(tmp_path):
     assert "rm -rf" in spec  # the copy dies after its run
 
 
+def test_a_slotted_sweep_chunk_script_removes_its_own_scratch_and_index(tmp_path):
+    """A chunk script built with a slot closes by removing that slot's
+    scratch root and its index file, so a caller that never reuses a
+    slot is not left one index file per finished script. Without the
+    index in the closing `rm -rf`, `index-stage-e7` appears only in the
+    staging steps and the closing line's assert fails."""
+    root = str(tmp_path / "root")
+    staged = Staged(
+        root,
+        "/usr/bin/git",
+        MappingProxyType({Rev.HEAD: "h" * 40}),
+        pytest=TrustedPython(SYSTEM_PYTHON, "3.12.3"),
+        shim_python=TrustedPython(SYSTEM_PYTHON, "3.12.3"),
+    )
+    spec = SweepSpec("clamp.py", 2, "negate-condition")
+    group = SweepGroup("clamp.py", ("test_clamp.py",), (spec,))
+    limits = ToolLimits(16 * 1024, 60)
+    for script in (
+        sweep_baseline_script(staged, group, limits, "-e7"),
+        sweep_spec_script(staged, group, spec, limits, "-e7"),
+    ):
+        closing = script.splitlines()[-1].split()
+        assert closing[:2] == ["rm", "-rf"]
+        assert f"{root}/scratch-e7" in closing
+        assert f"{root}/index-stage-e7" in closing
+
+
 def test_added_lines_counts_a_line_whose_content_starts_with_plus():
     # The old `not startswith("+++")` guard dropped a genuinely added
     # line whose content begins with `++` (here `++counter`) and shifted
@@ -4338,24 +4366,42 @@ def test_a_chunk_that_fails_twice_names_its_mutant_and_the_rest_still_run(tmp_pa
     assert silent.silent_calls == 2  # the silent chunk was retried once
 
 
-def test_the_two_attempts_of_a_chunk_build_under_distinct_paths(tmp_path):
-    """A retry can start while the attempt it retries still runs in the
-    guest -- the budget's expiry raises to the controller, it does not
-    stop the detached command -- so the two attempts must not stage one
-    shared copy: the first attempt's half-written scratch would read as
-    the retry's verdict (a false `killed`). Each attempt's chunk script
-    names its own attempt-suffixed scratch root and index; this pin reads
-    the two attempts' recorded launch scripts and asserts the paths
-    differ -- on the shared-path shape both attempts staged the same
-    paths and this fails."""
+def _sweep_launch_slots(sprites):
+    """Every sweep chunk launch the fake recorded, in order, as the pair
+    of slot suffixes its script stages under: the scratch root's and the
+    index file's. A launch that names more than one of either, or none,
+    fails here, so the callers compare whole launches."""
+    slots = []
+    for call in sprites.calls:
+        if call[0] != "exec" or "atlas-detach-launch" not in call[2]:
+            continue
+        if "atlas-sweep" not in call[2] and "atlas-baseline" not in call[2]:
+            continue
+        (scratch,) = set(re.findall(r"/scratch(-\w+)/", call[2]))
+        (index,) = set(re.findall(r"/index-stage(-\w+)", call[2]))
+        slots.append((scratch, index))
+    return slots
+
+
+def test_every_sweep_exec_builds_under_its_own_scratch_root_and_index(tmp_path):
+    """An exec can start while an earlier one still runs in the guest --
+    the budget's expiry raises to the controller, it does not stop the
+    detached command -- so no two sweep execs may stage one shared copy:
+    the hung exec's half-written scratch would read as the next exec's
+    verdict (a false `killed`), and the next exec's opening `rm -rf`
+    would delete the tree under the hung one. The next exec is the same
+    chunk's retry or, once a chunk has failed twice, the next chunk's
+    first attempt (issue #1001). This pin reads every recorded sweep
+    launch of one `sweep` call -- the baseline's, the failing chunk's two
+    attempts, the other mutants' -- and asserts no two share a scratch
+    root or an index. On the attempt-numbered shape (`-a1`/`-a2`) the
+    failing chunk's two attempts differ but every chunk's first attempt
+    stages the same `-a1` paths, and this fails."""
     silent = AlwaysSilentForOneSpecRule()
     sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
-    results = []
 
     def body(bridge):
-        results.append(
-            bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
-        )
+        bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
         return "done"
 
     run_bridge(
@@ -4371,18 +4417,44 @@ def test_the_two_attempts_of_a_chunk_build_under_distinct_paths(tmp_path):
         root=str(tmp_path / "bridge"),
         pytest_candidates=(PYENV_PYTHON,),
     )
-    launches = [
-        c[2]
-        for c in sprites.calls
-        if c[0] == "exec"
-        and "atlas-detach-launch" in c[2]
-        and "atlas-sweep" in c[2]
-        and "calc.py 4 negate-condition" in c[2]
-    ]
-    assert len(launches) == 2  # both attempts of the failing chunk ran
-    assert "scratch-a1" in launches[0] and "scratch-a2" not in launches[0]
-    assert "scratch-a2" in launches[1] and "scratch-a1" not in launches[1]
-    assert "index-stage-a1" in launches[0] and "index-stage-a2" in launches[1]
+    assert silent.silent_calls == 2  # the failing chunk's retry is among them
+    slots = _sweep_launch_slots(sprites)
+    assert len(slots) == 5  # the baseline, three mutants, one retry
+    assert all(scratch == index for scratch, index in slots)
+    assert len(set(slots)) == len(slots)
+
+
+def test_a_later_sweep_call_shares_no_scratch_with_an_earlier_one(tmp_path):
+    """The exec number lives on the bridge, not in one `sweep` call: a
+    chunk a first call left hung in the guest can still be running when
+    a second call -- a different plan, so not the memoized one -- starts
+    its first chunk, and the two must not stage one shared copy either.
+    A counter that started over in each call would hand the second
+    call's baseline the first call's baseline's paths, and this fails."""
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
+
+    def body(bridge):
+        plan = bridge.sweep_plan(CALC_TWO_GUARD_DIFF)
+        bridge.sweep(plan, clock=FakeClock())
+        bridge.sweep(plan[:1], clock=FakeClock())
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-two-calls",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    slots = _sweep_launch_slots(sprites)
+    assert len(slots) == 6  # four chunks, then the second call's two
+    assert len(set(slots)) == len(slots)
 
 
 def test_a_retry_the_wall_cannot_fit_starts_no_second_exec(tmp_path):
