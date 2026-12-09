@@ -254,7 +254,17 @@ class InstallationStore:
                 f"{type(exc).__name__}"
             ) from exc
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                # A lock the kernel refuses (no locks left, a filesystem
+                # without flock) is the same unusable store as a lock
+                # file that cannot be opened. Only the acquire is
+                # wrapped: an error raised under the lock stays its own.
+                raise InstallationStoreError(
+                    "the installation state directory cannot be locked: "
+                    f"{type(exc).__name__}"
+                ) from exc
             try:
                 yield
             finally:

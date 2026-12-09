@@ -335,6 +335,9 @@ def test_a_marker_already_on_the_pr_is_logged_as_already_posted(tmp_path):
 
 
 def test_a_stop_before_the_review_runs_is_logged(tmp_path):
+    """``_stopped_or_superseded`` called directly on a claimed job: this
+    pins that helper's log line only. The two tests below reach the
+    worker's own early stops through ``run_one``."""
     board = Board(tmp_path / "queue.json")
     board.enqueue(EVENT)
     job = board.claim()
@@ -352,6 +355,106 @@ def test_a_stop_before_the_review_runs_is_logged(tmp_path):
     assert any(record.step == "review stopped" for record in worker._telemetry.events)
 
 
+def _stopped_lines(worker: Worker) -> list[dict[str, object]]:
+    return [
+        dict(record.fields)
+        for record in worker._telemetry.events
+        if record.step == "review stopped"
+    ]
+
+
+def test_a_stop_between_the_claim_and_the_run_is_logged(tmp_path):
+    """Issue #675, through ``run_one``: the stop lands after its first
+    stop check and before the review runs, so the claim is released
+    without the runner. The job goes back to queued and the log says so.
+    Dropping the record from ``_release_stopped`` leaves this stop with
+    no line at all."""
+    board = Board(tmp_path / "queue.json")
+    ran: list[str] = []
+
+    def runner(event, cancel):
+        ran.append(event.head_sha)
+        return ReviewRun(True, REPORT)
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        lambda event, report: False,
+        state_root=tmp_path,
+    )
+    claim = board.claim
+
+    def claim_then_stop():
+        job = claim()
+        worker._stop.set()
+        return job
+
+    board.claim = claim_then_stop
+    board.enqueue(EVENT)
+    assert worker.run_one() is False
+    assert ran == []
+    assert board.states() == ((SHA, JobState.QUEUED),)
+    assert _stopped_lines(worker) == [{"pr": 7, "sha12": SHA[:12], "repo": REPO}]
+
+
+def test_a_stop_while_the_review_runs_is_logged(tmp_path):
+    """Issue #675, through ``run_one``: the job's cancel is set while the
+    runner runs, the way ``stop`` sets it, and no newer head arrived. The
+    job goes back to queued, nothing is published, and the log says the
+    review stopped. Dropping the record from ``_release_stopped`` leaves
+    this stop with no line at all."""
+    board = Board(tmp_path / "queue.json")
+    published: list[str] = []
+
+    def runner(event, cancel):
+        board.cancel_active()
+        return ReviewRun(False, error="cancelled")
+
+    worker = Worker(
+        board,
+        runner,
+        Telemetry(SystemClock()),
+        lambda event, report: published.append(event.head_sha) or False,
+        state_root=tmp_path,
+    )
+    board.enqueue(EVENT)
+    assert worker.run_one() is True
+    assert published == []
+    assert board.states() == ((SHA, JobState.QUEUED),)
+    assert _stopped_lines(worker) == [{"pr": 7, "sha12": SHA[:12], "repo": REPO}]
+
+
+def test_a_stop_line_the_log_cannot_take_leaves_the_job_queued(tmp_path):
+    """The stop's log line is written after the claim is released, inside
+    the worker's fail-closed scope: a sink that raises on it must not
+    turn the requeued job into a failed one. Without the guard around
+    the record in ``_release_stopped`` the error reaches the fail-closed
+    settle and the job is stored FAILED."""
+    board = Board(tmp_path / "queue.json")
+
+    def runner(event, cancel):
+        board.cancel_active()
+        return ReviewRun(False, error="cancelled")
+
+    class StopLineFails(Telemetry):
+        def record(self, component, step, fields=None, **kwargs):
+            if step == "review stopped":
+                raise OSError("no space left on device")
+            return super().record(component, step, fields, **kwargs)
+
+    worker = Worker(
+        board,
+        runner,
+        StopLineFails(SystemClock()),
+        lambda event, report: False,
+        state_root=tmp_path,
+    )
+    board.enqueue(EVENT)
+    worker.run_one()
+    assert board.states() == ((SHA, JobState.QUEUED),)
+
+
 def test_a_missing_pre_create_hook_does_not_post(tmp_path):
     board = Board(tmp_path / "queue.json")
     github = GitHub()
@@ -360,7 +463,7 @@ def test_a_missing_pre_create_hook_does_not_post(tmp_path):
     def publish(event, report):
         token = before_send.set(None)
         try:
-            poster.post(event, report)
+            return poster.post(event, report)
         finally:
             before_send.reset(token)
 
@@ -1118,6 +1221,52 @@ def test_a_secondary_limit_with_no_headers_waits_a_minute(tmp_path):
     assert caught.value.retry_after == 60
 
 
+def _create_answers(github: GitHub, status: int, body: bytes) -> None:
+    def request(method, url, headers, body_sent, timeout_s, max_bytes=None):
+        github.calls.append((method, url, body_sent))
+        if method == "GET":
+            return HttpResponse(200, {}, b"[]")
+        return HttpResponse(status, {}, body)
+
+    github.request = request
+
+
+def test_a_401_that_mentions_a_secondary_limit_is_an_auth_error(tmp_path):
+    """Issue #675: the review create answers 401 with the secondary-limit
+    phrase in its body. That is a refused credential, so the post raises
+    ``PostAuthError``. Testing the body before the status raises
+    ``RateLimited`` here, and the worker would retry a bad credential."""
+    github = GitHub()
+    _create_answers(github, 401, b"You have exceeded a secondary rate limit")
+    poster, _ = _poster(tmp_path, github)
+    with pytest.raises(PostAuthError):
+        poster.post(EVENT, REPORT)
+
+
+def test_a_429_secondary_limit_with_no_headers_waits_a_minute(tmp_path):
+    """The other status the secondary-limit floor covers. Limiting the
+    body check to 403 leaves this 429 a rate limit with a zero wait."""
+    github = GitHub()
+    _create_answers(github, 429, b"You have exceeded a secondary rate limit")
+    poster, _ = _poster(tmp_path, github)
+    with pytest.raises(RateLimited) as caught:
+        poster.post(EVENT, REPORT)
+    assert caught.value.retry_after == 60
+
+
+def test_a_head_in_the_ledger_is_answered_without_a_github_call(tmp_path):
+    """A second ``post`` of a head this poster's ledger already holds
+    returns True and sends nothing. Removing the ledger check still
+    returns True, through the marker lookup, and spends a review-list
+    GET to get there."""
+    poster, github = _poster(tmp_path)
+    assert poster.post(EVENT, REPORT) is False
+    sent = len(github.calls)
+    assert sent > 0
+    assert poster.post(EVENT, REPORT) is True
+    assert len(github.calls) == sent
+
+
 def test_a_422_is_not_retried(tmp_path):
     github = GitHub()
 
@@ -1353,6 +1502,7 @@ def test_stop_does_not_send_a_deferred_post(tmp_path):
         if event.head_sha == SHA:
             in_post.set()
             release.wait(2)
+        return False
 
     worker = Worker(
         board,
@@ -1393,6 +1543,7 @@ def test_stop_after_the_post_is_claimed_does_not_send(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = Worker(
         board,
@@ -1537,7 +1688,7 @@ def test_the_loop_does_not_retry_a_post_after_stop(tmp_path):
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
         Telemetry(SystemClock()),
-        lambda event, report: None,
+        lambda event, report: False,
         state_root=tmp_path,
     )
     calls: list[str] = []
@@ -1572,7 +1723,7 @@ def test_retry_post_does_not_claim_after_stop(tmp_path):
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
         Telemetry(SystemClock()),
-        lambda event, report: None,
+        lambda event, report: False,
         state_root=tmp_path,
     )
     worker._stop.set()

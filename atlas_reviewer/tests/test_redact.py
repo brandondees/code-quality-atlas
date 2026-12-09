@@ -112,6 +112,28 @@ def test_a_seven_character_secret_segment_is_not_a_sprites_token():
     assert redact("token acme/1/t/abcd123").text == "token acme/1/t/abcd123"
 
 
+@pytest.mark.parametrize(
+    ("at_the_bound", "one_past"),
+    [
+        (f"{'s' * 40}/4321/9876/abcdefg1", f"{'s' * 41}/4321/9876/abcdefg1"),
+        (f"acme/4321/{'t' * 40}/abcdefg1", f"acme/4321/{'t' * 41}/abcdefg1"),
+        (f"acme/{'1' * 12}/9876/abcdefg1", f"acme/{'1' * 13}/9876/abcdefg1"),
+    ],
+    ids=["slug", "token-id", "org-id"],
+)
+def test_a_sprites_token_segment_one_past_its_bound_is_not_matched(
+    at_the_bound, one_past
+):
+    """The slug and the token id are 1-40 characters and the org id 1-12
+    digits (issue #701). A segment at its bound is redacted; one character
+    past it is left alone: the repeat cannot cover it, and for the slug the
+    lookbehind also stops a match from starting one character in. A wider
+    repeat on any of the three would redact the second string of its pair;
+    a narrower one would leave the first."""
+    assert redact(f"token {at_the_bound}").text == "token [REDACTED:sprites-token]"
+    assert redact(f"token {one_past}").text == f"token {one_past}"
+
+
 TOKEN = "personal/4321/9876/0123456789abcdef0123456789"
 
 
@@ -124,12 +146,16 @@ TOKEN = "personal/4321/9876/0123456789abcdef0123456789"
         f'{{"t": "{TOKEN}"}}',
         f"'{TOKEN}'",
         f"--token {TOKEN}",
+        f"token:{TOKEN}",
+        f"sprites:{TOKEN}",
     ],
 )
 def test_a_token_is_redacted_in_every_position_it_appears_in(line):
     """The boundary accepts a token standing alone and after the separators
     it really follows: whitespace, `=`, `:` and a quote (review round 2 of
-    PR #687)."""
+    PR #687). The two `:` cases have no space before the token, so a
+    lookbehind that also refused `:` would leave them unredacted (issue
+    #701)."""
     out = redact(line)
     assert "4321" not in out.text
     assert "[REDACTED:sprites-token]" in out.text
@@ -153,13 +179,18 @@ def test_a_token_is_redacted_in_every_position_it_appears_in(line):
         "src/app/2/components/Button2Base.tsx",
         "node_modules/@types/node/16/fs/promises1.d.ts",
         "acme/v2/tok_9/abcdefg1",
+        "api.example.com/42/members/list12345",
+        "https://example.com/archive-2024/11/14/report2026",
     ],
 )
 def test_a_url_or_path_is_not_a_sprites_token(text):
     """Review round 2 of PR #687, Minor 1: the match may not start where a
     URL path's segments begin (after `/`, `.`, `-` or `_`), so commit and
     job links, wheel URLs and dated paths are not findings; and the second
-    segment must be all digits (`acme/v2/...` is not)."""
+    segment must be all digits (`acme/v2/...` is not). The last two cases
+    pin one boundary character each (issue #701): without `.` in the
+    lookbehind a match starts at `com` in `api.example.com/42/...`, and
+    without `-` one starts at `2024` in `archive-2024/11/14/...`."""
     assert redact(text).text == text
     assert detect_secrets(text).hits == ()
 

@@ -811,7 +811,9 @@ def test_a_repair_message_names_every_alias_from_the_table():
     built from `lens_contract._SEVERITY_ALIASES`, so the text and the
     table cannot drift; this test derives each "aliases are severity"
     pair from the table and asserts it appears in the message a repair
-    turn sends."""
+    turn sends. A group of several aliases reads "a, b and c are x" (issue
+    #684); the literal phrases pin that wording against the table as
+    it stands, so a join that went back to commas only fails here."""
     from atlas_reviewer.lens_contract import _SEVERITY_ALIASES
 
     p = _Progress()
@@ -821,8 +823,15 @@ def test_a_repair_message_names_every_alias_from_the_table():
     for alias, severity in _SEVERITY_ALIASES.items():
         by_severity.setdefault(severity.value, []).append(alias)
     for severity, aliases in by_severity.items():
-        verb = "are" if len(aliases) > 1 else "is"
-        assert f"{', '.join(aliases)} {verb} {severity}" in message
+        if len(aliases) > 1:
+            named = f"{', '.join(aliases[:-1])} and {aliases[-1]} are"
+        else:
+            named = f"{aliases[0]} is"
+        assert f"{named} {severity}" in message
+    assert "critical, crit and blocking are blocker" in message
+    assert "high is major" in message
+    assert "medium and moderate are minor" in message
+    assert "low and trivial are nit" in message
 
 
 def test_an_unread_final_reply_is_nudged_once_and_the_next_reply_counts(tmp_path):

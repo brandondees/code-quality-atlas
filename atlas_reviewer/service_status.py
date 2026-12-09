@@ -802,7 +802,9 @@ def _rate_limited(response: HttpResponse) -> bool:
     `service_post._raise_for_status` reads through its ``_retry_wait`` and
     ``_secondary_limit``; the two classifiers are written to the same
     shape rather than shared because `service_post` imports `service`,
-    and `service` imports this module. A rate-limited 403 is GitHub
+    and `service` imports this module. They are not identical:
+    `_raise_for_status` reads the body phrase only on a 403 or 429,
+    and this one reads it on any status. A rate-limited 403 is GitHub
     having a moment, not the permission's absence, so it must never
     degrade the check-run tier."""
     if response.header("Retry-After") is not None:

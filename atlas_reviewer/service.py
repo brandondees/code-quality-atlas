@@ -20,6 +20,7 @@ head -- the one review the service runs on request (D105).
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import math
@@ -223,7 +224,7 @@ _REQUEST_TIMEOUT_S = 20.0
 _BODY_BUDGET_S = _REQUEST_TIMEOUT_S
 _MAX_HTTP_HANDLERS = 16
 
-Publisher = Callable[[PrEvent, ReviewReport], bool | None]
+Publisher = Callable[[PrEvent, ReviewReport], bool]
 Runner = Callable[[PrEvent, threading.Event], ReviewRun]
 
 
@@ -245,7 +246,7 @@ class PostPublisher(Protocol):
         report: ReviewReport,
         post_config: PostConfigSource | None = ...,
         stale_report: Callable[[Sequence[str]], None] | None = ...,
-    ) -> bool | None: ...
+    ) -> bool: ...
 
 
 # The default-branch ``REVIEW.md`` fetch behind the repo's own post
@@ -1701,7 +1702,7 @@ class Worker:
         if job is None:
             return False
         if self._stop.is_set():
-            self._stored_supersede(job, self._board.release_claim(job))
+            self._release_stopped(job, _fields(job.event))
             return False
         try:
             self._execute(job)
@@ -1840,9 +1841,10 @@ class Worker:
         review instead of falling through to an operator source. Every
         source refused posts the D92 error without a child. This head's
         recorded cause, when it has one, is the post, including when
-        every source is now unavailable. When every source is already
-        unavailable and this head has no recorded cause, the post is
-        the selector's notice: ``no funding source is available: ``,
+        every source that matches the model is now unavailable. When at
+        least one source matches the model, every source that matches
+        is already unavailable, and this head has no recorded cause,
+        the post is the selector's notice: ``no funding source is available: ``,
         then each source whose filter matches, as ``name: cause``,
         joined by ``; ``, in spend order. The cause is the recorded
         refusal, or ``unavailable`` when the mark stored none. A
@@ -1865,7 +1867,8 @@ class Worker:
             return None, active_choice.set(selection.choice)
         # This head already advanced off a refused source. That cause
         # wins over the selector-wide notice, including when every
-        # source is now unavailable. Another head's cause is not this.
+        # source that matches the model is now unavailable. Another
+        # head's cause is not this.
         remembered = self._head_cause(job)
         if remembered:
             return ReviewRun(True, _key_refusal_report(remembered)), None
@@ -2041,7 +2044,7 @@ class Worker:
             # after the check above is SUPERSEDED, and that directory
             # still has to go.
             self._cost_event(job, None, source=source_name)
-            self._stored_supersede(job, self._board.release_claim(job))
+            self._release_stopped(job, fields)
             return
         if not run.ok or run.report is None:
             self._cost_event(job, None, source=source_name)
@@ -2623,6 +2626,22 @@ class Worker:
             return
         if stored in {JobState.QUEUED, JobState.POST_PENDING}:
             self._telemetry.record("service", "review stopped", fields)
+
+    def _release_stopped(self, job: Job, fields: dict[str, str | int]) -> None:
+        """A stop found this claimed job before its review ran, or after
+        its runner returned with the job's cancel set: the claim is
+        released, and a job the Board put back to ``queued`` is logged as
+        stopped (issue #675). A job the Board stored as superseded gets
+        the supersede cleanup and that line instead, and a job that was
+        not running gets no line."""
+        stored = self._board.release_claim(job)
+        self._stored_supersede(job, stored)
+        if stored is JobState.QUEUED:
+            # A sink that cannot take the line must not cost the requeued
+            # job its place: an escape here would reach the fail-closed
+            # settle and store the job FAILED.
+            with contextlib.suppress(Exception):
+                self._telemetry.record("service", "review stopped", fields)
 
     def _settle(self, job: Job, state: JobState, *, covered: bool = True) -> JobState:
         """The terminal state stored and the kept head's follow-up taken
@@ -3779,7 +3798,7 @@ def _post_config_publisher(
     if publisher is None or fetcher is None:
         return publisher
 
-    def posted(event: PrEvent, report: ReviewReport) -> bool | None:
+    def posted(event: PrEvent, report: ReviewReport) -> bool:
         return publisher(
             event,
             report,

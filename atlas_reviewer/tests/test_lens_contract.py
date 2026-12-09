@@ -273,6 +273,18 @@ def test_an_unknown_severity_with_another_problem_refuses_the_reply(bad):
         parse_reply(reply(bad))
 
 
+def test_an_improvement_with_an_unknown_severity_is_dropped_not_refused():
+    """An improvement must be a nit, but an unknown severity is not yet a
+    severity: `_check_axes` lets it through and the finding is dropped
+    like any other unknown severity (issue #680). A check that read
+    `severity is not Severity.NIT` would refuse the whole reply here."""
+    parsed = parse_reply(
+        reply(finding(severity="urgent", valence="improvement", route="implementer"))
+    )
+    assert parsed.findings == ()
+    assert len(parsed.dropped) == 1
+
+
 def test_a_lens_name_at_the_cap_parses_and_one_past_it_is_refused():
     accepted = parse_reply(reply(lens="n" * MAX_LENS_CHARS))
     assert accepted.lens == "n" * MAX_LENS_CHARS

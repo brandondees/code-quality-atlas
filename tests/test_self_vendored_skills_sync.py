@@ -173,3 +173,14 @@ def test_self_vendor_marker_uses_self_sentinel():
         "NOTICE.md should describe this as a self-vendored copy rather than "
         f"naming a specific upstream commit: {notice!r}"
     )
+
+
+def test_the_vendor_marker_lists_its_skills_in_c_locale_order():
+    """The marker's skill names are in byte order, the order
+    `collect_skill_names` now pins with `LC_ALL=C sort` (issue #829), so
+    a refresh on a machine with another collation writes the same file.
+    Swapping two names in the committed marker fails here."""
+    marker = (VENDORED / ".atlas-vendored").read_text(encoding="utf-8")
+    names = [line for line in marker.splitlines() if line and not line.startswith("#")]
+    assert names, "the vendored marker lists no skill"
+    assert names == sorted(names)

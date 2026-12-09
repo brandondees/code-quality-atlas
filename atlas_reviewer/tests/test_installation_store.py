@@ -441,6 +441,28 @@ def test_a_write_waits_for_a_held_file_lock_and_then_lands(tmp_path):
         os.close(held)
 
 
+def test_a_lock_the_kernel_refuses_is_the_named_store_error(tmp_path, monkeypatch):
+    """`flock` itself can fail after the lock file opened (ENOLCK, a
+    filesystem without flock). The write answers the named store error
+    that the open failure answers, with the exception's type name and
+    nothing else from it. Without the wrap the raw OSError escapes and
+    `pytest.raises(InstallationStoreError)` fails."""
+    import errno
+    import fcntl
+
+    store = _store(tmp_path)
+
+    def refuse(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", refuse)
+    with pytest.raises(InstallationStoreError) as exc:
+        _credentials_record(store)
+    assert str(exc.value) == (
+        "the installation state directory cannot be locked: OSError"
+    )
+
+
 # ------------------------------------------------------- credential checks
 
 

@@ -4510,7 +4510,9 @@ def _alias_sentence() -> str:
     for alias, severity in _SEVERITY_ALIASES.items():
         by_severity.setdefault(severity.value, []).append(alias)
     return "; ".join(
-        f"{', '.join(aliases)} {'are' if len(aliases) > 1 else 'is'} {severity}"
+        f"{', '.join(aliases[:-1])} and {aliases[-1]} are {severity}"
+        if len(aliases) > 1
+        else f"{aliases[0]} is {severity}"
         for severity, aliases in by_severity.items()
     )
 
