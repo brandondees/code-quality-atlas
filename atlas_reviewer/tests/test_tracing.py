@@ -486,6 +486,71 @@ def test_a_flush_still_running_when_the_wait_ends_writes_one_stderr_line(capsys)
     assert err == "atlas_reviewer: trace flush did not finish in 1 s\n"
 
 
+class _StuckBatch:
+    """A batch processor whose shutdown returns in time while its export
+    worker is still running, or does not return in time at all."""
+
+    def __init__(self, worker, wait):
+        self._worker_thread = worker
+        self._wait = wait
+
+    def shutdown(self, timeout_millis=None):
+        self._wait()
+
+
+class _BatchHolder:
+    def __init__(self, batch):
+        self._batch_processor = batch
+
+
+def _shutdown_stderr(batch, capsys) -> str:
+    trace, _exporter = memory_trace(scrub)
+    trace.shutdown()
+    capsys.readouterr()
+    trace._processor = _BatchHolder(batch)
+    trace.shutdown()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    return captured.err
+
+
+def test_a_shutdown_whose_export_is_stuck_writes_one_stderr_line(capsys):
+    """The ordinary exit path, `ReviewTrace.shutdown`, reports a last
+    export that did not finish (issue #670).
+
+    A `shutdown` that still used `_bounded` would write nothing in
+    either case. One that only timed the outer join would write nothing
+    in the first: the batch shutdown returns at once there, with its
+    worker still exporting."""
+    import threading
+
+    released = threading.Event()
+    worker = threading.Thread(target=lambda: released.wait(5), daemon=True)
+    worker.start()
+    try:
+        returned = _shutdown_stderr(_StuckBatch(worker, lambda: None), capsys)
+        hung = _shutdown_stderr(_StuckBatch(None, lambda: released.wait(5)), capsys)
+    finally:
+        released.set()
+        worker.join()
+    assert returned == "atlas_reviewer: trace flush did not finish in 1 s\n"
+    assert hung == "atlas_reviewer: trace flush did not finish in 1 s\n"
+
+
+def test_a_shutdown_that_finishes_writes_nothing(capsys):
+    """A `shutdown` that warned whenever it ran, or whenever the batch
+    processor had a worker thread at all, would write a line here."""
+    import threading
+
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join()
+    assert _shutdown_stderr(_StuckBatch(worker, lambda: None), capsys) == ""
+    trace, _exporter = memory_trace(scrub)
+    trace.shutdown()
+    assert capsys.readouterr().err == ""
+
+
 def test_a_failed_flush_does_not_raise_when_stderr_cannot_be_written(monkeypatch):
     """The warning is dropped, not raised, on a missing, closed or broken
     stderr.

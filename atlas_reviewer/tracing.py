@@ -280,7 +280,16 @@ class ReviewTrace:
         if processor is not None and batch is None:
             raise RuntimeError("span processor has no bounded flush")
         if batch is not None:
-            _bounded(lambda: batch.shutdown(timeout_millis=_FLUSH_MS))
+            # The shutdown's own wait for its export worker is also
+            # ``_FLUSH_MS``, so it can return just inside the outer wait
+            # with the worker still exporting: a live worker is read as
+            # the same failure as a shutdown that outlasts the wait.
+            failure = _flush_failure(lambda: batch.shutdown(timeout_millis=_FLUSH_MS))
+            worker = getattr(batch, "_worker_thread", None)
+            if not failure and worker is not None and worker.is_alive():
+                failure = f"did not finish in {_FLUSH_MS / 1000:g} s"
+            if failure:
+                _warn_flush(failure)
         if provider is not None:
             provider.shutdown()
 
@@ -299,7 +308,9 @@ class ReviewTrace:
         to the caller either way. On SDK 1.45.2 the batch processor
         returns ``False`` only when it is already shut down, and logs an
         exporter's exception itself and returns ``True``, so this line
-        does not report a batch the collector refused."""
+        does not report a batch the collector refused. ``shutdown``
+        writes the same line when its last export raises or is still
+        running when the wait ends."""
         processor = self._processor
         if processor is not None and hasattr(processor, "force_flush"):
             failure = _flush_failure(processor.force_flush)
@@ -892,7 +903,7 @@ def _flush_failure(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000)
 def _warn_flush(failure: str) -> None:
     """Write the one stderr line for a failed flush. Never raises.
 
-    The caller is ``shutdown_shared``, which has no telemetry sink, so
+    The callers run under ``shutdown_shared``, which has no telemetry sink, so
     stderr is the place. A missing, closed or broken stderr drops the
     line: a failed write must not turn a clean exit into an error."""
     try:
@@ -1107,8 +1118,9 @@ def shutdown_shared() -> None:
     retired, and is shut down by ``release_shared``. Each flush waits up
     to ``_FLUSH_MS``, one after another, and one that returns ``False``,
     raises or outlasts its wait writes one line to stderr
-    (``ReviewTrace.flush``). The real shutdown below writes no such
-    line: a shutdown that outlasts its wait is still abandoned silently.
+    (``ReviewTrace.flush``). The real shutdown below writes the same
+    line when it raises, outlasts its wait, or returns with its export
+    worker still running; the export itself is still abandoned.
     A real shutdown clears the provider so the next caller builds a new
     one. ``TracerProvider(shutdown_on_exit=False)`` does not do this, so
     a process that exits inside the batch delay would drop the review span.
