@@ -47,11 +47,6 @@ _SEVERITIES = frozenset({"blocker", "major", "minor", "nit"})
 _ROUND = re.compile(r"^## Round\s+(\d+)\s+[—–-]\s+(.*)\s*$", re.MULTILINE)
 _MARKER = re.compile(r"<!--\s*atlas-review round:(\d+)\b")
 _HEADING = re.compile(r"^\*\*(Blocker|Major|Minor|Nit)\s*·\s*([^*\n]+?)\*\*\s*(.*)$")
-_NONE = re.compile(
-    r"no new findings|nothing new at or above|no findings\b|without findings"
-    r"|zero findings|\b0 findings\b",
-    re.IGNORECASE,
-)
 # A round title is read in parts: an em or en dash, a spaced hyphen, a
 # semicolon or a colon ends one part and starts the next.
 _TITLE_PART = re.compile(r"\s*[—–]\s*|\s+-\s+|\s*[;:]\s*")
