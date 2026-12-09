@@ -380,6 +380,8 @@ def test_an_exec_parser_failure_carries_the_response_evidence():
             assert exc.request_id == "req-9"
         else:
             raise AssertionError("the parser failure did not raise")
+
+
 def test_checkpoint_creates_with_the_named_id_and_reads_it_back():
     stream = ndjson(
         {"type": "sprite_status", "status": "booting"},
