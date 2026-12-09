@@ -1011,13 +1011,15 @@ lines were again not readable from the Fly log.
   reviewed without the guidelines, and its findings are not a
   like-for-like comparison with run 3's.
 
-What this adds. On a window the diff does not fit, the paged path
-keeps every request inside the cap by deferring and masking, with no
-input-cap stop: the behaviour D1091 and D1092 were built for, seen
-live once, on one fixture. It also cost $3.88 against $10.28 and
-read two thirds of the diff where run 3 read all of it, so the
-smaller window bought its saving by reading less, at the same
-one-hour stop. Still unmeasured live: D1100, and whether any lens
+What this adds. On a window the diff does not fit, every request
+stayed inside the cap with no input-cap stop. Masking is in the
+trace; that the masked pages were open-file pages (D1092) and that
+calls were deferred (D1091) are inferences from it, so both are seen
+live once, indirectly, on one fixture. The run also cost $3.88
+against $10.28 and read two thirds of the diff where run 3 read all
+of it, at the same one-hour stop. The run does not separate how much
+of the lower cost came from reading fewer pages, from smaller
+prompts, or from the context blocks that were cut. Still unmeasured live: D1100, and whether any lens
 can finish a large file on a window this size, since none got past
 its seventh page of eight. Not decided: anything in run 3's list.
 
