@@ -3917,6 +3917,8 @@ def run_bridge(
     history_bundle: bytes | None = None,
     history_base: str = "",
     unique_names: bool = False,
+    fork_from: tuple[str, str] | None = None,
+    prepared_staged: Staged | None = None,
 ) -> RunnerReport:
     """Stage `trees` on a fresh disposable runner and hand `body` the
     bridge; the runner is always destroyed. Trees over the upload cap or
@@ -3959,27 +3961,43 @@ def run_bridge(
         )
         if toolchain is not None:
             probe_candidates = (*probe_candidates, toolchain_python(toolchain_root))
-        staged = stage(
-            session,
-            trees,
-            root,
-            unpack,
-            probe_candidates,
-            pytest_preferred=(
-                toolchain_python(toolchain_root) if toolchain is not None else None
-            ),
-            history_bundle=history_bundle,
-            history_base=history_base,
-        )
-        telemetry.record(
-            "bridge staging", "staged",
-            {
-                "revisions": len(staged.commits),
-                "git": staged.git,
-                "git_version": staged.git_version,
-                "pytest": staged.pytest.path if staged.pytest else "none",
-            },
-        )  # fmt: skip
+        if prepared_staged is not None:
+            # The fork inherited the prepared base's staged checkout: the
+            # trees upload, the unpack and the probes are the base's own
+            # work. The fork's disk already carries that tree, so the run
+            # takes its own writable copy of it at this runner's own bridge
+            # root -- a guest-local `cp -a`, no upload and no unpack -- and
+            # every lens's tools then work at their own root, exactly the
+            # layout a per-lens staged runner would have given them,
+            # whatever the backend's disks are or are not shared.
+            staged = _adopt_prepared(session, prepared_staged, root)
+            telemetry.record(
+                "bridge staging", "inherited from the prepared base",
+                {"root": root, "from": prepared_staged.root},
+            )  # fmt: skip
+        else:
+            staged = stage(
+                session,
+                trees,
+                root,
+                unpack,
+                probe_candidates,
+                pytest_preferred=(
+                    toolchain_python(toolchain_root)
+                    if toolchain is not None else None
+                ),
+                history_bundle=history_bundle,
+                history_base=history_base,
+            )  # fmt: skip
+            telemetry.record(
+                "bridge staging", "staged",
+                {
+                    "revisions": len(staged.commits),
+                    "git": staged.git,
+                    "git_version": staged.git_version,
+                    "pytest": staged.pytest.path if staged.pytest else "none",
+                },
+            )  # fmt: skip
         return body(
             Bridge(
                 session,
@@ -4009,8 +4027,53 @@ def run_bridge(
         create_retries=create_retries, create_gate=create_gate, setup=setup,
         python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
-        unique_names=unique_names,
+        unique_names=unique_names, fork_from=fork_from,
     )  # fmt: skip
+
+
+# The staged copy a fork adopts is taken with one guest-local copy, whose
+# verdict tag the controller requires; the copy is bounded like every exec.
+ADOPT_TAG = "atlas-adopt:"
+ADOPT_BUDGET_S = 120.0
+
+
+def adopt_script(source: str, target: str) -> str:
+    """The guest-local copy one forked runner takes of the prepared base's
+    staged checkout, at this runner's own bridge root: `cp -a` of the tree
+    the fork's disk already carries -- no upload, no unpack, no probe --
+    then the staged repository's HEAD commit read back from the copy, the
+    verdict the controller checks against the staging it recorded. The
+    copy is removed first, so a re-provisioned runner's adopt cannot race
+    a previous attempt's residue into the copy."""
+    src, dst = quote(source), quote(target)
+    return (
+        f"rm -rf {dst} && cp -a {src} {dst} && "
+        f"echo {ADOPT_TAG}$(git --git-dir={dst}/repo.git rev-parse HEAD)"
+    )
+
+
+def _adopt_prepared(session: Session, staged: Staged, root: str) -> Staged:
+    """The fork's own working copy of the inherited staged checkout, at
+    the run's own bridge root. The copy's read-back commit must be the
+    staged HEAD the base recorded -- a copy that does not carry it is not
+    the staged state the review proved, and fails this runner closed
+    (the lens's own bounded fallback owns the recovery)."""
+    if staged.root == root:
+        return staged
+    code, text = session.exec(
+        "adopt the prepared staging",
+        adopt_script(staged.root, root),
+        stage="bridge staging",
+        budget_s=ADOPT_BUDGET_S,
+    )
+    found = re.findall(rf"^{re.escape(ADOPT_TAG)}([0-9a-f]{{40}})$", text, re.MULTILINE)
+    if code != 0 or not found or found[-1] != staged.commits[Rev.HEAD]:
+        raise BoundaryError(
+            "the forked runner's copy of the prepared staging did not read "
+            "back the staged HEAD commit; the inherited state is not the "
+            "state the review staged"
+        )
+    return replace(staged, root=root)
 
 
 # ------------------------------------------------- the controller sweep

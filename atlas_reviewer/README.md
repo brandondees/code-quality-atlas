@@ -984,6 +984,26 @@ design comes back when an image-bearing create parameter or a
 create-from-checkpoint path exists; the setup spec needs no change
 either way.
 
+**On Sprites 2 (beta) the design is back, in a stronger form.** The
+review prepares one base runner — created, the toolchain or setup phase
+with egress, the deny-all flip and its read-back, the review's trees
+staged once, checkpointed, leased awake — and every planned lens forks
+its own Sprite from that checkpoint, all at once: no per-lens create, no
+create gate on forks, no per-lens staging upload. A fork inherits the
+deny-all policy at fork time (the beta's documented inheritance), and
+the inherited policy is read back before anything of the review runs on
+the fork. Each fork takes a guest-local copy of the staged tree at its
+own bridge root — verified against the staged HEAD commit the base
+recorded — so every lens's tools work at exactly the layout a per-lens
+staged runner would have given them. The beta's keep-awake lease (not
+the Tasks hold) keeps these runners awake across the model turns. The
+per-lens provisioning path stays as the bounded fallback: a base that
+fails to prepare, or a fork that fails, sends that lens — or, when the
+base never prepared, every lens — down the same path as above, with the
+one re-provision unchanged. The backend is selected by configuration
+(`ATLAS_SPRITES_BACKEND`, the env table above); Sprites 1 reviews run
+exactly as this section describes.
+
 **Install where `-I` can see it.** The setup commands run under the
 runner's minimal environment with `HOME=/tmp`, and the Sprite's
 interpreter tree is not writable by the exec user in the way pip's
