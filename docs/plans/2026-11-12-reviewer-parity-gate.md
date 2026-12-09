@@ -208,7 +208,8 @@ first paragraph after the heading opens with `No findings at or above`,
 `reference_row` stores the result as `metadata.parse_gap`. A stored
 parse gap is a gate failure in `load_directory`: the flag on the
 checked-in reference row a pair matches, or the file's own flag when it
-has no candidate or matches no checked-in row. The reference set
+has no candidate, or is the pair for `--head` and matches no checked-in
+row. The reference set
 fails closed: when `fixtures/eval-references/` is missing, holds no
 `pr-*.json`, or holds a malformed row, `load_reference_set` raises
 `EvalFormatError` and `load_directory` scores nothing.

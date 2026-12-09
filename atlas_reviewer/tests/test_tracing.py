@@ -553,6 +553,28 @@ def test_tool_calls_are_the_completion_body_when_bodies_are_on():
     assert attrs["output.mime_type"] == "application/json"
 
 
+def test_tool_calls_a_scrub_left_unparsable_are_labelled_plain_text():
+    """The completion body's label is read off the scrubbed text. A
+    redaction that cuts to the end of the string -- what an unterminated
+    key block in a tool argument gets -- leaves text that is not JSON,
+    and the span says ``text/plain``. Labelling a ToolCalls reply
+    ``application/json`` without the check fails here."""
+    trace, exporter = memory_trace(lambda text: text.split("CUT")[0], bodies=True)
+    reply = ToolCalls((ToolRequest("diff_file", {"path": "a CUT b"}),), Decimal("0.01"))
+    try:
+        with trace.lens(LENS):
+            trace.wrap_model(_Model(reply)).turn(
+                TurnRequest("sys", (UserText("u"),), ())
+            )
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert "CUT" not in attrs["output.value"]
+    assert attrs["output.mime_type"] == "text/plain"
+
+
 def test_export_is_off_by_default_and_headers_stay_out_of_repr():
     assert export_plan({}) is None
     assert (

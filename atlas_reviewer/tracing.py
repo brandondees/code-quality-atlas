@@ -810,8 +810,12 @@ def _model_attributes(
         note.set("output.value", reply.text)
         note.set("output.mime_type", "text/plain")
     elif isinstance(reply, ToolCalls):
-        note.set("output.value", _calls_json(reply))
-        note.set("output.mime_type", "application/json")
+        # The label is read off the scrubbed text, the text the span
+        # carries: a redaction that runs to the end of the string (an
+        # unterminated key block in a tool argument) leaves no JSON.
+        calls = note._owner.scrub(_calls_json(reply))
+        note.set("output.value", calls)
+        note.set("output.mime_type", _json_or_text(calls))
 
 
 def _caught(note: _Note, caught: Exception | None) -> None:
@@ -933,6 +937,14 @@ def _host(note: _Note, key: str, value: str) -> str:
     if text:
         note.set(key, text)
     return text
+
+
+def _json_or_text(text: str) -> str:
+    try:
+        json.loads(text)
+    except ValueError:
+        return "text/plain"
+    return "application/json"
 
 
 def _calls_json(reply: ToolCalls) -> str:

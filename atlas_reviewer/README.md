@@ -1836,10 +1836,12 @@ process exit the controller flushes that exporter and waits at most one
 second, so a review that exits immediately still exports its spans and
 a dead collector does not hold the process open. Export is best-effort
 (issue #653): a finished span goes onto an in-memory queue and a
-background thread sends the batches, each request with a 30 second
-timeout. Spans the collector does not accept, because it is down or
-slow, are lost, and so are spans still queued when the one-second exit
-wait ends. Ending a span does not wait for its export, and the review
+background thread sends the batches. Each batch has 30 seconds in all,
+which covers the exporter's own retries of a connection error or a
+retryable status. Spans in a batch the collector has not accepted by
+then, because it is down or slow, are lost, and so are spans still
+queued when the one-second exit wait ends and spans pushed out of the
+bounded queue while an export is stuck. Ending a span does not wait for its export, and the review
 does not read an export's result. A lens does
 not shut it down, and a provider a review still holds is not replaced
 out from under it. A caller that has already opened the review span gets
@@ -3541,7 +3543,7 @@ D41 records the 2026-11-12 probe that did.
     A non-empty `context_omissions` list also makes coverage incomplete
     (the gap `coordinator._lens_gap` names "partial context"), so the
     review cannot approve.
-    Otherwise a REVIEW INCOMPLETE
+    When coverage is not complete, a REVIEW INCOMPLETE
     warning follows, and the
     review never approves. A failed runner's note is quoted in the draft.
     A settled outcome with no changed-file count shows no coverage.

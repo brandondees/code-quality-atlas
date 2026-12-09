@@ -286,7 +286,7 @@ def test_a_worker_with_no_limit_waits_for_the_mint_lock():
 
 def test_the_wait_for_the_mint_lock_comes_out_of_the_workers_limit(monkeypatch):
     """A limited worker that waited 2s of its 5s for the lock mints with
-    the 3s left, so the wait plus the mint stays inside the limit. A
+    the 3s left as its socket timeout, not with the whole 5s. A
     mutant that keeps the whole limit for the mint passes 5.0."""
     clock = FakeClock()
     minter = Minter(clock)
@@ -314,9 +314,10 @@ def test_the_wait_for_the_mint_lock_comes_out_of_the_workers_limit(monkeypatch):
 
 def test_a_negative_mint_limit_is_clamped_to_zero():
     """`limit_timeout(-1)` then one mint: the transport is handed a
-    timeout of 0.0, not -1. A caller whose deadline has already passed
-    computes a negative remainder; without the clamp that number
-    reaches the transport as its timeout."""
+    timeout of 0.0, not -1. The clamp guards the method
+    itself: its one caller today, `ReviewPoster._request`, refuses a
+    spent deadline before calling it, so no current caller passes a
+    negative value. Without the clamp -1 reaches the transport."""
     clock = FakeClock()
     seen: list[float] = []
 

@@ -1177,7 +1177,7 @@ def test_a_ledger_write_that_fails_after_the_create_does_not_post_twice(
     """The ledger file's `os.replace` fails once, after GitHub accepted
     the review. `post` raises that OSError: `PostLedger.record` has no
     handler, and one that swallowed it would let `post` return False.
-    Nothing is on disk, so a poster built on a fresh `PostLedger` at the
+    The ledger file is not on disk, so a poster built on a fresh `PostLedger` at the
     same path -- the state after a restart -- has no ledger entry. It
     finds the review by its marker in the review list, returns True and
     sends no second create; with the marker scan removed it would."""

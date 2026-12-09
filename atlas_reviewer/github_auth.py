@@ -160,8 +160,10 @@ class AppInstallationTokens:
         """The next `token()` on this thread waits at most ``seconds``:
         for another thread's mint to release the shared lock, and then
         for its own mint with what the wait left. The poster's attempt
-        deadline is what passes this in, so neither can run past it.
-        Another thread keeps its own value."""
+        deadline is what passes this in. The lock wait is bounded by it;
+        the remainder is the mint's socket timeout, which bounds each
+        socket operation and not the mint's whole exchange. Another
+        thread keeps its own value."""
         self._timeout_override.seconds = max(0.0, seconds)
 
     def _mint_timeout(self) -> float:
