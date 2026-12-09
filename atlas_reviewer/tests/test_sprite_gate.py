@@ -295,15 +295,29 @@ def test_a_queue_that_runs_out_on_the_reprovision_says_the_reprovision(
         clock.advance(seconds)
 
     monkeypatch.setattr(sprite_gate, "_sleep", fake_sleep)
+    telemetry = Telemetry(clock, None)
     models = _scripted(3)
     result, _ = _lenses(
         tmp_path, [LENS], models[0], models=models,
-        sprites=FirstFailsThenFull(), clock=clock,
+        sprites=FirstFailsThenFull(), clock=clock, telemetry=telemetry,
     )  # fmt: skip
     lens = result.lenses[0]
     assert lens.state is LensState.NOT_RUN
     assert lens.reason == SPRITE_QUEUE_REPROVISION_REASON
     assert "re-provision" in (lens.reprovision_note or ""), lens.reprovision_note
+    # The first runner ran and was destroyed verified; the re-provision's
+    # queued-out create made nothing and cleans up as NOT_CREATED -- and
+    # neither runner reports the DESTROY_UNVERIFIED an unknown outcome
+    # would render for the queue's exhaustion.
+    destroy_outcomes = [
+        event.fields["cleanup"]
+        for event in telemetry.events
+        if event.phase == "destroy" and event.step == "outcome"
+    ]  # fmt: skip
+    assert CleanupStatus.NOT_CREATED.value in destroy_outcomes, destroy_outcomes
+    assert CleanupStatus.DESTROY_UNVERIFIED.value not in destroy_outcomes, (
+        destroy_outcomes
+    )  # fmt: skip
 
 
 # ------------------------------------------------------- the 429 wait path
