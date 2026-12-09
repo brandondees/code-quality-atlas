@@ -2743,7 +2743,8 @@ class SharedGrounding:
     and the lens stops at its first clock check, while a pass started
     then could run for the whole grounding budget past that deadline.
     The expired waiter's outcome is its own and is not stored, so
-    `stored()` still reads the owner's. A failed pass is shared as the
+    `stored()` reads the owner's once its pass finishes (None until
+    then). A failed pass is shared as the
     review's outcome, named in the evidence block, because every lens
     would fail it the same way."""
 

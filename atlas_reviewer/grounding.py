@@ -1335,7 +1335,8 @@ def grounding_evidence(
     if outcome.failure:
         lines.append(f"The pass itself failed: {outcome.failure}")
     if (
-        not outcome.plan.configured
+        not outcome.failure
+        and not outcome.plan.configured
         and not outcome.plan.unparseable
         and not outcome.plan.unreproducible
     ):

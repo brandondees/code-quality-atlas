@@ -68,11 +68,13 @@ DEFAULT_ARCHIVE_BYTES = 128 * 1024 * 1024
 MIN_ARCHIVE_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES_CEILING = 1024 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
-# About 335 bytes of pax metadata a member at the default 200,000
-# members (64 MiB / 200,000). `source_limits` scales a member count
-# raised above the default at 384 bytes a member instead: the two
-# figures are separate choices, neither derived from the other, so the
-# total steps up from 64 MiB to 76,800,384 bytes at 200,001 members.
+# Sized at about 300 bytes of pax path a member and rounded up to a
+# binary size: 16 MiB for 50,000 members (D39), four times that when
+# the member default went to 200,000 -- about 335 bytes a member
+# (64 MiB / 200,000). `source_limits` scales a member count raised
+# above the default at 384 bytes a member instead, a separate figure
+# with no recorded basis, so the total steps up from 64 MiB to
+# 76,800,384 bytes at 200,001 members.
 MAX_METADATA_TOTAL_BYTES = 64 * 1024 * 1024
 # PATH_MAX; a longer name is never a source path.
 MAX_PATH_BYTES = 4096

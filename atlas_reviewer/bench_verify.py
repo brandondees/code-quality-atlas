@@ -351,7 +351,9 @@ def _mixed_left_span(row: BenchRow, old_lines: Mapping[str, Mapping[int, str]]) 
     if row.side == RIGHT or start is None or end is None:
         return False
     file_lines = old_lines.get(row.path, {})
-    removed = sum(1 for line in range(start, end + 1) if line in file_lines)
+    # Counted over the diff's removed lines, not over the span: the span's
+    # width is the dataset row's to choose.
+    removed = sum(1 for line in file_lines if start <= line <= end)
     return 0 < removed < end - start + 1
 
 

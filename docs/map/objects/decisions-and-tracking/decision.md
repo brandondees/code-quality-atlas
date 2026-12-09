@@ -85,7 +85,9 @@ Both marker forms below are `Decision` instances, as defined by
 
 - Source: `docs/open-questions.md`; `docs/decisions/`
 - Verified 2026-12-04 — added the `docs/decisions/` fragment form (one
-  file per decision, its number the landing PR's); the legacy list is
+  file per decision, its number the landing PR's, or the first
+  proposing PR's when a closed branch is reopened -- see the Decisions
+  preamble); the legacy list is
   unchanged and keeps the append-only rule
 - Verified 2026-09-14 (#503) — migrated the three `docs/open-questions.md`
   line citations above to `::` heading/phrase anchors, immune to the same

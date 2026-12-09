@@ -5175,6 +5175,9 @@ def test_a_grounding_waiter_whose_wait_expires_runs_no_pass_of_its_own():
         owner.join(10)
     assert waiter_runs == []
     assert f"The pass itself failed: {GROUNDING_WAIT_EXPIRED}" in waited
+    # A failed pass has no plan to speak of: the block must not say the
+    # repo declares no command, which is false here.
+    assert "declare no lint, type or test command" not in waited
     assert "F401 unused" not in waited
     assert len(owner_runs) == 1
     assert "F401 unused" in owner_text[0]
