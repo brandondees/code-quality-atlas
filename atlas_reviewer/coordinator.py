@@ -1575,7 +1575,7 @@ def _review_lenses(
         fleet.start(
             trees=trees,
             root=f"{bridge_root}-base",
-            unpack=DEFAULT_UNPACK,
+            unpack=unpack,
             setup=setup,
             python_candidates=python_candidates,
             toolchain=toolchain,
@@ -2556,6 +2556,8 @@ def _review_one(
         return run_bridge_call(
             fork_from=(prepared.name, prepared.checkpoint_id),
             prepared_staged=prepared.staged,
+            history_bundle=history.bundle if history is not None else None,
+            history_base=history.base_sha if history is not None else "",
         )
 
     report, reprovision_note, earlier_reports = _provisioned_report(

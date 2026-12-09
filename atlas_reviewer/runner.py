@@ -1204,7 +1204,7 @@ def _disposable(
         watchdog.cancel()
         with held():
             cleanup = destroyer.destroy("final")
-    return RunnerReport(status, cleanup, name, note)
+    return RunnerReport(status, cleanup, run.name, note)
 
 
 class PreparedSprite:
@@ -2457,6 +2457,10 @@ def _fork_with_backoff(run: _Run, base_name: str, checkpoint_id: str) -> None:
     waits = replace(CREATE_BACKOFF, retries=run.create_retries).waits()
     done = 0
     while True:
+        # The wall is checked before every send: a fork whose wait ate the
+        # review's remaining time sends with what is left, not a fresh
+        # budget the watchdog cannot interrupt.
+        run.deadline.check("fork")
         try:
             # The fork's verdict travels its own stream, so until the call
             # answers the outcome is exactly a create's: unknown -- the
@@ -2464,11 +2468,24 @@ def _fork_with_backoff(run: _Run, base_name: str, checkpoint_id: str) -> None:
             # the ledger entry and the destroy's own verification are what
             # stand between that and a leaked Sprite.
             run.create.outcome = "unknown"
+            # The request's own window is the smaller of the fork budget
+            # and the wall the run has left: the watchdog cannot interrupt
+            # an in-flight send, and while the fork's outcome is unknown
+            # the destination cannot be deleted -- a send that outlives
+            # the review parks its cleanup on a call nobody awaits.
+            budget_s = min(run.deadline.remaining(), FORK_CALL_BUDGET_S)
+
+            def fork_call(budget_s=budget_s) -> None:
+                api.fork(base_name, checkpoint_id, run.name, budget_s)
+                # Ownership is recorded the moment the call answers: the
+                # success telemetry's own write failing must not leave a
+                # confirmed fork recorded as unknown, for cleanup to
+                # abandon a Sprite the server did make.
+                run.create.outcome = "settled"
+
             t.span(
                 "fork", "fork sprite from the checkpoint",
-                lambda: api.fork(
-                    base_name, checkpoint_id, run.name, FORK_CALL_BUDGET_S
-                ),
+                fork_call,
                 {"base": base_name, "checkpoint": checkpoint_id},
             )  # fmt: skip
             return

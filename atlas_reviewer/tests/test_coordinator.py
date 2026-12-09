@@ -4409,6 +4409,137 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     assert not any(name.startswith(base_name) for name in sprites.live_names())
 
 
+def test_a_forked_lens_carries_the_history_bundle(tmp_path, monkeypatch):
+    """The fork's `run_bridge` call gets the review's history bundle
+    exactly as the per-lens branch does: the adopt's copy rebuilds the
+    tree and with it drops the inherited history directory, and the
+    bundle is what puts the pull request's real commits back on the
+    fork -- a forked lens's git tools read real history instead of
+    failing on a history the staging metadata still claims is there."""
+    import atlas_reviewer.coordinator as coordinator_module
+    from atlas_reviewer.fleet import ReviewFleet
+
+    bundle = HistoryBundle(bundle=b"bundle-bytes", base_sha="a" * 40)
+    fork_calls: list[dict] = []
+    real_run_bridge = coordinator_module.run_bridge
+
+    def spying_run_bridge(*args, **kwargs):
+        if kwargs.get("fork_from") is not None:
+            fork_calls.append(
+                {
+                    "history_bundle": kwargs.get("history_bundle"),
+                    "history_base": kwargs.get("history_base"),
+                }
+            )
+        return real_run_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator_module, "run_bridge", spying_run_bridge)
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=_sprite_name("fleet-base")
+    )
+    try:
+        result, _ = _lenses(
+            tmp_path, PLAN, ScriptedLensModel([READ_ALL, _acknowledge]),
+            models=[ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN],
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            history=bundle,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert fork_calls, "no forked provisioning happened"
+    assert all(
+        call["history_bundle"] == b"bundle-bytes" and call["history_base"] == "a" * 40
+        for call in fork_calls
+    ), fork_calls
+
+
+def test_the_bases_lease_is_retried_before_the_prepare_fails(tmp_path):
+    """The base's own keep-awake lease rides the verdict schedule: a 5xx
+    on the first attempt is retried, the second lands, and the prepare
+    completes -- a transient transport fault on one control-plane call
+    does not cost the review its base."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.ports import BoundaryError
+
+    attempts: list[str] = []
+
+    class LeaseTransient(LocalSprites):
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            if len(attempts) == 1:
+                raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
+            return LocalSprites.keep_awake(self, name, duration_ms)
+
+    api = LeaseTransient()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=_sprite_name("fleet-base")
+    )
+    try:
+        fleet.start(
+            trees=SourceTrees(
+                source_tarball({"calc.py": b"def total():\n"}, TOP),
+                source_tarball({"calc.py": b"def total():\n"}, TOP),
+                OLD,
+                HEAD,
+            ),
+            root=str(tmp_path / "base-root"),
+            unpack=UnpackLimits(max_archive_bytes=10),
+            deadline_s=60.0,
+        )
+        base = fleet.base()
+        assert base is not None
+    finally:
+        fleet.dispose()
+    assert len(attempts) == 2, attempts
+
+
+def test_a_fleet_whose_launch_cannot_start_settles_unavailable(tmp_path):
+    """A prepare thread that cannot even start (thread exhaustion, an
+    interpreter shutting down) leaves no worker to publish the result:
+    the fleet settles unavailable at the launch, the review's lenses all
+    take the per-lens path, the review completes, and neither `base()`
+    nor `dispose()` parks forever on a `_done` nobody will set."""
+    from atlas_reviewer import fleet as fleet_module
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class LaunchDies:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    real_thread = fleet_module.threading.Thread
+    fleet_module.threading.Thread = LaunchDies
+    try:
+        api = LocalSprites()
+        fleet = ReviewFleet(
+            api,
+            MemoryLedger(),
+            clock=FakeClock(),
+            base_name=_sprite_name("fleet-base"),
+        )
+        try:
+            fleet.start(
+                trees=SourceTrees(
+                    source_tarball({"calc.py": b"def total():\n"}, TOP),
+                    source_tarball({"calc.py": b"def total():\n"}, TOP),
+                    OLD,
+                    HEAD,
+                ),
+                root=str(tmp_path / "base-root"),
+                unpack=UnpackLimits(max_archive_bytes=10),
+                deadline_s=60.0,
+            )
+            assert fleet.base() is None
+        finally:
+            fleet.dispose()
+    finally:
+        fleet_module.threading.Thread = real_thread
+
+
 def test_a_fleet_whose_base_fails_falls_back_to_per_lens_provisioning(tmp_path):
     """A base that cannot be prepared is not a review that cannot run:
     every lens provisions its own Sprite the way it always has, the

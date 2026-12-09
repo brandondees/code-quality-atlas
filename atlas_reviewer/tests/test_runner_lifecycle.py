@@ -5453,6 +5453,51 @@ def test_an_ambiguous_fork_failure_keeps_the_ledger_entry(tmp_path):
     assert [c for c in api.calls if c[0] == "delete"] == []
 
 
+def test_a_nonce_owned_fork_reports_the_name_the_ledger_holds():
+    """The fork's destination is the attempt's own name -- the one
+    `_frame` minted and `api.fork` targeted -- and the run's report names
+    exactly that, so a `sweep --runner` built from the report targets the
+    Sprite the ledger recorded; an exact-name session reports the same
+    name it was given."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT), unique_names=True,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert report.runner_name != NAME and report.runner_name.startswith(NAME + "-")
+    forks = [c for c in api.calls if c[0] == "fork"]
+    assert forks and forks[0][3] == report.runner_name, forks
+
+
+def test_a_fork_copies_the_checkpoint_time_files(tmp_path):
+    """The fake's documented fork contract: the fork's disk is the
+    source's state AT THE CHECKPOINT -- a file the base overwrites after
+    the checkpoint reaches the fork as the checkpoint-time contents, the
+    way the live API's checkpoint semantics behave."""
+    captured: dict[str, bytes] = {}
+
+    class CaptureOnDelete(FakeSprites):
+        def delete(self, name):
+            if name == "cqa-x":
+                captured.update(self._get(name).files)
+            return FakeSprites.delete(self, name)
+
+    api = CaptureOnDelete(rules=OK_RULES)
+    _prepared_base(api)
+    api.write_file(_BASE, "/staged/thing.txt", b"checkpoint-time")
+    api.checkpoint(_BASE, _CHECKPOINT, 60.0)
+    api.write_file(_BASE, "/staged/thing.txt", b"overwritten after")
+
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name="cqa-x", deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert captured.get("/staged/thing.txt") == b"checkpoint-time"
+
+
 def test_a_refused_lease_hands_the_runner_to_the_task_hold():
     """A lease the API refuses outright -- a 4xx, final, never retried --
     is recorded and reported: the run continues, and the report the
@@ -5504,23 +5549,37 @@ def test_a_transient_lease_loss_is_retried_and_the_lease_lands(monkeypatch):
     assert LEASE_LOST.get() is False
 
 
-def test_a_failed_keep_awake_lease_does_not_fail_the_fork():
-    """A lease the API refuses is recorded and the run continues -- and
-    the lease-lost verdict rides with the run, so the coordinator keeps
-    the controller-held task hold for this runner."""
+def test_a_failed_keep_awake_lease_does_not_fail_the_fork(monkeypatch):
+    """A lease the API keeps refusing -- retryable 5xx, all six attempts
+    -- is exhausted on the verdict schedule without real backoff sleeps,
+    recorded and reported: the run continues, and the lease-lost verdict
+    the body reads is what sends the coordinator's task hold to this
+    runner."""
 
     class LeaseFails(FakeSprites):
         def keep_awake(self, name, duration_ms):
-            self._record("keep_awake", name, str(duration_ms))
+            attempts.append(name)
             raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
 
+    from atlas_reviewer.runner import LEASE_LOST
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    attempts: list[str] = []
     api = LeaseFails(rules=OK_RULES)
     _prepared_base(api)
+    seen: dict[str, bool] = {}
+
+    def body(session):
+        seen["lease_lost"] = LEASE_LOST.get()
+        return "ran"
+
     report = run_session(
-        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0,
         clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
     )  # fmt: skip
     assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 7, attempts
+    assert seen["lease_lost"] is True
 
 
 def test_a_forked_runner_verifies_its_memory_cap():

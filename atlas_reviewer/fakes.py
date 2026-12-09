@@ -210,8 +210,11 @@ class _Sprite:
     memory_mb: int | None = None
     destroyed: threading.Event = field(default_factory=threading.Event)
     files: dict[str, bytes] = field(default_factory=dict)
-    # Checkpoint ids the fork flow's base operation recorded.
-    checkpoints: set[str] = field(default_factory=set)
+    # The fork flow's base operation's snapshots: checkpoint id to the
+    # disk contents the Sprite held when the checkpoint was taken, so a
+    # fork copies the checkpoint-time files, not whatever the source
+    # holds when the fork runs.
+    checkpoints: dict[str, dict[str, bytes]] = field(default_factory=dict)
     # A detached run per directory: the payload script it will run and
     # the polls that must pass before it answers done.
     detached: dict[str, tuple[str, int]] = field(default_factory=dict)
@@ -577,7 +580,7 @@ class FakeSprites:
         self._record("checkpoint", name, checkpoint_id)
         sprite = self._get(name)
         with self._lock:
-            sprite.checkpoints.add(checkpoint_id)
+            sprite.checkpoints[checkpoint_id] = dict(sprite.files)
         return checkpoint_id
 
     def fork(
@@ -600,7 +603,7 @@ class FakeSprites:
             forked = _Sprite(
                 network_rules=list(source.network_rules),
                 memory_mb=source.memory_mb,
-                files=dict(source.files),
+                files=dict(source.checkpoints[checkpoint_id]),
             )
             self._sprites[new_name] = forked
         return new_name

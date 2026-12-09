@@ -42,6 +42,7 @@ from atlas_reviewer.runner import (
     Session,
     SetupSpec,
     Telemetry,
+    _control_retries,
     prepare_sprite,
     toolchain_python,
 )
@@ -145,7 +146,23 @@ class ReviewFleet:
         self._thread = threading.Thread(
             target=run, name="atlas-fleet-prepare", daemon=True
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException as exc:  # noqa: BLE001 - the worker never started
+            # The launch itself failed (thread exhaustion, an interpreter
+            # shutting down): no worker will run, so nothing will ever set
+            # `_done` -- and `base()` and `dispose()` wait on exactly that.
+            # The fleet settles unavailable here, the review's lenses take
+            # the per-lens path, and the launch's failure is named in the
+            # telemetry like every other prepare failure.
+            self._thread = None
+            self._done.set()
+            if self.telemetry is not None:
+                self.telemetry.record(
+                    "fleet", "prepare launch failed",
+                    {"base": self.base_name},
+                    status=ERROR, error=str(exc),
+                )  # fmt: skip
 
     def base(self) -> PreparedBase | None:
         """The prepared fork source, waiting for the prepare to end; None
@@ -212,7 +229,16 @@ class ReviewFleet:
             )  # fmt: skip
             self._staged = staged
             self.api.checkpoint(run.name, CHECKPOINT_ID, CHECKPOINT_BUDGET_S)
-            self.api.keep_awake(run.name, _lease_ms(deadline_s))
+            # The base's lease rides the verdict schedule like every
+            # control-plane call: a 5xx or a lost answer is retried, and
+            # a base whose lease still cannot be had is the prepare's
+            # failure -- the fallback owns the recovery.
+            _control_retries(
+                run,
+                "keep-awake",
+                "lease the base",
+                lambda: self.api.keep_awake(run.name, _lease_ms(deadline_s)),
+            )
             return f"staged and checkpointed ({CHECKPOINT_ID})"
 
         return prepare_sprite(
