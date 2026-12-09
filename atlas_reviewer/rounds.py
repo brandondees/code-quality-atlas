@@ -158,7 +158,11 @@ class RoundLog:
 
     `append` starts its record on a new line when the file ends without
     one (a write torn by a crash), so the fragment stays a line of its
-    own and the record after it still parses.
+    own and the record after it still parses. The check and the write
+    are two steps, not one: the log has no lock, and where two
+    processes append to one path (the unflagged CLI's shared file), a
+    write another process tears between this one's check and its write
+    still glues the two lines, as every torn tail did before the check.
 
     `read` returns every current record. A line that names a repository
     and a pull request but is not a current record is listed on
