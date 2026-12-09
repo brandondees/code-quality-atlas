@@ -87,6 +87,7 @@ from atlas_reviewer.bridge_staging import (
 from atlas_reviewer.budget import (
     BUDGET_CEILING_USD,
     MAX_CALLS_CEILING,
+    BudgetRefusedError,
     CallLimits,
     DailySpend,
     ReviewBudget,
@@ -364,9 +365,10 @@ PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 # The probe's own dollar ceiling on the judge's and the verify step's
 # spend: --probe-ceiling-usd over the env over the decided default. The
 # planned calls' worst case is priced against it before the first one is
-# sent, and each step's own budget carries it as the cap its
-# reservations are refused at as they run. The default is the figure the
-# agentic review itself is bounded at: the plan's dollars are
+# sent, and it is enforced across the two steps as they run: the judge's
+# own budget caps at it, and the verify step's budget caps at what the
+# ceiling has left after the judge's calls settle. The default is the
+# figure the agentic review itself is bounded at: the plan's dollars are
 # reservation dollars -- each planned call priced at the whole output
 # cap, the way every reservation here is priced -- not a forecast of the
 # actual bill, so the default covers one pull request's judge and verify
@@ -3010,8 +3012,9 @@ def build_parser() -> argparse.ArgumentParser:
             "the probe's dollar ceiling on the live judge's and the live "
             f"verify step's spend (env {ENV_PROBE_CEILING_USD}); the "
             "planned calls' worst case is priced against it before the "
-            "first one is sent, and each step's own budget refuses "
-            "reservations past it as they run"
+            "first one is sent, the judge's own budget caps at it, and "
+            "the verify step's budget caps at what it has left after the "
+            "judge's calls settle"
         ),
     )
     probe.add_argument(
@@ -3626,13 +3629,15 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         recorded = load_run(run_file)
     except EvalFormatError as exc:
         raise UsageError(f"--run-file {run_file}: {exc}") from exc
-    # The probe steps' own budgets are sized and installed here, after
-    # the review but before either step's first call: the judge's
-    # workload is the review's output, so the plan is computable only
-    # now, and the ceiling's refusal must fire before the first judge or
-    # verify call spends.
+    # The probe steps' own budgets are sized here, after the review but
+    # before either step's first call: the judge's workload is the
+    # review's output, so the plan is computable only now, and the
+    # ceiling's plan refusal must fire before the first judge or verify
+    # call spends. The verify step's cap is set later, at what the
+    # ceiling has left after the judge's calls settle.
+    verify_plan: tuple[CallLimits, Decimal] | None = None
     if judge_provider is not None or verify_provider is not None:
-        _size_probe_steps(
+        verify_plan = _size_probe_steps(
             ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded
         )
     benchmarks = []
@@ -3649,6 +3654,16 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
                 dataset_revision=bench_supplied_revision(Path(args.rows)),
                 vendor=vendor,
             )
+        )
+    # The verify step's own budget is capped at what the ceiling has left
+    # after the judge's calls settled, so the two steps' committed spend
+    # cannot pass the ceiling together.
+    if verify_provider is not None:
+        assert verify_plan is not None, (
+            "the sizing pass sized the verify step's budget"
+        )
+        _install_verify_budget(
+            ceiling, judge_provider, verify_provider, *verify_plan
         )
     payload = {
         "informational": True,
@@ -3994,9 +4009,10 @@ def _probe_step_limits(planned_calls: int, ceiling: Decimal) -> CallLimits:
     the retry shape the provider's attempt loop gives a budget, where a
     retried attempt reserves again -- never below the one call the
     machinery requires, and never a fixed larger figure. These are not a
-    review's limits: D25's per-review ceilings do not govern them, and
-    the probe ceiling is the dollar cap the budget enforces as the calls
-    run."""
+    review's limits: D25's per-review ceilings do not govern them. The
+    probe ceiling governs their dollars: the judge's budget caps at it,
+    and the verify step's budget caps at what the ceiling has left after
+    the judge's calls settle."""
     return CallLimits(
         max_calls=max(1, planned_calls * 2),
         budget_usd=ceiling,
@@ -4011,9 +4027,10 @@ def _size_probe_steps(
     pr_rows: Sequence[BenchRow],
     fixture: Path,
     recorded: ParityRun,
-) -> None:
-    """The probe steps' own budgets, sized and installed before either
-    step's first call.
+) -> tuple[CallLimits, Decimal]:
+    """The probe steps' own budgets, sized before either step's first
+    call: the judge's is installed here, the verify step's is returned
+    for the cap it takes once the judge's calls have settled.
 
     The judge and the verify step are not reviews: D25's per-review cap
     governs the review, and each step gets its own limits, sized to the
@@ -4023,9 +4040,11 @@ def _size_probe_steps(
     planned calls' worst case is priced from the prompts themselves and
     the catalog the front preflight already read; a plan over the probe
     ceiling is refused here, before any paid call, naming the setting.
-    The ceiling is then each step budget's own cap, so the reservations
-    the steps actually make are refused past it as they run, and the
-    planned worst case bounds what the steps can commit between them."""
+    The ceiling is then enforced across the two steps as they run
+    (`_install_verify_budget`): the judge's budget caps at the ceiling,
+    and the verify step's cap is the ceiling minus what the judge's
+    calls committed, so the two steps' committed spend cannot pass the
+    ceiling together."""
     judge_prompts: list[str] = []
     if judge_provider is not None:
         for version in _row_versions(pr_rows):
@@ -4048,32 +4067,70 @@ def _size_probe_steps(
             verify_prompts.append(prompt)
     judge_limits = _probe_step_limits(len(judge_prompts), ceiling)
     verify_limits = _probe_step_limits(len(verify_prompts), ceiling)
-    planned = Decimal(0)
-    for provider, prompts, limits in (
-        (judge_provider, judge_prompts, judge_limits),
-        (verify_provider, verify_prompts, verify_limits),
-    ):
-        if provider is None or not prompts:
-            continue
-        terms, _selected = provider.load_terms()
-        planned += sum(
+    judge_planned = Decimal(0)
+    if judge_provider is not None and judge_prompts:
+        terms, _selected = judge_provider.load_terms()
+        judge_planned = sum(
             (
-                worst_case_usd(input_token_bound(prompt), terms, limits)
-                for prompt in prompts
+                worst_case_usd(input_token_bound(prompt), terms, judge_limits)
+                for prompt in judge_prompts
             ),
             Decimal(0),
         )
-    if planned > ceiling:
+    verify_planned = Decimal(0)
+    if verify_provider is not None and verify_prompts:
+        terms, _selected = verify_provider.load_terms()
+        verify_planned = sum(
+            (
+                worst_case_usd(input_token_bound(prompt), terms, verify_limits)
+                for prompt in verify_prompts
+            ),
+            Decimal(0),
+        )
+    if judge_planned + verify_planned > ceiling:
         raise UsageError(
             f"the probe's planned judge and verify calls would reserve up to "
-            f"${planned:.4f}, over the ${ceiling} probe ceiling set by "
-            f"--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}; raise the "
-            "ceiling to run this probe"
+            f"${judge_planned + verify_planned:.4f}, over the ${ceiling} probe "
+            f"ceiling set by --probe-ceiling-usd or {ENV_PROBE_CEILING_USD}; "
+            "raise the ceiling to run this probe"
         )
     if judge_provider is not None:
         judge_provider.install_limits(judge_limits)
-    if verify_provider is not None:
-        verify_provider.install_limits(verify_limits)
+    return verify_limits, verify_planned
+
+
+def _install_verify_budget(
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    verify_provider: OpenRouterProvider,
+    verify_limits: CallLimits,
+    verify_planned: Decimal,
+) -> None:
+    """The verify step's own budget, capped at what the ceiling has left
+    after the judge's calls settled.
+
+    The judge runs first, so its settled spend is final when the verify
+    step's cap is set: the ceiling minus what the judge committed is the
+    cap the verify step's reservations are refused past, and the two
+    steps' committed spend cannot pass the probe ceiling together --
+    retries included, a reservation the plan did not price eating room
+    the verify step no longer has. A ceiling the judge's calls already
+    spent -- or one whose remainder does not fit the verify step's plan
+    -- refuses the verify step before its first call, fail closed."""
+    spent = (
+        judge_provider.budget.committed_usd()
+        if judge_provider is not None
+        else Decimal(0)
+    )
+    remaining = ceiling - spent
+    if remaining <= 0 or verify_planned > remaining:
+        raise BudgetRefusedError(
+            f"the probe ceiling cannot cover the verify step: the judge's calls "
+            f"committed ${spent:.4f} of the ${ceiling} ceiling set by "
+            f"--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}, and the verify "
+            f"step's planned calls would reserve up to ${verify_planned:.4f}"
+        )
+    verify_provider.install_limits(replace(verify_limits, budget_usd=remaining))
 
 
 def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:

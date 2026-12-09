@@ -453,8 +453,9 @@ class ReviewBudget:
         )
         projected = self.committed_usd() + worst_case
         if projected > cap:
+            who = "this review" if self.limits.per_review else "this step"
             return (
-                f"cost cap: worst case ${worst_case:.4f} would bring this review to "
+                f"cost cap: worst case ${worst_case:.4f} would bring {who} to "
                 f"${projected:.4f}, over ${cap:.2f}"
             )
         return None

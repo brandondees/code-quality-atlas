@@ -1682,13 +1682,22 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
     assert len(verify.budget.calls) == 1
     assert len(fake.chat_requests()) == 6
     # Each step's own budget, sized from its planned calls with one
-    # retry allowance per planned call, at the probe ceiling: not the
-    # review's limits.
+    # retry allowance per planned call: not the review's limits. The
+    # verify step's dollar cap is what the ceiling has left after the
+    # judge's calls settled, so the two steps' committed spend cannot
+    # pass the ceiling together.
     assert judge.budget.limits.max_calls == 10
     assert verify.budget.limits.max_calls == 2
     assert judge.budget.limits.per_review is False
     assert judge.budget.limits.budget_usd == cli.DEFAULT_PROBE_CEILING_USD
-    assert verify.budget.limits.budget_usd == cli.DEFAULT_PROBE_CEILING_USD
+    assert (
+        verify.budget.limits.budget_usd
+        == cli.DEFAULT_PROBE_CEILING_USD - judge.budget.committed_usd()
+    )
+    assert (
+        judge.budget.committed_usd() + verify.budget.committed_usd()
+        <= cli.DEFAULT_PROBE_CEILING_USD
+    )
 
 
 def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
@@ -1893,3 +1902,93 @@ def test_the_planned_judge_prompts_are_the_ones_the_metric_sends():
     vendor_metric(parsed, findings, RecordingJudge())
     assert sent == planned_judge_prompts(parsed, findings)
     assert len(sent) == 3
+
+
+def test_a_judges_spend_past_its_plan_eats_the_verify_step_s_room(
+    tmp_path, monkeypatch
+):
+    """The probe ceiling is one ceiling on the judge's and the verify
+    step's spend together, not one per step: the verify step's budget is
+    capped at what the ceiling has left after the judge's calls settled,
+    so a judge whose settled spend grew past what the plan priced --
+    here, a served reply whose reported cost settles above its
+    reservation, the tripwire the budget itself records -- leaves the
+    verify step only the remainder. Fails on revert, where each step's
+    budget carried the whole ceiling and the verify step could reserve
+    past the combined bound."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        completion,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
+            encoding="utf-8",
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    zdr = {
+        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+    }
+    # The judge's last reply settles a reported cost just under the
+    # ceiling, far above its reservation: the budget's own tripwire
+    # moves the committed spend there, and the verify step's cap is what
+    # is left -- too little for its planned call.
+    overrun = reply(
+        completion(
+            model=judge_id,
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 9.9},
+        )
+    )
+    fake = OpenRouterFake(
+        *[reply(completion(model=judge_id)) for _ in range(4)],
+        overrun,
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+
+    def factory(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _live_probe_argv(rows, fixture, tmp_path),
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_BOUNDARY, err.getvalue()
+    assert "probe ceiling cannot cover the verify step" in err.getvalue()
+    assert "--probe-ceiling-usd" in err.getvalue()
+    # The refusal fired before the verify step's first call: only the
+    # judge's chat requests left the probe, and no report was written.
+    assert len(fake.chat_requests()) == 5
+    assert not (tmp_path / "probe" / "report.json").exists()
