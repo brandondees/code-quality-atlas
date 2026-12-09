@@ -49,6 +49,17 @@ CT update) use the seam: a repo may raise its ceiling, but
 (`ATLAS_REPO_CEILING_MAX_USD`, default $25) and names the clamp, and the
 clamped value is what the derivation receives.
 
+D1166 adds the diff's size. The formulas above were set for a diff of
+about a megabyte; past `SIZE_BASE_BYTES` (1 MiB) the derived call
+budget, the derived reservation and the wall's `lens_wall_s x waves`
+are multiplied by `size_factor` -- the diff's bytes over the base size.
+The default ceiling is multiplied by it too, up to the operator's max
+per review; a ceiling the operator configured or the repo set is not
+scaled. The wall's size-scaled value is capped at the operator's
+longest wall (`ATLAS_REVIEW_WALL_MAX_S`, default three hours), and that
+cap bounds the raise only: the wall is never below what the lens count
+derives. A diff at or under the base size derives what it always did.
+
 An operator-set `--max-calls`, `--reservation-usd` or
 `--review-wall-seconds` still wins for that one limit
 (`AgenticLimits.explicit` records which), and the ceiling clamps the
@@ -59,9 +70,10 @@ observed value and the knob (`lens_loop.Derivation`).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import replace
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from atlas_reviewer.lens_loop import (
     DEFAULT_MAX_CALLS,
@@ -157,6 +169,59 @@ def clamp_repo_ceiling(
     )
 
 
+# The diff size the per-lens budgets and the default ceiling were set
+# for (D1166). Up to this size nothing scales. Past it the derived call
+# budget, the derived reservation, the default ceiling and the derived
+# wall all grow by `diff bytes / SIZE_BASE_BYTES`. The figure is
+# provisional and comes from one pull request: in Q26's third live run a
+# lens that read a 2.08 MB diff in full took 21 to 38 calls, $0.99 to
+# $1.90 and 666 to 937 seconds across its runs, so one lens's standing
+# budget (50 calls, $5, a 1,200-second lens wall) covers about a megabyte
+# with room to spare, and the review-wide wall and ceiling are what ran
+# out.
+SIZE_BASE_BYTES = 1024 * 1024
+
+# The operator's longest size-scaled review wall (D1166): the bound on
+# what a big diff may raise the derived wall to. It never lowers the wall
+# the lens count alone derives.
+ENV_REVIEW_WALL_MAX_S = "ATLAS_REVIEW_WALL_MAX_S"
+DEFAULT_REVIEW_WALL_MAX_S = 10800.0
+
+
+def operator_review_wall_max(env: Mapping[str, str]) -> float:
+    """The operator's longest size-scaled review wall,
+    `ATLAS_REVIEW_WALL_MAX_S` (D1166): three hours when unset, and a
+    `ValueError` naming the variable when a set value is not a positive
+    number of seconds."""
+    raw = env.get(ENV_REVIEW_WALL_MAX_S)
+    if raw is None or raw == "":
+        return DEFAULT_REVIEW_WALL_MAX_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"{ENV_REVIEW_WALL_MAX_S} must be a positive number of seconds, not {raw!r}"
+        )
+    return value
+
+
+def size_factor(diff_bytes: int) -> Decimal:
+    """How far past `SIZE_BASE_BYTES` the diff is, as the multiplier the
+    derivation scales by (D1166): 1 up to the base size, then the ratio,
+    rounded up to a hundredth so the figure a stop names reproduces the
+    limits it explains."""
+    if (
+        isinstance(diff_bytes, bool)
+        or not isinstance(diff_bytes, int)
+        or diff_bytes < 0
+    ):
+        raise ValueError("diff_bytes must be a non-negative integer")
+    ratio = Decimal(diff_bytes) / Decimal(SIZE_BASE_BYTES)
+    return max(Decimal(1), ratio.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
+
+
 def derive_review_wide(
     limits: AgenticLimits,
     planned_lenses: int,
@@ -164,6 +229,10 @@ def derive_review_wide(
     picker_usd: Decimal = Decimal(0),
     repo_ceiling: Decimal | None = None,
     repo_ceiling_note: str = "",
+    *,
+    diff_bytes: int = 0,
+    ceiling_max: Decimal | None = None,
+    wall_max_s: float | None = None,
 ) -> tuple[Limits, Derivation]:
     """The review-wide limits a multi-lens review runs on (D68), derived
     from `limits`' per-lens values and `planned_lenses`, with the picker's
@@ -181,7 +250,18 @@ def derive_review_wide(
     thoroughness. Every refusal this function can raise is planned-count
     independent -- the same refusal a one-planned-lens derivation raises
     -- so a caller can validate before its picker spends (round-1 review
-    of #717, m-3)."""
+    of #717, m-3).
+
+    D1166: `diff_bytes` scales the derived values for a diff past
+    `SIZE_BASE_BYTES` by `size_factor`. The derived call budget and the
+    derived reservation are multiplied by it. The default ceiling is
+    multiplied by it and capped at `ceiling_max`, the operator's max per
+    review; a ceiling the operator or the repo set is that party's own
+    figure and is not scaled. The derived wall is raised to `lens_wall_s
+    x waves x factor`, capped at `wall_max_s`; the cap bounds only that
+    raise, so the wall is never below what the lens count alone derives.
+    An explicit review-wide value still wins for its limit, and size
+    never lowers anything."""
     resolved = limits.resolve(cross_limits=False)
     if (
         isinstance(planned_lenses, bool)
@@ -191,7 +271,14 @@ def derive_review_wide(
         raise ValueError("planned_lenses must be a positive integer")
     if picker_calls < 0 or picker_usd < 0:
         raise ValueError("the picker's committed spend cannot be negative")
+    factor = size_factor(diff_bytes)
     ceiling = resolve_ceiling(resolved.review_ceiling_usd, repo_ceiling)
+    ceiling_scaled = False
+    if repo_ceiling is None and resolved.review_ceiling_usd is None and factor > 1:
+        cap = DEFAULT_REPO_CEILING_MAX_USD if ceiling_max is None else ceiling_max
+        scaled = max(ceiling, min(ceiling * factor, cap))
+        ceiling_scaled = scaled > ceiling
+        ceiling = scaled
     waves = -(-planned_lenses // resolved.pool_size)
     per_lens_calls = resolved.per_lens_calls or DEFAULT_PER_LENS_CALLS
     per_lens_usd = resolved.per_lens_usd or DEFAULT_PER_LENS_USD
@@ -202,20 +289,21 @@ def derive_review_wide(
                 f"per_lens_calls ({per_lens_calls}) must be at least "
                 f"max_turns ({resolved.max_turns}), so one attempt always fits"
             )
-        max_calls = per_lens_calls * planned_lenses + picker_calls
+        max_calls = math.ceil(per_lens_calls * planned_lenses * factor) + picker_calls
     else:
         max_calls = resolved.max_calls
     reservation_derived = "reservation_usd" not in limits.explicit
-    derived_usd = per_lens_usd * planned_lenses + picker_usd
+    derived_usd = per_lens_usd * planned_lenses * factor + picker_usd
     raw_reservation = derived_usd if reservation_derived else resolved.reservation_usd
     clamped = raw_reservation > ceiling
     reservation = min(raw_reservation, ceiling)
     wall_derived = "review_wall_s" not in limits.explicit
-    review_wall_s = (
-        max(resolved.review_wall_s, resolved.lens_wall_s * waves)
-        if wall_derived
-        else resolved.review_wall_s
-    )
+    review_wall_s = resolved.review_wall_s
+    if wall_derived:
+        by_count = max(resolved.review_wall_s, resolved.lens_wall_s * waves)
+        cap_s = DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s
+        by_size = min(resolved.lens_wall_s * waves * float(factor), cap_s)
+        review_wall_s = max(by_count, by_size)
     derived = replace(
         resolved,
         max_calls=max_calls,
@@ -243,5 +331,8 @@ def derive_review_wide(
         reservation_derived=reservation_derived,
         clamped=clamped,
         ceiling_note=repo_ceiling_note,
+        diff_bytes=diff_bytes,
+        size_factor=factor,
+        ceiling_scaled=ceiling_scaled,
     )
     return derived, record

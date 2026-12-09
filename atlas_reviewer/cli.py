@@ -266,6 +266,7 @@ from atlas_reviewer.repo_config import (
 from atlas_reviewer.review_wide import (
     derive_review_wide,
     operator_repo_ceiling_max,
+    operator_review_wall_max,
 )
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
@@ -1316,6 +1317,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
     tool_log_sink = _tool_log_sink(args)
     limits = _agentic_limits(args, env)
     ceiling_max = _ceiling_max(env)
+    wall_max = _wall_max(env)
     if not args.event:
         raise UsageError("--event is required")
     event = load_event(Path(args.event))
@@ -1657,6 +1659,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     delta=delta,
                     path_ranks=path_ranks,
                     operator_ceiling_max=ceiling_max,
+                    operator_wall_max=wall_max,
                     run_proposals=proposals,
                     setup=setup,
                     toolchain=toolchain,
@@ -2048,6 +2051,16 @@ def _live_github(
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     return GitHubClient(transport, tokens)
+
+
+def _wall_max(env: Mapping[str, str]) -> float:
+    """The operator's longest size-scaled review wall (D1166), validated
+    with the other limits so an unusable setting is a clean usage error
+    before anything runs."""
+    try:
+        return operator_review_wall_max(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
 
 
 def _ceiling_max(env: Mapping[str, str]) -> Decimal:

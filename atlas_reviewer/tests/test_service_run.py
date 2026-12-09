@@ -614,6 +614,49 @@ def test_the_agentic_deadline_defaults_to_the_bound_ceiling():
     )
 
 
+def test_a_wall_cap_above_the_parents_deadline_refuses_at_boot():
+    """D1166: a configured size-scaled wall cap the parent's deadline
+    cannot cover would let a big diff's review be SIGTERMed with no post."""
+    from atlas_reviewer.review_wide import ENV_REVIEW_WALL_MAX_S
+
+    with pytest.raises(ValueError) as refused:
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "5000", ENV_REVIEW_WALL_MAX_S: "7200"},
+            mode=MODE_AGENTIC,
+        )
+    assert ENV_REVIEW_WALL_MAX_S in str(refused.value)
+    assert "5000" in str(refused.value)
+    with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+        service_deadline({ENV_REVIEW_WALL_MAX_S: "20000"}, mode=MODE_AGENTIC)
+    with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+        service_deadline({ENV_REVIEW_WALL_MAX_S: "abc"}, mode=MODE_AGENTIC)
+    assert (
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7200"},
+            mode=MODE_AGENTIC,
+        )
+        == 7200.0
+    )
+    # An unset cap is not a contradiction: `child_env` hands the child
+    # the deadline as its cap.
+    assert service_deadline({SERVICE_DEADLINE_ENV: "5000"}, mode=MODE_AGENTIC) == 5000
+
+
+def test_the_child_gets_the_parents_deadline_as_its_wall_cap():
+    from atlas_reviewer.review_wide import ENV_REVIEW_WALL_MAX_S
+
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({})
+    capped = child_env({SERVICE_DEADLINE_ENV: "5000"})
+    assert capped[ENV_REVIEW_WALL_MAX_S] == "5000"
+    assert SERVICE_DEADLINE_ENV not in capped
+    # A deadline at or above the default cap leaves the default in force.
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "14400"})
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "abc"})
+    # The operator's own cap is passed as set.
+    own = child_env({SERVICE_DEADLINE_ENV: "5000", ENV_REVIEW_WALL_MAX_S: "4000"})
+    assert own[ENV_REVIEW_WALL_MAX_S] == "4000"
+
+
 def test_an_agentic_deadline_below_the_child_wall_refuses_at_boot():
     from atlas_reviewer.lens_loop import DEFAULT_REVIEW_WALL_S
 
