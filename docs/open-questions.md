@@ -23,7 +23,10 @@ copy, and a fragment's id must match its own file name. Open the PR first —
 its number names the file — then add the fragment to the open PR. A
 fragment carries exactly one decision, so a PR lands at most one: two
 genuinely distinct calls in one PR either fold into a single record or
-split across PRs.*
+split across PRs. When a branch whose PR closed unmerged is reopened under a
+new PR, its fragment keeps the number of the PR that first proposed it:
+[`d1081.md`](decisions/d1081.md) was proposed in #1081, which closed
+unmerged, and landed through #1096 from the same branch (issue #1104).*
 
 - **D1 — Project framing.** Build a *standalone, first-principles* skill suite for code review & maintenance. Existing skills/tools are prior art, not constraints. *(2026-06-08)*
 - **D2 — Scope.** Maximal: intrinsic code properties **plus** all cross-cutting concerns. *(2026-06-08)*
