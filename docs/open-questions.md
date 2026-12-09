@@ -869,9 +869,9 @@ are reported again (61 finding lines against 37).
 The figures below are from the trace (3,307 spans; 253 model calls,
 686 tool calls), counted by the method that reproduces run 2's
 published figures from run 2's trace. The trace holds 253 calls and
-$10.179, so one call of about $0.098 has no span, and no model call
-outside a lens run has one (run 2's trace had a $0.014 synthesis
-call). The `lens summary` lines were not read: the service's stderr
+$10.179, so one call of about $0.098 has no span. In this trace no
+model call outside a lens run has a span (run 2's trace had one, a
+$0.014 synthesis call). The `lens summary` lines were not read: the service's stderr
 line for them carries only `attempts`, so the Fly log shows 42 lines
 with no record in them, and the full lines are in `service.jsonl` on
 the volume. So the limit, nudge and `page_masks` fields of D1105 are
@@ -906,7 +906,8 @@ not in this write-up; what is said about masking comes from the
   calls before the wall clock ended the review, 3 are recorded
   not run, and 2 are recorded `partial` with no model call and no
   child span. One entry in the second continuation round is the
-  same. The three are `reviewing-api-contract-safety` twice and
+  same. The three `partial` entries with no model call are
+  `reviewing-api-contract-safety` twice and
   `reviewing-module-design` once; why is not known from the trace.
 - *What each round cost.* First round $2.506 over 69 calls (run 2:
   $1.196 over 76). First continuation $2.548 over 69 (run 2: $0.987
