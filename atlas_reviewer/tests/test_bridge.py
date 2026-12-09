@@ -34,7 +34,11 @@ from atlas_reviewer.bridge_staging import (
 from atlas_reviewer.domain import CleanupStatus, RunnerStatus
 from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.github_fixture import FixtureGitHub
-from atlas_reviewer.ports import BoundaryError, StreamTimeoutError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    ResponseTooLargeError,
+    StreamTimeoutError,
+)
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.source_archive import MAX_UNPACKED_BYTES, UnpackLimits
 from atlas_reviewer.telemetry import Telemetry
@@ -898,7 +902,10 @@ def test_a_compare_reply_without_a_full_merge_base_is_refused(reply):
 
 
 def test_fetched_sources_over_the_cap_are_refused():
-    with pytest.raises(BoundaryError, match="upload cap"):
+    """The fetch itself carries the configured archive cap as its read
+    bound: a tarball over it is refused at the read, with the cap named,
+    before the staging check would run."""
+    with pytest.raises(ResponseTooLargeError, match="exceeded 10 bytes"):
         fetch_sources(
             FixtureGitHub(FIXTURE),
             "o/r",
