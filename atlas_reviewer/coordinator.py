@@ -260,6 +260,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     lens_runner_name,
 )
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
     MergeResult,
@@ -880,6 +881,7 @@ def review_lens(
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     """Review `event` with one lens. The limits are resolved before any
     model, runner or ledger work. Brandon's provisional defaults are
@@ -942,6 +944,7 @@ def review_lens(
             pr_body=pr_body,
             tool_log=tool_log,
             ci_backing=ci_backing,
+            unpack=unpack,
         )
         single = synthesize(
             [ran.result],
@@ -1009,6 +1012,7 @@ def review_lenses(
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1104,7 +1108,11 @@ def review_lenses(
     limits refuse, or a reply that does not reconcile, fails the review
     closed with the findings standing unmerged."""
     funding = noted_funding_source()
-    read = review_md_ceiling(trees.base)
+    # The ceiling read holds the run's configured limits: a big
+    # merge-base tarball the run accepted is not re-refused at a default
+    # here, which would silently stand the default ceiling up for
+    # exactly the big repositories the raise exists for.
+    read = review_md_ceiling(trees.base, unpack=unpack)
     effective, clamp_note = clamp_repo_ceiling(read.value, operator_ceiling_max)
     derived, derivation = derive_review_wide(
         limits,
@@ -1169,6 +1177,7 @@ def review_lenses(
                     contract or finding_contract(),
                     active,
                     redactor,
+                    unpack=unpack,
                 )
             return error
 
@@ -1233,6 +1242,7 @@ def review_lenses(
             # (the validation run's blocker 3).
             tool_log=tool_log,
             ci_backing=ci_backing,
+            unpack=unpack,
         ),
     )
 
@@ -1259,6 +1269,7 @@ def _start_background_sweep(
     toolchain_root: str,
     spend: Spend,
     changed: frozenset[str],
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> None:
     """The review's mutant sweep, off the lenses' critical path (speed
     item 1, 2026-12-07): a dedicated runner created through the same
@@ -1346,6 +1357,7 @@ def _start_background_sweep(
                 python_candidates=python_candidates,
                 toolchain=toolchain,
                 toolchain_root=toolchain_root,
+                unpack=unpack,
             )
             if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
                 # A report without the body having run -- the tool-limits
@@ -1449,6 +1461,7 @@ def _review_lenses(
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1526,6 +1539,7 @@ def _review_lenses(
         toolchain_root=toolchain_root,
         spend=spend,
         changed=changed,
+        unpack=unpack,
     )
 
     def run(
@@ -1610,6 +1624,7 @@ def _review_lenses(
             shared_cache_write=shared_cache_write,
             ci_backing=ci_backing,
             resume=resume,
+            unpack=unpack,
         )
 
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
@@ -1713,6 +1728,7 @@ def _review_lenses(
             trace,
             redactor,
             pr_body,
+            unpack=unpack,
         )
         # The reused lenses' D73 re-assessment (round-1 review of #760,
         # Major B) composes after the carry-forward: its priors are the
@@ -1741,6 +1757,7 @@ def _review_lenses(
             trace,
             redactor,
             pr_body,
+            unpack=unpack,
         )
     _record_decisions(telemetry, decisions, decision_failure)
     return _record_round(
@@ -2128,6 +2145,7 @@ def _review_one(
     shared_cache_write: SharedCacheWrite | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     resume: tuple[tuple[str, int], ...] = (),
+    unpack: UnpackLimits = DEFAULT_UNPACK,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -2238,6 +2256,7 @@ def _review_one(
             trace,
             deadline,
             pr_body,
+            unpack=unpack,
         )
     session = _Session()
     scrubber = Redactor(
@@ -2266,7 +2285,7 @@ def _review_one(
         contract,
         first_turn_from(shared_context, files_listing),
         scope,
-        read_sources(trees.head, diff, scope),
+        read_sources(trees.head, diff, scope, unpack),
         fence_nonce,
         trees.head,
         diff,
@@ -2275,6 +2294,7 @@ def _review_one(
         pr_body=pr_body,
         tool_log=tool_log,
         resume=resume,
+        unpack=unpack,
     )
     name = runner_name or event_runner_name(event)
     # D1084: the attempt's bridge budget follows the diff this lens is
@@ -2307,6 +2327,7 @@ def _review_one(
             create_retries=create_retries,
             approvals=approvals,
             session_limits=session_limits,
+            unpack=unpack,
             **overrides,
         )  # fmt: skip
 
@@ -2507,6 +2528,7 @@ def _reused_with_reassessment(
     trace: ReviewTrace,
     deadline: float,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> _LensRun:
     """The reuse path with D73's re-assessment wired: compose the reused
     result's effective findings from the settled outcome and every
@@ -2580,6 +2602,7 @@ def _reused_with_reassessment(
             clock,
             deadline,
             pr_body=pr_body,
+            unpack=unpack,
         )
     except Exception as exc:  # noqa: BLE001 - a supplementary call's failure must not fail the review
         # The last guard: whatever the call or its judging raised beyond
@@ -2624,6 +2647,7 @@ def _reassess_call(
     clock: Clock,
     deadline: float,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AttemptOutcome:
     """One bounded re-assessment call (D73): the prior findings and the
     review's context blocks in, one final reply out, quote-checked like an
@@ -2641,7 +2665,7 @@ def _reassess_call(
     spend the way one in the loop does. The settled call is reported to
     the eval run's usage sink under `reassess`, like the other
     controller calls, so the run's log carries it beside the lenses'."""
-    sources = read_sources(trees.head, diff, scope)
+    sources = read_sources(trees.head, diff, scope, unpack)
     request = TurnRequest(
         reassess_system(lens, body, contract, fence_nonce),
         (
@@ -2745,6 +2769,7 @@ def _reassess_call(
             trees.head,
             resolved.quote_tolerance,
             pr_body=pr_body,
+            unpack=unpack,
         )
     except ContractError as exc:
         return AttemptOutcome(
@@ -3179,6 +3204,7 @@ def _with_carryforward(
     trace: ReviewTrace,
     redactor: Redactor,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     """The delta review's carry-forward step (#702, D79): the earlier
     review's findings -- the round log's records at `delta_from`, read
@@ -3258,6 +3284,7 @@ def _with_carryforward(
             fence_nonce,
             contract,
             lens_trace.wrap_model(model),
+            unpack=unpack,
         )
     except Exception as exc:  # noqa: BLE001 -- a failed carry-forward keeps every prior finding
         result = CarryResult(
@@ -3433,6 +3460,7 @@ def _carry_call(
     fence_nonce: str,
     contract: str,
     traced_model: LensModel,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> CarryResult:
     """One bounded carry-forward call (#702): the prior findings and the
     incremental diff in, one final reply out, quote-checked through the
@@ -3454,7 +3482,7 @@ def _carry_call(
     # the payload: a re-statement quoting the payload's added lines
     # verifies against the head tree (they are head content), and its
     # removed runs are the range's deletions.
-    sources = read_sources(trees.head, payload, changed)
+    sources = read_sources(trees.head, payload, changed, unpack)
     checked_prior = [
         CheckedFinding(finding, QuoteSource.HEAD) for _id, finding in prior
     ]
@@ -3790,6 +3818,7 @@ def _reassess_reused_lens(
     scrub: Callable[[str], str],
     order: int,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> tuple[LensDecision, list[tuple[int, MintedFinding]], list[MintedFinding]]:
     """One reused lens's D73 re-assessment (round-1 review of #760,
     Major B): the trigger check against the digests, the bounded call on
@@ -3853,6 +3882,7 @@ def _reassess_reused_lens(
                 clock,
                 deadline,
                 pr_body=pr_body,
+                unpack=unpack,
             )
         except Exception as exc:  # noqa: BLE001 -- a supplementary call's failure must not fail the review
             outcome = AttemptOutcome(
@@ -3958,6 +3988,7 @@ def _with_reused_reassessment(
     trace: ReviewTrace,
     redactor: Redactor,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> tuple[AgenticReview, tuple[LensDecision, ...]]:
     """The reused lenses' D73 re-assessment (round-1 review of #760,
     Major B). Brandon's D73 is binding on the delta-reuse path exactly as
@@ -4039,6 +4070,7 @@ def _with_reused_reassessment(
             scrub,
             reassessed_count,
             pr_body,
+            unpack=unpack,
         )
         new_decision, lens_swaps, lens_additions = outcome
         swaps.extend(lens_swaps)

@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,8 @@ from atlas_reviewer.guest_unpack import (
     FILE_TOO_LARGE,
     REFUSED_TAG,
     file_size_blocks,
+    tar_timeout_s,
+    unpack_exec_s,
     unpack_refusal,
     unpack_script,
 )
@@ -295,9 +298,31 @@ def test_an_archive_tar_cannot_read_fails_without_a_tree(tmp_path):
 
 def test_the_runner_limits_follow_the_controller_caps():
     script = unpack_script("a.tgz", "d")
-    assert "head -c 268435457 " in script
-    assert "-v max=50000 -v depth=64 " in script
-    assert "ulimit -f 524288 " in script
+    assert f"head -c {DEFAULT_UNPACK.max_bytes + 1} " in script
+    assert (
+        f"-v max={DEFAULT_UNPACK.max_members} "
+        f"-v maxd={DEFAULT_UNPACK.max_directories} -v depth=64 " in script
+    )
+    assert f"ulimit -f {file_size_blocks(DEFAULT_UNPACK.max_bytes)} " in script
+
+
+def test_the_pass_clocks_scale_with_the_configured_cap():
+    """The tar passes' timeouts and the exec's budget scale from the
+    configured unpacked cap at the measured rate: the defaults sit at
+    their floors, and a raised cap raises the clocks to what its bytes
+    need -- an archive the cap admits is one the runner's own timeouts
+    can finish."""
+    from dataclasses import replace
+
+    assert tar_timeout_s(DEFAULT_UNPACK) == 60.0
+    assert unpack_exec_s(DEFAULT_UNPACK, 120.0) == 120.0  # the floor holds the defaults
+    raised = replace(DEFAULT_UNPACK, max_bytes=4 * 1024 * 1024 * 1024)
+    assert tar_timeout_s(raised) == 128.0
+    assert unpack_exec_s(raised, 120.0) == 120.0 + 3 * (128.0 - 60.0)
+    script = unpack_script("a.tgz", "d", "", raised)
+    assert script.count("timeout -k 2 128 ") == 3
+    default_script = unpack_script("a.tgz", "d")
+    assert default_script.count("timeout -k 2 60 ") == 3
 
 
 @pytest.mark.parametrize(
@@ -393,25 +418,27 @@ def deep_bomb(members=1_000, depth=64):
 
 
 BOMB = deep_bomb()
-IMPLIED = "its paths nest over 64 deep or imply over 50000 directories"
+# The bomb is held against the pre-D1111 member cap: the raised default (200,000) admits it, so the protection is pinned at a lowered cap the configuration can carry.
+BOMB_LIMITS = replace(DEFAULT_UNPACK, max_members=50_000, max_directories=50_000)
+IMPLIED = "its paths nest over 64 deep or hold over 50000 directories"
 
 
 def test_the_bomb_is_small_and_names_more_directories_than_the_cap():
     assert len(BOMB) < 256 * 1024
-    assert DEFAULT_UNPACK.max_members < 1_000 * 63
+    assert BOMB_LIMITS.max_members < 1_000 * 63
 
 
 def test_staging_refuses_the_implied_directory_bomb_with_measure_bypassed(
     tmp_path, unchecked
 ):
-    report = staging(tmp_path, BOMB, limits=DEFAULT_UNPACK)
+    report = staging(tmp_path, BOMB, limits=BOMB_LIMITS)
     assert report.status is RunnerStatus.FAILED
     assert f"bridge staging failed (exit 3): {REFUSED}{IMPLIED}" in report.note
     assert not (tmp_path / "bridge" / "trees" / "head").exists()
 
 
 def test_the_one_shot_unpack_refuses_the_implied_directory_bomb(tmp_path, unchecked):
-    outcome = one_shot(tmp_path, BOMB, DEFAULT_UNPACK)
+    outcome = one_shot(tmp_path, BOMB, BOMB_LIMITS)
     assert outcome.report.status is RunnerStatus.FAILED
     assert f"source unpack failed (exit 3): {REFUSED}{IMPLIED}" in outcome.report.note
     assert not (tmp_path / "work").exists()
@@ -532,7 +559,7 @@ def hung_tar(tmp_path, xo="printf abc", t="echo a", x="mkdir -p $4; touch $4/a")
 
 @pytest.fixture
 def one_second_timeout(monkeypatch):
-    monkeypatch.setattr(guest_unpack, "_TIMEOUT", "timeout -k 1 1 ")
+    monkeypatch.setattr(guest_unpack, "tar_timeout_s", lambda limits: 1)
 
 
 @pytest.mark.parametrize(
@@ -545,7 +572,7 @@ def test_a_tar_that_hangs_is_stopped_and_named_on_every_pass(
     done = hung_tar(tmp_path, **hang)
     assert done.returncode == code
     assert unpack_refusal(done.stdout) == (
-        f"{REFUSED}tar did not finish within 60 seconds"
+        f"{REFUSED}tar did not finish within 1 seconds"  # the fixture's patched clock
     )
     assert not (tmp_path / "out").exists()
 
@@ -578,3 +605,20 @@ def test_the_one_shot_unpack_runs_every_tar_pass_under_the_staging_timeout(
 
 def test_the_one_shot_and_staging_share_one_timeout():
     assert (guest_unpack.EXTRACT_TIMEOUT_S, guest_unpack.KILL_AFTER_S) == (60, 2)
+
+
+def test_a_directory_past_the_directory_cap_is_refused(tmp_path):
+    """The directory cap is its own budget: directories cost disk blocks
+    the byte cap does not see, so the listing refuses once the extract
+    would create more directories -- listed or implied -- than the cap
+    holds, whatever the member count says."""
+    limits = replace(DEFAULT_UNPACK, max_directories=2)
+    result = run_script(tmp_path, limits, "a/", "b/", "c/", "f1", "f2", "f3", "f4")
+    assert result.returncode != 0
+    assert f"{REFUSED_TAG}:dirs" in result.stdout
+
+
+def test_directories_within_the_cap_extract(tmp_path):
+    limits = replace(DEFAULT_UNPACK, max_directories=4)
+    result = run_script(tmp_path, limits, "a/", "b/", "f1", "f2")
+    assert result.returncode == 0

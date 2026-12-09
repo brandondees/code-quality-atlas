@@ -175,8 +175,16 @@ class GitHubClient:
             f"/repos/{repo}/actions/artifacts/{artifact_id}/zip", max_bytes=max_bytes
         )
 
-    def get_tarball(self, repo: str, sha: str) -> bytes:
-        return self._get(f"/repos/{repo}/tarball/{sha}")
+    def get_tarball(self, repo: str, sha: str, max_bytes: int) -> bytes:
+        """The head or merge-base tree's tarball, read with `max_bytes` as
+        the response's own read bound: the caller's configured archive
+        cap (`source_limits`), so a tarball the review would accept is
+        never refused at the transport's smaller default before the
+        named cap check runs."""
+        return self._get(
+            f"/repos/{repo}/tarball/{sha}",
+            max_bytes=max_bytes,
+        )
 
     def get_repository(self, repo: str) -> Json:
         return self._json(f"/repos/{repo}")

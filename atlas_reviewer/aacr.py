@@ -141,11 +141,21 @@ def _label(value: object, where: str) -> str:
 def _span(start: object, end: object, where: str) -> tuple[int | None, int | None]:
     if start is None and end is None:
         return None, None
+    # The vendor's evaluation guide: "One supplied line endpoint fills
+    # the other; reversed endpoints are reordered." The live v1 data
+    # carries both shapes -- the FreeCAD rows carry to_line < from_line
+    # -- so the span is completed and normalized instead of refusing the
+    # row. A row with neither endpoint stays spanless: the vendor's
+    # sentence names neither shape, and the scorer skips it.
+    if start is None:
+        start = end
+    elif end is None:
+        end = start
     if isinstance(start, bool) or not isinstance(start, int) or start < 1:
         raise EvalFormatError(f"{where} from_line must be a positive integer")
-    if isinstance(end, bool) or not isinstance(end, int) or end < start:
-        raise EvalFormatError(f"{where} to_line must be at or after from_line")
-    return start, end
+    if isinstance(end, bool) or not isinstance(end, int) or end < 1:
+        raise EvalFormatError(f"{where} to_line must be a positive integer")
+    return min(start, end), max(start, end)
 
 
 def _text(value: object, where: str, field: str) -> str:

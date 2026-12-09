@@ -97,7 +97,6 @@ from atlas_reviewer.committed_secrets import scan_diff
 from atlas_reviewer.controller import (
     DEFAULT_DIFF_CHARS_PER_CALL,
     MAX_MODEL_CALLS,
-    MAX_TARBALL_BYTES,
     Deps,
     ReviewConfig,
     run_review,
@@ -208,7 +207,6 @@ from atlas_reviewer.lenses import (
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
-    KEY_LIMIT_MAX_USD,
     MODEL_ID,
     OpenRouterProvider,
     model_route,
@@ -299,6 +297,8 @@ from atlas_reviewer.snapshot import (
     utc_z,
     write_snapshot,
 )
+from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.source_limits import source_limits
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
 from atlas_reviewer.telemetry import (
@@ -805,7 +805,12 @@ def _live_wiring(
 ) -> _Wiring:
     _require_env(env, ENV_SPRITES_TOKEN)
     clock = SystemClock()
-    transport = UrllibTransport()
+    # The transport's response ceiling is the configured archive cap: the
+    # tarball read passes the same bound explicitly, and no GitHub reply
+    # a review reads needs more.
+    transport = UrllibTransport(
+        max_bytes=_configured_source_limits(env).max_archive_bytes
+    )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     redactor = credentials.redactor
@@ -841,7 +846,20 @@ def _permissions(include_issues: bool) -> dict[str, str]:
     return {**base, "issues": "read"} if include_issues else base
 
 
-def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
+def _configured_source_limits(env: Mapping[str, str]) -> UnpackLimits:
+    """The environment's source limits, refused as a usage error when the
+    parse cannot accept them: the one wrap every command's read takes,
+    so a mistyped cap variable is a boundary refusal with the variable
+    named, never a mid-run failure."""
+    try:
+        return source_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _review_config(
+    args: argparse.Namespace, env: Mapping[str, str], mode: str
+) -> ReviewConfig:
     try:
         return ReviewConfig(
             expected=parse_expected(args.expect),
@@ -852,6 +870,10 @@ def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
             diff_chars_per_call=args.diff_chars_per_call,
             first_frame_s=args.first_frame_seconds,
             depth=Depth(args.depth),
+            # The source archive's limits are the environment's, the same
+            # parse every other command reads, so a deployment's cap is
+            # one setting everywhere and not a per-command constant.
+            unpack=source_limits(env),
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
@@ -866,7 +888,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
     # lens entry point is what applies the variables.
     event_path = Path(args.event)
     event = load_event(event_path)
-    _review_config(args, "check")
+    _review_config(args, env, "check")
     _check_out_path(args.out)
     with _review_lock(args, env), ExitStack() as claims:
         telemetry = _telemetry(
@@ -888,7 +910,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             wiring = _live_wiring(
                 args, env, event, provider, telemetry, runner, run.credentials
             )
-        outcome = run_review(event, wiring.deps, _review_config(args, wiring.mode))
+        outcome = run_review(event, wiring.deps, _review_config(args, env, wiring.mode))
     written = _emit(outcome.draft, args.out, out, err)
     verdict = outcome.verdict
     # Stdout carries the draft unless it went to a file; the summary must
@@ -1295,7 +1317,14 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         ref = base.get("ref") if isinstance(base, dict) else None
         if not isinstance(ref, str) or not ref:
             raise UsageError("the pull request has no base ref")
-        trees = fetch_sources(github, event.repo, ref, event.head_sha)
+        # The source archive's limits, read once here and threaded through
+        # every check of the run (the repo-config read now; the runners,
+        # the quote checker and the staging as the slices land), the same
+        # parse the other commands do.
+        _source_limits = _configured_source_limits(env)
+        trees = fetch_sources(
+            github, event.repo, ref, event.head_sha, unpack=_source_limits
+        )
         # The pull request's real history (D80's wiring): the eval's own
         # bundle comes from the fixture; a live review's from one
         # controller-side fetch of the PR head, with the tools' range
@@ -1306,8 +1335,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         diff, delta = _delta_input(event, github, diff)
         # S1: the merge-base REVIEW.md is parsed once, against the closed
         # schema -- the ceiling, the lens preference, the path ranking,
-        # and the unsupported keys' named notes.
-        config = read_repo_config(trees.base)
+        # and the unsupported keys' named notes. The read holds the run's
+        # configured archive limits, so a big repository's config read is
+        # not refused at a default the run's cap had raised.
+        config = read_repo_config(trees.base, unpack=_source_limits)
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -1556,6 +1587,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     pr_body=pr_text,
                     tool_log=tool_log_sink,
                     ci_backing=ci_grounding,
+                    unpack=_source_limits,
                 )
                 review = replace(
                     review,
@@ -1923,7 +1955,12 @@ def _live_github(
     event: PrEvent,
     credentials: _Credentials,
 ) -> GitHubClient:
-    transport = UrllibTransport()
+    # The transport's response ceiling is the configured archive cap: the
+    # tarball read passes the same bound explicitly, and no GitHub reply
+    # a review reads needs more.
+    transport = UrllibTransport(
+        max_bytes=_configured_source_limits(env).max_archive_bytes
+    )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     return GitHubClient(transport, tokens)
@@ -1957,17 +1994,20 @@ def _agentic_limits(args: argparse.Namespace, env: Mapping[str, str]) -> Agentic
     return limits
 
 
-def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
+def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal | None:
+    """The opt-in key ceiling: ``--key-ceiling-usd`` over the env, and
+    ``None`` -- no ceiling, the key's own limit is not checked -- when
+    neither is set. The per-review budgets remain the spend control."""
     raw = getattr(args, "key_ceiling_usd", None)
     if raw == "":
         raise UsageError(
             "--key-ceiling-usd was given an empty value; set a positive number "
-            "of dollars, or omit it to keep the $5.00 pilot ceiling"
+            "of dollars, or omit it to leave the key's own credit limit unchecked"
         )
     if raw is None:
         raw = env.get(ENV_KEY_CEILING_USD)
     if raw is None or raw == "":
-        return KEY_LIMIT_MAX_USD
+        return None
     try:
         value = Decimal(raw)
     except InvalidOperation:
@@ -2224,14 +2264,17 @@ def _probe_review_sequence(
     on a real checkout, with no model call and no evidence gathering."""
     env, credentials = run.env, run.credentials
     tarball = _probe_source(args, env, telemetry, credentials)
-    if len(tarball) > MAX_TARBALL_BYTES:
-        raise UsageError(f"tarball is {len(tarball)} bytes, over {MAX_TARBALL_BYTES}")
+    limits = _configured_source_limits(env)
+    if len(tarball) > limits.max_archive_bytes:
+        raise UsageError(
+            f"tarball is {len(tarball)} bytes, over {limits.max_archive_bytes}"
+        )
     clock: Clock = SystemClock()
     tools = DEFAULT_TOOLS if args.tools == "review" else (TRIVIAL_TOOL,)
     outcome = run_disposable(
         args.sprites_factory(env),
         FileLedger(_state_dir(args, env) / "runners.ledger"),
-        RunnerJob(tarball, tools, diagnose=True),
+        RunnerJob(tarball, tools, diagnose=True, unpack=limits),
         name=runner_name(clock),
         deadline_s=args.deadline_seconds,
         clock=clock,
@@ -2271,11 +2314,15 @@ def _probe_source(
     if not args.event:
         raise UsageError("--sequence review needs --tarball FILE or --event FILE")
     event = load_event(Path(args.event))
-    transport = UrllibTransport()
+    # The read bound is the configured archive cap, here and on the
+    # transport: a tarball the review would accept is not refused at the
+    # transport's smaller default before the named cap check runs.
+    limits = _configured_source_limits(env)
+    transport = UrllibTransport(max_bytes=limits.max_archive_bytes)
     tokens = _review_tokens(env, event, False, transport)
     credentials.register(tokens.secrets)
     github = InstrumentedGitHub(GitHubClient(transport, tokens), telemetry)
-    return github.get_tarball(event.repo, event.head_sha)
+    return github.get_tarball(event.repo, event.head_sha, limits.max_archive_bytes)
 
 
 def _read_tarball(path: Path) -> bytes:
@@ -2904,6 +2951,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="pass-through: the scripted lens replies that drive the offline review",
     )
     probe.add_argument("--model", help="pass-through: the review's model")
+    _key_ceiling_arg(probe)
+    probe.add_argument(
+        "--provider",
+        choices=PROVIDER_CHOICES,
+        default=None,
+        help=(
+            "pass-through: the review's provider; a live probe defaults "
+            "to openrouter (the offline rehearsal needs none)"
+        ),
+    )
     probe.add_argument(
         "--repetition",
         type=int,
@@ -3187,8 +3244,9 @@ def _key_ceiling_arg(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "most the OpenRouter key's own credit limit may be "
-            f"(default ${KEY_LIMIT_MAX_USD}; env ATLAS_KEY_CEILING_USD). "
-            "A preflight that finds a higher limit names this setting."
+            "(env ATLAS_KEY_CEILING_USD); unset, the key's own limit is "
+            "not checked and the per-review budgets cap the spend. A "
+            "preflight that finds a higher limit names this setting."
         ),
     )
 
@@ -3423,7 +3481,21 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         )
     if args.verify_model and not args.allow_live_inference:
         raise UsageError("--verify-model needs --allow-live-inference")
-    rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    if args.allow_live_inference and args.lens_script:
+        raise UsageError(
+            "--lens-script is a dry-run fixture: it cannot drive a live "
+            "probe -- drop it or drop --allow-live-inference"
+        )
+    if args.provider is None and args.allow_live_inference:
+        # A live review needs a live provider: eval-run defaults to
+        # offline, which its own live branch refuses only after the
+        # probe's front pass, so the probe resolves the default the
+        # operator's live run means and forwards it.
+        args.provider = "openrouter"
+    try:
+        rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    except EvalFormatError as exc:
+        raise UsageError(f"--rows {args.rows}: {exc}") from exc
     pr_rows = [row for row in rows if row.pr == args.pr]
     if not pr_rows:
         raise UsageError(f"the rows carry no rows for pull request {args.pr}")
@@ -3437,12 +3509,20 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # verify step cannot ground. The archive is opened and checked here
     # too -- a corrupt tree is refused with the file named, before the
     # review reads it.
-    _probe_grounding_inputs(fixture)
+    # The source limits are parsed at the front pass too, the way the
+    # providers are: a mistyped cap variable refuses before anything
+    # spends, and the grounding check and the review's eval-run
+    # subprocess read the same caps.
+    limits = _configured_source_limits(run.env)
+    _probe_grounding_inputs(fixture, limits)
     # The live providers are built and preflighted here as well: a
     # missing key or env refuses before the review spends.
     judge_provider = (
         _bench_provider(
-            run, args.judge_model, getattr(args, "openrouter_factory", None)
+            run,
+            args.judge_model,
+            args,
+            getattr(args, "openrouter_factory", None),
         )
         if args.judge_model
         else None
@@ -3451,6 +3531,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         _bench_provider(
             run,
             args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID,
+            args,
             getattr(args, "openrouter_factory", None),
         )
         if args.allow_live_inference and args.verify_script is None
@@ -3475,7 +3556,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     if not run_file.is_file():
         run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
         return code
-    recorded = load_run(run_file)
+    try:
+        recorded = load_run(run_file)
+    except EvalFormatError as exc:
+        raise UsageError(f"--run-file {run_file}: {exc}") from exc
     benchmarks = []
     for version in _row_versions(pr_rows):
         version_rows = [row for row in pr_rows if row.version == version]
@@ -3531,6 +3615,8 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
         ("--pool-size", args.pool_size),
         ("--lens-script", args.lens_script),
         ("--model", args.model),
+        ("--key-ceiling-usd", args.key_ceiling_usd),
+        ("--provider", args.provider),
     ):
         if value:
             argv.extend((flag, value))
@@ -3646,13 +3732,14 @@ def _reference_number(value: object, path_text: str) -> int:
     )
 
 
-def _probe_grounding_inputs(fixture: Path) -> None:
+def _probe_grounding_inputs(fixture: Path, unpack: UnpackLimits) -> None:
     """The verify step's grounding inputs, checked before any review or
     judge work: a missing one is refused with the file named, never
     silently read as empty -- an empty tree or diff would name every
     golden span ungrounded and every drop the verify call's own. The
-    tree's own bytes are checked too -- a corrupt archive is refused
-    here, with the file named, before the review reads it. The check
+    tree's own bytes are checked too -- a corrupt or over-cap archive is
+    refused here, with the file named, before the review reads it, at
+    the run's configured caps (`unpack`). The check
     runs at the probe's front so a live probe's paid review and paid
     judge never run on a fixture whose verify step cannot ground; a
     missing ``pull.diff`` would also be named by the review itself, but
@@ -3665,11 +3752,21 @@ def _probe_grounding_inputs(fixture: Path) -> None:
             "step's quote check grounds the golden spans on it -- build the "
             "fixture with snapshot-build"
         )
-    refused = refused_archive(head_tree.read_bytes())
+    data = head_tree.read_bytes()
+    refused = refused_archive(data, unpack)
     if refused is not None:
+        if len(data) > unpack.max_archive_bytes:
+            # The tree was built with snapshot-build: the cap is the
+            # review's own, and rebuilding cannot shrink the target
+            # repo's tree. Raising the cap is a pending design decision.
+            hint = (
+                "the target repo's tree is over the review's archive "
+                "limit and snapshot-build cannot shrink it"
+            )
+        else:
+            hint = "build the fixture with snapshot-build"
         raise UsageError(
-            f"the fixture's head tree is refused ({head_tree}): {refused} -- "
-            "build the fixture with snapshot-build"
+            f"the fixture's head tree is refused ({head_tree}): {refused} -- {hint}"
         )
     if not pull_diff.is_file():
         raise UsageError(
@@ -3717,6 +3814,7 @@ def _probe_verification(
         head_tree.read_bytes(),
         diff,
         sorted({row.path for row in pr_rows}),
+        source_limits(run.env),
     )
     nonce = secrets.token_hex(NONCE_BYTES)
     report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
@@ -3772,6 +3870,7 @@ def _verify_drops(path_text: str) -> dict[str, str]:
 def _bench_provider(
     run: _Run,
     model_id: str,
+    args: argparse.Namespace,
     openrouter_factory: Callable[[str, CallLimits], OpenRouterProvider] | None = None,
 ) -> OpenRouterProvider:
     """One live provider for the probe's own model calls (the judge's or
@@ -3780,7 +3879,10 @@ def _bench_provider(
     ``openrouter_factory`` builds the provider instead -- the tests'
     seam, so a test can preflight a fake without a network. Never
     constructed by a test otherwise: the tests drive the scripted judge
-    and the scripted verify."""
+    and the scripted verify. The key ceiling resolves once here, the
+    same ``--key-ceiling-usd``/``ATLAS_KEY_CEILING_USD`` resolution the
+    review's own provider takes -- a probe's side calls must not buy
+    more key headroom than the review they serve."""
     key = _require_env(run.env, ENV_OPENROUTER_KEY)
     if openrouter_factory is not None:
         provider = openrouter_factory(key, CallLimits())
@@ -3800,6 +3902,7 @@ def _bench_provider(
         provider = OpenRouterProvider(
             UrllibTransport(), key, limits=CallLimits(), model_id=model_id
         )
+    provider.key_ceiling = _key_ceiling(args, run.env)
     try:
         provider.preflight()
     except BoundaryError as exc:

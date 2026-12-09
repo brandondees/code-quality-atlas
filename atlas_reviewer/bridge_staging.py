@@ -29,6 +29,7 @@ from types import MappingProxyType
 from atlas_reviewer.bridge_args import Rev
 from atlas_reviewer.guest_unpack import (
     KILL_AFTER_S,
+    tar_timeout_s,
     unpack_refusal,
     unpack_script,
 )
@@ -43,7 +44,6 @@ from atlas_reviewer.interpreter import (
 from atlas_reviewer.ports import BoundaryError, GitHubReader, Json
 from atlas_reviewer.runner import (
     GUEST_TAIL_CHARS,
-    MAX_TARBALL_BYTES,
     UNPACK_BUDGET_S,
     VERSION_CHARS,
     Session,
@@ -218,15 +218,18 @@ def fetch_sources(
     repo: str,
     base_ref: str,
     head_sha: str,
-    max_bytes: int = MAX_TARBALL_BYTES,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> SourceTrees:
     """The merge base of `base_ref` and the head, and both tarballs.
     Raises `BoundaryError` for a malformed compare reply or an oversized
     tarball; no default-branch tree is fetched here."""
     base_sha = parse_merge_base(github.get_compare(repo, base_ref, head_sha))
-    base, head = (github.get_tarball(repo, sha) for sha in (base_sha, head_sha))
+    base, head = (
+        github.get_tarball(repo, sha, unpack.max_archive_bytes)
+        for sha in (base_sha, head_sha)
+    )
     trees = SourceTrees(base, head, base_sha, head_sha)
-    check_sizes(trees, max_bytes)
+    check_sizes(trees, unpack)
     return trees
 
 
@@ -238,25 +241,26 @@ def parse_merge_base(data: Json) -> str:
     return sha
 
 
-def check_sizes(
-    trees: SourceTrees,
-    max_bytes: int = MAX_TARBALL_BYTES,
-    unpack: UnpackLimits = DEFAULT_UNPACK,
-) -> None:
-    """Every tree within the upload cap, readable and within the unpack
-    caps (`source_archive`), or `BoundaryError` naming each that is not."""
+def check_sizes(trees: SourceTrees, unpack: UnpackLimits = DEFAULT_UNPACK) -> None:
+    """Every tree within the archive cap and the unpack caps
+    (`source_archive`), or `BoundaryError` naming each that is not. The
+    compressed cap is the limits object's own (`max_archive_bytes`), the
+    same one the controller and the runner hold, so one configured cap
+    governs every check of the run."""
     refused = [
         f"{rev} {reason}"
         for rev, data in trees.staged()
-        if (reason := _refusal(data, max_bytes, unpack)) is not None
+        if (reason := _refusal(data, unpack)) is not None
     ]
     if refused:
         raise BoundaryError(f"source tree refused: {'; '.join(refused)}")
 
 
-def _refusal(data: bytes, max_bytes: int, unpack: UnpackLimits) -> str | None:
-    if len(data) > max_bytes:
-        return f"is {len(data)} bytes, over the {max_bytes}-byte upload cap"
+def _refusal(data: bytes, unpack: UnpackLimits) -> str | None:
+    if len(data) > unpack.max_archive_bytes:
+        return (
+            f"is {len(data)} bytes, over the {unpack.max_archive_bytes}-byte upload cap"
+        )
     reason = refused_archive(data, unpack)
     return None if reason is None else f"is refused: {reason}"
 
@@ -1020,7 +1024,10 @@ def stage(
         "stage repository",
         stage_script(root, git, revs, unpack, digests=digests),
         stage="bridge staging",
-        budget_s=UNPACK_BUDGET_S,
+        # Two trees' three tar passes each, over the floor: a raised
+        # unpack cap scales the budget with the bytes it admits, the way
+        # the one-shot unpack's does.
+        budget_s=max(UNPACK_BUDGET_S, 6 * tar_timeout_s(unpack)),
     )
     commits = parse_staged(code, text, revs, unpack)
     collection_ok, collection_note = True, ""

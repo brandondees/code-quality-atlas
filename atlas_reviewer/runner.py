@@ -105,7 +105,11 @@ from typing import Literal
 
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerReport, RunnerStatus
-from atlas_reviewer.guest_unpack import unpack_refusal, unpack_script
+from atlas_reviewer.guest_unpack import (
+    unpack_exec_s,
+    unpack_refusal,
+    unpack_script,
+)
 from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
@@ -134,14 +138,17 @@ from atlas_reviewer.ports import (
     TransportTimeoutError,
     context_target,
 )
-from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
+from atlas_reviewer.source_archive import (
+    DEFAULT_UNPACK,
+    UnpackLimits,
+    measure,
+)
 from atlas_reviewer.sprite_hold import (
     REFRESH_S,
     SOCKET_PATH,
     ExecTaskClient,
     exec_task_name,
 )
-from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
 from atlas_reviewer.toolchain import (
@@ -152,14 +159,28 @@ from atlas_reviewer.toolchain import (
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
-# A review's tarball cap, refused before a runner is created. The upload
-# itself no longer needs one exec to carry the whole archive: it is
-# chunked (`UPLOAD_CHUNK_BYTES` per exec), because a live exec truncated
-# single bodies of about 67,000 to 400,000 bytes to about 68,200 (the
-# 2026-11-30 Stage 1 parity run's setup upload), while bodies under that
-# window and far above it arrived whole.
-MAX_TARBALL_BYTES = 9 * 1024 * 1024
+# A review's source archive is capped by the limits object it travels
+# with (`UnpackLimits.max_archive_bytes`, `source_limits`): the cap is an
+# explicit setting now, not the transport's -- the source upload rides
+# one `PUT fs/write` request (issue #1033's digest gate), whose size the
+# exec request's 10 MiB stdin limit never bounded, and the chunked
+# exec-stdin fallback (`UPLOAD_CHUNK_BYTES` per exec) exists because a
+# live exec truncated single bodies of about 67,000 to 400,000 bytes to
+# about 68,200 (the 2026-11-30 Stage 1 parity run's setup upload), while
+# bodies under that window and far above it arrived whole. The default
+# covers the benchmark repositories' scale -- ragflow's compressed head
+# tarball is about 47 MB, refused under the old 9 MiB cap -- and the
+# operator raises or lowers it with `ATLAS_MAX_ARCHIVE_BYTES`.
 UPLOAD_CHUNK_BYTES = 64_000
+# The floor cost one chunk exec costs the run even when every byte moves:
+# one HTTP exchange's overhead. The measured points are a 3 MiB stdin
+# probe at about 2 s (D27's pilot) and a 3 MiB fs/write at 0.25 s (D28's),
+# so an exchange is never free; half a second per 64 KB chunk is the
+# conservative floor the fallback's feasibility check refuses under. The
+# check keeps an API without the write endpoint from spending its whole
+# deadline on hundreds of doomed exchanges for an archive the fallback
+# cannot finish in time; the write route is what carries those.
+UPLOAD_CHUNK_FLOOR_S = 0.5
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
 UPLOAD_CHUNK_RETRIES = 3
@@ -498,13 +519,12 @@ class RunnerJob:
 
 def refused_archive(data: bytes, limits: UnpackLimits = DEFAULT_UNPACK) -> str | None:
     """Why a source archive may not go to a runner, or None: over the
-    upload cap (the chunked fallback's exec-stdin bound, which the fs/write
-    path shares so one limit holds either way), unreadable, or past an
+    archive cap (`limits.max_archive_bytes`), unreadable, or past an
     unpack cap (`source_archive.measure`)."""
-    if len(data) > EXEC_STDIN_MAX_BYTES:
+    if len(data) > limits.max_archive_bytes:
         return (
-            f"source archive is {len(data)} bytes, over the {EXEC_STDIN_MAX_BYTES}-byte "
-            "upload limit"
+            f"source archive is {len(data)} bytes, over the "
+            f"{limits.max_archive_bytes}-byte upload limit"
         )
     try:
         measure(data, limits)
@@ -1252,7 +1272,7 @@ def run_disposable(
     if refused is not None:
         note = f"{refused}; no runner was created"
         telemetry.record(
-            "upload", "size check", {"bytes": size, "limit": EXEC_STDIN_MAX_BYTES},
+            "upload", "size check", {"bytes": size, "limit": job.unpack.max_archive_bytes},
             status=ERROR, error=note,
         )  # fmt: skip
         return RunnerOutcome(
@@ -3386,19 +3406,36 @@ def _upload_chunked(
     last chunk's confirmed total is the final file's size, and -- as on
     the write path -- the bytes the guest holds are verified by a
     `sha256sum` read-back against the digest of the bytes sent, so a
-    count-correct but content-wrong file fails closed too."""
+    count-correct but content-wrong file fails closed too.
+
+    The chunks are streamed off the archive in place -- one 64 KB slice
+    per exec, never a second whole-archive list -- so the controller
+    holds the archive once, whatever the configured cap raises the
+    upload to. An archive whose chunk count cannot fit the run's
+    remaining deadline at the floor per-exec cost is refused before any
+    chunk is sent: hundreds of dead exchanges the deadline would
+    eventually stop anyway is not a transfer, and the refusal names the
+    size, the chunk count and the bound instead."""
     size = len(data)
+    chunk_count = max(1, -(-size // UPLOAD_CHUNK_BYTES))
+    floor_s = chunk_count * UPLOAD_CHUNK_FLOOR_S
+    if floor_s > run.deadline.remaining():
+        raise BoundaryError(
+            f"{purpose}: the exec-stdin fallback would need {chunk_count} "
+            f"chunk execs for this {size}-byte archive, past the floor "
+            f"cost ({UPLOAD_CHUNK_FLOOR_S:g}s per exec) of the "
+            f"{run.deadline.remaining():.0f}s the run has left -- the "
+            "write endpoint is what carries an archive this size, and "
+            "this API has none"
+        )
     expected = hashlib.sha256(data).hexdigest()
-    chunks = [
-        data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
-    ]
-    if not chunks:
-        chunks = [b""]
     mkdir = f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
 
     def carry_and_verify() -> int:
         written = 0
-        for n, chunk in enumerate(chunks):
+        for n in range(chunk_count):
+            start = n * UPLOAD_CHUNK_BYTES
+            chunk = data[start : start + UPLOAD_CHUNK_BYTES]
             written = _carry_chunk(
                 run,
                 chunk,
@@ -3406,7 +3443,7 @@ def _upload_chunked(
                 purpose,
                 written,
                 n,
-                len(chunks),
+                chunk_count,
                 mkdir if n == 0 else "",
             )
         digest = _guest_digest(run, path, purpose)
@@ -3664,7 +3701,11 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
                     "unpack",
                     "source unpack",
                     source_unpack_script(limits),
-                    budget_s=UNPACK_BUDGET_S,
+                    # The three tar passes' scaled clocks over the floor:
+                    # a raised unpack cap scales the budget with the
+                    # bytes it admits, at the measured rate the pass
+                    # clocks assume.
+                    budget_s=unpack_exec_s(limits, UNPACK_BUDGET_S),
                     idempotent=True,
                 ),
             ),

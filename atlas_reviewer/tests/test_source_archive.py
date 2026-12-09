@@ -43,12 +43,17 @@ def test_members_and_declared_bytes_are_counted():
     assert measure(data) == Unpacked(4, 15)
 
 
-def test_the_working_defaults_are_256_mib_and_50000_members():
-    assert (MAX_UNPACKED_BYTES, MAX_MEMBERS) == (256 * 1024 * 1024, 50_000)
+def test_the_working_defaults_are_1_gib_and_200000_members():
+    """The D39 working defaults, raised for the benchmark repositories'
+    scale (D1111's follow-up): ragflow's compressed head tarball alone is
+    about 47 MB, which the old 256 MiB unpack cap could refuse."""
+    assert (MAX_UNPACKED_BYTES, MAX_MEMBERS) == (1024 * 1024 * 1024, 200_000)
 
 
 def test_a_header_past_the_byte_cap_is_refused_before_its_data_is_read():
-    with pytest.raises(BoundaryError, match="unpacks to over 268435456 bytes"):
+    with pytest.raises(
+        BoundaryError, match=f"unpacks to over {MAX_UNPACKED_BYTES} bytes"
+    ):
         measure(declared_only(MAX_UNPACKED_BYTES + 1))
 
 
@@ -68,6 +73,39 @@ def test_more_members_than_the_cap_are_refused():
     data = source_tarball({f"f{i}": b"" for i in range(4)})
     with pytest.raises(BoundaryError, match="over 3 members"):
         measure(data, UnpackLimits(max_members=3))
+
+
+def test_more_directories_than_the_cap_are_refused():
+    """Directory members carry their own budget: they cost disk blocks
+    the byte cap does not see, so the walk refuses them separately from
+    the member count."""
+    data = source_tarball({f"d{i}/f": b"" for i in range(5)})
+    with pytest.raises(BoundaryError, match="over 3 directory members"):
+        measure(data, UnpackLimits(max_directories=3))
+    assert measure(data, UnpackLimits(max_directories=6)).members == 11
+
+
+def test_the_toolchain_unpack_caps_are_its_own():
+    """The baked toolchain's unpack limits are pinned explicitly, not
+    rides on the source tree's: the source caps are the configured,
+    raised ones (D1111), sized for benchmark-scale repositories a
+    toolchain archive is not, and a field the source side gains moves
+    the toolchain's bounds only when someone decides they should."""
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+    from atlas_reviewer.toolchain import TOOLCHAIN_UNPACK
+
+    assert TOOLCHAIN_UNPACK.max_bytes == 1024 * 1024 * 1024
+    assert TOOLCHAIN_UNPACK.max_members == 50_000
+    assert TOOLCHAIN_UNPACK.max_directories == 50_000
+    assert TOOLCHAIN_UNPACK.max_metadata_total_bytes == 16 * 1024 * 1024
+    assert TOOLCHAIN_UNPACK.max_path_components == 1_000_000
+    # The coupling this pin exists for: the toolchain's bounds differ
+    # from the source side's raised defaults, so a silent ride would
+    # fail these.
+    assert TOOLCHAIN_UNPACK.max_members != DEFAULT_UNPACK.max_members
+    assert TOOLCHAIN_UNPACK.max_metadata_total_bytes != (
+        DEFAULT_UNPACK.max_metadata_total_bytes
+    )
 
 
 @pytest.mark.parametrize(
@@ -164,7 +202,9 @@ def test_a_header_in_a_later_member_is_refused_once_its_size_is_seen():
     data = gzip.compress(header("a")) + gzip.compress(
         header("b", MAX_UNPACKED_BYTES + 1)
     )
-    with pytest.raises(BoundaryError, match="unpacks to over 268435456 bytes"):
+    with pytest.raises(
+        BoundaryError, match=f"unpacks to over {MAX_UNPACKED_BYTES} bytes"
+    ):
         measure(data)
 
 
@@ -400,11 +440,14 @@ def many_long_names(count, size=MIB):
 
 
 def test_metadata_past_the_archive_wide_total_is_refused_before_it_is_read():
-    data = many_long_names(MAX_METADATA_TOTAL_BYTES // MIB + 1)
-    assert len(data) < 64 * 1024
-    with pytest.raises(BoundaryError, match="over 16777216 bytes in all; not read"):
+    many = MAX_METADATA_TOTAL_BYTES // MIB + 1
+    data = many_long_names(many)
+    assert len(data) < 128 * 1024
+    with pytest.raises(
+        BoundaryError, match=f"over {MAX_METADATA_TOTAL_BYTES} bytes in all; not read"
+    ):
         measure(data)
-    assert MAX_METADATA_TOTAL_BYTES == 16 * MIB
+    assert MAX_METADATA_TOTAL_BYTES == 64 * MIB
 
 
 def test_the_metadata_total_is_a_limit():
@@ -603,7 +646,7 @@ def test_the_path_working_defaults():
     assert (MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_PATH_COMPONENTS) == (
         4096,
         64,
-        1_000_000,
+        4_000_000,
     )
 
 

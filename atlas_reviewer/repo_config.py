@@ -150,6 +150,7 @@ from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.lens_contract import Severity
 from atlas_reviewer.picker import LENS_NAME, LensPreferences
 from atlas_reviewer.quotes import refused_archive
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 # The file the reviewed repo sets its configuration in (D81 Q1). One
 # constant, deliberately: extending this file is the decided shape, and
@@ -734,13 +735,18 @@ class _OverBound:
 _REVIEW_MD_OVER_BOUND = _OverBound()
 
 
-def _review_md_text(base_tarball: bytes) -> str | _OverBound | None:
+def _review_md_text(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> str | _OverBound | None:
     """The text of the reviewed repo's **merge-base** `REVIEW.md`, or None
     when there is no readable one (no tarball, an archive the fail-closed
     check refuses, a read error, no such file), or `_OverBound` when the
     file exists but is over the read bound. Shared by every setting this
-    file carries, so the walk exists once."""
-    if not base_tarball or refused_archive(base_tarball) is not None:
+    file carries, so the walk exists once. The archive check runs at the
+    run's configured limits (`unpack`), the same object the upload and
+    the staging were held to, so a big repository's config read is not
+    refused at a private default the run's cap had already raised."""
+    if not base_tarball or refused_archive(base_tarball, unpack) is not None:
         return None
     try:
         with tarfile.open(fileobj=io.BytesIO(base_tarball), mode="r:gz") as archive:
@@ -1103,14 +1109,18 @@ class RepoConfig:
     unsupported_notes: tuple[str, ...] = ()
 
 
-def read_repo_config(base_tarball: bytes) -> RepoConfig:
+def read_repo_config(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> RepoConfig:
     """The reviewed repo's merge-base `REVIEW.md`, parsed once against the
     closed schema: the D68/D69 lines, the S5 path-ranking lines, and the
-    unsupported keys' named notes. A tarball that fails the fail-closed
+    unsupported keys' named notes. `unpack` is the run's configured
+    source-archive limits (`source_limits`), the same object every other
+    archive check of the run reads. A tarball that fails the fail-closed
     archive check or no file at all reads as an empty config, silently; a
     file over the read bound is not parsed cut and names the bound on
     every read."""
-    text = _review_md_text(base_tarball)
+    text = _review_md_text(base_tarball, unpack)
     if isinstance(text, _OverBound):
         bound = (
             f"the reviewed repo's merge-base {REVIEW_MD} is over the "
@@ -1148,7 +1158,9 @@ def read_repo_config(base_tarball: bytes) -> RepoConfig:
     )
 
 
-def review_md_ceiling(base_tarball: bytes) -> CeilingRead:
+def review_md_ceiling(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> CeilingRead:
     """The reviewed repo's `review_ceiling_usd:` line in its **merge-base**
     `REVIEW.md` (D68) -- the base tarball the review already fetches, the
     tree the PR branched from, not the base-ref tip; a ceiling the repo
@@ -1160,10 +1172,12 @@ def review_md_ceiling(base_tarball: bytes) -> CeilingRead:
     not a positive dollar amount, more than one, or a file over the read
     bound read as `CeilingRead(None, note)`: the default still stands,
     fail-open, and the note says the line was seen and ignored."""
-    return read_repo_config(base_tarball).ceiling
+    return read_repo_config(base_tarball, unpack).ceiling
 
 
-def review_md_lens_preferences(base_tarball: bytes) -> LensPreferencesRead:
+def review_md_lens_preferences(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> LensPreferencesRead:
     """The reviewed repo's `review_lens_include:` and
     `review_lens_exclude:` lines in its **merge-base** `REVIEW.md` (D69) --
     the same tree the ceiling is read from, so a PR cannot move its own
@@ -1176,10 +1190,12 @@ def review_md_lens_preferences(base_tarball: bytes) -> LensPreferencesRead:
     that is lens-shaped but matches no bundle lens is kept: an include
     shows up as its own NOT RUN line and an exclude as the recorded
     override, never silently guessed or dropped."""
-    return read_repo_config(base_tarball).lenses
+    return read_repo_config(base_tarball, unpack).lenses
 
 
-def review_md_path_ranks(base_tarball: bytes) -> PathRanksRead:
+def review_md_path_ranks(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> PathRanksRead:
     """The reviewed repo's path-ranking lines in its **merge-base**
     `REVIEW.md` (config slice S5, D81 Q6) -- the same tree the ceiling and
     the lens preference are read from, so a PR cannot move its own
@@ -1191,4 +1207,4 @@ def review_md_path_ranks(base_tarball: bytes) -> PathRanksRead:
     default -- never the rejected value. Ordering only, never exclusion:
     whatever the parsed `PathRanks` carries, `diffs.rank_files` only
     re-orders, and no file ever leaves the review (Q25 untouched)."""
-    return read_repo_config(base_tarball).ranks
+    return read_repo_config(base_tarball, unpack).ranks

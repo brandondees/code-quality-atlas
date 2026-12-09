@@ -1340,7 +1340,10 @@ eval only through the conversation block — no `rounds.jsonl`, the
 owner's 2026-11-26 decision — and the fixture-root `REVIEW.md` and
 `agents-md.txt` are the default branch's files as they stand today (the
 setup spec is today's, not the anchor-time one); the anchor-time copies
-ride in the trees, where the merge-base config read takes them. Each
+ride in the trees, where the merge-base config read takes them. A repo
+whose default branch carries no REVIEW.md or AGENTS.md is a legitimate
+snapshot state: the 404s read as absent, the fixture builds without the
+files, and the manifest records which were absent. Each
 fixture's `FIXTURE.md` documents its own provenance — #661's
 reconstructed round-5 body and rebased-away lineage, #640's current-body
 caveat — and the command line that rebuilds it.
@@ -1688,7 +1691,10 @@ established on such a fixture.
 `bench-probe` runs one benchmark pull request end to end -- the review
 (the product's own `eval-run` over the fixture), the span-graded score,
 the benchmark's own published metric, and the verify step -- and writes
-one report. It refuses a fixture whose manifest does not record the
+one report. A live probe spends real money and starts Sprite runners:
+it needs `ATLAS_SPRITES_TOKEN` alongside the model key, and the review
+and the verify step run inside the deny-all Sprite runners the same
+live review uses. It refuses a fixture whose manifest does not record the
 leak cut, and unlinks a stale run file before the review so a failed
 review cannot leave an old run standing to be scored as this one's.
 The published metric (file-level semantic coverage:
@@ -1869,19 +1875,25 @@ fetched with the GitHub App (`--event`, needing the three `ATLAS_GITHUB_*`
 variables). On Fly the image has no checkout tarball, so
 `--sequence review` there uses `--event` and `ATLAS_EVENT_JSON` instead
 of `--tarball`. Those commands are in
-[`deploy-fly.md`](deploy-fly.md). Both sources are held to the review's caps: 9 MiB compressed, and
-256 MiB or 50,000 members unpacked, counted from the tar headers across
-every gzip member before any runner exists (`source_archive.py`); an
-archive past them, or not a gzip tar, is refused. The header walk fails
+[`deploy-fly.md`](deploy-fly.md). Both sources are held to the review's caps:
+128 MiB compressed by default, and 1 GiB or 200,000 members unpacked,
+counted from the tar headers across every gzip member before any runner
+exists (`source_archive.py`); an archive past them, or not a gzip tar, is
+refused, with the cap named. The compressed cap and the two unpack caps are
+settings: `ATLAS_MAX_ARCHIVE_BYTES`, `ATLAS_MAX_UNPACKED_BYTES` and
+`ATLAS_MAX_MEMBERS` raise or lower them for the deployment (`source_limits`),
+and every check of a run — the pre-runner refusal, the runner's own, the
+quote checker, the bridge staging — reads the same configured object. The
+header walk fails
 closed: it reads the blocks itself and accepts only what `git archive`
 writes, in a form GNU tar reads the same way. That means plain-octal
 header numbers; member types `git archive` writes; a pax global `comment`
 and per-member `path`, `linkpath` and `mtime`, each at most once; metadata
-entries of at most 1 MiB and 16 MiB in all; paths of plain segments, within
-4,096 bytes, 64 deep and 1,000,000 segments in all, each member's parent
+entries of at most 1 MiB and 64 MiB in all; paths of plain segments, within
+4,096 bytes, 64 deep and 4,000,000 segments in all, each member's parent
 directory listed as an entry before it (so unpacking creates no directory
 the walk did not count); and zero padding after the end block. Every other
-header is refused (D39).
+header is refused (D39, raised by D1111).
 
 `probe-runner --sequence setup-timing` times the repo's declared setup
 (D1014, slice 3 of the post-#966 plan): the spec is parsed from the local
@@ -1961,7 +1973,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_GITHUB_APP_PRIVATE_KEY` | controller → token minter | The App's PEM private key. Literal `\n` sequences are accepted for single-line env stores |
 | `ATLAS_GITHUB_INSTALLATION_ID` | controller → token minter | Installation ID of the App on the target repo's account, numeric |
 | `ATLAS_SPRITES_TOKEN` | controller → Sprites adapter | Sprites org token for the outside control-plane API |
-| `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key must carry a hard credit limit of at most the configured ceiling |
+| `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key's own credit limit is not checked unless a key ceiling is configured |
 | `ATLAS_REVIEWER_STATE_DIR` | controller | Runner ledger and single-review lock (default `.atlas-reviewer-state/`, gitignored) |
 | `ATLAS_RESERVATION_USD` | agentic lens entry | Dollar reservation for one agentic review (default 5). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count, clamped to the ceiling (D68); a set value wins |
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
@@ -1991,8 +2003,11 @@ Environment variables (names only; never commit values):
 | `ATLAS_REQUIRE_ZDR` | OpenRouter adapter | Unset or `true` sends `zdr: true` and selects only the ZDR list. `false` or `--no-require-zdr` drops that requirement and still refuses a tag the ZDR list marks Safety Retention unless the opt-in is on. Caching does not depend on it. `data_collection: deny` stays on either way. The flag wins over the variable |
 | `ATLAS_CALL_RETRIES` | agentic lens entry | Times a failed model call is sent again within a turn, 0 to 3. Unset is 1 |
 | `ATLAS_TEST_TIMEOUT_S` | `agentic-review` | One test process's wall clock for `run_tests` and `mutate` (D80's 2026-11-26 environment update), 30 to 600 seconds. Unset is 180 — the repo's own full suite takes about 74 seconds on the box, so a whole-suite baseline under `mutate` (two processes, one call) cannot fit under the old 60-second cap; the review's wall clocks still bound everything above this. A value that is not an integer in those bounds fails the lens's run with the variable named |
+| `ATLAS_MAX_ARCHIVE_BYTES` | every entry | The compressed source archive's cap in bytes (D1111; default 128 MiB, 1 MiB to 1 GiB). The cap the pre-runner check, the runner's own check, the quote checker, the repo-config read, the bridge staging and the tarball fetch's read bound all hold. Unset keeps the default; a value that is not a plain integer in those bounds is refused with the variable named |
+| `ATLAS_MAX_UNPACKED_BYTES` | every entry | The unpacked source tree's cap in bytes (default 1 GiB, 1 MiB to 4 GiB), the same limits object's field; the unpack time budget scales from it at the measured rate |
+| `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A set value scales the archive-wide metadata total with the count, so the ceiling can bind |
 | `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. Unset is 16,000 |
-| `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | The most the OpenRouter key's own credit limit may be. Unset is $5. A higher key is refused before inference, and the refusal names this variable |
+| `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | Opt-in: the most the OpenRouter key's own credit limit may be. Unset, the key's limit is not checked and the per-review budgets cap the spend; set, a higher key -- or an unlimited one -- is refused before inference, and the refusal names this variable |
 | `ATLAS_HEAD_CHANGE_POLICY` | webhook service | The keep-or-cancel policy for a push that lands mid-review (#702, D79): `keep` (the default) decides per push and queues a kept head as the settled review's follow-up; `cancel` restores the blanket supersede. An unknown value refuses to start |
 | `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` | webhook service | The "early" threshold the cancel branch compares the lenses-settled and budget-spent fractions against, 0.0 to 1.0 (default 0.5). A code push under it on both measures cancels the running review |
 | `ATLAS_REPO_DAILY_BUDGET_USD` | webhook service | The per-repo daily budget (config slice S9, D81; default $100 per repo per UTC day). Once a repo's day has spent this much committed model spend, further reviews are refused at admission and re-checked at preflight, and the record says plainly "skipped: daily budget reached" -- never a clean-looking review. The total is one append-only `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per day; see the spend-bounds section below |
@@ -2167,8 +2182,11 @@ completion limit, and the `max_price` rates.
 The usage line and the completion span record whether ZDR was required
 and whether `cache_control` was sent. Before any
 inference, `preflight()` reads
-`GET /api/v1/key` and refuses unless the key has a hard limit of at most
-$5 with credit left. A key whose `include_byok_in_limit` is not true is
+`GET /api/v1/key` and refuses unless the key has credit left -- and,
+when a key ceiling is configured (`--key-ceiling-usd` or
+`ATLAS_KEY_CEILING_USD`), a hard limit of at most it; with no ceiling
+configured the key's own limit is not checked, and the per-review
+budgets remain the spend control. A key whose `include_byok_in_limit` is not true is
 accepted, and that run is in no-BYOK mode: a model response is used only
 when `usage.is_byok` is false. Any other value, including a missing
 field, or an HTTP 200 whose body cannot be parsed, stops the review
@@ -2793,13 +2811,17 @@ a `Bridge` to the caller.
 - **Staging** (`bridge_staging.py`, D31 Option B). git is found at
   `/usr/bin/git` or `/bin/git` before anything is uploaded. The merge-base
   and head tarballs, plus an optional default-branch tarball, are each at
-  most 9 MiB compressed and 256 MiB or 50,000 members unpacked
-  (`source_archive.py`, counted from the tar headers in memory across every
-  gzip member, refusing any header it cannot fully read), and any
+  most 128 MiB compressed (the configured cap, `ATLAS_MAX_ARCHIVE_BYTES`)
+  and 1 GiB or 200,000 members unpacked (`ATLAS_MAX_UNPACKED_BYTES` and
+  `ATLAS_MAX_MEMBERS` set them; directory members carry their own budget,
+  100,000 by default) (`source_archive.py`, counted from
+  the tar headers in memory across every gzip member, refusing any header
+  it cannot fully read), and any
   other is refused before a runner exists. The one-shot reviewer's source
   upload and `probe-runner` are checked the same way, so they now also
-  refuse a non-gzip archive, a repository of over 50,000 members
-  (files, directories and links), which can fit well under 9 MiB, and one
+  refuse a non-gzip archive, a repository of over the configured member
+  cap (files, directories and links), which can fit well under the
+  compressed cap, and one
   with a member whose parent directory is not an earlier entry. Each is
   uploaded through the source-upload exec shape, then all are committed in
   one exec into a bare repository with a fixed identity and date. That
@@ -3594,9 +3616,10 @@ offline only. Before another live review:
    anywhere in this repo. Find it on the App's installation settings page
    (the number in the URL) for the account that owns the test PR. The App
    must already be granted at least the read permissions listed above.
-3. **OpenRouter.** Create a key with a hard credit limit of at most $5 (or at
-   most `--key-ceiling-usd` or `ATLAS_KEY_CEILING_USD`, when raised) and
-   set `ATLAS_OPENROUTER_API_KEY`.
+3. **OpenRouter.** Set `ATLAS_OPENROUTER_API_KEY`. The key's own credit
+   limit is not checked unless `--key-ceiling-usd` or
+   `ATLAS_KEY_CEILING_USD` sets a ceiling; the per-review budgets (calls
+   and dollars) are the spend control.
 4. **A test PR.** Write an event file (`repo`, `pr_number`, `head_sha`)
    for a PR that has finished CI at that head SHA.
 

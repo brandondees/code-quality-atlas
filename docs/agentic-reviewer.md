@@ -272,9 +272,12 @@ None of them changes the one-shot path's behaviour except phase 1, which
 improves the context both paths share, and phase 2's archive check (D39),
 which the one-shot source upload now also passes: it refuses, before any
 runner is created, an archive that is not a readable gzip tar, that unpacks
-past 256 MiB, that has more than 50,000 members (files, directories and
+past the configured unpack cap (default 1 GiB, `ATLAS_MAX_UNPACKED_BYTES`),
+that has more than the configured member cap (default 200,000,
+`ATLAS_MAX_MEMBERS`; files, directories and
 links), or that holds a member whose parent directory is not an earlier
-entry, which a repository can reach well under the 9 MiB compressed cap. Live runs need a fresh yes from the
+entry, which a repository can reach well under the compressed cap
+(default 128 MiB, `ATLAS_MAX_ARCHIVE_BYTES`). Live runs need a fresh yes from the
 owner at every phase.
 
 | Phase | Scope | Gate to start |
@@ -313,7 +316,7 @@ the call.
 | Decision | Current state | Note |
 |---|---|---|
 | Agentic per-review dollar reservation | $5 per lens (D43's figure, re-scoped per lens by D68); one-shot stays $3.00 | The one-token-per-byte input bound stays. The reservation prices the whole output cap at the higher of the completion and reasoning rates, one rate per token, not their sum (D82 amends D43's Update). Headroom is this per-review reservation. Still configurable through `AgenticLimits`; on a multi-lens review the review-wide reservation is derived from it and clamped to the D68 ceiling. |
-| OpenRouter key hard limit for agentic runs | the preflight requires at most the key ceiling: $5 unless `--key-ceiling-usd` or `ATLAS_KEY_CEILING_USD` raises it (D44) | Must cover the agentic spend. The derived reservation can now reach the D68 ceiling ($10 default), so a deployment that expects to run at the ceiling raises both. |
+| OpenRouter key hard limit for agentic runs | not checked by default; `--key-ceiling-usd` or `ATLAS_KEY_CEILING_USD` sets an opt-in ceiling (D44 set the $5 default; D1106 removes it) | The per-review budgets (calls and dollars) are the spend control; the key ceiling is opt-in for an operator who wants the key's own limit bounded too. |
 | Agentic per-review model-call cap | derived (D68): the per-lens call budget times the planned lenses plus the picker's calls; per-lens default 50 | Headroom, configurable through `--per-lens-calls`. An explicit `--max-calls` sets the review total outright. Includes the picker, each lens's turns and the merge. A per-lens turn cap is no greater than the derived total. |
 | Agentic per-review dollar ceiling | $10, absolute (`--review-ceiling-usd` or `ATLAS_REVIEW_CEILING_USD`; D68) | The runaway guard the derived reservation clamps to — with the clamp's one qualification (round-1 review of #717, M-1): a pool of concurrent first turns projects several worst-case reservations at once, so the clamp can be smaller than one wave's projections; a reservation blocked only by other calls' in-flight worst cases waits, bounded by the review wall, for a settle instead of stopping its lens — the wait's real-time backstop arms only when the review clock itself stops moving across wakeups, so on a healthy clock the wall is the bound however long a turn takes — and stops only when the settled spend plus its own worst case cannot fit even with nothing in flight. Spend never passes the ceiling. Never a throttle on thoroughness. The reviewed repo's merge-base `REVIEW.md` may set it with a `review_ceiling_usd:` line. A later per-run policy adjusts it through `review_wide.resolve_ceiling`, the documented seam. |
 | Per-lens turn cap | 50, provisional default (2026-11-11) | Headroom, configurable, and no greater than the review's call cap. D31 suggested 12. |

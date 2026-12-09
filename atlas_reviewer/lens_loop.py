@@ -228,6 +228,7 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     DeadlineExceededError,
 )
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 SYNTHESIS = BUNDLE_ROOT / "reference" / "synthesis.md"
 CONTRACT_HEADING = "## Finding contract"
@@ -1833,6 +1834,11 @@ class LensJob:
     # offset 0, so a continuation reads on and does not read again. Empty
     # on a first pass.
     resume: tuple[tuple[str, int], ...] = ()
+    # The source archive's limits the review runs on (`source_limits`):
+    # the same object the upload and staging were held to, so the quote
+    # check's read of the head tree refuses at the configured cap and
+    # not at a private default.
+    unpack: UnpackLimits = DEFAULT_UNPACK
 
     def __post_init__(self) -> None:
         """The two halves stand or fall together: a shared context without
@@ -4673,7 +4679,7 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
         else CheckedFinding(c.finding, problem=c.reason)
         for c in check_all(
             reply.findings,
-            with_head_files(job.sources, job.head_tree, p.head_reads),
+            with_head_files(job.sources, job.head_tree, p.head_reads, job.unpack),
             limits.quote_tolerance,
             body=job.pr_body,
         )

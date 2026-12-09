@@ -465,6 +465,12 @@ class FundingSelector:
             # A 500, a non-JSON 200, or an unlimited key is not a refusal.
             # The selection fails closed and the next claim can try again.
             return f"{source.name}: the key probe failed"
+        if status.limit is None or status.limit_remaining is None:
+            # The funding probe parses strictly, so an unlimited key is
+            # refused in the parse; this guard fails closed if that ever
+            # relaxes, since a source ceiling has no answer to an
+            # unlimited key.
+            return f"{source.name}: the key probe failed"
         if status.limit > source.key_ceiling_usd:
             return f"{source.name}: the key limit is over the source ceiling"
         if status.limit_remaining <= 0:

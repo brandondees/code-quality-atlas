@@ -92,7 +92,7 @@ from atlas_reviewer.grounding import (
     GroundingResult,
     grounding_plan,
 )
-from atlas_reviewer.guest_unpack import KILL_AFTER_S
+from atlas_reviewer.guest_unpack import KILL_AFTER_S, tar_timeout_s
 from atlas_reviewer.interpreter import TrustedPython
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import (
@@ -176,7 +176,17 @@ MUTATE_EDIT_SLACK_S = 30.0
 MUTATE_STAGE_SLACK_S = 60.0
 # A re-stage (round 2) rebuilds the repository and trees from freshly
 # uploaded, digest-checked tarballs, and re-applies a recorded mutation.
-RESTAGE_BUDGET_S = UNPACK_BUDGET_S + MUTATE_EDIT_TIMEOUT_S + EXEC_SLACK_S
+# The unpack part of the budget scales with the configured unpacked cap
+# (`restage_budget_s`), so a raised cap's restage is not stopped by the
+# floor's clock; the edit and slack parts are the mutation step's own.
+
+
+def restage_budget_s(unpack: UnpackLimits) -> float:
+    return max(UNPACK_BUDGET_S, 6 * tar_timeout_s(unpack)) + (
+        MUTATE_EDIT_TIMEOUT_S + EXEC_SLACK_S
+    )
+
+
 _TIMED_OUT = 124
 _KILLED = 137
 _FILE_TOO_LARGE = 153
@@ -3312,7 +3322,7 @@ class Bridge:
                 self.staged, self._mutation, self.unpack, digests, source=KEEPER_DIR
             ),
             stage="bridge staging",
-            budget_s=RESTAGE_BUDGET_S,
+            budget_s=restage_budget_s(self.unpack),
         )
         if restage_stale(text):
             for rev, data in self.trees.staged():
@@ -3327,7 +3337,7 @@ class Bridge:
                 "bridge restage",
                 restage_script(self.staged, self._mutation, self.unpack, digests),
                 stage="bridge staging",
-                budget_s=RESTAGE_BUDGET_S,
+                budget_s=restage_budget_s(self.unpack),
             )
         commits = parse_staged(code, text, tuple(self.staged.commits), self.unpack)
         if commits != dict(self.staged.commits):
@@ -3382,7 +3392,7 @@ class Bridge:
                 digest=hashlib.sha256(bundle).hexdigest(),
             ),
             stage="bridge staging",
-            budget_s=RESTAGE_BUDGET_S,
+            budget_s=restage_budget_s(self.unpack),
         )
         if history_fetch_stale(htext):
             upload_history_bundle(self.session, bundle, self.staged.root)
@@ -3395,7 +3405,7 @@ class Bridge:
                     self.staged.history_head,
                 ),
                 stage="bridge staging",
-                budget_s=RESTAGE_BUDGET_S,
+                budget_s=restage_budget_s(self.unpack),
             )
         parse_history(hcode, htext, self.staged.history_head)
 

@@ -5,9 +5,11 @@ the scratch directory through a fake reader, `snapshot-build
 `bench-probe` runs the review, the span score, the scripted judge and
 the scripted verify end to end over the sample-pr fixture."""
 
+import argparse
 import io
 import json
 import shutil
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -909,8 +911,9 @@ def test_the_front_providers_are_configured_for_the_named_models():
         io.StringIO(),
         cli._Credentials({}),
     )
+    args = argparse.Namespace(key_ceiling_usd=None)
     for requested in ("fixture/judge-model", "fixture/verify-model"):
-        provider = cli._bench_provider(run, requested, fake_factory)
+        provider = cli._bench_provider(run, requested, args, fake_factory)
         assert provider.model_id == requested
         assert provider.model_id != MODEL_ID
 
@@ -965,6 +968,44 @@ def test_probe_refuses_a_corrupt_head_tree_at_the_front(tmp_path):
     )
     assert code == cli.EXIT_USAGE, err.getvalue()
     assert "head tree is refused" in err.getvalue()
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def test_probe_names_a_malformed_rows_file_and_refuses_before_anything_runs(
+    tmp_path,
+):
+    """A rows file that does not parse is a usage error naming the
+    directory, refused at the probe's front pass -- before the leak
+    guard, the grounding checks or any review work. Fails on revert,
+    where the load's EvalFormatError escaped unmapped as a raw
+    traceback with exit 1."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text("{not the dataset's shape", encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "--rows" in err.getvalue() and str(rows) in err.getvalue()
     assert not (tmp_path / "probe" / "run.json").exists()
     assert not (tmp_path / "probe" / "report.json").exists()
 
@@ -1107,3 +1148,387 @@ def test_probe_preflights_its_live_providers_at_the_front(tmp_path):
     assert prefight_models == ["fixture/judge-model"]
     assert not run_file.exists()
     assert not report_file.exists()
+
+
+def test_probe_names_a_run_file_load_run_refuses(tmp_path, monkeypatch):
+    """A run file the loader refuses is a usage error naming the file,
+    not a raw traceback -- even though the load happens after the
+    review, where a failed load used to be mistaken for a review
+    failure. The review is stubbed at its probe seam to write the run
+    file a broken review version might leave: parseable JSON that the
+    run-file schema refuses. Fails on revert, where the load's
+    EvalFormatError escaped unmapped as a raw traceback with exit 1."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    return price_cents * quantity\n"
+                )
+            }
+        )
+    )
+    run_file = tmp_path / "probe" / "run.json"
+
+    def review(args, run, fixture):
+        run_file.write_text(json.dumps({"pr": 42}), encoding="utf-8")
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(run_file),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "--run-file" in err.getvalue()
+    assert str(run_file) in err.getvalue()
+    assert "needs a findings list" in err.getvalue()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def test_the_probe_judge_preflight_takes_the_key_ceiling():
+    """The probe's own providers resolve the key ceiling the same way the
+    review's provider does -- --key-ceiling-usd over the env, and no
+    ceiling at all when neither is set (D1106): a key at the ceiling
+    preflights, a key over a set ceiling does not, and an over-$5 key
+    with no ceiling set does. Fails on revert, where the providers kept
+    the $5.00 default: the unset run's key is refused there."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import OpenRouterFake, key_status, reply
+
+    def factory_with_limit(limit):
+        def factory(key, limits):
+            return OpenRouterProvider(
+                OpenRouterFake(key=reply(key_status(limit=limit, remaining=limit))),
+                key,
+                limits=limits,
+            )
+
+        return factory
+
+    ceiling_env = {
+        "ATLAS_OPENROUTER_API_KEY": "sk-test",
+        "ATLAS_KEY_CEILING_USD": "20",
+    }
+    plain_env = {"ATLAS_OPENROUTER_API_KEY": "sk-test"}
+    no_ceiling = argparse.Namespace(key_ceiling_usd=None)
+    by_env = cli._bench_provider(
+        cli._Run(dict(ceiling_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        no_ceiling,
+        factory_with_limit(20),
+    )
+    assert by_env.key_ceiling == Decimal(20)
+    by_flag = cli._bench_provider(
+        cli._Run(dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        argparse.Namespace(key_ceiling_usd="20"),
+        factory_with_limit(20),
+    )
+    assert by_flag.key_ceiling == Decimal(20)
+    # Unset, there is no ceiling: the key's own limit is not checked.
+    unset = cli._bench_provider(
+        cli._Run(dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        no_ceiling,
+        factory_with_limit(20),
+    )
+    assert unset.key_ceiling is None
+    # Set, a key over the ceiling is refused as before.
+    with pytest.raises(cli.UsageError, match="preflight failed"):
+        cli._bench_provider(
+            cli._Run(
+                dict(ceiling_env), io.StringIO(), io.StringIO(), cli._Credentials({})
+            ),
+            "fixture/judge-model",
+            no_ceiling,
+            factory_with_limit(25),
+        )
+
+
+def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
+    """A head tree over the review's archive cap is refused with what
+    actually went wrong: the target repo's tree is over the review's
+    limit and snapshot-build cannot shrink it -- the fixture *was* built
+    with snapshot-build, so the old 'build the fixture with
+    snapshot-build' hint sent the operator in a circle. Fails on
+    revert, where the refused branch's hint named the rebuild."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    from atlas_reviewer.tests.helpers import FIXTURE
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    # The size cap is checked before the archive is parsed, so the bytes
+    # only have to be over it -- one byte over the review's own archive
+    # cap, which the configured limits lower to the parse floor here: the
+    # hint's threshold is the configured cap (`_probe_grounding_inputs`'s
+    # limits), not a fixed constant, so the test proves the hint follows
+    # the configuration. As test_runner_lifecycle drives refused_archive
+    # itself.
+    (fixture / "source.tar.gz").write_bytes(b"\0" * (1024 * 1024 + 1))
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(rows),
+            "--pr",
+            "42",
+            "--fixture",
+            str(fixture),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+        ],
+        env={"ATLAS_MAX_ARCHIVE_BYTES": str(1024 * 1024)},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "head tree is refused" in err.getvalue()
+    assert "over the review's archive limit" in err.getvalue()
+    assert "snapshot-build cannot shrink it" in err.getvalue()
+    assert not (tmp_path / "probe" / "report.json").exists()
+
+
+def _live_probe_harness(tmp_path):
+    """The offline end-to-end probe's fixture, shared by the live-command
+    tests: rows, a scripted judge and verify, and a fixture that passes
+    the front guards."""
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
+    judge_script = tmp_path / "judge.json"
+    judge_script.write_text(
+        json.dumps({"discount = round(gross * discount_pct / 100)": [1]}),
+        encoding="utf-8",
+    )
+    verify_script = tmp_path / "verify.json"
+    incorrect = aacr.parse_row(_ROWS[1], "v1.json", 0)
+    verify_script.write_text(
+        json.dumps(
+            {"drop": {incorrect.row_id: "the claim does not hold at this span"}}
+        ),
+        encoding="utf-8",
+    )
+    from atlas_reviewer.tests.helpers import FIXTURE, source_tarball
+
+    fixture = tmp_path / "fixture"
+    shutil.copytree(FIXTURE, fixture)
+    _leak_cut(fixture)
+    (fixture / "source.tar.gz").write_bytes(
+        source_tarball(
+            {
+                "calc.py": (
+                    b"def line_total(price_cents: int, quantity: int, "
+                    b"discount_pct: int) -> int:\n"
+                    b"    return price_cents * quantity\n"
+                )
+            }
+        )
+    )
+    return rows, judge_script, verify_script, fixture
+
+
+_RUN_FILE_BODY = {
+    "pr": 42,
+    "model": "probe-review-model",
+    "repetition": 1,
+    "head_sha": "3f6c1e9b2a7d4c8e0f1a2b3c4d5e6f708192a3b4",
+    "coverage_complete": True,
+    "lenses_run": ["tracing-correctness-and-invariants"],
+    "lenses_not_run": [],
+    "lenses_failed": [],
+    "limit_stops": [],
+    "findings": [],
+    "false_positive_majors": None,
+    "lenses_clean": 1,
+    "lenses_planned": 1,
+    "cost_usd": 0.0,
+    "wall_seconds": 0.1,
+    "cache_read_tokens": None,
+    "cache_write_tokens": None,
+    "previous_turn_misses": None,
+    "input_tokens": None,
+    "output_tokens": None,
+}
+
+
+def test_probe_live_review_carries_the_provider_the_live_branch_needs(
+    tmp_path, monkeypatch
+):
+    """A live probe's review carries the provider eval-run's live branch
+    refuses to run without ('agentic-review live mode needs --provider
+    openrouter or --provider tenant' -- what the live probe hit), the
+    key ceiling forwarded with it, and the model. The probe resolves the
+    default itself: a live probe with no --provider is an openrouter
+    probe. The review is stubbed at the coordinator seam -- the seam
+    whose refusal this round's live run hit -- so the test reads the
+    command the probe actually built and no money moves. Fails on
+    revert, where the probe forwarded no provider and the recorded args
+    carry eval-run's offline default."""
+    rows, judge_script, verify_script, fixture = _live_probe_harness(tmp_path)
+    seen: list[dict[str, object]] = []
+
+    def review(args, run):
+        seen.append(
+            {
+                "provider": args.provider,
+                "key_ceiling_usd": args.key_ceiling_usd,
+                "allow_live_inference": args.allow_live_inference,
+                "model": args.model,
+                "dry_run": args.dry_run,
+            }
+        )
+        run_file = Path(args.run_file)
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(json.dumps(_RUN_FILE_BODY), encoding="utf-8")
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_cmd_agentic_review", review)
+
+    def probe(*extra):
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(
+            [
+                "bench-probe",
+                "--rows",
+                str(rows),
+                "--pr",
+                "42",
+                "--fixture",
+                str(fixture),
+                "--out",
+                str(tmp_path / "draft.md"),
+                "--run-file",
+                str(tmp_path / "probe" / "run.json"),
+                "--report",
+                str(tmp_path / "probe" / "report.json"),
+                "--state-dir",
+                str(tmp_path / "probe" / "state"),
+                "--lenses",
+                "tracing-correctness-and-invariants",
+                "--depth",
+                "triage",
+                "--pool-size",
+                "1",
+                "--judge-script",
+                str(judge_script),
+                "--verify-script",
+                str(verify_script),
+                *extra,
+            ],
+            env={},
+            out=out,
+            err=err,
+        )
+        return code, err.getvalue()
+
+    code, err = probe(
+        "--allow-live-inference",
+        "--key-ceiling-usd",
+        "450",
+        "--model",
+        "probe-review-model",
+    )
+    assert code == cli.EXIT_OK, err
+    assert seen == [
+        {
+            "provider": "openrouter",
+            "key_ceiling_usd": "450",
+            "allow_live_inference": True,
+            "model": "probe-review-model",
+            "dry_run": False,
+        }
+    ]
+    assert (tmp_path / "probe" / "report.json").is_file()
+
+    # An explicit provider is passed through as the operator named it.
+    seen.clear()
+    code, err = probe("--allow-live-inference", "--provider", "tenant")
+    assert code == cli.EXIT_OK, err
+    assert seen[0]["provider"] == "tenant"
+
+    # The offline rehearsal stays offline: the probe forwards no
+    # provider, and eval-run takes its own offline dry-run default.
+    seen.clear()
+    code, err = probe()
+    assert code == cli.EXIT_OK, err
+    assert seen == [
+        {
+            "provider": "offline",
+            "key_ceiling_usd": None,
+            "allow_live_inference": False,
+            "model": None,
+            "dry_run": True,
+        }
+    ]
+
+
+def test_probe_refuses_a_lens_script_on_a_live_probe(tmp_path):
+    """--lens-script is a dry-run fixture: eval-run refuses the pair
+    ('--lens-script is a dry-run fixture; live mode calls the real
+    model') once --allow-live-inference turns the dry-run off, so the
+    probe refuses the combination at its own front pass instead of
+    answering after it. Fails on revert, where the combination reached
+    eval-run and its refusal answered in its own words."""
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-probe",
+            "--rows",
+            str(tmp_path / "rows"),
+            "--pr",
+            "42",
+            "--fixture",
+            str(tmp_path / "fixture"),
+            "--out",
+            str(tmp_path / "draft.md"),
+            "--run-file",
+            str(tmp_path / "probe" / "run.json"),
+            "--report",
+            str(tmp_path / "probe" / "report.json"),
+            "--allow-live-inference",
+            "--lens-script",
+            "script.json",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "cannot drive a live probe" in err.getvalue()
+    assert not (tmp_path / "probe" / "run.json").exists()
+    assert not (tmp_path / "probe" / "report.json").exists()

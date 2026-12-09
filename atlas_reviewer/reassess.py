@@ -122,6 +122,7 @@ from atlas_reviewer.quotes import (
     check_all,
     with_head_files,
 )
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 REASSESS_TARGET_PREFIX = "Re-assessment target (from the controller):"
 """The re-assessment turn's first line, controller-written. The dry-run
@@ -403,6 +404,7 @@ def judge(
     head_tree: bytes,
     tolerance: int,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> JudgedReassess:
     """Quote-check the reply's findings against the head files and resolve
     every `revises` and `withdrawn` label against `prior` -- the verified
@@ -428,7 +430,7 @@ def judge(
         else CheckedFinding(q.finding, problem=q.reason)
         for q in check_all(
             (rf.finding for rf in reply.findings),
-            with_head_files(sources, head_tree, cited),
+            with_head_files(sources, head_tree, cited, unpack),
             tolerance,
             body=pr_body,
         )

@@ -29,7 +29,7 @@ def test_every_read_is_one_event_with_its_size():
     gh.list_run_artifacts(REPO, 5001)
     log = gh.get_job_logs(REPO, 7001, 1_000_000)
     archive = gh.download_artifact(REPO, 9001, 1_000_000)
-    gh.get_tarball(REPO, HEAD)
+    gh.get_tarball(REPO, HEAD, 2**30)
     gh.get_issue(REPO, 7)
     gh.list_reviews(REPO, 42)
     gh.list_review_comments(REPO, 42)
@@ -101,7 +101,7 @@ READS = [
     ("list_run_artifacts", (REPO, 5001)),
     ("get_job_logs", (REPO, 7001, 1_000_000)),
     ("download_artifact", (REPO, 9001, 1_000_000)),
-    ("get_tarball", (REPO, HEAD)),
+    ("get_tarball", (REPO, HEAD, 2**30)),
     ("get_issue", (REPO, 7)),
     ("list_issue_comments", (REPO, 42)),
     ("list_review_comments", (REPO, 42)),
