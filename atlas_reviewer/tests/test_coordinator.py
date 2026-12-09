@@ -73,6 +73,7 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     CreateRefusedError,
     DeadlineExceededError,
+    event_runner_name,
     lens_runner_name,
 )
 from atlas_reviewer.source_archive import UnpackLimits
@@ -3406,7 +3407,7 @@ class UnverifiedFirstDelete(RefusedWriteOnce):
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
-    event=None, library=None,
+    event=None, the_trees=None, telemetry=None, library=None,
     **kw,
 ):  # fmt: skip
     from .test_keepalive import TaskServer, socket_path
@@ -3443,6 +3444,7 @@ def _lenses(
             model_for=model_for if models is not None else None,
             picker_spend=picker_spend,
             trace=trace,
+            telemetry=telemetry,
             **kw,
         )
     finally:
