@@ -50,6 +50,15 @@ from atlas_reviewer.ports import BoundaryError
 # Working defaults pending the owner (D39).
 MAX_UNPACKED_BYTES = 256 * 1024 * 1024
 MAX_MEMBERS = 50_000
+# The compressed source archive's own cap: refused before a runner exists,
+# and no longer the exec request's 10 MiB stdin limit, which the fs/write
+# upload does not ride under (issue #1033). Sized for the benchmark
+# repositories' scale -- ragflow's compressed head tarball is about 47 MB.
+DEFAULT_ARCHIVE_BYTES = 128 * 1024 * 1024
+# A value the controller cannot hold in memory alongside its other state
+# is not a configuration (see `source_limits`).
+MIN_ARCHIVE_BYTES = 1024 * 1024
+MAX_ARCHIVE_BYTES_CEILING = 1024 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 # 50,000 members each carrying a pax path of about 300 bytes.
 MAX_METADATA_TOTAL_BYTES = 16 * 1024 * 1024
@@ -100,6 +109,11 @@ _PAX_MTIME = re.compile(rb"[0-9]+(?:\.[0-9]+)?")
 
 @dataclass(frozen=True)
 class UnpackLimits:
+    """The source archive's limits, one object for every check a run
+    reads: `max_archive_bytes` bounds the compressed archive (refused
+    before a runner exists), the rest bound its unpacked form."""
+
+    max_archive_bytes: int = DEFAULT_ARCHIVE_BYTES
     max_bytes: int = MAX_UNPACKED_BYTES
     max_members: int = MAX_MEMBERS
     max_metadata_bytes: int = MAX_METADATA_BYTES
@@ -110,6 +124,7 @@ class UnpackLimits:
 
     def __post_init__(self) -> None:
         sizes = (
+            self.max_archive_bytes,
             self.max_bytes,
             self.max_members,
             self.max_metadata_bytes,

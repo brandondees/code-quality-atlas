@@ -3,7 +3,8 @@
 """The live reviewer service reviews this repo's own pull requests from the
 tarball GitHub serves at `/tarball/{sha}` -- the same bytes `git archive`
 builds -- and refuses a review whose source tree is over its
-`MAX_TARBALL_BYTES` upload cap before any model call. The parity anchors'
+source-archive cap (`source_archive.DEFAULT_ARCHIVE_BYTES`, the limits
+object's own) before any model call. The parity anchors'
 eval fixtures (D97) landed six multi-megabyte binaries under
 `atlas_reviewer/fixtures/pr640/` and `pr661/`, pushing that archive to
 ~35 MB against a 9 MiB cap: every review of this repo was refused, with no
@@ -55,8 +56,8 @@ from pathlib import Path
 
 import pytest
 
-from atlas_reviewer.runner import MAX_TARBALL_BYTES
 from atlas_reviewer.snapshot import _REPO_LOCATION_VARS
+from atlas_reviewer.source_archive import DEFAULT_ARCHIVE_BYTES
 
 ROOT = Path(__file__).resolve().parent.parent
 THIS_FILE = Path(__file__).resolve()
@@ -138,13 +139,14 @@ def _head_tarball() -> bytes:
 
 def test_head_archive_is_under_the_upload_cap():
     """`git archive HEAD` -- what GitHub's /tarball/{sha} serves -- stays
-    under atlas_reviewer's MAX_TARBALL_BYTES, so the live reviewer can
+    under atlas_reviewer's source-archive cap, so the live reviewer can
     stage this repo's own trees instead of refusing every review of it."""
     size = len(_head_tarball())
-    assert size <= MAX_TARBALL_BYTES, (
+    assert size <= DEFAULT_ARCHIVE_BYTES, (
         f"`git archive HEAD` is {size} bytes, over the "
-        f"{MAX_TARBALL_BYTES}-byte upload cap (atlas_reviewer/runner.py's "
-        "MAX_TARBALL_BYTES) the live reviewer refuses a source tree past -- "
+        f"{DEFAULT_ARCHIVE_BYTES}-byte upload cap (the source archive "
+        "limits' own, atlas_reviewer/source_archive.py) the live reviewer "
+        "refuses a source tree past -- "
         "this repo's own PRs would be refused before any model call. Add an "
         "export-ignore line for the new large file to .gitattributes (the "
         "six existing exclusions are named there), or shrink what landed."

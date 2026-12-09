@@ -97,7 +97,6 @@ from atlas_reviewer.committed_secrets import scan_diff
 from atlas_reviewer.controller import (
     DEFAULT_DIFF_CHARS_PER_CALL,
     MAX_MODEL_CALLS,
-    MAX_TARBALL_BYTES,
     Deps,
     ReviewConfig,
     run_review,
@@ -299,6 +298,8 @@ from atlas_reviewer.snapshot import (
     utc_z,
     write_snapshot,
 )
+from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.source_limits import source_limits
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
 from atlas_reviewer.telemetry import (
@@ -805,7 +806,12 @@ def _live_wiring(
 ) -> _Wiring:
     _require_env(env, ENV_SPRITES_TOKEN)
     clock = SystemClock()
-    transport = UrllibTransport()
+    # The transport's response ceiling is the configured archive cap: the
+    # tarball read passes the same bound explicitly, and no GitHub reply
+    # a review reads needs more.
+    transport = UrllibTransport(
+        max_bytes=_configured_source_limits(env).max_archive_bytes
+    )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     redactor = credentials.redactor
@@ -841,7 +847,20 @@ def _permissions(include_issues: bool) -> dict[str, str]:
     return {**base, "issues": "read"} if include_issues else base
 
 
-def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
+def _configured_source_limits(env: Mapping[str, str]) -> UnpackLimits:
+    """The environment's source limits, refused as a usage error when the
+    parse cannot accept them: the one wrap every command's read takes,
+    so a mistyped cap variable is a boundary refusal with the variable
+    named, never a mid-run failure."""
+    try:
+        return source_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _review_config(
+    args: argparse.Namespace, env: Mapping[str, str], mode: str
+) -> ReviewConfig:
     try:
         return ReviewConfig(
             expected=parse_expected(args.expect),
@@ -852,6 +871,10 @@ def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
             diff_chars_per_call=args.diff_chars_per_call,
             first_frame_s=args.first_frame_seconds,
             depth=Depth(args.depth),
+            # The source archive's limits are the environment's, the same
+            # parse every other command reads, so a deployment's cap is
+            # one setting everywhere and not a per-command constant.
+            unpack=source_limits(env),
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
@@ -866,7 +889,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
     # lens entry point is what applies the variables.
     event_path = Path(args.event)
     event = load_event(event_path)
-    _review_config(args, "check")
+    _review_config(args, env, "check")
     _check_out_path(args.out)
     with _review_lock(args, env), ExitStack() as claims:
         telemetry = _telemetry(
@@ -888,7 +911,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             wiring = _live_wiring(
                 args, env, event, provider, telemetry, runner, run.credentials
             )
-        outcome = run_review(event, wiring.deps, _review_config(args, wiring.mode))
+        outcome = run_review(event, wiring.deps, _review_config(args, env, wiring.mode))
     written = _emit(outcome.draft, args.out, out, err)
     verdict = outcome.verdict
     # Stdout carries the draft unless it went to a file; the summary must
@@ -1295,6 +1318,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         ref = base.get("ref") if isinstance(base, dict) else None
         if not isinstance(ref, str) or not ref:
             raise UsageError("the pull request has no base ref")
+        # The source archive's limits, read once here and threaded through
+        # every check of the run (the repo-config read now; the runners,
+        # the quote checker and the staging as the slices land), the same
+        # parse the other commands do.
+        _source_limits = _configured_source_limits(env)
         trees = fetch_sources(github, event.repo, ref, event.head_sha)
         # The pull request's real history (D80's wiring): the eval's own
         # bundle comes from the fixture; a live review's from one
@@ -1306,8 +1334,10 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         diff, delta = _delta_input(event, github, diff)
         # S1: the merge-base REVIEW.md is parsed once, against the closed
         # schema -- the ceiling, the lens preference, the path ranking,
-        # and the unsupported keys' named notes.
-        config = read_repo_config(trees.base)
+        # and the unsupported keys' named notes. The read holds the run's
+        # configured archive limits, so a big repository's config read is
+        # not refused at a default the run's cap had raised.
+        config = read_repo_config(trees.base, unpack=_source_limits)
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -1923,7 +1953,12 @@ def _live_github(
     event: PrEvent,
     credentials: _Credentials,
 ) -> GitHubClient:
-    transport = UrllibTransport()
+    # The transport's response ceiling is the configured archive cap: the
+    # tarball read passes the same bound explicitly, and no GitHub reply
+    # a review reads needs more.
+    transport = UrllibTransport(
+        max_bytes=_configured_source_limits(env).max_archive_bytes
+    )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     return GitHubClient(transport, tokens)
@@ -2227,14 +2262,20 @@ def _probe_review_sequence(
     on a real checkout, with no model call and no evidence gathering."""
     env, credentials = run.env, run.credentials
     tarball = _probe_source(args, env, telemetry, credentials)
-    if len(tarball) > MAX_TARBALL_BYTES:
-        raise UsageError(f"tarball is {len(tarball)} bytes, over {MAX_TARBALL_BYTES}")
+    try:
+        limits = source_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    if len(tarball) > limits.max_archive_bytes:
+        raise UsageError(
+            f"tarball is {len(tarball)} bytes, over {limits.max_archive_bytes}"
+        )
     clock: Clock = SystemClock()
     tools = DEFAULT_TOOLS if args.tools == "review" else (TRIVIAL_TOOL,)
     outcome = run_disposable(
         args.sprites_factory(env),
         FileLedger(_state_dir(args, env) / "runners.ledger"),
-        RunnerJob(tarball, tools, diagnose=True),
+        RunnerJob(tarball, tools, diagnose=True, unpack=limits),
         name=runner_name(clock),
         deadline_s=args.deadline_seconds,
         clock=clock,
@@ -2274,11 +2315,15 @@ def _probe_source(
     if not args.event:
         raise UsageError("--sequence review needs --tarball FILE or --event FILE")
     event = load_event(Path(args.event))
-    transport = UrllibTransport()
+    # The read bound is the configured archive cap, here and on the
+    # transport: a tarball the review would accept is not refused at the
+    # transport's smaller default before the named cap check runs.
+    limits = _configured_source_limits(env)
+    transport = UrllibTransport(max_bytes=limits.max_archive_bytes)
     tokens = _review_tokens(env, event, False, transport)
     credentials.register(tokens.secrets)
     github = InstrumentedGitHub(GitHubClient(transport, tokens), telemetry)
-    return github.get_tarball(event.repo, event.head_sha)
+    return github.get_tarball(event.repo, event.head_sha, limits.max_archive_bytes)
 
 
 def _read_tarball(path: Path) -> bytes:

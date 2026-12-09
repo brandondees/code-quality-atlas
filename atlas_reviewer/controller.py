@@ -86,12 +86,12 @@ from atlas_reviewer.redact import RedactedText, Redactor
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
     FIRST_FRAME_BUDGET_S,
-    MAX_TARBALL_BYTES,
     RunnerJob,
     ToolResult,
     ToolSpec,
     run_disposable,
 )
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.stops import raise_if_stopped
 from atlas_reviewer.telemetry import Telemetry
 from atlas_reviewer.verdict import (
@@ -121,7 +121,11 @@ class ReviewConfig:
     include_issues: bool = False
     deadline_s: float = 600.0
     tools: tuple[ToolSpec, ...] = DEFAULT_TOOLS
-    max_tarball_bytes: int = MAX_TARBALL_BYTES
+    # The source archive's limits, built from the environment by
+    # `source_limits`: `max_archive_bytes` is the cap the pre-runner
+    # check refuses over (D39's defense, now the configured one), and
+    # the same object re-holds the unpack caps inside the runner.
+    unpack: UnpackLimits = DEFAULT_UNPACK
     ingest: IngestConfig = field(default_factory=IngestConfig)
     mode: str = "live"
     model_calls: int = MAX_MODEL_CALLS
@@ -456,21 +460,23 @@ def _run_tools(
     event: PrEvent, deps: Deps, config: ReviewConfig, collected: Collected
 ) -> tuple[RunnerReport, tuple[ToolResult, ...]]:
     try:
-        tarball = deps.github.get_tarball(event.repo, event.head_sha)
+        tarball = deps.github.get_tarball(
+            event.repo, event.head_sha, config.unpack.max_archive_bytes
+        )
     except BoundaryError as exc:
         return _skip_runner(
             config, collected, f"could not fetch the head-SHA tarball: {exc}"
         )
-    if len(tarball) > config.max_tarball_bytes:
+    if len(tarball) > config.unpack.max_archive_bytes:
         return _skip_runner(
             config,
             collected,
-            f"tarball is {len(tarball)} bytes, over {config.max_tarball_bytes}",
+            f"tarball is {len(tarball)} bytes, over {config.unpack.max_archive_bytes}",
         )
     result = run_disposable(
         deps.sprites,
         deps.ledger,
-        RunnerJob(tarball, config.tools),
+        RunnerJob(tarball, config.tools, unpack=config.unpack),
         name=deps.runner_name(),
         deadline_s=config.deadline_s,
         clock=deps.clock,

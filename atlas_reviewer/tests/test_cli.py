@@ -183,6 +183,24 @@ def test_agentic_settings_do_not_change_a_one_shot_review(tmp_path):
     assert bare_out.startswith("<!-- atlas-review-status: {")
 
 
+def test_a_mistyped_archive_cap_refuses_the_review_at_the_boundary(tmp_path):
+    """`ATLAS_MAX_ARCHIVE_BYTES` is a setting the one-shot review reads
+    like every other command: a value that does not parse is refused
+    with the variable named, before anything of the review runs."""
+    code, out, err = run_cli(
+        "--state-dir",
+        str(tmp_path),
+        "review",
+        "--event",
+        EVENT,
+        "--dry-run",
+        env={"ATLAS_MAX_ARCHIVE_BYTES": "big"},
+    )
+    assert code == cli.EXIT_USAGE
+    assert "ATLAS_MAX_ARCHIVE_BYTES" in err
+    assert out == ""
+
+
 def test_a_dry_run_does_not_read_the_model_route(tmp_path):
     code, out, err = run_cli(
         "--state-dir",
@@ -2179,7 +2197,7 @@ def test_a_preflight_refusal_is_labelled(tmp_path):
 
 def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     api = FakeSprites.from_script(
         {"exec": [{"match": "tar -xzf", "stdout": "", "exit_code": 0},
                   {"match": "echo posix-sh", "stdout": "posix-sh", "exit_code": 0},
@@ -2227,7 +2245,7 @@ def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_
 
 def test_probe_runner_redacts_its_report(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     credential = "sprites-token-value-0123456789"
     leak = f"3 {credential} AKIAIOSFODNN7EXAMPLE"
     api = FakeSprites.from_script(
@@ -2283,18 +2301,37 @@ def test_probe_runner_review_sequence_needs_a_readable_source(tmp_path, extra, m
 def test_probe_runner_review_sequence_refuses_an_oversized_tarball(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(cli, "MAX_TARBALL_BYTES", 3)
+    tarball = tmp_path / "big.tgz"
+    tarball.write_bytes(b"\0" * (1024 * 1024 + 1))
+    api = FakeSprites()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence", "review",
+         "--tarball", str(tarball)],
+        env={"ATLAS_MAX_ARCHIVE_BYTES": str(1024 * 1024)}, out=io.StringIO(),
+        err=(err := io.StringIO()),
+        sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert f"over {1024 * 1024}" in err.getvalue()
+    assert api.calls == []
+
+
+def test_probe_runner_review_sequence_refuses_an_unreadable_cap(tmp_path):
+    """A mistyped cap is a refusal at the boundary with the variable
+    named, not a silently narrowed or unbounded one."""
     tarball = tmp_path / "big.tgz"
     tarball.write_bytes(b"0123456789")
     api = FakeSprites()
     code = cli.main(
         ["--state-dir", str(tmp_path), "probe-runner", "--sequence", "review",
          "--tarball", str(tarball)],
-        env={}, out=io.StringIO(), err=(err := io.StringIO()),
+        env={"ATLAS_MAX_ARCHIVE_BYTES": "huge"}, out=io.StringIO(),
+        err=(err := io.StringIO()),
         sprites_factory=lambda env: api,
     )  # fmt: skip
     assert code == cli.EXIT_USAGE
-    assert "over 3" in err.getvalue()
+    assert "ATLAS_MAX_ARCHIVE_BYTES" in err.getvalue()
+    assert "must be an integer" in err.getvalue()
     assert api.calls == []
 
 
@@ -2315,7 +2352,7 @@ def test_probe_runner_review_sequence_reports_a_missing_tool(tmp_path):
 
 def test_the_first_frame_window_flag_reaches_every_exec(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     api = FakeSprites.from_script(
         {"exec": [{"match": "tar -xzf", "stdout": "", "exit_code": 0},
                   {"match": "echo posix-sh", "stdout": "posix-sh", "exit_code": 0},
@@ -2795,7 +2832,7 @@ def test_the_sequence_probe_fetches_the_tarball_with_the_read_token(monkeypatch)
         def __init__(self, _transport, tokens):
             seen["tokens"] = tokens
 
-        def get_tarball(self, _repo, _sha):
+        def get_tarball(self, _repo, _sha, _max_bytes):
             return b"tar-bytes"
 
     monkeypatch.setattr(cli, "GitHubClient", Client)

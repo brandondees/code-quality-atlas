@@ -523,9 +523,11 @@ def test_the_640_fixture_serves_the_anchor_through_the_loader():
     assert reviews.items
     compare = gh.get_compare(repo, "main", HEAD_640)
     assert compare["merge_base_commit"]["sha"] == BASE_640
-    assert gh.get_tarball(repo, HEAD_640) == (PR640 / "source.tar.gz").read_bytes()
     assert (
-        gh.get_tarball(repo, BASE_640)
+        gh.get_tarball(repo, HEAD_640, 2**30) == (PR640 / "source.tar.gz").read_bytes()
+    )
+    assert (
+        gh.get_tarball(repo, BASE_640, 2**30)
         == (PR640 / f"source-{BASE_640[:7]}.tar.gz").read_bytes()
     )
 
