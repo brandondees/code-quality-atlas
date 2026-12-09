@@ -130,7 +130,7 @@ one of the two per-tenant spend bounds the owner added on 2026-11-18
 *(Amended 2026-12-09 by D1172: a repo may name a model tier, one of
 three the operator defines, and never a model id; the providers and the
 data policy stay out of user config.)*
-Nothing in user config can change the model, providers, or data policy,
+Nothing in user config can name a model id or change the providers or data policy,
 widen network, secret, or Sprite access, or enlarge the set of events the
 service acts on beyond the operator's envelope — where the envelope itself
 has exactly one planned widening, the owner's #758 decision below (admit

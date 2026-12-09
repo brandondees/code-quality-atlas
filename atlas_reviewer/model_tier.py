@@ -17,12 +17,18 @@ merge-base `REVIEW.md` (`repo_config.ModelTierRead`):
 Both are read from the merge-base tree, so a pull request cannot lower
 the tier of its own review. One model serves the whole review: the tier
 is chosen once, before the picker runs.
+
+The provider pin is not per tier. `ATLAS_PROVIDERS`, `--providers` and a
+funding source's providers apply to whichever model the tier names, and
+the service's boot check does not test that pin against a tier's model.
+A tier model those providers do not serve fails the review at the
+endpoint check, before any lens runs.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
@@ -138,7 +144,9 @@ def choose_tier(
 
 
 def tiers_fit_sources(
-    standard: str, models: Mapping[str, str], allows: Sequence[object]
+    standard: str,
+    models: Mapping[str, str],
+    allows: Sequence[Callable[[str], bool]],
 ) -> None:
     """Fail when a funding source that may serve the standard model may
     not serve a tier's model. The service picks a review's funding
@@ -148,7 +156,6 @@ def tiers_fit_sources(
     methods."""
     for tier, model in models.items():
         for allow in allows:
-            assert callable(allow)
             if allow(standard) and not allow(model):
                 raise ValueError(
                     f"{TIER_ENV[tier]} names a model that a funding source "
