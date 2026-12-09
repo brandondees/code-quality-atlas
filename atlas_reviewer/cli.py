@@ -3813,7 +3813,12 @@ def _probe_vendor(
     number. The judge model rides in the metric's own section -- the
     metric records it off the judge object -- so this wrapper only
     chooses the judge. ``judge_script`` is the script the probe's front
-    pass already parsed and validated."""
+    pass already parsed and validated. A live judge call that fails --
+    a refused status, a retry burst its own attempt bound ends, or a
+    reservation its budget refuses -- is a boundary, and the section
+    names it as the metric it did not run rather than escaping: the
+    judge's calls are already paid for, and the report keeps the
+    span-graded score it priced alongside."""
     if judge_script is not None:
         judge = ScriptedJudge(judge_script)
         return bench_vendor_metric(version_rows, recorded.findings, judge)
@@ -3821,11 +3826,16 @@ def _probe_vendor(
         assert judge_provider is not None, (
             "the front pass preflighted the judge provider"
         )
-        return bench_vendor_metric(
-            version_rows,
-            recorded.findings,
-            OpenRouterJudge(args.judge_model, judge_provider),
-        )
+        try:
+            return bench_vendor_metric(
+                version_rows,
+                recorded.findings,
+                OpenRouterJudge(args.judge_model, judge_provider),
+            )
+        except BoundaryError as exc:
+            return {
+                "not_run": (f"the judge's model calls failed: {exc}"),
+            }
     return {
         "not_run": "no judge configured: pass --judge-script for the offline "
         "rehearsal, or --allow-live-inference with --judge-model for the "

@@ -2196,3 +2196,81 @@ def test_the_verify_plan_is_priced_with_the_run_s_own_nonce(tmp_path, monkeypatc
         r'id="([0-9a-f]{16})"', json.loads(body)["messages"][0]["content"]
     ).group(1)
     assert planned_with == [executed_nonce]
+
+
+def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
+    """A live judge call that fails -- here a non-retryable refused
+    status on the metric's first match -- is named in the report as the
+    metric that did not run: the report is still written with the
+    span-graded score it priced alongside, and the probe exits with the
+    review's own code. Fails on revert, where the failure escaped the
+    vendor section: the probe exits at the boundary and no report is
+    written."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        completion,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}),
+            encoding="utf-8",
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    zdr = {
+        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+    }
+    fake = OpenRouterFake(
+        reply({}, status=400),
+        reply(completion()),
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+
+    def factory(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _live_probe_argv(rows, fixture, tmp_path),
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    report = json.loads((tmp_path / "probe" / "report.json").read_text())
+    vendor = report["benchmarks"][0]["vendor_metric"]
+    assert "the judge's model calls failed" in vendor["not_run"]
+    # The span-graded score the run file priced is still in the report:
+    # all five verified findings sit inside the correct golden's span.
+    assert report["benchmarks"][0]["results"][0]["own_score"]["hits_on_correct"] == 5
+    # The verify step still ran its merge call.
+    assert len(fake.chat_requests()) == 2
