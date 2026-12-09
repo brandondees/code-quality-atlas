@@ -460,7 +460,9 @@ def _run_tools(
     event: PrEvent, deps: Deps, config: ReviewConfig, collected: Collected
 ) -> tuple[RunnerReport, tuple[ToolResult, ...]]:
     try:
-        tarball = deps.github.get_tarball(event.repo, event.head_sha)
+        tarball = deps.github.get_tarball(
+            event.repo, event.head_sha, config.unpack.max_archive_bytes
+        )
     except BoundaryError as exc:
         return _skip_runner(
             config, collected, f"could not fetch the head-SHA tarball: {exc}"

@@ -2197,7 +2197,7 @@ def test_a_preflight_refusal_is_labelled(tmp_path):
 
 def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     api = FakeSprites.from_script(
         {"exec": [{"match": "tar -xzf", "stdout": "", "exit_code": 0},
                   {"match": "echo posix-sh", "stdout": "posix-sh", "exit_code": 0},
@@ -2245,7 +2245,7 @@ def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_
 
 def test_probe_runner_redacts_its_report(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     credential = "sprites-token-value-0123456789"
     leak = f"3 {credential} AKIAIOSFODNN7EXAMPLE"
     api = FakeSprites.from_script(
@@ -2352,7 +2352,7 @@ def test_probe_runner_review_sequence_reports_a_missing_tool(tmp_path):
 
 def test_the_first_frame_window_flag_reaches_every_exec(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     api = FakeSprites.from_script(
         {"exec": [{"match": "tar -xzf", "stdout": "", "exit_code": 0},
                   {"match": "echo posix-sh", "stdout": "posix-sh", "exit_code": 0},
@@ -2832,7 +2832,7 @@ def test_the_sequence_probe_fetches_the_tarball_with_the_read_token(monkeypatch)
         def __init__(self, _transport, tokens):
             seen["tokens"] = tokens
 
-        def get_tarball(self, _repo, _sha):
+        def get_tarball(self, _repo, _sha, _max_bytes):
             return b"tar-bytes"
 
     monkeypatch.setattr(cli, "GitHubClient", Client)

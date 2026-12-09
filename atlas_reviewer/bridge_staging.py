@@ -223,7 +223,10 @@ def fetch_sources(
     Raises `BoundaryError` for a malformed compare reply or an oversized
     tarball; no default-branch tree is fetched here."""
     base_sha = parse_merge_base(github.get_compare(repo, base_ref, head_sha))
-    base, head = (github.get_tarball(repo, sha) for sha in (base_sha, head_sha))
+    base, head = (
+        github.get_tarball(repo, sha, unpack.max_archive_bytes)
+        for sha in (base_sha, head_sha)
+    )
     trees = SourceTrees(base, head, base_sha, head_sha)
     check_sizes(trees, unpack)
     return trees

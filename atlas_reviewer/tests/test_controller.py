@@ -332,7 +332,7 @@ def test_github_listing_failures_become_unknown_evidence():
 
 def test_missing_tarball_skips_the_runner_without_creating_one():
     class NoTarball(FixtureGitHub):
-        def get_tarball(self, repo, sha):
+        def get_tarball(self, repo, sha, max_bytes):
             raise NotFoundError("404")
 
     s = Setup(github=NoTarball(FIXTURE))
@@ -343,11 +343,16 @@ def test_missing_tarball_skips_the_runner_without_creating_one():
     assert "| missing | runner_tool | ruff | runner skipped: could not fetch" in draft
 
 
-def test_oversized_tarball_is_not_uploaded():
+def test_an_oversized_tarball_is_refused_at_the_fetch():
+    """The tarball fetch carries the configured archive cap as its read
+    bound: a tarball over it is refused at the fetch with the cap named,
+    before any runner exists and before any later check sees the
+    bytes."""
     s = Setup()
     draft = s.run(unpack=UnpackLimits(max_archive_bytes=10))
     assert s.sprites.calls == []
-    assert "over 10" in draft
+    assert "could not fetch the head-SHA tarball" in draft
+    assert "exceeded 10 bytes" in draft
 
 
 def test_runner_failure_marks_every_unrun_tool_unknown():

@@ -7,7 +7,7 @@ import pytest
 from atlas_reviewer.fakes import StaticToken
 from atlas_reviewer.github_api import GitHubClient
 from atlas_reviewer.pagination import next_link
-from atlas_reviewer.ports import BoundaryError, NotFoundError
+from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
 
 from .helpers import HEAD, Recorder, fake_token, ok
 
@@ -46,7 +46,7 @@ def test_github_client_only_ever_sends_get():
     gh.list_run_artifacts("o/r", 5)
     assert gh.get_job_logs("o/r", 7, max_bytes=100) == b"log"
     assert gh.download_artifact("o/r", 9, max_bytes=200) == b"zip"
-    gh.get_tarball("o/r", HEAD)
+    gh.get_tarball("o/r", HEAD, 128 * 1024 * 1024)
     gh.get_issue("o/r", 7)
     assert {r[0] for r in t.requests} == {"GET"}
     assert all(r[3] is None for r in t.requests)
@@ -63,6 +63,29 @@ def test_github_client_only_ever_sends_get():
         f"{API}/repos/o/r/actions/artifacts/9/zip",
         200,
     )
+    # The tarball read carries its caller's configured archive cap as the
+    # response's own read bound, not the transport's smaller default.
+    assert (t.requests[8][1], t.requests[8][5]) == (
+        f"{API}/repos/o/r/tarball/{HEAD}",
+        128 * 1024 * 1024,
+    )
+
+
+def test_the_tarball_read_bound_enforces_the_configured_cap():
+    """A tarball over the configured archive cap fails at the fetch with
+    the named cap -- a ResponseTooLargeError from a transport that holds
+    the read bound -- before any later check sees the bytes."""
+
+    class Capped:
+        def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+            assert max_bytes == 4096
+            raise ResponseTooLargeError(
+                f"response from {url} exceeded {max_bytes} bytes"
+            )
+
+    gh = github(Capped())
+    with pytest.raises(ResponseTooLargeError, match="exceeded 4096 bytes"):
+        gh.get_tarball("o/r", HEAD, 4096)
 
 
 @pytest.mark.parametrize(

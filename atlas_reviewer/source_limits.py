@@ -65,10 +65,13 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
 
 
 def _bounded_int(name: str, raw: str, low: int, high: int) -> int:
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ValueError(f"{name} must be an integer, not {raw!r}") from None
+    """Only plain ASCII digits parse: `int()` would also accept
+    underscores ("1_000"), surrounding whitespace and Unicode digit
+    look-alikes -- spellings an operator cannot trust to mean what they
+    read as, so the parse refuses them with the variable named."""
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(f"{name} must be an integer, not {raw!r}")
+    value = int(raw)
     if not low <= value <= high:
         raise ValueError(f"{name} must be an integer from {low} to {high}, not {raw!r}")
     return value

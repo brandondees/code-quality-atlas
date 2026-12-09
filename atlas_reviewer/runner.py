@@ -135,7 +135,6 @@ from atlas_reviewer.ports import (
     context_target,
 )
 from atlas_reviewer.source_archive import (
-    DEFAULT_ARCHIVE_BYTES,
     DEFAULT_UNPACK,
     UnpackLimits,
     measure,
@@ -156,9 +155,10 @@ from atlas_reviewer.toolchain import (
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
-# A review's tarball cap, refused before a runner is created. It is an
-# explicit cap now, not the transport's: the source upload rides one
-# `PUT fs/write` request (issue #1033's digest gate), whose size the
+# A review's source archive is capped by the limits object it travels
+# with (`UnpackLimits.max_archive_bytes`, `source_limits`): the cap is an
+# explicit setting now, not the transport's -- the source upload rides
+# one `PUT fs/write` request (issue #1033's digest gate), whose size the
 # exec request's 10 MiB stdin limit never bounded, and the chunked
 # exec-stdin fallback (`UPLOAD_CHUNK_BYTES` per exec) exists because a
 # live exec truncated single bodies of about 67,000 to 400,000 bytes to
@@ -166,10 +166,17 @@ MEMORY_LIMIT_MB = 1024
 # bodies under that window and far above it arrived whole. The default
 # covers the benchmark repositories' scale -- ragflow's compressed head
 # tarball is about 47 MB, refused under the old 9 MiB cap -- and the
-# operator raises or lowers it with `ATLAS_MAX_ARCHIVE_BYTES`
-# (`source_limits`).
-MAX_TARBALL_BYTES = DEFAULT_ARCHIVE_BYTES
+# operator raises or lowers it with `ATLAS_MAX_ARCHIVE_BYTES`.
 UPLOAD_CHUNK_BYTES = 64_000
+# The floor cost one chunk exec costs the run even when every byte moves:
+# one HTTP exchange's overhead. The measured points are a 3 MiB stdin
+# probe at about 2 s (D27's pilot) and a 3 MiB fs/write at 0.25 s (D28's),
+# so an exchange is never free; half a second per 64 KB chunk is the
+# conservative floor the fallback's feasibility check refuses under. The
+# check keeps an API without the write endpoint from spending its whole
+# deadline on hundreds of doomed exchanges for an archive the fallback
+# cannot finish in time; the write route is what carries those.
+UPLOAD_CHUNK_FLOOR_S = 0.5
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
 UPLOAD_CHUNK_RETRIES = 3
@@ -3395,19 +3402,36 @@ def _upload_chunked(
     last chunk's confirmed total is the final file's size, and -- as on
     the write path -- the bytes the guest holds are verified by a
     `sha256sum` read-back against the digest of the bytes sent, so a
-    count-correct but content-wrong file fails closed too."""
+    count-correct but content-wrong file fails closed too.
+
+    The chunks are streamed off the archive in place -- one 64 KB slice
+    per exec, never a second whole-archive list -- so the controller
+    holds the archive once, whatever the configured cap raises the
+    upload to. An archive whose chunk count cannot fit the run's
+    remaining deadline at the floor per-exec cost is refused before any
+    chunk is sent: hundreds of dead exchanges the deadline would
+    eventually stop anyway is not a transfer, and the refusal names the
+    size, the chunk count and the bound instead."""
     size = len(data)
+    chunk_count = max(1, -(-size // UPLOAD_CHUNK_BYTES))
+    floor_s = chunk_count * UPLOAD_CHUNK_FLOOR_S
+    if floor_s > run.deadline.remaining():
+        raise BoundaryError(
+            f"{purpose}: the exec-stdin fallback would need {chunk_count} "
+            f"chunk execs for this {size}-byte archive, past the floor "
+            f"cost ({UPLOAD_CHUNK_FLOOR_S:g}s per exec) of the "
+            f"{run.deadline.remaining():.0f}s the run has left -- the "
+            "write endpoint is what carries an archive this size, and "
+            "this API has none"
+        )
     expected = hashlib.sha256(data).hexdigest()
-    chunks = [
-        data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
-    ]
-    if not chunks:
-        chunks = [b""]
     mkdir = f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
 
     def carry_and_verify() -> int:
         written = 0
-        for n, chunk in enumerate(chunks):
+        for n in range(chunk_count):
+            start = n * UPLOAD_CHUNK_BYTES
+            chunk = data[start : start + UPLOAD_CHUNK_BYTES]
             written = _carry_chunk(
                 run,
                 chunk,
@@ -3415,7 +3439,7 @@ def _upload_chunked(
                 purpose,
                 written,
                 n,
-                len(chunks),
+                chunk_count,
                 mkdir if n == 0 else "",
             )
         digest = _guest_digest(run, path, purpose)

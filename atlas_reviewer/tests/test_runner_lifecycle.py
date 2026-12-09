@@ -2707,6 +2707,70 @@ def test_the_chunked_fallback_does_not_wait_for_a_stdin_eof():
     assert f"head -c {len(SOURCE_TARBALL)} | {{ cat > " in script
 
 
+def test_the_fallback_refuses_an_archive_its_deadline_cannot_chunk(monkeypatch):
+    """The fallback's feasibility gate: an archive whose chunk count
+    cannot fit the run's remaining deadline at the floor per-exec cost is
+    refused before any chunk is sent, naming the size, the chunk count
+    and the bound -- hundreds of doomed exchanges the deadline would
+    eventually stop anyway is not a transfer."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 4)
+
+    def body(session):
+        session.upload(payload, "/tmp/one-shot", "source upload")
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=1.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.FAILED
+    assert "chunk execs" in report.note
+    assert not [c for c in api.calls if c[0] == "exec" and "cat" in c[2]]
+
+
+def test_the_fallback_admits_an_archive_its_deadline_can_chunk(monkeypatch):
+    """The gate is the deadline's, not a fixed size: the same archive
+    refusal clears once the run has the time the chunk count's floor
+    cost needs."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 4)
+
+    def body(session):
+        session.upload(payload, "/tmp/one-shot", "source upload")
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat" in c[2]]
+    assert len(chunk_execs) == 4
+
+
+def test_the_fallback_streams_its_chunks_off_the_archive():
+    """The chunks are sliced per exec, never materialized as a second
+    whole-archive list: the upload of an archive at the ceiling holds the
+    bytes once. Pinned on the slice arithmetic -- the chunk count is the
+    ceiling of the size over the chunk size, and the last chunk carries
+    the remainder -- which the old list build also satisfied but a
+    whole-archive copy does not need to exist for."""
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 3 + 137)
+
+    def body(session):
+        session.upload(payload, "/tmp/one-shot", "source upload")
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED
+    sizes = [len(c) for c in api.stdin_seen if c]
+    assert sizes == [UPLOAD_CHUNK_BYTES] * 3 + [137]
+
+
 @dataclass
 class TruncatingExec(FakeSprites):
     """The live exec behavior the 2026-11-30 Stage 1 parity run measured:

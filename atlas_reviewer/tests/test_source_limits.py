@@ -55,6 +55,16 @@ def test_a_non_integer_value_is_refused_naming_the_variable():
         source_limits({ARCHIVE_BYTES_ENV: "big"})
 
 
+@pytest.mark.parametrize("raw", ["1_000", " 128 ", "128\n", "１２８", "+128", "0x80"])
+def test_only_plain_ascii_digits_parse(raw):
+    """`int()` would take underscores, whitespace and Unicode digit
+    look-alikes; the parse accepts only plain ASCII digits, so a value
+    that does not read as its number is refused naming the variable
+    instead of being silently reinterpreted."""
+    with pytest.raises(ValueError, match=ARCHIVE_BYTES_ENV):
+        source_limits({ARCHIVE_BYTES_ENV: raw})
+
+
 def test_a_value_outside_the_bounds_is_refused_naming_the_variable():
     for raw in (str(MIN_ARCHIVE_BYTES - 1), str(MAX_ARCHIVE_BYTES_CEILING + 1)):
         with pytest.raises(ValueError, match=ARCHIVE_BYTES_ENV):
