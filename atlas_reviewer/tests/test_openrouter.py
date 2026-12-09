@@ -2680,3 +2680,119 @@ def test_the_pin_boundary_is_the_anthropic_prefix_not_a_substring():
         OpenRouterFake(reply(completion())), KEY, model_id="anthropicx/claude-5"
     )
     assert lookalike_provider._providers == PINNED_PROVIDERS
+
+
+def test_a_step_sized_provider_runs_past_the_review_cap_and_a_review_s_does_not():
+    """The same provider port under two budgets: the probe's step sizing
+    -- the one non-review construction, `per_review=False` -- completes
+    past the per-review cap, while a provider built the way the review
+    builds its own -- the default `CallLimits()` -- still refuses the
+    fourth completion with D25's message, retries included. Fails on
+    revert, where the step-sized limits cannot be constructed at all;
+    it also fails on any "fix" that widened the ceilings for reviews
+    instead of adding the named flag, where the review-shaped provider
+    stops refusing."""
+    from atlas_reviewer.budget import CallLimits
+
+    step = CallLimits(max_calls=6, budget_usd=Decimal("10.00"), per_review=False)
+    step_fake = OpenRouterFake(*[reply(completion()) for _ in range(6)])
+    stepped = OpenRouterProvider(step_fake, KEY, limits=step)
+    stepped.preflight()
+    for _ in range(6):
+        stepped.complete(SMALL)
+    assert len(step_fake.chat_requests()) == 6
+
+    review_fake = OpenRouterFake(*[reply(completion()) for _ in range(4)])
+    review = OpenRouterProvider(review_fake, KEY, limits=CallLimits())
+    review.preflight()
+    for _ in range(3):
+        review.complete(SMALL)
+    with pytest.raises(
+        BudgetRefusedError,
+        match="call cap reached: 3 model calls per review, retries included",
+    ):
+        review.complete(SMALL)
+    assert len(review_fake.chat_requests()) == 3
+
+
+def test_a_step_budgets_retry_allowance_is_not_one_call_s_to_drain():
+    """On a step budget, one completion's attempts are bounded at one
+    planned call plus its retry allowance: a burst of retryable failures
+    on an early call cannot spend a later planned call's slots, which a
+    pooled bound would drain until a later call refused at the cap -- the
+    probe dying mid-step. A review's limits keep the pooled bound:
+    retries draw from the whole call cap as they always have, byte for
+    byte. Fails on revert, where the step's loop bound was the whole
+    pool: the early call keeps retrying past its allowance and recovers
+    on a later reply instead of failing at its own bound."""
+    from atlas_reviewer.budget import CallLimits
+
+    step = CallLimits(
+        max_calls=6, budget_usd=Decimal("10.00"), per_review=False,
+        attempts_per_call=2,
+    )  # fmt: skip
+    fake = OpenRouterFake(
+        reply({}, status=429),
+        reply({}, status=503),
+        reply(completion()),
+        reply(completion()),
+    )
+    stepped = OpenRouterProvider(fake, KEY, limits=step)
+    stepped.preflight()
+    # The early call's repeated retryable errors end at its own bound:
+    # one planned call plus its one retry allowance.
+    with pytest.raises(BoundaryError, match="HTTP 503"):
+        stepped.complete(SMALL)
+    assert len(fake.chat_requests()) == 2
+    # Every later planned call still gets its attempt: the pool was not
+    # drained by the early call's retries.
+    stepped.complete(SMALL)
+    stepped.complete(SMALL)
+    assert len(fake.chat_requests()) == 4
+
+
+def test_the_review_budgets_attempt_bound_is_unchanged():
+    """A review's limits carry no per-call attempt bound: one completion
+    still retries within the whole call cap, the pooled shape D25's
+    review path has always had."""
+    from atlas_reviewer.budget import CallLimits
+
+    assert CallLimits().attempts_per_call is None
+    fake = OpenRouterFake(
+        reply({}, status=429),
+        reply({}, status=503),
+        reply(completion()),
+    )
+    review = OpenRouterProvider(fake, KEY, limits=CallLimits())
+    review.preflight()
+    assert review.complete(SMALL) == "review text"
+    assert len(fake.chat_requests()) == 3
+
+
+def test_install_limits_refuses_to_recap_a_budget_that_already_ran():
+    """`install_limits` replaces a budget only before the provider's
+    first completion: a budget that has already recorded a call, or one
+    that has recorded a refusal, is not replaced -- re-capping a step
+    mid-run is refused fail closed. Fails on revert, where the method
+    does not exist."""
+    from atlas_reviewer.budget import CallLimits
+
+    step = CallLimits(max_calls=6, budget_usd=Decimal("10.00"), per_review=False)
+    ran = OpenRouterProvider(OpenRouterFake(reply(completion())), KEY, limits=step)
+    ran.preflight()
+    ran.complete(SMALL)
+    assert ran.budget.calls
+    with pytest.raises(BoundaryError, match="it is not replaced"):
+        ran.install_limits(step)
+
+    refused = OpenRouterProvider(
+        OpenRouterFake(reply({}, status=429)), KEY, limits=CallLimits(max_calls=1)
+    )
+    refused.preflight()
+    with pytest.raises(BoundaryError, match="HTTP 429"):
+        refused.complete(SMALL)
+    with pytest.raises(BudgetRefusedError, match="call cap reached"):
+        refused.complete(SMALL)
+    assert refused.budget.refusals
+    with pytest.raises(BoundaryError, match="it is not replaced"):
+        refused.install_limits(step)

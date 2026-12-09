@@ -126,7 +126,12 @@ class TokenBoundError(BudgetRefusedError):
         self.observed = observed
 
 
-# D25's hard ceilings: a caller may tighten them, never loosen them.
+# D25's hard ceilings. A review's limits may tighten them, never loosen
+# them: the one construction past them is `CallLimits(per_review=False)`,
+# a non-review step's own limits -- the bench probe's judge and verify
+# steps, whose call cap is sized to the calls that step's inputs need.
+# A review path never passes the flag, and the review-facing loaders
+# clamp against these constants regardless.
 MAX_CALLS_CEILING = 3
 BUDGET_CEILING_USD = Decimal("3.00")
 
@@ -138,6 +143,18 @@ class CallLimits:
     max_output_tokens: int = 24_000
     reasoning_max_tokens: int = 12_000
     budget_usd: Decimal = BUDGET_CEILING_USD
+    per_review: bool = True
+    """False only for a non-review step's own limits (the bench probe's
+    judge and verify steps): D25's per-review ceilings then do not apply,
+    because the step is not a review -- its call cap is sized to the
+    calls its own inputs need, and the probe's dollar ceiling is its
+    spend control. A review's limits never set it."""
+    attempts_per_call: int | None = None
+    """The attempt loop's per-completion bound on a step budget: one
+    planned call plus its retry allowance, so one call's burst of
+    retryable failures cannot spend a later planned call's slots. None on
+    a review's limits: the attempt loop's bound stays the whole call cap,
+    retries drawing from it as they always have."""
 
     def __post_init__(self) -> None:
         if min(self.max_calls, self.max_input_tokens, self.reasoning_max_tokens) < 1:
@@ -146,10 +163,13 @@ class CallLimits:
             raise ValueError("max_output_tokens must exceed the reasoning budget")
         if self.budget_usd <= 0:
             raise ValueError("budget must be positive")
-        if self.max_calls > MAX_CALLS_CEILING:
-            raise ValueError(f"at most {MAX_CALLS_CEILING} model calls per review")
-        if self.budget_usd > BUDGET_CEILING_USD:
-            raise ValueError(f"budget is capped at ${BUDGET_CEILING_USD}")
+        if self.attempts_per_call is not None and self.attempts_per_call < 1:
+            raise ValueError("the per-call attempt bound must be positive")
+        if self.per_review:
+            if self.max_calls > MAX_CALLS_CEILING:
+                raise ValueError(f"at most {MAX_CALLS_CEILING} model calls per review")
+            if self.budget_usd > BUDGET_CEILING_USD:
+                raise ValueError(f"budget is capped at ${BUDGET_CEILING_USD}")
 
 
 def input_token_bound(text: str) -> int:
@@ -429,7 +449,11 @@ class ReviewBudget:
 
     def _refusal(self, worst_case: Decimal, ceiling_usd: Decimal | None) -> str | None:
         if len(self.calls) >= self.limits.max_calls:
-            return f"call cap reached: {self.limits.max_calls} model calls per review, retries included"
+            scope = "review" if self.limits.per_review else "step"
+            return (
+                f"call cap reached: {self.limits.max_calls} model calls per "
+                f"{scope}, retries included"
+            )
         cap = (
             self.limits.budget_usd
             if ceiling_usd is None
@@ -437,8 +461,9 @@ class ReviewBudget:
         )
         projected = self.committed_usd() + worst_case
         if projected > cap:
+            who = "this review" if self.limits.per_review else "this step"
             return (
-                f"cost cap: worst case ${worst_case:.4f} would bring this review to "
+                f"cost cap: worst case ${worst_case:.4f} would bring {who} to "
                 f"${projected:.4f}, over ${cap:.2f}"
             )
         return None

@@ -57,6 +57,7 @@ from atlas_reviewer.bench_fetch import (
 from atlas_reviewer.bench_judge import (
     OpenRouterJudge,
     ScriptedJudge,
+    planned_judge_prompts,
 )
 from atlas_reviewer.bench_judge import (
     vendor_metric as bench_vendor_metric,
@@ -72,7 +73,12 @@ from atlas_reviewer.bench_score import GATE_POLICY
 from atlas_reviewer.bench_score import report as bench_report
 from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
 from atlas_reviewer.bench_score import score_run as bench_score_run
-from atlas_reviewer.bench_verify import verify_rows as bench_verify_rows
+from atlas_reviewer.bench_verify import (
+    planned_verify_prompt,
+)
+from atlas_reviewer.bench_verify import (
+    verify_rows as bench_verify_rows,
+)
 from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
     SourceTrees,
@@ -84,6 +90,8 @@ from atlas_reviewer.budget import (
     CallLimits,
     DailySpend,
     ReviewBudget,
+    input_token_bound,
+    worst_case_usd,
 )
 from atlas_reviewer.cache_stats import CacheSession
 from atlas_reviewer.call_facts import (
@@ -353,6 +361,27 @@ ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 ENV_TOOLCHAIN_ARCHIVE = "ATLAS_TOOLCHAIN_ARCHIVE"
 DEFAULT_STATE_DIR = Path(".atlas-reviewer-state")
 PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
+# The probe's own dollar ceiling on the judge's and the verify step's
+# spend: --probe-ceiling-usd over the env over the decided default. The
+# planned calls' worst case is priced against it before the first one is
+# sent, and it is enforced across the two steps as they run: the judge's
+# own budget caps at it, and the verify step's budget caps at what the
+# ceiling has left after the judge's calls settle -- a ceiling the
+# judge's calls spent past the verify step's plan reports the verify step
+# as not run, the judge's paid results staying in the report. The default
+# is the figure the agentic review itself is bounded at: the plan's
+# dollars are reservation dollars -- each planned call priced at the
+# whole output cap, the way every reservation here is priced -- not a
+# forecast of the actual bill, so the default covers one pull request's
+# judge and verify reservations with room while the actual spend sits far
+# below it.
+ENV_PROBE_CEILING_USD = "ATLAS_PROBE_CEILING_USD"
+DEFAULT_PROBE_CEILING_USD = Decimal("10.00")
+# One retry allowance per planned call: the step budget's call cap is the
+# planned count times one plus this, and each completion's attempts are
+# bounded at one plus this, so one call's burst of retryable failures
+# cannot spend a later planned call's slots.
+RETRY_ALLOWANCE_PER_CALL = 1
 SECRET_ENV = (
     ENV_APP_KEY,
     ENV_SPRITES_TOKEN,
@@ -2024,6 +2053,37 @@ def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal | 
     return value
 
 
+def _probe_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
+    """The probe's dollar ceiling on the judge's and the verify step's
+    spend: ``--probe-ceiling-usd`` over ``ATLAS_PROBE_CEILING_USD`` over
+    the decided default. Unlike the key ceiling, this one is never
+    unset: it is the spend control on the probe's own model calls, so an
+    unusable value is a usage error and an unset one takes the default."""
+    raw = getattr(args, "probe_ceiling_usd", None)
+    if raw == "":
+        raise UsageError(
+            "--probe-ceiling-usd was given an empty value; set a positive "
+            "number of dollars, or omit it to take the default ceiling"
+        )
+    if raw is None:
+        raw = env.get(ENV_PROBE_CEILING_USD)
+    if raw is None or raw == "":
+        return DEFAULT_PROBE_CEILING_USD
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        raise UsageError(
+            "the probe ceiling must be a positive number of dollars "
+            f"(--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}), not {raw!r}"
+        ) from None
+    if not value.is_finite() or value <= 0:
+        raise UsageError(
+            "the probe ceiling must be a positive number of dollars "
+            f"(--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}), not {raw!r}"
+        )
+    return value
+
+
 def review_exit(verdict: Verdict) -> int:
     """`review`'s exit code, enough to gate a pipeline on: 4 when file
     coverage is incomplete (D36), whatever the model proposed; with
@@ -2953,6 +3013,18 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--model", help="pass-through: the review's model")
     _key_ceiling_arg(probe)
     probe.add_argument(
+        "--probe-ceiling-usd",
+        default=None,
+        help=(
+            "the probe's dollar ceiling on the live judge's and the live "
+            f"verify step's spend (env {ENV_PROBE_CEILING_USD}); the "
+            "planned calls' worst case is priced against it before the "
+            "first one is sent, the judge's own budget caps at it, and "
+            "the verify step's budget caps at what it has left after the "
+            "judge's calls settle"
+        ),
+    )
+    probe.add_argument(
         "--provider",
         choices=PROVIDER_CHOICES,
         default=None,
@@ -3515,6 +3587,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # subprocess read the same caps.
     limits = _configured_source_limits(run.env)
     _probe_grounding_inputs(fixture, limits)
+    # The probe ceiling is resolved at the front too: an unusable value
+    # refuses before the preflights, the review or any planned-call
+    # pricing runs.
+    ceiling = _probe_ceiling(args, run.env)
     # The live providers are built and preflighted here as well: a
     # missing key or env refuses before the review spends.
     judge_provider = (
@@ -3560,6 +3636,17 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         recorded = load_run(run_file)
     except EvalFormatError as exc:
         raise UsageError(f"--run-file {run_file}: {exc}") from exc
+    # The probe steps' own budgets are sized here, after the review but
+    # before either step's first call: the judge's workload is the
+    # review's output, so the plan is computable only now, and the
+    # ceiling's plan refusal must fire before the first judge or verify
+    # call spends. The verify step's cap is set later, at what the
+    # ceiling has left after the judge's calls settle.
+    verify_plan: tuple[CallLimits, Decimal, str | None] | None = None
+    if judge_provider is not None or verify_provider is not None:
+        verify_plan = _size_probe_steps(
+            ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded, limits
+        )
     benchmarks = []
     for version in _row_versions(pr_rows):
         version_rows = [row for row in pr_rows if row.version == version]
@@ -3575,19 +3662,68 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
                 vendor=vendor,
             )
         )
+    # The verify step's own budget is capped at what the ceiling has left
+    # after the judge's calls settled, so the two steps' committed spend
+    # cannot pass the ceiling together. A ceiling the judge's calls spent
+    # past the verify step's plan degrades the verify step to not_run
+    # with that named -- the judge's results are already paid for, so
+    # they stay in the report.
+    verification = _probe_verify_section(
+        args,
+        run,
+        pr_rows,
+        fixture,
+        verify_drops,
+        verify_provider,
+        verify_plan,
+        ceiling,
+        judge_provider,
+    )
     payload = {
         "informational": True,
         "gate_policy": GATE_POLICY,
         "pr": args.pr,
         "run_file": str(run_file),
         "benchmarks": benchmarks,
-        "verification": _probe_verification(
-            args, run, pr_rows, fixture, verify_drops, verify_provider
-        ),
+        "verification": verification,
     }
     Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     run.out.write(f"probe report written to {args.report}\n")
     return code
+
+
+def _probe_verify_section(
+    args: argparse.Namespace,
+    run: _Run,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    verify_drops: Mapping[str, str] | None,
+    verify_provider: OpenRouterProvider | None,
+    verify_plan: tuple[CallLimits, Decimal, str | None] | None,
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+) -> Mapping[str, Any]:
+    """The report's verify section: the verify step run under its own
+    budget, or the named reason it did not run.
+
+    The verify step's budget is capped at what the ceiling has left after
+    the judge's calls settled, so the two steps' committed spend cannot
+    pass the ceiling together. A ceiling the judge's calls spent past the
+    verify step's plan degrades the verify step to `not_run` with that
+    named -- the judge's results are already paid for, so they stay in
+    the report -- rather than refusing and losing the paid work."""
+    if verify_provider is None:
+        return _probe_verification(args, run, pr_rows, fixture, verify_drops, None)
+    assert verify_plan is not None, "the sizing pass sized the verify step's budget"
+    verify_limits, verify_planned, nonce = verify_plan
+    not_run_reason = _install_verify_budget(
+        ceiling, judge_provider, verify_provider, verify_limits, verify_planned
+    )
+    if not_run_reason is not None:
+        return {"not_run": not_run_reason, "model": None}
+    return _probe_verification(
+        args, run, pr_rows, fixture, verify_drops, verify_provider, nonce
+    )
 
 
 def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
@@ -3677,7 +3813,12 @@ def _probe_vendor(
     number. The judge model rides in the metric's own section -- the
     metric records it off the judge object -- so this wrapper only
     chooses the judge. ``judge_script`` is the script the probe's front
-    pass already parsed and validated."""
+    pass already parsed and validated. A live judge call that fails --
+    a refused status, a retry burst its own attempt bound ends, or a
+    reservation its budget refuses -- is a boundary, and the section
+    names it as the metric it did not run rather than escaping: the
+    judge's calls are already paid for, and the report keeps the
+    span-graded score it priced alongside."""
     if judge_script is not None:
         judge = ScriptedJudge(judge_script)
         return bench_vendor_metric(version_rows, recorded.findings, judge)
@@ -3685,11 +3826,16 @@ def _probe_vendor(
         assert judge_provider is not None, (
             "the front pass preflighted the judge provider"
         )
-        return bench_vendor_metric(
-            version_rows,
-            recorded.findings,
-            OpenRouterJudge(args.judge_model, judge_provider),
-        )
+        try:
+            return bench_vendor_metric(
+                version_rows,
+                recorded.findings,
+                OpenRouterJudge(args.judge_model, judge_provider),
+            )
+        except BoundaryError as exc:
+            return {
+                "not_run": (f"the judge's model calls failed: {exc}"),
+            }
     return {
         "not_run": "no judge configured: pass --judge-script for the offline "
         "rehearsal, or --allow-live-inference with --judge-model for the "
@@ -3783,6 +3929,7 @@ def _probe_verification(
     fixture: Path,
     verify_drops: Mapping[str, str] | None,
     verify_provider: OpenRouterProvider | None,
+    nonce: str | None = None,
 ) -> Mapping[str, Any]:
     """The verify step over the golden comments, or the named reason it
     did not run: offline without a --verify-script, there is no merge
@@ -3790,7 +3937,13 @@ def _probe_verification(
     section records which verify model ran -- the scripted marker, or
     the live model's id. The grounding inputs and the live providers
     were checked and preflighted at the probe's front; here they are
-    used and read."""
+    used and read.
+
+    A live model call that fails -- a timeout, or a reservation the
+    step's own budget refuses -- is a boundary, and the report names it
+    as the verify step it did not run rather than escaping: the judge's
+    results are already paid for, and the failed attempt's reservation
+    stays as the budget holds it, the ceiling unchanged."""
     if verify_drops is None and not args.allow_live_inference:
         return {
             "not_run": "no verify model: pass --verify-script for the offline "
@@ -3816,8 +3969,15 @@ def _probe_verification(
         sorted({row.path for row in pr_rows}),
         source_limits(run.env),
     )
-    nonce = secrets.token_hex(NONCE_BYTES)
-    report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
+    if nonce is None:
+        nonce = secrets.token_hex(NONCE_BYTES)
+    try:
+        report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
+    except BoundaryError as exc:
+        return {
+            "not_run": f"the verify step's model call failed: {exc}",
+            "model": model_name,
+        }
     return {**report, "model": model_name}
 
 
@@ -3882,7 +4042,10 @@ def _bench_provider(
     and the scripted verify. The key ceiling resolves once here, the
     same ``--key-ceiling-usd``/``ATLAS_KEY_CEILING_USD`` resolution the
     review's own provider takes -- a probe's side calls must not buy
-    more key headroom than the review they serve."""
+    more key headroom than the review they serve. The default limits it
+    carries out of the preflight are the review's own, a fail-safe that
+    caps any call made before its step's own sized budget is installed;
+    the sizing pass installs that budget before the step's first call."""
     key = _require_env(run.env, ENV_OPENROUTER_KEY)
     if openrouter_factory is not None:
         provider = openrouter_factory(key, CallLimits())
@@ -3908,6 +4071,158 @@ def _bench_provider(
     except BoundaryError as exc:
         raise UsageError(f"the probe model's preflight failed: {exc}") from exc
     return provider
+
+
+def _probe_step_limits(planned_calls: int, ceiling: Decimal) -> CallLimits:
+    """One probe step's own call limits, built from the calls its inputs
+    need: the planned count plus one retry allowance per planned call --
+    the retry shape the provider's attempt loop gives a budget, where a
+    retried attempt reserves again -- one retry allowance per planned
+    call -- never below the one call the machinery requires, and never a
+    fixed larger figure. Each completion's attempts are bounded at one
+    planned call plus the allowance, so one call's burst of retryable
+    failures cannot spend a later planned call's slots. These are not a
+    review's limits: D25's per-review ceilings do not govern them. The
+    probe ceiling governs their dollars: the judge's budget caps at it,
+    and the verify step's budget caps at what the ceiling has left after
+    the judge's calls settle."""
+    return CallLimits(
+        max_calls=max(1, planned_calls * (1 + RETRY_ALLOWANCE_PER_CALL)),
+        attempts_per_call=1 + RETRY_ALLOWANCE_PER_CALL,
+        budget_usd=ceiling,
+        per_review=False,
+    )
+
+
+def _size_probe_steps(
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    verify_provider: OpenRouterProvider | None,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    recorded: ParityRun,
+    limits: UnpackLimits,
+) -> tuple[CallLimits, Decimal, str | None]:
+    """The probe steps' own budgets, sized before either step's first
+    call: the judge's is installed here, the verify step's is returned
+    for the cap it takes once the judge's calls have settled, with the
+    nonce the verify call will run under.
+
+    The judge and the verify step are not reviews: D25's per-review cap
+    governs the review, and each step gets its own limits, sized to the
+    calls its own inputs need -- the judge one call per generated
+    comment each dataset version with rows for the PR grades, the verify
+    step its one merge call when a golden survives the quote check. The
+    planned calls' worst case is priced from the prompts themselves and
+    the catalog the front preflight already read; a plan over the probe
+    ceiling is refused here, before any paid call, naming the setting.
+    The ceiling is then enforced across the two steps as they run
+    (`_install_verify_budget`): the judge's budget caps at the ceiling,
+    and the verify step's cap is the ceiling minus what the judge's
+    calls committed, so the reservations the two steps make cannot pass
+    the ceiling together."""
+    judge_prompts: list[str] = []
+    if judge_provider is not None:
+        for version in _row_versions(pr_rows):
+            version_rows = [row for row in pr_rows if row.version == version]
+            judge_prompts.extend(planned_judge_prompts(version_rows, recorded.findings))
+    nonce: str | None = None
+    verify_prompts: list[str] = []
+    if verify_provider is not None:
+        event = load_event(fixture / "event.json")
+        diff = (fixture / "pull.diff").read_text(encoding="utf-8")
+        sources = read_sources(
+            (fixture / "source.tar.gz").read_bytes(),
+            diff,
+            sorted({row.path for row in pr_rows}),
+            limits,
+        )
+        # The plan is priced with the run's own nonce, which the verify
+        # call below will use too: the fence hides nonce occurrences from
+        # the block content, so a placeholder nonce could measure a
+        # prompt shorter than the one the call sends whenever a golden
+        # note happens to contain it.
+        nonce = secrets.token_hex(NONCE_BYTES)
+        prompt = planned_verify_prompt(pr_rows, event, sources, diff, nonce)
+        if prompt is not None:
+            verify_prompts.append(prompt)
+    judge_limits = _probe_step_limits(len(judge_prompts), ceiling)
+    verify_limits = _probe_step_limits(len(verify_prompts), ceiling)
+    judge_planned = Decimal(0)
+    if judge_provider is not None and judge_prompts:
+        terms, _selected = judge_provider.load_terms()
+        judge_planned = sum(
+            (
+                worst_case_usd(input_token_bound(prompt), terms, judge_limits)
+                for prompt in judge_prompts
+            ),
+            Decimal(0),
+        )
+    verify_planned = Decimal(0)
+    if verify_provider is not None and verify_prompts:
+        terms, _selected = verify_provider.load_terms()
+        verify_planned = sum(
+            (
+                worst_case_usd(input_token_bound(prompt), terms, verify_limits)
+                for prompt in verify_prompts
+            ),
+            Decimal(0),
+        )
+    if judge_planned + verify_planned > ceiling:
+        raise UsageError(
+            f"the probe's planned judge and verify calls would reserve up to "
+            f"${judge_planned + verify_planned:.4f}, over the ${ceiling} probe "
+            f"ceiling set by --probe-ceiling-usd or {ENV_PROBE_CEILING_USD}; "
+            "raise the ceiling to run this probe"
+        )
+    if judge_provider is not None:
+        judge_provider.install_limits(judge_limits)
+    return verify_limits, verify_planned, nonce
+
+
+def _install_verify_budget(
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    verify_provider: OpenRouterProvider,
+    verify_limits: CallLimits,
+    verify_planned: Decimal,
+) -> str | None:
+    """The verify step's own budget, capped at what the ceiling has left
+    after the judge's calls settled.
+
+    The judge runs first, so its settled spend is final when the verify
+    step's cap is set: the ceiling minus what the judge committed is the
+    cap the verify step's reservations are refused past, and the
+    reservations the two steps make cannot pass the probe ceiling
+    together -- retries included, a reservation the plan did not price
+    eating room the verify step no longer has. A settled actual above
+    its reservation is the one way past it: the budget records that cost
+    rather than clamping it, so committed spend can pass the ceiling by
+    exactly that much.
+
+    Returns the verify step's `not_run` reason when the ceiling cannot
+    cover it -- the judge's calls, paid and settled, having eaten the
+    room -- and None when the budget was installed and the verify step
+    runs. The probe degrades rather than refusing: the judge's results
+    are already paid for, so the report still carries its benchmarks and
+    names the verify step it did not run, the way an unconfigured verify
+    step is named, rather than losing the paid work to a refusal."""
+    spent = (
+        judge_provider.budget.committed_usd()
+        if judge_provider is not None
+        else Decimal(0)
+    )
+    remaining = ceiling - spent
+    if remaining <= 0 or verify_planned > remaining:
+        return (
+            f"the probe ceiling cannot cover the verify step: the judge's calls "
+            f"committed ${spent:.4f} of the ${ceiling} ceiling set by "
+            f"--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}, and the verify "
+            f"step's planned calls would reserve up to ${verify_planned:.4f}; "
+            "raise the ceiling to verify on this probe"
+        )
+    verify_provider.install_limits(replace(verify_limits, budget_usd=remaining))
+    return None
 
 
 def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:

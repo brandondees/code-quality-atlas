@@ -229,6 +229,68 @@ def strip_thinking_tags(note: str) -> str:
     return cleaned.strip()
 
 
+def _reference_groups(
+    rows: Sequence[BenchRow],
+) -> dict[str, list[tuple[int, str, str]]]:
+    """The reference side of the vendor metric: each row's cleaned note,
+    grouped by normalized path, in row order -- the list the judge is
+    shown for a generated comment in that file, and the grouped
+    denominator recall reads."""
+    references: dict[str, list[tuple[int, str, str]]] = {}
+    for index, row in enumerate(rows):
+        note = strip_thinking_tags(row.note)
+        if not note or not row.path:
+            continue
+        lines = _lines_field(row.line_start, row.line_end)
+        references.setdefault(normalize_path(row.path), []).append((index, note, lines))
+    return references
+
+
+def _generated_entries(
+    generated: Sequence[CitedFinding],
+) -> list[tuple[str, str, str, CitedFinding]]:
+    """The generated side of the vendor metric: each finding's cleaned
+    note with its normalized path and span, in generation order -- the
+    comments the judge is asked about, one call each that has a file
+    with reference comments."""
+    entries: list[tuple[str, str, str, CitedFinding]] = []
+    for finding in generated:
+        note = strip_thinking_tags(finding.quote)
+        if not note or not finding.path:
+            continue
+        lines = _lines_field(finding.line, finding.end_line)
+        entries.append((normalize_path(finding.path), note, lines, finding))
+    return entries
+
+
+def planned_judge_prompts(
+    rows: Sequence[BenchRow],
+    generated: Sequence[CitedFinding],
+) -> list[str]:
+    """The judge prompts the vendor metric will send for these inputs,
+    computed before any call: one per generated comment whose file
+    carries reference comments, the same entries `vendor_metric` judges,
+    built by the same prompt builder the live judge sends them with. The
+    bench probe sizes the judge's own call budget from these before the
+    first one is sent."""
+    references = _reference_groups(rows)
+    prompts: list[str] = []
+    for path, note, lines, _finding in _generated_entries(generated):
+        same_file = references.get(path, [])
+        if not same_file:
+            continue
+        prompts.append(
+            vendor_prompt(
+                path,
+                note,
+                lines,
+                [ref_note for _, ref_note, _ in same_file],
+                [ref_lines for _, _, ref_lines in same_file],
+            )
+        )
+    return prompts
+
+
 def vendor_metric(
     rows: Sequence[BenchRow],
     generated: Sequence[CitedFinding],
@@ -256,7 +318,7 @@ def vendor_metric(
     whatever its path -- including the comments that match nothing,
     exactly as the vendor's metrics doc defines it; the reference side
     counts the comments with non-empty cleaned text grouped by path,
-    which is what the judge can match -- deliberately narrower than the
+    which is what the judge can match -- deliberately narrower than a
     generated side's raw count, because a reference the judge cannot
     match is excluded from the matching and from its denominator alike,
     keeping recall reachable; recorded here so the difference from a
@@ -264,20 +326,8 @@ def vendor_metric(
     oversight. A rate with no denominator is
     0.0, not a None: the vendor reports zero, and a None would read as
     an absence in a JSON report."""
-    references: dict[str, list[tuple[int, str, str]]] = {}
-    for index, row in enumerate(rows):
-        note = strip_thinking_tags(row.note)
-        if not note or not row.path:
-            continue
-        lines = _lines_field(row.line_start, row.line_end)
-        references.setdefault(normalize_path(row.path), []).append((index, note, lines))
-    generated_entries: list[tuple[str, str, str, CitedFinding]] = []
-    for finding in generated:
-        note = strip_thinking_tags(finding.quote)
-        if not note or not finding.path:
-            continue
-        lines = _lines_field(finding.line, finding.end_line)
-        generated_entries.append((normalize_path(finding.path), note, lines, finding))
+    references = _reference_groups(rows)
+    generated_entries = _generated_entries(generated)
 
     covered: set[int] = set()
     matched_generated = 0
