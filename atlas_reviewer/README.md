@@ -257,7 +257,8 @@ cannot together hold the handler past GitHub's response window.
 Only these three keys are read at admission. The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
 are read from the same default branch, at post time. The file's
-review-side settings (`review_ceiling_usd:`, `review_lens_include:`,
+review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
+`review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the
 merge-base
@@ -2033,8 +2034,8 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
 | `ATLAS_MAX_TURNS` | agentic lens entry | Turns of one lens attempt (default 50). A turn that brings a new page of a file's diff past the file's first is not counted, nor its call against `ATLAS_MAX_CALLS` (D1091) |
 | `ATLAS_LENS_WALL_S` | agentic lens entry | Seconds for one lens attempt (default 1200) |
-| `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68), and for a diff over 1 MiB multiplies the resulting wall by the diff's size in MiB, up to `ATLAS_REVIEW_WALL_MAX_S` (D1163); a set value wins |
-| `ATLAS_REVIEW_WALL_MAX_S` | `agentic-review` | The longest wall a diff's size may raise the derived review wall to (D1163; default 10800). It is counted from the command's start, so the time the fetches and the picker took comes off it. It bounds the size's raise only: the wall the lens count alone derives is never lowered by it. The webhook service refuses to start when this is set less than 90 seconds below its own deadline, so a review stopped at the wall has time to write its draft before the deadline ends it. When it is unset and the service's deadline leaves less than 90 seconds above 10800, the service hands the review its deadline less 90 seconds as this cap |
+| `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68), and for a diff over 1 MiB multiplies the resulting wall by the diff's size in MiB, up to `ATLAS_REVIEW_WALL_MAX_S` (D1163); a set value wins, and the reviewed repo's `review_wall_seconds:` line replaces either (D1168) |
+| `ATLAS_REVIEW_WALL_MAX_S` | `agentic-review` | The longest wall a diff's size may raise the derived review wall to (D1163; default 10800). It is counted from the command's start, so the time the fetches and the picker took comes off it. It bounds the size's raise and a repo's `review_wall_seconds:` raise (D1168): the wall the lens count alone derives is never lowered by it. The webhook service refuses to start when this is set less than 90 seconds below its own deadline, so a review stopped at the wall has time to write its draft before the deadline ends it. When it is unset and the service's deadline leaves less than 90 seconds above 10800, the service hands the review its deadline less 90 seconds as this cap |
 | `ATLAS_PER_LENS_CALLS` | `agentic-review` | Per-lens model-call budget the review-wide call cap derives from (D68; default 50) |
 | `ATLAS_PER_LENS_USD` | `agentic-review` | Per-lens dollar budget the review-wide reservation derives from (D68; default 5) |
 | `ATLAS_REVIEW_CEILING_USD` | `agentic-review` | The absolute per-review dollar ceiling the derived reservation clamps to (D68; default 10). The reviewed repo's merge-base `REVIEW.md` may override it with a `review_ceiling_usd:` line. Unset, with no repo line, the default is multiplied by the diff's size in MiB for a diff over 1 MiB, up to `ATLAS_REPO_CEILING_MAX_USD` (D1163); a set value or a repo line is never scaled |
@@ -3172,7 +3173,14 @@ D41 records the 2026-11-12 probe that did.
   line, read from the merge-base tree the review already fetches — the
   tree the PR branched from, not the base-ref tip — so a PR cannot move
   its own ceiling, and a ceiling changed on the base tip takes effect
-  for pull requests branched after it. The clamp has one edge the
+  for pull requests branched after it. D1168: the same file may set the
+  review's wall time with a `review_wall_seconds:` line, a whole number
+  of seconds read from the same tree. It replaces the derived wall and
+  an operator's `ATLAS_REVIEW_WALL_S`, is not scaled by the diff's size,
+  and is held between the lens wall and the higher of
+  `ATLAS_REVIEW_WALL_MAX_S` and the wall the review would have had
+  without it; the draft names a value that was moved or a line that
+  could not be used. The clamp has one edge the
   backpressure closes (round-1 review of #717, M-1): a pool of
   concurrent first turns projects several worst-case reservations at
   once, so a clamped reservation can be smaller than one wave's

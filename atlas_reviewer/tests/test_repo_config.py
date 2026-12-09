@@ -835,3 +835,56 @@ def test_repeated_patterns_deduplicate_in_file_order():
         _tarball({"REVIEW.md": b"review_path_include: src/**, src/**, docs/\n"})
     )
     assert read.ranks == PathRanks(include=("src/**", "docs/"))
+
+
+# ------------------------------------------------------------- wall (D1168)
+
+
+def test_the_reviewed_repos_review_md_sets_the_wall():
+    tarball = _tarball({"REVIEW.md": b"review_wall_seconds: 5400  # big diffs\n"})
+    read = read_repo_config(tarball).wall
+    assert (read.value, read.note) == (5400.0, "")
+    assert (
+        read_repo_config(
+            _tarball({"REVIEW.md": b"review_wall_seconds:900\n"})
+        ).wall.value
+        == 900.0
+    )
+
+
+def test_no_wall_line_leaves_the_derived_wall_standing():
+    for files in (
+        {},
+        {"REVIEW.md": b"no setting here\n"},
+        {"README.md": b"review_wall_seconds: 9\n"},
+    ):
+        read = read_repo_config(_tarball(files)).wall
+        assert (read.value, read.note) == (None, "")
+
+
+def test_an_unusable_wall_line_is_ignored_and_named_without_its_value():
+    for raw in (
+        b"review_wall_seconds: soon\n",
+        b"review_wall_seconds: 0\n",
+        b"review_wall_seconds: -5\n",
+        b"review_wall_seconds: 1.5\n",
+        b"review_wall_seconds: 1e9\n",
+        b"review_wall_seconds: 1234567\n",
+        b"review_wall_seconds:\n",
+        b"review_wall_seconds: 900\nreview_wall_seconds: 1800\n",
+    ):
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).wall
+        assert read.value is None, raw
+        assert "review_wall_seconds:" in read.note
+        assert "derived review wall stands" in read.note
+        for echoed in ("soon", "1234567", "1e9", "1800"):
+            assert echoed not in read.note
+
+
+def test_the_wall_key_is_not_named_unsupported_and_an_over_bound_file_names_it():
+    config = read_repo_config(_tarball({"REVIEW.md": b"review_wall_seconds: 900\n"}))
+    assert config.unsupported_notes == ()
+    big = b"review_wall_seconds: 900\n" + b"x" * (MAX_CHECKED_BYTES + 1)
+    over = read_repo_config(_tarball({"REVIEW.md": big})).wall
+    assert over.value is None
+    assert "review_wall_seconds:" in over.note

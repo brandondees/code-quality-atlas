@@ -679,6 +679,12 @@ class Derivation:
     reservation_derived: bool
     clamped: bool
     ceiling_note: str = ""
+    repo_wall: bool = False
+    """D1168: the review wall is the reviewed repo's own
+    (`review_wall_seconds:`), not the derived one."""
+    wall_note: str = ""
+    """Controller text naming a repo wall that was moved to fit the
+    operator's bounds, or a wall line that could not be used."""
     diff_bytes: int = 0
     size_factor: Decimal = Decimal(1)
     """D1163: the diff's size past the base size the per-lens budgets

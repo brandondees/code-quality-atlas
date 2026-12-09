@@ -3357,6 +3357,26 @@ def test_a_dry_run_clamps_a_repo_ceiling_to_the_operator_max(tmp_path):
     assert "$50.00" in out
 
 
+def test_a_dry_run_clamps_a_repo_wall_to_the_operators_longest_wall(tmp_path):
+    """D1168 end to end: a merge-base `review_wall_seconds:` above the
+    operator's longest wall runs under the longest wall, and the draft
+    names the clamp beside the ceiling's note."""
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_wall_seconds: 999999\n",
+        encoding="utf-8",
+    )
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+    )
+    assert code == cli.EXIT_OK, err
+    assert "review wall of 999999 s was clamped" in out
+    assert "ATLAS_REVIEW_WALL_MAX_S" in out
+
+
 def test_an_agentic_review_refuses_an_unusable_operator_max(tmp_path):
     """The operator's own setting is validated where the limits are: an
     unusable `ATLAS_REPO_CEILING_MAX_USD` is a clean usage error before

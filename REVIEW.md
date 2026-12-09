@@ -252,6 +252,14 @@ line, or carry none and take the deployment's default; the value in
 code-quality-atlas's own copy of this file is that repo's own setting, not
 a recommended default for copies.
 
+The review's wall time has the same kind of line: `review_wall_seconds:`
+followed by a whole number of seconds sets how long one review may run,
+in place of the wall the service derives from the lens count and the
+diff's size. It is read from the same merge base. The service holds the
+value between one lens's wall and the operator's longest wall
+(`ATLAS_REVIEW_WALL_MAX_S`), and the review's draft says so when it moved
+the value.
+
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
 
 ## When the reviewer service runs (the service's admission settings)

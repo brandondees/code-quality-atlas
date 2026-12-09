@@ -241,7 +241,7 @@ from atlas_reviewer.reassess import (
     reassess_turn,
 )
 from atlas_reviewer.redact import Redactor
-from atlas_reviewer.repo_config import review_md_ceiling
+from atlas_reviewer.repo_config import read_repo_config
 from atlas_reviewer.review_wide import clamp_repo_ceiling, derive_review_wide
 from atlas_reviewer.rounds import (
     PRIOR_ROUND_CHARS,
@@ -999,6 +999,15 @@ def review_lens(
     return _traced_review(event, trace, redactor, one)
 
 
+def _limits_note(derivation: Derivation) -> str:
+    """The draft's controller text about the review's limits: the
+    ceiling's note (D68) and the repo wall's (D1168), which names a wall
+    the operator's bounds moved."""
+    return " ".join(
+        note for note in (derivation.ceiling_note, derivation.wall_note) if note
+    )
+
+
 def review_lenses(
     event: PrEvent,
     lenses: Sequence[str],
@@ -1149,7 +1158,8 @@ def review_lenses(
     # merge-base tarball the run accepted is not re-refused at a default
     # here, which would silently stand the default ceiling up for
     # exactly the big repositories the raise exists for.
-    read = review_md_ceiling(trees.base, unpack=unpack)
+    config = read_repo_config(trees.base, unpack)
+    read = config.ceiling
     effective, clamp_note = clamp_repo_ceiling(read.value, operator_ceiling_max)
 
     def derive() -> tuple[Limits, Derivation]:
@@ -1159,9 +1169,11 @@ def review_lenses(
             picker_spend[0],
             picker_spend[1],
             repo_ceiling=effective,
-            repo_ceiling_note=(
-                f"{read.note} {clamp_note}".strip() if clamp_note else read.note
+            repo_ceiling_note=" ".join(
+                note for note in (read.note, clamp_note, config.wall.note) if note
             ),
+            # D1168: the repo's own wall, from the same merge-base read.
+            repo_wall_s=config.wall.value,
             # D1163: a diff past the base size scales the derived limits,
             # up to the operator's max per review and longest wall. A
             # callable cap is read at each derivation: it is what is left
@@ -1194,7 +1206,7 @@ def review_lenses(
         error = synthesize(
             stopped,
             spend=spend,
-            ceiling_note=derivation.ceiling_note,
+            ceiling_note=_limits_note(derivation),
             endpoint_class=endpoint_class(model),
             funding_source=funding,
         )
@@ -1794,7 +1806,7 @@ def _review_lenses(
         flagged,
         context_omissions=omissions,
         other_pull_requests=other_pull_requests,
-        ceiling_note=derivation.ceiling_note,
+        ceiling_note=_limits_note(derivation),
         rerank_note=_rerank_note(files, path_ranks, redactor),
         grounding=grounding,
         endpoint_class=endpoint_class(model),

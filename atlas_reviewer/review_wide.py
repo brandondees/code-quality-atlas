@@ -190,6 +190,38 @@ SIZE_BASE_BYTES = 1024 * 1024
 ENV_REVIEW_WALL_MAX_S = "ATLAS_REVIEW_WALL_MAX_S"
 DEFAULT_REVIEW_WALL_MAX_S = 10800.0
 
+_WALL_RAISED_NOTE = (
+    "the reviewed repo's merge-base REVIEW.md review wall of {repo} s is "
+    "below one lens's wall and was raised to {to} s"
+)
+_WALL_CLAMP_NOTE = (
+    "the reviewed repo's merge-base REVIEW.md review wall of {repo} s was "
+    "clamped to {to} s, the longest this review may run "
+    f"({ENV_REVIEW_WALL_MAX_S})"
+)
+
+
+def clamp_repo_wall(
+    repo_wall_s: float, lens_wall_s: float, longest_s: float
+) -> tuple[float, str]:
+    """The reviewed repo's wall, held inside what the operator allows
+    (D1168). Below `lens_wall_s` it is raised to it: the review wall must
+    cover one lens attempt (D40's cross-limit rule), and a repo that
+    wants a shorter review still gets the shortest one that can run.
+    Above `longest_s` it is clamped to it. Returns the wall and the note
+    naming the move, empty when the value stood. The figures the note
+    names are the repo's parsed number and the operator's settings, so
+    it is controller text."""
+    if repo_wall_s < lens_wall_s:
+        return lens_wall_s, _WALL_RAISED_NOTE.format(
+            repo=f"{repo_wall_s:.0f}", to=f"{lens_wall_s:.0f}"
+        )
+    if repo_wall_s > longest_s:
+        return longest_s, _WALL_CLAMP_NOTE.format(
+            repo=f"{repo_wall_s:.0f}", to=f"{longest_s:.0f}"
+        )
+    return repo_wall_s, ""
+
 
 def operator_review_wall_max(env: Mapping[str, str]) -> float:
     """The operator's longest size-scaled review wall,
@@ -236,6 +268,7 @@ def derive_review_wide(
     diff_bytes: int = 0,
     ceiling_max: Decimal | None = None,
     wall_max_s: float | None = None,
+    repo_wall_s: float | None = None,
 ) -> tuple[Limits, Derivation]:
     """The review-wide limits a multi-lens review runs on (D68), derived
     from `limits`' per-lens values and `planned_lenses`, with the picker's
@@ -264,7 +297,16 @@ def derive_review_wide(
     count-derived wall times the factor, capped at `wall_max_s`; the cap bounds only that
     raise, so the wall is never below what the lens count alone derives.
     An explicit review-wide value still wins for its limit, and size
-    never lowers anything."""
+    never lowers anything.
+
+    D1168: `repo_wall_s` is the reviewed repo's own wall
+    (`review_wall_seconds:`). It replaces the wall this function would
+    otherwise return, the operator's explicit one included, the way the
+    repo's ceiling replaces the configured ceiling, and it is not scaled
+    by the diff's size. It is held between the lens wall, so one lens
+    attempt always fits, and the higher of `wall_max_s` and the wall the
+    review would have had without it; `Derivation.wall_note` names a
+    value that was moved."""
     resolved = limits.resolve(cross_limits=False)
     if (
         isinstance(planned_lenses, bool)
@@ -307,6 +349,17 @@ def derive_review_wide(
         cap_s = DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s
         by_size = min(by_count * float(factor), cap_s)
         review_wall_s = max(by_count, by_size)
+    wall_note = ""
+    if repo_wall_s is not None:
+        unscaled = by_count if wall_derived else resolved.review_wall_s
+        review_wall_s, wall_note = clamp_repo_wall(
+            repo_wall_s,
+            resolved.lens_wall_s,
+            max(
+                unscaled,
+                DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s,
+            ),
+        )
     derived = replace(
         resolved,
         max_calls=max_calls,
@@ -337,5 +390,7 @@ def derive_review_wide(
         diff_bytes=diff_bytes,
         size_factor=factor,
         ceiling_scaled=ceiling_scaled,
+        repo_wall=repo_wall_s is not None,
+        wall_note=wall_note,
     )
     return derived, record
