@@ -21,6 +21,12 @@ mutant M7), so the split (PR runs cancel; push/schedule never cancel in
 progress) can't silently flip either way: a bare `true` would let a push
 kill an in-progress audit, a bare `false` would stop superseding PR runs,
 and any inverted or OR'd variant fails the exact match.
+
+Issue #872: the group also carries `github.event.schedule`, the cron string
+of the schedule that fired (empty for other events). The workflow has two
+schedules, a weekly and a daily one, 30 minutes apart on Mondays; without
+the cron string both share one group, and a daily run arriving while the
+weekly run is pending replaces it.
 """
 
 from pathlib import Path
@@ -60,6 +66,19 @@ def test_concurrency_group_carries_the_event_name():
     assert "github.ref" in group, (
         f"concurrency.group ({group!r}) no longer includes github.ref -- "
         "different refs would collide in one group."
+    )
+
+
+def test_concurrency_group_separates_the_two_schedules():
+    """Reverting the group to `<workflow>-<event_name>-<ref>` fails here:
+    both crons then resolve to one group name."""
+    group = _concurrency()["group"]
+    assert isinstance(group, str) and "github.event.schedule" in group, (
+        f"concurrency.group ({group!r}) no longer includes "
+        "github.event.schedule -- the weekly and the daily schedule would "
+        "share one group again, and a daily run arriving while the weekly "
+        "run is pending would replace it, losing that week's pip-audit "
+        "(#379, issue #872)."
     )
 
 

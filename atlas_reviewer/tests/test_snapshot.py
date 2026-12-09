@@ -379,10 +379,13 @@ def test_write_snapshot_writes_the_documented_fixture_shape(tmp_path):
     """The files the loader reads, each in the loader's own shape: the
     event, the anchor-headed pull, the diff, the filtered listings, the
     CI records, the setup files, the trees, the bundle, and the
-    manifest."""
+    manifest. The spec's body override leads with a provenance comment,
+    so the written `pull.json` also pins that `write_snapshot` strips
+    it: writing `spec.body` as given would put the comment, and the
+    finding id it names, in the file."""
     spec = SnapshotSpec(
         "o/r", 7, "a" * 40, "b" * 40, "branch", "2026-01-01T00:00:00Z",
-        body="anchor body",
+        body="<!-- provenance: names 661-m1 -->\nanchor body",
     )  # fmt: skip
     report = _write(tmp_path / "fx", spec)
     names = report.files
@@ -400,6 +403,7 @@ def test_write_snapshot_writes_the_documented_fixture_shape(tmp_path):
     assert pull["head"]["sha"] == spec.head_sha
     assert pull["head"]["ref"] == "branch"
     assert pull["body"] == "anchor body"
+    assert "661-m1" not in (tmp_path / "fx" / "pull.json").read_text()
     assert pull["changed_files"] == 1
     assert json.loads((tmp_path / "fx" / "event.json").read_text()) == {
         "repo": "o/r",

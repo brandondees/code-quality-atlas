@@ -613,6 +613,38 @@ def test_the_fit_walkup_checks_are_logarithmic(monkeypatch):
     assert len(calls) <= 40, len(calls)
 
 
+def test_the_fit_walkup_refines_the_bracket_the_gallop_overshot(monkeypatch):
+    """When a gallop check fails after the step has grown, the largest
+    fitting cap lies inside the bracket between the gallop's last
+    fitting candidate and the failing one, and the binary search takes
+    it. The boundary here is a patched fits predicate (every cap up to
+    776 tokens above the first candidate checked fits, nothing above it
+    does), not a real rate table: no fixture in this file puts a real
+    whole-payload boundary that far above the linear solve and below
+    the resolved cap. With the refinement block disabled the fitter
+    returns the gallop's last fitting candidate, below the boundary,
+    and the equality fails."""
+    lens, _fake = model(
+        reply(completion("ok")),
+        zdr=reply(zdr_payload(pricing={"internal_reasoning": "0.00005"})),
+    )
+    checks: list[tuple[int, bool]] = []
+
+    def fits_up_to_a_boundary(request, cap, terms, selected, budget_usd):
+        first = checks[0][0] if checks else cap
+        checks.append((cap, cap <= first + 776))
+        return cap <= first + 776
+
+    monkeypatch.setattr(lens, "_fits_within", fits_up_to_a_boundary)
+    cap = lens.output_tokens_within(request(), Decimal("0.05"))
+    boundary = checks[0][0] + 776
+    assert boundary < FULL, (boundary, FULL)
+    assert cap == boundary, (cap, boundary)
+    first_failing = next(i for i, (_cap, fit) in enumerate(checks) if not fit)
+    gallop_last_fit = max(checked for checked, _fit in checks[:first_failing])
+    assert gallop_last_fit < cap, (gallop_last_fit, cap)
+
+
 def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
     monkeypatch,
 ):
@@ -623,9 +655,13 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
     the cap shrinks (the uncapped payload the linear solve prices is the
     largest), so the true boundary sits thousands of tokens above the
     linear solve's cap. A linear climb would make thousands of
-    whole-payload checks; the gallop-and-refine must stay within the
-    same logarithmic bound while returning a cap at the true boundary
-    (safety, and one more token over it)."""
+    whole-payload checks; the gallop must stay within the same
+    logarithmic bound while climbing to the resolved cap, which every
+    climbed candidate in this fixture fits. So this pins the gallop's
+    check count up to the resolved cap, not a boundary below it: the
+    refinement never runs here, and
+    `test_the_fit_walkup_refines_the_bracket_the_gallop_overshot` pins
+    it."""
     import atlas_reviewer.tool_model as tool_model_module
 
     lens, _fake = model(
@@ -638,9 +674,10 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
     # uncapped request carries ~2.5 MB the near-cap candidates drop, so
     # the linear solve's fixed input cost is enormous and its cap lands
     # thousands of tokens below where the whole-payload arithmetic stops
-    # fitting -- and each climbed token's payload shrinks faster (10
-    # input tokens' worth) than the output token costs, so the fitted
-    # candidates keep fitting all the way to the resolved cap.
+    # fitting -- and each climbed token's payload shrinks faster (40
+    # input tokens' worth: `input_token_bound` counts one token per
+    # UTF-8 byte) than the output token costs, so the fitted candidates
+    # keep fitting all the way to the resolved cap.
 
     def shrinking_payload(provider, request, terms, limits, selected, reasoning):
         payload = original_payload(

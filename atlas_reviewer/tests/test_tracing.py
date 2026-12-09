@@ -15,6 +15,7 @@ from atlas_reviewer.call_facts import (
     note_call,
     note_nudge,
     note_page_mask,
+    reset_events,
     take_call,
 )
 from atlas_reviewer.fakes import ScriptedLensModel
@@ -427,6 +428,33 @@ def test_a_completion_without_a_nudge_records_no_nudge_attribute():
     )
     assert "atlas.nudge" not in attrs
     assert "atlas.input_bound" not in attrs
+
+
+def test_reset_events_clears_call_facts_no_span_consumed():
+    """Issue #872: a call's facts that no span took must not finish the
+    next span. Facts are noted and left unconsumed, `reset_events` runs,
+    and the next traced completion -- a final reply from a model that
+    notes no facts of its own -- reports the `stop` a facts-less final
+    reply gets, with no token count. Without `_FACTS.set(None)` in
+    `reset_events` that span reads the stale facts: their `length`
+    finish reason, their model name and their prompt-token count."""
+    note_call(CallFacts("stale/model", 11, 4, None, "length", None))
+    reset_events()
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            trace.wrap_model(_Model(FinalReply("done", Decimal("0.01")))).turn(
+                TurnRequest("system", (), ())
+            )
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert attrs["llm.finish_reason"] == "stop"
+    assert attrs["llm.model_name"] == "scripted"
+    assert "llm.token_count.prompt" not in attrs
+    assert take_call() is None
 
 
 def test_a_length_stop_is_named_on_the_model_span():
