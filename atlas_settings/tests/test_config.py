@@ -404,3 +404,45 @@ def _public_phrases(module: object) -> list[tuple[str, str]]:
         and isinstance(value, str)
         and name != "DELETE_CONFIRM_WORD"
     ]
+
+
+def test_the_review_limits_parse_as_the_store_takes_them() -> None:
+    from atlas_settings.config import parse_review_limits
+
+    assert parse_review_limits("", "") == (None, None)
+    assert parse_review_limits(" 15.00 ", " 5400 ") == (Decimal("15.00"), 5400)
+    assert parse_review_limits("15", "") == (Decimal(15), None)
+    assert parse_review_limits("", "999999") == (None, 999999)
+    assert parse_review_limits("10000", "1") == (MAX_CAP_USD, 1)
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "wall"),
+    [
+        ("0", ""),
+        ("10000.01", ""),
+        ("1.234", ""),
+        ("-5", ""),
+        ("1e3", ""),
+        ("١٢", ""),
+        ("", "0"),
+        ("", "1000000"),
+        ("", "60.5"),
+        ("", "-1"),
+        ("", "１٢"),
+        ("15", "soon"),
+    ],
+)
+def test_an_unusable_review_limit_refuses_both_with_the_fixed_phrase(
+    ceiling: str, wall: str
+) -> None:
+    from atlas_reviewer.installation_store import MAX_REVIEW_WALL_S
+    from atlas_settings.config import LimitsRejectedError, parse_review_limits
+    from atlas_settings.phrases import LIMITS_REFUSED
+
+    with pytest.raises(LimitsRejectedError) as excinfo:
+        parse_review_limits(ceiling, wall)
+    assert str(excinfo.value) == LIMITS_REFUSED
+    # The phrase names the bounds the parser and the store enforce.
+    assert f"${MAX_CAP_USD}" in LIMITS_REFUSED
+    assert str(MAX_REVIEW_WALL_S) in LIMITS_REFUSED

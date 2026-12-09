@@ -75,7 +75,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from atlas_reviewer.lens_loop import (
@@ -141,15 +141,95 @@ def operator_repo_ceiling_max(env: Mapping[str, str]) -> Decimal:
     return value
 
 
+# Who set a ceiling or a wall that replaces the operator's (D1169): the
+# words a clamp note opens with. The reviewed repo's line wins over the
+# installation's default.
+REPO_SOURCE = "the reviewed repo's merge-base REVIEW.md"
+INSTALLATION_SOURCE = "the installation's settings-page default"
+
+# The installation's review-limit defaults (D1169), as the service hands
+# them to the review it starts. The service reads them from the
+# installation store; they are not operator settings, so the service
+# does not pass through a value it finds in its own environment.
+ENV_INSTALLATION_CEILING_USD = "ATLAS_INSTALLATION_REVIEW_CEILING_USD"
+ENV_INSTALLATION_WALL_S = "ATLAS_INSTALLATION_REVIEW_WALL_S"
+
+
+@dataclass(frozen=True)
+class InstallationLimits:
+    """The review-limit defaults an installation's admin set on the
+    settings page (D1169): the per-review dollar ceiling and the review
+    wall, each None when not set. They apply to every repo the
+    installation covers whose own `REVIEW.md` does not set that value."""
+
+    ceiling: Decimal | None = None
+    wall_s: float | None = None
+
+
+def installation_limits(env: Mapping[str, str]) -> InstallationLimits:
+    """The installation's defaults from the review's environment
+    (D1169). An unset or empty variable is "none set"; a set value that
+    is not a positive figure raises `ValueError` naming the variable."""
+    ceiling: Decimal | None = None
+    raw = env.get(ENV_INSTALLATION_CEILING_USD, "")
+    if raw:
+        try:
+            ceiling = Decimal(raw)
+        except InvalidOperation:
+            ceiling = Decimal("NaN")
+        if not ceiling.is_finite() or ceiling <= 0:
+            raise ValueError(
+                f"{ENV_INSTALLATION_CEILING_USD} must be a positive dollar "
+                f"amount, not {raw!r}"
+            )
+    wall: float | None = None
+    raw = env.get(ENV_INSTALLATION_WALL_S, "")
+    if raw:
+        try:
+            wall = float(raw)
+        except ValueError:
+            wall = float("nan")
+        if not math.isfinite(wall) or wall <= 0:
+            raise ValueError(
+                f"{ENV_INSTALLATION_WALL_S} must be a positive number of "
+                f"seconds, not {raw!r}"
+            )
+    return InstallationLimits(ceiling, wall)
+
+
+def pick_ceiling(
+    repo_ceiling: Decimal | None, installation: InstallationLimits | None
+) -> tuple[Decimal | None, str]:
+    """The ceiling that replaces the operator's, with who set it
+    (D1169): the reviewed repo's own, else the installation's default,
+    else None."""
+    if repo_ceiling is not None or installation is None:
+        return repo_ceiling, REPO_SOURCE
+    return installation.ceiling, INSTALLATION_SOURCE
+
+
+def pick_wall(
+    repo_wall_s: float | None, installation: InstallationLimits | None
+) -> tuple[float | None, str]:
+    """The wall that replaces the operator's, with who set it (D1169):
+    the reviewed repo's own, else the installation's default, else
+    None."""
+    if repo_wall_s is not None or installation is None:
+        return repo_wall_s, REPO_SOURCE
+    return installation.wall_s, INSTALLATION_SOURCE
+
+
 _CLAMP_NOTE = (
-    "the reviewed repo's merge-base REVIEW.md ceiling ${repo} was clamped "
+    "{source} ceiling ${repo} was clamped "
     "to the operator's ${max} maximum per review "
     f"({ENV_REPO_CEILING_MAX_USD})"
 )
 
 
 def clamp_repo_ceiling(
-    repo_ceiling: Decimal | None, operator_max: Decimal | None
+    repo_ceiling: Decimal | None,
+    operator_max: Decimal | None,
+    source: str = REPO_SOURCE,
 ) -> tuple[Decimal | None, str]:
     """The clamp beside the ceiling resolution (config slice S9, D81's
     3:39 PM CT update): a repo may raise its own
@@ -158,17 +238,19 @@ def clamp_repo_ceiling(
     review. Returns the effective repo ceiling and the note naming the
     clamp, empty when nothing was clamped.
 
-    Only a **repo-set** ceiling runs through here: the operator's own
-    configured ceiling and the default are the operator's own choices,
-    and this knob bounds what a repo may raise *to*, not what the
-    operator may configure. Both figures the note names are
-    schema-validated numbers (the repo's parsed ceiling, the operator's
-    own setting), so the note is controller text that carries no
+    Only a ceiling a **repo or its installation** set runs through here
+    (D1169 adds the installation's default; `source` names which): the
+    operator's own configured ceiling and the default are the operator's
+    own choices, and this knob bounds what a repo or an installation may
+    raise *to*, not what the operator may configure. Both figures the
+    note names are schema-validated numbers (the parsed ceiling, the
+    operator's own setting) and `source` is one of this module's two
+    constants, so the note is controller text that carries no
     author-controlled value."""
     if repo_ceiling is None or operator_max is None or repo_ceiling <= operator_max:
         return repo_ceiling, ""
     return operator_max, _CLAMP_NOTE.format(
-        repo=f"{repo_ceiling:.2f}", max=f"{operator_max:.2f}"
+        source=source, repo=f"{repo_ceiling:.2f}", max=f"{operator_max:.2f}"
     )
 
 
@@ -191,18 +273,20 @@ ENV_REVIEW_WALL_MAX_S = "ATLAS_REVIEW_WALL_MAX_S"
 DEFAULT_REVIEW_WALL_MAX_S = 10800.0
 
 _WALL_RAISED_NOTE = (
-    "the reviewed repo's merge-base REVIEW.md review wall of {repo} s is "
-    "below one lens's wall and was raised to {to} s"
+    "{source} review wall of {repo} s is below one lens's wall and was raised to {to} s"
 )
 _WALL_CLAMP_NOTE = (
-    "the reviewed repo's merge-base REVIEW.md review wall of {repo} s was "
+    "{source} review wall of {repo} s was "
     "clamped to {to} s, the longest this review may run "
     f"({ENV_REVIEW_WALL_MAX_S})"
 )
 
 
 def clamp_repo_wall(
-    repo_wall_s: float, lens_wall_s: float, longest_s: float
+    repo_wall_s: float,
+    lens_wall_s: float,
+    longest_s: float,
+    source: str = REPO_SOURCE,
 ) -> tuple[float, str]:
     """The reviewed repo's wall, held inside what the operator allows
     (D1165). Below `lens_wall_s` it is raised to it: the review wall must
@@ -210,15 +294,16 @@ def clamp_repo_wall(
     wants a shorter review still gets the shortest one that can run.
     Above `longest_s` it is clamped to it. Returns the wall and the note
     naming the move, empty when the value stood. The figures the note
-    names are the repo's parsed number and the operator's settings, so
-    it is controller text."""
+    names are the parsed number and the operator's settings, and
+    `source` (D1169: the repo, or its installation's default) is one of
+    this module's two constants, so it is controller text."""
     if repo_wall_s < lens_wall_s:
         return lens_wall_s, _WALL_RAISED_NOTE.format(
-            repo=f"{repo_wall_s:.0f}", to=f"{lens_wall_s:.0f}"
+            source=source, repo=f"{repo_wall_s:.0f}", to=f"{lens_wall_s:.0f}"
         )
     if repo_wall_s > longest_s:
         return longest_s, _WALL_CLAMP_NOTE.format(
-            repo=f"{repo_wall_s:.0f}", to=f"{longest_s:.0f}"
+            source=source, repo=f"{repo_wall_s:.0f}", to=f"{longest_s:.0f}"
         )
     return repo_wall_s, ""
 
@@ -269,6 +354,7 @@ def derive_review_wide(
     ceiling_max: Decimal | None = None,
     wall_max_s: float | None = None,
     repo_wall_s: float | None = None,
+    repo_wall_source: str = REPO_SOURCE,
 ) -> tuple[Limits, Derivation]:
     """The review-wide limits a multi-lens review runs on (D68), derived
     from `limits`' per-lens values and `planned_lenses`, with the picker's
@@ -306,7 +392,13 @@ def derive_review_wide(
     by the diff's size. It is held between the lens wall, so one lens
     attempt always fits, and the higher of `wall_max_s` and the wall the
     review would have had without it; `Derivation.wall_note` names a
-    value that was moved."""
+    value that was moved.
+
+    D1169: `repo_ceiling` and `repo_wall_s` are also where an
+    installation's settings-page default arrives when the repo set none
+    (`pick_ceiling`, `pick_wall`); it is treated exactly as the repo's
+    own value is, and `repo_wall_source` names who set the wall in the
+    note."""
     resolved = limits.resolve(cross_limits=False)
     if (
         isinstance(planned_lenses, bool)
@@ -363,6 +455,7 @@ def derive_review_wide(
                 resolved.lens_wall_s,
                 DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s,
             ),
+            repo_wall_source,
         )
     derived = replace(
         resolved,

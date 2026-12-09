@@ -562,3 +562,65 @@ def _socket_surface(server: Any, path: str, cookie: str | None) -> str:
     location = response.getheader("Location") or ""
     connection.close()
     return "\n".join(part for part in (body, set_cookie, location) if part)
+
+
+def test_the_admin_sets_and_clears_the_review_limits(tmp_path: Path) -> None:
+    """D1169: one submit writes both defaults, the page shows them and
+    refills the form, and the write leaves its own audit line."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    assert "Default ceiling: none set" in world.page_text()
+    response = world.app.post(
+        "/settings/limits",
+        {"csrf": world.csrf(), "ceiling_usd": "15.00", "wall_s": "5400"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert response.status == 303
+    record = world.app.store.load("42")
+    assert record is not None
+    assert record.review_ceiling_usd == Decimal("15.00")
+    assert record.review_wall_s == 5400
+    page = world.page_text()
+    assert "Default ceiling: $15.00 per review" in page
+    assert "Default time limit: 5400 seconds" in page
+    assert 'value="15.00"' in page
+    assert 'value="5400"' in page
+    assert len(world.app.audit.entries("42", "set-review-limits")) == 1
+    cleared = world.app.post(
+        "/settings/limits",
+        {"csrf": world.csrf(), "ceiling_usd": "", "wall_s": ""},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert cleared.status == 303
+    record = world.app.store.load("42")
+    assert record is not None
+    assert record.review_ceiling_usd is None
+    assert record.review_wall_s is None
+
+
+def test_a_refused_review_limit_changes_nothing(tmp_path: Path) -> None:
+    from atlas_settings.phrases import LIMITS_REFUSED
+
+    world = build_world(tmp_path)
+    sign_in(world)
+    world.app.post(
+        "/settings/limits",
+        {"csrf": world.csrf(), "ceiling_usd": "12", "wall_s": "900"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    refused = world.app.post(
+        "/settings/limits",
+        {"csrf": world.csrf(), "ceiling_usd": "20", "wall_s": "soon"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert refused.status == 400
+    assert LIMITS_REFUSED in refused.body.decode()
+    record = world.app.store.load("42")
+    assert record is not None
+    assert record.review_ceiling_usd == Decimal(12)
+    assert record.review_wall_s == 900
+    assert len(world.app.audit.entries("42", "set-review-limits")) == 1

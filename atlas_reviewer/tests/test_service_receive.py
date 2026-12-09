@@ -7849,3 +7849,41 @@ def test_a_set_app_slug_leaves_no_guard_gap_at_boot(tmp_path, monkeypatch):
     )
     assert serve(config, {}, runner=lambda event, cancel: None, log=lines.append) == 0
     assert not any("self-loop guard is off" in line for line in lines)
+
+
+def test_the_limits_resolver_answers_the_stored_review_limits(tmp_path):
+    """D1169: the stored defaults, with or without credentials; nothing
+    for an installation with no record, an unconfigured store, or a
+    deployment with no installation id."""
+    from atlas_reviewer.installation_store import InstallationStore
+    from atlas_reviewer.review_wide import InstallationLimits
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    env = {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    assert _installation_limits_source(store, env)() == InstallationLimits()
+    store.set_review_limits(str(_INSTALLATION), Decimal("15.00"), 5400)
+    assert _installation_limits_source(store, env)() == InstallationLimits(
+        Decimal("15.00"), 5400.0
+    )
+    assert _installation_limits_source(store, {})() == InstallationLimits()
+    unconfigured = InstallationStore.open(tmp_path / "empty", {})
+    assert _installation_limits_source(unconfigured, env)() == InstallationLimits()
+
+
+def test_the_limits_resolver_raises_on_a_broken_store(tmp_path):
+    from atlas_reviewer.installation_store import (
+        InstallationStore,
+        InstallationStoreError,
+    )
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    store.set_review_limits(str(_INSTALLATION), Decimal("15.00"), None)
+    keyless = InstallationStore.open(tmp_path, {})
+    assert keyless.broken_reason
+    source = _installation_limits_source(
+        keyless, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    )
+    with pytest.raises(InstallationStoreError):
+        source()

@@ -101,6 +101,7 @@ from atlas_reviewer.repo_config import (
     parse_post_config,
 )
 from atlas_reviewer.review_wide import (
+    InstallationLimits,
     operator_repo_ceiling_max,
     operator_review_wall_max,
 )
@@ -3123,6 +3124,33 @@ def _tenant_credentials_source(
     return source
 
 
+def _installation_limits_source(
+    store: InstallationStore, env: Mapping[str, str]
+) -> Callable[[], InstallationLimits]:
+    """The review-limit resolver the runner calls at run time (D1169):
+    the configured installation's stored ceiling and wall defaults, on
+    the operator path and the tenant path alike. A store that cannot be
+    read raises, and the runner fails the review with the reason named.
+    The unconfigured store, a deployment with no installation id, and
+    an installation with no record all have no defaults."""
+    installation = env.get("ATLAS_GITHUB_INSTALLATION_ID", "")
+
+    def source() -> InstallationLimits:
+        if store.broken_reason:
+            raise InstallationStoreError(store.broken_reason)
+        if store.fernet is None or not installation:
+            return InstallationLimits()
+        record = store.load(installation)
+        if record is None:
+            return InstallationLimits()
+        return InstallationLimits(
+            record.review_ceiling_usd,
+            None if record.review_wall_s is None else float(record.review_wall_s),
+        )
+
+    return source
+
+
 def _state_is_writable(path: Path) -> bool:
     try:
         make_private_dirs(path)
@@ -3300,6 +3328,7 @@ def serve(
                 deadline_s=deadline,
                 tenant_source=tenant_source,
                 tenant_secrets=run_secrets,
+                limits_source=_installation_limits_source(store, env),
             )
         posting_publisher = _post_config_publisher(
             publisher, post_config_fetcher, telemetry

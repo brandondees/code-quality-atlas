@@ -31,8 +31,10 @@ from atlas_settings import checks, pages
 from atlas_settings.audit import AuditLog
 from atlas_settings.config import (
     CapRejectedError,
+    LimitsRejectedError,
     SettingsConfig,
     parse_daily_cap,
+    parse_review_limits,
 )
 from atlas_settings.github import (
     GitHubClient,
@@ -202,6 +204,7 @@ class SettingsApp:
             "credentials": self._post_credentials,
             "revoke": self._post_revoke,
             "cap": self._post_cap,
+            "limits": self._post_limits,
             "delete": self._post_delete,
         }
         return builtins.get(action, self.write_actions.get(action))
@@ -331,6 +334,25 @@ class SettingsApp:
             session,
             "set-cap",
             lambda: self.store.set_cap(self.config.installation_id, cap),
+            covered,
+        )
+        return self._redirect("/settings")
+
+    def _post_limits(
+        self, session: Session, form: dict[str, str], covered: int
+    ) -> Response:
+        try:
+            ceiling, wall = parse_review_limits(
+                form.get("ceiling_usd", ""), form.get("wall_s", "")
+            )
+        except LimitsRejectedError as exc:
+            return self._settings_render(session, str(exc), 400, covered)
+        self._write(
+            session,
+            "set-review-limits",
+            lambda: self.store.set_review_limits(
+                self.config.installation_id, ceiling, wall
+            ),
             covered,
         )
         return self._redirect("/settings")
@@ -665,6 +687,12 @@ class SettingsApp:
                 else _cap_text(record.daily_cap_usd)
             ),
             csrf=csrf,
+            review_ceiling_usd=(
+                None
+                if record is None or record.review_ceiling_usd is None
+                else _cap_text(record.review_ceiling_usd)
+            ),
+            review_wall_s=None if record is None else record.review_wall_s,
             flash=flash,
             prefill_base_url=prefill_base_url,
             prefill_model=prefill_model,

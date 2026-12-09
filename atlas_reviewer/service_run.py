@@ -90,8 +90,11 @@ from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_WALL_MAX_S,
+    ENV_INSTALLATION_CEILING_USD,
+    ENV_INSTALLATION_WALL_S,
     ENV_REPO_CEILING_MAX_USD,
     ENV_REVIEW_WALL_MAX_S,
+    InstallationLimits,
     operator_review_wall_max,
 )
 from atlas_reviewer.runner import CLEANUP_BUDGET_S
@@ -615,6 +618,7 @@ def child_env(
     token: str = "",
     tenant: TenantCredentials | None = None,
     funding: FundingChoice | None = None,
+    installation: InstallationLimits | None = None,
 ) -> dict[str, str]:
     """The review process gets only ``_CHILD_ALLOWED``. ``token`` is a
     read-only installation token, when the parent minted one. A
@@ -624,11 +628,20 @@ def child_env(
     environment. An operator funding choice (D94) overlays the one key
     and the route the child already reads, and names the source. A
     tenant run drops that name too: the installation's review never
-    sees which operator key the parent holds."""
+    sees which operator key the parent holds.
+
+    ``installation`` (D1169) is the installation's review-limit
+    defaults, read from the installation store for this run. They are
+    set here and are not in ``_CHILD_ALLOWED``: a value in the parent's
+    own environment is not the installation's and does not pass."""
     cleaned = {key: value for key, value in env.items() if key in _CHILD_ALLOWED}
     capped = _deadline_wall_cap(env)
     if capped:
         cleaned[ENV_REVIEW_WALL_MAX_S] = capped
+    if installation is not None and installation.ceiling is not None:
+        cleaned[ENV_INSTALLATION_CEILING_USD] = format(installation.ceiling, "f")
+    if installation is not None and installation.wall_s is not None:
+        cleaned[ENV_INSTALLATION_WALL_S] = format(installation.wall_s, "f")
     # The image starts as root, so HOME can still be /root after the
     # uid drop. The child must not inherit a home it cannot write.
     if cleaned.get("HOME") == "/root":
@@ -667,6 +680,7 @@ def make_runner(
     read_token: Callable[[Mapping[str, str], PrEvent], tuple[str, str]] | None = None,
     tenant_source: Callable[[], TenantCredentials | None] | None = None,
     tenant_secrets: RunSecrets | None = None,
+    limits_source: Callable[[], InstallationLimits] | None = None,
 ) -> Callable[[PrEvent, threading.Event], ReviewRun]:
     """``tenant_source`` (config slice S10) resolves the installation's
     own endpoint credentials at run time -- fresh, so a rotation between
@@ -675,7 +689,12 @@ def make_runner(
     consent that is not acknowledged: either way the review fails with
     the failure named and **never falls back to the operator key** --
     a store this parent cannot read might hold credentials, and the
-    routing rule does not guess."""
+    routing rule does not guess.
+
+    ``limits_source`` (D1169) resolves the installation's review-limit
+    defaults the same way, fresh at run time. A store it cannot read
+    fails the review with the failure named: an unreadable store is not
+    evidence that the installation set no limit."""
     mint = read_token or _read_token
 
     def run(event: PrEvent, cancel: threading.Event) -> ReviewRun:
@@ -686,6 +705,15 @@ def make_runner(
                 return ReviewRun(False, error=f"the tenant path refused: {exc}")
         else:
             tenant = None
+        installation: InstallationLimits | None = None
+        if limits_source is not None:
+            try:
+                installation = limits_source()
+            except InstallationStoreError as exc:
+                return ReviewRun(
+                    False,
+                    error=f"the installation's review limits could not be read: {exc}",
+                )
         if tenant is not None and tenant_secrets is not None:
             # Registered before the child starts, so the parent's
             # scrubber knows the key from the first byte the child
@@ -714,6 +742,7 @@ def make_runner(
                 token=token,
                 tenant=tenant,
                 funding=None if tenant is not None else active_choice.get(),
+                installation=installation,
             ),
             cancel,
             stderr_path,

@@ -31,12 +31,20 @@ from atlas_reviewer.redact import Redactor
 from atlas_reviewer.review_wide import (
     DEFAULT_REPO_CEILING_MAX_USD,
     DEFAULT_REVIEW_WALL_MAX_S,
+    ENV_INSTALLATION_CEILING_USD,
+    ENV_INSTALLATION_WALL_S,
     ENV_REVIEW_WALL_MAX_S,
+    INSTALLATION_SOURCE,
+    REPO_SOURCE,
     SIZE_BASE_BYTES,
+    InstallationLimits,
     clamp_repo_ceiling,
     derive_review_wide,
+    installation_limits,
     operator_repo_ceiling_max,
     operator_review_wall_max,
+    pick_ceiling,
+    pick_wall,
     resolve_ceiling,
     size_factor,
 )
@@ -412,7 +420,8 @@ def test_a_reservation_stop_names_the_derivation_the_ceiling_and_the_knobs(tmp_p
     assert hit.setting == (
         "--per-lens-usd or ATLAS_PER_LENS_USD (D68 derives the review total "
         "from the planned lens count); the ceiling: --review-ceiling-usd or "
-        "ATLAS_REVIEW_CEILING_USD, or the reviewed repo's REVIEW.md"
+        "ATLAS_REVIEW_CEILING_USD, or the reviewed repo's REVIEW.md, or the "
+        "installation's settings-page default"
     )
     parsed = parse_status(status_line(result))
     assert parsed is not None
@@ -1293,3 +1302,67 @@ def test_the_coordinator_reads_the_repos_wall_from_the_merge_base(
     review = run(tmp_path, ["lens-1"], [ScriptedLensModel([READ_ALL, final()])])
     assert seen["repo_wall_s"] == 100.0
     assert "raised to" in review.ceiling_note
+
+
+def test_the_installations_defaults_stand_in_where_the_repo_set_none():
+    """D1169: the repo's own value wins, then the installation's
+    default, and the source names who set it."""
+    org = InstallationLimits(Decimal(15), 5400.0)
+    assert pick_ceiling(Decimal(8), org) == (Decimal(8), REPO_SOURCE)
+    assert pick_ceiling(None, org) == (Decimal(15), INSTALLATION_SOURCE)
+    assert pick_ceiling(None, None) == (None, REPO_SOURCE)
+    assert pick_ceiling(None, InstallationLimits())[0] is None
+    assert pick_wall(900.0, org) == (900.0, REPO_SOURCE)
+    assert pick_wall(None, org) == (5400.0, INSTALLATION_SOURCE)
+    assert pick_wall(None, None) == (None, REPO_SOURCE)
+
+
+def test_an_installation_ceiling_is_clamped_like_a_repos_and_named_as_its_own():
+    value, note = clamp_repo_ceiling(Decimal(40), Decimal(25), INSTALLATION_SOURCE)
+    assert value == Decimal(25)
+    assert note.startswith(INSTALLATION_SOURCE)
+    assert "REVIEW.md" not in note
+    assert clamp_repo_ceiling(Decimal(40), Decimal(25))[1].startswith(REPO_SOURCE)
+
+
+def test_an_installation_wall_is_clamped_like_a_repos_and_named_as_its_own():
+    together = replace(AgenticLimits(), pool_size=16)
+    derived, record = derive_review_wide(
+        together, 11, repo_wall_s=50000.0, repo_wall_source=INSTALLATION_SOURCE
+    )
+    assert derived.review_wall_s == DEFAULT_REVIEW_WALL_MAX_S
+    assert record.wall_note.startswith(INSTALLATION_SOURCE)
+    _, record = derive_review_wide(
+        AgenticLimits(), 3, repo_wall_s=300.0, repo_wall_source=INSTALLATION_SOURCE
+    )
+    assert record.wall_note.startswith(INSTALLATION_SOURCE)
+    assert "raised to 1200 s" in record.wall_note
+
+
+def test_the_installations_defaults_are_read_from_the_reviews_environment():
+    assert installation_limits({}) == InstallationLimits()
+    assert (
+        installation_limits(
+            {ENV_INSTALLATION_CEILING_USD: "", ENV_INSTALLATION_WALL_S: ""}
+        )
+        == InstallationLimits()
+    )
+    assert installation_limits(
+        {ENV_INSTALLATION_CEILING_USD: "15.00", ENV_INSTALLATION_WALL_S: "5400.000000"}
+    ) == InstallationLimits(Decimal("15.00"), 5400.0)
+
+
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [
+        (ENV_INSTALLATION_CEILING_USD, "abc"),
+        (ENV_INSTALLATION_CEILING_USD, "0"),
+        (ENV_INSTALLATION_CEILING_USD, "NaN"),
+        (ENV_INSTALLATION_WALL_S, "abc"),
+        (ENV_INSTALLATION_WALL_S, "-1"),
+        (ENV_INSTALLATION_WALL_S, "inf"),
+    ],
+)
+def test_an_unusable_installation_default_names_its_variable(name, raw):
+    with pytest.raises(ValueError, match=name):
+        installation_limits({name: raw})

@@ -264,9 +264,13 @@ from atlas_reviewer.repo_config import (
     read_repo_config,
 )
 from atlas_reviewer.review_wide import (
+    InstallationLimits,
     derive_review_wide,
+    installation_limits,
     operator_repo_ceiling_max,
     operator_review_wall_max,
+    pick_ceiling,
+    pick_wall,
 )
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
@@ -1318,6 +1322,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
     limits = _agentic_limits(args, env)
     ceiling_max = _ceiling_max(env)
     wall_max = _wall_max(env)
+    installation = _installation_limits(env)
     launched = time.monotonic()
     if not args.event:
         raise UsageError("--event is required")
@@ -1453,10 +1458,12 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             derive_review_wide(
                 limits,
                 1,
-                repo_ceiling=config.ceiling.value,
+                # D1169: the installation's default stands in where the
+                # repo set none, as it will in the review.
+                repo_ceiling=pick_ceiling(config.ceiling.value, installation)[0],
                 # D1165: the repo's wall replaces the configured one, so
                 # the validation reads the wall the review will run on.
-                repo_wall_s=config.wall.value,
+                repo_wall_s=pick_wall(config.wall.value, installation)[0],
             )
         except ValueError as exc:
             raise UsageError(str(exc)) from exc
@@ -1668,6 +1675,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     path_ranks=path_ranks,
                     operator_ceiling_max=ceiling_max,
                     operator_wall_max=lambda: _wall_left(wall_max, launched),
+                    installation=installation,
                     run_proposals=proposals,
                     setup=setup,
                     toolchain=toolchain,
@@ -2080,6 +2088,16 @@ def _wall_left(wall_max: float, launched: float) -> float:
     acquisition. The result only bounds the size's raise, so a figure at
     or below zero leaves the count-derived wall as it is."""
     return wall_max - (time.monotonic() - launched)
+
+
+def _installation_limits(env: Mapping[str, str]) -> InstallationLimits:
+    """The installation's review-limit defaults (D1169), validated with
+    the other limits so an unusable value is a clean usage error before
+    anything runs."""
+    try:
+        return installation_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
 
 
 def _ceiling_max(env: Mapping[str, str]) -> Decimal:
