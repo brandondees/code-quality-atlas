@@ -2516,21 +2516,22 @@ def _probe_setup_timing(
         ok = _setup_timing_usable(
             report, waits, len(spec.commands), args.setup_ceiling_seconds
         )
+        measured = [w.waited_s for w in waits if w.waited_s is not None]
+        fields: dict[str, str | int | float] = {
+            "runner": name,
+            "status": report.status.value,
+            "commands_timed": len(waits),
+            "waits_unmeasured": len(waits) - len(measured),
+            "polls": sum(w.polls for w in waits),
+        }
+        if measured or not waits:
+            # The longest measured wait. With waits recorded and none of
+            # them measured the field is absent, not zero: a zero here
+            # would read as a zero-second wait.
+            fields["waited_s"] = max(measured, default=0.0)
         telemetry.record(
-            "setup-timing",
-            f"runner {name}",
-            {
-                "runner": name,
-                "status": report.status.value,
-                "commands_timed": len(waits),
-                "waited_s": max(
-                    (w.waited_s for w in waits if w.waited_s is not None),
-                    default=0.0,
-                ),
-                "polls": sum(w.polls for w in waits),
-            },
-            status=OK if ok else ERROR,
-        )  # fmt: skip
+            "setup-timing", f"runner {name}", fields, status=OK if ok else ERROR
+        )
         usable = ok and usable
     return usable
 
