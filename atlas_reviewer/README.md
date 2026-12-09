@@ -1867,7 +1867,13 @@ retryable status. Spans in a batch the collector has not accepted by
 then, because it is down or slow, are lost, and so are spans still
 queued when the one-second exit wait ends and spans pushed out of the
 bounded queue while an export is stuck. Ending a span does not wait for its export, and the review
-does not read an export's result. A lens does
+does not read an export's result. One case is reported (issue #670):
+when the exit flush runs while a review still holds the exporter, a
+flush that returns `False`, raises, or is still running when its
+one-second wait ends writes one line to stderr, starting `atlas_reviewer:
+trace flush`. The line names the exception's type and never its
+message. A flush that succeeds writes nothing, and the exporter's
+shutdown when no review holds it writes no such line. A lens does
 not shut it down, and a provider a review still holds is not replaced
 out from under it. A caller that has already opened the review span gets
 a lens span under it. A lens that runs on a worker thread has to be
