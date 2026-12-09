@@ -3287,6 +3287,15 @@ def test_a_key_ceiling_must_be_a_finite_positive_dollar_amount(raw):
     )
 
 
+def test_an_unset_key_ceiling_is_no_ceiling():
+    """D1106: the ceiling is opt-in. Unset -- no flag, no env -- there is
+    none, and the key's own credit limit is not checked. Fails on
+    revert, where unset meant the $5.00 default."""
+    from atlas_reviewer.cli import _key_ceiling
+
+    assert _key_ceiling(argparse.Namespace(key_ceiling_usd=None), {}) is None
+
+
 def _fixture_copy(tmp_path, **pull_changes):
     fixtures = tmp_path / "fixtures"
     shutil.copytree(FIXTURE, fixtures)

@@ -1340,7 +1340,10 @@ eval only through the conversation block — no `rounds.jsonl`, the
 owner's 2026-11-26 decision — and the fixture-root `REVIEW.md` and
 `agents-md.txt` are the default branch's files as they stand today (the
 setup spec is today's, not the anchor-time one); the anchor-time copies
-ride in the trees, where the merge-base config read takes them. Each
+ride in the trees, where the merge-base config read takes them. A repo
+whose default branch carries no REVIEW.md or AGENTS.md is a legitimate
+snapshot state: the 404s read as absent, the fixture builds without the
+files, and the manifest records which were absent. Each
 fixture's `FIXTURE.md` documents its own provenance — #661's
 reconstructed round-5 body and rebased-away lineage, #640's current-body
 caveat — and the command line that rebuilds it.
@@ -1688,7 +1691,10 @@ established on such a fixture.
 `bench-probe` runs one benchmark pull request end to end -- the review
 (the product's own `eval-run` over the fixture), the span-graded score,
 the benchmark's own published metric, and the verify step -- and writes
-one report. It refuses a fixture whose manifest does not record the
+one report. A live probe spends real money and starts Sprite runners:
+it needs `ATLAS_SPRITES_TOKEN` alongside the model key, and the review
+and the verify step run inside the deny-all Sprite runners the same
+live review uses. It refuses a fixture whose manifest does not record the
 leak cut, and unlinks a stale run file before the review so a failed
 review cannot leave an old run standing to be scored as this one's.
 The published metric (file-level semantic coverage:
@@ -1961,7 +1967,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_GITHUB_APP_PRIVATE_KEY` | controller → token minter | The App's PEM private key. Literal `\n` sequences are accepted for single-line env stores |
 | `ATLAS_GITHUB_INSTALLATION_ID` | controller → token minter | Installation ID of the App on the target repo's account, numeric |
 | `ATLAS_SPRITES_TOKEN` | controller → Sprites adapter | Sprites org token for the outside control-plane API |
-| `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key must carry a hard credit limit of at most the configured ceiling |
+| `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key's own credit limit is not checked unless a key ceiling is configured |
 | `ATLAS_REVIEWER_STATE_DIR` | controller | Runner ledger and single-review lock (default `.atlas-reviewer-state/`, gitignored) |
 | `ATLAS_RESERVATION_USD` | agentic lens entry | Dollar reservation for one agentic review (default 5). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count, clamped to the ceiling (D68); a set value wins |
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
@@ -1992,7 +1998,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_CALL_RETRIES` | agentic lens entry | Times a failed model call is sent again within a turn, 0 to 3. Unset is 1 |
 | `ATLAS_TEST_TIMEOUT_S` | `agentic-review` | One test process's wall clock for `run_tests` and `mutate` (D80's 2026-11-26 environment update), 30 to 600 seconds. Unset is 180 — the repo's own full suite takes about 74 seconds on the box, so a whole-suite baseline under `mutate` (two processes, one call) cannot fit under the old 60-second cap; the review's wall clocks still bound everything above this. A value that is not an integer in those bounds fails the lens's run with the variable named |
 | `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. Unset is 16,000 |
-| `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | The most the OpenRouter key's own credit limit may be. Unset is $5. A higher key is refused before inference, and the refusal names this variable |
+| `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | Opt-in: the most the OpenRouter key's own credit limit may be. Unset, the key's limit is not checked and the per-review budgets cap the spend; set, a higher key -- or an unlimited one -- is refused before inference, and the refusal names this variable |
 | `ATLAS_HEAD_CHANGE_POLICY` | webhook service | The keep-or-cancel policy for a push that lands mid-review (#702, D79): `keep` (the default) decides per push and queues a kept head as the settled review's follow-up; `cancel` restores the blanket supersede. An unknown value refuses to start |
 | `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` | webhook service | The "early" threshold the cancel branch compares the lenses-settled and budget-spent fractions against, 0.0 to 1.0 (default 0.5). A code push under it on both measures cancels the running review |
 | `ATLAS_REPO_DAILY_BUDGET_USD` | webhook service | The per-repo daily budget (config slice S9, D81; default $100 per repo per UTC day). Once a repo's day has spent this much committed model spend, further reviews are refused at admission and re-checked at preflight, and the record says plainly "skipped: daily budget reached" -- never a clean-looking review. The total is one append-only `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per day; see the spend-bounds section below |
@@ -2167,8 +2173,11 @@ completion limit, and the `max_price` rates.
 The usage line and the completion span record whether ZDR was required
 and whether `cache_control` was sent. Before any
 inference, `preflight()` reads
-`GET /api/v1/key` and refuses unless the key has a hard limit of at most
-$5 with credit left. A key whose `include_byok_in_limit` is not true is
+`GET /api/v1/key` and refuses unless the key has credit left -- and,
+when a key ceiling is configured (`--key-ceiling-usd` or
+`ATLAS_KEY_CEILING_USD`), a hard limit of at most it; with no ceiling
+configured the key's own limit is not checked, and the per-review
+budgets remain the spend control. A key whose `include_byok_in_limit` is not true is
 accepted, and that run is in no-BYOK mode: a model response is used only
 when `usage.is_byok` is false. Any other value, including a missing
 field, or an HTTP 200 whose body cannot be parsed, stops the review
@@ -3594,9 +3603,10 @@ offline only. Before another live review:
    anywhere in this repo. Find it on the App's installation settings page
    (the number in the URL) for the account that owns the test PR. The App
    must already be granted at least the read permissions listed above.
-3. **OpenRouter.** Create a key with a hard credit limit of at most $5 (or at
-   most `--key-ceiling-usd` or `ATLAS_KEY_CEILING_USD`, when raised) and
-   set `ATLAS_OPENROUTER_API_KEY`.
+3. **OpenRouter.** Set `ATLAS_OPENROUTER_API_KEY`. The key's own credit
+   limit is not checked unless `--key-ceiling-usd` or
+   `ATLAS_KEY_CEILING_USD` sets a ceiling; the per-review budgets (calls
+   and dollars) are the spend control.
 4. **A test PR.** Write an event file (`repo`, `pr_number`, `head_sha`)
    for a PR that has finished CI at that head SHA.
 

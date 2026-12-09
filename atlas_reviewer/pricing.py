@@ -68,8 +68,12 @@ class ModelTerms:
 
 @dataclass(frozen=True)
 class KeyStatus:
-    limit: Decimal
-    limit_remaining: Decimal
+    # None is an unlimited key: OpenRouter reports null for the limit and
+    # the remaining credit of a key with no hard limit. Only a caller that
+    # asks for unlimited keys (the provider preflight with no ceiling set)
+    # receives the None form; the strict parse refuses it.
+    limit: Decimal | None
+    limit_remaining: Decimal | None
     usage: Decimal
     # True only when `include_byok_in_limit` is boolean true. False, absent
     # or any other value means the limit does not cover BYOK spend.
@@ -166,12 +170,31 @@ def parse_model_terms(data: Json, expected_id: str) -> ModelTerms:
     )
 
 
-def parse_key_status(data: Json) -> KeyStatus:
+def parse_key_status(data: Json, *, allow_unlimited: bool = False) -> KeyStatus:
+    """The key status object. By default an unlimited key is refused:
+    the funding probe compares every key's limit against its source's
+    own ceiling, which an unlimited key has no answer to. The provider's
+    preflight passes ``allow_unlimited`` when no key ceiling is
+    configured -- an unlimited key then parses with ``None`` for the
+    limit and the remaining credit, and the per-review budgets govern
+    alone."""
     key = data.get("data")
     if not isinstance(key, Mapping):
         raise PricingUnknownError("key status response has no data object")
     if key.get("limit") is None:
-        raise PricingUnknownError("the OpenRouter key has no credit limit (unlimited)")
+        if not allow_unlimited:
+            raise PricingUnknownError(
+                "the OpenRouter key has no credit limit (unlimited)"
+            )
+        return KeyStatus(
+            limit=None,
+            limit_remaining=None,
+            usage=money(key.get("usage"), "key usage"),
+            counts_byok=key.get("include_byok_in_limit") is True,
+        )
+    # A limited key's remaining credit is parsed strictly even in
+    # unlimited mode: a limited key with a null remaining credit is an
+    # unreadable status, not an unlimited key.
     return KeyStatus(
         limit=money(key.get("limit"), "key limit"),
         limit_remaining=money(key.get("limit_remaining"), "key limit_remaining"),

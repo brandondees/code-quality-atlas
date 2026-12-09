@@ -208,7 +208,6 @@ from atlas_reviewer.lenses import (
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
-    KEY_LIMIT_MAX_USD,
     MODEL_ID,
     OpenRouterProvider,
     model_route,
@@ -261,6 +260,7 @@ from atlas_reviewer.review_wide import (
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
+    EXEC_STDIN_MAX_BYTES,
     FIRST_FRAME_BUDGET_S,
     SETUP_FILE_MAX_BYTES,
     TOOLCHAIN_ROOT,
@@ -1957,17 +1957,20 @@ def _agentic_limits(args: argparse.Namespace, env: Mapping[str, str]) -> Agentic
     return limits
 
 
-def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
+def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal | None:
+    """The opt-in key ceiling: ``--key-ceiling-usd`` over the env, and
+    ``None`` -- no ceiling, the key's own limit is not checked -- when
+    neither is set. The per-review budgets remain the spend control."""
     raw = getattr(args, "key_ceiling_usd", None)
     if raw == "":
         raise UsageError(
             "--key-ceiling-usd was given an empty value; set a positive number "
-            "of dollars, or omit it to keep the $5.00 pilot ceiling"
+            "of dollars, or omit it to leave the key's own credit limit unchecked"
         )
     if raw is None:
         raw = env.get(ENV_KEY_CEILING_USD)
     if raw is None or raw == "":
-        return KEY_LIMIT_MAX_USD
+        return None
     try:
         value = Decimal(raw)
     except InvalidOperation:
@@ -2904,6 +2907,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="pass-through: the scripted lens replies that drive the offline review",
     )
     probe.add_argument("--model", help="pass-through: the review's model")
+    _key_ceiling_arg(probe)
+    probe.add_argument(
+        "--provider",
+        choices=PROVIDER_CHOICES,
+        default=None,
+        help=(
+            "pass-through: the review's provider; a live probe defaults "
+            "to openrouter (the offline rehearsal needs none)"
+        ),
+    )
     probe.add_argument(
         "--repetition",
         type=int,
@@ -3187,8 +3200,9 @@ def _key_ceiling_arg(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "most the OpenRouter key's own credit limit may be "
-            f"(default ${KEY_LIMIT_MAX_USD}; env ATLAS_KEY_CEILING_USD). "
-            "A preflight that finds a higher limit names this setting."
+            "(env ATLAS_KEY_CEILING_USD); unset, the key's own limit is "
+            "not checked and the per-review budgets cap the spend. A "
+            "preflight that finds a higher limit names this setting."
         ),
     )
 
@@ -3423,7 +3437,21 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         )
     if args.verify_model and not args.allow_live_inference:
         raise UsageError("--verify-model needs --allow-live-inference")
-    rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    if args.allow_live_inference and args.lens_script:
+        raise UsageError(
+            "--lens-script is a dry-run fixture: it cannot drive a live "
+            "probe -- drop it or drop --allow-live-inference"
+        )
+    if args.provider is None and args.allow_live_inference:
+        # A live review needs a live provider: eval-run defaults to
+        # offline, which its own live branch refuses only after the
+        # probe's front pass, so the probe resolves the default the
+        # operator's live run means and forwards it.
+        args.provider = "openrouter"
+    try:
+        rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+    except EvalFormatError as exc:
+        raise UsageError(f"--rows {args.rows}: {exc}") from exc
     pr_rows = [row for row in rows if row.pr == args.pr]
     if not pr_rows:
         raise UsageError(f"the rows carry no rows for pull request {args.pr}")
@@ -3442,7 +3470,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     # missing key or env refuses before the review spends.
     judge_provider = (
         _bench_provider(
-            run, args.judge_model, getattr(args, "openrouter_factory", None)
+            run,
+            args.judge_model,
+            args,
+            getattr(args, "openrouter_factory", None),
         )
         if args.judge_model
         else None
@@ -3451,6 +3482,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         _bench_provider(
             run,
             args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID,
+            args,
             getattr(args, "openrouter_factory", None),
         )
         if args.allow_live_inference and args.verify_script is None
@@ -3475,7 +3507,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     if not run_file.is_file():
         run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
         return code
-    recorded = load_run(run_file)
+    try:
+        recorded = load_run(run_file)
+    except EvalFormatError as exc:
+        raise UsageError(f"--run-file {run_file}: {exc}") from exc
     benchmarks = []
     for version in _row_versions(pr_rows):
         version_rows = [row for row in pr_rows if row.version == version]
@@ -3531,6 +3566,8 @@ def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
         ("--pool-size", args.pool_size),
         ("--lens-script", args.lens_script),
         ("--model", args.model),
+        ("--key-ceiling-usd", args.key_ceiling_usd),
+        ("--provider", args.provider),
     ):
         if value:
             argv.extend((flag, value))
@@ -3665,11 +3702,21 @@ def _probe_grounding_inputs(fixture: Path) -> None:
             "step's quote check grounds the golden spans on it -- build the "
             "fixture with snapshot-build"
         )
-    refused = refused_archive(head_tree.read_bytes())
+    data = head_tree.read_bytes()
+    refused = refused_archive(data)
     if refused is not None:
+        if len(data) > EXEC_STDIN_MAX_BYTES:
+            # The tree was built with snapshot-build: the cap is the
+            # review's own, and rebuilding cannot shrink the target
+            # repo's tree. Raising the cap is a pending design decision.
+            hint = (
+                "the target repo's tree is over the review's archive "
+                "limit and snapshot-build cannot shrink it"
+            )
+        else:
+            hint = "build the fixture with snapshot-build"
         raise UsageError(
-            f"the fixture's head tree is refused ({head_tree}): {refused} -- "
-            "build the fixture with snapshot-build"
+            f"the fixture's head tree is refused ({head_tree}): {refused} -- {hint}"
         )
     if not pull_diff.is_file():
         raise UsageError(
@@ -3772,6 +3819,7 @@ def _verify_drops(path_text: str) -> dict[str, str]:
 def _bench_provider(
     run: _Run,
     model_id: str,
+    args: argparse.Namespace,
     openrouter_factory: Callable[[str, CallLimits], OpenRouterProvider] | None = None,
 ) -> OpenRouterProvider:
     """One live provider for the probe's own model calls (the judge's or
@@ -3780,7 +3828,10 @@ def _bench_provider(
     ``openrouter_factory`` builds the provider instead -- the tests'
     seam, so a test can preflight a fake without a network. Never
     constructed by a test otherwise: the tests drive the scripted judge
-    and the scripted verify."""
+    and the scripted verify. The key ceiling resolves once here, the
+    same ``--key-ceiling-usd``/``ATLAS_KEY_CEILING_USD`` resolution the
+    review's own provider takes -- a probe's side calls must not buy
+    more key headroom than the review they serve."""
     key = _require_env(run.env, ENV_OPENROUTER_KEY)
     if openrouter_factory is not None:
         provider = openrouter_factory(key, CallLimits())
@@ -3800,6 +3851,7 @@ def _bench_provider(
         provider = OpenRouterProvider(
             UrllibTransport(), key, limits=CallLimits(), model_id=model_id
         )
+    provider.key_ceiling = _key_ceiling(args, run.env)
     try:
         provider.preflight()
     except BoundaryError as exc:
