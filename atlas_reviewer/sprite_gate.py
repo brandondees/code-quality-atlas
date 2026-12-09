@@ -470,6 +470,21 @@ class ReviewGate:
     def exists(self, name: str) -> bool:
         return self._api.exists(name)
 
+    # The fork-flow operations: the gate delegates them to the api it
+    # wraps, so a gated review on a backend that carries them (the beta)
+    # forks through the gate, and one that does not (Sprites 1) answers
+    # with the adapter's own typed refusal.
+    def checkpoint(self, name: str, checkpoint_id: str, timeout_s: float) -> str:
+        return self._api.checkpoint(name, checkpoint_id, timeout_s)
+
+    def fork(
+        self, name: str, checkpoint_id: str, new_name: str, timeout_s: float
+    ) -> str:
+        return self._api.fork(name, checkpoint_id, new_name, timeout_s)
+
+    def keep_awake(self, name: str, duration_ms: int) -> None:
+        self._api.keep_awake(name, duration_ms)
+
 
 def review_gate(
     api: SpritesApi,
