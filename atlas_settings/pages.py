@@ -218,7 +218,7 @@ _TIER_OPTIONS = ("", "fast", "standard", "strong")
 
 
 def _tier_floor_section(model_tier_floor: str | None, csrf: str) -> str:
-    """The model-tier floor (D1180): a closed list, so the page never
+    """The model-tier floor (D1173): a closed list, so the page never
     renders a stored value it did not offer."""
     current = model_tier_floor if model_tier_floor in _TIER_OPTIONS else ""
     options = "".join(

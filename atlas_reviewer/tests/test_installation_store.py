@@ -843,7 +843,7 @@ def test_a_record_with_an_unusable_review_limit_fails_closed(tmp_path, extra):
 
 
 def test_the_tier_floor_is_set_cleared_and_survives_other_writes(tmp_path):
-    """D1180."""
+    """D1173."""
     store = _store(tmp_path)
     assert store.set_tier_floor("12345", "strong").model_tier_floor == "strong"
     store.set_review_limits("12345", Decimal(15), None)

@@ -627,7 +627,7 @@ def test_a_refused_review_limit_changes_nothing(tmp_path: Path) -> None:
 
 
 def test_the_admin_sets_and_clears_the_tier_floor(tmp_path: Path) -> None:
-    """D1180: a closed list of tier names, audited as its own action."""
+    """D1173: a closed list of tier names, audited as its own action."""
     world = build_world(tmp_path)
     sign_in(world)
     assert "Current floor: none set" in world.page_text()

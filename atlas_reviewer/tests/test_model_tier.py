@@ -120,7 +120,7 @@ def test_every_source_serving_the_standard_model_must_serve_each_tier():
 
 
 def test_an_installation_floor_raises_a_lower_tier_and_leaves_a_higher_one():
-    """D1180: the floor only raises, and a repo cannot go below it."""
+    """D1173: the floor only raises, and a repo cannot go below it."""
     raised = choose_tier(None, (), PATHS, TIERED, floor=STRONG)
     assert (raised.tier, raised.model) == (STRONG, "vendor/large-1")
     assert "installation's settings-page tier floor is strong" in raised.note

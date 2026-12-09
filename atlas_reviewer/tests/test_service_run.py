@@ -2493,7 +2493,7 @@ def test_the_child_env_carries_the_tier_models():
 
 
 def test_the_child_env_carries_the_installations_tier_floor():
-    """D1180: set by the parent from the store, never passed through."""
+    """D1173: set by the parent from the store, never passed through."""
     parent = {"PATH": "/usr/bin", "ATLAS_INSTALLATION_MODEL_TIER_FLOOR": "fast"}
     assert "ATLAS_INSTALLATION_MODEL_TIER_FLOOR" not in child_env(parent)
     env = child_env(parent, installation=InstallationLimits(tier_floor="strong"))

@@ -3586,7 +3586,7 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
 
 
 def test_a_dry_run_applies_the_installations_tier_floor(tmp_path):
-    """D1180 end to end: the floor reaches the review through its
+    """D1173 end to end: the floor reaches the review through its
     environment and raises a repo that set no tier of its own."""
     fixtures = _fixture_copy(tmp_path)
     code, out, err = _agentic_on(

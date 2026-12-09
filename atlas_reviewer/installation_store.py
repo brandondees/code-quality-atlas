@@ -195,7 +195,7 @@ class InstallationRecord:
     review_ceiling_usd: Decimal | None = None
     review_wall_s: int | None = None
     # The lowest model tier the installation's reviews may run on
-    # (D1180), one of `model_tier.TIERS`; None means no floor.
+    # (D1173), one of `model_tier.TIERS`; None means no floor.
     model_tier_floor: str | None = None
 
     @property
@@ -486,7 +486,7 @@ class InstallationStore:
     def set_tier_floor(
         self, installation: str, floor: str | None
     ) -> InstallationRecord:
-        """Set or clear the installation's model-tier floor (D1180): the
+        """Set or clear the installation's model-tier floor (D1173): the
         lowest tier its repos' reviews may run on, one of
         `model_tier.TIERS`, or nothing. The store keeps the tier's name;
         which model serves it is the operator's setting."""

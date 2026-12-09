@@ -7890,7 +7890,7 @@ def test_the_limits_resolver_raises_on_a_broken_store(tmp_path):
 
 
 def test_the_limits_resolver_answers_the_stored_tier_floor(tmp_path):
-    """D1180."""
+    """D1173."""
     from atlas_reviewer.service import _installation_limits_source
 
     store = _installation_store(tmp_path)

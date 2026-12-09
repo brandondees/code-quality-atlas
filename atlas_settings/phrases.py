@@ -119,7 +119,7 @@ LIMITS_REFUSED = (
     "for no default. Nothing was changed"
 )
 
-# The model-tier floor (D1180): what it does, and the refusal for a
+# The model-tier floor (D1173): what it does, and the refusal for a
 # value that is not one of the page's own options.
 TIER_FLOOR_STATEMENT = (
     "The lowest model tier a review of any repository this installation "

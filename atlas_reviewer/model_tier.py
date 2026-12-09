@@ -105,7 +105,7 @@ def choose_tier(
     so. The note names tiers, counts and operator settings only, never a
     path or a pattern.
 
-    D1180: `floor` is the installation's tier floor, set by its admin on
+    D1173: `floor` is the installation's tier floor, set by its admin on
     the settings page. It is applied last and only raises: a repo below
     the floor runs at the floor, and a repo at or above it is left
     alone. A repo cannot lower it."""
