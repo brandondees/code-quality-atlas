@@ -324,10 +324,12 @@ def test_a_run_claim_does_not_span_lines():
 
 
 def test_a_count_in_a_run_claim_shape_is_not_a_claim():
-    """The figure inside the claim shape answers the run id's own shape: a
-    count in parentheses after a SHA -- "retried (run 3 times)" -- is not a
-    claim about where a run ran (the mutant that reads any figure in the
-    claim shape names the lineage commit and fails here)."""
+    """A count in parentheses some words after a SHA -- "retried (run 3
+    times)" -- is neither a run citation nor a claim about where a run
+    ran: the count is not a run id, and it does not sit directly in the
+    claim shape (the mutant that loosens the run-id figure's minimum
+    cites run 3 and fails here; the claim figure's own minimum is pinned
+    by the adjacent shape in the next test)."""
     text = _section(
         f"The rebase commit `{OTHER_SHA[:8]}` was retried (run 3 times).",
         commits=_commits((OTHER_SHA, "Keep the round log")),

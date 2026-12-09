@@ -95,13 +95,9 @@ def skip_reason(row: BenchRow) -> str | None:
     The Python slice first (Brandon, 2026-12-07); a left-side span names
     lines the pull request removes, which the head-side rule cannot see;
     a row without a line span has nothing to sit inside."""
-    if row.language not in SLICE_LANGUAGES:
-        return f"language {row.language} is outside the scored slice"
-    if row.side == LEFT:
+    if row.side == LEFT and row.language in SLICE_LANGUAGES:
         return "the golden span sits on the diff's left side"
-    if row.line_start is None:
-        return "the golden carries no line span"
-    return None
+    return verify_skip_reason(row)
 
 
 def verify_skip_reason(row: BenchRow) -> str | None:

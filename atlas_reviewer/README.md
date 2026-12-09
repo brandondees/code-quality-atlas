@@ -177,10 +177,10 @@ consequence differs per event:
   retargets and merges with no further push is never reviewed on its new
   base;
 - skipping all four means the repository is never reviewed
-automatically — and, with the comment trigger above in place, that is
-not the same as never reviewed: an owner's `/atlas review` comment still
-queues the review of the current head, because the trigger is a request,
-not an event, and does not go through this narrowing.
+  automatically — and, with the comment trigger above in place, that is
+  not the same as never reviewed: an owner's `/atlas review` comment
+  still queues the review of the current head, because the trigger is a
+  request, not an event, and does not go through this narrowing.
 
 The owner decides; the service records every skip with its reason so the
 decision's effect is visible in the telemetry.
@@ -1748,14 +1748,13 @@ comma-separated `name=value` pairs (an `Authorization` header belongs
 here). The service parent passes all three settings through to the
 review child's environment allowlist, so an agentic review exports its
 spans when the operator sets them on the deployment (D105's stack).
-Those values are scrubbed
-like the other controller credentials — the parent's scrubber holds
-what the child holds before the child starts: the whole headers line,
-each pair's value, and the scheme-stripped token a `Bearer`, `Basic`,
-or `token` value carries. A `Bearer`, `Basic`, or `token`
-scheme is split off, and the credential is scrubbed on its own.
-`ATLAS_OTEL_EXPORT_BODIES` exports
-scrubbed prompt and completion text only when the value is exactly `1`.
+Those values are scrubbed like the other controller credentials — the
+parent's scrubber holds what the child holds before the child starts:
+the whole headers line, each pair's value, and the scheme-stripped token
+a `Bearer`, `Basic`, or `token` value carries. A `Bearer`, `Basic`, or
+`token` scheme is split off, and the credential is scrubbed on its own.
+`ATLAS_OTEL_EXPORT_BODIES` exports scrubbed prompt and completion text
+only when the value is exactly `1`.
 An LLM span records cache-read and cache-write prompt tokens when the
 reply reports them (`llm.token_count.prompt_details.cache_read` and
 `cache_write`), and omits each one that was not reported. It records
@@ -2158,9 +2157,10 @@ no `exclude`, so the response carries the turn's `reasoning_details`
 back, and the tool loop replays them unmodified and in order on that
 turn's assistant message in the next request (the same document's
 "Preserving Reasoning" instruction) -- the reasoning stays in memory
-only, reaching no file, draft, trace or log, and a response without
-`reasoning_details` produces the assistant message the service always
-sent. `cache_control` is sent on every Anthropic-family
+only, reaching no file, draft, trace or log, and a response without a
+non-empty `reasoning_details` array of objects (none, an empty one, a
+non-array, or one carrying a non-object entry) produces the assistant
+message the service always sent. `cache_control` is sent on every Anthropic-family
 route (`anthropic/...`) even when no row lists it. OpenRouter does not
 advertise the parameter, and a ZDR Bedrock endpoint still honors it.
 Other models keep the intersection. Turning ZDR off does not change
@@ -3035,8 +3035,9 @@ D41 records the 2026-11-12 probe that did.
   retry (D58), one logical turn's request can be sent up to
   2 × (`call_retries` + 1) times per attempt — 4 at the default. `pool_size` is 1 to 16. It defaults to
   1, and `agentic-review` uses 16 when neither `--pool-size` nor
-  `ATLAS_POOL_SIZE` is set, so every planned lens starts together (the
-  all-at-once decision). `create_retries` is how many times a 429'd
+  `ATLAS_POOL_SIZE` is set, so every planned lens up to that ceiling
+  starts together (the all-at-once decision); a wider plan still queues
+  behind the pool. `create_retries` is how many times a 429'd
   Sprite create waits and retries before giving up (D62): 0 to 24,
   default 6, the waits doubling from 2s capped at 60s, so the default
   spends about two minutes where #636's three waits spent 7. A Retry-After

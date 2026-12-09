@@ -2535,10 +2535,8 @@ class Bridge:
                 for spec in specs
             )
         contents = self._contents.get(Rev.HEAD, {})
-        groups = sweep_groups(
-            specs, contents,
-            frozenset(path for path in self.changed if _is_test_path(path)),
-        )  # fmt: skip
+        changed_tests = frozenset(path for path in self.changed if _is_test_path(path))
+        groups = sweep_groups(specs, contents, changed_tests)
         grouped: set[SweepSpec] = {spec for group in groups for spec in group.specs}
         out: list[SweepVerdict] = [
             SweepVerdict(

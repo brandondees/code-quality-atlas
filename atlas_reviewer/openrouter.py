@@ -86,8 +86,10 @@
   back, and the tool loop replays them unmodified and in order on that
   turn's assistant message in the next request (the same document's
   "Preserving Reasoning"); the blocks stay in memory only and reach no
-  file, draft, trace or log, and a response without them produces the
-  message the service always sent. `cache_control` is sent on every
+  file, draft, trace or log, and a response without a non-empty array
+  of reasoning-detail objects (none, an empty one, a non-array, or one
+  carrying a non-object entry) produces the message the service always
+  sent. `cache_control` is sent on every
   Anthropic-family route (`anthropic/...`) even when no row lists it:
   OpenRouter does not advertise the parameter, and a ZDR Bedrock
   endpoint still honors it (D57, amending D51). Other models keep the

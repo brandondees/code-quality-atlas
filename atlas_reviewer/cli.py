@@ -3903,8 +3903,8 @@ def _probe_grounding_inputs(fixture: Path, unpack: UnpackLimits) -> None:
     if refused is not None:
         if len(data) > unpack.max_archive_bytes:
             # The tree was built with snapshot-build: the cap is the
-            # review's own, and rebuilding cannot shrink the target
-            # repo's tree. Raising the cap is a pending design decision.
+            # review's own configured `unpack.max_archive_bytes` (D1111),
+            # and rebuilding cannot shrink the target repo's tree.
             hint = (
                 "the target repo's tree is over the review's archive "
                 "limit and snapshot-build cannot shrink it"

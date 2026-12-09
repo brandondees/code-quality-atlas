@@ -332,7 +332,7 @@ def _review_bodies(github: GitHub, method: str) -> list[dict[str, object]]:
 def test_reason_class_reads_only_the_fixed_labels():
     cap = (
         "review exited 3: \natlas-reviewer: source tree refused: "
-        "BASE is 9500 bytes, over the 9437184-byte upload cap"
+        "BASE is 134217729 bytes, over the 134217728-byte upload cap"
     )
     assert reason_class("superseded") == SUPERSEDED
     assert reason_class("review deadline") == "deadline"
@@ -361,15 +361,15 @@ def test_no_part_of_the_childs_stderr_reaches_a_status_body():
     """The mapping picks a class from the tail by pattern; the tail's own
     text -- where a secret or a path could sit -- is never returned."""
     tail = (
-        "review exited 3: source tree refused: BASE is 9500 bytes, over "
-        "the 9437184-byte upload cap; SECRET_TOKEN_VALUE was here"
+        "review exited 3: source tree refused: BASE is 134217729 bytes, over "
+        "the 134217728-byte upload cap; SECRET_TOKEN_VALUE was here"
     )
     reason = reason_class(tail)
     body = status_body(EVENT, REFUSED, reason)
     assert reason == SIZE_CAP
     assert "SECRET_TOKEN_VALUE" not in body
-    assert "BASE is 9500" not in body
-    assert "9437184" not in body
+    assert "BASE is 134217729" not in body
+    assert "134217728" not in body
 
 
 def test_phase_for_error_sorts_refusals_from_failures():
@@ -1358,7 +1358,7 @@ def test_the_ack_precedes_the_child_so_a_staging_refusal_is_visible(tmp_path):
             False,
             error=(
                 "review exited 3: \natlas-reviewer: source tree refused: "
-                "BASE is 9500 bytes, over the 9437184-byte upload cap"
+                "BASE is 134217729 bytes, over the 134217728-byte upload cap"
             ),
         )
 
