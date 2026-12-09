@@ -54,7 +54,18 @@ class FileLedger:
 
     def clear(self, name: str) -> None:
         with self._lock:
-            remaining = [n for n in self.pending() if n != name]
+            # The rewrite goes through the entries, not `pending()`: the
+            # annotation is the record's backend, and a clear that
+            # stripped it would leave the surviving records unannotated
+            # -- the next crash's sweep would then take a 404 from the
+            # default organization as absence of a runner the beta
+            # organization may still host.
+            seen: set[str] = set()
+            remaining = [
+                f"{n} {b}" if b else n
+                for n, b in self._entries()
+                if n != name and not (n in seen or seen.add(n))
+            ]
             tmp = self._path.with_name(self._path.name + ".clearing")
             _write_synced(tmp, "w", "".join(n + "\n" for n in remaining))
             tmp.replace(self._path)

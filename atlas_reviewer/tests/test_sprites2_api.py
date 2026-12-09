@@ -169,11 +169,22 @@ def test_a_rate_limited_create_carries_its_retry_after():
 def test_set_memory_limit_verifies_the_created_config():
     t = Recorder(ok({"name": NAME, "config": {"max_ram_gb": 1.0}}))
     Sprites2Client(t, "t").set_memory_limit(NAME, 1024)
-    t = Recorder(ok({"name": NAME, "config": {"max_ram_gb": 4.0}}))
+    t = Recorder(
+        ok(
+            {"name": NAME, "config": {"max_ram_gb": 4.0}},
+            headers={"X-Request-Id": "req-mem"},
+        )
+    )
     try:
         Sprites2Client(t, "t").set_memory_limit(NAME, 1024)
     except BoundaryError as exc:
         assert "mismatched cap" in str(exc)
+        # The mismatch is a Sprites failure like any other: the read-back's
+        # endpoint and the response's request id ride the error, so the
+        # service's failure relay carries it instead of dropping it.
+        assert exc.endpoint.startswith("GET ")
+        assert f"{API_S}/v1/sprites/{NAME}" in exc.endpoint
+        assert exc.request_id == "req-mem"
     else:
         raise AssertionError("the mismatched memory did not raise")
 

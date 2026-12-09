@@ -120,6 +120,41 @@ def test_file_ledger_round_trip(tmp_path):
     not Path("/proc/self/fd").is_dir(),
     reason="/proc/self/fd is how this test maps an fsynced fd to a path",
 )
+def test_a_clear_keeps_the_surviving_records_backends(tmp_path):
+    """The rewrite a clear does must not strip the annotation: a record's
+    backend is what keeps another organization's sweep from taking a 404
+    there as absence of a runner this one may still host, so clearing
+    one name leaves the survivor's backend on its line."""
+    ledger = FileLedger(tmp_path / "runners.ledger", backend="sprites2")
+    ledger.record("cqa-rev-20261209-010000-aaaaaa")
+    ledger.record("cqa-rev-20261209-010000-bbbbbb")
+    ledger.clear("cqa-rev-20261209-010000-aaaaaa")
+    assert ledger.backends() == {"cqa-rev-20261209-010000-bbbbbb": "sprites2"}
+
+
+def test_a_clear_then_sweep_keeps_the_other_backends_record(tmp_path, monkeypatch):
+    """The end-to-end shape of the leak: a sprites2 review's teardown
+    clears one runner, the machine crashes before it clears the rest,
+    and a Sprites 1 sweep later reads the ledger -- the surviving record
+    keeps its annotation, so the default backend's sweep reports it kept
+    instead of taking a 404 there as verified absence."""
+    from atlas_reviewer.fakes import FakeSprites
+    from atlas_reviewer.ledger import FileLedger
+    from atlas_reviewer.runner import sweep
+
+    ledger = FileLedger(tmp_path / "runners.ledger", backend="sprites2")
+    ledger.record("cqa-rev-20261209-010000-aaaaaa")
+    ledger.record("cqa-rev-20261209-010000-bbbbbb")
+    ledger.clear("cqa-rev-20261209-010000-aaaaaa")
+
+    api = FakeSprites()
+    results = sweep(api, FileLedger(tmp_path / "runners.ledger"), backend="sprites1")
+    assert results["cqa-rev-20261209-010000-bbbbbb"].kept == "recorded under sprites2"
+    assert FileLedger(tmp_path / "runners.ledger", backend="sprites2").pending() == (
+        "cqa-rev-20261209-010000-bbbbbb",
+    )
+
+
 def test_ledger_writes_and_their_directory_are_synced(tmp_path, monkeypatch):
     import os
 

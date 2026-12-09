@@ -298,14 +298,20 @@ class Sprites2Client(SpritesClient):
         from the Sprite's own record -- a mismatch is the fail-closed
         answer, the same direction the deny-all read-back fails."""
         resp = self._call("GET", self._path(name))
+        url = f"{self._api_url}{self._path(name)}"
         reported = _created_ram_gb(resp)
         requested = limit_mb / 1024
         if reported is None or abs(reported - requested) > RAM_TOLERANCE_GB:
-            raise BoundaryError(
-                f"Sprites 2 runner {name} reports "
-                f"{reported!r} GiB of memory against the {requested:g} GiB "
-                "the review sets; Sprites 2 takes memory at create, so a "
-                "mismatched cap is not a review to continue"
+            raise mark_failure(
+                BoundaryError(
+                    f"Sprites 2 runner {name} reports "
+                    f"{reported!r} GiB of memory against the {requested:g} GiB "
+                    "the review sets; Sprites 2 takes memory at create, so a "
+                    "mismatched cap is not a review to continue"
+                ),
+                "GET",
+                url,
+                resp,
             )
 
 
