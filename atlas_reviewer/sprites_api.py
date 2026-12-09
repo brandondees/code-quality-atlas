@@ -207,11 +207,12 @@ def _body_retryable(resp: HttpResponse) -> bool | None:
     """The `retryable` field the error body carries (the Sprites
     MessageError schema: "whether retrying the same request may succeed"),
     when the body is a readable JSON object carrying a boolean. Any other
-    shape -- no body, a truncated one, a plain-text error -- is None, and
-    the caller's status-based read stays in charge."""
+    shape -- no body, a truncated one, a plain-text error, a body nested
+    too deep for the parser -- is None, and the caller's status-based
+    read stays in charge."""
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if isinstance(data, dict) and isinstance(data.get("retryable"), bool):
         return data["retryable"]
@@ -226,18 +227,19 @@ def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
     `sprite_creation_rate_limited` (with `limit`, `window_seconds` and
     `retry_after_seconds`) is the creation rate. An unreadable body --
     none, a truncated one, a plain-text error, JSON that is not an
-    object -- is `(None, None)`, and the caller's status-based read
-    stays in charge; a `code` that is not one of the two documented
-    codes is still carried, so a caller can see what the server
-    actually said. A `retry_after_seconds` must be a finite,
-    non-negative number to be a wait: `Infinity` and `NaN` -- which
-    `json.loads` accepts and no wait can honor -- are unreadable, None,
-    and the schedule stands in. A finite value, however large, is
-    passed through as the server named it; what bounds the wait it
-    becomes is the caller's own cap, not this read."""
+    object, or a hostile body nested too deep for the parser -- is
+    `(None, None)`, and the caller's status-based read stays in charge;
+    a `code` that is not one of the two documented codes is still
+    carried, so a caller can see what the server actually said. A
+    `retry_after_seconds` must be a finite, non-negative number to be a
+    wait: `Infinity` and `NaN` -- which `json.loads` accepts and no wait
+    can honor -- are unreadable, None, and the schedule stands in. A
+    finite value, however large, is passed through as the server named
+    it; what bounds the wait it becomes is the caller's own cap, not
+    this read."""
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return None, None
     if not isinstance(data, dict):
         return None, None
@@ -289,7 +291,7 @@ def _write_response_size(resp: HttpResponse) -> int | None:
     the caller's digest gate is what verifies the write."""
     try:
         data = json.loads(resp.body)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     size = data.get("size") if isinstance(data, dict) else None
     return size if type(size) is int and size >= 0 else None
@@ -377,7 +379,7 @@ class SpritesClient:
         resp = self._call("GET", f"{self._path(name)}/policy/network")
         try:
             data = json.loads(resp.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
             raise BoundaryError("Sprites network policy read-back is not JSON") from exc
         if not isinstance(data, dict):
             raise BoundaryError("Sprites network policy read-back is not an object")
@@ -478,7 +480,7 @@ class SpritesClient:
         resp = self._call("GET", "/v1/sprites")
         try:
             data = json.loads(resp.body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
             raise BoundaryError("Sprites org limits read-back is not JSON") from exc
         if not isinstance(data, dict):
             raise BoundaryError("Sprites org limits read-back is not an object")

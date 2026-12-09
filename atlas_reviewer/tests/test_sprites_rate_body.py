@@ -109,6 +109,46 @@ def test_an_error_code_that_is_not_a_string_is_not_carried(code):
     assert caught.value.error_code is None
 
 
+def test_an_unknown_string_error_code_is_still_carried():
+    """The two documented codes are what the document names, not all the
+    server may ever say: a string code the parser does not know is still
+    the server's own word, and it travels on the error for the caller to
+    see and record."""
+    transport = Recorder(ok({"error": "warm_pool_exhausted"}, status=429))
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code == "warm_pool_exhausted"
+
+
+def test_a_body_nested_too_deep_for_the_parser_is_an_unreadable_body():
+    """A hostile or misbehaving proxy's deeply nested 429 body is an
+    unreadable body -- a rate signal with no readable shape -- not an
+    unclassified crash: the parser's recursion limit is one more shape
+    the read fails closed on."""
+    deep = b"[" * 20000 + b"0" + b"]" * 20000
+    transport = Recorder(ok(body=deep, status=429))
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code is None
+    assert caught.value.retry_after is None
+
+
+def test_an_unreadable_retry_after_header_leaves_the_body_seconds_the_wait():
+    """The body's `retry_after_seconds` is the wait when the header is
+    absent *or unreadable* -- a header that names no readable wait is no
+    read at all, not a reason to ignore the body's own number."""
+    transport = Recorder(
+        ok(
+            {"error": _RATE, "retry_after_seconds": 30},
+            status=429,
+            headers={"Retry-After": "soon"},
+        )
+    )
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.retry_after == 30.0
+
+
 def test_a_429_body_with_an_unreadable_seconds_is_carried_as_none():
     transport = Recorder(
         ok({"error": _RATE, "retry_after_seconds": "soon"}, status=429)
