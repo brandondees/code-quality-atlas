@@ -22,7 +22,7 @@ Attribute names are the OpenInference semantic conventions
 ``llm.model_name``, ``llm.token_count.*``, ``llm.token_count.prompt_details.cache_read``,
 ``llm.token_count.prompt_details.cache_write``, ``llm.provider``,
 ``llm.cost.total``, ``llm.finish_reason``, ``input.value``, ``output.value``,
-``tool.name``, ``tool.parameters``. ``atlas.*`` attributes are this
+``input.mime_type``, ``output.mime_type``, ``tool.name``, ``tool.parameters``. ``atlas.*`` attributes are this
 service's own, including ``atlas.provider_endpoint``, ``atlas.cost_usd``,
 ``atlas.reservation_usd``, ``atlas.zdr_required``, and
 ``atlas.cache_control``. The lens span carries the lens's totals over its
@@ -805,10 +805,13 @@ def _model_attributes(
         message.text for message in request.messages if isinstance(message, UserText)
     )
     note.set("input.value", "\n".join(texts))
+    note.set("input.mime_type", "text/plain")
     if isinstance(reply, FinalReply):
         note.set("output.value", reply.text)
+        note.set("output.mime_type", "text/plain")
     elif isinstance(reply, ToolCalls):
         note.set("output.value", _calls_json(reply))
+        note.set("output.mime_type", "application/json")
 
 
 def _caught(note: _Note, caught: Exception | None) -> None:

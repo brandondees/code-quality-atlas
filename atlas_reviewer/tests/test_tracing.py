@@ -148,6 +148,8 @@ def test_spans_nest_under_the_review_and_omit_bodies_and_secrets():
     assert model_attrs["atlas.latency_s"] > 0
     assert "input.value" not in model_attrs
     assert "output.value" not in model_attrs
+    assert "input.mime_type" not in model_attrs
+    assert "output.mime_type" not in model_attrs
     assert tool_attrs["tool.name"] == "read_file"
     assert tool_attrs["atlas.tool.result_bytes"] == 20
     assert tool_attrs["atlas.tool.status"] == "ok"
@@ -178,6 +180,8 @@ def test_bodies_are_exported_only_when_asked_and_still_scrubbed():
     assert SECRET not in attrs["input.value"]
     assert SECRET not in attrs["output.value"]
     assert "[REDACTED:" in attrs["input.value"]
+    assert attrs["input.mime_type"] == "text/plain"
+    assert attrs["output.mime_type"] == "text/plain"
 
 
 def test_the_exporter_timeout_is_the_export_setting_not_the_flush_wait(monkeypatch):
@@ -544,6 +548,9 @@ def test_tool_calls_are_the_completion_body_when_bodies_are_on():
     assert attrs["llm.finish_reason"] == "tool_calls"
     assert "diff_file" in attrs["output.value"]
     assert "sys" in attrs["input.value"] and "u" in attrs["input.value"]
+    assert attrs["input.mime_type"] == "text/plain"
+    assert json.loads(attrs["output.value"])
+    assert attrs["output.mime_type"] == "application/json"
 
 
 def test_export_is_off_by_default_and_headers_stay_out_of_repr():

@@ -1663,6 +1663,13 @@ and prints the gate. It does not call a model, GitHub, or Phoenix.
 python -m atlas_reviewer eval-parity --runs atlas_reviewer/fixtures/parity-offline
 ```
 
+Both gates are commands a person runs (issue #653). `eval` and
+`eval-parity` are the only commands in `cli.py` that compute a gate
+result, and the webhook service modules (`service*.py`) import neither
+`eval_harness` nor `parity_key`. No review or posting code runs the gate
+or reads its exit code, and the service's review post sends event
+COMMENT whatever the gate would say.
+
 `--fixtures` is a directory of JSON files. A file with `output` and no
 `candidate` is a reference row (the Phoenix dataset shape: `input`,
 `output`, `metadata`). A file with `candidate` is scored. `--gate` exits 1 unless the directory has a passing pair for every
@@ -1827,7 +1834,13 @@ exception. The scrubbed message is the span status, including when the
 review or lens span itself raises. One exporter serves the process. The SDK's own exit hook is off. At
 process exit the controller flushes that exporter and waits at most one
 second, so a review that exits immediately still exports its spans and
-a dead collector does not hold the process open. A lens does
+a dead collector does not hold the process open. Export is best-effort
+(issue #653): a finished span goes onto an in-memory queue and a
+background thread sends the batches, each request with a 30 second
+timeout. Spans the collector does not accept, because it is down or
+slow, are lost, and so are spans still queued when the one-second exit
+wait ends. Ending a span does not wait for its export, and the review
+does not read an export's result. A lens does
 not shut it down, and a provider a review still holds is not replaced
 out from under it. A caller that has already opened the review span gets
 a lens span under it. A lens that runs on a worker thread has to be
