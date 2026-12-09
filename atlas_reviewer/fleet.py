@@ -34,7 +34,7 @@ from atlas_reviewer.bridge_staging import (
     UnpackLimits,
     stage,
 )
-from atlas_reviewer.ports import Clock, RunnerLedger, SpritesApi
+from atlas_reviewer.ports import Clock, RunnerLedger, SpritesApi, context_target
 from atlas_reviewer.runner import (
     TOOLCHAIN_ROOT,
     PreparedSprite,
@@ -89,6 +89,21 @@ class ReviewFleet:
     _staged: Staged | None = field(default=None, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _done: threading.Event = field(default_factory=threading.Event, init=False)
+    # The fallback breaker (the 2026-12-09 live review): when the base
+    # never prepared, every lens's fallback runner provisions its own
+    # Sprite -- and when those runners all fail at the same step, the
+    # failure is the review's shared environment, not one lens's bad
+    # luck. Arming records that; the first failure of a signature is
+    # today's bounded one re-provision, and a second failure of the same
+    # signature trips the breaker: no further re-provision of that
+    # failure, and the review's continuation rounds stop handing fresh
+    # runners to lenses that never ran. Without the trip the #1093 review
+    # burned about forty Sprites repeating one broken step.
+    _fallback_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _base_lost: bool = field(default=False, init=False)
+    _failure: str = field(default="", init=False)
+    _fallback_failures: dict[str, str] = field(default_factory=dict, init=False)
+    _tripped: bool = field(default=False, init=False)
 
     def start(
         self,
@@ -120,20 +135,33 @@ class ReviewFleet:
                     deadline_s=deadline_s, pytest_candidates=pytest_candidates,
                     telemetry=self.telemetry,
                 )  # fmt: skip
-                if (
-                    self._prepared.status is not RunnerStatus.COMPLETED
-                    and self.telemetry is not None
-                ):
+                if self._prepared.status is not RunnerStatus.COMPLETED:
+                    # The prepare's own note is the failure's text; the
+                    # breaker arms with it, so a fallback runner failing
+                    # the same way is recognized as the base's failure
+                    # repeating.
+                    self._failure = self._prepared.note
+                    if self.telemetry is not None:
+                        self.telemetry.record(
+                            "fleet", "prepare did not complete",
+                            {
+                                "base": self.base_name,
+                                "status": self._prepared.status.value,
+                                "note": self._prepared.note,
+                            },
+                            status=ERROR,
+                        )  # fmt: skip
+                elif self.telemetry is not None:
+                    # The decision point's success half: a trace or an
+                    # events file can show the base was prepared, not only
+                    # that one was not.
                     self.telemetry.record(
-                        "fleet", "prepare did not complete",
-                        {
-                            "base": self.base_name,
-                            "status": self._prepared.status.value,
-                            "note": self._prepared.note,
-                        },
-                        status=ERROR,
-                    )  # fmt: skip
+                        "fleet",
+                        "base prepared",
+                        {"base": self._prepared.name, "checkpoint": CHECKPOINT_ID},
+                    )
             except Exception as exc:  # noqa: BLE001 - any failed prepare is the fallback's trigger
+                self._failure = str(exc)
                 if self.telemetry is not None:
                     self.telemetry.record(
                         "fleet", "prepare failed",
@@ -144,7 +172,7 @@ class ReviewFleet:
                 self._done.set()
 
         self._thread = threading.Thread(
-            target=run, name="atlas-fleet-prepare", daemon=True
+            target=context_target(run), name="atlas-fleet-prepare", daemon=True
         )
         try:
             self._thread.start()
@@ -192,6 +220,51 @@ class ReviewFleet:
         if self._prepared is not None:
             self._prepared.dispose()
             self._prepared = None
+
+    def failure_note(self) -> str:
+        """The failed prepare's own note, or "" when none is known: the
+        text the fallback breaker seeds its first signature from, so a
+        fallback runner failing the base's own failure repeats a count."""
+        self._done.wait()
+        return self._failure
+
+    def base_lost(self, signature: str) -> None:
+        """Arm the fallback breaker: a lens found the prepared base
+        unavailable. `signature` is the base failure's own normalized
+        note, seeded as the first recorded failure so the first lens
+        fallback failing the same way is already the second data point."""
+        with self._fallback_lock:
+            self._base_lost = True
+            if signature and signature not in self._fallback_failures:
+                self._fallback_failures[signature] = "the prepared base"
+
+    def fallback_failure(self, lens: str, signature: str) -> str:
+        """Record one fallback runner's pre-model failure under the armed
+        breaker, and answer the earlier failure of the same signature --
+        the lens that recorded it, or the prepared base itself -- or ""
+        when this is the first of its signature. A second failure of one
+        signature is the shared environment's answer, and it trips the
+        breaker: no further re-provision of that failure."""
+        with self._fallback_lock:
+            if not self._base_lost:
+                return ""
+            earlier = self._fallback_failures.get(signature)
+            if earlier is not None:
+                self._tripped = True
+                return earlier
+            self._fallback_failures[signature] = lens
+            return ""
+
+    def fallback_failed_like(self, signature: str) -> bool:
+        """Whether the breaker holds a failure of this signature: the
+        continuation rounds' check before they hand a fresh runner to a
+        lens that never ran."""
+        with self._fallback_lock:
+            return self._base_lost and signature in self._fallback_failures
+
+    def tripped(self) -> bool:
+        with self._fallback_lock:
+            return self._tripped
 
     def _prepare(
         self,

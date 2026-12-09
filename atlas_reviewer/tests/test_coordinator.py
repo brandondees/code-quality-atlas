@@ -60,6 +60,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.limit_stop import LimitHit, LimitRefused, hit
 from atlas_reviewer.ports import (
+    WAKEFULNESS_LEASE,
     BoundaryError,
     ByokRefusedError,
     KeyRefusedError,
@@ -3464,13 +3465,17 @@ class UnverifiedFirstDelete(RefusedWriteOnce):
 def _lenses(
     tmp_path, names, model, *, pool=1, models=None, limits=None, sprites=None,
     clock=None, picker_spend=(0, Decimal(0)), trace=None, diff=None, redactor=None,
-    event=None, the_trees=None, telemetry=None, library=None,
+    event=None, the_trees=None, telemetry=None, library=None, tasks_fail="",
     **kw,
 ):  # fmt: skip
     from .test_keepalive import TaskServer, socket_path
 
     tasks = TaskServer(socket_path(tmp_path))
     tasks.start()
+    # A Tasks socket that answers every hold with a 500: the stand-in for
+    # the beta guest whose Tasks POST fails, for the tests that prove a
+    # review never depends on it.
+    tasks.fail = tasks_fail
     sprites = sprites or LocalSprites()
     pending = list(models or [])
     lock = threading.Lock()
@@ -4628,6 +4633,233 @@ def test_a_fleet_whose_base_fails_falls_back_to_per_lens_provisioning(tmp_path):
     assert forks == []
     creates = [c for c in sprites.calls if c[0] == "create"]
     assert len(creates) >= len(PLAN)
+
+
+def test_a_lease_wakefulness_backend_whose_tasks_hold_fails_still_runs_lenses(
+    tmp_path,
+):
+    """The live answer to the fork flow's open question (the 2026-12-09
+    review): the beta image carries the Tasks socket but its guest Tasks
+    POST fails. On the lease-wakefulness backend the guest hold is never
+    attempted -- not on the base, not on a fork, not on a lens's own
+    fallback runner -- so a Tasks socket that refuses everything cannot
+    stop a lens, and every runner's wakefulness is the control-plane
+    lease its provisioning took before the first long-running command."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.sprite_hold import HOLD_SCRIPT_TAG
+
+    class BetaSprites(LocalSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+    api = BetaSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            tasks_fail="POST",
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    # The guest Tasks socket was never touched: no request reached the
+    # server, and no hold exec ever ran inside any runner.
+    assert _lenses.hold_order == []
+    assert not [c for c in sprites.calls if c[0] == "exec" and HOLD_SCRIPT_TAG in c[2]]
+    # Every runner leased awake at provisioning: the base, and one per
+    # fork -- the lease the base took beside its checkpoint counts too.
+    leases = [c[1] for c in sprites.calls if c[0] == "keep_awake"]
+    assert len(leases) == 1 + len(PLAN) + 1, leases
+
+
+def test_a_failed_lens_hold_carries_its_evidence_on_the_span(tmp_path):
+    """A lens hold the guest refuses: the failure's guest exit text and
+    the status its own answer named are on the hold's failure event --
+    the 2026-12-09 trace kept neither. The hold's own text is the
+    events' and the trace's; the draft's lens line renders the fixed
+    NOT RUN reason, not the guest's text."""
+    from atlas_reviewer.sprite_hold import HOLD_SCRIPT_TAG
+    from atlas_reviewer.telemetry import Telemetry
+
+    telemetry = Telemetry(FakeClock())
+
+    class LoudHold(LocalSprites):
+        """The local runner drops the guest's stderr frames, so the
+        failing hold's own answer is carried in this fake's stdout frame
+        -- the text the live exec stream collects from both."""
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if HOLD_SCRIPT_TAG in argv[-1]:
+                self._record("exec", name, argv[-1])
+                return (
+                    b"\x01sprite task socket POST returned HTTP 500\n__ATLAS_EXIT__=1\n"
+                )
+            return LocalSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    result, _sprites = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=LoudHold(), telemetry=telemetry,
+    )  # fmt: skip
+    assert all(lens.state is LensState.NOT_RUN for lens in result.lenses)
+    events = [e for e in telemetry.events if e.step == "lens task hold failed"]
+    assert events
+    event = events[0]
+    assert event.status == "error"
+    assert "HTTP 500" in event.error
+    assert event.fields.get("http_status") == 500
+
+
+def test_a_lease_wakefulness_backend_skips_the_lens_hold(tmp_path):
+    """The coordinator's half of the wakefulness decision, on the
+    per-lens fallback runner a base-less review runs: on a
+    lease-wakefulness backend the guest task hold is not taken -- not
+    even when the runner's own lease was lost -- and the decision is its
+    own recorded event."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.telemetry import Telemetry
+
+    class BetaSprites(LocalSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            # Every lease after the base's own is refused: the fork and
+            # the fallback runners lose their leases, and the review must
+            # still run -- on the long polls, never on the guest hold.
+            if not name.startswith(_sprite_name("fleet-base")):
+                self._record("keep_awake", name, str(duration_ms))
+                raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+            return LocalSprites.keep_awake(self, name, duration_ms)
+
+    api = BetaSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    telemetry = Telemetry(FakeClock())
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, _sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert result.coverage_complete
+    assert all(lens.state is LensState.CLEAN for lens in result.lenses)
+    decided = [e for e in telemetry.events if e.step == "lens wakefulness decided"]
+    assert {e.fields["lens"] for e in decided} == set(PLAN)
+    assert not [e for e in telemetry.events if e.step == "lens task hold failed"]
+    # No hold request ever reached the Tasks socket.
+    assert _lenses.hold_order == []
+
+
+def test_a_base_failure_repeated_by_the_fallbacks_is_bounded_to_one_round(
+    tmp_path, monkeypatch
+):
+    """The 2026-12-09 review's shape: the base never prepared -- its own
+    failure the breaker seeds -- and every lens's fallback runner then
+    failed at that same step. The breaker bounds it: a fallback failure
+    the review already recorded skips the re-provision, the continuation
+    rounds stop handing fresh runners to lenses that never ran, and the
+    skips are their own events. Before the breaker this review burned a
+    re-provision and a continuation round of Sprites per lens."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.telemetry import Telemetry
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class BrokenExecs(LocalSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            raise RefusedError("Sprites HTTP 403 for POST exec")
+
+    api = BrokenExecs()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-base"),
+    )  # fmt: skip
+    telemetry = Telemetry(FakeClock())
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, ScriptedLensModel([]),
+            models=[ScriptedLensModel([]) for _ in PLAN],
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert all(lens.state is LensState.NOT_RUN for lens in result.lenses)
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    # One base plus one fallback runner per lens: the re-provision of a
+    # failure the review already recorded is skipped, and so is every
+    # continuation's fresh runner.
+    assert len(creates) == 1 + len(PLAN), creates
+    assert [c for c in sprites.calls if c[0] == "fork"] == []
+    skipped = [e for e in telemetry.events if e.step == "re-provision skipped"]
+    assert {e.fields["lens"] for e in skipped} == set(PLAN)
+    continued = [e for e in telemetry.events if e.step == "continuation skipped"]
+    assert {e.fields["lens"] for e in continued} == set(PLAN)
+
+
+def test_a_repeated_fallback_failure_trips_the_breaker_and_bounds_the_rounds(
+    tmp_path, monkeypatch
+):
+    """The breaker's second data point: a base that failed on a step the
+    fallback runners do not share, and a fallback runner whose failure
+    then repeats itself. The first failure still earns today's one
+    re-provision; the repeated signature trips the breaker, so the later
+    lenses' re-provisions are skipped and the continuation rounds hand
+    no fresh runner to a lens that never ran."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.telemetry import Telemetry
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    base_name = _sprite_name("fleet-base")
+
+    class BaseCheckpointRefused(LocalSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            if name == base_name:
+                self._record("checkpoint", name, checkpoint_id)
+                raise RefusedError("Sprites HTTP 403 for POST checkpoint")
+            return BaseCheckpointRefused.checkpoint(
+                self, name, checkpoint_id, timeout_s
+            )
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if not name.startswith(base_name):
+                raise RefusedError("Sprites HTTP 403 for POST exec")
+            return BaseCheckpointRefused.exec(
+                self, name, argv, stdin, timeout_s, first_byte_s
+            )
+
+    api = BaseCheckpointRefused()
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    telemetry = Telemetry(FakeClock())
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, ScriptedLensModel([]),
+            models=[ScriptedLensModel([]) for _ in PLAN],
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert all(lens.state is LensState.NOT_RUN for lens in result.lenses)
+    creates = [c for c in sprites.calls if c[0] == "create"]
+    # The base, the first lens's own re-provision (today's bounded one),
+    # and one fallback runner per remaining lens.
+    assert len(creates) == 1 + 2 + (len(PLAN) - 1), creates
+    skipped = [e for e in telemetry.events if e.step == "re-provision skipped"]
+    assert len(skipped) == len(PLAN) - 1
+    continued = [e for e in telemetry.events if e.step == "continuation skipped"]
+    assert {e.fields["lens"] for e in continued} == set(PLAN)
 
 
 def test_a_refused_fork_falls_back_to_the_lens_own_runner(tmp_path):

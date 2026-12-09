@@ -392,6 +392,20 @@ class GitHubReader(Protocol):
 BACKEND_SPRITES1 = "sprites1"
 BACKEND_SPRITES2 = "sprites2"
 
+# How a backend keeps a runner awake across the controller's quiet
+# stretches (a model turn runs on the controller, and a Sprite pauses
+# after about 30 seconds without activity): `tasks` holds it with the
+# in-Sprite Tasks API (the Sprites 1 image's `/.sprite/api.sock`),
+# `lease` takes the control-plane `keep_awake` lease before the first
+# long-running command and never asks the guest Tasks API -- the beta
+# image carries the socket file but its Tasks POST fails (the 2026-12-09
+# live review). An api that names no wakefulness reads as `tasks`, so the
+# fakes and every existing consumer keep the behavior they were built
+# with.
+WAKEFULNESS_TASKS = "tasks"
+WAKEFULNESS_LEASE = "lease"
+WAKEFULNESSES = frozenset({WAKEFULNESS_TASKS, WAKEFULNESS_LEASE})
+
 
 class SpritesApi(Protocol):
     """The outside (control-plane) Sprites API. Only the controller holds

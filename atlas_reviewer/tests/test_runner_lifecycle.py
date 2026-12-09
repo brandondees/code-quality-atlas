@@ -21,6 +21,7 @@ from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import _UPLOAD_RE, ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.interpreter import PYTHON_TAG
 from atlas_reviewer.ports import (
+    WAKEFULNESS_LEASE,
     BoundaryError,
     NotFoundError,
     RateLimitedError,
@@ -34,6 +35,7 @@ from atlas_reviewer.runner import (
     CONTROL_RETRIES,
     CONTROL_RETRY_MAX_S,
     DEFAULT_CREATE_RETRIES,
+    DELETE_SETTLE_RECHECK_CAP,
     DENY_ALL,
     DETACHED_LONG_POLL_GAP_S,
     DETACHED_LONG_POLL_MARGIN_S,
@@ -104,7 +106,9 @@ from atlas_reviewer.runner import (
     sweep,
 )
 from atlas_reviewer.source_archive import DEFAULT_ARCHIVE_BYTES, UnpackLimits
-from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, REFRESH_S
+from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, HOLD_SCRIPT_TAG, REFRESH_S
+from atlas_reviewer.sprites2 import Sprites2Client
+from atlas_reviewer.sprites_api import SpritesClient
 from atlas_reviewer.telemetry import ERROR, Telemetry
 
 from .helpers import (
@@ -3770,6 +3774,234 @@ def test_a_guest_without_the_tasks_socket_long_polls_instead(monkeypatch):
     # The long poll waited inside the guest already; the gap between two
     # of them is a token one, never the ordinary cadence.
     assert waits and all(w <= DETACHED_LONG_POLL_GAP_S for w in waits)
+
+
+def test_a_lease_wakefulness_runner_leases_early_and_never_asks_the_socket(
+    monkeypatch,
+):
+    """The Sprites 2 wakefulness decision at the runner: the control-plane
+    lease is taken at provisioning, before the first long-running
+    command, and the guest Tasks socket is never probed and never held --
+    the beta image's socket file exists but its Tasks POST fails (the
+    2026-12-09 live review), so any hold attempt is the failure that
+    broke every runner there. The detached execs' polls are long polls,
+    the request itself the activity."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class Beta(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+    api = Beta(rules=OK_RULES, detached_polls=2)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    sequence = ops(api)
+    # The lease lands right after the create settles, before the first
+    # exec -- the first long-running command is whatever provisioning or
+    # staging runs next.
+    assert sequence[0] == "create"
+    assert sequence[1] == "keep_awake"
+    assert sequence.index("exec") > 1
+    scripts = _scripts(api)
+    assert not any("atlas-task-hold" in s for s in scripts)
+    assert not any(HOLD_SOCKET_TAG in s for s in scripts)
+    polls = [s for s in scripts if DETACHED_POLL_TAG in s]
+    assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+
+
+def test_a_lease_wakefulness_runner_whose_lease_fails_still_runs(monkeypatch):
+    """A lease the API keeps refusing is never fatal on a
+    lease-wakefulness runner: the failure is recorded with its evidence,
+    and the execs' long polls are the activity path the runner falls
+    back to -- the runner does not fail the way a refused guest hold
+    fails a tasks-wakefulness one."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    attempts: list[str] = []
+
+    class LeaseFails(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = LeaseFails(rules=OK_RULES, detached_polls=2)
+    telemetry = Telemetry(FakeClock())
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert attempts, "no lease was attempted"
+    failed = [
+        e for e in telemetry.events if e.step == "lease failed; long polls stand in"
+    ]
+    assert len(failed) == 1, [e.step for e in telemetry.events]
+    assert failed[0].status == "error"
+    assert failed[0].error.endswith("Sprites HTTP 403 for POST keep-awake")
+    scripts = _scripts(api)
+    polls = [s for s in scripts if DETACHED_POLL_TAG in s]
+    assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+
+
+def test_a_tasks_wakefulness_runner_takes_no_provisioning_lease():
+    """Sprites 1 behavior, byte-identical: the create path takes no
+    keep-awake lease at all -- the guest Tasks socket is that backend's
+    wakefulness, exactly as before."""
+    api = FakeSprites(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert [c for c in api.calls if c[0] == "keep_awake"] == []
+
+
+def test_a_lagging_delete_settle_is_rechecked_and_verified(monkeypatch):
+    """The beta's read-after-delete lag (the 2026-12-09 sweep): a delete
+    the control plane confirmed was followed by an existence check that
+    still reported the Sprite present, and every runner read as destroy
+    NOT verified. A backend that names settle re-checks waits the lag
+    out on the bounded schedule -- each attempt its own recorded span --
+    and a check that clears verifies the destroy with the ledger
+    cleared."""
+    monkeypatch.setattr(
+        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
+    )
+    clock = FakeClock()
+
+    class LaggyDelete(FakeSprites):
+        delete_settle_rechecks = 3
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.checks = 0
+
+        def exists(self, name):
+            self.checks += 1
+            if self.checks == 1:
+                return True
+            return FakeSprites.exists(self, name)
+
+    api = LaggyDelete(rules=OK_RULES)
+    ledger = MemoryLedger()
+    telemetry = Telemetry(clock)
+    outcome = run_disposable(
+        api, ledger, RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+    steps = [(e.phase, e.step) for e in telemetry.events]
+    assert ("verify", "existence re-check 1") in steps
+    assert ("verify", "delete settle wait") in steps
+    waits = [e for e in telemetry.events if e.step == "delete settle wait"]
+    assert waits[0].fields == {
+        "trigger": "final",
+        "attempt": 1,
+        "wait_s": 2.0,
+        "present": True,
+    }
+
+
+def test_a_destroy_still_present_after_the_rechecks_stays_unverified(
+    monkeypatch,
+):
+    """A Sprite the re-checks never see gone is the honest NOT verified:
+    the verdict stands, the ledger record stays for the sweep, and the
+    sweep clears it once the org lists the runner gone."""
+    monkeypatch.setattr(
+        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
+    )
+    clock = FakeClock()
+    gone = False
+
+    class StillPresent(FakeSprites):
+        delete_settle_rechecks = 2
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.checks = 0
+
+        def exists(self, name):
+            self.checks += 1
+            return not gone
+
+    api = StillPresent(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api, ledger, RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=clock,
+    )  # fmt: skip
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+    # Three checks for two re-checks: the first, and one per re-check.
+    assert api.checks == 3, api.checks
+    gone = True
+    # The sweep clears the record once the org lists the runner gone.
+    assert sweep(api, ledger) == {
+        NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False)
+    }
+    assert ledger.pending() == ()
+
+
+def test_a_tasks_wakefulness_destroy_makes_no_recheck():
+    """Sprites 1 behavior, byte-identical: no re-check count, one
+    existence check, no settle-wait events."""
+    telemetry = Telemetry(FakeClock())
+    outcome = run_disposable(
+        FakeSprites(rules=OK_RULES), MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=NAME, deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert [e.step for e in telemetry.events if e.phase == "verify"] == [
+        "existence check"
+    ]
+
+
+def test_the_delete_settle_recheck_count_is_capped_and_validated():
+    from atlas_reviewer.runner import _delete_settle_rechecks
+
+    assert _delete_settle_rechecks(FakeSprites()) == 0
+    assert _delete_settle_rechecks(SpritesClient(transport=object(), token="t")) == 0
+    assert _delete_settle_rechecks(Sprites2Client(transport=object(), token="t")) == 3
+
+    class OverConfident(FakeSprites):
+        delete_settle_rechecks = 99
+
+    assert _delete_settle_rechecks(OverConfident()) == DELETE_SETTLE_RECHECK_CAP
+
+    class Nonsense(FakeSprites):
+        delete_settle_rechecks = "many"
+
+    assert _delete_settle_rechecks(Nonsense()) == 0
+
+
+def test_a_failed_holds_guest_text_and_status_land_on_its_span():
+    """The hold failure's own evidence, on the span that failed: the
+    2026-12-09 trace kept no HTTP status and no guest error text for the
+    failing task hold, so the failure was undiagnosable from the trace
+    alone. The hold's create and refresh run under their own spans now:
+    the guest exit text (sanitized and capped) and the status its own
+    answer named are on the failure event and its mirrored span, never
+    in a post."""
+    telemetry = Telemetry(FakeClock())
+
+    class LoudHoldFailure(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if HOLD_SCRIPT_TAG in argv[-1]:
+                return (
+                    b"\x01sprite task socket POST returned HTTP 405\n__ATLAS_EXIT__=1\n"
+                )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = LoudHoldFailure(rules=OK_RULES)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    (event,) = [e for e in telemetry.events if e.step == "task hold create"]
+    assert event.status == "error"
+    assert "sprite task socket POST returned HTTP 405" in event.error
+    assert event.fields.get("http_status") == 405
 
 
 def test_a_detached_wait_does_not_hold_the_exec_lock():

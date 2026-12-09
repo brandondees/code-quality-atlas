@@ -2369,3 +2369,60 @@ def test_an_event_field_cannot_stand_in_for_the_error_note():
     trace.shutdown()
     (span,) = exporter.get_finished_spans()
     assert "atlas.error_note" not in span.attributes
+
+
+def test_the_fleet_prepare_spans_land_in_the_review_trace():
+    """The base prepare runs on the fleet's own thread, which inherits no
+    span context: its spans were their own orphan trace, and the
+    review's trace held no record of the prepare -- which is where the
+    2026-12-09 live review's failing task hold sat, invisible in the
+    trace that was kept. The fleet captures the review's context at
+    `start`, so the prepare's events mirror into the review's own
+    trace."""
+    from atlas_reviewer.bridge_staging import SourceTrees
+    from atlas_reviewer.fakes import MemoryLedger
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.source_archive import UnpackLimits
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import TelemetrySpanSink
+
+    from .agentic import TOP
+    from .helpers import FakeClock, LocalSprites, source_tarball
+
+    trace, exporter = memory_trace(lambda text: text)
+    sink = TelemetrySpanSink(trace.tracer, lambda text: text)
+    trees = SourceTrees(
+        source_tarball({"calc.py": b"def total():\n"}, TOP),
+        source_tarball({"calc.py": b"def total():\n"}, TOP),
+        "0" * 40,
+        "1" * 40,
+    )
+    fleet = ReviewFleet(
+        LocalSprites(),
+        MemoryLedger(),
+        clock=FakeClock(),
+        base_name="cqa-rev-20261209-010000-base",
+        telemetry=Telemetry(FakeClock(), None, scrub=lambda text: text, mirror=sink),
+    )
+    try:
+        with trace.review("example-org/example-app", 7, "abc") as review:
+            review_id = review.trace_id()
+            fleet.start(
+                trees=trees,
+                root="/tmp/atlas-fleet-trace-test",
+                unpack=UnpackLimits(max_archive_bytes=10),
+                deadline_s=600.0,
+            )
+            # `base()` waits on the prepare thread -- the spans that
+            # thread records must land in this trace, where a live
+            # prepare's progress and failure both have to be readable.
+            assert fleet.base() is not None
+    finally:
+        fleet.dispose()
+        trace.shutdown()
+    assert review_id
+    spans = exporter.get_finished_spans()
+    mirrored = {span.name for span in spans}
+    assert "create sprite" in mirrored, mirrored
+    (create,) = [s for s in spans if s.name == "create sprite"]
+    assert format(create.context.trace_id, "032x") == review_id

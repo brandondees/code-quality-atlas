@@ -76,6 +76,7 @@ from atlas_reviewer.runner import (
     _QUEUED_NOTE_S,
     CREATE_BACKOFF,
     CreateRefusedError,
+    wakefulness_of,
 )
 from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
 
@@ -484,6 +485,13 @@ class ReviewGate:
 
     def keep_awake(self, name: str, duration_ms: int) -> None:
         self._api.keep_awake(name, duration_ms)
+
+    @property
+    def wakefulness(self) -> str:
+        """The wakefulness mechanism of the adapter this gate wraps: a
+        wrapper answers for the backend it wraps, so a caller that reads
+        the gate sees the same answer the adapter's own marker gives."""
+        return wakefulness_of(self._api)
 
 
 def review_gate(
