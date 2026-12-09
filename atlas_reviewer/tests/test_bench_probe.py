@@ -2308,9 +2308,10 @@ def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
 def test_the_verify_step_reads_sources_under_the_front_parsed_limits(
     tmp_path, monkeypatch
 ):
-    """The verify step unpacks the head tree under the source limits the
-    probe's front pass parsed and handed it -- the same object the
-    grounding check used -- not a second parse of the environment. The
+    """`_probe_verification` unpacks the head tree under the source
+    limits it is handed, not a second parse of the environment. This
+    pins that last hop only: the call is made directly, so the probe's
+    own hand-down of its front-parsed limits is not covered here. The
     env here parses to the default caps while the passed limits are a
     distinct object, so the two are told apart by identity. Fails on
     revert, where the step called `source_limits(run.env)` itself:

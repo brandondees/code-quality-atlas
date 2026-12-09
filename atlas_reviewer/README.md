@@ -1722,11 +1722,14 @@ verify reply fails closed and is named in the report.
 mutually exclusive.
 
 The report is written once, at the end, after the review, the judge and
-the verify step. A probe that stops before then leaves no report: a
+the verify step. A probe that stops before then writes no report: a
 review that writes no run file, a run file the loader refuses, a judge
 and verify plan refused over the probe ceiling, or an interrupted run.
-When the review did write its `--run-file`, that file is the artifact
-to keep: put it in a directory of runs and score it with `eval-bench`.
+A report an earlier probe left at the same `--report` path is not
+removed, so check the file's time before reading it as this run's.
+When the review wrote a run file the loader accepts, that file is the
+artifact to keep: put it in a directory of runs and score it with
+`eval-bench`, which reads it with the same loader.
 A failed judge or verify model call is the exception: it does not stop
 the probe, and the report names it in that section as `not_run`.
 
@@ -1823,8 +1826,8 @@ setup phases, the uploads and the unpack, the staging, the pre-passes'
 command runs, the CI-evidence fetches -- as are the review body's execs
 and tools and the teardown, so one Phoenix query can break a lens's
 critical path down. A failed event is an errored span. An event that is
-not failed but carries error text keeps that text on its span as
-`atlas.error_note`. The JSONL file holds the same events either way.
+not failed but carries error text keeps that text, scrubbed and cut
+to 200 characters, on its span as `atlas.error_note`. The JSONL file holds the same events either way.
 
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` are
 removed from the process environment while the exporter is built, so
@@ -2023,7 +2026,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_TEST_TIMEOUT_S` | `agentic-review` | One test process's wall clock for `run_tests` and `mutate` (D80's 2026-11-26 environment update), 30 to 600 seconds. Unset is 180 — the repo's own full suite takes about 74 seconds on the box, so a whole-suite baseline under `mutate` (two processes, one call) cannot fit under the old 60-second cap; the review's wall clocks still bound everything above this. A value that is not an integer in those bounds fails the lens's run with the variable named |
 | `ATLAS_MAX_ARCHIVE_BYTES` | every entry | The compressed source archive's cap in bytes (D1111; default 128 MiB, 1 MiB to 1 GiB). The cap the pre-runner check, the runner's own check, the quote checker, the repo-config read, the bridge staging and the tarball fetch's read bound all hold. Unset keeps the default; a value that is not a plain integer in those bounds is refused with the variable named |
 | `ATLAS_MAX_UNPACKED_BYTES` | every entry | The unpacked source tree's cap in bytes (default 1 GiB, 1 MiB to 4 GiB), the same limits object's field; the unpack time budget scales from it at the measured rate |
-| `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A set value scales the archive-wide metadata total with the count, so the ceiling can bind |
+| `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A value above the default scales the archive-wide metadata total with the count (384 bytes a member), so the ceiling can bind; a value at or below the default keeps the default total |
 | `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. Unset is 16,000 |
 | `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | Opt-in: the most the OpenRouter key's own credit limit may be. Unset, the key's limit is not checked and the per-review budgets cap the spend; set, a higher key -- or an unlimited one -- is refused before inference, and the refusal names this variable |
 | `ATLAS_HEAD_CHANGE_POLICY` | webhook service | The keep-or-cancel policy for a push that lands mid-review (#702, D79): `keep` (the default) decides per push and queues a kept head as the settled review's follow-up; `cancel` restores the blanket supersede. An unknown value refuses to start |

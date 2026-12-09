@@ -2181,7 +2181,9 @@ def test_the_repo_s_own_ci_yml_s_gated_commands_are_not_backable():
     does a file with no gated command, so a reworded ci.yml cannot empty
     the loop. Making the parse's `step_skipped` False fails here. The
     unmarked direction is asserted only while the file has a plain step
-    -- no `if:`, no `shell:`, a one-line run that is the whole command."""
+    -- no `if:`, no `shell:`, a one-line run that is the whole command
+    with no chain or pipe in it (`||`, `&&`, `;`, `|`), which the parse
+    rightly marks as swallowed."""
     import yaml
 
     repo = Path(__file__).resolve().parents[2]
@@ -2219,6 +2221,7 @@ def test_the_repo_s_own_ci_yml_s_gated_commands_are_not_backable():
             and "continue-on-error" not in job
             and "defaults" not in job
             and step["run"].strip() == text
+            and not any(mark in text for mark in ("|", "&&", ";"))
             for job, step in owners
         ):
             assert "defaults" not in workflow

@@ -145,14 +145,13 @@ def _span(start: object, end: object, where: str) -> tuple[int | None, int | Non
     # sentence names neither shape, and the scorer skips it.
     # Each supplied endpoint is checked under its own field name before
     # the fill, so a malformed to_line is not reported as from_line.
-    first = None if start is None else _line(start, where, "from_line")
-    last = None if end is None else _line(end, where, "to_line")
-    if first is None:
-        first = last
-    elif last is None:
-        last = first
-    if first is None or last is None:
-        return None, None
+    if start is None:
+        first = last = _line(end, where, "to_line")
+    elif end is None:
+        first = last = _line(start, where, "from_line")
+    else:
+        first = _line(start, where, "from_line")
+        last = _line(end, where, "to_line")
     return min(first, last), max(first, last)
 
 

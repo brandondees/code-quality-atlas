@@ -95,7 +95,7 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
         # total, so setting the variable to its default changes nothing.
         total = DEFAULT_UNPACK.max_metadata_total_bytes
         if members > DEFAULT_UNPACK.max_members:
-            total = max(total, members * 384)
+            total = members * 384
         limits = replace(limits, max_members=members, max_metadata_total_bytes=total)
     return limits
 
