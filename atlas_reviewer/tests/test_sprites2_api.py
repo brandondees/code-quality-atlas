@@ -6,7 +6,7 @@ docstring cites."""
 
 import json
 
-from atlas_reviewer.ports import BoundaryError, RateLimitedError
+from atlas_reviewer.ports import BoundaryError, NotFoundError, RateLimitedError
 from atlas_reviewer.runner import DENY_ALL, EXIT_MARKER
 from atlas_reviewer.sprites2 import Sprites2Client
 
@@ -380,3 +380,140 @@ def test_an_exec_parser_failure_carries_the_response_evidence():
             assert exc.request_id == "req-9"
         else:
             raise AssertionError("the parser failure did not raise")
+
+
+def test_checkpoint_creates_with_the_named_id_and_reads_it_back():
+    stream = ndjson(
+        {"type": "sprite_status", "status": "booting"},
+        {"type": "info", "data": "  ID: review"},
+        {"type": "complete", "data": "checkpoint complete"},
+    )
+    t = Recorder(
+        stream,
+        ok({"id": "review", "create_time": "2026-12-07T22:00:00Z"}),
+    )
+    got = Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0)
+    assert got == "review"
+    first, second = t.requests
+    assert first[0] == "POST" and first[1] == f"{API_S}/v1/sprites/{NAME}/checkpoint"
+    assert json.loads(first[3]) == {"id": "review"}
+    assert second[0] == "GET"
+    assert second[1] == f"{API_S}/v1/sprites/{NAME}/checkpoints/review"
+
+
+def test_a_checkpoint_error_in_the_stream_fails():
+    t = Recorder(
+        ndjson(
+            {"type": "error", "error": {"code": "checkpoint_busy", "message": "busy"}}
+        )
+    )
+    try:
+        Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0)
+    except BoundaryError as exc:
+        assert "checkpoint_busy" in str(exc)
+    else:
+        raise AssertionError("the checkpoint error did not raise")
+
+
+def test_a_checkpoint_that_read_back_absent_fails_closed():
+    t = Recorder(ndjson({"type": "complete", "data": "done"}), ok(status=404))
+    try:
+        Sprites2Client(t, "t").checkpoint(NAME, "review", 60.0)
+    except NotFoundError:
+        pass
+    else:
+        raise AssertionError("the absent checkpoint did not raise")
+
+
+def test_fork_sends_the_checkpoint_and_the_new_name_and_returns_the_sprite():
+    t = Recorder(
+        ndjson(
+            {"type": "sprite_status", "status": "booting"},
+            {
+                "type": "fork",
+                "sprite_name": "cqa-rev-fork",
+                "sprite": {"name": "cqa-rev-fork"},
+            },
+        )
+    )
+    got = Sprites2Client(t, "t").fork(NAME, "review", "cqa-rev-fork", 60.0)
+    assert got == "cqa-rev-fork"
+    method, url, _headers, req_body, _window, _max = t.requests[0]
+    assert (method, url) == ("POST", f"{API_S}/v1/sprites/{NAME}/fork")
+    assert json.loads(req_body) == {"id": "review", "new_sprite_name": "cqa-rev-fork"}
+
+
+def test_a_fork_stream_without_a_fork_event_fails_closed():
+    """A fork stream that ends without a `fork` event did not fork: the
+    adapter fails closed instead of returning a name nothing
+    confirmed."""
+    t = Recorder(ndjson({"type": "sprite_status", "status": "booting"}))
+    try:
+        Sprites2Client(t, "t").fork(NAME, "review", "cqa-rev-fork", 60.0)
+    except BoundaryError as exc:
+        assert "did not answer" in str(exc)
+        assert exc.endpoint.startswith("POST ")
+    else:
+        raise AssertionError("the fork-less stream did not raise")
+
+
+def test_a_fork_event_naming_another_sprite_fails_closed():
+    """A `fork` event that names a Sprite other than the one the review
+    asked for is a stream this adapter does not act on: the returned
+    name is the request's own, so a foreign answer fails closed."""
+    t = Recorder(
+        ndjson(
+            {
+                "type": "fork",
+                "sprite_name": "cqa-someone-elses-fork",
+                "sprite": {"name": "cqa-someone-elses-fork"},
+            },
+        )
+    )
+    try:
+        Sprites2Client(t, "t").fork(NAME, "review", "cqa-rev-fork", 60.0)
+    except BoundaryError as exc:
+        assert "cqa-rev-fork" in str(exc)
+    else:
+        raise AssertionError("the foreign fork event did not raise")
+
+
+def test_a_fork_error_in_the_stream_fails():
+    t = Recorder(
+        ndjson(
+            {"type": "error", "error": {"code": "fork_limit", "message": "too deep"}}
+        )
+    )
+    try:
+        Sprites2Client(t, "t").fork(NAME, "review", "cqa-rev-fork", 60.0)
+    except BoundaryError as exc:
+        assert "fork_limit" in str(exc)
+    else:
+        raise AssertionError("the fork error did not raise")
+
+
+def test_keep_awake_sends_the_lease():
+    t = Recorder(ok({}))
+    Sprites2Client(t, "t").keep_awake(NAME, 600_000)
+    method, url, _headers, req_body, _window, _max = t.requests[0]
+    assert (method, url) == ("POST", f"{API_S}/v1/sprites/{NAME}/keep-awake")
+    assert json.loads(req_body) == {"duration_ms": 600_000}
+
+
+def test_the_fork_operations_are_the_adapters_own_not_the_inherited_refusals():
+    """A `Sprites2Client` answers checkpoint, fork and keep-awake with
+    its own request shapes, never the Sprites 1 client's refusal -- if
+    the adapter's own methods are lost, this fails before any fork flow
+    runs against a backend that cannot serve it."""
+    import inspect
+
+    from atlas_reviewer.sprites_api import SpritesClient
+
+    for operation in ("checkpoint", "fork", "keep_awake"):
+        assert hasattr(Sprites2Client, operation), operation
+        assert getattr(Sprites2Client, operation) is not getattr(
+            SpritesClient, operation
+        ), operation
+        assert "RefusedError" not in inspect.getsource(
+            getattr(Sprites2Client, operation)
+        ), operation
