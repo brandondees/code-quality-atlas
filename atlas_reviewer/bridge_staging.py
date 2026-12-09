@@ -711,8 +711,9 @@ def collection_script(
 
 def parse_collection(code: int | None, text: str) -> tuple[bool, str]:
     """The collection probe's verdict from its `atlas-collect` line: exit
-    0 is a working environment; any other exit is a broken one whose note
-    is the decoded output tail. A missing line, a non-zero exec, or a
+    0 (collected) and exit 5 (pytest's "no tests collected") are a
+    working environment; any other exit is a broken one whose note is
+    the decoded output tail. A missing line, a non-zero exec, or a
     `-1` (the copy could not be built) raises `BoundaryError` -- those
     are staging failures, not verdicts."""
     found = re.findall(

@@ -417,7 +417,7 @@ class FakeSprites:
                 return str(len(sprite.files[target])), 0
             return "", 1
         if (removed := _RM_RE.search(script)) is not None:
-            sprite.files.pop(removed.group(1), None)
+            sprite.files.pop(_guest_path(removed.group(1)), None)
             return "", 0
         return None
 

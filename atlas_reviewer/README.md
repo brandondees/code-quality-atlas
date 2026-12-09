@@ -2723,7 +2723,9 @@ idempotent execs (the probes, the interpreter resolution, the tool version
 checks, the upload's digest read-back) retry the same losses. The upload
 itself is one `fs/write` request verified by a `sha256sum` read-back
 against the digest of the bytes sent: a lost write, a short reported
-size, or a digest that comes back different is retried as a whole-file
+size, a digest that comes back different, or a digest read-back that
+cannot produce a digest (no file, an unreadable answer, a transport loss
+the read's own retries could not recover) is retried as a whole-file
 rewrite, bounded, before the upload fails closed. Only an API without
 the write endpoint (a 404 or 405) falls back to the chunked exec-stdin
 upload, whose chunk retries re-sync the file to the last confirmed byte
@@ -2876,8 +2878,10 @@ a `Bridge` to the caller.
   S7, an optional `command` naming one of the run's pre-approved
   allow-list proposals, which takes no selector and runs the proposal's
   own bridge-built argv) and `mutate`
-  (`path`, `line`, `operator` — `negate-condition` or `remove-guard` —
-  and an optional `tests` selector its two runs share). `rev` is BASE,
+  (`path`, `line`, `operator` — `negate-condition`, `remove-guard`,
+  `drop-operand`, `break-continue` or `flip-compare` — an `operand`
+  index that `drop-operand` requires and no other operator takes, and an
+  optional `tests` selector its two runs share). `rev` is BASE,
   HEAD, a staged DEFAULT, or MUTANT once a `mutate` call has committed
   one. Anything else is rejected before an exec, with a fixed
   code and a controller-written reason that echoes neither the tool name

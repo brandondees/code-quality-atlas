@@ -898,7 +898,9 @@ def _status(tool: str, code: int) -> Status:
 # The one refusal MUTATION_SCRIPT can produce for a machinery failure
 # rather than a mis-aim: the temporary write's OSError. The caller maps
 # aim refusals to REJECTED (the model re-aims) and this one to the
-# inconclusive path, where the executed work is charged.
+# inconclusive path, where the executed work is charged. The script's
+# own refusal text is this constant, substituted into the script below,
+# so the caller's comparison and the script cannot drift apart.
 _WRITE_REFUSAL = "the copy could not be written"
 
 MUTATION_SCRIPT = """\
@@ -1041,12 +1043,12 @@ try:
         handle.write(mutated)
     os.replace(temporary, path)
 except OSError:
-    refuse("the copy could not be written")
+    refuse(__WRITE_REFUSAL__)
 print(
     "ok " + base64.b64encode(before.encode()).decode()
     + " " + base64.b64encode(replacement.encode()).decode()
 )
-"""
+""".replace("__WRITE_REFUSAL__", repr(_WRITE_REFUSAL))
 
 
 def _pytest_argv(staged: Staged, selector: str) -> str:
@@ -1593,9 +1595,12 @@ def mutate_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     the mutated run. Each staging step's exit is its own STAGE block: a
     copy that could not be built ends the exec after the last block it
     could make, and the controller reports it as a staging failure, never
-    a test result. A mutation that did not apply, or a tree that could
-    not be committed, ends after the baseline -- inconclusive, never a
-    survived mutant."""
+    a test result. A mis-aimed mutation is refused by the caller's aim
+    check before this exec is built; one the fixed script itself refuses
+    ends after the baseline, and the caller reports that call as
+    REJECTED. A mutation step that exited nonzero, a copy the script
+    could not write, or a tree that could not be committed, ends after
+    the baseline too -- inconclusive, never a survived mutant."""
     scratch = quote(staged.scratch)
     root = quote(staged.root)
     assert staged.pytest is not None  # the caller refuses the call before this
