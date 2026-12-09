@@ -119,13 +119,14 @@ def signature_matches(body: bytes, header: str | None, secret: str) -> bool:
 
     GitHub sends ``sha256=<hex>`` in ``X-Hub-Signature-256``. A missing
     header, a non-sha256 scheme, or a wrong digest is False. The compare
-    is constant-time for a well-formed header; a header of any other
-    length is rejected before that compare.
+    is constant-time for a digest of the right length in ASCII; a digest
+    of any other length, or one with a non-ASCII character (which
+    ``hmac.compare_digest`` raises on), is rejected before that compare.
     """
     if not secret or not header or not header.startswith(_SHA256_PREFIX):
         return False
     presented = header[len(_SHA256_PREFIX) :]
-    if len(presented) != _DIGEST_CHARS:
+    if len(presented) != _DIGEST_CHARS or not presented.isascii():
         return False
     digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(presented, digest)

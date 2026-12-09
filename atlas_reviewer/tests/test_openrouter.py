@@ -553,6 +553,20 @@ def test_the_route_reads_the_flag_before_the_environment():
         model_route({}, allow_safety_retention="true")  # type: ignore[arg-type]
 
 
+def test_an_empty_zdr_list_refuses_before_a_completion():
+    """A ZDR list with no rows has no row for the pinned slug, so the
+    adapter refuses with the ZDR reason and sends no completion. A mutant
+    that lets an empty list past the missing-row check is refused later
+    as unpriced, which is not this reason."""
+    fake = OpenRouterFake(reply(completion()), zdr=reply({"data": []}))
+    adapter = provider(fake)
+    with pytest.raises(
+        BudgetRefusedError, match="no eligible zero-data-retention endpoint"
+    ):
+        adapter.complete(SMALL)
+    assert fake.chat_requests() == []
+
+
 def test_an_unreadable_zdr_list_refuses_before_a_completion():
     fake = OpenRouterFake(reply(completion()), zdr=reply({"data": "nope"}))
     adapter = provider(fake)
@@ -767,6 +781,13 @@ def test_the_catalog_is_documented_as_fetched_once_per_review():
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     assert "fetched once per provider for the review and reused" in readme
     assert "fetched once per turn" not in readme
+    # D41's own text says once per turn; the note amending it sits in the
+    # entry itself, so dropping the note leaves the log stating the old
+    # cadence unamended.
+    decisions = (Path(__file__).parents[2] / "docs" / "open-questions.md").read_text(
+        encoding="utf-8"
+    )
+    assert "D51 amends this: once per provider for the review, and reused" in decisions
 
 
 def test_the_zdr_list_is_read_once_for_the_provider():

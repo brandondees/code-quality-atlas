@@ -191,6 +191,51 @@ def test_a_bad_signature_is_refused(tmp_path):
     assert handle_delivery("GET", "/nope", {}, b"", config, board).status == 404
 
 
+def test_the_signature_compare_is_constant_time_behind_a_length_gate(monkeypatch):
+    """`signature_matches` called directly. A 64-character digest goes
+    through `hmac.compare_digest` once, with the presented and computed
+    digests; a 63- or 65-character one is refused before any compare. A
+    plain `==` in place of the compare makes no call, and a deleted
+    length gate makes one for the short and long headers."""
+    from atlas_reviewer import service_admit
+
+    calls: list[tuple[str, str]] = []
+    real = hmac.compare_digest
+
+    def recording(a, b):
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(service_admit.hmac, "compare_digest", recording)
+    body = _body()
+    digest = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    assert signature_matches(body, "sha256=" + digest, SECRET) is True
+    assert calls == [(digest, digest)]
+    wrong = "0" * 64
+    assert signature_matches(body, "sha256=" + wrong, SECRET) is False
+    assert calls == [(digest, digest), (wrong, digest)]
+    calls.clear()
+    assert signature_matches(body, "sha256=" + digest[:-1], SECRET) is False
+    assert signature_matches(body, "sha256=" + digest + "0", SECRET) is False
+    assert calls == []
+
+
+def test_a_non_ascii_signature_of_the_right_length_is_refused(tmp_path):
+    """`hmac.compare_digest` raises TypeError on a non-ASCII `str`, and
+    nothing between it and the socket catches that. 64 non-ASCII
+    characters pass the length gate, so without the ASCII check
+    `signature_matches` raises instead of returning False, and the
+    delivery raises instead of answering 401."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    body = _body()
+    header = "sha256=" + "\u00e9" * 64
+    assert signature_matches(body, header, SECRET) is False
+    refused = _deliver(config, board, body, signature=header)
+    assert refused.status == 401
+    assert board.states() == ()
+
+
 def test_a_non_allowlisted_repo_is_ignored(tmp_path):
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
@@ -766,6 +811,10 @@ def test_active_jobs_stop_at_the_cap(tmp_path):
     board = Board(tmp_path / "queue.json", max_remembered=1)
     assert board.enqueue(PrEvent(REPO, 7, SHA_A)) is Enqueue.QUEUED
     assert board.enqueue(PrEvent(REPO, 8, SHA_B)) is Enqueue.FULL
+    # The same pull request number in another repository holds no slot
+    # here. An ``enqueue`` whose slot check compared the number alone
+    # would take this head as a replacement and queue it.
+    assert board.enqueue(PrEvent(OTHER, 7, SHA_B)) is Enqueue.FULL
     refused = _deliver(config, board, _body(number=9, sha="9" * 40))
     assert refused.status == 503
     assert refused.body == b"full\n"
@@ -1352,6 +1401,9 @@ def test_a_supersede_during_a_deferred_post_is_not_logged_as_a_retry(tmp_path):
     board.enqueue(PrEvent(REPO, 7, SHA_A))
     job = board.claim()
     assert job is not None
+    directory = run_dir(tmp_path, job.event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("unpublished\n", encoding="utf-8")
     real = board.settle
 
     def settle(current, state, **kw):
@@ -1361,6 +1413,10 @@ def test_a_supersede_during_a_deferred_post_is_not_logged_as_a_retry(tmp_path):
     board.settle = settle
     worker._defer_post(job, "github down")
     assert board.states() == ((SHA_A, JobState.SUPERSEDED),)
+    # The settle asked for POST_PENDING, which keeps the draft, and the
+    # Board stored SUPERSEDED. A cleanup keyed on the requested state
+    # would leave the directory behind.
+    assert not directory.exists()
     steps = [event.step for event in worker._telemetry.events]
     assert "review post failed" not in steps
     assert "review superseded" in steps

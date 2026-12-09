@@ -1061,11 +1061,13 @@ def test_a_rate_limited_exec_is_retried_on_the_short_schedule(monkeypatch):
 
 def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
     """A 429 whose Retry-After asks for more than the schedule's first wait
-    is waited out for exactly the asked-for seconds (clamped only at the
-    response cap) -- the honored value, not the schedule's, is what the
-    retry sleeps."""
+    is waited out for the asked-for seconds (clamped only at the response
+    cap) times the upward jitter -- the honored value, not the schedule's,
+    is what the retry sleeps. The jitter is pinned to the top of its range,
+    so a wait that lost the multiplier sleeps 30s and fails here."""
     slept: list[float] = []
     monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    monkeypatch.setattr("atlas_reviewer.runner.random.uniform", lambda low, high: high)
     api = _flaky(
         "exec",
         RateLimitedError("Sprites HTTP 429 for POST", retry_after=30.0),
@@ -1076,8 +1078,8 @@ def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
     assert ops(api).count("exec") == _exec_count() + 1
     assert len(slept) == 1
     # The honored Retry-After is jittered upward, never earlier than the
-    # header says: at least the asked-for 30s, at most a tenth more.
-    assert 30.0 <= slept[0] <= 33.0
+    # header says: the asked-for 30s, and here the whole tenth more.
+    assert slept[0] == pytest.approx(33.0)
 
 
 def test_a_stalled_refusal_on_an_exec_is_attempted_exactly_once(monkeypatch):

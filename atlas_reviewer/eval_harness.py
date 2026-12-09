@@ -403,10 +403,14 @@ def _first_paragraph(body: str) -> str:
 def _sentences(paragraph: str) -> tuple[str, ...]:
     """Sentences in one paragraph.
 
-    A bold close ``.**`` is the end of the sentence even when the next
-    sentence follows with no space.
+    A sentence ends at ``.``, ``!`` or ``?`` followed by whitespace, or
+    followed by one or more ``*`` (a bold or italic close such as
+    ``.**``). The whole run of stars stays with the sentence it closes,
+    whether the next sentence follows after a space or with none. A
+    close such as ``.)`` or ``."`` is not an end, with or without a
+    space after it.
     """
-    chunks = re.split(r"([.!?]\*+(?=\S)|[.!?]\s+)", paragraph)
+    chunks = re.split(r"([.!?]\*+\s*|[.!?]\s+)", paragraph)
     sentences: list[str] = []
     index = 0
     while index < len(chunks):
@@ -421,6 +425,12 @@ def _sentences(paragraph: str) -> tuple[str, ...]:
         if stripped:
             sentences.append(stripped)
     return tuple(sentences)
+
+
+# The gate failure for a stored ``parse_gap``: ``review_has_parse_gap``
+# is true for any round with zero parsed findings and no none-assertion,
+# whatever its heading says.
+PARSE_GAP_FAILURE = "no findings were parsed and the round does not say there are none"
 
 
 def _opens_canonical(sentence: str) -> bool:
@@ -713,9 +723,7 @@ def load_directory(path: Path, *, head: str | None = None) -> dict[str, Any]:
         if "candidate" not in payload:
             failures.append(f"{file.name}: reference row has no candidate")
             if _flag(payload, "parse_gap"):
-                failures.append(
-                    f"{file.name}: heading announces findings that were not parsed"
-                )
+                failures.append(f"{file.name}: {PARSE_GAP_FAILURE}")
             continue
         results.append(_score_file(file.name, payload, trusted))
     failures.extend(_directory_failures(results, head))
@@ -757,7 +765,7 @@ def _score_file(
         scored = score(reference, candidate)
         failures = list(_head_pair_failures(name, candidate, run))
         if _flag(payload, "parse_gap"):
-            failures.append(f"{name}: heading announces findings that were not parsed")
+            failures.append(f"{name}: {PARSE_GAP_FAILURE}")
         comparison = [
             f"{name}: {item}"
             for item in gate_failures(reference, candidate, scored, run=run)
@@ -771,9 +779,7 @@ def _score_file(
             for item in gate_failures(reference, candidate, scored, run=run)
         ]
         if row.parse_gap:
-            comparison.append(
-                f"{name}: heading announces findings that were not parsed"
-            )
+            comparison.append(f"{name}: {PARSE_GAP_FAILURE}")
         failures = comparison
         calibration = True
     entered = payload.get("input")

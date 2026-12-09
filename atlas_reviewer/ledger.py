@@ -86,8 +86,16 @@ class FileLedger:
 
 def _write_synced(path: Path, mode: str, text: str) -> None:
     """Write `text` and fsync it. The file is mode 0600 on every write,
-    including when it already existed with a wider mode."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else os.O_TRUNC)
+    including when it already existed with a wider mode. A symlink at
+    `path` itself is not followed: the open fails with an OSError and
+    the link's target is neither written nor re-moded (issue #673). A
+    symlink in a parent directory is still followed."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_NOFOLLOW
+        | (os.O_APPEND if mode == "a" else os.O_TRUNC)
+    )
     fd = os.open(path, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)

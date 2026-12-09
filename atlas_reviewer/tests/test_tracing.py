@@ -8,6 +8,7 @@ import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.trace import StatusCode
 
+from atlas_reviewer.attestation import Cause
 from atlas_reviewer.bridge import BridgeResult, Status
 from atlas_reviewer.call_facts import (
     CallFacts,
@@ -147,6 +148,8 @@ def test_spans_nest_under_the_review_and_omit_bodies_and_secrets():
     assert model_attrs["atlas.latency_s"] > 0
     assert "input.value" not in model_attrs
     assert "output.value" not in model_attrs
+    assert "input.mime_type" not in model_attrs
+    assert "output.mime_type" not in model_attrs
     assert tool_attrs["tool.name"] == "read_file"
     assert tool_attrs["atlas.tool.result_bytes"] == 20
     assert tool_attrs["atlas.tool.status"] == "ok"
@@ -177,6 +180,8 @@ def test_bodies_are_exported_only_when_asked_and_still_scrubbed():
     assert SECRET not in attrs["input.value"]
     assert SECRET not in attrs["output.value"]
     assert "[REDACTED:" in attrs["input.value"]
+    assert attrs["input.mime_type"] == "text/plain"
+    assert attrs["output.mime_type"] == "text/plain"
 
 
 def test_the_exporter_timeout_is_the_export_setting_not_the_flush_wait(monkeypatch):
@@ -543,6 +548,31 @@ def test_tool_calls_are_the_completion_body_when_bodies_are_on():
     assert attrs["llm.finish_reason"] == "tool_calls"
     assert "diff_file" in attrs["output.value"]
     assert "sys" in attrs["input.value"] and "u" in attrs["input.value"]
+    assert attrs["input.mime_type"] == "text/plain"
+    assert json.loads(attrs["output.value"])
+    assert attrs["output.mime_type"] == "application/json"
+
+
+def test_tool_calls_a_scrub_left_unparsable_are_labelled_plain_text():
+    """The completion body's label is read off the scrubbed text. A
+    redaction that cuts to the end of the string -- what an unterminated
+    key block in a tool argument gets -- leaves text that is not JSON,
+    and the span says ``text/plain``. Labelling a ToolCalls reply
+    ``application/json`` without the check fails here."""
+    trace, exporter = memory_trace(lambda text: text.split("CUT")[0], bodies=True)
+    reply = ToolCalls((ToolRequest("diff_file", {"path": "a CUT b"}),), Decimal("0.01"))
+    try:
+        with trace.lens(LENS):
+            trace.wrap_model(_Model(reply)).turn(
+                TurnRequest("sys", (UserText("u"),), ())
+            )
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert "CUT" not in attrs["output.value"]
+    assert attrs["output.mime_type"] == "text/plain"
 
 
 def test_export_is_off_by_default_and_headers_stay_out_of_repr():
@@ -722,6 +752,23 @@ def test_limit_label_names_a_cap_and_an_output_limit():
         "output-token limit"
     )
     assert limit_label(["a finding's quote was not found at the head SHA"], "") == ""
+
+
+def test_limit_label_reads_its_limits_from_the_cause_values():
+    """Each of the five limit causes is its own label.
+
+    A ``_LIMITS`` that held a string no ``Cause`` member carries any
+    more (a renamed value) would return "" for that member.
+    """
+    for cause in (
+        Cause.TURN_CAP,
+        Cause.CALL_CAP,
+        Cause.BUDGET,
+        Cause.LENS_CLOCK,
+        Cause.REVIEW_CLOCK,
+    ):
+        assert limit_label([cause.value], "") == cause.value, cause
+    assert limit_label([Cause.TOOL_GAP.value], "") == ""
 
 
 def test_a_length_response_notes_tokens_before_the_stop():
@@ -1901,6 +1948,49 @@ def test_shutdown_shared_leaves_a_held_provider_and_drops_a_stopped_one(monkeypa
     finally:
         if tracing._SHARED is not None and tracing._SHARED is not saved[0]:
             tracing._SHARED.shutdown()
+        tracing._SHARED, tracing._SHARED_ENDPOINT, tracing._HOLDERS = saved[:3]
+        tracing._RETIRED[:] = saved[3]
+
+
+def test_shutdown_shared_flushes_a_retired_provider_a_review_still_holds():
+    """With a holder, the retired provider is flushed and stays retired.
+
+    A ``shutdown_shared`` that flushed only ``_SHARED`` would leave
+    ``old`` unflushed. One that shut the retired provider down, or
+    cleared ``_RETIRED``, would stop export under the review that holds
+    it, or leave ``release_shared`` nothing to shut down.
+    """
+    from atlas_reviewer import tracing
+
+    saved = (
+        tracing._SHARED,
+        tracing._SHARED_ENDPOINT,
+        tracing._HOLDERS,
+        list(tracing._RETIRED),
+    )
+    calls: list[str] = []
+
+    def stub(name: str) -> tracing.ReviewTrace:
+        trace, _exporter = memory_trace(scrub)
+        trace.flush = lambda: calls.append(f"{name} flush")  # type: ignore[method-assign]
+        trace.shutdown = lambda: calls.append(f"{name} shutdown")  # type: ignore[method-assign]
+        return trace
+
+    old, new = stub("old"), stub("new")
+    tracing._SHARED = new
+    tracing._SHARED_ENDPOINT = "https://phoenix.internal"
+    tracing._HOLDERS = 0
+    tracing._RETIRED[:] = [old]
+    try:
+        tracing.acquire_shared()
+        tracing.shutdown_shared()
+        assert sorted(calls) == ["new flush", "old flush"]
+        assert tracing._SHARED is new
+        assert tracing._RETIRED == [old]
+        tracing.release_shared()
+        assert calls[2:] == ["old shutdown"]
+        assert tracing._RETIRED == []
+    finally:
         tracing._SHARED, tracing._SHARED_ENDPOINT, tracing._HOLDERS = saved[:3]
         tracing._RETIRED[:] = saved[3]
 

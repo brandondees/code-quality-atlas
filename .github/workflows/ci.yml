@@ -788,7 +788,7 @@ jobs:
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
         run: |
           pip install pip-licenses==5.5.5
-          # protobuf 7.36.2 reports the trove classifier "3-Clause BSD License",
+          # protobuf 7.36.2 reports the License metadata field "3-Clause BSD License",
           # the same BSD-3-Clause license the allow list names by SPDX id.
           pip-licenses --allow-only="MIT License;MIT;MIT-0;BSD License;BSD-2-Clause;BSD-3-Clause;3-Clause BSD License;Apache Software License;Apache-2.0;Apache 2.0;Apache-2.0 OR BSD-2-Clause;Apache-2.0 OR BSD-3-Clause;Python Software Foundation License;PSF-2.0;ISC License (ISCL);The Unlicense (Unlicense);Mozilla Public License 2.0 (MPL 2.0)"
       # requirements.txt-is-in-sync and dependency-vulnerability-audit run

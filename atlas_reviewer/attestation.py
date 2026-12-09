@@ -358,7 +358,7 @@ class AttemptLedger:
     clock: Clock
     damaged: int = field(default=0, init=False)
     _lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False
+        default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
     def attempts(self, key: LensKey) -> tuple[Attempt, ...]:

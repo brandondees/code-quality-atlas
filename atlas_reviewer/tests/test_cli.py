@@ -157,14 +157,27 @@ def test_funding_spend_prints_each_source_and_refuses_an_unreadable_ledger(
     assert "YYYY-MM-DD" in day_err
 
 
-def test_review_rejects_an_agentic_limit_flag(capsys):
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--reservation-usd",
+        "--max-calls",
+        "--max-turns",
+        "--lens-wall-seconds",
+        "--review-wall-seconds",
+        "--max-input-tokens",
+        "--max-output-tokens",
+        "--reasoning-max-tokens",
+    ],
+)
+def test_review_rejects_an_agentic_limit_flag(flag, capsys):
+    """The one-shot `review` parser takes none of the eight agentic limit
+    flags. A mutant that adds one of them to `review` parses it, and that
+    flag's case fails."""
     with pytest.raises(SystemExit) as raised:
-        cli.main(
-            ["review", "--event", EVENT, "--dry-run", "--reservation-usd", "0"],
-            env={},
-        )
+        cli.main(["review", "--event", EVENT, "--dry-run", flag, "1"], env={})
     assert raised.value.code == 2
-    assert "unrecognized arguments: --reservation-usd" in capsys.readouterr().err
+    assert f"unrecognized arguments: {flag} 1" in capsys.readouterr().err
 
 
 def test_agentic_settings_do_not_change_a_one_shot_review(tmp_path):

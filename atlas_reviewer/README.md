@@ -1664,6 +1664,13 @@ and prints the gate. It does not call a model, GitHub, or Phoenix.
 python -m atlas_reviewer eval-parity --runs atlas_reviewer/fixtures/parity-offline
 ```
 
+Both gates are commands a person runs (issue #653). `eval` and
+`eval-parity` are the only commands in `cli.py` that compute a gate
+result, and the webhook service modules (`service*.py`) import neither
+`eval_harness` nor `parity_key`. No review or posting code runs the gate
+or reads its exit code, and the service's review post sends event
+COMMENT whatever the gate would say.
+
 `--fixtures` is a directory of JSON files. A file with `output` and no
 `candidate` is a reference row (the Phoenix dataset shape: `input`,
 `output`, `metadata`). A file with `candidate` is scored. `--gate` exits 1 unless the directory has a passing pair for every
@@ -1828,7 +1835,15 @@ exception. The scrubbed message is the span status, including when the
 review or lens span itself raises. One exporter serves the process. The SDK's own exit hook is off. At
 process exit the controller flushes that exporter and waits at most one
 second, so a review that exits immediately still exports its spans and
-a dead collector does not hold the process open. A lens does
+a dead collector does not hold the process open. Export is best-effort
+(issue #653): a finished span goes onto an in-memory queue and a
+background thread sends the batches. Each batch has 30 seconds in all,
+which covers the exporter's own retries of a connection error or a
+retryable status. Spans in a batch the collector has not accepted by
+then, because it is down or slow, are lost, and so are spans still
+queued when the one-second exit wait ends and spans pushed out of the
+bounded queue while an export is stuck. Ending a span does not wait for its export, and the review
+does not read an export's result. A lens does
 not shut it down, and a provider a review still holds is not replaced
 out from under it. A caller that has already opened the review span gets
 a lens span under it. A lens that runs on a worker thread has to be
@@ -2193,8 +2208,8 @@ endpoints). The old four-slug default refused Haiku outright against
 that list, so the single-endpoint default is also what makes a
 default-config Haiku route runnable. Any other model keeps the slugs
 the 2026-11-07 read of the public provider list named:
-`amazon-bedrock`, `google-vertex/global`, `google-vertex/us`, and
-`google-vertex/europe`. `ATLAS_PROVIDERS` or `--providers` replaces
+`amazon-bedrock`, `google-vertex/europe`, `google-vertex/global`, and
+`google-vertex/us`. `ATLAS_PROVIDERS` or `--providers` replaces
 either default, and one slug is a valid pin. Before a completion the adapter
 reads `GET /api/v1/endpoints/zdr` without the key when ZDR is required,
 and both that list and `GET /api/v1/models/{author}/{slug}/endpoints`
@@ -3315,8 +3330,15 @@ D41 records the 2026-11-12 probe that did.
   0 through every truncated page (D42) — or, on the shared-prefix path,
   the prefix itself, which held the whole diff of the files the lens was
   given from turn 1 (D65). A HEAD `read_file` does not
-  replace that. A changed file left unread makes the lens partial, names
-  the file in the draft, and is not retried. On the shared-prefix path
+  replace that. A changed file left unread makes the lens partial and
+  names the file in the draft. After the first pass the coordinator hands
+  the files a lens has not read in full back to that same lens as a
+  continuation, for at most 4 rounds (`coordinator.MAX_CONTINUATIONS`).
+  A round starts only while the review is not halted, a model call
+  remains under the call cap and the review clock has not passed, and
+  the rounds end early after one that neither finishes a file nor reads
+  further into one. A continuation is its own lens entry in the draft,
+  and partial coverage still cannot approve. On the shared-prefix path
   the unread list never occurs — coverage is attested from what the
   prefix held — so the unread-list nudge and the `diff_file` page
   bookkeeping are retired there; the paged path keeps both, and its
@@ -3448,6 +3470,12 @@ D41 records the 2026-11-12 probe that did.
   is not retried, keeping the turns and tool calls completed before it and
   the committed secrets those calls found. The runner fails, so its note
   is quoted, and the next review of the same head does not call again.
+  That refusal also halts the review's spend, and so does a refused key
+  or a lens run that raises anything other than a `CreateRefusedError`.
+  A lens that has not started by then is not started: it is NOT RUN with
+  the reason `not started: an earlier call in this review stopped it
+  (BYOK, a refused key, or a failed lens)` (`coordinator.HALTED_REASON`),
+  and no continuation round starts on a halted review.
 - **The keepalive** (`keepalive.py`). For the length of a lens,
   `review_lens` holds the Sprite with a Tasks API task on
   `/.sprite/api.sock`: a 5-minute expiry, refreshed every 60 seconds, and
@@ -3521,10 +3549,19 @@ D41 records the 2026-11-12 probe that did.
     touched, which only a lens that ran this round can have read, so an
     uncovered one is unreviewed and the review cannot approve (round-1
     review of #760, Major A).
-    Otherwise a REVIEW INCOMPLETE
+    A non-empty `context_omissions` list also makes coverage incomplete
+    (the gap `coordinator._lens_gap` names "partial context"), so the
+    review cannot approve.
+    When coverage is not complete, a REVIEW INCOMPLETE
     warning follows, and the
     review never approves. A failed runner's note is quoted in the draft.
     A settled outcome with no changed-file count shows no coverage.
+  - **Lens selection.** When the review carries a selection note or a
+    picked name that did not run, a `## Lens selection` section holds
+    the selection note when there is one, scrubbed, and one `NOT RUN`
+    line per picked name that did not run, with the name quoted as data
+    and its reason. The error report a refused key
+    renders when no lens ran before the stop leaves the section out.
   - **Findings.** Verified findings carry minted `L<lens>-F<n>` IDs and are
     ranked by severity. Findings from different lenses that name the same
     defect — the same target and the same claim — are one finding whose

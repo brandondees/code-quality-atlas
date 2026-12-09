@@ -5403,6 +5403,21 @@ def test_the_draft_names_the_picker_fallback_and_the_names_it_did_not_run():
     assert '- NOT RUN: `"made-up-lens"` (no body.md in the bundle)' in draft
 
 
+def test_the_draft_scrubs_the_selection_note():
+    """The selection note can quote PR paths, so `render_draft` passes it
+    through the redactor. A mutant that appends the note unscrubbed puts
+    the known secret in the draft."""
+    secret = "sk-live-0123456789abcdef"
+    review = replace(
+        synthesize([scoped(LENS, ["a.py"])]),
+        selection_note=f"Lens selection: the override named {secret}",
+    )
+    draft = render_draft(review, Redactor(known_secrets=(secret,)))
+    assert "## Lens selection" in draft
+    assert "Lens selection: the override named" in draft
+    assert secret not in draft
+
+
 # --- the prompt-cache section of the draft (issue #695) ---------------------
 
 

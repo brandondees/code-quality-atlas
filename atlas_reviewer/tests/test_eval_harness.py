@@ -9,6 +9,7 @@ import pytest
 
 from atlas_reviewer import cli
 from atlas_reviewer.eval_harness import (
+    PARSE_GAP_FAILURE,
     CandidateReview,
     EvalFinding,
     EvalFormatError,
@@ -492,7 +493,7 @@ def test_zero_findings_are_a_gap_unless_the_round_says_there_are_none():
         assert rebuilt is not None and rebuilt["metadata"]["parse_gap"] is False, (
             sentence
         )
-    buried = reference_row(
+    second_sentence = reference_row(
         {"number": 1, "head": {"sha": "abc"}, "base": {"repo": {"full_name": "o/r"}}},
         {
             "state": "COMMENTED",
@@ -505,7 +506,10 @@ def test_zero_findings_are_a_gap_unless_the_round_says_there_are_none():
         },
         [],
     )
-    assert buried is not None and buried["metadata"]["parse_gap"] is False
+    assert (
+        second_sentence is not None
+        and second_sentence["metadata"]["parse_gap"] is False
+    )
 
 
 def test_a_bold_lead_closed_with_stars_splits_before_the_next_sentence():
@@ -526,6 +530,103 @@ def test_a_bold_lead_closed_with_stars_splits_before_the_next_sentence():
         )
         is False
     )
+
+
+def test_a_bold_close_before_a_space_keeps_both_stars_with_its_sentence():
+    """A bold sentence, a space, then the none-line: two whole sentences.
+
+    A split that requires a non-space after the stars backtracks to one
+    ``*``, so the none-line would open with the other ``*`` and the
+    round would read as a parse gap.
+    """
+    from atlas_reviewer.eval_harness import _sentences
+
+    assert _sentences("**Done.** No findings at or above this round's floor.") == (
+        "**Done.**",
+        "No findings at or above this round's floor.",
+    )
+    assert _sentences("**Round 5 is fixed.** No new findings at or above Minor.") == (
+        "**Round 5 is fixed.**",
+        "No new findings at or above Minor.",
+    )
+    assert _sentences("**X.** **No new findings at or above Minor.**") == (
+        "**X.**",
+        "**No new findings at or above Minor.**",
+    )
+    assert _sentences("A. B! C? D") == ("A.", "B!", "C?", "D")
+    for paragraph in (
+        "**Done.** No findings at or above this round's floor.",
+        "**Round 5 is fixed.** No new findings at or above Minor.",
+        "Round 5 is fixed (see above.** No new findings at or above Minor.",
+        "**X.** **No new findings at or above Minor.**",
+    ):
+        assert findings_expected("3 findings", paragraph) is False, paragraph
+
+
+def test_a_quote_or_bracket_close_does_not_end_a_sentence():
+    """``.)`` and ``."`` are not sentence ends, so a lead after one stays
+    inside the earlier sentence and does not clear the gap.
+
+    A split that accepted a closing bracket or quote after the full stop
+    would make each of these a none-line.
+    """
+    from atlas_reviewer.eval_harness import _sentences
+
+    for paragraph in (
+        "The parser missed them (three.) No findings at or above the floor.",
+        'It said "three." No findings at or above the floor.',
+    ):
+        assert len(_sentences(paragraph)) == 1, paragraph
+        assert findings_expected("3 findings", paragraph) is True, paragraph
+
+
+def test_a_comment_that_is_not_the_round_marker_does_not_hide_the_lead():
+    """Every HTML comment is removed before the first paragraph is read.
+
+    A ``_first_paragraph`` that removed only the ``atlas-review`` marker
+    would leave the first paragraph opening with the comment, and this
+    round would read as a parse gap.
+    """
+    assert (
+        findings_expected(
+            "3 findings",
+            "## Round 1 — APPROVE\n"
+            "<!-- reviewer note -->\n"
+            "No findings at or above this round's floor.\n",
+        )
+        is False
+    )
+
+
+def test_reference_row_counts_inline_findings_before_flagging_a_gap():
+    """A heading-only body with one parsed inline finding is not a gap.
+
+    A ``reference_row`` that passed zero to ``review_has_parse_gap``
+    instead of the parsed count would store ``parse_gap: true`` here.
+    """
+    from atlas_reviewer.eval_harness import reference_row
+
+    row = reference_row(
+        {"number": 1, "head": {"sha": "abc"}, "base": {"repo": {"full_name": "o/r"}}},
+        {
+            "state": "COMMENTED",
+            "commit_id": "abc",
+            "body": (
+                "## Round 1 — Minor findings, not blocking merge\n"
+                "<!-- atlas-review round:1 -->\n"
+            ),
+        },
+        [
+            {
+                "path": "a.py",
+                "line": 4,
+                "body": "**Minor · reviewing-test-quality** The test cannot fail.\n",
+            }
+        ],
+    )
+    assert row is not None
+    assert len(row["output"]["findings"]) == 1
+    assert row["metadata"]["parse_gap"] is False
 
 
 def test_checked_in_rows_rebuild_their_parse_gap():
@@ -559,6 +660,9 @@ def test_a_round_marker_does_not_hide_the_canonical_lead():
         [],
     )
     assert marked is not None and marked["metadata"]["parse_gap"] is False
+
+
+def test_a_colon_heading_names_its_lens_and_summary():
     colon = protocol_review(
         "## Round 1 — notes\n<!-- atlas-review round:1 -->\n",
         [
@@ -628,8 +732,7 @@ def test_a_reference_without_a_candidate_reports_a_parse_gap(tmp_path, monkeypat
     )
     report = load_directory(tmp_path, head="abc")
     assert any(
-        "heading announces findings that were not parsed" in item
-        for item in report["gate_failures"]
+        f"gap.json: {PARSE_GAP_FAILURE}" in item for item in report["gate_failures"]
     )
     outside = _passing_pair("c" * 40)
     outside["input"]["repo"] = "other/app"
@@ -640,8 +743,7 @@ def test_a_reference_without_a_candidate_reports_a_parse_gap(tmp_path, monkeypat
     (tmp_path / "head.json").write_text(json.dumps(outside), encoding="utf-8")
     scored = load_directory(tmp_path, head="c" * 40)
     assert any(
-        "head.json: heading announces findings that were not parsed" in item
-        for item in scored["gate_failures"]
+        f"head.json: {PARSE_GAP_FAILURE}" in item for item in scored["gate_failures"]
     )
     (tmp_path / "bad.json").write_bytes(b"\xff")
     with pytest.raises(EvalFormatError, match="cannot be read"):
