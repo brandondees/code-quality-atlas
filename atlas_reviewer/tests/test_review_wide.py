@@ -70,6 +70,7 @@ def run(
     operator_ceiling_max=None,
     operator_wall_max=None,
     diff=None,
+    history_source=None,
 ):
     """A multi-lens review over the real bridge through `LocalSprites`,
     one scripted model per lens. No model, Sprite or GitHub call is made."""
@@ -110,6 +111,7 @@ def run(
             picker_spend=picker_spend,
             operator_ceiling_max=operator_ceiling_max,
             operator_wall_max=operator_wall_max,
+            history_source=history_source,
         )
     finally:
         tasks.close()
@@ -1137,3 +1139,39 @@ def test_the_review_derives_its_limits_from_the_diff_it_reviews(tmp_path, monkey
     assert seen["diff_bytes"] == len(DIFF.encode())
     assert seen["ceiling_max"] == Decimal("15.00")
     assert seen["wall_max_s"] == 5000.0
+
+
+def test_a_slow_history_acquisition_comes_off_the_walls_cap(tmp_path, monkeypatch):
+    """Review round 3: the history acquisition runs after the first
+    derivation and before the review clock starts, and may take minutes.
+    A cap counted from the command's start is read again after it, so the
+    review runs on the wall that is still left."""
+    from atlas_reviewer import coordinator
+
+    caps = iter([1000.0, 800.0])
+    walls = []
+    real = coordinator.derive_review_wide
+    real_lenses = coordinator._review_lenses
+
+    def spy(*args, **kwargs):
+        walls.append(kwargs["wall_max_s"])
+        return real(*args, **kwargs)
+
+    ran = {}
+
+    def lenses_spy(*args, **kwargs):
+        ran["wall"] = kwargs["resolved"].review_wall_s
+        return real_lenses(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "derive_review_wide", spy)
+    monkeypatch.setattr(coordinator, "_review_lenses", lenses_spy)
+    run(
+        tmp_path,
+        ["lens-1"],
+        [ScriptedLensModel([READ_ALL, final()])],
+        operator_wall_max=lambda: next(caps),
+        history_source=lambda event: None,
+        diff=DIFF + "+" + "x" * (2 * MIB) + "\n",
+    )
+    assert walls == [1000.0, 800.0]
+    assert ran["wall"] == 800.0

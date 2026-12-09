@@ -1660,7 +1660,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     delta=delta,
                     path_ranks=path_ranks,
                     operator_ceiling_max=ceiling_max,
-                    operator_wall_max=_wall_left(wall_max, launched),
+                    operator_wall_max=lambda: _wall_left(wall_max, launched),
                     run_proposals=proposals,
                     setup=setup,
                     toolchain=toolchain,
@@ -2065,12 +2065,13 @@ def _wall_max(env: Mapping[str, str]) -> float:
 
 
 def _wall_left(wall_max: float, launched: float) -> float:
-    """What is left of the longest size-scaled wall when the review's own
-    clock starts (D1163). The cap is counted from the command's start,
-    not from the review clock's: the fetches and the picker run first,
-    and the service's deadline, which the cap is set under, has been
-    running since launch. The result only bounds the size's raise, so a
-    figure at or below zero leaves the count-derived wall as it is."""
+    """What is left of the longest size-scaled wall (D1163). The cap is
+    counted from the command's start, not from the review clock's: the
+    fetches, the picker and the history acquisition run first, and the
+    service's deadline, which the cap is set under, has been running
+    since launch. The coordinator reads this again after the history
+    acquisition. The result only bounds the size's raise, so a figure at
+    or below zero leaves the count-derived wall as it is."""
     return wall_max - (time.monotonic() - launched)
 
 
