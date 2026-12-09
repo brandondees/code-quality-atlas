@@ -1837,9 +1837,10 @@ class Worker:
         review instead of falling through to an operator source. Every
         source refused posts the D92 error without a child. This head's
         recorded cause, when it has one, is the post, including when
-        every source is now unavailable. When every source is already
-        unavailable and this head has no recorded cause, the post is
-        the selector's notice: ``no funding source is available: ``,
+        every source that matches the model is now unavailable. When at
+        least one source matches the model, every source that matches
+        is already unavailable, and this head has no recorded cause,
+        the post is the selector's notice: ``no funding source is available: ``,
         then each source whose filter matches, as ``name: cause``,
         joined by ``; ``, in spend order. The cause is the recorded
         refusal, or ``unavailable`` when the mark stored none. A

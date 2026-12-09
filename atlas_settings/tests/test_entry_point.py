@@ -183,6 +183,11 @@ def test_main_serves_through_the_real_serve_on_a_free_port(
         status = None
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
+            if "code" in result:
+                # `main` has already returned (a failed start, such as a
+                # bind collision): this attempt's server will not answer,
+                # so stop polling and let the caller retry.
+                break
             try:
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                 connection.request("GET", "/")

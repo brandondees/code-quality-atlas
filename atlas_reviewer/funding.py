@@ -230,8 +230,9 @@ class FundingSelection:
     """What claim time decided.
 
     ``choice`` is the source the review runs on. ``error`` is why no
-    source was chosen: a probe that failed, a blank key, a key over
-    its ceiling, or every matching source already refused. The
+    source was chosen: no source matching the model, a probe that
+    failed, a blank key, a key over its ceiling, or every matching
+    source already refused. The
     selection is not itself a D92 post. The worker posts one when this
     head already advanced, and the cause is the one recorded for this
     head. When at least one source matches the model and every one of

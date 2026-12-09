@@ -640,6 +640,19 @@ def test_no_dockerignore_rule_hides_a_runtime_read():
         assert not _dockerignore_hides(rules, rel), rel
 
 
+def test_no_dockerfile_specific_ignore_file_replaces_the_guarded_one():
+    """The guards here read the root `.dockerignore` only. BuildKit
+    prefers `<dockerfile>.dockerignore` beside the Dockerfile when one
+    exists, and both Fly configs build `Dockerfile`, so adding a
+    `Dockerfile.dockerignore` would leave those guards checking a file
+    the build no longer reads. A commit that adds it fails here."""
+    assert not (ROOT / "Dockerfile.dockerignore").exists(), (
+        "Dockerfile.dockerignore would replace .dockerignore for the image "
+        "build, and the ignore-file guards in this module read only "
+        ".dockerignore"
+    )
+
+
 def test_secret_files_stay_out_of_git_and_the_build_context():
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
