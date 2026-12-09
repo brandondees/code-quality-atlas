@@ -1542,13 +1542,18 @@ def _review_lenses(
         unpack=unpack,
     )
 
-    def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
+    def run(
+        lens: str,
+        assigned: frozenset[str],
+        index: int,
+        resume: tuple[tuple[str, int], ...] = (),
+    ) -> _LensRun:
         if spend.halted:
             return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
         if clock.monotonic() >= deadline:
             return _not_run(trace, lens, index, assigned, LATE_REASON, spend)
         try:
-            return _run_lens(lens, assigned, index)
+            return _run_lens(lens, assigned, index, resume)
         except CreateRefusedError as exc:
             # A capacity refusal on one lens's runner is that lens's
             # problem (#690): the review keeps every other lens's result,
@@ -1568,7 +1573,12 @@ def _review_lenses(
             spend.halt()
             raise
 
-    def _run_lens(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
+    def _run_lens(
+        lens: str,
+        assigned: frozenset[str],
+        index: int,
+        resume: tuple[tuple[str, int], ...],
+    ) -> _LensRun:
         return _traced_lens(
             trace,
             event,
@@ -1613,6 +1623,7 @@ def _review_lenses(
             shared_grounding=shared_grounding,
             shared_cache_write=shared_cache_write,
             ci_backing=ci_backing,
+            resume=resume,
             unpack=unpack,
         )
 
@@ -1791,7 +1802,7 @@ def _prior_digest(records: Sequence[RoundRecord]) -> str:
 
 def _continuation_rounds(
     runs: list[_LensRun],
-    run: Callable[[str, frozenset[str], int], _LensRun],
+    run: Callable[..., _LensRun],
     changed: frozenset[str],
     library: LensLibrary,
     spend: Spend,
@@ -1805,7 +1816,10 @@ def _continuation_rounds(
     """The continuation rounds (D44): each round hands every lens with
     unread files its own continuation, for up to `MAX_CONTINUATIONS`
     rounds while a call and the review clock remain; a round that does
-    not shrink the gap ends it earlier."""
+    not shrink the gap ends it earlier. A continuation is handed where the
+    lens's earlier entries stopped in each file (D1130), so it reads on
+    from there; a round that finishes no file but moves a file's chain
+    forward has shrunk the gap."""
     for _ in range(MAX_CONTINUATIONS):
         if spend.halted:
             break
@@ -1821,20 +1835,25 @@ def _continuation_rounds(
             or clock.monotonic() >= deadline
         ):
             break
-        before = _pending_pairs(pending)
+        resume = _resume_by_lens(results)
+        before = _pending_pairs(pending, resume)
         for lens, paths in pending.items():
-            runs.append(run(lens, paths, len(runs) + 1))
+            at = tuple(
+                (path, offset)
+                for path, offset in sorted(resume.get(lens, {}).items())
+                if path in paths
+            )
+            runs.append(run(lens, paths, len(runs) + 1, at))
             _record_progress(
                 telemetry, names, runs, spend, changed, funding_source=funding_source
             )
+        ended = tuple(ran.result for ran in runs)
         after = {
             lens: paths
-            for lens, paths in _pending_by_lens(
-                tuple(ran.result for ran in runs), changed
-            ).items()
+            for lens, paths in _pending_by_lens(ended, changed).items()
             if library.body(lens) is not None
         }
-        if not before - _pending_pairs(after):
+        if not before - _pending_pairs(after, _resume_by_lens(ended)):
             break
     return runs
 
@@ -2125,6 +2144,7 @@ def _review_one(
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    resume: tuple[tuple[str, int], ...] = (),
     unpack: UnpackLimits = DEFAULT_UNPACK,
     trace: ReviewTrace,
 ) -> _LensRun:
@@ -2184,7 +2204,7 @@ def _review_one(
         # A continuation is its own ledger entry. The lens's own attempt
         # stays settled when it left files unread (D42); this entry is the
         # coordinator assigning those files, not a retry of that attempt.
-        ledger_lens = f"{lens}#{_scope_digest(scope)}"
+        ledger_lens = f"{lens}#{_scope_digest(scope, resume)}"
     else:
         # The run's scope is part of the entry's identity (round-5
         # review of #748): the ledger is deployment-wide, and a delta
@@ -2257,7 +2277,7 @@ def _review_one(
     # The join is `first_turn`'s own, so the paged path's text is what it
     # always was.
     shared_context = context_turn(event, context, fence_nonce)
-    files_listing = files_turn(diff, scope, ranks, fence_nonce)
+    files_listing = files_turn(diff, scope, ranks, fence_nonce, resume)
     job = LensJob(
         lens,
         body,
@@ -2273,6 +2293,7 @@ def _review_one(
         files_listing=files_listing,
         pr_body=pr_body,
         tool_log=tool_log,
+        resume=resume,
         unpack=unpack,
     )
     name = runner_name or event_runner_name(event)
@@ -4092,10 +4113,18 @@ def _merge_note(seeded: str, note: str) -> str:
     return f"{seeded}; {note}" if note else seeded
 
 
-def _scope_digest(scope: frozenset[str]) -> str:
+def _scope_digest(scope: frozenset[str], resume: Sequence[tuple[str, int]] = ()) -> str:
     """The scope's short digest, the suffix that makes a lens ledger
-    entry scope-specific (round-5 review of #748)."""
-    return hashlib.sha256("\n".join(sorted(scope)).encode()).hexdigest()[:12]
+    entry scope-specific (round-5 review of #748). A continuation that
+    reads on from recorded offsets (D1130) is a different entry from
+    one over the same files from their start, so the offsets join the
+    digest; with none, the digest is what it was."""
+    text = "\n".join(sorted(scope))
+    if resume:
+        text += "\n\0" + "\n".join(
+            f"{offset}:{path}" for path, offset in sorted(resume)
+        )
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _attempts(
@@ -4502,11 +4531,16 @@ def files_turn(
     only: frozenset[str] | None,
     ranks: PathRanks | None,
     nonce: str,
+    resume: Sequence[tuple[str, int]] = (),
 ) -> str:
     """The first turn's per-lens half: the changed-files listing, fenced.
     `only` narrows the list to a continuation's files, so a continuation's
     half differs from the initial attempt's -- it stays outside the shared
-    prefix, in the first message after the lens skill."""
+    prefix, in the first message after the lens skill. `resume` is where
+    the lens's earlier entries stopped in a file's diff (D1130): such a
+    file's line says its pages before that byte offset are read and names
+    the offset to go on from."""
+    at = {path: offset for path, offset in resume if offset > 0}
     files = list(by_risk(split_files(diff)))
     order = "highest risk first"
     if ranks is not None and ranks.applies:
@@ -4518,16 +4552,38 @@ def files_turn(
         files = [f for f in files if f.path in only]
     listing = "\n".join(
         f"[{f.tier.label}] {f.path} (+{added} -{removed})"
+        + _resume_note(at.get(f.path, 0))
         for f in files
         for added, removed in (_counts(f.text),)
     )
-    return fence(
+    listed = fence(
         UntrustedBlock(
             "changed-files",
             RepoText(f"{len(files)} changed file(s), {order}:\n{listing}"),
         ),
         nonce,
     )
+    if not any(f.path in at for f in files):
+        return listed
+    return f"{_RESUME_LEAD}\n{listed}"
+
+
+def _resume_note(offset: int) -> str:
+    """A listed file's resume note: controller text and a controller
+    number, empty for a file to read from its start."""
+    if offset <= 0:
+        return ""
+    return f" -- read on from offset {offset}"
+
+
+# Controller text ahead of a continuation's listing (D1130), outside the
+# fence: the offsets in the listing are the controller's own numbers.
+_RESUME_LEAD = (
+    "An earlier run of this lens read some of these files' diffs part-way "
+    'and reported on what it read. A line that ends "read on from offset '
+    'N" names such a file: call diff_file for it with offset N and follow '
+    "every later page from there. Its pages before N are already reviewed."
+)
 
 
 def _counts(text: str) -> tuple[int, int]:
@@ -5045,8 +5101,38 @@ def _pending_by_lens(
     return pending
 
 
-def _pending_pairs(pending: dict[str, frozenset[str]]) -> set[tuple[str, str]]:
-    return {(lens, path) for lens, paths in pending.items() for path in paths}
+def _pending_pairs(
+    pending: dict[str, frozenset[str]],
+    resume: Mapping[str, Mapping[str, int]] | None = None,
+) -> set[tuple[str, str, int]]:
+    """Each lens's unread files with where its chain in each stands, so a
+    round is seen to move when a file is finished or read further."""
+    at = resume or {}
+    return {
+        (lens, path, at.get(lens, {}).get(path, 0))
+        for lens, paths in pending.items()
+        for path in paths
+    }
+
+
+def _resume_by_lens(lenses: Sequence[LensResult]) -> dict[str, dict[str, int]]:
+    """For each lens, where its entries' diff chains stopped in the files
+    they left unread (D1130): the furthest offset any of its entries
+    recorded for the path. A continuation's chain starts where the entry
+    before it stopped, so the furthest offset is the end of one unbroken
+    run of pages from the file's start. Only an entry whose final reply
+    was accepted counts: an attempt cut by a limit, or one whose reply was
+    not accepted, reported nothing on the pages it read, so the lens's
+    next entry reads them again."""
+    resume: dict[str, dict[str, int]] = {}
+    for result in lenses:
+        outcome = result.outcome
+        if outcome is None or outcome.attestation is not Attestation.ATTESTED:
+            continue
+        at = resume.setdefault(result.lens, {})
+        for path, offset in outcome.resume:
+            at[path] = max(offset, at.get(path, 0))
+    return resume
 
 
 def _still_unread(

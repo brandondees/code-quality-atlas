@@ -835,6 +835,21 @@ diff page. All eight defects were still reported, which on a
 generated fixture with greppable seeds says little about recall on a
 real diff of this size (one run each; a generated diff).
 
+**Update (2026-12-09, D1130): a continuation reads on from where the
+lens stopped.** Built offline on Brandon's instruction ("do the
+continuation resume first"), from the second run's finding that the
+continuation round re-read first pages. Each attempt now records, for
+a file it read part-way, the byte offset its next unread page starts
+at. The unread-files nudge gives that offset beside each path. A
+continuation is handed the offsets, its first turn names them, and its
+diff chain for such a file starts there, so reading on to the end
+counts the file as read by the lens. A round that finishes no file but
+moves a chain forward now counts as progress, so the rounds go on, up
+to the existing four. See [D1130](decisions/d1130.md). Not
+measured live: whether a model that stopped after one page reads
+further when told where to resume is the next run's question. #1093
+stays open for it.
+
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 
 **Trigger.** PR [#605](https://github.com/brandondees/code-quality-atlas/pull/605)'s second review round found renames ranked by their new path only (`src/auth.py` → `docs/changelog.md` ranked as docs). The owner then asked for a documented plan for content-based ranking, and for the open question to cover the reverse failure mode below. Docs only; no code behaviour changes with this entry.

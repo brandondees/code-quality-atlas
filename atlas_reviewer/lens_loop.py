@@ -1828,6 +1828,12 @@ class LensJob:
     # (rendered and capped), one JSON line. None logs nothing --
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
+    # Where this lens's earlier entries stopped in each file's diff
+    # (D1130): the path and the byte offset its next unread page starts
+    # at. The attempt's chain for such a file starts there instead of at
+    # offset 0, so a continuation reads on and does not read again. Empty
+    # on a first pass.
+    resume: tuple[tuple[str, int], ...] = ()
     # The source archive's limits the review runs on (`source_limits`):
     # the same object the upload and staging were held to, so the quote
     # check's read of the head tree refuses at the configured cap and
@@ -1889,6 +1895,16 @@ class _DiffPages:
     def unread(self, changed: frozenset[str]) -> tuple[str, ...]:
         return tuple(
             sorted(path for path in changed if self.need.get(path, 0) is not None)
+        )
+
+    def resume(self, changed: frozenset[str]) -> tuple[tuple[str, int], ...]:
+        """Where each unread file's chain stands past its first page
+        (D1130): the path and the offset its next page starts at."""
+        return tuple(
+            (path, offset)
+            for path in sorted(changed)
+            for offset in (self.need.get(path, 0),)
+            if offset
         )
 
 
@@ -2081,6 +2097,13 @@ class _Progress:
             return ()
         return self.pages.unread(self.changed)
 
+    def resume(self) -> tuple[tuple[str, int], ...]:
+        """Where each unread file's diff chain stopped (D1130); empty
+        on the shared-prefix path, like the unread list beside it."""
+        if self.prefixed:
+            return ()
+        return self.pages.resume(self.changed)
+
     def cut(
         self, cause: Cause, detail: str = "", limit_hit: LimitHit | None = None
     ) -> AttemptOutcome:
@@ -2138,6 +2161,7 @@ class _Progress:
             turns=self.turns,
             detail=detail,
             unread=unread,
+            resume=self.resume(),
             changed_files=len(self.changed),
             test_runs=self.runs_executed,
             mutants_survived=self.mutants_survived,
@@ -3033,6 +3057,13 @@ def run_attempt(
     reset_events()
     p = _Progress(
         changed=job.changed,
+        pages=_DiffPages(
+            need={
+                path: offset
+                for path, offset in job.resume
+                if path in job.changed and offset > 0
+            }
+        ),
         secrets=[] if secrets is None else secrets,
         prefixed=prefix is not None,
         prefix_note=prefix_note,
@@ -4301,7 +4332,7 @@ def _accept_or_repair(
         note_nudge("unread-files")
         p.held_outcome = outcome
         p.held_placed = False
-        messages += [UserText(_unread_nudge(outcome.unread, job.nonce))]
+        messages += [UserText(_unread_nudge(outcome.unread, outcome.resume, job.nonce))]
         if not progressed:
             # A finding-less reply that only earns the unread list back is
             # a stalled turn like any other (D66); its nudge, if the window
@@ -4394,8 +4425,11 @@ def _held_with(
     causes and detail folded on. The reply it came from is attested, so
     its verified findings are the attempt's evidence whatever the turns
     after it did; the tools, turns, unread list and nudges are the
-    attempt's current ones."""
+    attempt's current ones. The resume offsets stay the held reply's own
+    (D1130): a page read after it was reported on by no accepted reply,
+    so the lens's next entry reads it again."""
     causes = frozenset(held.causes) | frozenset(extra_causes)
+    unread = p.unread()
     both = (
         f"{held.detail}; {detail}" if held.detail and detail else (detail or held.detail)
     )  # fmt: skip
@@ -4404,7 +4438,8 @@ def _held_with(
         causes=causes,
         tools=tuple(p.tools),
         turns=p.turns,
-        unread=p.unread(),
+        unread=unread,
+        resume=tuple(pair for pair in held.resume if pair[0] in unread),
         detail=both,
         nudges=tuple(p.nudges),
     )
@@ -4472,16 +4507,33 @@ def _repair(text: str, p: _Progress) -> str | None:
     return None
 
 
-def _unread_nudge(unread: tuple[str, ...], nonce: str) -> str:
+def _unread_nudge(
+    unread: tuple[str, ...], resume: tuple[tuple[str, int], ...], nonce: str
+) -> str:
     """The one turn the unread list earns (D58). The paths are PR-chosen
     strings, so they travel fenced as data; the instruction around them is
-    controller text."""
+    controller text. Each line leads with the byte offset the file's next
+    unread page starts at (D1130), a controller number, so a file read
+    part-way is read on from there and not from its first page again."""
     return (
         "Your reply is not accepted as a final review: you have not read "
-        "the diff of every changed file. Read each one below with "
-        "diff_file, then reply again, or finalize now with what you have.\n"
-        + fence(UntrustedBlock("unread-files", RepoText("\n".join(unread))), nonce)
+        "the diff of every changed file. Each line below gives the byte "
+        "offset a file's next unread page starts at, then its path. Read "
+        "each with diff_file from that offset, following every later page "
+        "a truncated page names, then reply again, or finalize now with "
+        "what you have.\n"
+        + fence(
+            UntrustedBlock("unread-files", RepoText(resume_lines(unread, resume))),
+            nonce,
+        )
     )
+
+
+def resume_lines(unread: Sequence[str], resume: Sequence[tuple[str, int]]) -> str:
+    """One `offset N: path` line per unread file: N is where its next
+    unread page starts, 0 for a file not started."""
+    at = dict(resume)
+    return "\n".join(f"offset {at.get(path, 0)}: {path}" for path in unread)
 
 
 def _zero_call_nudge() -> str:
@@ -4599,6 +4651,7 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
             tools=tuple(p.tools),
             turns=p.turns,
             unread=unread,
+            resume=p.resume(),
             changed_files=len(job.changed),
             test_runs=p.runs_executed,
             mutants_survived=p.mutants_survived,

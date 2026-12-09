@@ -262,6 +262,11 @@ class AttemptOutcome:
     # conversation, their bytes, and in how many passes. Empty when no
     # page was masked, and on a ledger line from before the field existed.
     page_masks: str = ""
+    # Where each unread file's diff chain stopped (D1130): the path and
+    # the byte offset its next unread page starts at, for the files the
+    # chain got past the first page of. A file absent from it was not
+    # started. Empty on a ledger line from before this was recorded.
+    resume: tuple[tuple[str, int], ...] = ()
 
     @property
     def state(self) -> LensState:
@@ -533,6 +538,7 @@ def _outcome_json(
         "turns": outcome.turns,
         "detail": scrub(outcome.detail),
         "unread": [scrub(path) for path in outcome.unread],
+        "resume": [[scrub(path), offset] for path, offset in outcome.resume],
         "changed_files": outcome.changed_files,
         "test_runs": outcome.test_runs,
         "mutants_survived": outcome.mutants_survived,
@@ -582,6 +588,17 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         isinstance(path, str) for path in unread
     ):
         raise TypeError("unread must be a list of strings")
+    resume = data.get("resume", [])
+    if not isinstance(resume, list) or not all(
+        isinstance(pair, list)
+        and len(pair) == 2
+        and isinstance(pair[0], str)
+        and isinstance(pair[1], int)
+        and not isinstance(pair[1], bool)
+        and pair[1] > 0
+        for pair in resume
+    ):
+        raise TypeError("resume must be a list of [path, positive offset] pairs")
     changed = data.get("changed_files", None)
     if changed is not None and (
         isinstance(changed, bool) or not isinstance(changed, int)
@@ -636,6 +653,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         _withdrawn_from(data.get("withdrawn", ())),
         _revises_from(data.get("revises", ())),
         page_masks,
+        tuple((path, offset) for path, offset in resume),
     )
 
 
