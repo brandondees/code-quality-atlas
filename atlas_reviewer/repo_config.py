@@ -61,6 +61,11 @@ Today's keys:
   are read from) through `parse_post_config`, whose read this module
   shares; the merge-base reads below neither honor nor name these two.
 
+- `review_model_tier:` / `review_strong_paths:` (D1175) -- the model
+  tier the repo's reviews run on, one of the three names `model_tier`
+  defines, and the path patterns whose changes run on the strong tier.
+  A tier name, never a model id. Read from the merge-base tree.
+
 - `review_path_include:` / `review_path_exclude:` /
   `review_generated_files:` (config slice S5, D81 Q6) -- the path
   re-ranking the diff's files are ordered by. **Ordering and depth only,
@@ -148,6 +153,7 @@ from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.bridge_args import MAX_COMMAND_CHARS, path_problem
 from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.lens_contract import Severity
+from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.picker import LENS_NAME, LensPreferences
 from atlas_reviewer.quotes import refused_archive
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
@@ -168,6 +174,13 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 # with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
+# The `REVIEW.md` lines the reviewed repo names its review's model tier
+# with (D1175): one of the three tier names, and a comma-separated list
+# of path patterns whose changes run on the strong tier.
+MODEL_TIER_LINE = re.compile(r"^review_model_tier:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+STRONG_PATHS_LINE = re.compile(
+    r"^review_strong_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
@@ -834,6 +847,72 @@ def _wall_value(text: str) -> WallRead:
     return WallRead(found, "")
 
 
+_UNUSABLE_TIER_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_model_tier: "
+    "line that is not one of fast, standard or strong, or has more than "
+    "one; it was ignored and the standard model tier stands"
+)
+_UNUSABLE_STRONG_PATHS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_strong_paths: "
+    "line that is not a comma-separated list of path patterns, or has more "
+    "than one; it was ignored, so no path raises the model tier"
+)
+
+
+@dataclass(frozen=True)
+class ModelTierRead:
+    """The repo's model-tier lines (D1175): the tier its reviews run on,
+    None when it set none, and the path patterns whose changes run on
+    the strong tier. `note` names a line that was present and unusable,
+    without echoing its value."""
+
+    tier: str | None = None
+    strong_paths: tuple[str, ...] = ()
+    note: str = ""
+
+
+def _model_tier(text: str) -> ModelTierRead:
+    """The `review_model_tier:` and `review_strong_paths:` lines' values
+    (D1175). One line per key. Each key is read on its own: an unusable
+    tier line does not drop a usable path list, because the path list
+    only ever raises the tier."""
+    tier: str | None = None
+    tier_bad = False
+    paths: list[str] | None = None
+    paths_bad = False
+    seen_paths = False
+    for line in text.splitlines():
+        match = MODEL_TIER_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if tier is not None or tier_bad or raw not in TIERS:
+                tier_bad = True
+            else:
+                tier = raw
+            continue
+        match = STRONG_PATHS_LINE.match(line)
+        if match is not None:
+            parsed = _path_patterns(match.group(1))
+            if seen_paths or parsed is None:
+                paths_bad = True
+            else:
+                paths = parsed
+            seen_paths = True
+    notes = [
+        note
+        for bad, note in (
+            (tier_bad, _UNUSABLE_TIER_NOTE),
+            (paths_bad, _UNUSABLE_STRONG_PATHS_NOTE),
+        )
+        if bad
+    ]
+    return ModelTierRead(
+        None if tier_bad else tier,
+        () if paths_bad or paths is None else tuple(paths),
+        " ".join(notes),
+    )
+
+
 def _lens_preferences(text: str) -> LensPreferencesRead:
     """The `review_lens_include:` and `review_lens_exclude:` lines' values
     (D69). One line per key; no line for a key reads as absent. Any line
@@ -1025,6 +1104,8 @@ _KNOWN_KEYS = frozenset(
     {
         "review_ceiling_usd",
         "review_wall_seconds",
+        "review_model_tier",
+        "review_strong_paths",
         "review_lens_include",
         "review_lens_exclude",
         "review_path_include",
@@ -1148,6 +1229,7 @@ class RepoConfig:
     ranks: PathRanksRead = PathRanksRead(None, "")
     unsupported_notes: tuple[str, ...] = ()
     wall: WallRead = WallRead(None, "")
+    model_tier: ModelTierRead = ModelTierRead()
 
 
 def read_repo_config(
@@ -1189,6 +1271,10 @@ def read_repo_config(
                 bound + "review_wall_seconds: line, if any, was not read; the "
                 "derived review wall stands",
             ),
+            model_tier=ModelTierRead(
+                note=bound + "review_model_tier: and review_strong_paths: "
+                "lines, if any, were not read; the standard model tier stands",
+            ),
         )
     if text is None:
         return RepoConfig(
@@ -1202,6 +1288,7 @@ def read_repo_config(
         _path_ranks(text),
         _unsupported_notes(text),
         _wall_value(text),
+        _model_tier(text),
     )
 
 

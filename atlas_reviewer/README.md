@@ -258,6 +258,7 @@ Only these three keys are read at admission. The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
 are read from the same default branch, at post time. The file's
 review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
+`review_model_tier:`, `review_strong_paths:`,
 `review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the
@@ -611,7 +612,8 @@ its Sprite, and the status layer (issue #910) names the deadline class on
 the pull request. A later push of the same head can queue it again. The child
 process receives only an allowlist: the OpenRouter key, because it calls
 the model, the Sprites token, because it creates and destroys the Sprite,
-a read-only installation token, `ATLAS_MODEL`, `ATLAS_PROVIDERS`,
+a read-only installation token, `ATLAS_MODEL`, `ATLAS_MODEL_FAST`,
+`ATLAS_MODEL_STRONG`, `ATLAS_PROVIDERS`,
 `ATLAS_ALLOW_SAFETY_RETENTION`, `ATLAS_REQUIRE_ZDR`,
 `ATLAS_KEY_CEILING_USD`, the agentic limit variables (D68's per-lens
 knobs and `ATLAS_REVIEW_CEILING_USD` included; the one-shot command
@@ -2085,6 +2087,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
 | `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |
 | `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
+| `ATLAS_MODEL_FAST`, `ATLAS_MODEL_STRONG` | `agentic-review` | The models for the fast and strong tiers (D1175); `ATLAS_MODEL` is the standard tier. Unset, a tier has no model of its own. The reviewed repo's merge-base `REVIEW.md` asks for a tier with a `review_model_tier:` line (`fast`, `standard` or `strong`), and a changed path matching its `review_strong_paths:` patterns asks for strong. One model serves the whole review. A tier with no model runs on the standard model and the draft says so. `--model` and a tenant endpoint keep their own model. With `ATLAS_FUNDING_SOURCES` set, the service refuses to boot when a source that serves the standard model does not allow a tier's model. |
 | `ATLAS_PROVIDERS` | OpenRouter adapter | Comma-separated `provider.only` slugs. Unset is one endpoint, `google-vertex/global`, for an Anthropic-family model (`anthropic/...`), and `amazon-bedrock,google-vertex/europe,google-vertex/global,google-vertex/us` for any other model (#695, D63). One slug pins that provider. `--providers` wins |
 | `ATLAS_ALLOW_SAFETY_RETENTION` | OpenRouter adapter | `true` allows Safety Retention endpoints. Unset or `false` keeps the request on pure zero-data-retention endpoints. `--allow-safety-retention` also turns it on |
 | `ATLAS_REQUIRE_ZDR` | OpenRouter adapter | Unset or `true` sends `zdr: true` and selects only the ZDR list. `false` or `--no-require-zdr` drops that requirement and still refuses a tag the ZDR list marks Safety Retention unless the opt-in is on. Caching does not depend on it. `data_collection: deny` stays on either way. The flag wins over the variable |

@@ -3494,6 +3494,97 @@ def test_an_agentic_review_refuses_an_unusable_installation_default(tmp_path):
     assert "ATLAS_INSTALLATION_REVIEW_WALL_S" in err
 
 
+def test_a_dry_run_names_the_model_tier_a_sensitive_path_asked_for(tmp_path):
+    """D1175 end to end: a merge-base `review_strong_paths:` pattern that
+    a changed path matches asks for the strong tier, and the draft says
+    which model served it, or that the operator set none."""
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_strong_paths: *\n", encoding="utf-8"
+    )
+    script = ("--lens-script", str(FIXTURE / "scenarios" / "approve.json"))
+    code, out, err = _agentic_on(
+        tmp_path, fixtures, *script, env={"ATLAS_MODEL_STRONG": "vendor/large-1"}
+    )
+    assert code == cli.EXIT_OK, err
+    assert "the review ran on the strong model tier, vendor/large-1" in out
+    assert "review_strong_paths:" in out
+    code, out, err = _agentic_on(tmp_path, fixtures, *script)
+    assert code == cli.EXIT_OK, err
+    assert "the operator has set no model for it (ATLAS_MODEL_STRONG)" in out
+
+
+def test_a_dry_run_without_tier_lines_names_no_tier(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_MODEL_STRONG": "vendor/large-1"},
+    )
+    assert code == cli.EXIT_OK, err
+    assert "model tier" not in out
+
+
+def test_an_unusable_tier_model_is_a_usage_error_when_a_tier_is_asked_for(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: strong\n", encoding="utf-8"
+    )
+    code, _out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_MODEL_STRONG": "large"},
+    )
+    assert code == cli.EXIT_USAGE, err
+    assert "ATLAS_MODEL_STRONG" in err
+
+
+def test_the_tier_switches_the_live_providers_model_and_nothing_else():
+    """The tier moves the route's model; the providers and the data
+    policy are read as the review's own flags and environment set them."""
+    import argparse
+
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        ModelTierRead,
+        RepoConfig,
+    )
+
+    routes = []
+
+    class _Provider:
+        def configure(self, route):
+            routes.append(route)
+
+    args = argparse.Namespace(
+        model=None,
+        provider="openrouter",
+        providers="amazon-bedrock",
+        allow_safety_retention=False,
+        no_require_zdr=False,
+    )
+    config = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead("strong"),
+    )
+    env = {"ATLAS_MODEL_STRONG": "vendor/large-1", "ATLAS_MODEL": "vendor/base-1"}
+    tier = cli._model_tier(args, env, config, ("a.py",), _Provider())
+    assert tier.model == "vendor/large-1"
+    assert [route.model_id for route in routes] == ["vendor/large-1"]
+    assert routes[0].providers == ("amazon-bedrock",)
+    assert routes[0].require_zdr is True
+    # No tier asked for: the provider is left as the review configured it.
+    plain = RepoConfig(CeilingRead(None, ""), LensPreferencesRead(None, ""))
+    cli._model_tier(args, env, plain, ("a.py",), _Provider())
+    assert len(routes) == 1
+
+
 def test_an_agentic_review_refuses_an_unusable_operator_max(tmp_path):
     """The operator's own setting is validated where the limits are: an
     unusable `ATLAS_REPO_CEILING_MAX_USD` is a clean usage error before

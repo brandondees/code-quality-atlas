@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: MIT
+"""Model tiers (D1175): the operator names the models, the repo names a
+tier, and a sensitive path raises it."""
+
+from __future__ import annotations
+
+import pytest
+
+from atlas_reviewer.model_tier import (
+    ENV_MODEL_FAST,
+    ENV_MODEL_STRONG,
+    FAST,
+    STANDARD,
+    STRONG,
+    TierChoice,
+    choose_tier,
+    matching_paths,
+    tier_models,
+    tiers_fit_sources,
+)
+
+TIERED = {
+    ENV_MODEL_FAST: "vendor/small-1",
+    ENV_MODEL_STRONG: "vendor/large-1",
+}
+PATHS = ("src/app.py", "auth/session.py", "docs/readme.md")
+
+
+def test_the_operators_tier_models_are_read_by_tier_name():
+    assert tier_models({}) == {}
+    assert tier_models({ENV_MODEL_FAST: "  ", ENV_MODEL_STRONG: ""}) == {}
+    assert tier_models(TIERED) == {FAST: "vendor/small-1", STRONG: "vendor/large-1"}
+    assert tier_models({ENV_MODEL_STRONG: " vendor/large-1 "}) == {
+        STRONG: "vendor/large-1"
+    }
+
+
+@pytest.mark.parametrize("name", [ENV_MODEL_FAST, ENV_MODEL_STRONG])
+def test_a_tier_model_that_is_not_a_model_id_names_its_variable(name):
+    with pytest.raises(ValueError, match=name):
+        tier_models({name: "large"})
+
+
+def test_no_tier_line_and_no_sensitive_path_is_the_standard_tier_in_silence():
+    assert choose_tier(None, (), PATHS, TIERED) == TierChoice(STANDARD, None, "")
+    assert choose_tier(None, ("billing/*",), PATHS, TIERED) == TierChoice(
+        STANDARD, None, ""
+    )
+    assert choose_tier(STANDARD, (), PATHS, TIERED) == TierChoice(STANDARD, None, "")
+
+
+def test_the_repos_tier_picks_the_operators_model_for_it():
+    fast = choose_tier(FAST, (), PATHS, TIERED)
+    assert (fast.tier, fast.model) == (FAST, "vendor/small-1")
+    assert "fast model tier" in fast.note
+    assert "review_model_tier:" in fast.note
+    strong = choose_tier(STRONG, (), PATHS, TIERED)
+    assert (strong.tier, strong.model) == (STRONG, "vendor/large-1")
+
+
+def test_a_sensitive_path_raises_any_tier_to_strong_and_counts_its_matches():
+    for repo_tier in (None, FAST, STANDARD, STRONG):
+        choice = choose_tier(repo_tier, ("AUTH/*", "*.py"), PATHS, TIERED)
+        assert (choice.tier, choice.model) == (STRONG, "vendor/large-1")
+        assert "2 changed file(s) match" in choice.note
+        assert "review_strong_paths:" in choice.note
+        # The note names counts and settings, never a path or a pattern.
+        assert "auth" not in choice.note.lower()
+
+
+def test_a_tier_the_operator_did_not_set_runs_on_the_standard_model_and_says_so():
+    choice = choose_tier(STRONG, (), PATHS, {})
+    assert (choice.tier, choice.model) == (STRONG, None)
+    assert ENV_MODEL_STRONG in choice.note
+    assert "ran on the standard model" in choice.note
+    fast = choose_tier(FAST, (), PATHS, {ENV_MODEL_STRONG: "vendor/large-1"})
+    assert fast.model is None
+    assert ENV_MODEL_FAST in fast.note
+
+
+def test_an_explicit_model_flag_and_a_tenant_endpoint_keep_their_model():
+    flagged = choose_tier(STRONG, (), PATHS, TIERED, model_flag=True)
+    assert flagged.model is None
+    assert "--model names the model" in flagged.note
+    tenant = choose_tier(None, ("auth/*",), PATHS, TIERED, tenant=True)
+    assert tenant.model is None
+    assert "installation's own endpoint has one model" in tenant.note
+
+
+def test_a_bad_tier_variable_is_raised_only_when_a_tier_is_asked_for():
+    bad = {ENV_MODEL_STRONG: "large"}
+    assert choose_tier(None, (), PATHS, bad).model is None
+    with pytest.raises(ValueError, match=ENV_MODEL_STRONG):
+        choose_tier(STRONG, (), PATHS, bad)
+
+
+def test_path_matching_is_case_insensitive_and_crosses_directories():
+    assert matching_paths(PATHS, ("src/*",)) == 1
+    assert matching_paths(PATHS, ("*.PY",)) == 2
+    assert matching_paths(("a/b/c/d.tf",), ("a/*.tf",)) == 1
+    assert matching_paths(PATHS, ()) == 0
+
+
+def test_every_source_serving_the_standard_model_must_serve_each_tier():
+    def only_vendor(model):
+        return model.startswith("vendor/")
+
+    def anything(_model):
+        return True
+
+    def other(model):
+        return model.startswith("other/")
+
+    tiers = {STRONG: "elsewhere/large-1"}
+    tiers_fit_sources("vendor/base-1", tiers, (anything, other))
+    tiers_fit_sources("vendor/base-1", {}, (only_vendor,))
+    tiers_fit_sources("vendor/base-1", {FAST: "vendor/small-1"}, (only_vendor,))
+    with pytest.raises(ValueError, match=ENV_MODEL_STRONG):
+        tiers_fit_sources("vendor/base-1", tiers, (anything, only_vendor))

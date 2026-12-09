@@ -888,3 +888,23 @@ def test_a_funding_key_is_scrubbed_and_boot_does_not_probe(tmp_path, monkeypatch
     tenant_active = captured["tenant_active"]
     assert callable(tenant_active)
     assert tenant_active() is False
+
+
+def test_a_tier_model_a_standard_source_cannot_serve_is_a_boot_failure(tmp_path):
+    """D1175: the service picks the funding source by the standard model
+    before the review picks its tier, so a tier model that source's
+    filter refuses stops the process, and a mistyped one does too."""
+    from atlas_reviewer.service import ServiceError, config_from_env
+
+    env = {
+        **_env(_source()),
+        "ATLAS_GITHUB_WEBHOOK_SECRET": "s" * 40,
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REPO_ALLOWLIST": "o/r",
+    }
+    config_from_env({**env, "ATLAS_MODEL_STRONG": "anthropic/claude-large"})
+    with pytest.raises(ServiceError, match="ATLAS_MODEL_STRONG"):
+        config_from_env({**env, "ATLAS_MODEL_STRONG": "openai/gpt-large"})
+    with pytest.raises(ServiceError, match="ATLAS_MODEL_FAST"):
+        config_from_env({**env, "ATLAS_MODEL_FAST": "small"})

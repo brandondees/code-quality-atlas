@@ -214,6 +214,7 @@ from atlas_reviewer.lenses import (
     plan_agentic_lenses,
 )
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+from atlas_reviewer.model_tier import TierChoice, choose_tier
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     MODEL_ID,
@@ -1344,6 +1345,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # prompt-cache section covers each lens's own (#695). Dry-run and
         # scripted models record none.
         live_models: list[OpenRouterLensModel | TenantLensModel] = []
+        # The live OpenRouter provider, kept so the model tier (D1175)
+        # can switch its model once the merge-base REVIEW.md is read.
+        tier_provider: OpenRouterProvider | None = None
         if args.dry_run:
             fixtures = Path(args.fixtures) if args.fixtures else Path(args.event).parent
             if not fixtures.is_dir():
@@ -1379,6 +1383,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             sprites = args.sprites_factory(env)
             redactor = run.credentials.redactor
             picker_provider = provider
+            tier_provider = (
+                provider if isinstance(provider, OpenRouterProvider) else None
+            )
 
             def live_model() -> LensModel:
                 adapter = _live_lens_model(provider, limits)
@@ -1423,6 +1430,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # configured archive limits, so a big repository's config read is
         # not refused at a default the run's cap had raised.
         config = read_repo_config(trees.base, unpack=_source_limits)
+        # D1175: the model tier, chosen once from the merge-base config
+        # and the changed paths, before the picker or any lens calls the
+        # model. The route's other parts are the ones the review started
+        # with; only the model moves.
+        tier = _model_tier(args, env, config, diff_paths(diff), tier_provider)
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -1540,7 +1552,15 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     lens_preferences.preferences, shapes, event, auto_includes,
                 )  # fmt: skip
                 selection = _with_preference_note(
-                    selection, config, (*proposal_notes, *setup_notes, toolchain_note)
+                    selection,
+                    config,
+                    (
+                        config.model_tier.note,
+                        tier.note,
+                        *proposal_notes,
+                        *setup_notes,
+                        toolchain_note,
+                    ),
                 )
                 names = tuple(loaded.name for loaded in plan.loaded)
                 picker_spend = _picker_spend(picker_provider)
@@ -2088,6 +2108,44 @@ def _wall_left(wall_max: float, launched: float) -> float:
     acquisition. The result only bounds the size's raise, so a figure at
     or below zero leaves the count-derived wall as it is."""
     return wall_max - (time.monotonic() - launched)
+
+
+def _model_tier(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    config: RepoConfig,
+    paths: Sequence[str],
+    provider: OpenRouterProvider | None,
+) -> TierChoice:
+    """The review's model tier (D1175), applied to the live OpenRouter
+    provider when the tier has a model of its own. Only the route's
+    model moves; its providers and data policy are read as they were
+    when the review started. An operator tier variable that is not a
+    model id is a usage error, raised only when a review asks for a
+    tier: the service validates both at boot. A dry run has no provider
+    and records the choice alone."""
+    try:
+        tier = choose_tier(
+            config.model_tier.tier,
+            config.model_tier.strong_paths,
+            paths,
+            env,
+            model_flag=args.model is not None,
+            tenant=args.provider == "tenant",
+        )
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    if tier.model is not None and provider is not None:
+        provider.configure(
+            model_route(
+                env,
+                model=tier.model,
+                providers=args.providers,
+                allow_safety_retention=args.allow_safety_retention,
+                require_zdr=False if args.no_require_zdr else None,
+            )
+        )
+    return tier
 
 
 def _installation_limits(env: Mapping[str, str]) -> InstallationLimits:

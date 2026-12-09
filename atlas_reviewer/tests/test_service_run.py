@@ -2477,3 +2477,16 @@ def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
     runner(PrEvent(REPO, 7, SHA), threading.Event())
     assert seen["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
     assert float(seen["ATLAS_INSTALLATION_REVIEW_WALL_S"]) == 5400.0
+
+
+def test_the_child_env_carries_the_tier_models():
+    """D1175: the child picks the tier, so it needs the operator's models."""
+    env = child_env(
+        {
+            "PATH": "/usr/bin",
+            "ATLAS_MODEL_FAST": "vendor/small-1",
+            "ATLAS_MODEL_STRONG": "vendor/large-1",
+        }
+    )
+    assert env["ATLAS_MODEL_FAST"] == "vendor/small-1"
+    assert env["ATLAS_MODEL_STRONG"] == "vendor/large-1"
