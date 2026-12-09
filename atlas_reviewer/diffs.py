@@ -172,6 +172,18 @@ def diff_paths(diff: str) -> tuple[str, ...]:
     return tuple(f.path for f in _sections(_lf_ended(diff)))
 
 
+def diff_file_paths(diff: str) -> tuple[tuple[str, ...], ...]:
+    """Every path each file in the diff touches, in order: its new-side
+    path, and for a rename or copy the old path as well. A check that
+    judges a change by its paths reads both, because moving src/auth.py
+    to docs/changelog.md still changes auth code."""
+    return tuple(
+        (f.path,) if source is None or source == f.path else (f.path, source)
+        for f in _sections(_lf_ended(diff))
+        for source in (_source_path(f.text),)
+    )
+
+
 def scope_text(diff: str, paths: Iterable[str]) -> str:
     """The diff text of exactly the named paths, in diff order: the
     material a shared diff prefix for that scope fences (D65). Naming

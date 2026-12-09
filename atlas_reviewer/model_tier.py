@@ -75,22 +75,46 @@ class TierChoice:
     note: str
 
 
-def matching_paths(paths: Sequence[str], patterns: Sequence[str]) -> int:
-    """How many of `paths` match any of `patterns`: fnmatch globs,
-    case-insensitive, `*` crossing `/`, the same match the path-ranking
-    lines use."""
+ChangedFile = str | tuple[str, ...]
+
+
+def _file_matches(
+    files: Sequence[ChangedFile], patterns: Sequence[str]
+) -> list[tuple[bool, bool]]:
+    """For each changed file, whether any and whether all of the paths it
+    touches match any of `patterns`. A file is one path, or the new and
+    old paths of a rename or copy."""
     lowered = [pattern.lower() for pattern in patterns]
-    return sum(
-        1
-        for path in paths
-        if any(fnmatchcase(path.lower(), pattern) for pattern in lowered)
-    )
+    found = []
+    for entry in files:
+        hits = [
+            any(fnmatchcase(path.lower(), pattern) for pattern in lowered)
+            for path in ((entry,) if isinstance(entry, str) else entry)
+        ]
+        found.append((any(hits), all(hits)))
+    return found
+
+
+def matching_paths(paths: Sequence[ChangedFile], patterns: Sequence[str]) -> int:
+    """How many changed files touch a path that matches any of
+    `patterns`: fnmatch globs, case-insensitive, `*` crossing `/`, the
+    same match the path-ranking lines use. A rename or copy counts once,
+    by either of its two paths."""
+    return sum(1 for touched, _ in _file_matches(paths, patterns) if touched)
+
+
+def wholly_matching(paths: Sequence[ChangedFile], patterns: Sequence[str]) -> bool:
+    """Whether there is a changed file and every path of every changed
+    file matches one of `patterns`. A rename or copy must match on both
+    its paths, so moving a file into a matching directory does not make
+    the change match."""
+    return bool(paths) and all(whole for _, whole in _file_matches(paths, patterns))
 
 
 def choose_tier(
     repo_tier: str | None,
     strong_paths: Sequence[str],
-    paths: Sequence[str],
+    paths: Sequence[ChangedFile],
     env: Mapping[str, str],
     *,
     model_flag: bool = False,
@@ -104,7 +128,9 @@ def choose_tier(
     it set none. D1175: when every changed path matches
     `review_fast_paths:`, the change is low-risk by the repo's own rule
     and the tier is fast. A changed path that matches
-    `review_strong_paths:` makes it strong, over both. Then the tier needs a model: the operator's for
+    `review_strong_paths:` makes it strong, over both. A rename or copy
+    is judged by both its paths. Then the tier needs a model: the
+    operator's for
     that tier, or the standard model when the operator set none, with a
     note that says the tier was asked for and not served. `model_flag`
     (an explicit `--model`) and `tenant` (the installation's own
@@ -118,7 +144,7 @@ def choose_tier(
     alone. A repo cannot lower it."""
     wanted = repo_tier or STANDARD
     why = "the reviewed repo's merge-base REVIEW.md sets review_model_tier:"
-    if paths and fast_paths and matching_paths(paths, fast_paths) == len(paths):
+    if fast_paths and wholly_matching(paths, fast_paths):
         wanted = FAST
         why = (
             f"all {len(paths)} changed file(s) match the reviewed repo's "

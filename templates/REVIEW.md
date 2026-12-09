@@ -271,7 +271,8 @@ strong tier whatever the first line says. A line starting
 `review_fast_paths:` followed by comma-separated path patterns names
 the low-risk paths: a change whose every changed file matches one runs
 on the fast tier whatever the first line says, unless it also touches a
-sensitive path. All three are read from the same merge base, so a pull
+sensitive path. A renamed or copied file is judged by both its old and
+its new path. All three are read from the same merge base, so a pull
 request cannot change these lines for its own review. An installation's
 tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review

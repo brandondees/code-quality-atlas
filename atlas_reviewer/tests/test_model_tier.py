@@ -193,3 +193,21 @@ def test_a_strong_path_and_the_floor_both_win_over_the_fast_paths():
     assert "review_fast_paths:" in floored.note
     top = choose_tier(None, (), docs, TIERED, fast_paths=("docs/*",), floor=STRONG)
     assert top.model == "vendor/large-1"
+
+
+def test_a_rename_or_copy_out_of_a_non_fast_path_is_not_low_risk():
+    """A moved file is judged by both its paths: moving auth code into
+    docs/ still changes auth code, so the repo's tier stands."""
+    moved = (("docs/session.md", "src/auth/session.py"), "docs/a.md")
+    assert choose_tier(None, (), moved, TIERED, fast_paths=("docs/*",)) == TierChoice(
+        STANDARD, None, ""
+    )
+    within = (("docs/b.md", "docs/a.md"),)
+    assert choose_tier(None, (), within, TIERED, fast_paths=("docs/*",)).tier == FAST
+
+
+def test_a_rename_out_of_a_strong_path_still_runs_on_the_strong_tier():
+    moved = (("docs/session.md", "auth/session.py"),)
+    choice = choose_tier(None, ("auth/*",), moved, TIERED, fast_paths=("docs/*",))
+    assert choice.model == "vendor/large-1"
+    assert "1 changed file(s)" in choice.note

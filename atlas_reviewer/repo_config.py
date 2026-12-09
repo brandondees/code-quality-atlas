@@ -938,7 +938,7 @@ def _model_tier(text: str) -> ModelTierRead:
         None if tier_bad else tier,
         strong.paths,
         " ".join(notes),
-        fast.paths,
+        fast_paths=fast.paths,
     )
 
 
@@ -1303,7 +1303,8 @@ def read_repo_config(
             ),
             model_tier=ModelTierRead(
                 note=bound + "review_model_tier:, review_strong_paths: and "
-                "review_fast_paths: lines, if any, were not read; the standard model tier stands",
+                "review_fast_paths: lines, if any, were not read; the standard "
+                "model tier stands",
             ),
         )
     if text is None:
