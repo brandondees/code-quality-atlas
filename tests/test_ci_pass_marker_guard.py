@@ -181,6 +181,55 @@ def test_save_steps_follow_the_fail_check_step():
     )
 
 
+def test_shape_token_covers_every_output_the_skip_jobs_read():
+    """The shape token must cover every `changes` output any skip-armed job's
+    `if` reads. The token is built by hand in the `filter-shape` step, so a
+    ninth filter added to a marker-gated job without extending that step
+    would leave two same-tree runs with different filter outcomes colliding
+    on one key -- and the marker-writing run may have skipped the job the
+    consuming run's filters now require. The guard derives the required set
+    from the parsed workflow (the `test_ci_job_gates_cover_step_gates`
+    reachability guard already ties every step-level output read to its
+    job's `if`, so the job `if`s are the complete demand side) and follows
+    the whole chain -- filter output, env mapping, token label -- so no
+    link can go stale alone."""
+    ci = _load_ci()
+    shape_step = _steps_by_id(ci["jobs"]["changes"])["filter-shape"]
+    env = shape_step.get("env") or {}
+    run_text = shape_step.get("run", "")
+    consumed = {}
+    for var, value in env.items():
+        match = re.search(r"steps\.filter\.outputs\.(\w+)", value or "")
+        assert match, (
+            f"the `filter-shape` env mapping {var!r} no longer reads a dorny "
+            "filter output -- the shape token's inputs have moved; update "
+            "this guard either way"
+        )
+        output_name = match.group(1)
+        consumed[output_name] = var
+        label = f'{output_name}$(bit "${var}")'
+        assert label in run_text, (
+            f"the shape token no longer embeds {output_name!r} via {var!r} "
+            f"(expected `{label}` in the step's run script) -- a field "
+            "dropped from the token lets two same-tree runs with different "
+            "filter outcomes collide on one key, and one of them skips a "
+            "job its own filters require"
+        )
+    required = set()
+    for job_name in SKIP_JOBS:
+        job_if = ci["jobs"][job_name].get("if", "") or ""
+        required |= set(re.findall(r"needs\.changes\.outputs\.(\w+)", job_if))
+    required.discard("already_passed")
+    uncovered = sorted(required - set(consumed))
+    assert not uncovered, (
+        f"the shape token does not cover {uncovered}, which skip-armed jobs "
+        "read in their `if`s -- a same-tree run whose filters select them "
+        "differently could hit a marker written under outcomes that never "
+        "ran those jobs; extend the `filter-shape` step and this guard's "
+        "expectations together"
+    )
+
+
 def test_every_already_passed_job_leads_with_a_well_formed_skip_arm():
     """Every job whose `if` references `already_passed` must lead with
     `needs.changes.outputs.already_passed != 'true' &&` over ONE parenthesized

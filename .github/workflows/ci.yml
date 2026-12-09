@@ -153,8 +153,8 @@ jobs:
       # The restack-skip signal: true only when this PR has a saved green
       # marker for the exact tree and filter shape this run checked out (the
       # lookup step below decides it; `gate` writes the marker -- see there).
-      # Empty on pushes, the schedules, and workflow_dispatch, which never
-      # skip.
+      # False wherever the marker is not consulted -- pushes, the schedules,
+      # workflow_dispatch -- none of which ever skip.
       already_passed: ${{ steps.pass-marker.outputs.cache-hit == 'true' }}
       # The tested tree hash and the filter-outcome shape, consumed by `gate`
       # when it saves the marker.
@@ -426,11 +426,18 @@ jobs:
               - ".github/workflows/ci.yml"
       # The marker key carries the diff SHAPE as well as the tree (see the
       # lookup below): this step renders the eight filter outcomes into one
-      # compact, log-greppable token -- `py1-rq0-sh0-md0-wf0-lv0-sp0-rv1` --
-      # so a marker can only ever be consumed by a run whose own filters
+      # compact, log-greppable token -- e.g.
+      # `python1-requirements0-shell0-markdown0-workflows0-liveness0-sweep_plan_pins0-reviewer1`
+      # -- so a marker can only ever be consumed by a run whose own filters
       # select exactly the job set the marker-writing run ran and passed.
-      # Pull-request-only, like the lookup itself: on the other trigger
-      # classes the marker is never consulted.
+      # The labels are the filter outputs' own names, not abbreviations, on
+      # purpose: tests/test_ci_pass_marker_guard.py derives the outputs the
+      # skip-armed jobs' `if`s read and asserts each is covered here, so a
+      # ninth filter added to a marker-gated job without extending this step
+      # fails the guard instead of colliding two same-tree runs with
+      # different filter outcomes into one key. Pull-request-only, like the
+      # lookup itself: on the other trigger classes the marker is never
+      # consulted.
       - name: Summarize the filter outcomes for the marker key
         id: filter-shape
         if: github.event_name == 'pull_request'
@@ -447,7 +454,7 @@ jobs:
           bit() {
             if [ "$1" = "true" ]; then echo 1; else echo 0; fi
           }
-          shape="py$(bit "$FILTER_PYTHON")-rq$(bit "$FILTER_REQUIREMENTS")-sh$(bit "$FILTER_SHELL")-md$(bit "$FILTER_MARKDOWN")-wf$(bit "$FILTER_WORKFLOWS")-lv$(bit "$FILTER_LIVENESS")-sp$(bit "$FILTER_SWEEP_PLAN_PINS")-rv$(bit "$FILTER_REVIEWER")"
+          shape="python$(bit "$FILTER_PYTHON")-requirements$(bit "$FILTER_REQUIREMENTS")-shell$(bit "$FILTER_SHELL")-markdown$(bit "$FILTER_MARKDOWN")-workflows$(bit "$FILTER_WORKFLOWS")-liveness$(bit "$FILTER_LIVENESS")-sweep_plan_pins$(bit "$FILTER_SWEEP_PLAN_PINS")-reviewer$(bit "$FILTER_REVIEWER")"
           echo "shape=$shape" >> "$GITHUB_OUTPUT"
       # The lookup: an exact-key cache probe for the marker the same PR wrote
       # the last time its gate went green on this tree with this diff shape.
