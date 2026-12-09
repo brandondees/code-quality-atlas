@@ -417,7 +417,11 @@ def _inline_batch(
 
 
 def post_key(event: PrEvent) -> str:
-    return f"{event.repo}#{event.pr_number}#{event.head_sha}"
+    """The post's idempotency key. A review the requester asked for again
+    on an already-reviewed head (#1112) has its own key, named by the
+    comment that asked, so the head's first post does not answer for it."""
+    key = f"{event.repo}#{event.pr_number}#{event.head_sha}"
+    return f"{key}#rerun-{event.rerun}" if event.rerun else key
 
 
 def marker_for(key: str) -> str:

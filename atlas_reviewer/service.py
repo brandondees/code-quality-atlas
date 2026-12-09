@@ -656,9 +656,14 @@ def _comment_command(
     A read that fails, times out, or names no head ignores the comment
     with the fixed reason and the gap on the telemetry. The policy's
     reads and the head read share the handler's one read budget. The
-    queue's own dedupe then decides, exactly as a ``pull_request``
-    delivery would: a head already settled is a duplicate, a newer head
-    decides keep-or-cancel under the configured policy."""
+    queue's own dedupe then decides as a ``pull_request`` delivery's
+    would -- a head with a review in progress is a duplicate, a newer
+    head decides keep-or-cancel under the configured policy -- with one
+    difference (#1112): a comment on the current head whose review
+    already finished queues that head again as a re-review, because the
+    comment is a request and not a redelivered event. The comment's id
+    names the re-review, and a redelivery of a comment the queue already
+    acted on stays a duplicate."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
     trigger = admit_comment(payload, config.allowlist, _bot_logins(config))
     if isinstance(trigger, Ignored):
@@ -750,6 +755,7 @@ def _comment_command(
         classifier=classifier,
         telemetry=telemetry,
         read_started=read_started,
+        request_id=trigger.comment_id,
     )
 
 
@@ -1240,6 +1246,7 @@ def _admit_to_queue(
     telemetry: Telemetry | None,
     read_started: float | None = None,
     requested_reviewer: str = "",
+    request_id: int = 0,
 ) -> HttpResult:
     """Queue an admitted delivery, deciding keep-or-cancel first (#702).
 
@@ -1255,7 +1262,10 @@ def _admit_to_queue(
     `requested_reviewer` is the pending review-request identity a native
     trigger named (#1052), recorded on the job for the post's cleanup;
     a head kept as a pending follow-up does not carry it -- the follow-up
-    is the keep policy's own review, not the requested one."""
+    is the keep policy's own review, not the requested one.
+    `request_id` is the id of the `/atlas review` comment behind the
+    delivery, 0 for any other: it lets the queue review an
+    already-reviewed head again on that explicit request (#1112)."""
     settled: list[Job] = []
     candidate = (
         board.head_change_candidate(decision.event, at=decision.updated_at)
@@ -1268,6 +1278,7 @@ def _admit_to_queue(
             at=decision.updated_at,
             superseded=settled,
             requested_reviewer=requested_reviewer,
+            request_id=request_id,
         )
     else:
         budget = (
@@ -1284,6 +1295,7 @@ def _admit_to_queue(
                 at=decision.updated_at,
                 superseded=settled,
                 requested_reviewer=requested_reviewer,
+                request_id=request_id,
             )
         else:
             result = board.keep_head(
@@ -2678,6 +2690,10 @@ def _fields(event: PrEvent) -> dict[str, str | int]:
     }
     if event.delta_from:
         fields["delta_from"] = event.delta_from[:12]
+    if event.rerun:
+        # The comment that asked for an already-reviewed head again
+        # (#1112): it tells the second review's events from the first's.
+        fields["rerun"] = event.rerun
     return fields
 
 

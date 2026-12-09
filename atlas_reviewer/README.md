@@ -81,7 +81,10 @@ One `issue_comment` delivery is more than acknowledged. A `created`
 comment on an open, non-draft pull request in an allowlisted repository,
 posted by the repository's owner, whose trimmed body is exactly
 `/atlas review`, queues the usual review of the pull request's **current
-head** (D105). Everything else on `issue_comment` is ignored with its
+head** (D105). A comment on a head whose review has already finished
+reviews that head again, in full, and posts a second review beside the
+first (issue #1112); a comment while a review of the head is still in
+progress adds nothing. Everything else on `issue_comment` is ignored with its
 fixed reason: another action, an issue that is not a pull request, a
 closed or draft pull request, a repository off the allowlist, a commenter
 who is not the owner, and any body that trims to something else.
