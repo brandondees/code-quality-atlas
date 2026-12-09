@@ -959,7 +959,9 @@ for this run and removed after it (run 3's room was the model's own,
 owner's `/atlas review` queued at 04:32:21 UTC and the review was
 posted at 05:33:11. The post: `REVIEW INCOMPLETE`, 246 model calls,
 $3.883491190 settled, 8 of 9 changed files not read in full, and the
-same `review_wall_s` stop (3328.3 s elapsed). Findings sit at the
+same `review_wall_s` stop (3328.3 s elapsed). That figure is when
+the stop was taken; four more lens runs then made 1 to 3 calls each
+before the review ended at 05:32:53. Findings sit at the
 same eight sites again (60 finding lines). The trace (2,962 spans)
 holds 245 calls and $3.882, counted as for run 3. The `lens summary`
 lines were again not readable from the Fly log.
@@ -968,7 +970,7 @@ lines were again not readable from the Fly log.
   largest bound priced was 319,691 tokens; 31 requests were bounded
   within about one page (33,792) of the cap. The largest prompt sent was
   240,168 tokens. The only limit any lens span names is the review
-  wall clock (five runs).
+  wall clock, on five lens runs.
 - *Deferral (D1091), seen indirectly.* A deferred call has no tool
   span, so the trace does not count them. What it shows is the
   shape deferral produces: a lens's first paging turn typically
