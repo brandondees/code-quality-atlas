@@ -20,9 +20,8 @@ SETTINGS: dict[str, str] = {
     "max_turns": "--max-turns or ATLAS_MAX_TURNS",
     "lens_wall_s": "--lens-wall-seconds or ATLAS_LENS_WALL_S",
     "review_wall_s": (
-        "--review-wall-seconds or ATLAS_REVIEW_WALL_S (unset, the wall is "
-        "derived from the lens count and the diff's size, and "
-        "ATLAS_REVIEW_WALL_MAX_S bounds the size's share)"
+        "--review-wall-seconds or ATLAS_REVIEW_WALL_S "
+        "(ATLAS_REVIEW_WALL_MAX_S caps the wall a big diff derives)"
     ),
     "session_limits": "the bridge's session limits (SessionLimits in bridge.py)",
     "max_input_tokens": "--max-input-tokens or ATLAS_MAX_INPUT_TOKENS",

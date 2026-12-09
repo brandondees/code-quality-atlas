@@ -302,7 +302,7 @@ NONCE_BYTES = 8
 # to it, with the truncation marker (#702, D83).
 # Continuation rounds per review. Each round re-runs the lenses that still
 # have unread files; a round that does not shrink the gap ends it earlier.
-# The count is a backstop, not the working limit (D1166): the review's
+# The count is a backstop, not the working limit (D1163): the review's
 # dollars and wall clock are what bound the rounds, and both scale with
 # the diff. At 4 the count itself stopped a 2 MB diff's review with
 # lenses still moving (Q26's third live run started all four rounds).
@@ -1095,7 +1095,7 @@ def review_lenses(
     to the operator's max per review, and the clamp is named through
     D68's ceiling note.
 
-    D1166: the diff's size scales the derived review-wide limits past
+    D1163: the diff's size scales the derived review-wide limits past
     `review_wide.SIZE_BASE_BYTES`. `operator_ceiling_max` also caps the
     size-scaled default ceiling, and `operator_wall_max` caps the
     size-scaled wall.
@@ -1158,7 +1158,7 @@ def review_lenses(
         repo_ceiling_note=(
             f"{read.note} {clamp_note}".strip() if clamp_note else read.note
         ),
-        # D1166: a diff past the base size scales the derived limits, up
+        # D1163: a diff past the base size scales the derived limits, up
         # to the operator's max per review and longest wall.
         diff_bytes=len(diff.encode("utf-8")),
         ceiling_max=operator_ceiling_max,

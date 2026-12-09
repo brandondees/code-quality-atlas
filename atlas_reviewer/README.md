@@ -666,7 +666,7 @@ per installation:
   operator max — a repo-raised ceiling cannot pass it — and the clamp is
   named in the draft's ceiling note beside the ceiling itself, the way
   D68 names the ceiling the review ran under. The same figure is the
-  most a big diff may scale the default ceiling to (D1166). The operator's own
+  most a big diff may scale the default ceiling to (D1163). The operator's own
   configured ceiling (`ATLAS_REVIEW_CEILING_USD`) and the default are the
   operator's own choices and are never clamped by this variable.
 - **The per-repo daily budget** — `ATLAS_REPO_DAILY_BUDGET_USD`, default
@@ -2033,12 +2033,12 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
 | `ATLAS_MAX_TURNS` | agentic lens entry | Turns of one lens attempt (default 50). A turn that brings a new page of a file's diff past the file's first is not counted, nor its call against `ATLAS_MAX_CALLS` (D1091) |
 | `ATLAS_LENS_WALL_S` | agentic lens entry | Seconds for one lens attempt (default 1200) |
-| `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68), and for a diff over 1 MiB to that product times the diff's size in MiB, up to `ATLAS_REVIEW_WALL_MAX_S` (D1166); a set value wins |
-| `ATLAS_REVIEW_WALL_MAX_S` | `agentic-review` | The longest wall a diff's size may raise the derived review wall to (D1166; default 10800). It bounds the size's raise only: the wall the lens count alone derives is never lowered by it. The webhook service refuses to start when this is set above its own deadline, and hands a deadline below 10800 to the review as this cap when it is unset |
+| `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68), and for a diff over 1 MiB multiplies the resulting wall by the diff's size in MiB, up to `ATLAS_REVIEW_WALL_MAX_S` (D1163); a set value wins |
+| `ATLAS_REVIEW_WALL_MAX_S` | `agentic-review` | The longest wall a diff's size may raise the derived review wall to (D1163; default 10800). It bounds the size's raise only: the wall the lens count alone derives is never lowered by it. The webhook service refuses to start when this is set above its own deadline, and hands a deadline below 10800 to the review as this cap when it is unset |
 | `ATLAS_PER_LENS_CALLS` | `agentic-review` | Per-lens model-call budget the review-wide call cap derives from (D68; default 50) |
 | `ATLAS_PER_LENS_USD` | `agentic-review` | Per-lens dollar budget the review-wide reservation derives from (D68; default 5) |
-| `ATLAS_REVIEW_CEILING_USD` | `agentic-review` | The absolute per-review dollar ceiling the derived reservation clamps to (D68; default 10). The reviewed repo's merge-base `REVIEW.md` may override it with a `review_ceiling_usd:` line. Unset, with no repo line, the default is multiplied by the diff's size in MiB for a diff over 1 MiB, up to `ATLAS_REPO_CEILING_MAX_USD` (D1166); a set value or a repo line is never scaled |
-| `ATLAS_REPO_CEILING_MAX_USD` | `agentic-review` | The operator max per review (config slice S9, D81; default 25): the most a repo's own `review_ceiling_usd:` line may raise the ceiling to. A raise past it is clamped to this value and the clamp is named in the draft's ceiling note. It is also the most a big diff may scale the default ceiling to (D1166). The operator's own configured ceiling and the unscaled default are never clamped by it |
+| `ATLAS_REVIEW_CEILING_USD` | `agentic-review` | The absolute per-review dollar ceiling the derived reservation clamps to (D68; default 10). The reviewed repo's merge-base `REVIEW.md` may override it with a `review_ceiling_usd:` line. Unset, with no repo line, the default is multiplied by the diff's size in MiB for a diff over 1 MiB, up to `ATLAS_REPO_CEILING_MAX_USD` (D1163); a set value or a repo line is never scaled |
+| `ATLAS_REPO_CEILING_MAX_USD` | `agentic-review` | The operator max per review (config slice S9, D81; default 25): the most a repo's own `review_ceiling_usd:` line may raise the ceiling to. A raise past it is clamped to this value and the clamp is named in the draft's ceiling note. It is also the most a big diff may scale the default ceiling to (D1163). The operator's own configured ceiling and the unscaled default are never clamped by it |
 | `ATLAS_NO_PROGRESS_TURNS` | agentic lens entry | Consecutive turns that bring a lens nothing new -- no successful tool call the attempt has not made before, no new verified finding -- before one finalize nudge is injected, on the paged and the shared-prefix path alike (D58, D66; default 6) |
 | `ATLAS_DUPLICATE_CALLS` | agentic lens entry | Identical tool calls that inject the same finalize nudge at any coverage (D58; default 3) |
 | `ATLAS_QUOTE_REPAIRS` | agentic lens entry | Quote-repair turns a failed quote earns per lens attempt, 0 to 3 (D64; default 1) |
@@ -2086,7 +2086,7 @@ accept the matching flags and does not read the variables. `ATLAS_MODEL`,
 path reads them; a dry run does not. The webhook review child receives
 those route variables, `ATLAS_KEY_CEILING_USD`,
 `ATLAS_REPO_CEILING_MAX_USD` (the per-tenant clamp, config slice S9),
-`ATLAS_REVIEW_WALL_MAX_S` (the size-scaled wall's cap, D1166), and
+`ATLAS_REVIEW_WALL_MAX_S` (the size-scaled wall's cap, D1163), and
 the agentic limit
 variables (the one-shot command ignores those). On a tenant-path run it
 instead receives the tenant trio -- `ATLAS_TENANT_MODEL_KEY`,
@@ -3158,8 +3158,8 @@ D41 records the 2026-11-12 probe that did.
   reservation is the per-lens dollar budget times the planned lenses
   plus the picker's committed dollars clamped to the ceiling, and the
   review wall is the configured wall raised to the lens wall times the
-  planned waves. D1166: for a diff over 1 MiB the derived call cap, the
-  derived reservation and that wall product are multiplied by the diff's
+  planned waves. D1163: for a diff over 1 MiB the derived call cap, the
+  derived reservation and that derived wall are multiplied by the diff's
   size in MiB, the wall's raise capped at `ATLAS_REVIEW_WALL_MAX_S`
   (default 10800 s), and the default ceiling is multiplied the same way
   up to the operator max per review. A continuation runs for up to 12

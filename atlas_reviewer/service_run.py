@@ -13,7 +13,7 @@ variables (``agentic_config.ENV``, D68's derived limits and the $10
 per-review ceiling included). The per-tenant bound the child clamps a
 repo-raised ceiling with, ``ATLAS_REPO_CEILING_MAX_USD`` (config slice
 S9), rides along too, and so does the cap on a big diff's scaled review
-wall, ``ATLAS_REVIEW_WALL_MAX_S`` (D1166), which ``child_env`` sets from
+wall, ``ATLAS_REVIEW_WALL_MAX_S`` (D1163), which ``child_env`` sets from
 an explicit parent deadline below the default cap when the operator set
 none; the daily budget is the parent's own admission
 bound and is not passed. The tenant-supplied model credentials (config
@@ -151,7 +151,7 @@ _CHILD_ALLOWED = frozenset(
         # The per-tenant bound the child clamps a repo-raised ceiling with
         # (config slice S9): a setting, not a credential.
         ENV_REPO_CEILING_MAX_USD,
-        # The longest size-scaled review wall (D1166): a setting too.
+        # The longest size-scaled review wall (D1163): a setting too.
         ENV_REVIEW_WALL_MAX_S,
         # The tenant-supplied model credentials (config slice S10): the
         # key is the one credential variable the allowlist gains, the
@@ -387,7 +387,7 @@ def service_deadline(
 
 def _wall_cap_within(env: Mapping[str, str], deadline: float) -> None:
     """Refuse a configured `ATLAS_REVIEW_WALL_MAX_S` above the parent's
-    deadline (D1166): a big diff's scaled wall could then outlast the
+    deadline (D1163): a big diff's scaled wall could then outlast the
     parent's own, and the review would be SIGTERMed with no post. An
     unset cap is not checked here: its default is under the default
     deadline, and under an explicit lower deadline `child_env` hands the
@@ -581,7 +581,7 @@ def review_argv(
 
 def _deadline_wall_cap(env: Mapping[str, str]) -> str:
     """The cap the child's size-scaled wall gets from the parent's own
-    deadline (D1166), or "" when none is needed. The operator set the
+    deadline (D1163), or "" when none is needed. The operator set the
     parent's wall below the default cap and named no cap of their own:
     the parent's wall is then the cap, so a big diff cannot scale a
     review past the SIGTERM. A deadline that is not a number is the boot

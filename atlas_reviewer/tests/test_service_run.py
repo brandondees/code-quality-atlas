@@ -615,7 +615,7 @@ def test_the_agentic_deadline_defaults_to_the_bound_ceiling():
 
 
 def test_a_wall_cap_above_the_parents_deadline_refuses_at_boot():
-    """D1166: a configured size-scaled wall cap the parent's deadline
+    """D1163: a configured size-scaled wall cap the parent's deadline
     cannot cover would let a big diff's review be SIGTERMed with no post."""
     from atlas_reviewer.review_wide import ENV_REVIEW_WALL_MAX_S
 

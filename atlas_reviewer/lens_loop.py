@@ -681,7 +681,7 @@ class Derivation:
     ceiling_note: str = ""
     diff_bytes: int = 0
     size_factor: Decimal = Decimal(1)
-    """D1166: the diff's size past the base size the per-lens budgets
+    """D1163: the diff's size past the base size the per-lens budgets
     were set for, as the multiplier on the derived call budget, the
     derived reservation, the default ceiling and the derived wall. 1 for
     a diff at or under the base size."""

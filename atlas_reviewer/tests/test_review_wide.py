@@ -983,7 +983,7 @@ def test_a_repo_ceiling_under_the_operator_max_leaves_the_draft_silent(tmp_path)
     assert result.coverage_complete
 
 
-# ------------------------------------------------ the diff's size (D1166)
+# ------------------------------------------------ the diff's size (D1163)
 
 MIB = SIZE_BASE_BYTES
 POOLED = replace(AgenticLimits(), pool_size=4)
@@ -1050,6 +1050,17 @@ def test_a_ceiling_the_operator_or_the_repo_set_is_not_scaled():
     )
     assert record.ceiling == Decimal("6.00")
     assert not record.ceiling_scaled
+
+
+def test_a_one_wave_review_of_a_big_diff_gets_a_longer_wall():
+    """The service's shape: every lens starts together, so the lens count
+    derives the standing 3,600 s. Scaling only lens_wall_s x waves would
+    leave that wall where it was for the diff that ran out of it."""
+    together = replace(AgenticLimits(), pool_size=16)
+    plain, record = derive_review_wide(together, 11, diff_bytes=MIB)
+    assert (record.waves, plain.review_wall_s) == (1, 3600)
+    big, _ = derive_review_wide(together, 11, diff_bytes=2 * MIB)
+    assert big.review_wall_s == 7200
 
 
 def test_the_scaled_wall_stops_at_the_operators_longest_wall():

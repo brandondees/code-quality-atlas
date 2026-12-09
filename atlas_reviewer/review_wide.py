@@ -49,10 +49,13 @@ CT update) use the seam: a repo may raise its ceiling, but
 (`ATLAS_REPO_CEILING_MAX_USD`, default $25) and names the clamp, and the
 clamped value is what the derivation receives.
 
-D1166 adds the diff's size. The formulas above were set for a diff of
+D1163 adds the diff's size. The formulas above were set for a diff of
 about a megabyte; past `SIZE_BASE_BYTES` (1 MiB) the derived call
-budget, the derived reservation and the wall's `lens_wall_s x waves`
-are multiplied by `size_factor` -- the diff's bytes over the base size.
+budget, the derived reservation and the derived wall are multiplied by
+`size_factor` -- the diff's bytes over the base size. The wall that is
+multiplied is the whole count-derived one, standing default included: a
+review whose lenses all start together has one wave, and scaling only
+`lens_wall_s x waves` would leave its wall at the default.
 The default ceiling is multiplied by it too, up to the operator's max
 per review; a ceiling the operator configured or the repo set is not
 scaled. The wall's size-scaled value is capped at the operator's
@@ -170,7 +173,7 @@ def clamp_repo_ceiling(
 
 
 # The diff size the per-lens budgets and the default ceiling were set
-# for (D1166). Up to this size nothing scales. Past it the derived call
+# for (D1163). Up to this size nothing scales. Past it the derived call
 # budget, the derived reservation, the default ceiling and the derived
 # wall all grow by `diff bytes / SIZE_BASE_BYTES`. The figure is
 # provisional and comes from one pull request: in Q26's third live run a
@@ -181,7 +184,7 @@ def clamp_repo_ceiling(
 # out.
 SIZE_BASE_BYTES = 1024 * 1024
 
-# The operator's longest size-scaled review wall (D1166): the bound on
+# The operator's longest size-scaled review wall (D1163): the bound on
 # what a big diff may raise the derived wall to. It never lowers the wall
 # the lens count alone derives.
 ENV_REVIEW_WALL_MAX_S = "ATLAS_REVIEW_WALL_MAX_S"
@@ -190,7 +193,7 @@ DEFAULT_REVIEW_WALL_MAX_S = 10800.0
 
 def operator_review_wall_max(env: Mapping[str, str]) -> float:
     """The operator's longest size-scaled review wall,
-    `ATLAS_REVIEW_WALL_MAX_S` (D1166): three hours when unset, and a
+    `ATLAS_REVIEW_WALL_MAX_S` (D1163): three hours when unset, and a
     `ValueError` naming the variable when a set value is not a positive
     number of seconds."""
     raw = env.get(ENV_REVIEW_WALL_MAX_S)
@@ -209,7 +212,7 @@ def operator_review_wall_max(env: Mapping[str, str]) -> float:
 
 def size_factor(diff_bytes: int) -> Decimal:
     """How far past `SIZE_BASE_BYTES` the diff is, as the multiplier the
-    derivation scales by (D1166): 1 up to the base size, then the ratio,
+    derivation scales by (D1163): 1 up to the base size, then the ratio,
     rounded up to a hundredth so the figure a stop names reproduces the
     limits it explains."""
     if (
@@ -252,13 +255,13 @@ def derive_review_wide(
     -- so a caller can validate before its picker spends (round-1 review
     of #717, m-3).
 
-    D1166: `diff_bytes` scales the derived values for a diff past
+    D1163: `diff_bytes` scales the derived values for a diff past
     `SIZE_BASE_BYTES` by `size_factor`. The derived call budget and the
     derived reservation are multiplied by it. The default ceiling is
     multiplied by it and capped at `ceiling_max`, the operator's max per
     review; a ceiling the operator or the repo set is that party's own
-    figure and is not scaled. The derived wall is raised to `lens_wall_s
-    x waves x factor`, capped at `wall_max_s`; the cap bounds only that
+    figure and is not scaled. The derived wall is raised to the
+    count-derived wall times the factor, capped at `wall_max_s`; the cap bounds only that
     raise, so the wall is never below what the lens count alone derives.
     An explicit review-wide value still wins for its limit, and size
     never lowers anything."""
@@ -302,7 +305,7 @@ def derive_review_wide(
     if wall_derived:
         by_count = max(resolved.review_wall_s, resolved.lens_wall_s * waves)
         cap_s = DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s
-        by_size = min(resolved.lens_wall_s * waves * float(factor), cap_s)
+        by_size = min(by_count * float(factor), cap_s)
         review_wall_s = max(by_count, by_size)
     derived = replace(
         resolved,

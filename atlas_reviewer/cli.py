@@ -2054,7 +2054,7 @@ def _live_github(
 
 
 def _wall_max(env: Mapping[str, str]) -> float:
-    """The operator's longest size-scaled review wall (D1166), validated
+    """The operator's longest size-scaled review wall (D1163), validated
     with the other limits so an unusable setting is a clean usage error
     before anything runs."""
     try:
