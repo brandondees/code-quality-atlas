@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,7 @@ from atlas_reviewer.lens_contract import (
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
 from atlas_reviewer.quotes import QuoteSource
 from atlas_reviewer.redact import Redactor
+from atlas_reviewer.review_wide import InstallationLimits, installation_limits
 from atlas_reviewer.service import ServiceError, config_from_env
 from atlas_reviewer.service_post import (
     comment_payload,
@@ -2389,3 +2391,80 @@ def test_a_line_that_is_not_a_finding_line_parses_to_none():
 
     assert parsed_finding("just a draft line") is None
     assert parsed_finding("- **L1-F1** [minor] no spans here (lens): text") is None
+
+
+def test_the_child_env_carries_the_installations_review_limits():
+    """D1170: the parent hands the stored defaults to the child, and a
+    value in the parent's own environment is not the installation's."""
+    parent = {
+        "PATH": "/usr/bin",
+        "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "999",
+        "ATLAS_INSTALLATION_REVIEW_WALL_S": "999",
+    }
+    bare = child_env(parent)
+    assert "ATLAS_INSTALLATION_REVIEW_CEILING_USD" not in bare
+    assert "ATLAS_INSTALLATION_REVIEW_WALL_S" not in bare
+    env = child_env(parent, installation=InstallationLimits(Decimal("15.00"), 5400.0))
+    assert env["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
+    assert installation_limits(env) == InstallationLimits(Decimal("15.00"), 5400.0)
+    only_wall = child_env(parent, installation=InstallationLimits(None, 600.0))
+    assert "ATLAS_INSTALLATION_REVIEW_CEILING_USD" not in only_wall
+    assert installation_limits(only_wall) == InstallationLimits(None, 600.0)
+    tenant = child_env(
+        parent,
+        tenant=_tenant_credentials(),
+        installation=InstallationLimits(Decimal("15.00"), None),
+    )
+    assert tenant["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
+
+
+def test_unreadable_review_limits_fail_the_run_named_and_never_start_a_child(
+    tmp_path,
+):
+    from atlas_reviewer.installation_store import InstallationStoreError
+
+    def popen(*_args, **_kwargs):  # pragma: no cover - must never run
+        raise AssertionError("the child must not start on a broken store")
+
+    runner = make_runner(
+        RunConfig("openrouter", True, tmp_path),
+        {},
+        popen=popen,
+        read_token=lambda _env, _event: ("", ""),
+        limits_source=lambda: (_ for _ in ()).throw(
+            InstallationStoreError("the installation record is corrupt")
+        ),
+    )
+    result = runner(PrEvent(REPO, 7, SHA), threading.Event())
+    assert result.ok is False
+    assert "review limits could not be read" in result.error
+    assert "corrupt" in result.error
+
+
+def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
+    seen: dict[str, str] = {}
+
+    class _Done:
+        pid = 1
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    def popen(_argv, **kwargs):
+        seen.update(kwargs["env"])
+        return _Done()
+
+    runner = make_runner(
+        RunConfig("openrouter", True, tmp_path),
+        {},
+        popen=popen,
+        read_token=lambda _env, _event: ("", ""),
+        limits_source=lambda: InstallationLimits(Decimal("15.00"), 5400.0),
+    )
+    runner(PrEvent(REPO, 7, SHA), threading.Event())
+    assert seen["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
+    assert float(seen["ATLAS_INSTALLATION_REVIEW_WALL_S"]) == 5400.0

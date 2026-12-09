@@ -242,7 +242,13 @@ from atlas_reviewer.reassess import (
 )
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import read_repo_config
-from atlas_reviewer.review_wide import clamp_repo_ceiling, derive_review_wide
+from atlas_reviewer.review_wide import (
+    InstallationLimits,
+    clamp_repo_ceiling,
+    derive_review_wide,
+    pick_ceiling,
+    pick_wall,
+)
 from atlas_reviewer.rounds import (
     PRIOR_ROUND_CHARS,
     RECORD_CHARS,
@@ -1039,6 +1045,7 @@ def review_lenses(
     path_ranks: PathRanks | None = None,
     operator_ceiling_max: Decimal | None = None,
     operator_wall_max: float | Callable[[], float] | None = None,
+    installation: InstallationLimits | None = None,
     run_proposals: tuple[CommandProposal, ...] = (),
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
@@ -1111,6 +1118,11 @@ def review_lenses(
     history acquisition, the last slow step before the review clock
     starts.
 
+    D1170: `installation` carries the installation's settings-page
+    defaults for the ceiling and the wall. Each applies only when the
+    reviewed repo's `REVIEW.md` does not set that value, and is clamped
+    and noted the way the repo's own value is.
+
     D73: `evidence_digest` is the digest of the evidence snapshot this
     review gathered (the CI block's and the conversation's gathered data,
     `reassess.snapshot_digest`). It is stored with every attempt this
@@ -1160,7 +1172,11 @@ def review_lenses(
     # exactly the big repositories the raise exists for.
     config = read_repo_config(trees.base, unpack)
     read = config.ceiling
-    effective, clamp_note = clamp_repo_ceiling(read.value, operator_ceiling_max)
+    ceiling_set, ceiling_source = pick_ceiling(read.value, installation)
+    effective, clamp_note = clamp_repo_ceiling(
+        ceiling_set, operator_ceiling_max, ceiling_source
+    )
+    wall_set, wall_source = pick_wall(config.wall.value, installation)
 
     def derive() -> tuple[Limits, Derivation]:
         return derive_review_wide(
@@ -1172,8 +1188,10 @@ def review_lenses(
             repo_ceiling_note=" ".join(
                 note for note in (read.note, clamp_note, config.wall.note) if note
             ),
-            # D1165: the repo's own wall, from the same merge-base read.
-            repo_wall_s=config.wall.value,
+            # D1165: the repo's own wall, from the same merge-base read;
+            # D1170: else the installation's default.
+            repo_wall_s=wall_set,
+            repo_wall_source=wall_source,
             # D1163: a diff past the base size scales the derived limits,
             # up to the operator's max per review and longest wall. A
             # callable cap is read at each derivation: it is what is left

@@ -16,6 +16,7 @@ from atlas_settings.phrases import (
     CONSENT_PROMPT,
     CONSENT_STATEMENT,
     DELETE_CONFIRM_PROMPT,
+    LIMITS_STATEMENT,
 )
 
 
@@ -84,6 +85,8 @@ def settings_page(
     consent_acknowledged_at: datetime | None,
     daily_cap_usd: str | None,
     csrf: str,
+    review_ceiling_usd: str | None = None,
+    review_wall_s: int | None = None,
     flash: str | None = None,
     prefill_base_url: str = "",
     prefill_model: str = "",
@@ -99,6 +102,7 @@ def settings_page(
     sections.append(_credentials_section(credentials))
     sections.append(_consent_section(consent_acknowledged_at, csrf))
     sections.append(_cap_section(daily_cap_usd, csrf))
+    sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf))
     sections.append(
         _credentials_form_section(
             csrf,
@@ -172,6 +176,37 @@ def _cap_section(daily_cap_usd: str | None, csrf: str) -> str:
 <input type="text" name="cap_usd" inputmode="decimal"
  placeholder="e.g. 5.00"></label>
 <button type="submit">Set cap</button>
+</form>
+</section>"""
+
+
+def _limits_section(
+    review_ceiling_usd: str | None, review_wall_s: int | None, csrf: str
+) -> str:
+    """The review-limit defaults (D1170). Both fields are refilled with
+    the stored values, because one submit writes both: an admin changing
+    one must not clear the other by leaving it empty."""
+    ceiling = (
+        f"${esc(review_ceiling_usd)} per review"
+        if review_ceiling_usd is not None
+        else "none set"
+    )
+    wall = f"{review_wall_s} seconds" if review_wall_s is not None else "none set"
+    return f"""<section id="limits">
+<h2>Review limits</h2>
+<p>Default ceiling: {ceiling}</p>
+<p>Default time limit: {wall}</p>
+<p>{esc(LIMITS_STATEMENT)}</p>
+<form method="post" action="/settings/limits">
+<input type="hidden" name="csrf" value="{esc_attr(csrf)}">
+<label>Ceiling per review in USD
+<input type="text" name="ceiling_usd" inputmode="decimal"
+ value="{esc_attr(review_ceiling_usd or "")}" placeholder="e.g. 15.00"></label>
+<label>Time limit per review in seconds
+<input type="text" name="wall_s" inputmode="numeric"
+ value="{esc_attr("" if review_wall_s is None else str(review_wall_s))}"
+ placeholder="e.g. 5400"></label>
+<button type="submit">Set review limits</button>
 </form>
 </section>"""
 

@@ -36,6 +36,7 @@ ACTIONS = (
     "record-consent",
     "revoke-credentials",
     "set-cap",
+    "set-review-limits",
     "delete-installation",
     "login",
 )

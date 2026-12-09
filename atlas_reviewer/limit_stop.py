@@ -21,8 +21,10 @@ SETTINGS: dict[str, str] = {
     "lens_wall_s": "--lens-wall-seconds or ATLAS_LENS_WALL_S",
     "review_wall_s": (
         "--review-wall-seconds or ATLAS_REVIEW_WALL_S; on agentic-review the "
-        "reviewed repo's review_wall_seconds: line replaces both when it is set "
-        "(ATLAS_REVIEW_WALL_MAX_S caps the wall a big diff derives or a repo sets)"
+        "reviewed repo's review_wall_seconds: line, or else the installation's "
+        "settings-page default, replaces both when it is set "
+        "(ATLAS_REVIEW_WALL_MAX_S caps the wall a big diff derives or a repo "
+        "or installation sets)"
     ),
     "session_limits": "the bridge's session limits (SessionLimits in bridge.py)",
     "max_input_tokens": "--max-input-tokens or ATLAS_MAX_INPUT_TOKENS",

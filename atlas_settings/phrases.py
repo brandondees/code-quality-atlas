@@ -100,6 +100,25 @@ CAP_REFUSED = (
     "max per review remain the outer bounds either way)"
 )
 
+# The review-limit defaults (D1170): what the two values do, and the
+# refusal `config.parse_review_limits` raises with. The bounds it names
+# are `config.MAX_CAP_USD` and the store's `MAX_REVIEW_WALL_S`; the test
+# pins them together so they cannot drift.
+LIMITS_STATEMENT = (
+    "These apply to every repository this installation covers whose own "
+    "REVIEW.md does not set that value; a repository's REVIEW.md line "
+    "wins. The operator's max per review and longest review still bound "
+    "both: a value past them is clamped when the review runs, and the "
+    "review says so. A ceiling set here is used as given and does not "
+    "grow with the size of the change. Leave a field empty for no default."
+)
+LIMITS_REFUSED = (
+    "the per-review ceiling must be a dollar amount between $0.01 and "
+    "$10000 with at most two decimal places, and the review time limit "
+    "a whole number of seconds between 1 and 999999; leave either empty "
+    "for no default. Nothing was changed"
+)
+
 # The fixed texts whose words a tenant key must not collide with (D89's
 # r2 record, n-c: refusing colliding keys is part B's intake check). The
 # service's fixed refusals are the log text that is guaranteed to
@@ -120,6 +139,8 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     DELETE_MISMATCH,
     CAP_STATEMENT,
     CAP_REFUSED,
+    LIMITS_STATEMENT,
+    LIMITS_REFUSED,
     STORE_REFUSED_PREFIX,
     ENDPOINT_REFUSED_PREFIX,
     MODEL_REFUSED_PREFIX,

@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 
 from atlas_reviewer.installation_store import ENV_STORE_KEY
-from atlas_settings.phrases import CAP_REFUSED
+from atlas_settings.phrases import CAP_REFUSED, LIMITS_REFUSED
 
 ENV_CLIENT_ID = "ATLAS_SETTINGS_GITHUB_CLIENT_ID"
 ENV_CLIENT_SECRET = "ATLAS_SETTINGS_GITHUB_CLIENT_SECRET"
@@ -67,6 +67,16 @@ _MIN_SESSION_KEY_CHARS = 32
 # The cap literal's shape: at most 7 integer digits (a length prefilter
 # only — `MAX_CAP_USD` is the actual limit) and at most 2 cent places.
 _CAP_RE = re.compile(r"\A[0-9]{1,7}(\.[0-9]{1,2})?\Z")
+
+
+# The review wall's shape (D1170): the digits a repo's own
+# `review_wall_seconds:` line takes.
+_WALL_RE = re.compile(r"\A[0-9]{1,6}\Z")
+
+
+class LimitsRejectedError(ValueError):
+    """A submitted review-limit default the page refuses; its text is
+    the fixed phrase, never the submitted value."""
 
 
 class CapRejectedError(ValueError):
@@ -240,3 +250,27 @@ def parse_daily_cap(raw: str) -> Decimal | None:
     if cap <= 0 or cap > MAX_CAP_USD:
         raise CapRejectedError(CAP_REFUSED)
     return cap
+
+
+def parse_review_limits(
+    raw_ceiling: str, raw_wall: str
+) -> tuple[Decimal | None, int | None]:
+    """The submitted review-limit defaults as the store takes them
+    (D1170): the per-review ceiling in the daily cap's grammar and
+    bounds, and the review wall as a whole number of seconds. An empty
+    field is None, "no default". Either field failing refuses both with
+    the fixed phrase, so one submit is one write or none."""
+    ceiling_text, wall_text = raw_ceiling.strip(), raw_wall.strip()
+    ceiling: Decimal | None = None
+    if ceiling_text:
+        if _CAP_RE.fullmatch(ceiling_text) is None:
+            raise LimitsRejectedError(LIMITS_REFUSED)
+        ceiling = Decimal(ceiling_text)
+        if ceiling <= 0 or ceiling > MAX_CAP_USD:
+            raise LimitsRejectedError(LIMITS_REFUSED)
+    wall: int | None = None
+    if wall_text:
+        if _WALL_RE.fullmatch(wall_text) is None or int(wall_text) < 1:
+            raise LimitsRejectedError(LIMITS_REFUSED)
+        wall = int(wall_text)
+    return ceiling, wall

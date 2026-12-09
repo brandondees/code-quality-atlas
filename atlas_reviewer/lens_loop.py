@@ -769,7 +769,7 @@ class Derivation:
         the ceiling is named either way."""
         ceiling = (
             "--review-ceiling-usd or ATLAS_REVIEW_CEILING_USD, or the reviewed "
-            "repo's REVIEW.md"
+            "repo's REVIEW.md, or the installation's settings-page default"
         )
         if not self.reservation_derived:
             return f"{SETTINGS['reservation_usd']}; the ceiling: {ceiling}"

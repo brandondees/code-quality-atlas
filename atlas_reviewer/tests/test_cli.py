@@ -3425,6 +3425,62 @@ def test_a_dry_run_clamps_a_repo_wall_to_the_operators_longest_wall(tmp_path):
     assert "ATLAS_REVIEW_WALL_MAX_S" in out
 
 
+def test_a_dry_run_applies_the_installations_defaults_where_the_repo_set_none(
+    tmp_path,
+):
+    """D1170 end to end: the installation's wall and ceiling defaults
+    reach the review through its environment, are clamped like a repo's
+    own values, and the draft names the installation as their source."""
+    fixtures = _fixture_copy(tmp_path)
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={
+            "ATLAS_INSTALLATION_REVIEW_WALL_S": "999999",
+            "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "40",
+        },
+    )
+    assert code == cli.EXIT_OK, err
+    assert (
+        "the installation's settings-page default review wall of 999999 s "
+        "was clamped" in out
+    )
+    assert "the installation's settings-page default ceiling $40.00 was clamped" in out
+
+
+def test_a_repos_own_wall_wins_over_the_installations_default(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_wall_seconds: 888888\n",
+        encoding="utf-8",
+    )
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_INSTALLATION_REVIEW_WALL_S": "999999"},
+    )
+    assert code == cli.EXIT_OK, err
+    assert "REVIEW.md review wall of 888888 s was clamped" in out
+    assert "settings-page default" not in out
+
+
+def test_an_agentic_review_refuses_an_unusable_installation_default(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    code, _out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_INSTALLATION_REVIEW_WALL_S": "soon"},
+    )
+    assert code == cli.EXIT_USAGE, err
+    assert "ATLAS_INSTALLATION_REVIEW_WALL_S" in err
+
+
 def test_an_agentic_review_refuses_an_unusable_operator_max(tmp_path):
     """The operator's own setting is validated where the limits are: an
     unusable `ATLAS_REPO_CEILING_MAX_USD` is a clean usage error before

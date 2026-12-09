@@ -2249,8 +2249,10 @@ def test_the_review_wall_clock_ends_the_lens_partial(tmp_path):
     assert outcome.limit_hit.observed == "61.000s"
     assert outcome.limit_hit.setting == (
         "--review-wall-seconds or ATLAS_REVIEW_WALL_S; on agentic-review the "
-        "reviewed repo's review_wall_seconds: line replaces both when it is set "
-        "(ATLAS_REVIEW_WALL_MAX_S caps the wall a big diff derives or a repo sets)"
+        "reviewed repo's review_wall_seconds: line, or else the installation's "
+        "settings-page default, replaces both when it is set "
+        "(ATLAS_REVIEW_WALL_MAX_S caps the wall a big diff derives or a repo "
+        "or installation sets)"
     )
 
 
