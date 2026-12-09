@@ -74,8 +74,9 @@ class RoundRecord:
     context_partial: bool
     findings_omitted: int = 0
     # The first limit stop the review's lenses hit, as its own message
-    # (issue #693): the text names the lens, the attempt and the cap, so
-    # the next round -- and the operator reading the log -- can tell a
+    # (issue #693): the text names the limit, its configured and observed
+    # values and the setting that changes it -- no lens and no attempt --
+    # so the next round -- and the operator reading the log -- can tell a
     # budget stop from a model failure. Empty when no limit stopped
     # anything.
     limit_stop: str = ""

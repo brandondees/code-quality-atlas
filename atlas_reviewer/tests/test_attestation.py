@@ -238,6 +238,16 @@ def ledger_path(path):
     return AttemptLedger(path, FakeClock())
 
 
+def test_two_ledgers_on_one_path_and_clock_compare_equal(tmp_path):
+    """The lock is not a field a caller compares: two ledgers on the same
+    path and clock are equal. A mutant that drops `compare=False` from
+    the lock compares the two lock objects, which are never equal."""
+    path = tmp_path / "state" / "attestations.jsonl"
+    clock = FakeClock()
+    assert AttemptLedger(path, clock) == AttemptLedger(path, clock)
+    assert AttemptLedger(path, clock) != AttemptLedger(path.with_name("other"), clock)
+
+
 def test_a_finished_attempt_reads_back_exactly(tmp_path):
     book = ledger(tmp_path)
     book.start(KEY, 1)

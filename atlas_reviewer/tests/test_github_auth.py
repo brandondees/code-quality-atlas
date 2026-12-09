@@ -3,6 +3,7 @@
 shortly before expiry, and the key never leaks into an error."""
 
 import json
+import threading
 from datetime import timedelta
 
 import jwt
@@ -30,9 +31,11 @@ class Minter:
         self.permissions = permissions or dict(READ_PERMISSIONS)
         self.body = body
         self.requests = []
+        self.timeouts = []
 
     def request(self, method, url, headers, body, timeout_s, max_bytes=None):
         self.requests.append((method, url, dict(headers), json.loads(body)))
+        self.timeouts.append(timeout_s)
         token = fake_token(f"ghs_{len(self.requests)}")
         expires = (self.clock.now() + timedelta(seconds=self.ttl_s)).isoformat()
         payload = self.body or {
@@ -217,3 +220,93 @@ def test_pull_request_write_is_minted_only_when_the_caller_accepts_it():
             permissions={"pull_requests": "write"},
             writable=frozenset({"pull_requests"}),
         ).token()
+
+
+# --- the shared mint lock and a worker's limit (issue #667) ----------------
+
+
+def _on_a_thread(call):
+    """Start `call` on a second thread; the list holds its result or the
+    exception it raised once the thread has ended."""
+    done: list[object] = []
+
+    def body() -> None:
+        try:
+            done.append(call())
+        except BoundaryError as exc:
+            done.append(exc)
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    return thread, done
+
+
+def test_a_limited_worker_is_refused_when_the_mint_lock_outlasts_its_limit():
+    """Another thread holds the mint lock for longer than this worker's
+    limit: `token()` raises instead of waiting on, sends no mint, and
+    clears the worker's limit. A mutant that waits without a bound never
+    returns here, so the join times out with nothing recorded."""
+    clock = FakeClock()
+    minter = Minter(clock)
+    source = tokens(minter, clock)
+
+    def limited():
+        source.limit_timeout(0.05)
+        try:
+            return source.token()
+        finally:
+            assert not hasattr(source._timeout_override, "seconds")
+
+    with source._lock:
+        thread, done = _on_a_thread(limited)
+        thread.join(timeout=5.0)
+        assert len(done) == 1 and isinstance(done[0], BoundaryError), done
+        assert "timed out waiting for another mint" in str(done[0])
+    assert minter.requests == []
+    # The refused wait did not leave the lock held.
+    assert source.token().startswith("ghs_")
+
+
+def test_a_worker_with_no_limit_waits_for_the_mint_lock():
+    """No `limit_timeout` on the thread: `token()` waits for the holder
+    and then mints. A mutant that bounds every wait by the default
+    timeout still passes this; one that refuses a held lock outright
+    records a BoundaryError before the release."""
+    clock = FakeClock()
+    minter = Minter(clock)
+    source = tokens(minter, clock)
+    with source._lock:
+        thread, done = _on_a_thread(source.token)
+        thread.join(timeout=0.2)
+        assert thread.is_alive() and done == []
+    thread.join(timeout=5.0)
+    assert len(done) == 1 and str(done[0]).startswith("ghs_"), done
+    assert minter.timeouts == [30.0]
+
+
+def test_the_wait_for_the_mint_lock_comes_out_of_the_workers_limit(monkeypatch):
+    """A limited worker that waited 2s of its 5s for the lock mints with
+    the 3s left, so the wait plus the mint stays inside the limit. A
+    mutant that keeps the whole limit for the mint passes 5.0."""
+    clock = FakeClock()
+    minter = Minter(clock)
+    source = tokens(minter, clock)
+    waiting = threading.Event()
+    readings = iter((100.0, 102.0))
+
+    def monotonic() -> float:
+        waiting.set()
+        return next(readings)
+
+    monkeypatch.setattr("atlas_reviewer.github_auth._monotonic", monotonic)
+
+    def limited():
+        source.limit_timeout(5.0)
+        return source.token()
+
+    with source._lock:
+        thread, done = _on_a_thread(limited)
+        assert waiting.wait(timeout=5.0)
+    thread.join(timeout=5.0)
+    assert len(done) == 1 and str(done[0]).startswith("ghs_"), done
+    assert minter.timeouts == [3.0]

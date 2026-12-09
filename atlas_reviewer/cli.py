@@ -1738,7 +1738,7 @@ def _emit_agentic_draft(
     )
     if not review.coverage_complete:
         return EXIT_INCOMPLETE
-    if review.proposed_event is ReviewEvent.REQUEST_CHANGES:
+    if review.event is ReviewEvent.REQUEST_CHANGES:
         return EXIT_CHANGES_REQUESTED
     return EXIT_OK
 

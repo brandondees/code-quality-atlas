@@ -2192,8 +2192,8 @@ endpoints). The old four-slug default refused Haiku outright against
 that list, so the single-endpoint default is also what makes a
 default-config Haiku route runnable. Any other model keeps the slugs
 the 2026-11-07 read of the public provider list named:
-`amazon-bedrock`, `google-vertex/global`, `google-vertex/us`, and
-`google-vertex/europe`. `ATLAS_PROVIDERS` or `--providers` replaces
+`amazon-bedrock`, `google-vertex/europe`, `google-vertex/global`, and
+`google-vertex/us`. `ATLAS_PROVIDERS` or `--providers` replaces
 either default, and one slug is a valid pin. Before a completion the adapter
 reads `GET /api/v1/endpoints/zdr` without the key when ZDR is required,
 and both that list and `GET /api/v1/models/{author}/{slug}/endpoints`
@@ -3306,8 +3306,15 @@ D41 records the 2026-11-12 probe that did.
   0 through every truncated page (D42) — or, on the shared-prefix path,
   the prefix itself, which held the whole diff of the files the lens was
   given from turn 1 (D65). A HEAD `read_file` does not
-  replace that. A changed file left unread makes the lens partial, names
-  the file in the draft, and is not retried. On the shared-prefix path
+  replace that. A changed file left unread makes the lens partial and
+  names the file in the draft. After the first pass the coordinator hands
+  the files a lens has not read in full back to that same lens as a
+  continuation, for at most 4 rounds (`coordinator.MAX_CONTINUATIONS`).
+  A round starts only while the review is not halted, a model call
+  remains under the call cap and the review clock has not passed, and
+  the rounds end early after one that neither finishes a file nor reads
+  further into one. A continuation is its own lens entry in the draft,
+  and partial coverage still cannot approve. On the shared-prefix path
   the unread list never occurs — coverage is attested from what the
   prefix held — so the unread-list nudge and the `diff_file` page
   bookkeeping are retired there; the paged path keeps both, and its
@@ -3439,6 +3446,12 @@ D41 records the 2026-11-12 probe that did.
   is not retried, keeping the turns and tool calls completed before it and
   the committed secrets those calls found. The runner fails, so its note
   is quoted, and the next review of the same head does not call again.
+  That refusal also halts the review's spend, and so does a refused key
+  or a lens run that raises anything other than a `CreateRefusedError`.
+  A lens that has not started by then is not started: it is NOT RUN with
+  the reason `not started: an earlier call in this review stopped it
+  (BYOK, a refused key, or a failed lens)` (`coordinator.HALTED_REASON`),
+  and no continuation round starts on a halted review.
 - **The keepalive** (`keepalive.py`). For the length of a lens,
   `review_lens` holds the Sprite with a Tasks API task on
   `/.sprite/api.sock`: a 5-minute expiry, refreshed every 60 seconds, and
@@ -3519,6 +3532,12 @@ D41 records the 2026-11-12 probe that did.
     warning follows, and the
     review never approves. A failed runner's note is quoted in the draft.
     A settled outcome with no changed-file count shows no coverage.
+  - **Lens selection.** When the review carries a selection note or a
+    picked name that did not run, a `## Lens selection` section holds
+    the selection note when there is one, scrubbed, and one `NOT RUN`
+    line per picked name that did not run, with the name quoted as data
+    and its reason. The error report a refused key
+    renders when no lens ran before the stop leaves the section out.
   - **Findings.** Verified findings carry minted `L<lens>-F<n>` IDs and are
     ranked by severity. Findings from different lenses that name the same
     defect — the same target and the same claim — are one finding whose

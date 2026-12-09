@@ -2201,10 +2201,13 @@ def test_the_lens_clock_counts_from_the_attempt_when_the_review_is_older(tmp_pat
 
 
 def test_a_clamped_lens_deadline_counts_from_the_attempt():
-    """The lens deadline is the review deadline, not one lens wall after
-    the attempt started. At 460s, an attempt that started at 400s has run
-    60s. Rebuilding the start as that deadline minus the 300s lens wall
-    reports 310s."""
+    """Calls `_time_up` directly to pin the lens-elapsed formula, `now -
+    attempt_start`, with a lens deadline (450) below both the review
+    deadline (10,000) and the attempt start plus the lens wall (700).
+    `run_attempt` sets the lens deadline to the smaller of those two, so
+    it does not produce this combination. At 460s, an attempt that started
+    at 400s has run 60s. Rebuilding the start as that deadline minus the
+    300s lens wall reports 310s."""
     clock = FakeClock(460)
     outcome = _time_up(
         _Progress(), clock, LIMITS.resolve(),
