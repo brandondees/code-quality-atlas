@@ -3427,7 +3427,7 @@ def _lenses(
             event or EVENT,
             names,
             DIFF if diff is None else diff,
-            trees(),
+            trees() if the_trees is None else the_trees,
             library=StubLibrary({LENS: BODY, OTHER: OTHER_BODY})
             if library is None
             else library,
