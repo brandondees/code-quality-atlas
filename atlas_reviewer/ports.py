@@ -253,12 +253,24 @@ class RefusedError(BoundaryError):
 class RateLimitedError(RefusedError):
     """The server answered HTTP 429: it refused for rate, not for the
     request itself, so the same request may succeed later. `retry_after`
-    is the seconds the response's Retry-After header asked for, when it
-    sent one the client could read."""
+    is the seconds the response asked for -- the Retry-After header, or
+    the body's own `retry_after_seconds` when the header is absent and
+    the body names one -- and `error_code` is the body's own `error`
+    code when it carried one (the Sprites 429 bodies name
+    `concurrent_sprite_limit_exceeded` and
+    `sprite_creation_rate_limited`), so a caller can tell a full org
+    from a throttled creation rate instead of guessing from the
+    status alone."""
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after: float | None = None,
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.error_code = error_code
 
 
 class ResponseTooLargeError(BoundaryError):

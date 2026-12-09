@@ -60,6 +60,7 @@ can carry a credential or a token into a Sprite.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -216,14 +217,49 @@ def _body_retryable(resp: HttpResponse) -> bool | None:
     return None
 
 
+def _rate_limit_body(resp: HttpResponse) -> tuple[str | None, float | None]:
+    """The 429 body's own `error` code and `retry_after_seconds`, as the
+    Sprites create-a-sprite document defines the two 429 shapes:
+    `concurrent_sprite_limit_exceeded` (with `current_count` and
+    `limit`) is the org's running Sprites being full, and
+    `sprite_creation_rate_limited` (with `limit`, `window_seconds` and
+    `retry_after_seconds`) is the creation rate. An unreadable body --
+    none, a truncated one, a plain-text error -- is `(None, None)`, and
+    the caller's status-based read stays in charge; a `code` that is not
+    one of the two documented codes is still carried, so a caller can
+    see what the server actually said."""
+    try:
+        data = json.loads(resp.body)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    code = data.get("error")
+    seconds = data.get("retry_after_seconds")
+    readable_code = code if isinstance(code, str) and code else None
+    readable_seconds = (
+        seconds
+        if isinstance(seconds, (int, float))
+        and not isinstance(seconds, bool)
+        and seconds >= 0
+        else None
+    )
+    return readable_code, readable_seconds
+
+
 def _checked(method: str, url: str, resp: HttpResponse) -> HttpResponse:
     if resp.status == 404:
         raise _mark(NotFoundError(_describe(method, url, resp)), method, url, resp)
     if resp.status == 429:
+        code, body_wait = _rate_limit_body(resp)
+        retry_after = parse_retry_after(resp.header("Retry-After"))
+        if retry_after is None:
+            retry_after = body_wait
         raise _mark(
             RateLimitedError(
                 _describe(method, url, resp),
-                retry_after=parse_retry_after(resp.header("Retry-After")),
+                retry_after=retry_after,
+                error_code=code,
             ),
             method,
             url,
@@ -412,3 +448,30 @@ class SpritesClient:
         except NotFoundError:
             return False
         return True
+
+    @property
+    def org_key(self) -> str:
+        """This client's org identity, as a digest of the API URL and the
+        token -- never the token itself: two clients pointed at the same
+        org share the identity, and the identity is what a process-wide
+        limiter is keyed by. The digest is not a secret and not a
+        credential; it only says "same org" or "different org"."""
+        seed = f"{self._api_url}\x00{self._token}".encode()
+        return f"sprites-{hashlib.sha256(seed).hexdigest()[:16]}"
+
+    def org_limits(self) -> Json:
+        """The org's Sprite fleet limits, read off `GET /v1/sprites` --
+        the list response's body carries the org's `running_limit` and
+        `warm_limit` beside the sprites it lists. The body is returned
+        as the JSON object it is; a body that is not one raises the
+        same `BoundaryError` every unreadable read-back here raises, so
+        a caller that cannot trust the read falls back to its own
+        setting instead of capping on a guess."""
+        resp = self._call("GET", "/v1/sprites")
+        try:
+            data = json.loads(resp.body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BoundaryError("Sprites org limits read-back is not JSON") from exc
+        if not isinstance(data, dict):
+            raise BoundaryError("Sprites org limits read-back is not an object")
+        return data

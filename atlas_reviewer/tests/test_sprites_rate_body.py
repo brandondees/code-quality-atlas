@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: MIT
+"""The Sprites adapter's 429 body and org-fleet read: the `error` code
+and `retry_after_seconds` a 429 body carries, the fleet limits `GET
+/v1/sprites` names, and the org identity a client carries. Driven
+through a recording transport; no test here touches the network."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from atlas_reviewer.ports import BoundaryError, RateLimitedError
+from atlas_reviewer.sprites_api import SpritesClient
+
+from .helpers import Recorder, ok
+
+_CONCURRENT = "concurrent_sprite_limit_exceeded"
+_RATE = "sprite_creation_rate_limited"
+
+
+def test_a_429_body_names_its_error_code():
+    transport = Recorder(
+        ok({"error": _CONCURRENT, "current_count": 10, "limit": 10}, status=429)
+    )
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code == _CONCURRENT
+    assert caught.value.retry_after is None
+
+
+def test_a_creation_rate_429s_retry_after_seconds_is_carried():
+    transport = Recorder(
+        ok(
+            {
+                "error": _RATE,
+                "limit": 10,
+                "window_seconds": 60,
+                "retry_after_seconds": 30,
+            },
+            status=429,
+        )
+    )
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code == _RATE
+    assert caught.value.retry_after == 30.0
+
+
+def test_the_retry_after_header_wins_over_the_body_seconds():
+    transport = Recorder(
+        ok(
+            {"error": _RATE, "retry_after_seconds": 30},
+            status=429,
+            headers={"Retry-After": "45"},
+        )
+    )
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.retry_after == 45.0
+
+
+def test_an_unreadable_429_body_carries_no_code_and_no_seconds():
+    transport = Recorder(ok(body=b"gateway timed out", status=429))
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code is None
+    assert caught.value.retry_after is None
+
+
+def test_a_429_body_with_an_unreadable_seconds_is_carried_as_none():
+    transport = Recorder(
+        ok({"error": _RATE, "retry_after_seconds": "soon"}, status=429)
+    )
+    with pytest.raises(RateLimitedError) as caught:
+        SpritesClient(transport, "t").create("cqa-rev-x")
+    assert caught.value.error_code == _RATE
+    assert caught.value.retry_after is None
+
+
+def test_org_limits_read_carries_the_fleet_limits():
+    transport = Recorder(ok({"sprites": [], "running_limit": 10, "warm_limit": 10}))
+    client = SpritesClient(transport, "t")
+    assert client.org_limits() == {
+        "sprites": [],
+        "running_limit": 10,
+        "warm_limit": 10,
+    }
+    method, url = transport.requests[0][0], transport.requests[0][1]
+    assert (method, url) == ("GET", "https://api.sprites.dev/v1/sprites")
+
+
+def test_an_unreadable_org_limits_body_is_a_boundary_error():
+    transport = Recorder(ok(body=b"not json"))
+    with pytest.raises(BoundaryError):
+        SpritesClient(transport, "t").org_limits()
+
+
+def test_an_org_limits_read_refused_is_its_own_refusal():
+    transport = Recorder(ok(status=403))
+    with pytest.raises(BoundaryError):
+        SpritesClient(transport, "t").org_limits()
+
+
+def test_the_org_key_is_a_digest_and_never_the_token():
+    one = SpritesClient(Recorder(), "org/1/secret-token")
+    again = SpritesClient(Recorder(), "org/1/secret-token")
+    different = SpritesClient(Recorder(), "org/2/other-token")
+    assert one.org_key == again.org_key
+    assert one.org_key != different.org_key
+    assert "secret-token" not in one.org_key
+    assert json.dumps(one.org_key)  # a plain string, safe to log
