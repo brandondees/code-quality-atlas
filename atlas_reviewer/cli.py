@@ -3645,7 +3645,7 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     verify_plan: tuple[CallLimits, Decimal, str | None] | None = None
     if judge_provider is not None or verify_provider is not None:
         verify_plan = _size_probe_steps(
-            ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded
+            ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded, limits
         )
     benchmarks = []
     for version in _row_versions(pr_rows):
@@ -4101,6 +4101,7 @@ def _size_probe_steps(
     pr_rows: Sequence[BenchRow],
     fixture: Path,
     recorded: ParityRun,
+    limits: UnpackLimits,
 ) -> tuple[CallLimits, Decimal, str | None]:
     """The probe steps' own budgets, sized before either step's first
     call: the judge's is installed here, the verify step's is returned
@@ -4134,7 +4135,7 @@ def _size_probe_steps(
             (fixture / "source.tar.gz").read_bytes(),
             diff,
             sorted({row.path for row in pr_rows}),
-            source_limits(run.env),
+            limits,
         )
         # The plan is priced with the run's own nonce, which the verify
         # call below will use too: the fence hides nonce occurrences from
