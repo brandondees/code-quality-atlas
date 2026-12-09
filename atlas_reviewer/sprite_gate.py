@@ -28,16 +28,19 @@ lifecycle and schedules are untouched:
   the live client carries, and across processes the honest sharing is
   the 429 wait below, not a lock this process cannot see the others
   through.
-- `ReviewGate` wraps the Sprites API and waits a create out: a 429 the
-  body classifies `concurrent_sprite_limit_exceeded` means a slot is
-  busy elsewhere, so the create retries on the create backoff's
-  schedule -- bounded waits, jitter, the server's own wait honored when
-  it names one -- until a slot frees or the review's remaining time can
-  no longer fund the lens's own work; a 429 the body classifies
-  `sprite_creation_rate_limited` names `retry_after_seconds`, and that
-  is the wait. When the wait runs out, the lens counts as not run with
-  its honest reason; a body whose own `retryable` is false is final
-  without a wait, the #1034 rule.
+- `ReviewGate` wraps the Sprites API and waits a create out: every 429
+  is a rate refusal the server can lift, never a verdict on the
+  request, so the create retries on the create backoff's schedule --
+  bounded waits, jitter, the server's own wait honored when it names
+  one -- until the org frees a slot or the review's remaining time can
+  no longer fund the lens's own work. The body's `error` code says
+  which scarcity the wait is against -- `concurrent_sprite_limit_exceeded`
+  is the org's running Sprites full, `sprite_creation_rate_limited`
+  names `retry_after_seconds`, and that is the wait -- and the code is
+  recorded on every wait event; an unclassified 429 waits on the same
+  schedule with its code recorded as unknown. When the wait runs out,
+  the lens counts as not run with its honest reason; a body whose own
+  `retryable` is false is final without a wait, the #1034 rule.
 
 The per-process cap keeps a review's own fan-out inside the org's
 limits; the headroom is what keeps a second process's reviews possible;
@@ -67,6 +70,10 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.runner import CREATE_BACKOFF, CreateRefusedError
 from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
 
+# The two 429 codes the Sprites create-a-sprite document defines. The
+# gate waits out every 429 whatever the code -- a 429 is for rate, never
+# a verdict on the request -- and records the code it saw on every wait
+# event; these name the documented shapes for the tests and the readers.
 CONCURRENT_LIMIT_CODE = "concurrent_sprite_limit_exceeded"
 RATE_LIMIT_CODE = "sprite_creation_rate_limited"
 RUNNING_LIMIT_ENV = "ATLAS_SPRITES_RUNNING_LIMIT"
@@ -317,15 +324,18 @@ class ReviewGate:
         return SpriteSlot(self._limiter)
 
     def create(self, name: str) -> None:
-        """The create, with the org's 429s waited out: a concurrent
-        capacity 429 waits on the create backoff's schedule -- bounded
-        waits with jitter, the server's own wait honored when it names
-        one -- until the org frees a slot or the review's remaining time
-        can no longer fund the lens's own work; a creation-rate 429
-        waits what the body's `retry_after_seconds` asks. A body whose
-        own `retryable` is false is final without a wait. When the wait
-        runs out the lens counts as not run with its honest reason, and
-        the refusal keeps the runner's own cleanup rules."""
+        """The create, with the org's 429s waited out: every 429 is a
+        rate refusal the server can lift, never a verdict on the
+        request, so the create retries on the create backoff's schedule
+        -- bounded waits with jitter, the server's own wait honored when
+        it names one -- until the org frees a slot or the review's
+        remaining time can no longer fund the lens's own work; a body
+        whose `error` is `sprite_creation_rate_limited` names
+        `retry_after_seconds`, and that is the wait. An unclassified 429
+        waits the same schedule, its code recorded as unknown. A body
+        whose own `retryable` is false is final without a wait. When the
+        wait runs out the lens counts as not run with its honest reason,
+        and the refusal keeps the runner's own cleanup rules."""
         attempt = 0
         while True:
             try:

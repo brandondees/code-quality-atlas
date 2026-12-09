@@ -44,17 +44,13 @@ def _fresh_org_registry(monkeypatch):
 class OrgSprites(LocalSprites):
     """A local runner that names its org, so a review gates it, and can
     name (or refuse to name) the org's running limit the way the live
-    `GET /v1/sprites` body does. `alive` is the Sprites created and not
-    yet deleted -- the org's running count as its own API would see it."""
+    `GET /v1/sprites` body does."""
 
     org_key = "sprites-org-under-test"
 
-    def __init__(self, running_limit=None, hold=None):
+    def __init__(self, running_limit=None):
         super().__init__()
         self._running_limit = running_limit
-        self._hold = hold
-        self.alive: set[str] = set()
-        self.peak = 0
 
     def org_limits(self):
         if self._running_limit is None:
@@ -64,23 +60,6 @@ class OrgSprites(LocalSprites):
             "running_limit": self._running_limit,
             "warm_limit": 5,
         }
-
-    def create(self, name):
-        super().create(name)
-        with self._lock:
-            self.alive.add(name)
-            self.peak = max(self.peak, len(self.alive))
-        if self._hold is not None:
-            self._hold.wait(10)
-
-    def delete(self, name):
-        super().delete(name)
-        with self._lock:
-            self.alive.discard(name)
-
-    def alive_count(self) -> int:
-        with self._lock:
-            return len(self.alive)
 
 
 def test_the_gate_waits_a_concurrent_429_out_and_tries_again():
