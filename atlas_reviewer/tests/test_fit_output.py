@@ -669,14 +669,15 @@ def test_the_fit_walkup_gallops_when_the_start_sits_far_below_the_boundary(
         zdr=reply(zdr_payload(pricing={"internal_reasoning": "0.00005"})),
     )
     original_payload = tool_model_module._payload
-    # 40 bytes of padding per token of headroom below the resolved cap,
-    # and the most on the uncapped payload the linear solve prices: the
-    # uncapped request carries ~2.5 MB the near-cap candidates drop, so
+    # 40 bytes of padding per message per token of headroom below the
+    # resolved cap, and the most on the uncapped payload the linear solve
+    # prices: the uncapped request carries ~5 MB the near-cap candidates drop, so
     # the linear solve's fixed input cost is enormous and its cap lands
     # thousands of tokens below where the whole-payload arithmetic stops
-    # fitting -- and each climbed token's payload shrinks faster (40
-    # input tokens' worth: `input_token_bound` counts one token per
-    # UTF-8 byte) than the output token costs, so the fitted candidates
+    # fitting -- and each climbed token's payload shrinks faster (80
+    # input tokens' worth: 40 bytes on each of the payload's two string
+    # messages, and `input_token_bound` counts one token per UTF-8
+    # byte) than the output token costs, so the fitted candidates
     # keep fitting all the way to the resolved cap.
 
     def shrinking_payload(provider, request, terms, limits, selected, reasoning):

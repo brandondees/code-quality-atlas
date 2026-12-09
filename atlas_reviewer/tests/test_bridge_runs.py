@@ -2384,8 +2384,9 @@ def test_a_refused_ancestor_chmod_does_not_fail_the_resolve_exec(tmp_path):
     that records the directory it was asked to widen, complains on
     stderr and exits 1. The exec still exits 0 with its `atlas-git:`
     answer and an empty stderr, and the climb goes on past each refusal:
-    the marker file names the root and then each directory above it in
-    order. The marker is the only proof the refusing `chmod` ran, since
+    the marker file's first three lines are the root, its parent and
+    the temporary folder, in order; the climb above that folder is not
+    asserted. The marker is the only proof the refusing `chmod` ran, since
     the fragment silences its stderr. Dropping a redirect puts the
     complaint on stderr; chaining the root's chmod to the climb with
     `&&` leaves the directories above the root out of the marker; the

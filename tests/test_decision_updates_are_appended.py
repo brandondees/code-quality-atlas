@@ -648,8 +648,9 @@ def test_an_unreadable_base_fragment_is_not_silently_dropped(
     with no real git call involved -- and the root is a temporary folder
     holding a `.git` entry, so the helper's no-`.git` early return, which
     also answers None, is not the path taken. The recorded calls show a
-    listing ran and the fabricated fragment's read was attempted after
-    each listing, so the None comes from the failed read."""
+    listing ran and one read was attempted per listing, so the None
+    comes from a failed read; which path was read, and in what order,
+    is not asserted."""
     import sys
     from types import SimpleNamespace
 

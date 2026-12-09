@@ -1217,6 +1217,8 @@ def _history_wiring(
     (module constants, never error text: round 1 of #860 -- a permanently
     broken acquisition, a bad credential or an auth scheme the remote
     rejects, must be distinguishable from an ordinary no-history run).
+    The one exception is a fixture whose `history-base.txt` is
+    malformed: that is a `UsageError`, not a noted no-history run.
 
     An eval run -- `--fixture` is that command's own required option,
     whatever the model mode -- reads the fixture's own history bundle
