@@ -538,7 +538,11 @@ own `### Q<N>` section further down with full context.)*
   the whole 2 MB diff over continuation rounds (D1130); the review
   cost $10.28 against $2.20 and ended on the review wall clock.
   Deferral (D1091), the open-file mask (D1092) and the finalize turn
-  (D1100) are still not seen live.
+  (D1100) are still not seen live. Update (2026-12-09, fourth live
+  run, input cap 320,000): requests stayed under the cap with several
+  pages a turn, and pages of files still being read were masked, so
+  D1091 and D1092 are seen live, indirectly; no lens reached the end
+  of any large file and D1100 did not fire.
 - **Q24** — should we restructure routines/triggers, or move to a different
   agent-orchestration tool, for more control over the review-enforcement
   environment than Claude Code cloud currently allows — open, no disposition
@@ -946,6 +950,74 @@ masking off. Not decided: whether the continuation rounds should be
 bounded by dollars or pages, and whether the `lens summary` line
 should carry its record on stderr so the Fly log is enough. #1093
 stays open and Q25 stays open.
+
+**Fourth live run (2026-12-09), the same diff with the input cap set
+to 320,000 tokens, read from the exported trace.** The one change
+from run 3 was `ATLAS_MAX_INPUT_TOKENS=320000` on the Machine, set
+for this run and removed after it (run 3's room was the model's own,
+872,000 by run 2's lines). #1093 got a new head (`69eb49f9`), the
+owner's `/atlas review` queued at 04:32:21 UTC and the review was
+posted at 05:33:11. The post: `REVIEW INCOMPLETE`, 246 model calls,
+$3.883491190 settled, 8 of 9 changed files not read in full, and the
+same `review_wall_s` stop (3328.3 s elapsed). Findings sit at the
+same eight sites again (60 finding lines). The trace (2,962 spans)
+holds 245 calls and $3.882, counted as for run 3. The `lens summary`
+lines were again not readable from the Fly log.
+
+- *No request went past the cap, and none was refused on it.* The
+  largest bound priced was 319,691 tokens; 31 requests were bounded
+  within about one page (33,792) of the cap. The largest prompt sent was
+  240,168 tokens. The only limit any lens span names is the review
+  wall clock (five runs).
+- *Deferral (D1091), seen indirectly.* A deferred call has no tool
+  span, so the trace does not count them. What it shows is the
+  shape deferral produces: a lens's first paging turn typically
+  brought 6 or 7 pages where run 3's brought 9, and later turns
+  brought 1 or 2, each leaving the next request just under the cap.
+- *The open-file mask (D1092), seen indirectly.* Fourteen model
+  calls in fourteen lens runs were sent with pages masked, 1 to 9
+  pages each. No run read any of the eight large files to its last
+  page, so apart from the one-page `types.go` every masked page
+  belonged to a file still being read, which only D1092's second
+  tier masks. The clearest is `reviewing-module-design` in the
+  second continuation round: 9 pages masked at a bound of 311,659
+  with all eight files mid-chain, and the next prompt fell from
+  240,168 tokens to 133,104. The `page_masks` record that would
+  confirm the tier is in the lines not read.
+- *The finalize turn (D1100) did not fire.* No request was bounded
+  past the room, so there was nothing for it to do.
+- *Less was read.* 273 `diff_file` calls against 510, and 44 of the
+  65 pages were read by at least one lens against all 65. The most
+  any lens read across its runs was 39 pages; no lens ended `clean`.
+  Most runs read one turn's pages, answered the unread-files nudge,
+  and stopped by their own choice, most at 7 to 10 pages.
+- *Resume offsets held.* 43 of 202 continuation `diff_file` calls
+  asked for offset 0.
+- *Rounds and cost.* All four continuation rounds started; the
+  fourth was cut by the wall clock after 10 calls, with five lenses
+  not started. First round $0.935 over 63 calls, then $0.977 over
+  61, $0.987 over 55, $0.858 over 56 and $0.126 over 10. Of 25.4
+  million prompt tokens, 18.4 million were cache reads and 7.0
+  million cache writes. Five continuation entries are again
+  recorded `partial` with no model call (`checking-restraint` three
+  times, `reviewing-naming-and-readability` twice).
+- *The smaller room also cut the context blocks.* The post's limit
+  lines say the coding guidelines block was left out ("0 characters
+  left for the context blocks") and the CI evidence was cut to 1,767
+  of 36,929 characters. First requests were 151,630 to 176,859
+  bytes, against 248,922 to 273,705 in run 3. So this run's lenses
+  reviewed without the guidelines, and its findings are not a
+  like-for-like comparison with run 3's.
+
+What this adds. On a window the diff does not fit, the paged path
+keeps every request inside the cap by deferring and masking, with no
+input-cap stop: the behaviour D1091 and D1092 were built for, seen
+live once, on one fixture. It also cost $3.88 against $10.28 and
+read two thirds of the diff where run 3 read all of it, so the
+smaller window bought its saving by reading less, at the same
+one-hour stop. Still unmeasured live: D1100, and whether any lens
+can finish a large file on a window this size, since none got past
+its seventh page of eight. Not decided: anything in run 3's list.
 
 ### Q25 — The reviewer service's risk ranking: what is risk assessment for, and may anything be excluded from review?  → OPEN — research first *(new, 2026-11-10)*
 
