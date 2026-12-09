@@ -42,7 +42,7 @@ from atlas_reviewer.runner import (
     Session,
     SetupSpec,
     Telemetry,
-    _control_retries,
+    control_retries,
     prepare_sprite,
     toolchain_python,
 )
@@ -148,7 +148,7 @@ class ReviewFleet:
         )
         try:
             self._thread.start()
-        except BaseException as exc:  # noqa: BLE001 - the worker never started
+        except Exception as exc:  # noqa: BLE001 - the worker never started
             # The launch itself failed (thread exhaustion, an interpreter
             # shutting down): no worker will run, so nothing will ever set
             # `_done` -- and `base()` and `dispose()` wait on exactly that.
@@ -233,7 +233,7 @@ class ReviewFleet:
             # control-plane call: a 5xx or a lost answer is retried, and
             # a base whose lease still cannot be had is the prepare's
             # failure -- the fallback owns the recovery.
-            _control_retries(
+            control_retries(
                 run,
                 "keep-awake",
                 "lease the base",

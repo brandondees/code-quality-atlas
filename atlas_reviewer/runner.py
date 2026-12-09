@@ -1973,6 +1973,9 @@ def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
     return _is_plain_boundary_error(exc)
 
 
+control_retries = _control_retries
+
+
 def _is_verdict_loss(exc: BoundaryError) -> bool:
     """Whether this failure lost the call's answer rather than delivering
     one: a streamed response that stopped arriving, a socket timeout, or
