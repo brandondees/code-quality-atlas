@@ -112,14 +112,6 @@ DELETE_SETTLE_RECHECKS = 3
 
 
 class Sprites2Client(SpritesClient):
-    # Wakefulness here is the control-plane keep-awake lease, taken
-    # before the first long-running command: the beta image carries the
-    # Tasks socket file but its guest Tasks POST fails (the 2026-12-09
-    # live review), so the in-Sprite Tasks API is never this backend's
-    # wakefulness mechanism.
-    wakefulness = WAKEFULNESS_LEASE
-    delete_settle_rechecks = DELETE_SETTLE_RECHECKS
-
     """The Sprites 2 beta adapter behind the same `SpritesApi` port the
     Sprites 1 client implements: the runner, the bridge and the sweep
     cannot tell which backend a deployment selected. The exec request
@@ -127,6 +119,14 @@ class Sprites2Client(SpritesClient):
     the betas differ; the fs/write shape, the network policy's, the
     delete and the existence check are the same wire shapes the parent
     class already speaks, now under the beta header."""
+
+    # Wakefulness here is the control-plane keep-awake lease, taken
+    # before the first long-running command: the beta image carries the
+    # Tasks socket file but its guest Tasks POST fails (the 2026-12-09
+    # live review), so the in-Sprite Tasks API is never this backend's
+    # wakefulness mechanism.
+    wakefulness = WAKEFULNESS_LEASE
+    delete_settle_rechecks = DELETE_SETTLE_RECHECKS
 
     def __init__(
         self,

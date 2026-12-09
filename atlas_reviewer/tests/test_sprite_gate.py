@@ -1311,3 +1311,52 @@ def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monke
     lens = result.lenses[0]
     assert lens.state is LensState.NOT_RUN
     assert lens.reason == SPRITE_QUEUE_REASON
+
+
+def test_the_gate_answers_the_backend_markers_its_wrapped_client_names(
+    tmp_path, monkeypatch
+):
+    """The review's runners run on the gated api, so the backend markers
+    the wakefulness strategy and the destroy verification read must come
+    through the wrapper: a marker the gate swallowed leaves a live
+    Sprites 2 review leasing nothing awake and checking its deletes
+    exactly once -- the read-after-delete lag answering destroy NOT
+    verified for every runner again. The round-1 review's Major, pinned
+    both at the wrapper and through a whole review's destroys."""
+    from atlas_reviewer.fakes import ScriptedLensModel
+    from atlas_reviewer.ports import WAKEFULNESS_LEASE
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    lag_checks: list[str] = []
+
+    class BetaOrgSprites(OrgSprites):
+        wakefulness = WAKEFULNESS_LEASE
+        delete_settle_rechecks = 2
+
+        def exists(self, name):
+            # The beta's read-after-delete lag: a name's first check says
+            # present, the next says gone.
+            lag_checks.append(name)
+            if lag_checks.count(name) == 1:
+                return True
+            return OrgSprites.exists(self, name)
+
+    api = BetaOrgSprites()
+    gate = review_gate(
+        api,
+        clock=FakeClock(),
+        deadline=FakeClock().monotonic() + 600.0,
+        reserve_s=0.0,
+        telemetry=None,
+    )
+    assert gate is not None
+    assert gate.wakefulness == WAKEFULNESS_LEASE
+    assert gate.delete_settle_rechecks == 2
+    result, _sprites = _lenses(
+        tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+        sprites=api,
+    )  # fmt: skip
+    assert result.coverage_complete
+    # The runner's destroy verification asked through the gate and
+    # re-checked the lagging answer: two checks for the one runner.
+    assert len(lag_checks) >= 2, lag_checks
