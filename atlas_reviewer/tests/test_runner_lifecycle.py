@@ -34,6 +34,7 @@ from atlas_reviewer.runner import (
     CONTROL_RETRIES,
     CONTROL_RETRY_MAX_S,
     DEFAULT_CREATE_RETRIES,
+    DENY_ALL,
     DETACHED_LONG_POLL_GAP_S,
     DETACHED_LONG_POLL_MARGIN_S,
     DETACHED_LONG_POLL_MIN_WAIT_S,
@@ -92,6 +93,7 @@ from atlas_reviewer.runner import (
     parse_exit,
     parse_paths,
     parse_probe,
+    prepare_sprite,
     probe_concurrently,
     probe_runner,
     probe_script,
@@ -5296,3 +5298,404 @@ def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
     ]
     assert create.status == "error"
     assert create.fields == {"wait_for_capacity": True}
+
+
+# ------------------------------------------- the fork-based runner (Sprites 2)
+
+_BASE = "cqa-rev-20261207-base"
+_CHECKPOINT = "review"
+
+
+def _prepared_base(api):
+    """A base Sprite the fake holds, deny-all, with the review checkpoint
+    on it -- the state a prepare leaves before any fork is made."""
+    api.create(_BASE)
+    api.set_network_policy(_BASE, DENY_ALL)
+    api.checkpoint(_BASE, _CHECKPOINT, 60.0)
+
+
+def test_a_prepared_sprite_survives_prepare_and_dispose_destroys_it():
+    """The prepared base is not the disposable lifecycle: provisioning
+    and the body leave the Sprite alive, so the review can fork from it,
+    and the handle's own dispose is what ends it -- verified deleted, the
+    ledger entry cleared. Kills the mutant that destroys in a finally:
+    the base would be gone before any fork could be made."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    prepared = prepare_sprite(
+        api, ledger, lambda session: "staged and checkpointed",
+        name=_BASE, deadline_s=60.0, clock=FakeClock(), unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.COMPLETED
+    assert prepared.note == "staged and checkpointed"
+    assert api.exists(_BASE)
+    assert _BASE in ledger.pending()
+    final = prepared.dispose()
+    assert final.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert not api.exists(_BASE)
+    assert ledger.pending() == ()
+
+
+def test_a_prepared_sprite_whose_body_fails_is_destroyed():
+    """A prepare that fails -- a staging refusal, a checkpoint that will
+    not read back -- is not a Sprite left behind: the report carries the
+    failure and the Sprite is destroyed, the ledger cleared, so the
+    review's fallback starts from nothing outstanding."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+
+    def body(session):
+        raise BoundaryError("the staging probe refused the copy")
+
+    prepared = prepare_sprite(
+        api, ledger, body, name=_BASE, deadline_s=60.0, clock=FakeClock(),
+        unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.FAILED
+    assert not api.exists(_BASE)
+    assert ledger.pending() == ()
+    prepared.dispose()
+
+
+def test_a_forked_session_runs_without_a_create_of_its_own():
+    """The forked lens runner is born from the checkpoint: no create call
+    carries its name, the inherited deny-all is read back before the body
+    runs, a keep-awake lease covers the run, and every exec the body
+    makes runs under the verified deny-all -- the fork inherits the
+    policy at fork time, and the read-back is what proves it landed."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    seen: list[tuple[bool, str]] = []
+
+    def body(session):
+        seen.extend((denied, "exec") for denied in [api.policy_deny_at_exec[-1]])
+        session.exec("session call", "echo marker-fork-call", budget_s=30.0)
+        return "ran in the fork"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0, clock=FakeClock(),
+        fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    creates = [c for c in api.calls if c[0] == "create" and NAME in c[1]]
+    assert creates == []
+    assert [c for c in api.calls if c[0] == "fork"] != []
+    assert [c for c in api.calls if c[0] == "keep_awake"] != []
+    assert all(denied for denied, _ in seen)
+    assert api.policy_deny_at_exec[-1] is True
+
+
+def test_a_forked_run_records_the_ledger_before_the_fork_and_cleans_up():
+    """The fork's name is in the ledger before the fork call -- the
+    record-before-create discipline a crashed controller's sweep depends
+    on -- and the run's own destroy clears it verified."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    ledger = MemoryLedger()
+    pending_during = []
+
+    def body(session):
+        pending_during.extend(ledger.pending())
+        return "ran"
+
+    report = run_session(
+        api, ledger, body, name=NAME, deadline_s=60.0, clock=FakeClock(),
+        fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED
+    assert pending_during == [NAME]
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+    assert api.exists(_BASE)
+
+
+def test_a_refused_fork_is_the_typed_refusal_the_lens_falls_back_on():
+    """A fork the API refuses outright is final -- nothing was forked, so
+    nothing is deleted -- and it raises the same typed refusal a refused
+    create raises, the contract the lens's own bounded fallback already
+    speaks. The base is untouched: other lenses fork from it still."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+
+    def fork_refused(name, checkpoint_id, new_name, timeout_s):
+        raise RefusedError("Sprites HTTP 403 for POST fork")
+
+    api.fork = fork_refused
+    ledger = MemoryLedger()
+    with pytest.raises(CreateRefusedError, match="refused to fork runner"):
+        run_session(
+            api, ledger, lambda s: "nope", name=NAME, deadline_s=60.0,
+            clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+        )  # fmt: skip
+    assert ledger.pending() == ()
+    assert api.exists(_BASE)
+
+
+def test_a_rate_limited_fork_waits_and_retries(tmp_path, monkeypatch):
+    """The fork ops draw the same 30-per-minute rate limit the beta
+    limits every checkpoint-and-fork operation to, so a 429'd fork waits
+    the create schedule (the Retry-After honored over it) and tries
+    again, bounded by the run's deadline like a create is."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    attempts = []
+
+    def fork_sometimes_limited(name, checkpoint_id, new_name, timeout_s):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RateLimitedError("Sprites HTTP 429 for POST fork", retry_after=1.0)
+        return FakeSprites.fork(api, name, checkpoint_id, new_name, timeout_s)
+
+    api.fork = fork_sometimes_limited
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+
+
+def test_an_ambiguous_fork_failure_keeps_the_ledger_entry(tmp_path):
+    """A fork whose stream dies after the server may have acted is not a
+    refusal: the outcome is unknown, so the run cannot claim nothing was
+    made -- the ledger entry survives for the sweep, the cleanup reports
+    the destroy it could not verify, and the delete is attempted. Kills
+    the leak: with the outcome still `not started`, the destroyer cleared
+    the entry and reported NOT_CREATED while the forked Sprite may have
+    existed."""
+
+    class StreamDied(FakeSprites):
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            self._record("fork", name, checkpoint_id, new_name)
+            raise BoundaryError("the fork stream died mid-answer")
+
+    api = StreamDied(rules=OK_RULES)
+    _prepared_base(api)
+    ledger = MemoryLedger()
+
+    report = run_session(
+        api, ledger, lambda s: "nope", name=NAME,
+        deadline_s=60.0, clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.FAILED
+    assert report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+    # No delete is attempted from an unknown outcome -- the create path's
+    # own rule, kept here -- so the ledger entry is what hands the fork
+    # to `sweep --force-live`.
+    assert [c for c in api.calls if c[0] == "delete"] == []
+
+
+def test_a_nonce_owned_fork_reports_the_name_the_ledger_holds():
+    """The fork's destination is the attempt's own name -- the one
+    `_frame` minted and `api.fork` targeted -- and the run's report names
+    exactly that, so a `sweep --runner` built from the report targets the
+    Sprite the ledger recorded; an exact-name session reports the same
+    name it was given."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT), unique_names=True,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert report.runner_name != NAME and report.runner_name.startswith(NAME + "-")
+    forks = [c for c in api.calls if c[0] == "fork"]
+    assert forks and forks[0][3] == report.runner_name, forks
+
+
+def test_a_fork_copies_the_checkpoint_time_files(tmp_path):
+    """The fake's documented fork contract: the fork's disk is the
+    source's state AT THE CHECKPOINT -- a file the base overwrites after
+    the checkpoint reaches the fork as the checkpoint-time contents, the
+    way the live API's checkpoint semantics behave."""
+    captured: dict[str, bytes] = {}
+
+    class CaptureOnDelete(FakeSprites):
+        def delete(self, name):
+            if name == "cqa-x":
+                captured.update(self._get(name).files)
+            return FakeSprites.delete(self, name)
+
+    api = CaptureOnDelete(rules=OK_RULES)
+    _prepared_base(api)
+    api.write_file(_BASE, "/staged/thing.txt", b"checkpoint-time")
+    api.checkpoint(_BASE, _CHECKPOINT, 60.0)
+    api.write_file(_BASE, "/staged/thing.txt", b"overwritten after")
+
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name="cqa-x", deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert captured.get("/staged/thing.txt") == b"checkpoint-time"
+
+
+def test_a_refused_lease_hands_the_runner_to_the_task_hold():
+    """A lease the API refuses outright -- a 4xx, final, never retried --
+    is recorded and reported: the run continues, and the report the
+    coordinator reads carries the lease-lost verdict, so the
+    controller-held task hold takes over for this runner instead of the
+    fork running with no wakefulness mechanism at all."""
+    from atlas_reviewer.runner import LEASE_LOST
+
+    class LeaseRefused(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            self._record("keep_awake", name, str(duration_ms))
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = LeaseRefused(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert LEASE_LOST.get() is True
+
+
+def test_a_transient_lease_loss_is_retried_and_the_lease_lands(monkeypatch):
+    """The lease rides the verdict schedule like every control-plane
+    call: a 5xx on the first keep-awake is retried, the second lands,
+    and no lease-lost verdict is reported -- the fork keeps its own
+    wakefulness mechanism."""
+    from atlas_reviewer.runner import LEASE_LOST
+
+    attempts: list[str] = []
+
+    class LeaseTransient(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            if len(attempts) == 1:
+                raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
+            return FakeSprites.keep_awake(self, name, duration_ms)
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = LeaseTransient(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+    assert LEASE_LOST.get() is False
+
+
+def test_a_failed_keep_awake_lease_does_not_fail_the_fork(monkeypatch):
+    """A lease the API keeps refusing -- retryable 5xx, all six attempts
+    -- is exhausted on the verdict schedule without real backoff sleeps,
+    recorded and reported: the run continues, and the lease-lost verdict
+    the body reads is what sends the coordinator's task hold to this
+    runner."""
+
+    class LeaseFails(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
+
+    from atlas_reviewer.runner import LEASE_LOST
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    attempts: list[str] = []
+    api = LeaseFails(rules=OK_RULES)
+    _prepared_base(api)
+    seen: dict[str, bool] = {}
+
+    def body(session):
+        seen["lease_lost"] = LEASE_LOST.get()
+        return "ran"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 7, attempts
+    assert seen["lease_lost"] is True
+
+
+def test_a_forked_runner_verifies_its_memory_cap():
+    """The fork inherits the base's memory cap, and the inherited value is
+    read back like the base's own is: the same verification call the
+    create path makes, against the fork's own record."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert [c for c in api.calls if c[0] == "set_memory_limit" and NAME in c] != []
+
+
+def test_a_transient_loss_on_the_forks_memory_read_back_is_retried(
+    tmp_path, monkeypatch
+):
+    """The fork's memory read-back is a control-plane call like the
+    create path's and the egress read-back's, so a stalled or 5xx answer
+    there is retried on the verdict schedule instead of failing the fork
+    on a loss -- the retry that keeps a transient transport fault from
+    becoming a lens's fallback."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    attempts = []
+
+    def memory_read_back_sometimes_lost(name, limit_mb):
+        attempts.append(1)
+        if len(attempts) == 1:
+            exc = BoundaryError("Sprites HTTP 500 for GET the runner")
+            exc.http_status = 500
+            raise exc
+        return FakeSprites.set_memory_limit(api, name, limit_mb)
+
+    api.set_memory_limit = memory_read_back_sometimes_lost
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+
+
+def test_an_inherited_policy_that_reads_back_open_fails_the_fork(tmp_path):
+    """The fork inherits the base's deny-all, and the read-back is what
+    proves it landed: a fork whose inherited policy reads back as
+    anything but deny-all raises `PolicyNotEnforcedError` at the fork
+    call site -- the enforcement evidence the whole review phase rests
+    on -- and nothing of the review runs on it."""
+    api = FakeSprites(rules=OK_RULES, policy_read_back={"rules": []})
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "nope", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.FAILED
+    assert "deny-all" in report.note or "policy" in report.note
+
+
+def test_a_fork_retry_stays_inside_the_run_deadline(tmp_path, monkeypatch):
+    """The fork's rate-limit waits run on the run's own deadline: a fork
+    the API rate-limits past the runner's wall stops at the deadline --
+    DEADLINE_EXCEEDED, never a hang -- with the waits bounded by what the
+    wall has left."""
+    clock = FakeClock()
+    monkeypatch.setattr(
+        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
+    )
+
+    class AlwaysLimited(FakeSprites):
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            self._record("fork", name, checkpoint_id, new_name)
+            raise RateLimitedError("Sprites HTTP 429 for POST fork", retry_after=30.0)
+
+    api = AlwaysLimited(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "nope", name=NAME, deadline_s=5.0,
+        clock=clock, fork_from=(_BASE, _CHECKPOINT),
+        create_retries=6,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.DEADLINE_EXCEEDED

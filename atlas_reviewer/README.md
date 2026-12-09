@@ -987,6 +987,28 @@ design comes back when an image-bearing create parameter or a
 create-from-checkpoint path exists; the setup spec needs no change
 either way.
 
+**On Sprites 2 (beta) the design is back, in a stronger form.** The
+review prepares one base runner — created, the toolchain or setup phase
+with egress, the deny-all flip and its read-back, the review's trees
+staged once, checkpointed, leased awake — and every planned lens forks
+its own Sprite from that checkpoint, all at once: no per-lens create, no
+create gate on forks, no per-lens staging upload. A fork inherits the
+deny-all policy at fork time (the beta's documented inheritance), and
+the inherited policy is read back before anything of the review runs on
+the fork. Each fork takes a guest-local copy of the staged tree at its
+own bridge root — verified against the staged HEAD commit the base
+recorded — so every lens's tools work at exactly the layout a per-lens
+staged runner would have given them. The beta's keep-awake lease (not
+the Tasks hold) keeps these runners awake across the model turns; a
+fork whose lease cannot be had is not left wakefulness-less -- the
+controller's Tasks hold wraps that runner instead (D1071's fallback). The
+per-lens provisioning path stays as the bounded fallback: a base that
+fails to prepare, or a fork that fails, sends that lens — or, when the
+base never prepared, every lens — down the same path as above, with the
+one re-provision unchanged. The backend is selected by configuration
+(`ATLAS_SPRITES_BACKEND`, the env table above); Sprites 1 reviews run
+exactly as this section describes.
+
 **Install where `-I` can see it.** The setup commands run under the
 runner's minimal environment with `HOME=/tmp`, and the Sprite's
 interpreter tree is not writable by the exec user in the way pip's
@@ -2028,7 +2050,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
 | `ATLAS_SPRITES_RUNNING_LIMIT` | Sprites gate | The org's running-Sprite limit the gate caps the lens Sprites one process holds at once. Unset, the gate reads `running_limit` off `GET /v1/sprites`; a read it cannot trust leaves the default of 10. The setting wins over the API read |
 | `ATLAS_SPRITES_HEADROOM` | Sprites gate | Running slots one process leaves unborrowed for the reviews other processes run, subtracted from the org's running limit (default 2; the share never falls below 1). The headroom is also what keeps the background sweep's runner -- which shares the gated create but takes no slot -- alongside its review inside the org's limits; 0 leaves the sweep competing directly with the lens queue for freed slots under saturation |
-| `ATLAS_SPRITES_BACKEND` | every Sprites call | Which adapter family the command runs on: `sprites1` (the default organization) or `sprites2` (the Sprites 2 beta organization). Switching needs no code deploy. On this layer the review still provisions a fresh Sprite per lens on either backend; the fork-based flow is the next slice in the stack, and runs on `sprites2` only |
+| `ATLAS_SPRITES_BACKEND` | every Sprites call | Which adapter family the command runs on: `sprites1` (the default organization) or `sprites2` (the Sprites 2 beta organization). Switching needs no code deploy. On `sprites2` the review prepares one base Sprite and forks every lens's runner from it (the fork-based flow, D1074); on `sprites1` the review still provisions a fresh Sprite per lens |
 | `ATLAS_SPRITES2_TOKEN` | Sprites 2 calls | The beta organization's own token (required when the backend is `sprites2`; the Sprites 1 token is never sent to it) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
 | `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |

@@ -79,6 +79,7 @@ import tarfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -160,6 +161,7 @@ from atlas_reviewer.domain import (
     RunnerStatus,
 )
 from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.fleet import ReviewFleet
 from atlas_reviewer.funding import noted_funding_source
 from atlas_reviewer.grounding import (
     GroundingOutcome,
@@ -254,6 +256,7 @@ from atlas_reviewer.rounds import (
 )
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
+    LEASE_LOST,
     TOOLCHAIN_ROOT,
     CreateRefusedError,
     SetupSpec,
@@ -1034,6 +1037,7 @@ def review_lenses(
     tool_log: Callable[[str], None] | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    fleet: ReviewFleet | None = None,
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1215,57 +1219,62 @@ def review_lenses(
     # silently dropped the fixture's bundle on the eval path).
     if history_source is not None:
         history = history_source(event)
-    return _traced_review(
-        event,
-        trace,
-        redactor,
-        lambda active: _review_lenses(
-            active,
+    try:
+        return _traced_review(
             event,
-            lenses,
-            diff,
-            trees,
-            library=library,
-            model=model,
-            limits=limits,
-            ledger=ledger,
-            sprites=sprites,
-            runner_ledger=runner_ledger,
-            redactor=redactor,
-            clock=clock,
-            context=context,
-            context_omissions=context_omissions,
-            round_log=round_log,
-            prior_chars=prior_chars,
-            telemetry=telemetry,
-            nonce=nonce,
-            bridge_root=bridge_root,
-            contract=contract,
-            task_socket=task_socket,
-            model_for=model_for,
-            resolved=derived,
-            derivation=derivation,
-            picker_spend=picker_spend,
-            evidence_digest=evidence_digest,
-            delta=delta,
-            path_ranks=path_ranks,
-            run_proposals=run_proposals,
-            approval_channel=approval_channel,
-            setup=setup,
-            python_candidates=python_candidates,
-            toolchain=toolchain,
-            toolchain_root=toolchain_root,
-            history=history,
-            pr_body=pr_body,
-            # The eval run's diagnostic sink reaches the lenses only
-            # through this pass-through; dropping it here made every
-            # --tool-log file empty while the lenses made their calls
-            # (the validation run's blocker 3).
-            tool_log=tool_log,
-            ci_backing=ci_backing,
-            unpack=unpack,
-        ),
-    )
+            trace,
+            redactor,
+            lambda active: _review_lenses(
+                active,
+                event,
+                lenses,
+                diff,
+                trees,
+                library=library,
+                model=model,
+                limits=limits,
+                ledger=ledger,
+                sprites=sprites,
+                runner_ledger=runner_ledger,
+                redactor=redactor,
+                clock=clock,
+                context=context,
+                context_omissions=context_omissions,
+                round_log=round_log,
+                prior_chars=prior_chars,
+                telemetry=telemetry,
+                nonce=nonce,
+                bridge_root=bridge_root,
+                contract=contract,
+                task_socket=task_socket,
+                model_for=model_for,
+                resolved=derived,
+                derivation=derivation,
+                picker_spend=picker_spend,
+                evidence_digest=evidence_digest,
+                delta=delta,
+                path_ranks=path_ranks,
+                run_proposals=run_proposals,
+                approval_channel=approval_channel,
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                history=history,
+                pr_body=pr_body,
+                # The eval run's diagnostic sink reaches the lenses only
+                # through this pass-through; dropping it here made every
+                # --tool-log file empty while the lenses made their calls
+                # (the validation run's blocker 3).
+                tool_log=tool_log,
+                ci_backing=ci_backing,
+                fleet=fleet,
+                unpack=unpack,
+            ),
+        )
+    finally:
+        if fleet is not None:
+            fleet.dispose()
 
 
 def _start_background_sweep(
@@ -1492,6 +1501,7 @@ def _review_lenses(
     tool_log: Callable[[str], None] | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    fleet: ReviewFleet | None = None,
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1552,6 +1562,28 @@ def _review_lenses(
     )
     if org_gate is not None:
         sprites = org_gate
+    if fleet is not None and names:
+        # The base's prepare starts after the delta prelude names the
+        # lenses that will actually run: a review whose every lens is
+        # reused creates, stages and checkpoints nothing. It runs in the
+        # fleet's own thread while the pool spins up and the lenses make
+        # their first model calls, and the lenses wait on it only as long
+        # as it is still running (fleet.base()). The fleet takes the
+        # gated api, so the base's create waits the org's capacity 429s
+        # out under the review's deadline exactly as every lens's does.
+        fleet.api = sprites
+        fleet.start(
+            trees=trees,
+            root=f"{bridge_root}-base",
+            unpack=unpack,
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            history_bundle=history.bundle if history is not None else None,
+            history_base=history.base_sha if history is not None else "",
+            deadline_s=max(deadline - clock.monotonic(), 0.0),
+        )  # fmt: skip
     runner_setup = setup
     # The controller's pre-passes run once per review, not once per lens:
     # the first lens to reach each runs it on its own runner and the
@@ -1586,6 +1618,7 @@ def _review_lenses(
         changed=changed,
         unpack=unpack,
     )
+    first_provisions = _FirstProvisions()
 
     def run(
         lens: str,
@@ -1666,6 +1699,8 @@ def _review_lenses(
             ci_backing=ci_backing,
             resume=resume,
             unpack=unpack,
+            fleet=fleet,
+            first_provisions=first_provisions,
         )
 
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
@@ -2294,6 +2329,8 @@ def _review_one(
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
     shared_cache_write: SharedCacheWrite | None = None,
+    fleet: ReviewFleet | None = None,
+    first_provisions: _FirstProvisions | None = None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     resume: tuple[tuple[str, int], ...] = (),
     unpack: UnpackLimits = DEFAULT_UNPACK,
@@ -2459,7 +2496,12 @@ def _review_one(
     def in_session(bridge: Bridge) -> str:
         session.bridges.append(bridge)
         digest = name.rsplit("-", 1)[-1]
-        with lens_hold(bridge.session, digest, task_socket):
+        hold = (
+            lens_hold(bridge.session, digest, task_socket)
+            if hold_now[0] or LEASE_LOST.get()
+            else nullcontext()
+        )
+        with hold:
             return _attempts(
                 lens_trace.wrap_bridge(bridge), job, traced_model,
                 spend, clock, ledger, key, resolved,
@@ -2482,17 +2524,51 @@ def _review_one(
             **overrides,
         )  # fmt: skip
 
+    hold_now = [True]
+
     def provision() -> RunnerReport:
         """One provisioning of this lens's runner and staging of the
-        trees: a fresh, nonce-owned Sprite each time it is called."""
+        trees: a fresh, nonce-owned Sprite each time it is called. The
+        lens's first provisioning this review takes the review's fork
+        from the prepared base when the review runs one; every later one
+        -- the re-provision behind a failed runner, a continuation --
+        provisions this lens's own Sprite the way the review has always
+        done, which is the bounded fallback. The hold follows the
+        provisioning: a forked runner runs hold-less under its keep-awake
+        lease, and a lens's own runner takes the exec-based task hold as
+        today."""
+        if fleet is None or first_provisions is None or first_provisions.taken(lens):
+            hold_now[0] = True
+            return run_bridge_call(
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                history_bundle=history.bundle if history is not None else None,
+                history_base=history.base_sha if history is not None else "",
+                unique_names=True,
+            )
+        prepared = fleet.base()
+        if prepared is None:
+            _record_fleet_fallback(
+                telemetry, scrub, lens, "the prepared base is unavailable"
+            )
+            hold_now[0] = True
+            return run_bridge_call(
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                history_bundle=history.bundle if history is not None else None,
+                history_base=history.base_sha if history is not None else "",
+                unique_names=True,
+            )
+        hold_now[0] = False
         return run_bridge_call(
-            setup=setup,
-            python_candidates=python_candidates,
-            toolchain=toolchain,
-            toolchain_root=toolchain_root,
+            fork_from=(prepared.name, prepared.checkpoint_id),
+            prepared_staged=prepared.staged,
             history_bundle=history.bundle if history is not None else None,
             history_base=history.base_sha if history is not None else "",
-            unique_names=True,
         )
 
     report, reprovision_note, earlier_reports = _provisioned_report(
@@ -2518,6 +2594,44 @@ def _review_one(
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
+
+
+@dataclass
+class _FirstProvisions:
+    """The lenses that have provisioned once this review. The fork-based
+    flow's stickiness is per lens across the whole review, not per
+    `review_lens` call: a continuation round is a fresh call, and without
+    the review-scoped holder it would fork from the base again -- up to a
+    fork per continuation against the beta's per-minute fork budget,
+    where the record says a continuation provisions the lens's own
+    Sprite. Workers share it; `taken` marks and answers under the lock."""
+
+    _lenses: set[str] = field(default_factory=set)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def taken(self, lens: str) -> bool:
+        """Mark the lens's first provisioning taken, and answer whether it
+        already was."""
+        with self._lock:
+            was = lens in self._lenses
+            self._lenses.add(lens)
+            return was
+
+
+def _record_fleet_fallback(
+    telemetry: Telemetry | None,
+    scrub: Callable[[str], str],
+    lens: str,
+    why: str,
+) -> None:
+    """One event per lens the fork-based flow sent down the per-lens
+    provisioning path instead (the prepared base unavailable): the reason
+    is controller text, the event is what makes a fleet-less review
+    diagnosable from the events file alone."""
+    if telemetry is None:
+        return
+    telemetry.record("fleet", "provisioning this lens's own runner",
+                     {"lens": lens, "why": scrub(why)})  # fmt: skip
 
 
 def _record_lens_failure(
