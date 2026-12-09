@@ -425,6 +425,36 @@ def test_a_stop_while_the_review_runs_is_logged(tmp_path):
     assert _stopped_lines(worker) == [{"pr": 7, "sha12": SHA[:12], "repo": REPO}]
 
 
+def test_a_stop_line_the_log_cannot_take_leaves_the_job_queued(tmp_path):
+    """The stop's log line is written after the claim is released, inside
+    the worker's fail-closed scope: a sink that raises on it must not
+    turn the requeued job into a failed one. Without the guard around
+    the record in ``_release_stopped`` the error reaches the fail-closed
+    settle and the job is stored FAILED."""
+    board = Board(tmp_path / "queue.json")
+
+    def runner(event, cancel):
+        board.cancel_active()
+        return ReviewRun(False, error="cancelled")
+
+    class StopLineFails(Telemetry):
+        def record(self, component, step, fields=None, **kwargs):
+            if step == "review stopped":
+                raise OSError("no space left on device")
+            return super().record(component, step, fields, **kwargs)
+
+    worker = Worker(
+        board,
+        runner,
+        StopLineFails(SystemClock()),
+        lambda event, report: False,
+        state_root=tmp_path,
+    )
+    board.enqueue(EVENT)
+    worker.run_one()
+    assert board.states() == ((SHA, JobState.QUEUED),)
+
+
 def test_a_missing_pre_create_hook_does_not_post(tmp_path):
     board = Board(tmp_path / "queue.json")
     github = GitHub()

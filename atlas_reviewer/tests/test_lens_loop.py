@@ -812,7 +812,7 @@ def test_a_repair_message_names_every_alias_from_the_table():
     table cannot drift; this test derives each "aliases are severity"
     pair from the table and asserts it appears in the message a repair
     turn sends. A group of several aliases reads "a, b and c are x" (issue
-    #684); the three literal phrases pin that wording against the table as
+    #684); the literal phrases pin that wording against the table as
     it stands, so a join that went back to commas only fails here."""
     from atlas_reviewer.lens_contract import _SEVERITY_ALIASES
 

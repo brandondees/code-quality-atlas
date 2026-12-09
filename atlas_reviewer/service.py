@@ -20,6 +20,7 @@ head -- the one review the service runs on request (D105).
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import math
@@ -1863,7 +1864,8 @@ class Worker:
             return None, active_choice.set(selection.choice)
         # This head already advanced off a refused source. That cause
         # wins over the selector-wide notice, including when every
-        # source is now unavailable. Another head's cause is not this.
+        # source that matches the model is now unavailable. Another
+        # head's cause is not this.
         remembered = self._head_cause(job)
         if remembered:
             return ReviewRun(True, _key_refusal_report(remembered)), None
@@ -2632,7 +2634,11 @@ class Worker:
         stored = self._board.release_claim(job)
         self._stored_supersede(job, stored)
         if stored is JobState.QUEUED:
-            self._telemetry.record("service", "review stopped", fields)
+            # A sink that cannot take the line must not cost the requeued
+            # job its place: an escape here would reach the fail-closed
+            # settle and store the job FAILED.
+            with contextlib.suppress(Exception):
+                self._telemetry.record("service", "review stopped", fields)
 
     def _settle(self, job: Job, state: JobState, *, covered: bool = True) -> JobState:
         """The terminal state stored and the kept head's follow-up taken
