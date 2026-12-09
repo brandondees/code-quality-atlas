@@ -164,6 +164,10 @@ REVIEW_MD = "REVIEW.md"
 # parses, round-2 review of #717, m-7), and a bare `review_ceiling_usd:`
 # with no value matches too -- a line present with nothing usable in it.
 CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# The `REVIEW.md` line the reviewed repo sets its review's wall time
+# with (D1165): whole seconds, the ceiling line's value grammar.
+WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+_WALL_VALUE = re.compile(r"[0-9]{1,6}")
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
@@ -194,6 +198,12 @@ _UNUSABLE_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_ceiling_usd: line that is not a positive dollar amount; it is "
     "ignored and the configured ceiling (default $10) stands"
+)
+# What a seen-but-unusable wall line says (D1165): fail-open, named.
+_UNUSABLE_WALL_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} carries a "
+    "review_wall_seconds: line that is not a whole number of seconds from 1 "
+    "to 999999; it is ignored and the derived review wall stands"
 )
 # What a seen-but-unusable lens preference line says (D69): the
 # guideline stands, and the note says the lines were seen and ignored.
@@ -715,6 +725,17 @@ class CeilingRead:
 
 
 @dataclass(frozen=True)
+class WallRead:
+    """What the reviewed repo's merge-base `REVIEW.md` said about the
+    review's wall time (D1165): `value` is the repo's wall in seconds,
+    None when there is none; `note` is controller text, non-empty only
+    when a wall line was seen and ignored."""
+
+    value: float | None
+    note: str
+
+
+@dataclass(frozen=True)
 class LensPreferencesRead:
     """What the reviewed repo's merge-base `REVIEW.md` said about lens
     selection (D69): `preferences` is the override of the picker's
@@ -793,6 +814,24 @@ def _ceiling_value(text: str) -> CeilingRead:
             return CeilingRead(None, _UNUSABLE_NOTE)
         return CeilingRead(None, "")
     return CeilingRead(found, "")
+
+
+def _wall_value(text: str) -> WallRead:
+    """The `review_wall_seconds:` line's value (D1165). One line, one
+    value; no line reads as absent (empty note); a line that is present
+    but not a whole number of seconds in range -- or more than one line
+    -- reads as unusable, with the note that says so. Fence-blind, as
+    the ceiling line is."""
+    found: float | None = None
+    for line in text.splitlines():
+        match = WALL_LINE.match(line)
+        if match is None:
+            continue
+        raw = (match.group(1) or "").strip()
+        if found is not None or not _WALL_VALUE.fullmatch(raw) or int(raw) < 1:
+            return WallRead(None, _UNUSABLE_WALL_NOTE)
+        found = float(int(raw))
+    return WallRead(found, "")
 
 
 def _lens_preferences(text: str) -> LensPreferencesRead:
@@ -985,6 +1024,7 @@ _UNSUPPORTED_KEY_LINE = re.compile(r"^review_([a-z0-9_]{1,80}):")
 _KNOWN_KEYS = frozenset(
     {
         "review_ceiling_usd",
+        "review_wall_seconds",
         "review_lens_include",
         "review_lens_exclude",
         "review_path_include",
@@ -1107,6 +1147,7 @@ class RepoConfig:
     lenses: LensPreferencesRead
     ranks: PathRanksRead = PathRanksRead(None, "")
     unsupported_notes: tuple[str, ...] = ()
+    wall: WallRead = WallRead(None, "")
 
 
 def read_repo_config(
@@ -1143,6 +1184,11 @@ def read_repo_config(
                 "review_generated_files: lines, if any, were not read; the "
                 "risk order stands",
             ),
+            wall=WallRead(
+                None,
+                bound + "review_wall_seconds: line, if any, was not read; the "
+                "derived review wall stands",
+            ),
         )
     if text is None:
         return RepoConfig(
@@ -1155,6 +1201,7 @@ def read_repo_config(
         _lens_preferences(text),
         _path_ranks(text),
         _unsupported_notes(text),
+        _wall_value(text),
     )
 
 

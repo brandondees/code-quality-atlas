@@ -1450,7 +1450,14 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # verdict -- the coordinator applies the clamp where the review
         # actually derives its limits.
         try:
-            derive_review_wide(limits, 1, repo_ceiling=config.ceiling.value)
+            derive_review_wide(
+                limits,
+                1,
+                repo_ceiling=config.ceiling.value,
+                # D1165: the repo's wall replaces the configured one, so
+                # the validation reads the wall the review will run on.
+                repo_wall_s=config.wall.value,
+            )
         except ValueError as exc:
             raise UsageError(str(exc)) from exc
         # D69: the reviewed repo's lens-selection preference, read from the

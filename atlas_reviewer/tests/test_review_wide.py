@@ -1175,3 +1175,121 @@ def test_a_slow_history_acquisition_comes_off_the_walls_cap(tmp_path, monkeypatc
     )
     assert walls == [1000.0, 800.0]
     assert ran["wall"] == 800.0
+
+
+# ------------------------------------------------ the repo's wall (D1165)
+
+
+def test_a_repo_wall_replaces_the_derived_wall_and_is_not_size_scaled():
+    """One wave of the default limits derives 3,600 s, and 7,200 s for a
+    2 MiB diff. The repo's own wall stands in for both, either way."""
+    together = replace(AgenticLimits(), pool_size=16)
+    for wall in (1800.0, 5400.0):
+        derived, record = derive_review_wide(
+            together, 11, diff_bytes=2 * MIB, repo_wall_s=wall
+        )
+        assert derived.review_wall_s == wall
+        assert record.wall_note == ""
+    plain, _ = derive_review_wide(together, 11, diff_bytes=2 * MIB)
+    assert plain.review_wall_s == 7200
+
+
+def test_a_repo_wall_replaces_the_operators_explicit_wall():
+    limits = replace(
+        AgenticLimits(), review_wall_s=4000.0, explicit=frozenset({"review_wall_s"})
+    )
+    derived, _ = derive_review_wide(limits, 2, repo_wall_s=2000.0)
+    assert derived.review_wall_s == 2000.0
+
+
+def test_a_repo_wall_below_one_lenss_wall_is_raised_and_named():
+    derived, record = derive_review_wide(AgenticLimits(), 3, repo_wall_s=300.0)
+    assert derived.review_wall_s == 1200
+    assert "300 s" in record.wall_note
+    assert "raised to 1200 s" in record.wall_note
+
+
+def test_a_repo_wall_is_clamped_to_the_operators_longest_wall():
+    together = replace(AgenticLimits(), pool_size=16)
+    derived, record = derive_review_wide(together, 11, repo_wall_s=50000.0)
+    assert derived.review_wall_s == DEFAULT_REVIEW_WALL_MAX_S
+    assert "clamped to 10800 s" in record.wall_note
+    assert ENV_REVIEW_WALL_MAX_S in record.wall_note
+    derived, _ = derive_review_wide(
+        together, 11, repo_wall_s=50000.0, wall_max_s=5000.0
+    )
+    assert derived.review_wall_s == 5000.0
+
+
+def test_a_repo_wall_at_the_lens_wall_stands_under_a_short_explicit_wall():
+    """Review round 2: an explicit review wall and a cap both below the
+    lens wall. The repo's wall replaces the explicit one, so a value at
+    or just under the lens wall runs at the lens wall either way."""
+    limits = replace(
+        AgenticLimits(), review_wall_s=600.0, explicit=frozenset({"review_wall_s"})
+    )
+    for wall in (1199.0, 1200.0):
+        derived, _ = derive_review_wide(limits, 2, repo_wall_s=wall, wall_max_s=300.0)
+        assert derived.review_wall_s == 1200
+    with pytest.raises(ValueError, match="lens_wall_s must be no greater"):
+        derive_review_wide(limits, 2, wall_max_s=300.0)
+
+
+def test_a_repo_wall_may_reach_the_wall_the_review_would_have_had():
+    """The operator's cap bounds a raise. It never puts the repo below the
+    wall the lens count alone derives, which may itself be above the cap
+    (twelve waves of a 1,200 s lens wall) or all that is left of it."""
+    derived, record = derive_review_wide(
+        AgenticLimits(), 12, repo_wall_s=50000.0, wall_max_s=600.0
+    )
+    assert derived.review_wall_s == 1200 * 12
+    assert "clamped to 14400 s" in record.wall_note
+    kept, record = derive_review_wide(
+        AgenticLimits(), 12, repo_wall_s=9000.0, wall_max_s=-50.0
+    )
+    assert (kept.review_wall_s, record.wall_note) == (9000.0, "")
+
+
+def test_the_coordinator_reads_the_repos_wall_from_the_merge_base(
+    tmp_path, monkeypatch
+):
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        RepoConfig,
+        WallRead,
+    )
+
+    seen = {}
+    real = coordinator.derive_review_wide
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "derive_review_wide", spy)
+    monkeypatch.setattr(
+        coordinator,
+        "read_repo_config",
+        lambda base, unpack: RepoConfig(
+            CeilingRead(None, ""),
+            LensPreferencesRead(None, ""),
+            wall=WallRead(None, "the wall line was unusable"),
+        ),
+    )
+    review = run(tmp_path, ["lens-1"], [ScriptedLensModel([READ_ALL, final()])])
+    assert seen["repo_wall_s"] is None
+    assert review.ceiling_note == "the wall line was unusable"
+    monkeypatch.setattr(
+        coordinator,
+        "read_repo_config",
+        lambda base, unpack: RepoConfig(
+            CeilingRead(None, ""),
+            LensPreferencesRead(None, ""),
+            wall=WallRead(100.0, ""),
+        ),
+    )
+    review = run(tmp_path, ["lens-1"], [ScriptedLensModel([READ_ALL, final()])])
+    assert seen["repo_wall_s"] == 100.0
+    assert "raised to" in review.ceiling_note
