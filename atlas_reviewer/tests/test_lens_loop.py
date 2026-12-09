@@ -5647,3 +5647,98 @@ def test_the_sweep_evidence_reads_a_background_sweep_not_its_own_runner():
     text = _sweep_evidence(bridge, job(), FakeClock(), share, 10.0)
     assert "calc.py:2 negate-condition: survived" in text
     assert runs == []
+
+
+# ------------------------------------------- where a diff chain stopped (DRESUME)
+
+
+def _small_pages():
+    from atlas_reviewer.bridge import DEFAULT_LIMITS, ToolLimits
+
+    return {**DEFAULT_LIMITS, "diff_file": ToolLimits(80, 10)}
+
+
+def _follow_pages(start):
+    """A scripted model that opens with `start`, then follows every page a
+    truncated result names, then finalizes."""
+    import re
+
+    def page(request):
+        results = getattr(request.messages[-1], "results", ())
+        pending = []
+        for result in results:
+            match = re.search(r'"path": "([^"]+)".*next page at offset (\d+)', result)
+            if match:
+                pending.append((match.group(1), int(match.group(2))))
+        if pending:
+            return tools(*(("diff_file", {"path": p, "offset": o}) for p, o in pending))
+        if len(request.messages) == 1:
+            return start
+        return final()
+
+    return page
+
+
+def test_a_part_read_file_records_where_its_chain_stopped(tmp_path):
+    """One page of a cut diff leaves the file unread, and the outcome names
+    the offset its next page starts at; the unread nudge carries it."""
+    outcome, model, _ = attempt(
+        tmp_path, [READ_ALL, final(), final()], tool_limits=_small_pages()
+    )
+    at = dict(outcome.resume)
+    assert "calc.py" in outcome.unread
+    assert at["calc.py"] > 0
+    assert set(at) <= set(outcome.unread)
+    nudge = model.requests[2].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert f"offset {at['calc.py']}: calc.py" in nudge.text
+    assert "from that offset" in nudge.text
+
+
+def test_a_file_not_started_is_nudged_from_offset_zero(tmp_path):
+    outcome, model, _ = attempt(tmp_path, [READ_DIFF, final(), final()])
+    assert outcome.resume == ()
+    nudge = model.requests[2].messages[-1]
+    assert "offset 0: config/keys.py" in nudge.text
+
+
+def test_a_job_that_resumes_reads_on_and_the_file_counts_as_read(tmp_path):
+    """A continuation handed the recorded offsets starts each chain there:
+    reading on to the end reads the file, with no page read twice."""
+    first, _, _ = attempt(
+        tmp_path / "a", [READ_ALL, final(), final()], tool_limits=_small_pages()
+    )
+    assert first.resume
+    at = dict(first.resume)
+    start = tools(
+        *(
+            ("diff_file", {"path": path, "offset": at.get(path, 0)})
+            for path in first.unread
+        )
+    )
+    outcome, _, _ = attempt(
+        tmp_path / "b",
+        [_follow_pages(start)] * 14,
+        tool_limits=_small_pages(),
+        the_job=replace(job(), changed=frozenset(first.unread), resume=first.resume),
+    )
+    assert outcome.unread == ()
+    assert outcome.resume == ()
+    assert outcome.state is LensState.CLEAN
+    reread = [
+        t for t in outcome.tools if t.tool == "diff_file" and '"offset": 0' in t.args
+    ]
+    assert [t for t in reread if '"calc.py"' in t.args] == []
+
+
+def test_a_resumed_chain_is_not_moved_by_reading_the_first_page_again():
+    """The seeded chain needs its recorded offset: the file's first page
+    again is not a page of it, and the offset to resume from stands."""
+    first = BridgeResult(
+        "diff_file", '{"offset": 0, "path": "calc.py"}', Status.OK, RepoText(""),
+        None, 80, 500, 10, True, 0.0, next_offset=80,
+    )  # fmt: skip
+    pages = _DiffPages(need={"calc.py": 160})
+    pages.note(first, CHANGED)
+    assert pages.resume(CHANGED) == (("calc.py", 160),)
+    assert "calc.py" in pages.unread(CHANGED)

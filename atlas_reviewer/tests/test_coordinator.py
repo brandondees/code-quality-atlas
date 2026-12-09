@@ -7929,3 +7929,137 @@ def test_a_sweep_thread_that_never_starts_releases_the_waiters(
         "The controller swept the diff's changed conditions"
         not in model.requests[0].messages[0].text
     )
+
+
+# ------------------------------------- a continuation reads on (DRESUME)
+
+
+def _paging(first):
+    """A scripted reply: `first` on a conversation's opening turn, then
+    every next page a truncated result names, then a final reply."""
+    import re
+
+    def page(request):
+        results = getattr(request.messages[-1], "results", ())
+        pending = []
+        for result in results:
+            match = re.search(r'"path": "([^"]+)".*next page at offset (\d+)', result)
+            if match:
+                pending.append((match.group(1), int(match.group(2))))
+        if pending:
+            return tools(*(("diff_file", {"path": p, "offset": o}) for p, o in pending))
+        return first(request)
+
+    return page
+
+
+def _small_diff_pages(monkeypatch):
+    from atlas_reviewer import bridge, coordinator
+
+    small = {**bridge.DEFAULT_LIMITS, "diff_file": bridge.ToolLimits(80, 10)}
+    real = coordinator.run_bridge
+
+    def paged(*args, **kwargs):
+        return real(*args, **{**kwargs, "limits": small})
+
+    monkeypatch.setattr(coordinator, "run_bridge", paged)
+
+
+def _listed_offset(request, path):
+    import re
+
+    match = re.search(
+        rf"{re.escape(path)} \(\+\d+ -\d+\) -- read on from offset (\d+)",
+        request.messages[0].text,
+    )
+    return int(match.group(1)) if match else None
+
+
+def test_a_continuation_is_handed_where_the_lens_stopped_and_reads_on(
+    tmp_path, monkeypatch
+):
+    """The first entry reads one page of each file and stops. Its
+    continuation's first turn names the offset to read on from, the model
+    reads on from there, and the lens has then read the whole diff without
+    taking calc.py's first page twice."""
+    _small_diff_pages(monkeypatch)
+    opening = tools(
+        ("diff_file", {"path": "calc.py"}), ("diff_file", {"path": "config/keys.py"})
+    )
+    seen = []
+
+    def resume(request):
+        if len(request.messages) > 1:
+            return final()
+        text = request.messages[0].text
+        offset = _listed_offset(request, "calc.py")
+        seen.append((offset, text))
+        return tools(
+            *(
+                (
+                    "diff_file",
+                    {"path": path, "offset": _listed_offset(request, path) or 0},
+                )
+                for path in ("calc.py", "config/keys.py")
+                if f"] {path} (" in text
+            )
+        )
+
+    model = ScriptedLensModel([opening, final(), final()] + [_paging(resume)] * 14)
+    result, _ = _lenses(tmp_path, [LENS], model)
+    first, second = result.lenses
+    stopped = dict(first.outcome.resume)["calc.py"]
+    assert stopped > 0
+    ((offset, text),) = seen
+    assert offset == stopped
+    assert text.startswith("Review target")
+    assert "An earlier run of this lens read some of these files" in text
+    assert second.outcome.unread == ()
+    assert result.coverage_complete
+    again = [
+        t
+        for t in second.outcome.tools
+        if t.tool == "diff_file" and '"calc.py"' in t.args and '"offset": 0' in t.args
+    ]
+    assert again == []
+
+
+def test_a_round_that_moves_a_chain_without_finishing_the_file_is_progress(
+    tmp_path, monkeypatch
+):
+    """Each continuation here reads exactly one more page of calc.py. No
+    file is finished, but the chain moved, so the next round runs and
+    starts further on -- under its own ledger entry, not the last one's."""
+    _small_diff_pages(monkeypatch)
+    offsets = []
+
+    def one_page(request):
+        if len(request.messages) > 1:
+            return final()
+        offset = _listed_offset(request, "calc.py") or 0
+        offsets.append(offset)
+        return tools(("diff_file", {"path": "calc.py", "offset": offset}))
+
+    monkeypatch.setattr("atlas_reviewer.coordinator.MAX_CONTINUATIONS", 2)
+    model = ScriptedLensModel([one_page, final(), final()] * 3)
+    result, _ = _lenses(tmp_path, [LENS], model)
+    assert len(result.lenses) == 3
+    assert offsets[0] == 0
+    assert 0 < offsets[1] < offsets[2]
+
+
+def test_a_first_pass_listing_names_no_offset():
+    from atlas_reviewer.coordinator import _scope_digest, files_turn
+
+    nonce = "f00dfeedf00dfeed"
+    scope = frozenset({"calc.py"})
+    plain = files_turn(DIFF, scope, None, nonce)
+    assert files_turn(DIFF, scope, None, nonce, ()) == plain
+    assert files_turn(DIFF, scope, None, nonce, (("calc.py", 0),)) == plain
+    assert files_turn(DIFF, scope, None, nonce, (("other.py", 80),)) == plain
+    assert "read on from offset" not in plain
+    resumed = files_turn(DIFF, scope, None, nonce, (("calc.py", 80),))
+    assert resumed.startswith("An earlier run of this lens read some of these files")
+    assert ") -- read on from offset 80\n" in resumed
+    assert _scope_digest(scope, ()) == _scope_digest(scope)
+    assert _scope_digest(scope, (("calc.py", 80),)) != _scope_digest(scope)
