@@ -90,14 +90,13 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
         # (about 384 bytes of pax metadata a member), so a raised member
         # count scales it with the count: a fixed total would refuse at
         # the metadata cap long before the member cap a deployment
-        # configured could ever bind.
-        limits = replace(
-            limits,
-            max_members=members,
-            max_metadata_total_bytes=max(
-                DEFAULT_UNPACK.max_metadata_total_bytes, members * 384
-            ),
-        )
+        # configured could ever bind. Only a count above the default
+        # scales it: a count at or below the default keeps the default
+        # total, so setting the variable to its default changes nothing.
+        total = DEFAULT_UNPACK.max_metadata_total_bytes
+        if members > DEFAULT_UNPACK.max_members:
+            total = max(total, members * 384)
+        limits = replace(limits, max_members=members, max_metadata_total_bytes=total)
     return limits
 
 

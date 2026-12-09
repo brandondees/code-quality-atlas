@@ -138,6 +138,16 @@ def test_a_raised_member_count_scales_the_metadata_total():
     assert unset.max_metadata_total_bytes == DEFAULT_UNPACK.max_metadata_total_bytes
 
 
+def test_the_member_variable_at_its_default_is_the_default_limits():
+    """Setting `ATLAS_MAX_MEMBERS` to exactly the default member count
+    is the unset limits, metadata total included: only a count above
+    the default scales the total. Fails on revert, where any set value
+    took `members * 384` when that was the larger -- 76,800,000 bytes
+    at the default count, against the default 64 MiB."""
+    limits = source_limits({MEMBERS_ENV: str(DEFAULT_UNPACK.max_members)})
+    assert limits == DEFAULT_UNPACK
+
+
 def test_a_bad_unpack_variable_is_refused_naming_the_variable():
     for name, raw in (
         (UNPACKED_BYTES_ENV, "big"),

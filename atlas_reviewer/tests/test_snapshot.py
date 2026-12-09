@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import cli, snapshot
 from atlas_reviewer.conversation import guidelines_block
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_fixture import FixtureGitHub
@@ -34,8 +34,11 @@ from atlas_reviewer.snapshot import (
     GhApiReader,
     SnapshotFetchError,
     SnapshotSpec,
+    SnapshotTimeoutError,
+    _default_branch_file,
     _logs,
     _reconstructed_body,
+    fetch_snapshot,
     git_bundle,
     git_cutoff,
     resolve_commits,
@@ -835,6 +838,98 @@ def test_the_reader_parses_the_trailing_status_not_the_first_mention():
     with pytest.raises(SnapshotFetchError) as raised:
         _raise_fetch_error("p", b"gh api p: no status named here")
     assert raised.value.status is None
+
+
+def test_the_gh_reader_bounds_its_subprocess_and_names_a_timeout(monkeypatch):
+    """The shipped reader's `gh api` call carries `GH_API_TIMEOUT_S`, and
+    a call that runs past it is the named `SnapshotTimeoutError` with no
+    status -- so no caller reads the hang as a 404. Fails on revert:
+    without the `timeout=` the recorded bound is missing, and without
+    the conversion the raw `TimeoutExpired` escapes."""
+    seen: list[dict[str, object]] = []
+
+    def hung(argv, **kwargs):
+        seen.append(kwargs)
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0))
+
+    monkeypatch.setattr(snapshot.subprocess, "run", hung)
+    with pytest.raises(SnapshotTimeoutError, match="gh api repos/o/r") as raised:
+        GhApiReader().get("repos/o/r")
+    assert raised.value.status is None
+    assert [kwargs.get("timeout") for kwargs in seen] == [snapshot.GH_API_TIMEOUT_S]
+
+
+class _TimingOut(_FakeRouteReader):
+    """A reader whose reads of the paths containing `needle` hang."""
+
+    def __init__(self, routes: dict[str, object], needle: str):
+        super().__init__(routes)
+        self.needle = needle
+
+    def raw(self, path: str, *, accept: str | None = None) -> bytes:
+        if self.needle in path:
+            raise SnapshotTimeoutError(f"gh api {path}: no answer")
+        return super().raw(path, accept=accept)
+
+
+def test_a_timed_out_job_log_read_fails_the_build_instead_of_thinning_it():
+    """A job log that fails to read is tolerated (an expired log is
+    simply absent), but one that timed out is not: the hang says nothing
+    about the log, so it is raised. Fails on revert, where the log loop
+    swallowed the timeout like any other failed read and returned the
+    fixture without that log."""
+    head = "h" * 40
+    spec = SnapshotSpec("o/r", 1, head, "b" * 40, "br", "c")
+    jobs = {5: [{"id": 1, "head_sha": head, "conclusion": "failure"}]}
+    with pytest.raises(SnapshotTimeoutError):
+        _logs(spec, _TimingOut({}, "/logs"), jobs, head, 2, 1_000)
+    # The tolerated case next to it: a plain failed read is an absent log.
+    assert _logs(spec, _FakeRouteReader({}), jobs, head, 2, 1_000) == {}
+
+
+def test_a_timed_out_setup_file_read_fails_the_build_instead_of_thinning_it():
+    """A declared setup file the default branch cannot serve is left out
+    of the fixture, but a read of one that timed out is raised. Fails on
+    revert, where the setup-file loop swallowed the timeout and the
+    fixture was built without the file."""
+    head, base = "h" * 40, "b" * 40
+    spec = SnapshotSpec("o/r", 9, head, base, "br", "c")
+    routes = _guidance_routes("o/r", base, head)
+    routes["repos/o/r/contents/REVIEW.md?ref=main"] = (
+        b"review_setup_files: requirements-dev.txt\n"
+    )
+    routes["repos/o/r/contents/AGENTS.md?ref=main"] = b"guidance"
+    with pytest.raises(SnapshotTimeoutError):
+        fetch_snapshot(spec, _TimingOut(routes, "requirements-dev.txt"))
+
+    # The tolerated case next to it: the default branch has no such
+    # file, and the fixture simply lacks it.
+    class _Unserved(_FakeRouteReader):
+        def raw(self, path: str, *, accept: str | None = None) -> bytes:
+            if "requirements-dev.txt" in path:
+                raise SnapshotFetchError(f"gh api {path}: Not Found (HTTP 404)", 404)
+            return super().raw(path, accept=accept)
+
+    assert fetch_snapshot(spec, _Unserved(routes)).setup_files == {}
+
+
+def test_a_directory_named_like_a_guidance_file_is_refused():
+    """The contents API answers a directory with a JSON array, the raw
+    accept ignored: a `REVIEW.md` or `AGENTS.md` body that parses as a
+    JSON list is refused with the name and the branch, and a markdown
+    file that merely opens with a `[` (a badge link) is returned as is.
+    Fails on revert, where the listing's bytes were returned as the
+    file's and written into the fixture."""
+    listing = json.dumps([{"name": "notes.md", "type": "file"}]).encode()
+    badge = b"[![build](https://example.invalid/b.svg)](https://example.invalid)\n"
+    path = "repos/o/r/contents/AGENTS.md?ref=main"
+    reader = _FakeRouteReader({path: listing})
+    with pytest.raises(
+        SnapshotFetchError, match="AGENTS.md on main is a directory, not a file"
+    ):
+        _default_branch_file(reader, "o/r", "main", "AGENTS.md")
+    reader = _FakeRouteReader({path: badge})
+    assert _default_branch_file(reader, "o/r", "main", "AGENTS.md") == badge
 
 
 # --- the stage-0 runs: the real driver over the committed anchors ---

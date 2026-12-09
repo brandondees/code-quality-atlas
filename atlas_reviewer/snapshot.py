@@ -49,6 +49,10 @@ DEFAULT_MAX_LOGS = 20
 DEFAULT_LOG_BYTES = 5 * 1024 * 1024
 _PAGE = 100
 _RAW_ACCEPT = "application/vnd.github.raw"
+# The bound on one `gh api` subprocess. Whole source tarballs and job
+# logs come through the same call, so it is not tight: it exists so a
+# hung `gh` fails the build instead of holding it open.
+GH_API_TIMEOUT_S = 300.0
 
 
 class SnapshotFetchError(RuntimeError):
@@ -63,6 +67,14 @@ class SnapshotFetchError(RuntimeError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+class SnapshotTimeoutError(SnapshotFetchError):
+    """One `gh api` call ran past `GH_API_TIMEOUT_S`. It carries no
+    status, so it is never read as a 404, and the two reads that
+    tolerate a `SnapshotFetchError` (a declared setup file, a job log)
+    re-raise it: a hang says nothing about whether the file or the log
+    exists, so it fails the build instead of thinning the fixture."""
 
 
 @dataclass(frozen=True)
@@ -452,6 +464,8 @@ def fetch_snapshot(spec: SnapshotSpec, reader: SnapshotReader) -> FetchedSnapsho
                 f"repos/{spec.repo}/contents/{name}?ref={default_branch}",
                 accept=_RAW_ACCEPT,
             )
+        except SnapshotTimeoutError:
+            raise
         except SnapshotFetchError:
             # A declared file the default branch cannot serve is the gap
             # the review itself names at replay time; the fixture simply
@@ -481,9 +495,10 @@ def _default_branch_file(
     every other failure (auth, 5xx, a malformed response) stays the
     abort it is. The absent file carries through as None -- no
     empty-bytes sentinel a reader could mistake for a real empty file --
-    and the manifest records it."""
+    and the manifest records it. A directory of that name is refused:
+    the build aborts instead of recording the listing as the file."""
     try:
-        return reader.raw(
+        raw = reader.raw(
             f"repos/{repo}/contents/{name}?ref={default_branch}",
             accept=_RAW_ACCEPT,
         )
@@ -491,6 +506,21 @@ def _default_branch_file(
         if exc.status == 404:
             return None
         raise
+    if raw.lstrip()[:1] == b"[":
+        # The same check the live read makes (`conversation.py`): the
+        # contents API answers a directory with a JSON array of entries,
+        # the raw accept ignored there, so a body that parses as one is
+        # a directory listing. A markdown file that merely opens with a
+        # `[` (a badge link) fails the parse and is returned.
+        try:
+            listing = json.loads(raw)
+        except ValueError:
+            listing = None
+        if isinstance(listing, list):
+            raise SnapshotFetchError(
+                f"{name} on {default_branch} is a directory, not a file"
+            )
+    return raw
 
 
 def collect_ci(
@@ -583,6 +613,8 @@ def _logs(
     for job_id in wanted:
         try:
             raw = reader.raw(f"repos/{spec.repo}/actions/jobs/{job_id}/logs")
+        except SnapshotTimeoutError:
+            raise
         except SnapshotFetchError:
             continue
         logs[job_id] = raw[:log_bytes]
@@ -721,7 +753,14 @@ class GhApiReader:
     `SnapshotFetchError` for the caller to name or tolerate."""
 
     def _run(self, argv: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run(argv, capture_output=True, check=False)
+        try:
+            return subprocess.run(
+                argv, capture_output=True, check=False, timeout=GH_API_TIMEOUT_S
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SnapshotTimeoutError(
+                f"{' '.join(argv)}: no answer within {GH_API_TIMEOUT_S:g} seconds"
+            ) from exc
 
     def get(self, path: str) -> Json:
         result = self._run(["gh", "api", path])

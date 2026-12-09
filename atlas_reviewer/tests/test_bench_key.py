@@ -126,6 +126,19 @@ def test_parse_row_fills_the_span_from_a_supplied_to_line():
     assert (row.line_start, row.line_end) == (4, 4)
 
 
+@pytest.mark.parametrize(
+    ("from_line", "to_line", "field"),
+    [(None, 0, "to_line"), (0, None, "from_line")],
+)
+def test_parse_row_names_the_endpoint_that_was_malformed(from_line, to_line, field):
+    """A lone malformed endpoint is refused under its own field name.
+    Fails on revert for the to_line case, where the missing from_line
+    was filled from to_line before the check and the refusal named
+    from_line."""
+    with pytest.raises(EvalFormatError, match=f"{field} must be a positive integer"):
+        aacr.parse_row(_row(from_line=from_line, to_line=to_line), "v1.json", 0)
+
+
 def test_parse_row_refuses_a_file_that_does_not_name_a_version(tmp_path: Path):
     with pytest.raises(EvalFormatError, match="does not name a dataset version"):
         aacr.parse_row(_row(), "dataset.json", 0)

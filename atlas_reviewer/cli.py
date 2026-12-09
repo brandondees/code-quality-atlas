@@ -1347,9 +1347,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         if not isinstance(ref, str) or not ref:
             raise UsageError("the pull request has no base ref")
         # The source archive's limits, read once here and threaded through
-        # every check of the run (the repo-config read now; the runners,
-        # the quote checker and the staging as the slices land), the same
-        # parse the other commands do.
+        # every check of the run (the source fetch, the repo-config read,
+        # and the runners, the quote checker and the staging through
+        # `review_lenses`' `unpack`), the same parse the other commands do.
         _source_limits = _configured_source_limits(env)
         trees = fetch_sources(
             github, event.repo, ref, event.head_sha, unpack=_source_limits

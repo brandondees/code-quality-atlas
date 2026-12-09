@@ -1223,8 +1223,10 @@ def test_the_probe_judge_preflight_takes_the_key_ceiling():
     review's provider does -- --key-ceiling-usd over the env, and no
     ceiling at all when neither is set (D1106): a key at the ceiling
     preflights, a key over a set ceiling does not, and an over-$5 key
-    with no ceiling set does. Fails on revert, where the providers kept
-    the $5.00 default: the unset run's key is refused there."""
+    with no ceiling set does. Fails on revert, where the providers
+    ignored the setting and kept the $5.00 default: the first call,
+    whose $20 key sits at the env's $20 ceiling, is refused at
+    preflight."""
     from atlas_reviewer.openrouter import OpenRouterProvider
     from atlas_reviewer.tests.test_openrouter import OpenRouterFake, key_status, reply
 
@@ -1258,6 +1260,15 @@ def test_the_probe_judge_preflight_takes_the_key_ceiling():
         factory_with_limit(20),
     )
     assert by_flag.key_ceiling == Decimal(20)
+    # Both set, the flag wins: an env-first resolver would take the
+    # env's $20 and refuse the $30 key at preflight.
+    flag_over_env = cli._bench_provider(
+        cli._Run(dict(ceiling_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
+        "fixture/judge-model",
+        argparse.Namespace(key_ceiling_usd="30"),
+        factory_with_limit(30),
+    )
+    assert flag_over_env.key_ceiling == Decimal(30)
     # Unset, there is no ceiling: the key's own limit is not checked.
     unset = cli._bench_provider(
         cli._Run(dict(plain_env), io.StringIO(), io.StringIO(), cli._Credentials({})),
