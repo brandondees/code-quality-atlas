@@ -512,7 +512,7 @@ def test_zero_findings_are_a_gap_unless_the_round_says_there_are_none():
     )
 
 
-def test_a_title_clears_the_gap_only_when_a_part_of_it_opens_with_a_none_phrase():
+def test_a_title_clears_the_gap_only_when_a_part_of_it_is_a_none_phrase():
     """A none phrase inside a title part is not the title's own statement.
 
     ``findings_expected`` that searched the whole title for the phrase
@@ -521,6 +521,8 @@ def test_a_title_clears_the_gap_only_when_a_part_of_it_opens_with_a_none_phrase(
     gap. A title split that did not break at a dash, semicolon or colon
     would return True for the titles in the first loop that open with
     a verdict.
+    A part read by its opening words alone would return False for
+    ``notes: no findings rule discussion``.
     """
     from atlas_reviewer.eval_harness import reference_row
 
@@ -532,6 +534,8 @@ def test_a_title_clears_the_gap_only_when_a_part_of_it_opens_with_a_none_phrase(
         "APPROVE - zero findings",
         "APPROVE: 0 findings",
         "APPROVE (own-PR, posted as comment); without findings",
+        "APPROVE — No new findings at or above Minor.",
+        "3 findings — no findings at or above Major",
     ):
         assert findings_expected(title, "unrelated body") is False, title
     for title in (
@@ -542,6 +546,11 @@ def test_a_title_clears_the_gap_only_when_a_part_of_it_opens_with_a_none_phrase(
         "follow-up to the zero findings round",
         "re-review of a branch merged without findings",
         "at-or-above - style no-findings check",
+        "notes: no findings rule discussion",
+        "APPROVE — no findings in the tests, two in the service",
+        "APPROVE, no findings",
+        "APPROVE (no findings)",
+        "REQUEST_CHANGES-no findings",
     ):
         assert findings_expected(title, "unrelated body") is True, title
     incidental = reference_row(

@@ -4628,7 +4628,7 @@ def sweep_baseline_script(
             ),
             "fi",
             (
-                f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} "
+                f"rm -rf {quote(f'{staged.root}/{SCRATCH_DIR}{slot}')} "
                 f"{quote(f'{staged.root}/index-stage{slot}')} base_out base_err"
             ),
         )
@@ -4694,7 +4694,7 @@ def sweep_spec_script(
             "  fi",
             "fi",
             (
-                f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} "
+                f"rm -rf {quote(f'{staged.root}/{SCRATCH_DIR}{slot}')} "
                 f"{quote(f'{staged.root}/index-stage{slot}')} mut_out mut_err"
             ),
         )

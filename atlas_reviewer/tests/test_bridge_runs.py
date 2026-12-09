@@ -3490,8 +3490,13 @@ def test_a_slotted_sweep_chunk_script_removes_its_own_scratch_and_index(tmp_path
     scratch root and its index file, so a caller that never reuses a
     slot is not left one index file per finished script. Without the
     index in the closing `rm -rf`, `index-stage-e7` appears only in the
-    staging steps and the closing line's assert fails."""
-    root = str(tmp_path / "root")
+    staging steps and the closing line's assert fails. The root here
+    needs shell quoting: a closing line that quoted the already-quoted
+    root a second time would name a different path and leave the
+    scratch root behind."""
+    import shlex
+
+    root = str(tmp_path / "my root")
     staged = Staged(
         root,
         "/usr/bin/git",
@@ -3506,7 +3511,7 @@ def test_a_slotted_sweep_chunk_script_removes_its_own_scratch_and_index(tmp_path
         sweep_baseline_script(staged, group, limits, "-e7"),
         sweep_spec_script(staged, group, spec, limits, "-e7"),
     ):
-        closing = script.splitlines()[-1].split()
+        closing = shlex.split(script.splitlines()[-1])
         assert closing[:2] == ["rm", "-rf"]
         assert f"{root}/scratch-e7" in closing
         assert f"{root}/index-stage-e7" in closing

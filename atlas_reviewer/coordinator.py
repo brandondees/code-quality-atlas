@@ -2312,11 +2312,13 @@ def _each_settled(futures: Sequence[Future[_LensRun]]) -> Iterator[_LensRun]:
 
     Every future is collected before an exception is raised: raising at
     the first one left the lenses that settled after it with no progress
-    record, and dropped any later exception unseen. The first exception
-    in completion order is still the one raised, once every future has
-    completed, with the type names of the later ones as a note on it. A
-    BaseException that is not an Exception is not held back: it is
-    raised when its future completes, as before."""
+    record, and dropped any later exception unseen. The exception
+    raised is still the first one ``as_completed`` yields (completion
+    order for the futures still running when collection starts), once
+    every future has completed, with the type names of the later ones
+    as a note on it. A BaseException that is not an Exception is not
+    held back: it is raised when its future completes, and it carries
+    the type names of any exceptions held before it as a note."""
     raised: list[Exception] = []
     for future in as_completed(futures):
         exc = future.exception()
@@ -2325,6 +2327,9 @@ def _each_settled(futures: Sequence[Future[_LensRun]]) -> Iterator[_LensRun]:
         elif isinstance(exc, Exception):
             raised.append(exc)
         else:
+            if raised:
+                kinds = ", ".join(type(held).__name__ for held in raised)
+                exc.add_note(f"{len(raised)} lens future(s) raised before it: {kinds}")
             raise exc
     if raised:
         first, later = raised[0], raised[1:]

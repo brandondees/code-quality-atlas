@@ -202,8 +202,9 @@ Unmatched candidate findings are `extras`.
 
 Added 2026-12-09 (issue #671). A round with zero parsed findings is a
 parse gap unless it says there are none
-(`eval_harness.findings_expected`): a part of its title opens with a
-none phrase such as `no findings` or `no new findings` (the parts are
+(`eval_harness.findings_expected`): a part of its title is a
+none phrase such as `no findings` or `no new findings`, with at most an
+`at or above ...` floor after it (the parts are
 the text between dashes, spaced hyphens, semicolons and colons, so a
 title that only contains the phrase inside a part does not count), or a
 sentence in the first paragraph after the heading opens with
