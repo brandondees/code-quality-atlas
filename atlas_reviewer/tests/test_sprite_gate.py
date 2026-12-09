@@ -16,12 +16,18 @@ from atlas_reviewer import sprite_gate
 from atlas_reviewer.attestation import LensState
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.coordinator import (
+    HALTED_REASON,
     SPRITE_QUEUE_REASON,
     SPRITE_QUEUE_REPROVISION_REASON,
 )
 from atlas_reviewer.domain import CleanupStatus
 from atlas_reviewer.fakes import ScriptedLensModel
-from atlas_reviewer.ports import BoundaryError, RateLimitedError, RefusedError
+from atlas_reviewer.ports import (
+    BoundaryError,
+    ByokRefusedError,
+    RateLimitedError,
+    RefusedError,
+)
 from atlas_reviewer.runner import RETRY_AFTER_CAP_S, lens_runner_name
 from atlas_reviewer.sprite_gate import (
     CONCURRENT_LIMIT_CODE,
@@ -318,6 +324,32 @@ def test_a_queue_that_runs_out_on_the_reprovision_says_the_reprovision(
     assert CleanupStatus.DESTROY_UNVERIFIED.value not in destroy_outcomes, (
         destroy_outcomes
     )  # fmt: skip
+
+
+def test_a_halt_that_lands_during_the_slot_wait_never_provisions(tmp_path, monkeypatch):
+    """A halt that lands while a lens queues for its slot is observed at
+    the grant: the granted lens is NOT RUN with the halt's reason and
+    provisions no Sprite -- the review that stopped does not spend the
+    org's capacity on a run it will never use. Kills the grant-time gap:
+    with the halt check left at the worker's start only, the queued lens
+    provisions and creates the moment its slot frees."""
+    monkeypatch.setenv(sprite_gate.RUNNING_LIMIT_ENV, "1")
+    monkeypatch.setenv(sprite_gate.HEADROOM_ENV, "0")
+    refusal = ByokRefusedError("refusing the review: byok")
+    sprites = OrgSprites()
+    models = [ScriptedLensModel([refusal]), ScriptedLensModel([refusal])]
+    result, _ = _lenses(
+        tmp_path, [LENS, OTHER], models[0], models=models, pool=2,
+        library=StubLibrary({LENS: BODY, OTHER: OTHER_BODY}), sprites=sprites,
+    )  # fmt: skip
+    created = [call for call in sprites.calls if call[0] == "create"]
+    # One lens reached its provisioning before the halt; the queued one
+    # was granted its slot after the stop and never provisioned.
+    assert len(created) == 1, created
+    not_run = [lens for lens in result.lenses if lens.state is LensState.NOT_RUN]
+    failed = [lens for lens in result.lenses if lens.state is LensState.FAILED]
+    assert len(not_run) == 1 and len(failed) == 1
+    assert not_run[0].reason == HALTED_REASON
 
 
 # ------------------------------------------------------- the 429 wait path
@@ -1023,6 +1055,13 @@ def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monke
         diff=SWEEP_DIFF, the_trees=trees, library=StubLibrary({LENS: BODY}),
         sprites=SweepBusy(), clock=clock, telemetry=telemetry,
     )  # fmt: skip
+    # The sweep runs in a daemon thread that races the review's own
+    # return -- and this review returns early, the lens queued out with
+    # no model call -- so the sweep's effects are waited for before they
+    # are read, the way the coordinator's own sweep tests poll for them.
+    for thread in threading.enumerate():
+        if thread.name == "atlas-mutant-sweep":
+            thread.join(30)
     sweep_waits = [
         event for event in telemetry.events
         if event.phase == "create"

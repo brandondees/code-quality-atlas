@@ -1588,29 +1588,19 @@ def _review_lenses(
             return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
         if clock.monotonic() >= deadline:
             return _not_run(trace, lens, index, assigned, LATE_REASON, spend)
-        slot = None
-        if org_gate is not None:
-            slot = org_gate.acquire_slot(lens)
-            if slot is None:
-                # The queue ran past the reserve: no slot, no attempt.
-                # Running on would put this lens's Sprite outside the cap
-                # the queue exists to keep, inside the wall the reserve
-                # protects -- the exhaustion is already in the telemetry,
-                # and the queue's own reason is what the draft renders.
-                return _not_run(
-                    trace, lens, index, assigned, SPRITE_QUEUE_REASON, spend,
-                    telemetry=telemetry,
-                )  # fmt: skip
+        slot = org_gate.acquire_slot(lens) if org_gate is not None else None
+        if org_gate is not None and slot is None:
+            return _queued_out_lens_run(trace, lens, index, assigned, spend, telemetry)
         try:
-            try:
-                return _run_lens(lens, assigned, index, resume)
-            except CreateRefusedError as exc:
-                return _refused_lens_run(
-                    trace, lens, index, assigned, exc, spend, telemetry
-                )
-            except BaseException:
-                spend.halt()
-                raise
+            return _granted_lens_run(
+                trace,
+                lens,
+                index,
+                assigned,
+                spend,
+                telemetry,
+                lambda: _run_lens(lens, assigned, index, resume),
+            )
         finally:
             if slot is not None:
                 slot.release()
@@ -2037,6 +2027,50 @@ def _queue_reason(exc: CreateRefusedError) -> str:
     if isinstance(exc, SpriteReprovisionQueueExhausted):
         return SPRITE_QUEUE_REPROVISION_REASON
     return SPRITE_QUEUE_REASON
+
+
+def _queued_out_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    spend: Spend,
+    telemetry: Telemetry | None,
+) -> _LensRun:
+    """The queue ran past the reserve: no slot, no attempt. Running on
+    would put this lens's Sprite outside the cap the queue exists to
+    keep, inside the wall the reserve protects -- the exhaustion is
+    already in the telemetry, and the queue's own reason is what the
+    draft renders."""
+    return _not_run(
+        trace, lens, index, assigned, SPRITE_QUEUE_REASON, spend,
+        telemetry=telemetry,
+    )  # fmt: skip
+
+
+def _granted_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    spend: Spend,
+    telemetry: Telemetry | None,
+    run: Callable[[], _LensRun],
+) -> _LensRun:
+    """One granted lens's attempt. A halt that landed while the lens
+    queued for its org slot is observed here, at the grant -- the review
+    that stopped provisions no Sprite -- and a create refusal is that
+    lens's NOT RUN, mapped by `_refused_lens_run`; any other failure
+    halts the spend and propagates."""
+    if spend.halted:
+        return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
+    try:
+        return run()
+    except CreateRefusedError as exc:
+        return _refused_lens_run(trace, lens, index, assigned, exc, spend, telemetry)
+    except BaseException:
+        spend.halt()
+        raise
 
 
 def _refused_lens_run(
