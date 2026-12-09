@@ -261,6 +261,17 @@ says so when it moved the value. The upper bound is the higher of the
 operator's longest wall (`ATLAS_REVIEW_WALL_MAX_S`) and the wall the
 review would have had without the line.
 
+The model a review runs on is chosen by tier, and a repo names a tier,
+never a model. The operator sets up to three: fast, standard and strong.
+A line starting `review_model_tier:` followed by one of those three
+names sets the tier this repo's reviews run on. A line starting
+`review_strong_paths:` followed by comma-separated path patterns names
+the sensitive paths: a change that touches a matching path runs on the
+strong tier whatever the first line says. Both are read from the same
+merge base, so a pull request cannot lower the tier of its own review.
+When the operator has set no model for the tier asked for, the review
+runs on the standard model and its draft says so.
+
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
 
 ## When the reviewer service runs (the service's admission settings)

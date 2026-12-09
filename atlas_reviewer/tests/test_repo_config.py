@@ -11,6 +11,7 @@ from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.picker import LensPreferences
 from atlas_reviewer.repo_config import (
     MAX_CHECKED_BYTES,
+    ModelTierRead,
     read_repo_config,
     review_md_ceiling,
     review_md_lens_preferences,
@@ -888,3 +889,59 @@ def test_the_wall_key_is_not_named_unsupported_and_an_over_bound_file_names_it()
     over = read_repo_config(_tarball({"REVIEW.md": big})).wall
     assert over.value is None
     assert "review_wall_seconds:" in over.note
+
+
+def test_the_reviewed_repos_review_md_names_its_model_tier_and_strong_paths():
+    """D1172: a tier name and a pattern list, each on its own line."""
+    read = read_repo_config(
+        _tarball(
+            {
+                "REVIEW.md": b"review_model_tier: Strong  # payments\n"
+                b"review_strong_paths: auth/*, *.tf\n"
+            }
+        )
+    )
+    assert read.model_tier == ModelTierRead("strong", ("auth/*", "*.tf"), "")
+    assert read.unsupported_notes == ()
+    assert read_repo_config(_tarball({})).model_tier == ModelTierRead()
+
+
+def test_an_unusable_tier_line_is_ignored_and_keeps_a_usable_path_list():
+    for raw in (
+        b"review_model_tier: opus\n",
+        b"review_model_tier:\n",
+        b"review_model_tier: vendor/large-1\n",
+        b"review_model_tier: fast\nreview_model_tier: strong\n",
+    ):
+        read = read_repo_config(
+            _tarball({"REVIEW.md": raw + b"review_strong_paths: auth/*\n"})
+        ).model_tier
+        assert read.tier is None, raw
+        assert read.strong_paths == ("auth/*",)
+        assert "review_model_tier:" in read.note
+        assert "standard model tier stands" in read.note
+        for echoed in ("opus", "vendor"):
+            assert echoed not in read.note
+
+
+def test_an_unusable_strong_paths_line_is_ignored_and_keeps_a_usable_tier():
+    for raw in (
+        b"review_strong_paths:\n",
+        b"review_strong_paths: [a-z]*\n",
+        b"review_strong_paths: auth/*\nreview_strong_paths: billing/*\n",
+    ):
+        read = read_repo_config(
+            _tarball({"REVIEW.md": b"review_model_tier: fast\n" + raw})
+        ).model_tier
+        assert read.tier == "fast", raw
+        assert read.strong_paths == ()
+        assert "review_strong_paths:" in read.note
+        assert "billing" not in read.note
+
+
+def test_an_over_bound_file_names_the_model_tier_keys():
+    big = b"review_model_tier: strong\n" + b"x" * (MAX_CHECKED_BYTES + 1)
+    over = read_repo_config(_tarball({"REVIEW.md": big})).model_tier
+    assert over.tier is None
+    assert "review_model_tier:" in over.note
+    assert "were not read" in over.note

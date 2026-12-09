@@ -86,6 +86,7 @@ from atlas_reviewer.installation_store import (
     retention_days,
 )
 from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.model_tier import tier_models, tiers_fit_sources
 from atlas_reviewer.openrouter import MODEL_ID
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -2989,9 +2990,17 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
         operator_review_wall_max(env)
+        # D1172: a mistyped tier model stops the service at boot too, and
+        # so does a tier model the chosen funding source could not pay
+        # for.
+        tiers = tier_models(env)
         sources = load_funding_sources(env)
         if sources is not None:
-            sources_cover(sources, configured_model(env, MODEL_ID))
+            standard = configured_model(env, MODEL_ID)
+            sources_cover(sources, standard)
+            tiers_fit_sources(
+                standard, tiers, tuple(source.allows for source in sources)
+            )
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
     return ServiceConfig(

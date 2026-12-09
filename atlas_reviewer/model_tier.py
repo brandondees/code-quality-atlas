@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: MIT
+"""Model tiers (D1172): three names for the model a review runs on.
+
+The operator names the models. `ATLAS_MODEL` is the **standard** tier, as
+it always was; `ATLAS_MODEL_FAST` and `ATLAS_MODEL_STRONG` name a cheaper
+and a stronger one. A tier the operator did not set has no model of its
+own, and a review that asks for it runs on the standard model and says
+so.
+
+The reviewed repo asks for a tier by name, never for a model id, in its
+merge-base `REVIEW.md` (`repo_config.ModelTierRead`):
+
+- `review_model_tier:` is the tier its reviews run on.
+- `review_strong_paths:` lists path patterns. A change that touches a
+  matching path runs on the strong tier whatever the first line says.
+
+Both are read from the merge-base tree, so a pull request cannot lower
+the tier of its own review. One model serves the whole review: the tier
+is chosen once, before the picker runs.
+
+The provider pin is not per tier. `ATLAS_PROVIDERS`, `--providers` and a
+funding source's providers apply to whichever model the tier names, and
+the service's boot check does not test that pin against a tier's model.
+A tier model those providers do not serve fails the review at the
+endpoint check, before any lens runs.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+
+FAST = "fast"
+STANDARD = "standard"
+STRONG = "strong"
+TIERS = (FAST, STANDARD, STRONG)
+
+ENV_MODEL_FAST = "ATLAS_MODEL_FAST"
+ENV_MODEL_STRONG = "ATLAS_MODEL_STRONG"
+TIER_ENV = {FAST: ENV_MODEL_FAST, STRONG: ENV_MODEL_STRONG}
+
+_MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
+
+
+def tier_models(env: Mapping[str, str]) -> dict[str, str]:
+    """The models the operator set for the fast and strong tiers, by tier
+    name. An unset or empty variable leaves its tier out. A set value
+    that is not an OpenRouter model id raises `ValueError` naming the
+    variable."""
+    models: dict[str, str] = {}
+    for tier, name in TIER_ENV.items():
+        raw = env.get(name, "").strip()
+        if not raw:
+            continue
+        if _MODEL_ID.fullmatch(raw) is None:
+            raise ValueError(f"{name} is not an OpenRouter model id")
+        models[tier] = raw
+    return models
+
+
+@dataclass(frozen=True)
+class TierChoice:
+    """The tier one review runs on. `model` is the model id to switch
+    the review to, or None when the configured model stands. `note` is
+    controller text for the draft: empty when nothing asked for a tier."""
+
+    tier: str
+    model: str | None
+    note: str
+
+
+def matching_paths(paths: Sequence[str], patterns: Sequence[str]) -> int:
+    """How many of `paths` match any of `patterns`: fnmatch globs,
+    case-insensitive, `*` crossing `/`, the same match the path-ranking
+    lines use."""
+    lowered = [pattern.lower() for pattern in patterns]
+    return sum(
+        1
+        for path in paths
+        if any(fnmatchcase(path.lower(), pattern) for pattern in lowered)
+    )
+
+
+def choose_tier(
+    repo_tier: str | None,
+    strong_paths: Sequence[str],
+    paths: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    model_flag: bool = False,
+    tenant: bool = False,
+) -> TierChoice:
+    """The tier for one review, and the model to switch to.
+
+    The repo's `review_model_tier:` is the starting tier, standard when
+    it set none. A changed path that matches `review_strong_paths:`
+    raises it to strong. Then the tier needs a model: the operator's for
+    that tier, or the standard model when the operator set none, with a
+    note that says the tier was asked for and not served. `model_flag`
+    (an explicit `--model`) and `tenant` (the installation's own
+    endpoint, which has one model) both leave the model alone and say
+    so. The note names tiers, counts and operator settings only, never a
+    path or a pattern."""
+    wanted = repo_tier or STANDARD
+    why = "the reviewed repo's merge-base REVIEW.md sets review_model_tier:"
+    sensitive = matching_paths(paths, strong_paths)
+    if sensitive:
+        wanted = STRONG
+        why = (
+            f"{sensitive} changed file(s) match the reviewed repo's "
+            "merge-base REVIEW.md review_strong_paths:"
+        )
+    elif repo_tier is None:
+        return TierChoice(STANDARD, None, "")
+    if wanted == STANDARD:
+        return TierChoice(STANDARD, None, "")
+    asked = f"the {wanted} model tier was asked for ({why})"
+    if tenant:
+        return TierChoice(
+            wanted,
+            None,
+            f"{asked}, but the installation's own endpoint has one model, "
+            "so the review ran on it",
+        )
+    if model_flag:
+        return TierChoice(
+            wanted,
+            None,
+            f"{asked}, but --model names the model, so the tier was not applied",
+        )
+    model = tier_models(env).get(wanted)
+    if model is None:
+        return TierChoice(
+            wanted,
+            None,
+            f"{asked}, but the operator has set no model for it "
+            f"({TIER_ENV[wanted]}), so the review ran on the standard model",
+        )
+    return TierChoice(
+        wanted, model, f"the review ran on the {wanted} model tier, {model} ({why})"
+    )
+
+
+def tiers_fit_sources(
+    standard: str,
+    models: Mapping[str, str],
+    allows: Sequence[Callable[[str], bool]],
+) -> None:
+    """Fail when a funding source that may serve the standard model may
+    not serve a tier's model. The service picks a review's funding
+    source before the review knows its diff, by the standard model, so
+    every source it can pick must also be able to pay for the tier the
+    review may switch to. `allows` holds the sources' `allows(model_id)`
+    methods."""
+    for tier, model in models.items():
+        for allow in allows:
+            if allow(standard) and not allow(model):
+                raise ValueError(
+                    f"{TIER_ENV[tier]} names a model that a funding source "
+                    "serving the standard model does not allow; every such "
+                    "source must allow each tier's model"
+                )
