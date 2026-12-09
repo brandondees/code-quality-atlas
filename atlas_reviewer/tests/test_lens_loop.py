@@ -5649,7 +5649,7 @@ def test_the_sweep_evidence_reads_a_background_sweep_not_its_own_runner():
     assert runs == []
 
 
-# ------------------------------------------- where a diff chain stopped (DRESUME)
+# ------------------------------------------- where a diff chain stopped (D1130)
 
 
 def _small_pages():

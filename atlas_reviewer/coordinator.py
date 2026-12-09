@@ -1800,7 +1800,7 @@ def _continuation_rounds(
     unread files its own continuation, for up to `MAX_CONTINUATIONS`
     rounds while a call and the review clock remain; a round that does
     not shrink the gap ends it earlier. A continuation is handed where the
-    lens's earlier entries stopped in each file (DRESUME), so it reads on
+    lens's earlier entries stopped in each file (D1130), so it reads on
     from there; a round that finishes no file but moves a file's chain
     forward has shrunk the gap."""
     for _ in range(MAX_CONTINUATIONS):
@@ -4084,7 +4084,7 @@ def _merge_note(seeded: str, note: str) -> str:
 def _scope_digest(scope: frozenset[str], resume: Sequence[tuple[str, int]] = ()) -> str:
     """The scope's short digest, the suffix that makes a lens ledger
     entry scope-specific (round-5 review of #748). A continuation that
-    reads on from recorded offsets (DRESUME) is a different entry from
+    reads on from recorded offsets (D1130) is a different entry from
     one over the same files from their start, so the offsets join the
     digest; with none, the digest is what it was."""
     text = "\n".join(sorted(scope))
@@ -4505,7 +4505,7 @@ def files_turn(
     `only` narrows the list to a continuation's files, so a continuation's
     half differs from the initial attempt's -- it stays outside the shared
     prefix, in the first message after the lens skill. `resume` is where
-    the lens's earlier entries stopped in a file's diff (DRESUME): such a
+    the lens's earlier entries stopped in a file's diff (D1130): such a
     file's line says its pages before that byte offset are read and names
     the offset to go on from."""
     at = {path: offset for path, offset in resume if offset > 0}
@@ -4544,7 +4544,7 @@ def _resume_note(offset: int) -> str:
     return f" -- read on from offset {offset}"
 
 
-# Controller text ahead of a continuation's listing (DRESUME), outside the
+# Controller text ahead of a continuation's listing (D1130), outside the
 # fence: the offsets in the listing are the controller's own numbers.
 _RESUME_LEAD = (
     "An earlier run of this lens read some of these files' diffs part-way "
@@ -5085,7 +5085,7 @@ def _pending_pairs(
 
 def _resume_by_lens(lenses: Sequence[LensResult]) -> dict[str, dict[str, int]]:
     """For each lens, where its entries' diff chains stopped in the files
-    they left unread (DRESUME): the furthest offset any of its entries
+    they left unread (D1130): the furthest offset any of its entries
     recorded for the path. A continuation's chain starts where the entry
     before it stopped, so the furthest offset is the end of one unbroken
     run of pages from the file's start."""

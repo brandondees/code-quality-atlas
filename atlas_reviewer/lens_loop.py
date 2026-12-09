@@ -1828,7 +1828,7 @@ class LensJob:
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
     # Where this lens's earlier entries stopped in each file's diff
-    # (DRESUME): the path and the byte offset its next unread page starts
+    # (D1130): the path and the byte offset its next unread page starts
     # at. The attempt's chain for such a file starts there instead of at
     # offset 0, so a continuation reads on and does not read again. Empty
     # on a first pass.
@@ -1893,7 +1893,7 @@ class _DiffPages:
 
     def resume(self, changed: frozenset[str]) -> tuple[tuple[str, int], ...]:
         """Where each unread file's chain stands past its first page
-        (DRESUME): the path and the offset its next page starts at."""
+        (D1130): the path and the offset its next page starts at."""
         return tuple(
             (path, offset)
             for path in sorted(changed)
@@ -2092,7 +2092,7 @@ class _Progress:
         return self.pages.unread(self.changed)
 
     def resume(self) -> tuple[tuple[str, int], ...]:
-        """Where each unread file's diff chain stopped (DRESUME); empty
+        """Where each unread file's diff chain stopped (D1130); empty
         on the shared-prefix path, like the unread list beside it."""
         if self.prefixed:
             return ()
@@ -4504,7 +4504,7 @@ def _unread_nudge(
     """The one turn the unread list earns (D58). The paths are PR-chosen
     strings, so they travel fenced as data; the instruction around them is
     controller text. Each line leads with the byte offset the file's next
-    unread page starts at (DRESUME), a controller number, so a file read
+    unread page starts at (D1130), a controller number, so a file read
     part-way is read on from there and not from its first page again."""
     return (
         "Your reply is not accepted as a final review: you have not read "

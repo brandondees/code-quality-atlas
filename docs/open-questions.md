@@ -833,7 +833,7 @@ diff page. All eight defects were still reported, which on a
 generated fixture with greppable seeds says little about recall on a
 real diff of this size (one run each; a generated diff).
 
-**Update (2026-12-09, DRESUME): a continuation reads on from where the
+**Update (2026-12-09, D1130): a continuation reads on from where the
 lens stopped.** Built offline on Brandon's instruction ("do the
 continuation resume first"), from the second run's finding that the
 continuation round re-read first pages. Each attempt now records, for
@@ -843,7 +843,7 @@ continuation is handed the offsets, its first turn names them, and its
 diff chain for such a file starts there, so reading on to the end
 counts the file as read by the lens. A round that finishes no file but
 moves a chain forward now counts as progress, so the rounds go on, up
-to the existing four. See [DRESUME](decisions/dresume.md). Not
+to the existing four. See [D1130](decisions/d1130.md). Not
 measured live: whether a model that stopped after one page reads
 further when told where to resume is the next run's question. #1093
 stays open for it.

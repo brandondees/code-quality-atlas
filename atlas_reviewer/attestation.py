@@ -262,7 +262,7 @@ class AttemptOutcome:
     # conversation, their bytes, and in how many passes. Empty when no
     # page was masked, and on a ledger line from before the field existed.
     page_masks: str = ""
-    # Where each unread file's diff chain stopped (DRESUME): the path and
+    # Where each unread file's diff chain stopped (D1130): the path and
     # the byte offset its next unread page starts at, for the files the
     # chain got past the first page of. A file absent from it was not
     # started. Empty on a ledger line from before this was recorded.

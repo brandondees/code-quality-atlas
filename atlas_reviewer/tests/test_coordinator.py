@@ -7931,7 +7931,7 @@ def test_a_sweep_thread_that_never_starts_releases_the_waiters(
     )
 
 
-# ------------------------------------- a continuation reads on (DRESUME)
+# ------------------------------------- a continuation reads on (D1130)
 
 
 def _paging(first):
