@@ -1180,12 +1180,17 @@ jobs:
       - name: reviewer service tests (atlas_reviewer)
         # `-n auto`: the shard spreads over the runner's cores, so the
         # matrix's shards and xdist's workers parallelize at two levels.
-        # Coverage is collected but NOT reported here: a single shard holds
-        # only a fraction of the suite's data, so its own report would fail
-        # the shared floor meaninglessly -- each shard's data file is
-        # uploaded and the `reviewer-coverage` job below combines all six
-        # and enforces the same [tool.coverage.report] floor over the
-        # combined total, the number the unsharded run used to enforce.
+        # Coverage is collected but NOT judged here: a single shard holds
+        # only a fraction of the suite's data, so the shared floor could
+        # only fail against it meaninglessly -- `--cov-report=` suppresses
+        # the report and `--cov-fail-under=0` keeps pytest-cov's own
+        # fail_under application (which reads the same pyproject table and
+        # fires on the data even with the report suppressed, the round-1
+        # blocker on the sharding PR) from exiting the shard. Each shard's
+        # data file is uploaded and the `reviewer-coverage` job below
+        # combines all six and enforces the same [tool.coverage.report]
+        # floor over the combined total, the number the unsharded run used
+        # to enforce.
         # The suite is offline and its tests share no mutable state (the
         # per-context markers and facts are reset per test), which is what
         # makes worker parallelism safe here; the shuffle runs are also
@@ -1206,7 +1211,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: >-
           python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
-          --cov-report= -n auto --shard=${{ matrix.shard }}/6
+          --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
           --deselect "atlas_reviewer/tests/test_snapshot.py::test_the_anchor_fixture_runs_offline_through_eval_run"
       - name: reviewer service tests (atlas_reviewer, with the honest anchor eval-run)
         # The full-suite arm: every non-PR trigger (pushes to main,
@@ -1216,7 +1221,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: >-
           python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer
-          --cov-report= -n auto --shard=${{ matrix.shard }}/6
+          --cov-fail-under=0 --cov-report= -n auto --shard=${{ matrix.shard }}/6
       - name: Rename the shard's coverage data file for upload
         # The un-prefixed `.coverage` is a dotfile, which artifact upload
         # skips unless told otherwise -- renaming sidesteps the flag and

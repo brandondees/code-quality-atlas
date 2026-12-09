@@ -89,17 +89,43 @@ def test_the_matrix_and_the_invocations_agree_on_the_shard_count():
     selects (never run), or two entries selecting the same slice (run
     twice)."""
     count = len(_matrix_shards())
+    invocations = _suite_invocations()
+    for run in invocations:
+        assert f"--shard=${{{{ matrix.shard }}}}/{count}" in run, (
+            f"the invocation no longer selects one of {count} matrix "
+            f"shards: {run!r} -- update the matrix and the invocations "
+            "together"
+        )
+
+
+def _suite_invocations() -> list[str]:
     invocations = [
         step["run"]
         for step in _reviewer_tests_job()["steps"]
         if "pytest atlas_reviewer/tests" in (step.get("run") or "")
     ]
     assert invocations, "the reviewer-tests job carries no suite invocation"
-    for run in invocations:
-        assert f"--shard=${{{{ matrix.shard }}}}/{count}" in run, (
-            f"the invocation no longer selects one of {count} matrix "
-            f"shards: {run!r} -- update the matrix and the invocations "
-            "together"
+    return invocations
+
+
+def test_every_shard_invocation_defers_the_floor_to_the_combine_job():
+    """Every suite invocation must carry `--cov-fail-under=0`: pytest-cov
+    applies the pyproject `fail_under` to the data a run just wrote even
+    when the report itself is suppressed (`--cov-report=`), so a shard
+    without the flag exits nonzero on its own partial data -- every shard
+    red, the combine job never reached, and the gate red on every PR
+    (reproduced in the round-1 review of the sharding PR). Only the
+    `reviewer-coverage` combine job may judge coverage."""
+    for run in _suite_invocations():
+        assert "--cov-fail-under=0" in run, (
+            f"the invocation lost `--cov-fail-under=0` -- pytest-cov will "
+            f"enforce the pyproject floor against this shard's partial "
+            f"data and fail it: {run!r}"
+        )
+        assert "--cov-report=" in run, (
+            f"the invocation lost `--cov-report=` -- the shard would print "
+            f"and enforce a partial-suite report alongside the flag above: "
+            f"{run!r}"
         )
 
 
