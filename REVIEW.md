@@ -256,9 +256,10 @@ The review's wall time has the same kind of line: `review_wall_seconds:`
 followed by a whole number of seconds sets how long one review may run,
 in place of the wall the service derives from the lens count and the
 diff's size. It is read from the same merge base. The service holds the
-value between one lens's wall and the operator's longest wall
-(`ATLAS_REVIEW_WALL_MAX_S`), and the review's draft says so when it moved
-the value.
+value between one lens's wall and an upper bound, and the review's draft
+says so when it moved the value. The upper bound is the higher of the
+operator's longest wall (`ATLAS_REVIEW_WALL_MAX_S`) and the wall the
+review would have had without the line.
 
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
 

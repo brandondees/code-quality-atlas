@@ -1221,6 +1221,20 @@ def test_a_repo_wall_is_clamped_to_the_operators_longest_wall():
     assert derived.review_wall_s == 5000.0
 
 
+def test_a_repo_wall_at_the_lens_wall_stands_under_a_short_explicit_wall():
+    """Review round 2: an explicit review wall and a cap both below the
+    lens wall. The repo's wall replaces the explicit one, so a value at
+    or just under the lens wall runs at the lens wall either way."""
+    limits = replace(
+        AgenticLimits(), review_wall_s=600.0, explicit=frozenset({"review_wall_s"})
+    )
+    for wall in (1199.0, 1200.0):
+        derived, _ = derive_review_wide(limits, 2, repo_wall_s=wall, wall_max_s=300.0)
+        assert derived.review_wall_s == 1200
+    with pytest.raises(ValueError, match="lens_wall_s must be no greater"):
+        derive_review_wide(limits, 2, wall_max_s=300.0)
+
+
 def test_a_repo_wall_may_reach_the_wall_the_review_would_have_had():
     """The operator's cap bounds a raise. It never puts the repo below the
     wall the lens count alone derives, which may itself be above the cap

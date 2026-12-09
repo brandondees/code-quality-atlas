@@ -3166,8 +3166,9 @@ D41 records the 2026-11-12 probe that did.
   up to the operator max per review. A continuation runs for up to 12
   rounds, a backstop: the dollars and the wall are what bound the
   rounds. An explicitly set `--max-calls`, `--reservation-usd` or
-  `--review-wall-seconds` still wins for that one limit, and the ceiling
-  clamps the reservation even then; a limit stop names the derived
+  `--review-wall-seconds` still wins over the derivation for that one
+  limit (the repo's `review_wall_seconds:` line, below, replaces the
+  wall either way), and the ceiling clamps the reservation even then; a limit stop names the derived
   values, the ceiling, the observed value and the knob. The reviewed
   repo's `REVIEW.md` may set the ceiling with a `review_ceiling_usd:`
   line, read from the merge-base tree the review already fetches — the

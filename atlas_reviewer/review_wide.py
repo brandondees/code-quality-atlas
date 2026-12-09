@@ -355,8 +355,12 @@ def derive_review_wide(
         review_wall_s, wall_note = clamp_repo_wall(
             repo_wall_s,
             resolved.lens_wall_s,
+            # The lens wall is in the bound: an explicit review wall and a
+            # cap both below it would otherwise clamp a usable repo wall
+            # under one lens attempt (review round 2).
             max(
                 unscaled,
+                resolved.lens_wall_s,
                 DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s,
             ),
         )
