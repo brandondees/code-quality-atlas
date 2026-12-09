@@ -166,9 +166,11 @@ class SpriteSlotLimiter:
         try:
             while True:
                 with self._cond:
-                    if self._held < self._limit and (
-                        not self._line or self._line[0] is ticket
-                    ):
+                    # This waiter's own ticket is in the line for the
+                    # whole loop -- it leaves only at the grant or in the
+                    # finally below -- so the front of the line is the
+                    # whole grant condition beyond a free slot.
+                    if self._held < self._limit and self._line[0] is ticket:
                         self._held += 1
                         if self._line and self._line[0] is ticket:
                             self._line.popleft()
@@ -207,24 +209,27 @@ def limiter_for(
 ) -> SpriteSlotLimiter:
     """The org's limiter for this process: the first caller resolves the
     cap and every later caller shares it, so concurrent reviews in one
-    process queue on one line. The probe runs before the registry says
-    the limiter exists, so the api read decides the cap only when no
-    limiter was built yet; the cap that landed, and the source that set
-    it, are one telemetry event at creation, so a cap pinned by a failed
-    probe is visible as the default it fell back to."""
+    process queue on one line. Resolution is single-flight -- the
+    registry lock is held across the probe and the insert -- so concurrent
+    first-touches of one org fire one fleet read and record one `cap
+    resolved` event, not one apiece; the probe is one bounded control
+    call, and first-touch is the only thing that waits on it. The cap
+    that landed, and the source that set it, are that one event, so a
+    cap pinned by a failed probe is visible as the default it fell back
+    to."""
     with _registry_lock:
         found = _limiters.get(key)
         if found is not None:
             return found
-    limit, source = _resolve_cap(running_limit)
-    with _registry_lock:
-        limiter = _limiters.setdefault(key, SpriteSlotLimiter(limit))
-    if telemetry is not None and limiter.limit == limit:
-        telemetry.record(
-            "sprite slot",
-            "cap resolved",
-            {"org": key, "limit": limit, "source": source},
-        )
+        limit, source = _resolve_cap(running_limit)
+        limiter = SpriteSlotLimiter(limit)
+        _limiters[key] = limiter
+        if telemetry is not None:
+            telemetry.record(
+                "sprite slot",
+                "cap resolved",
+                {"org": key, "limit": limit, "source": source},
+            )
     return limiter
 
 
@@ -365,7 +370,19 @@ class ReviewGate:
             except RateLimitedError as exc:
                 if exc.retryable is False:
                     raise
-                delay = CREATE_BACKOFF.wait(attempt, exc.retry_after)
+                # The server's own wait is honored when it names a real
+                # one; a named wait below the schedule's base paces
+                # nothing -- a 0-named wait would otherwise turn the
+                # create into an unbounded request spin against the very
+                # scarcity this gate waits out -- so the schedule stands
+                # in, and its own jitter keeps pooled callers from
+                # retrying in step.
+                delay = CREATE_BACKOFF.wait(attempt)
+                if (
+                    exc.retry_after is not None
+                    and exc.retry_after >= CREATE_BACKOFF.base_s
+                ):
+                    delay = CREATE_BACKOFF.wait(attempt, exc.retry_after)
                 left = self.remaining()
                 if left <= 0:
                     self._exhausted(name, exc, attempt)

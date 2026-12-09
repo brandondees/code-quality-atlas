@@ -261,6 +261,103 @@ def test_the_slot_queue_is_served_in_arrival_order():
     assert order == ["second", "third"], order
 
 
+def test_a_zero_named_wait_paces_on_the_schedule():
+    """A server-named wait below the schedule's base paces nothing -- a
+    0-named wait would turn the create into an unbounded request spin
+    against the very scarcity the gate waits out -- so the schedule's
+    own jittered wait stands in. Kills the raw honor: the wait would be
+    exactly the server's 0 and the create would spin."""
+    waits: list[float] = []
+    state = {"n": 0}
+
+    class ZeroNamed:
+        org_key = "sprites-org-unit"
+
+        def org_limits(self):
+            return {"running_limit": 10}
+
+        def create(self, name):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise RateLimitedError(
+                    "Sprites HTTP 429 for POST /v1/sprites",
+                    retry_after=0.0,
+                    error_code=RATE_LIMIT_CODE,
+                )
+
+    gate = ReviewGate(
+        ZeroNamed(), SpriteSlotLimiter(1), FakeClock(), 600.0, 300.0, None,
+        sleep=waits.append,
+    )  # fmt: skip
+    gate.create("cqa-rev-x")
+    assert state["n"] == 2
+    assert len(waits) == 1 and 1.0 <= waits[0] <= 2.0, waits
+
+
+def test_a_named_wait_at_or_above_the_schedule_base_is_honored():
+    """The floor is the schedule's base, not a clamp on every server
+    number: a creation-rate 429 naming 3s is waited 3s (to a tenth more),
+    not the schedule's shorter wait."""
+    waits: list[float] = []
+    state = {"n": 0}
+
+    class ThreeNamed:
+        org_key = "sprites-org-unit"
+
+        def org_limits(self):
+            return {"running_limit": 10}
+
+        def create(self, name):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise RateLimitedError(
+                    "Sprites HTTP 429 for POST /v1/sprites",
+                    retry_after=3.0,
+                    error_code=RATE_LIMIT_CODE,
+                )
+
+    gate = ReviewGate(
+        ThreeNamed(), SpriteSlotLimiter(1), FakeClock(), 600.0, 300.0, None,
+        sleep=waits.append,
+    )  # fmt: skip
+    gate.create("cqa-rev-x")
+    assert len(waits) == 1 and 3.0 <= waits[0] <= 3.3, waits
+
+
+def test_concurrent_first_touch_fires_one_probe_and_one_event():
+    """Concurrent first-touches of one org resolve the cap single-flight:
+    one fleet read, one `cap resolved` event, one limiter -- not one
+    apiece per racing review."""
+    probes = {"n": 0}
+    lock = threading.Lock()
+
+    def probe():
+        with lock:
+            probes["n"] += 1
+        time.sleep(0.05)
+        return 6
+
+    telemetry = Telemetry(FakeClock(), None)
+    results: list[object] = []
+
+    def touch():
+        results.append(
+            limiter_for("sprites-org-race", running_limit=probe, telemetry=telemetry)
+        )
+
+    threads = [threading.Thread(target=touch) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert probes["n"] == 1, probes
+    events = [
+        event for event in telemetry.events if event.step == "cap resolved"
+    ]  # fmt: skip
+    assert len(events) == 1
+    assert all(same is results[0] for same in results)
+
+
 def test_a_waiter_whose_time_runs_out_leaves_the_line():
     """A queued lens whose remaining time is gone leaves the queue and
     reports it, so its own NOT RUN handling owns the wait's end instead
