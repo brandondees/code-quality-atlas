@@ -110,10 +110,22 @@ CHECK_TITLE = "Atlas review"
 
 STARTED = "started"
 COMPLETED = "completed"
+# A completed check run for a review that posted but did not fully run:
+# `incomplete` -- some lenses ran and the coverage flag says files were
+# left unread; `no-lens` -- no lens of the review ran at all, so nothing
+# in the posted review judges the code.
+INCOMPLETE = "incomplete"
+NO_LENS = "no-lens"
 REFUSED = "refused"
 FAILED = "failed"
 SUPERSEDED = "superseded"
-_PHASES = frozenset({STARTED, COMPLETED, REFUSED, FAILED, SUPERSEDED})
+_PHASES = frozenset(
+    {STARTED, COMPLETED, INCOMPLETE, NO_LENS, REFUSED, FAILED, SUPERSEDED}
+)
+# The completions a posted review closes: the full one and the two
+# partial ones. They behave alike on the comment path -- an in-place
+# update of the status review that exists, never a second one.
+_COMPLETIONS = frozenset({COMPLETED, INCOMPLETE, NO_LENS})
 
 # The reason classes. Each maps to one fixed sentence below; nothing a
 # child or a webhook wrote ever reaches the posted text.
@@ -237,18 +249,21 @@ def phase_for_error(error: str) -> tuple[str, str]:
 def conclusion_for(phase: str) -> str:
     """The completed check run's conclusion for one phase.
 
-    ``failure`` is deliberate for the failed phase, and it is the
-    service's own failure -- a deadline, a comment that never landed, or
-    an internal error -- never a judgment of the pull request, which the
-    summary says in the same breath. The refusal phases conclude
-    ``neutral`` for exactly that reason: the code was not judged. A
-    repository that marks this check required would turn the service's
-    own failures into merge blockers; the check is an advisory status,
-    and the review's verdict lives in the COMMENT review the status
-    announces."""
+    The convention this mapping keeps: ``neutral`` means the code was not
+    judged -- a refusal phase (the review never ran), a superseded head,
+    or an ``incomplete`` review that posted with lenses left unrun, so
+    the pull request was only partially judged; ``failure`` means the
+    service's own failure -- a deadline, a comment that never landed, an
+    internal error, or a ``no-lens`` review whose every lens failed to
+    run -- never a judgment of the pull request, which the summary says
+    in the same breath. ``success`` is a completed review that ran and
+    covered the pull request. A repository that marks this check
+    required would turn the service's own failures into merge blockers;
+    the check is an advisory status, and the review's verdict lives in
+    the COMMENT review the status announces."""
     if phase == COMPLETED:
         return "success"
-    if phase == FAILED:
+    if phase in {FAILED, NO_LENS}:
         return "failure"
     return "neutral"
 
@@ -272,6 +287,16 @@ _SUPERSEDED_SENTENCE = (
 _COMPLETED_SENTENCE = (
     "The review of head `{sha12}` finished and its advisory COMMENT review "
     "is posted on this pull request."
+)
+_INCOMPLETE_SENTENCE = (
+    "The review of head `{sha12}` finished incomplete: some lenses ran "
+    "and their findings are posted as the advisory COMMENT review, but "
+    "the pull request was not fully covered -- the review names the "
+    "lenses that did not run."
+)
+_NO_LENS_SENTENCE = (
+    "The review of head `{sha12}` ran no lens: the review posted, but "
+    "nothing in it judges this pull request."
 )
 
 # One fixed sentence per refusal and failure class. Each says what the
@@ -342,6 +367,10 @@ def check_summary(event: PrEvent, phase: str, reason: str = "") -> str:
         return _SUPERSEDED_SENTENCE.format(sha12=sha12)
     if phase == COMPLETED:
         return _COMPLETED_SENTENCE.format(sha12=sha12)
+    if phase == INCOMPLETE:
+        return _INCOMPLETE_SENTENCE.format(sha12=sha12)
+    if phase == NO_LENS:
+        return _NO_LENS_SENTENCE.format(sha12=sha12)
     return _REASON_SENTENCES[reason].format(sha12=sha12)
 
 
@@ -467,9 +496,12 @@ class StatusPublisher:
         # update sends every phase to the comment path, the
         # acknowledgement included: an ack that exists nowhere is the
         # visibility the issue asks for, and a terminal update heals the
-        # gap a transient STARTED failure left.
+        # gap a transient STARTED failure left. A completion -- the full
+        # one and the partial ones alike -- updates the head's status
+        # review in place, the posted review beneath it being the
+        # completion's content.
         review_needed = not covered_by_post and (
-            not self._checks or not check_done or phase == COMPLETED
+            not self._checks or not check_done or phase in _COMPLETIONS
         )
         if review_needed:
             error = self._publish_review(event, phase, reason)
@@ -665,12 +697,12 @@ class StatusPublisher:
         except BoundaryError as exc:
             return f"the status review list failed ({exc})"
         if existing is None:
-            if phase in {SUPERSEDED, COMPLETED}:
+            if phase in _COMPLETIONS | {SUPERSEDED}:
                 return ""
             return self._create_review(url, event, status_body(event, phase, reason))
         body = status_body(event, phase, reason)
         error = self._update_review(base, event, existing, body)
-        if error == "" or phase in {STARTED, COMPLETED}:
+        if error == "" or phase == STARTED or phase in _COMPLETIONS:
             # A completion never piles a second review when its in-place
             # update is refused: the posted review beneath the entry is
             # the completion's content either way.

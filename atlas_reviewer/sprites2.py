@@ -71,7 +71,7 @@ from collections.abc import Sequence
 from urllib.parse import quote
 
 from atlas_reviewer.http import HttpResponse, StreamWindow
-from atlas_reviewer.ports import BoundaryError, Json
+from atlas_reviewer.ports import WAKEFULNESS_LEASE, BoundaryError, Json
 from atlas_reviewer.runner import EXIT_MARKER
 from atlas_reviewer.sprites_api import (
     REQUEST_ID_MAX_CHARS,
@@ -98,6 +98,17 @@ DEFAULT_RAM_GB = 1.0
 # Tolerance on the GiB read-back, so a server-side rounding of the
 # fractional config value is not a false mismatch.
 RAM_TOLERANCE_GB = 0.001
+# The read-after-delete lag the 2026-12-09 sweep measured against the
+# beta: a delete stream's `sprite_deleted` event landed and a GET of the
+# same name still listed the Sprite for a short while after -- every
+# runner of that morning's review was gone when the org was listed
+# minutes later, so the record lagged, not the delete. This many
+# re-checks of the existence check, on the runner's bounded settle
+# schedule (`runner`'s `DELETE_SETTLE_*` constants), stand between a
+# `sprite_deleted` and a NOT-verified destroy verdict; a Sprites 2
+# destroy declared unverified while its re-checks still see the Sprite
+# keeps its ledger record for the sweep.
+DELETE_SETTLE_RECHECKS = 3
 
 
 class Sprites2Client(SpritesClient):
@@ -108,6 +119,14 @@ class Sprites2Client(SpritesClient):
     the betas differ; the fs/write shape, the network policy's, the
     delete and the existence check are the same wire shapes the parent
     class already speaks, now under the beta header."""
+
+    # Wakefulness here is the control-plane keep-awake lease, taken
+    # before the first long-running command: the beta image carries the
+    # Tasks socket file but its guest Tasks POST fails (the 2026-12-09
+    # live review), so the in-Sprite Tasks API is never this backend's
+    # wakefulness mechanism.
+    wakefulness = WAKEFULNESS_LEASE
+    delete_settle_rechecks = DELETE_SETTLE_RECHECKS
 
     def __init__(
         self,

@@ -76,6 +76,7 @@ from atlas_reviewer.http import (
     safe_url,
 )
 from atlas_reviewer.ports import (
+    WAKEFULNESS_TASKS,
     BoundaryError,
     Json,
     NotFoundError,
@@ -311,6 +312,10 @@ def _write_response_size(resp: HttpResponse) -> int | None:
 
 
 class SpritesClient:
+    # The Sprites 1 image carries the Tasks socket the guest holds run
+    # against; wakefulness here is the in-Sprite Tasks API (D1007).
+    wakefulness = WAKEFULNESS_TASKS
+
     def __init__(
         self,
         transport: StreamingTransport,

@@ -79,12 +79,12 @@ import tarfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, Self, cast
 
 from atlas_reviewer.agentic_config import load_agentic_limits
 from atlas_reviewer.approval import (
@@ -185,7 +185,7 @@ from atlas_reviewer.head_change import (
     cap_reading,
 )
 from atlas_reviewer.history_source import HistoryBundle
-from atlas_reviewer.keepalive import SOCKET_PATH, lens_hold
+from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
 from atlas_reviewer.lens_contract import ContractError, Finding, Severity
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -217,6 +217,7 @@ from atlas_reviewer.notes import quote_untrusted, recovered_note
 from atlas_reviewer.openrouter import OpenRouterProvider
 from atlas_reviewer.ports import (
     KEY_OUT_OF_CREDIT,
+    WAKEFULNESS_LEASE,
     BoundaryError,
     ByokRefusedError,
     Clock,
@@ -259,9 +260,11 @@ from atlas_reviewer.runner import (
     LEASE_LOST,
     TOOLCHAIN_ROOT,
     CreateRefusedError,
+    Session,
     SetupSpec,
     event_runner_name,
     lens_runner_name,
+    wakefulness_of,
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.sprite_gate import (
@@ -279,7 +282,7 @@ from atlas_reviewer.synthesis import (
     proposals_on,
     reconcile,
 )
-from atlas_reviewer.telemetry import ERROR, Telemetry
+from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
 from atlas_reviewer.tool_model import OpenRouterLensModel
 from atlas_reviewer.toolchain import ToolchainArchive
 from atlas_reviewer.tracing import (
@@ -843,6 +846,28 @@ def _re_provision_note(
     if clock.monotonic() >= deadline:
         return None
     return "the create was refused" if report is None else scrub(report.note)
+
+
+# The fallback breaker's failure signature: a runner report's note with
+# the runner's own name replaced (every lens's runner name differs, and
+# the name is not what the signature is about) and the timing label the
+# runner's span wrapper prefixes its boundary errors with removed (the
+# label names the attempt's own seconds). What remains is the failure's
+# step and its own text, which is what repeating looks like.
+_LABELLED_AT_RE = re.compile(
+    r"^[^:]*?failed after \d+(?:\.\d+)?s \(\d+(?:\.\d+)?s into the run\): "
+)
+_RUNNER_TOKEN_RE = re.compile(r"cqa-rev-[a-z0-9-]+")
+_FALLBACK_SIGNATURE_CHARS = 200
+
+
+def _fallback_signature(note: str) -> str:
+    """The comparable shape of one pre-model runner failure: the timing
+    label and the runner's name out, the rest flattened and capped, so
+    two attempts' notes of the same failure sign the same."""
+    flat = _LABELLED_AT_RE.sub("", note)
+    flat = _RUNNER_TOKEN_RE.sub("<runner>", flat)
+    return " ".join(flat.split())[:_FALLBACK_SIGNATURE_CHARS]
 
 
 @dataclass
@@ -1770,6 +1795,7 @@ def _review_lenses(
     runs = _continuation_rounds(
         runs, run, changed, library, spend, resolved, clock, deadline,
         telemetry, names, funding,
+        fleet=fleet,
     )  # fmt: skip
     _record_progress(
         telemetry,
@@ -1932,6 +1958,7 @@ def _continuation_rounds(
     telemetry: Telemetry | None,
     names: Sequence[str],
     funding_source: str = "",
+    fleet: ReviewFleet | None = None,
 ) -> list[_LensRun]:
     """The continuation rounds (D44): each round hands every lens with
     unread files its own continuation, for up to `MAX_CONTINUATIONS`
@@ -1946,7 +1973,12 @@ def _continuation_rounds(
     same offsets again. That hand-off is the ledger entry it has already
     settled: it would be reused without a model call and listed as a new
     entry that repeats the last one's counts. Such a lens is left out of
-    the round; its files stay unread on the entry that did run."""
+    the round; its files stay unread on the entry that did run.
+
+    A lens whose runner failed on the review's shared fallback failure
+    is left out too, once the fleet's breaker has tripped: its runner
+    never read anything, and handing it a fresh Sprite repeats the step
+    the whole review's fallback path just proved broken."""
     handed: dict[str, tuple[frozenset[str], tuple[tuple[str, int], ...]]] = {}
     for _ in range(MAX_CONTINUATIONS):
         if spend.halted:
@@ -1973,6 +2005,8 @@ def _continuation_rounds(
             )
             if handed.get(lens) == (paths, at):
                 continue
+            if _continuation_blocked(runs, lens, fleet, telemetry):
+                continue
             handed[lens] = (paths, at)
             runs.append(run(lens, paths, len(runs) + 1, at))
             _record_progress(
@@ -1987,6 +2021,42 @@ def _continuation_rounds(
         if not before - _pending_pairs(after, _resume_by_lens(ended)):
             break
     return runs
+
+
+def _continuation_blocked(
+    runs: Sequence[_LensRun],
+    lens: str,
+    fleet: ReviewFleet | None,
+    telemetry: Telemetry | None,
+) -> bool:
+    """Whether the fleet's fallback breaker stops this lens's
+    continuation: the prepared base never prepared, the breaker tripped
+    on a shared failure, and this lens's own standing report is a
+    fallback runner that failed like the recorded ones -- a fresh runner
+    would repeat the review's broken step, not read its files. The skip
+    is its own event, so the events file shows the round was bounded on
+    purpose."""
+    if fleet is None or not fleet.tripped():
+        return False
+    ran = _latest_run(runs, lens)
+    report = ran.report if ran is not None else None
+    if report is None or report.status is not RunnerStatus.FAILED:
+        return False
+    if not fleet.fallback_failed_like(_fallback_signature(report.note)):
+        return False
+    if telemetry is not None:
+        telemetry.record("fleet", "continuation skipped", {"lens": lens})
+    return True
+
+
+def _latest_run(runs: Sequence[_LensRun], lens: str) -> _LensRun | None:
+    """The lens's most recent run, or None when it has none: the
+    standing report the continuation gate reads."""
+    found: _LensRun | None = None
+    for ran in runs:
+        if ran.result.lens == lens:
+            found = ran
+    return found
 
 
 def _traced_review(
@@ -2540,10 +2610,14 @@ def _review_one(
     def in_session(bridge: Bridge) -> str:
         session.bridges.append(bridge)
         digest = name.rsplit("-", 1)[-1]
-        hold = (
-            lens_hold(bridge.session, digest, task_socket)
-            if hold_now[0] or LEASE_LOST.get()
-            else nullcontext()
+        hold = _lens_hold(
+            hold_now[0] or LEASE_LOST.get(),
+            sprites,
+            bridge.session,
+            digest,
+            task_socket,
+            lens,
+            telemetry,
         )
         with hold:
             return _attempts(
@@ -2594,6 +2668,10 @@ def _review_one(
             )
         prepared = fleet.base()
         if prepared is None:
+            # The base never prepared: arm the review's fallback breaker
+            # with the base failure's own signature, so the fallback
+            # runners failing the same step are counted against it.
+            fleet.base_lost(_fallback_signature(fleet.failure_note()))
             _record_fleet_fallback(
                 telemetry, scrub, lens, "the prepared base is unavailable"
             )
@@ -2608,6 +2686,14 @@ def _review_one(
                 unique_names=True,
             )
         hold_now[0] = False
+        if telemetry is not None:
+            # The fork-versus-fallback decision's other half, per lens:
+            # which lens forked, from which base.
+            telemetry.record(
+                "fleet",
+                "forked from the base",
+                {"lens": lens, "base": prepared.name},
+            )
         return run_bridge_call(
             fork_from=(prepared.name, prepared.checkpoint_id),
             prepared_staged=prepared.staged,
@@ -2624,6 +2710,7 @@ def _review_one(
         telemetry=telemetry,
         lens=lens,
         spend=spend,
+        fleet=fleet,
     )
     result = replace(
         _result(key, ledger.attempts(key), resolved, index),
@@ -2678,6 +2765,83 @@ def _record_fleet_fallback(
                      {"lens": lens, "why": scrub(why)})  # fmt: skip
 
 
+class _HeldLens:
+    """The controller-held task hold for one lens's own runner, with the
+    wakefulness decision it makes recorded: taken, and failed with the
+    hold's own evidence. A failed create raises out of `__enter__`, a
+    failed refresh out of `__exit__` -- both recorded here, the body's
+    own exceptions passed through untouched, never renamed into hold
+    failures. The hold's text goes to the events and the trace; a post
+    never carries it."""
+
+    def __init__(self, hold: LensHold, telemetry: Telemetry | None, lens: str) -> None:
+        self._hold = hold
+        self._telemetry = telemetry
+        self._lens = lens
+
+    def __enter__(self) -> Self:
+        try:
+            self._hold.__enter__()
+        except BoundaryError as exc:
+            self._failed(exc)
+            raise
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> bool:
+        if exc_type is not None:
+            return self._hold.__exit__(exc_type, exc, tb)
+        try:
+            return self._hold.__exit__(exc_type, exc, tb)
+        except BoundaryError as hold_exc:
+            self._failed(hold_exc)
+            raise
+
+    def _failed(self, exc: BoundaryError) -> None:
+        if self._telemetry is None:
+            return
+        self._telemetry.record(
+            "keepalive",
+            "lens task hold failed",
+            {"lens": self._lens, **failure_evidence(exc)},
+            status=ERROR,
+            error=str(exc),
+        )
+
+
+def _lens_hold(
+    wanted: bool,
+    sprites: SpritesApi,
+    session: Session,
+    digest: str,
+    task_socket: str,
+    lens: str,
+    telemetry: Telemetry | None,
+) -> AbstractContextManager[Any]:
+    """The wakefulness hold one lens's own runner runs under, decided
+    once here: a tasks-wakefulness backend takes the controller-held
+    guest task hold (`_HeldLens`, its own decision recorded); a
+    lease-wakefulness backend never does -- the control-plane lease its
+    provisioning took, and the execs' long polls when that lease was
+    lost, are the wakefulness -- and the decision is recorded, so the
+    events file tells a skipped hold from a forgotten one."""
+    if not wanted:
+        return nullcontext()
+    if wakefulness_of(sprites) == WAKEFULNESS_LEASE:
+        if telemetry is not None:
+            telemetry.record(
+                "keepalive",
+                "lens wakefulness decided",
+                {"lens": lens, "path": "control-plane lease; no guest task hold"},
+            )
+        return nullcontext()
+    return _HeldLens(lens_hold(session, digest, task_socket), telemetry, lens)
+
+
 def _record_lens_failure(
     telemetry: Telemetry | None,
     scrub: Callable[[str], str],
@@ -2724,6 +2888,7 @@ def _provisioned_report(
     telemetry: Telemetry | None,
     lens: str,
     spend: Spend | None,
+    fleet: ReviewFleet | None = None,
 ) -> tuple[RunnerReport, str, tuple[RunnerReport, ...]]:
     """One provisioning of the lens's runner, with the one re-provision
     behind it: a runner that failed -- or whose create was refused --
@@ -2735,7 +2900,13 @@ def _provisioned_report(
     and the earlier runners' reports -- every runner's report is kept, so
     an unverified delete of the first reaches the draft. A refusal the
     wall cannot answer propagates: the caller's NOT RUN handling is what
-    a refused lens has always earned, never an assert."""
+    a refused lens has always earned, never an assert.
+
+    When the review's prepared base never prepared and a fallback runner
+    has already failed this failure's signature, the re-provision is
+    skipped: the failure is the review's shared environment repeating,
+    and a fresh Sprite would only repeat it -- the fleet's breaker is
+    what keeps a base-plus-fallback outage at one round of Sprites."""
     note = ""
     earlier: tuple[RunnerReport, ...] = ()
     try:
@@ -2788,6 +2959,29 @@ def _provisioned_report(
         # never use, so the failed first report stands and the note
         # names the halt instead of a fresh Sprite.
         return first, "the review halted before its re-provision", (first,)
+    if fleet is not None:
+        earlier_failure = fleet.fallback_failure(
+            lens, _fallback_signature(first_failure)
+        )
+        if earlier_failure:
+            # The breaker's own answer: this failure was already recorded
+            # -- by the failed base, or by another lens's fallback runner
+            # -- so the re-provision is skipped and named. The note is
+            # fixed controller text: the failure's own text stays on the
+            # trace and the telemetry, never in the draft.
+            if telemetry is not None:
+                telemetry.record(
+                    "fleet",
+                    "re-provision skipped",
+                    {"lens": lens, "like": earlier_failure},
+                )
+            skipped = (
+                "the first runner failed before the lens's first model call, "
+                "and the re-provision was skipped: the same failure already "
+                f"ended {earlier_failure}'s runner this review, so the "
+                "review stopped repeating it"
+            )
+            return (first, skipped, (first,))
     if telemetry is not None:
         telemetry.record(
             "runner", "re-provisioned", {"lens": lens, "why": first_failure}

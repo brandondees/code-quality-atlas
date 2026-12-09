@@ -76,6 +76,8 @@ from atlas_reviewer.runner import (
     _QUEUED_NOTE_S,
     CREATE_BACKOFF,
     CreateRefusedError,
+    _delete_settle_rechecks,
+    wakefulness_of,
 )
 from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
 
@@ -484,6 +486,25 @@ class ReviewGate:
 
     def keep_awake(self, name: str, duration_ms: int) -> None:
         self._api.keep_awake(name, duration_ms)
+
+    # The backend markers the runner reads off the api it is handed --
+    # `wakefulness_of`, `_delete_settle_rechecks` -- must answer through
+    # this wrapper: the review's runners run on the gate, so a marker the
+    # wrapper swallowed would silently revert that backend's behavior
+    # (the 2026-12-09 round-1 review's Major). A new backend marker needs
+    # its property here beside these two.
+    @property
+    def wakefulness(self) -> str:
+        """The wakefulness mechanism of the adapter this gate wraps: a
+        wrapper answers for the backend it wraps, so a caller that reads
+        the gate sees the same answer the adapter's own marker gives."""
+        return wakefulness_of(self._api)
+
+    @property
+    def delete_settle_rechecks(self) -> int:
+        """The delete settle re-checks of the adapter this gate wraps,
+        validated the way the runner's own read validates them."""
+        return _delete_settle_rechecks(self._api)
 
 
 def review_gate(

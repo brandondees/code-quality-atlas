@@ -517,3 +517,37 @@ def test_the_fork_operations_are_the_adapters_own_not_the_inherited_refusals():
         assert "RefusedError" not in inspect.getsource(
             getattr(Sprites2Client, operation)
         ), operation
+
+
+def test_the_beta_backend_names_its_wakefulness_and_settle_rechecks():
+    """The two markers the wakefulness strategy and the destroy
+    verification read: the beta's wakefulness is the control-plane lease
+    (its guest Tasks POST fails), and its deletes lag their own
+    existence check -- the re-check count the runner's bounded settle
+    schedule spends before declaring a destroy NOT verified."""
+    from atlas_reviewer.ports import WAKEFULNESS_LEASE, WAKEFULNESS_TASKS
+    from atlas_reviewer.sprites_api import SpritesClient
+
+    assert Sprites2Client.wakefulness == WAKEFULNESS_LEASE
+    assert Sprites2Client.delete_settle_rechecks == 3
+    assert SpritesClient.wakefulness == WAKEFULNESS_TASKS
+    assert not hasattr(SpritesClient, "delete_settle_rechecks")
+
+
+def test_the_wakefulness_of_an_api_defaults_to_the_tasks_path():
+    """An api that names no wakefulness -- a fake, a local runner, an
+    object that is not an adapter at all -- reads as the Tasks path, the
+    behavior everything existing was built with; an unknown value fails
+    toward it too."""
+    from atlas_reviewer.ports import WAKEFULNESS_LEASE, WAKEFULNESS_TASKS
+    from atlas_reviewer.runner import wakefulness_of
+
+    class Bare:
+        pass
+
+    class Unknown:
+        wakefulness = "vibes"
+
+    assert wakefulness_of(Bare()) == WAKEFULNESS_TASKS
+    assert wakefulness_of(Unknown()) == WAKEFULNESS_TASKS
+    assert wakefulness_of(Sprites2Client(Recorder(ok({})), "t")) == (WAKEFULNESS_LEASE)

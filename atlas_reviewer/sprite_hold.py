@@ -57,6 +57,10 @@ _LENS_NAME = re.compile(r"atlas-lens-[a-z0-9-]{1,48}\Z")
 _EXEC_NAME = re.compile(r"atlas-exec-[a-z0-9-]{1,48}\Z")
 # Either hold's name shape: the target builder takes both.
 _NAME = re.compile(r"atlas-(?:lens|exec)-[a-z0-9-]{1,48}\Z")
+# The HTTP status a guest hold error's own text names (`exchange` raises
+# "sprite task socket POST returned HTTP <n>"), lifted onto the
+# BoundaryError so the failure telemetry records it as `http_status`.
+_GUEST_HTTP_RE = re.compile(r"HTTP (\d{3})")
 
 
 class TaskClient(Protocol):
@@ -228,8 +232,16 @@ class ExecTaskClient:
             budget_s=HOLD_BUDGET_S,
         )
         if code != 0:
-            tail = " ".join(text.split())[:200]
+            # The guest's own answer, sanitized (control bytes and ANSI
+            # escapes collapsed to spaces, as `runner.guest_text` treats
+            # runner output) and capped: this tail is what a hold failure
+            # carries to the telemetry and the trace -- never to a post.
+            tail = re.sub(r"[^\x20-\x7e]+", " ", text).strip()[:200]
             detail = f": {tail}" if tail else ""
-            raise BoundaryError(
+            error = BoundaryError(
                 f"sprite task hold {method} failed (exit {code}){detail}"
             )
+            status = _GUEST_HTTP_RE.search(tail)
+            if status is not None:
+                error.http_status = int(status.group(1))
+            raise error

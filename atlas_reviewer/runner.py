@@ -128,6 +128,9 @@ from atlas_reviewer.interpreter import (
 )
 from atlas_reviewer.ports import (
     BACKEND_SPRITES1,
+    WAKEFULNESS_LEASE,
+    WAKEFULNESS_TASKS,
+    WAKEFULNESSES,
     BoundaryError,
     Clock,
     Json,
@@ -230,8 +233,24 @@ EXIT_MARKER = "__ATLAS_EXIT__="
 # Whether this run's keep-awake lease could not be had: the coordinator
 # reads it so the forked runner that lost its lease keeps the
 # controller-held task hold instead of running with no wakefulness
-# mechanism at all (round-8 review of #1071).
+# mechanism at all (round-8 review of #1071). A lease-wakefulness
+# backend never reads it as a reason to take the guest Tasks hold: its
+# wakefulness fallback is the long polls, never the socket.
 LEASE_LOST: ContextVar[bool] = ContextVar("atlas-lease-lost", default=False)
+
+
+def wakefulness_of(api: SpritesApi) -> str:
+    """The wakefulness mechanism the backend behind one api uses: the
+    adapter's own marker (`SpritesApi`-shaped wrappers -- the review's
+    org gate -- name the adapter they wrap). An api that names none, or
+    names something this service does not know, reads as `tasks`, the
+    behavior every fakes and every existing consumer was built with, so
+    an unknown backend fails toward the mechanism that already works
+    rather than toward a guess."""
+    found = getattr(api, "wakefulness", WAKEFULNESS_TASKS)
+    return found if found in WAKEFULNESSES else WAKEFULNESS_TASKS
+
+
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
 PROBE_TAG = "atlas-probe"
@@ -299,6 +318,20 @@ SETUP_BUDGET_S = SETUP_BOUND_S + 30.0
 # final one: no control-plane call starts after it, so cleanup ends
 # within this plus one call window (`SpritesClient` timeout_s, 30s).
 CLEANUP_BUDGET_S = 60.0
+# The read-after-delete lag some backends show: a delete the control
+# plane confirmed can still be followed by an existence check that
+# briefly reports the Sprite present (the 2026-12-09 sweep on the beta:
+# every runner's delete answered, every check said present, and the org
+# listed zero Sprites minutes later). A backend that names
+# `delete_settle_rechecks` earns this many re-checks, on waits that
+# double from the base and cap here, before NOT verified is declared;
+# each wait is bounded by the cleanup budget that is left. A backend
+# that names none checks once, exactly as before.
+DELETE_SETTLE_BASE_S = 2.0
+DELETE_SETTLE_MAX_S = 8.0
+# The cap on a backend's own re-check count, so a misconfigured adapter
+# cannot spend the whole cleanup budget re-asking.
+DELETE_SETTLE_RECHECK_CAP = 6
 DIAGNOSTIC_BOUND_S = 15
 PYTHON_BINARY = "python3"
 MINIMAL_ENV = ("PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8")
@@ -731,10 +764,18 @@ class _Run:
     # the local runner's host, whose `/tmp` outlives it -- left behind.
     detached_seq: Iterator[int] = field(default_factory=itertools.count)
     detached_nonce: str = field(default_factory=lambda: os.urandom(4).hex())
+    # The wakefulness mechanism this run's backend uses (`ports`' two
+    # values): `tasks` probes the guest's Tasks socket and holds with
+    # tasks; `lease` takes the control-plane keep-awake lease at
+    # provisioning and never asks the guest socket. Set once at framing
+    # from the api the run carries.
+    wakefulness: str = WAKEFULNESS_TASKS
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
-    # under a run. Empty until the first detached exec asks.
+    # under a run. Empty until the first detached exec asks -- or, on a
+    # lease-wakefulness run, until this dict records that the decision
+    # was made without asking ("lease").
     exec_hold_socket: dict[str, bool] = field(default_factory=dict)
     # The run's own neutral directory. A live Sprite's filesystem is its
     # own, so the shared default is private there; the local runner's
@@ -1063,17 +1104,66 @@ class _Destroyer:
         return "deleted"
 
     def _verified_absent(self, telemetry: Telemetry, trigger: Trigger) -> bool:
-        try:
-            present = telemetry.span(
-                "verify",
-                "existence check",
-                lambda: self._api.exists(self._name),
-                {"trigger": trigger},
-                lambda found: {"present": found},
+        """The existence check that decides verified, with the delete
+        settle re-checks a backend that names them earns: a delete the
+        control plane confirmed can still be followed by a check that
+        briefly reports the Sprite present (the read-after-delete lag the
+        2026-12-09 sweep measured on the beta), so the verdict waits that
+        lag out on a bounded schedule -- each attempt its own recorded
+        span -- before NOT verified is declared. A backend that names no
+        re-checks checks once, exactly as before. A Sprite still present
+        at the end is the verdict's answer either way: the ledger record
+        stays for the sweep."""
+        rechecks = _delete_settle_rechecks(self._api)
+        attempt = 0
+        while True:
+            step = (
+                "existence check" if attempt == 0 else f"existence re-check {attempt}"
             )
-        except BoundaryError:
-            return False
-        return not present
+            try:
+                present = telemetry.span(
+                    "verify",
+                    step,
+                    lambda: self._api.exists(self._name),
+                    {"trigger": trigger},
+                    lambda found: {"present": found},
+                )
+            except BoundaryError:
+                return False
+            if not present:
+                return True
+            if attempt >= rechecks:
+                return False
+            wait = min(
+                DELETE_SETTLE_BASE_S * 2**attempt,
+                DELETE_SETTLE_MAX_S,
+                max(self._budget_left(), 0.0),
+            )
+            if wait <= 0.0:
+                return False
+            attempt += 1
+            telemetry.record(
+                "verify",
+                "delete settle wait",
+                {
+                    "trigger": trigger,
+                    "attempt": attempt,
+                    "wait_s": round(wait, 1),
+                    "present": True,
+                },
+            )
+            _sleep(wait)
+
+
+def _delete_settle_rechecks(api: SpritesApi) -> int:
+    """The delete settle re-checks the backend behind one api earns: the
+    adapter's own count, capped, and zero for an api that names none --
+    the fakes, the Sprites 1 client and every existing consumer keep the
+    single check they were built with."""
+    value = getattr(api, "delete_settle_rechecks", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return min(value, DELETE_SETTLE_RECHECK_CAP)
 
 
 def destroy_runner(
@@ -1149,6 +1239,7 @@ def _frame(
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
+        wakefulness=wakefulness_of(api),
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     ledger.record(run.name)
@@ -2312,6 +2403,14 @@ def _provision(run: _Run) -> None:
             "another review of this commit may be using it."
         ) from exc
     run.create.outcome = "settled"
+    if run.wakefulness == WAKEFULNESS_LEASE:
+        # The lease goes before the first long-running command: a quiet
+        # exec is not activity, and the setup or toolchain phase this
+        # provisioning may run next can hold the runner silent for
+        # minutes. A lease that still cannot be had is recorded, never
+        # fatal -- the execs' long polls are the activity fallback --
+        # and the failure's evidence rides the record.
+        _lease_awake(run, "lease the runner", "lease failed; long polls stand in")
     spec = run.setup if run.setup is not None and run.setup.commands else None
     if run.toolchain is not None:
         # The baked toolchain (issue #819, D95's archive stand-in) is
@@ -2426,10 +2525,25 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
+    _lease_awake(
+        run, "lease the run", "lease failed; the controller's task hold takes over"
+    )
+
+
+def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
+    """The keep-awake lease one wakefulness decision takes, on the verdict
+    schedule like every control-plane call: the span is the decision's own
+    record -- taken, with its length -- and a lease that still fails is
+    recorded with its failure evidence, never fatal. What the failure
+    means is the caller's: a tasks-wakefulness fork reads the report and
+    holds the runner with the guest task hold (round-8 review of #1071);
+    a lease-wakefulness runner's fallback is the execs' long polls, so
+    the lease is latency insurance either way, not correctness."""
+    api, t = run.api, run.telemetry
     lease = _lease_ms(run)
     try:
         t.span(
-            "keep-awake", "lease the run",
+            "keep-awake", step,
             lambda: _control_retries(
                 run, "keep-awake", "lease",
                 lambda: api.keep_awake(run.name, lease),
@@ -2437,15 +2551,9 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
             {"duration_ms": lease},
         )  # fmt: skip
     except BoundaryError as exc:
-        # The lease is the fork's wakefulness mechanism: a refused or lost
-        # one is retried on the verdict schedule, and one that still fails
-        # is recorded and reported -- the coordinator reads the report and
-        # keeps the controller-held task hold for this runner, so a fork
-        # never runs with no wakefulness mechanism at all (round-8 review
-        # of #1071).
         t.record(
-            "keep-awake", "lease failed; the controller's task hold takes over",
-            {"duration_ms": lease},
+            "keep-awake", on_fail,
+            {"duration_ms": lease, **failure_evidence(exc)},
             status=ERROR, error=str(exc),
         )  # fmt: skip
         LEASE_LOST.set(True)
@@ -3095,7 +3203,15 @@ class _ExecHold:
     (`_detached_poll_script`'s `long_wait`) -- the request itself is the
     activity. A socket seen present whose create then fails is never
     absorbed into that fallback: the fallback is for a socket the image
-    does not have, not for one that refused."""
+    does not have, not for one that refused.
+
+    On a lease-wakefulness run the socket is never asked at all: the
+    backend's wakefulness is the control-plane keep-awake lease
+    provisioning took before the first long-running command, and the
+    polls are long polls -- the request itself the activity -- whether
+    that lease landed or not. A guest Tasks socket this backend carries
+    is never this run's dependency, so a beta whose guest Tasks POST
+    fails cannot fail an exec here."""
 
     def __init__(self, run: _Run, name: str) -> None:
         self._run = run
@@ -3107,11 +3223,26 @@ class _ExecHold:
     @property
     def long_poll(self) -> bool:
         """Whether this exec's polls are long polls: True when no hold
-        could be made because the guest carries no Tasks socket."""
+        could be made because the guest carries no Tasks socket, or
+        because the run's wakefulness is the control-plane lease."""
         return self._client is None
 
     def start(self) -> None:
         run = self._run
+        if run.wakefulness == WAKEFULNESS_LEASE:
+            # One decision per run, the probe's own cadence: the lease
+            # provisioning took is this run's wakefulness, the guest
+            # Tasks socket is never asked, and the polls are long polls
+            # -- the poll request itself the activity -- whether the
+            # lease landed or not.
+            if "lease" not in run.exec_hold_socket:
+                run.exec_hold_socket["lease"] = True
+                run.telemetry.record(
+                    "keepalive",
+                    "wakefulness decided",
+                    {"path": "control-plane lease; exec polls are long polls"},
+                )
+            return
         if not run.exec_hold_socket:
             _code, text = _exec(
                 run,
@@ -3126,8 +3257,17 @@ class _ExecHold:
             run.exec_hold_socket["present"] = HOLD_SOCKET_TAG + "present" in text
         if not run.exec_hold_socket["present"]:
             return
-        self._client = ExecTaskClient(Session(run))
-        self._client.create(self._name)
+        client = ExecTaskClient(Session(run))
+        # The create is its own quiet span: a hold the guest refuses is
+        # this exec's failure, and the span is where its guest exit text
+        # and HTTP status land -- not only in the runner note the draft
+        # would carry. A hold that lands records nothing (span_quiet):
+        # the exec hold's cadence is not an event, exactly as its polls
+        # are not.
+        run.telemetry.span_quiet(
+            "keepalive", "task hold create", lambda: client.create(self._name)
+        )
+        self._client = client
         self._refreshed_at = run.deadline.clock.monotonic()
 
     def refresh_due(self) -> None:
@@ -3136,13 +3276,17 @@ class _ExecHold:
         the Tasks PUT is an upsert, so a post-release refresh would
         resurrect the hold the exec just released. A refresh that fails
         raises -- the exec fails closed, and `release` still runs
-        through the caller's `finally`."""
+        through the caller's `finally`; its own span carries the guest
+        exit text and status the failure had."""
         if self._client is None or self._released:
             return
         now = self._run.deadline.clock.monotonic()
         if now - self._refreshed_at < REFRESH_S:
             return
-        self._client.refresh(self._name)
+        client = self._client
+        self._run.telemetry.span_quiet(
+            "keepalive", "task hold refresh", lambda: client.refresh(self._name)
+        )
         self._refreshed_at = self._run.deadline.clock.monotonic()
 
     def release(self) -> None:
@@ -3161,7 +3305,7 @@ class _ExecHold:
             self._run.telemetry.record(
                 "keepalive",
                 "exec hold delete failed",
-                {},
+                failure_evidence(exc) if isinstance(exc, BoundaryError) else {},
                 status=ERROR,
                 error=str(exc),
             )
