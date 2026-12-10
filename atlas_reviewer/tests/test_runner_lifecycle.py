@@ -4986,6 +4986,43 @@ def test_a_failed_concurrent_probe_still_destroys_the_survivors():
     assert api.live_names() == ()
 
 
+def test_concurrent_probe_failures_raise_the_lowest_index_and_name_the_rest():
+    """Thread-completion order is arbitrary, so which sibling's error
+    surfaced used to be a race, and the other failures and the passing
+    runner were dropped. A mutant going back to the first-appended failure
+    (or to completion order) fails here: the runner at index 1 is held
+    until index 2 has failed, so index 2 appends first, yet index 1's error
+    is the one raised, with a note naming index 2 and the one passing
+    runner."""
+    gate = threading.Event()
+
+    class TwoRefused(FakeSprites):
+        def create(self, name):
+            if name == names[2]:
+                try:
+                    raise RefusedError("Sprites HTTP 409: late-index refusal")
+                finally:
+                    gate.set()
+            if name == names[1]:
+                gate.wait(_SYNC_WAIT_S)
+                time.sleep(0.1)
+                raise RefusedError("Sprites HTTP 409: low-index refusal")
+            super().create(name)
+
+    api = TwoRefused(rules=OK_RULES)
+    clock = FakeClock()
+    names = [runner_name(clock) for _ in range(3)]
+    with pytest.raises(CreateRefusedError, match="low-index refusal") as raised:
+        probe_concurrently(
+            api, MemoryLedger(), TOOLS, names=names, deadline_s=60, clock=clock
+        )
+    notes = "\n".join(raised.value.__notes__)
+    assert "2 of 3 concurrent probe runners failed" in notes
+    assert names[2] in notes and "late-index refusal" in notes
+    assert "1 passed" in notes
+    assert api.live_names() == ()
+
+
 def test_a_concurrent_probe_thread_crash_is_raised_after_every_destroy():
     class Crashes(FakeSprites):
         def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):

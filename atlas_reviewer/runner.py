@@ -1695,10 +1695,11 @@ def probe_concurrently(
     probed, destroyed in its own thread -- and every thread is joined
     before this returns, so no Sprite outlives the probe whatever any
     sibling did; a thread that ended without an outcome is the failure
-    it is, raised after the joins. The telemetry is one shared sink: the
+    it is, raised after the joins -- the lowest-index runner's error,
+    with a note naming the siblings that also failed. The telemetry is one shared sink: the
     runners' events interleave in it, in the order they happened."""
     outcomes: list[ProbeOutcome | None] = [None] * len(names)
-    failures: list[BaseException] = []
+    failures: list[tuple[int, BaseException]] = []
 
     def probe_one(index: int, name: str) -> None:
         try:
@@ -1707,7 +1708,7 @@ def probe_concurrently(
                 clock=clock, telemetry=telemetry, first_frame_s=first_frame_s,
             )  # fmt: skip
         except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
-            failures.append(exc)
+            failures.append((index, exc))
 
     threads = [
         threading.Thread(
@@ -1730,7 +1731,21 @@ def probe_concurrently(
     for thread in threads:
         thread.join()
     if failures:
-        raise failures[0]
+        # Thread-completion order is arbitrary, so the one error raised is
+        # the lowest-index runner's, and a note names the siblings that
+        # also failed and how many runners passed, rather than dropping them.
+        failures.sort(key=lambda pair: pair[0])
+        first = failures[0][1]
+        others = ", ".join(
+            f"{names[i]} ({type(e).__name__}: {e})" for i, e in failures[1:]
+        )
+        first.add_note(
+            f"{len(failures)} of {len(names)} concurrent probe runners failed"
+            f" (raised here: {names[failures[0][0]]})"
+            + (f"; also failed: {others}" if others else "")
+            + f"; {len(names) - len(failures)} passed"
+        )
+        raise first
     if any(outcome is None for outcome in outcomes):
         raise BoundaryError("a concurrent probe thread ended without an outcome")
     return tuple(outcome for outcome in outcomes if outcome is not None)
