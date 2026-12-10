@@ -55,6 +55,7 @@ from atlas_reviewer.bench_fetch import (
     supplied_revision as bench_supplied_revision,
 )
 from atlas_reviewer.bench_judge import (
+    JUDGE_OUTPUT_TOKENS,
     OpenRouterJudge,
     ScriptedJudge,
     planned_judge_prompts,
@@ -403,21 +404,19 @@ PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 # actual spend sits far below it.
 ENV_PROBE_CEILING_USD = "ATLAS_PROBE_CEILING_USD"
 DEFAULT_PROBE_CEILING_USD = Decimal("10.00")
-# The judge's per-call output cap, and so the reservation each judge call
-# makes (issue #1148). Priced at the model's whole default output cap, a
-# judge call reserved dollars where the run spent cents, and a probe whose
-# real cost fit a small ceiling was refused as over it. The figure for an
-# observed judge reply is a working estimate, not a measurement: no judge
-# token log is committed, and the issue's report is the only evidence
-# (planned reservations of $0.62-$4.01 a PR against cents spent). The cap
-# is twice that figure, never below the floor, which stays well above one
-# short verdict so a reply with some reasoning is not cut off. For the
-# judge's one call the floor, not the headroom, sets the cap (300 x 2 is
-# below it); the headroom bites only where the verify step's merge call
-# scales the estimate by the row count (four rows or more). The judge cap
-# is below the vendor's 3000-token target on purpose: the reply is a
-# short list of matched numbers, and the vendor figure is recorded, not
-# sent (see #1147). The probe
+# A probe call's output cap is its reservation (issue #1148). Priced at
+# the model's whole default output cap, a call reserved dollars where the
+# run spent cents, and a probe whose real cost fit a small ceiling was
+# refused as over it. The verify step's merge call is therefore sized to
+# an estimate: the observed per-reply figure is a working estimate, not a
+# measurement (no token log is committed, and the issue's report of
+# planned reservations of $0.62-$4.01 a PR against cents spent is the
+# only evidence), times the rows it judges, times the headroom, never
+# below the floor, which stays well above one short verdict so a reply
+# with some reasoning is not cut off. The judge's calls are not sized by
+# these: the live judge sends the vendor's 3000-token cap as its
+# `max_tokens` (#1147), so its step is sized to `JUDGE_OUTPUT_TOKENS` and
+# the plan and reservation price what the request carries. The probe
 # prints the per-call spend it observed so the estimate can be corrected.
 PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS = 300
 PROBE_JUDGE_HEADROOM = 2
@@ -4522,15 +4521,16 @@ def _bench_provider(
 
 
 def probe_judge_output_cap_tokens() -> int:
-    """The output cap one judge call is sized to: the observed reply
-    estimate with its headroom, never below the floor."""
-    return probe_verify_output_cap_tokens(1)
+    """The output cap one judge call is sized to: the vendor's cap, the
+    `max_tokens` the live judge sends, so the reservation is priced from
+    what the request carries (#1147)."""
+    return JUDGE_OUTPUT_TOKENS
 
 
 def probe_verify_output_cap_tokens(row_count: int) -> int:
     """The output cap the verify step's merge call is sized to: the
-    observed per-call estimate times the rows it judges, with the same
-    headroom, never below the floor. One row is the judge's call."""
+    observed per-call estimate times the rows it judges, with the
+    headroom, never below the floor."""
     return max(
         PROBE_JUDGE_OUTPUT_FLOOR_TOKENS,
         row_count * PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS * PROBE_JUDGE_HEADROOM,

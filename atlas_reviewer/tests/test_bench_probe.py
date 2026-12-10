@@ -1972,11 +1972,12 @@ def test_a_cheap_probe_fits_a_small_ceiling_and_prints_its_figures(
     tmp_path, monkeypatch
 ):
     """Issue #1148: the judge's and verify step's reservations are sized
-    to the estimated reply, not the model's whole output cap, so a probe
-    whose real cost is cents fits a $0.25 ceiling that the worst-case plan
+    to the estimated reply or the vendor cap, not the model's whole output
+    cap, so a probe
+    whose real cost is cents fits a $0.50 ceiling that the worst-case plan
     refused. The probe prints the planned reservation and the per-call
     spend it observed. Fails on revert of the sizing, where the five judge
-    calls reserve the default cap and the plan is refused over $0.25."""
+    calls reserve the default cap and the plan is refused over $0.50."""
     rows, fixture, _fake, factory = _ceiling_probe_world(tmp_path)
     run_file = tmp_path / "probe" / "run.json"
     findings = [
@@ -2001,7 +2002,7 @@ def test_a_cheap_probe_fits_a_small_ceiling_and_prints_its_figures(
     monkeypatch.setattr(cli, "_probe_review", review)
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
-        [*_live_probe_argv(rows, fixture, tmp_path), "--probe-ceiling-usd", "0.25"],
+        [*_live_probe_argv(rows, fixture, tmp_path), "--probe-ceiling-usd", "0.50"],
         env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
         out=out,
         err=err,
@@ -2015,13 +2016,15 @@ def test_a_cheap_probe_fits_a_small_ceiling_and_prints_its_figures(
 
 
 def test_the_probe_output_caps_follow_the_estimate_floor_and_headroom():
-    """The judge's cap is the observed estimate times the headroom, never
-    below the floor; the verify call's scales with the row count. The
-    step limits carry the cap and keep a valid reasoning hint. Fails if
-    the floor, the headroom or the row scaling is dropped."""
+    """The judge's cap is the vendor's 3000, the `max_tokens` its request
+    sends, so its reservation is priced from what is sent (#1147); the
+    verify call's is the observed estimate times the headroom and the row
+    count, never below the floor. The step limits carry the cap and keep a
+    valid reasoning hint. Fails if the judge's cap drifts from the vendor's
+    figure, or the floor, the headroom or the row scaling is dropped."""
     floor = cli.PROBE_JUDGE_OUTPUT_FLOOR_TOKENS
     per_row = cli.PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS * cli.PROBE_JUDGE_HEADROOM
-    assert cli.probe_judge_output_cap_tokens() == max(floor, per_row)
+    assert cli.probe_judge_output_cap_tokens() == 3000
     assert cli.probe_verify_output_cap_tokens(0) == floor
     big = floor // per_row + 5
     assert cli.probe_verify_output_cap_tokens(big) == big * per_row

@@ -651,23 +651,35 @@ def test_the_report_lists_the_sampling_the_judge_sent_and_what_it_did_not():
 
 
 def test_the_live_judge_sends_its_sampling_on_the_request_and_reports_it_once_served():
-    """`OpenRouterJudge.match` passes `SENT_JUDGE_SAMPLING` to the provider
-    and reports it applied only after a call was served. Calls the judge
-    with a recording provider: a mutant that drops the `sampling` argument
-    leaves it empty, and one that reports before any call fails the
-    first assertion."""
-    seen: list[dict[str, float] | None] = []
+    """`OpenRouterJudge.match` passes all four vendor settings to the
+    provider (sampling, the 3000-token cap, thinking off) and reports them
+    applied, with the report reading `pinned`, only after a call was
+    served. Calls the judge with a recording provider: a mutant that drops
+    the `sampling`, `max_output_tokens` or `reasoning_off` argument fails
+    the `seen` assertion, one that reports before any call fails the first
+    assertion, and one that reports only the two sampling parameters
+    leaves `pinned` False."""
+    seen: list[tuple[dict[str, float] | None, int | None, bool]] = []
 
     class Recorder:
-        def complete(self, prompt, *, sampling=None):
-            seen.append(sampling)
+        def complete(
+            self, prompt, *, sampling=None, max_output_tokens=None, reasoning_off=False
+        ):
+            seen.append((sampling, max_output_tokens, reasoning_off))
             return "[1]"
 
     judge = bench_judge.OpenRouterJudge("m", Recorder())  # type: ignore[arg-type]
     assert judge.applied_sampling() == {}
+    assert (
+        bench_judge.vendor_metric([_row()], [], judge)["judge_sampling"]["pinned"]
+        is False
+    )
     assert judge.match("app.py", "n", "1-1", ["r"], ["1-1"]) == (1,)
-    assert seen == [{"temperature": 0, "top_p": 0.95}]
-    assert judge.applied_sampling() == {"temperature": 0, "top_p": 0.95}
+    assert seen == [({"temperature": 0, "top_p": 0.95}, 3000, True)]
+    assert judge.applied_sampling() == bench_judge.VENDOR_JUDGE_SAMPLING
+    after = bench_judge.vendor_metric([_row()], [], judge)["judge_sampling"]
+    assert after["pinned"] is True
+    assert after["not_applied"] == []
 
 
 def test_a_generated_comment_on_a_file_with_no_references_judges_nothing():

@@ -1777,7 +1777,11 @@ grouping by path, one judge call per generated comment, greedy
 deduplication, the three rates) is computed with the benchmark's own
 judge prompt behind a judge port: a scripted judge offline, the live
 judge from the operator's machine with its own key, never recomputed
-with a different judge. Both model-backed sections name the model that
+with a different judge. The live judge sends the vendor's four call
+settings on every request (temperature 0, top_p 0.95, a 3,000-token
+output cap, reasoning disabled) and refuses a route that cannot take
+one; the vendor section's `judge_sampling.pinned` is true only once a
+served call carried all four. Both model-backed sections name the model that
 ran -- the vendor section its judge model, the verification section its
 verify model -- and both are always present, carrying a `not_run`
 reason when nothing ran, so an uncomputed number is never read as a

@@ -49,23 +49,25 @@ procedure are transcribed from."""
 
 JUDGE_PROMPT_VERSION = "match_llm_file_level@" + VENDOR_EVAL_REVISION[:12]
 
+JUDGE_OUTPUT_TOKENS = 3000
+
 VENDOR_JUDGE_SAMPLING = {
     "temperature": 0,
     "top_p": 0.95,
-    "max_output_tokens": 3000,
+    "max_output_tokens": JUDGE_OUTPUT_TOKENS,
     "thinking": "disabled",
 }
 """The vendor's own judge call settings at the pinned revision
 (`match_llm_file_level`'s chat call) -- the call's TARGETS. The live
-judge sends the ones in `SENT_JUDGE_SAMPLING` on its request; the report
-records the targets, what was sent, and which were not (#1147)."""
+judge sends all four on its request (#1147): `SENT_JUDGE_SAMPLING` as
+request parameters, the output cap as the call's `max_tokens` and
+`thinking` disabled as `reasoning: {"enabled": false}`. The report
+records the targets, what was sent, and which were not."""
 
 SENT_JUDGE_SAMPLING: dict[str, float] = {"temperature": 0, "top_p": 0.95}
-"""The targets the live judge puts on its request. `max_output_tokens`
-and `thinking` are not sent: the provider's request carries its own
-`max_tokens` (priced by the step budget) and reasoning object, and this
-adapter has no per-call override for either. They stay in the report as
-not applied, so the sampling reads as not fully pinned."""
+"""The targets the live judge sends as plain request parameters. The
+vendor's output cap, `JUDGE_OUTPUT_TOKENS`, is the `max_tokens` every
+live judge call sends and the figure its reservation is priced from."""
 
 _ARRAY = re.compile(r"\[[\d,\s]*\]")
 
@@ -190,21 +192,22 @@ class OpenRouterJudge:
     route and the spend. The vendor's
     own judge call pins its sampling (temperature 0, top_p 0.95, 3000
     output tokens, thinking disabled) -- recorded in the vendor section
-    as the benchmark's call shape. This transport sends temperature and
-    top_p on every request and refuses a route that cannot take them;
-    the output cap and thinking are not sent, and the report lists them
-    as not applied rather than smoothing the gap over."""
+    as the benchmark's call shape. This transport sends all four on
+    every request: temperature and top_p as parameters, the 3000-token
+    cap as the call's `max_tokens` (the reservation is priced from it),
+    and thinking off as `reasoning: {"enabled": false}`. It refuses a
+    route that cannot take any of them rather than dropping one."""
 
     model: str
     provider: OpenRouterProvider
     calls: list[str] = field(default_factory=list)
 
-    def applied_sampling(self) -> dict[str, float]:
-        """The settings that rode a served request: `SENT_JUDGE_SAMPLING`
-        once a call has been served, empty before any. The provider
-        refuses a call whose endpoints cannot take them, so a served call
-        carried them."""
-        return dict(SENT_JUDGE_SAMPLING) if self.calls else {}
+    def applied_sampling(self) -> dict[str, Any]:
+        """The settings that rode a served request: all four vendor
+        targets once a call has been served, empty before any. The
+        provider refuses a call whose endpoints cannot take any of them,
+        so a served call carried them."""
+        return dict(VENDOR_JUDGE_SAMPLING) if self.calls else {}
 
     def match(
         self,
@@ -224,7 +227,12 @@ class OpenRouterJudge:
                 reference_lines,
             ),
         )
-        reply = self.provider.complete(prompt, sampling=SENT_JUDGE_SAMPLING)
+        reply = self.provider.complete(
+            prompt,
+            sampling=SENT_JUDGE_SAMPLING,
+            max_output_tokens=JUDGE_OUTPUT_TOKENS,
+            reasoning_off=True,
+        )
         self.calls.append(path)
         return parse_matched(reply, len(reference_notes))
 
