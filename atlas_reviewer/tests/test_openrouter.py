@@ -2510,8 +2510,9 @@ def test_a_null_max_prompt_tokens_is_no_ceiling_on_either_path():
     # rates are the max price (#695).
     assert sent["provider"]["max_price"] == {"prompt": 2.0, "completion": 10.0}
     call = resolve_per_call(AgenticLimits().resolve(), terms)
-    assert call.max_output_tokens == 128_000
-    assert call.max_input_tokens == 1_000_000 - 128_000
+    # The 128_000 completion limit is held to the 16_000 default ceiling.
+    assert call.max_output_tokens == 16_000
+    assert call.max_input_tokens == 1_000_000 - 16_000
     lens = OpenRouterLensModel(adapter)
     lens.per_call = AgenticLimits().resolve()
     lens.turn(request())
@@ -2817,3 +2818,107 @@ def test_install_limits_refuses_to_recap_a_budget_that_already_ran():
     assert refused.budget.refusals
     with pytest.raises(BoundaryError, match="it is not replaced"):
         refused.install_limits(step)
+
+
+def test_pinned_sampling_reaches_the_request_body():
+    """A completion called with `sampling` carries each named parameter
+    on the chat request. A mutant that drops `payload.update(sampling)`
+    sends neither."""
+    params = zdr_payload(parameters=["reasoning", "max_tokens", "temperature", "top_p"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    provider(fake).complete(SMALL, sampling={"temperature": 0, "top_p": 0.95})
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert sent["temperature"] == 0
+    assert sent["top_p"] == 0.95
+
+
+def test_a_completion_without_sampling_sends_no_sampling_parameters():
+    fake = OpenRouterFake(reply(completion()))
+    provider(fake).complete(SMALL)
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert "temperature" not in sent and "top_p" not in sent
+
+
+def test_pinned_sampling_the_route_cannot_take_refuses_before_any_request():
+    """An endpoint that does not list `top_p` refuses the call, records
+    the refusal and sends no chat request. A mutant that drops the
+    supported check sends the request without the parameter or lets the
+    router decide."""
+    params = zdr_payload(parameters=["reasoning", "max_tokens", "temperature"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    adapter = provider(fake)
+    with pytest.raises(BoundaryError, match="top_p"):
+        adapter.complete(SMALL, sampling={"temperature": 0, "top_p": 0.95})
+    assert fake.chat_requests() == []
+    assert any("top_p" in refusal for refusal in adapter.budget.refusals)
+
+
+def test_a_per_call_output_cap_is_the_max_tokens_sent_and_the_reservation_priced():
+    """`max_output_tokens` replaces the budget's cap for that call: the
+    request carries it as `max_tokens`, the reasoning hint stays below it,
+    and the reservation is the default call's reservation less the
+    output-rate difference. A mutant that sends the cap but prices the
+    budget's own fails the reservation assertion; one that drops the
+    override leaves `max_tokens` at 24,000."""
+    default_fake = OpenRouterFake(reply(completion()))
+    default = provider(default_fake)
+    default.complete(SMALL)
+    capped_fake = OpenRouterFake(reply(completion()))
+    capped = provider(capped_fake)
+    capped.complete(SMALL, max_output_tokens=3000)
+    sent = json.loads(capped_fake.chat_requests()[0][3])
+    assert sent["max_tokens"] == 3000
+    assert sent["reasoning"]["max_tokens"] < 3000
+    terms, _ = capped.load_terms()
+    rate = max(terms.completion_rate, terms.reasoning_rate)
+    assert (
+        default.budget.calls[0].reserved_usd - capped.budget.calls[0].reserved_usd
+        == (24_000 - 3000) * rate
+    )
+    assert capped.budget.limits.max_output_tokens == 24_000
+
+
+def test_a_per_call_output_cap_above_the_route_limit_refuses_before_any_request():
+    """A cap over the route's completion limit refuses and records the
+    refusal without a chat request. A mutant that checks the budget's own
+    cap instead of the call's sends it."""
+    fake = OpenRouterFake(
+        reply(completion()), zdr=reply(zdr_payload(max_completion_tokens=8_192))
+    )
+    adapter = provider(fake, max_output_tokens=6_000, reasoning_max_tokens=3_000)
+    with pytest.raises(BudgetRefusedError, match="completion limit"):
+        adapter.complete(SMALL, max_output_tokens=9_000)
+    assert fake.chat_requests() == []
+    assert adapter.budget.refusals
+
+
+def test_reasoning_off_sends_reasoning_disabled_in_place_of_the_hint():
+    """`reasoning_off` puts `reasoning: {"enabled": false}` on the request
+    and no token hint or `exclude`. A mutant that ignores the flag sends
+    the usual hint object."""
+    fake = OpenRouterFake(reply(completion()))
+    provider(fake).complete(SMALL, reasoning_off=True)
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert sent["reasoning"] == {"enabled": False}
+
+
+def test_reasoning_off_on_a_route_that_does_not_list_reasoning_refuses():
+    """A route whose rows omit `reasoning` cannot be told to stop thinking,
+    so the call refuses before any request and records it. A mutant that
+    skips the check sends a request with no reasoning control at all."""
+    params = zdr_payload(parameters=["max_tokens"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    adapter = provider(fake)
+    with pytest.raises(BoundaryError, match="thinking cannot be turned off"):
+        adapter.complete(SMALL, reasoning_off=True)
+    assert fake.chat_requests() == []
+    assert any("reasoning" in refusal for refusal in adapter.budget.refusals)
+
+
+def test_a_per_call_output_cap_below_two_refuses():
+    """The reasoning hint needs room under the cap, so a cap under 2
+    refuses rather than building invalid limits."""
+    fake = OpenRouterFake(reply(completion()))
+    with pytest.raises(BudgetRefusedError, match="below 2"):
+        provider(fake).complete(SMALL, max_output_tokens=1)
+    assert fake.chat_requests() == []

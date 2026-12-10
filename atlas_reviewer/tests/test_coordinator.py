@@ -4264,6 +4264,41 @@ def test_a_pooled_review_renders_the_grounding_pre_pass_section(tmp_path):
     assert "## Tool coverage (grounding pre-pass)" in draft
 
 
+def test_the_merge_base_grounding_budget_line_reaches_the_shared_memo(
+    tmp_path, monkeypatch
+):
+    """Issue #1012: `review_lenses` reads the merge-base `REVIEW.md`'s
+    `review_grounding_budget_seconds:` line and builds the review's shared
+    grounding memo with it; with no line the memo carries None, so the
+    bridge's default stands. Kills the dropped hop (the memo built with
+    no budget) and a read from the head tree instead of the merge base."""
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.tests.agentic import BASE_FILES, HEAD_FILES
+
+    built: list[float | None] = []
+    real = coordinator.SharedGrounding
+
+    def recording(**kwargs):
+        built.append(kwargs.get("budget_s"))
+        return real(**kwargs)
+
+    monkeypatch.setattr(coordinator, "SharedGrounding", recording)
+    line = b"review_grounding_budget_seconds: 777\n"
+    for base, head in (
+        ({**BASE_FILES, "REVIEW.md": line}, HEAD_FILES),
+        (BASE_FILES, {**HEAD_FILES, "REVIEW.md": line}),
+    ):
+        _lenses(
+            tmp_path,
+            [LENS],
+            ScriptedLensModel([READ_ALL, _acknowledge]),
+            the_trees=SourceTrees(
+                source_tarball(base, TOP), source_tarball(head, TOP), OLD, HEAD
+            ),
+        )
+    assert built == [777.0, None]
+
+
 def test_a_fleets_fallback_runner_takes_the_task_hold(tmp_path):
     """The hold is decided per provisioning: the forked runner runs
     hold-less under its keep-awake lease, and a lens's own provisioned

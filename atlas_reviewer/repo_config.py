@@ -47,6 +47,12 @@ Today's keys:
   either direction (D81 Q2 keeps D68's semantics), and the ceiling
   actually used is resolved by `review_wide.resolve_ceiling` and named
   in the draft and the post through D68's ceiling note.
+- `review_grounding_budget_seconds:` (issue #1012) -- the wall budget of
+  the grounding pre-pass that runs the repo's declared CI commands, a
+  whole number of seconds from 1 to `GROUNDING_BUDGET_MAX_S`; absent or
+  unusable, the bridge's default (600 s) stands. Read from the
+  merge-base tree like the wall line, so a PR cannot raise its own
+  budget.
 - `review_lens_include:` / `review_lens_exclude:` (D69) -- the lens
   preference that overrides the picker's guideline, applied by
   `picker`, whose protection set is the manifest's whole `tier: floor`
@@ -177,6 +183,14 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 # with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
+# The `REVIEW.md` line the reviewed repo sets the grounding pre-pass's
+# wall budget with (issue #1012): whole seconds, the wall line's grammar,
+# held to GROUNDING_BUDGET_MAX_S -- the review wall's own default, so one
+# repo line cannot ask for a pass longer than a default review.
+GROUNDING_BUDGET_LINE = re.compile(
+    r"^review_grounding_budget_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+GROUNDING_BUDGET_MAX_S = 3600
 # The `REVIEW.md` lines the reviewed repo names its review's model tier
 # with (D1172): one of the three tier names, and a comma-separated list
 # of path patterns whose changes run on the strong tier.
@@ -221,6 +235,14 @@ _UNUSABLE_WALL_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_wall_seconds: line that is not a whole number of seconds from 1 "
     "to 999999; it is ignored and the derived review wall stands"
+)
+# What a seen-but-unusable grounding budget line says (issue #1012):
+# fail-open, named, and the default it falls back to.
+_UNUSABLE_GROUNDING_BUDGET_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} carries a "
+    "review_grounding_budget_seconds: line that is not a whole number of "
+    f"seconds from 1 to {GROUNDING_BUDGET_MAX_S}, or has more than one; it "
+    "is ignored and the default grounding budget stands"
 )
 # What a seen-but-unusable lens preference line says (D69): the
 # guideline stands, and the note says the lines were seen and ignored.
@@ -753,6 +775,17 @@ class WallRead:
 
 
 @dataclass(frozen=True)
+class GroundingBudgetRead:
+    """What the reviewed repo's merge-base `REVIEW.md` said about the
+    grounding pre-pass's wall budget (issue #1012): `value` is the repo's
+    budget in seconds, None when there is none; `note` is controller
+    text, non-empty only when a budget line was seen and ignored."""
+
+    value: float | None
+    note: str
+
+
+@dataclass(frozen=True)
 class LensPreferencesRead:
     """What the reviewed repo's merge-base `REVIEW.md` said about lens
     selection (D69): `preferences` is the override of the picker's
@@ -849,6 +882,29 @@ def _wall_value(text: str) -> WallRead:
             return WallRead(None, _UNUSABLE_WALL_NOTE)
         found = float(int(raw))
     return WallRead(found, "")
+
+
+def _grounding_budget_value(text: str) -> GroundingBudgetRead:
+    """The `review_grounding_budget_seconds:` line's value (issue #1012).
+    One line, one value; no line reads as absent (empty note); a line
+    that is present but not a whole number of seconds from 1 to
+    `GROUNDING_BUDGET_MAX_S` -- or more than one line -- reads as
+    unusable, with the note that says so. Fence-blind, as the wall line
+    is."""
+    found: float | None = None
+    for line in text.splitlines():
+        match = GROUNDING_BUDGET_LINE.match(line)
+        if match is None:
+            continue
+        raw = (match.group(1) or "").strip()
+        if (
+            found is not None
+            or not _WALL_VALUE.fullmatch(raw)
+            or not 1 <= int(raw) <= GROUNDING_BUDGET_MAX_S
+        ):
+            return GroundingBudgetRead(None, _UNUSABLE_GROUNDING_BUDGET_NOTE)
+        found = float(int(raw))
+    return GroundingBudgetRead(found, "")
 
 
 _UNUSABLE_TIER_NOTE = (
@@ -1133,6 +1189,7 @@ _KNOWN_KEYS = frozenset(
     {
         "review_ceiling_usd",
         "review_wall_seconds",
+        "review_grounding_budget_seconds",
         "review_model_tier",
         "review_strong_paths",
         "review_fast_paths",
@@ -1260,6 +1317,7 @@ class RepoConfig:
     unsupported_notes: tuple[str, ...] = ()
     wall: WallRead = WallRead(None, "")
     model_tier: ModelTierRead = ModelTierRead()
+    grounding_budget: GroundingBudgetRead = GroundingBudgetRead(None, "")
 
 
 def read_repo_config(
@@ -1306,6 +1364,11 @@ def read_repo_config(
                 "review_fast_paths: lines, if any, were not read; the standard "
                 "model tier stands",
             ),
+            grounding_budget=GroundingBudgetRead(
+                None,
+                bound + "review_grounding_budget_seconds: line, if any, was "
+                "not read; the default grounding budget stands",
+            ),
         )
     if text is None:
         return RepoConfig(
@@ -1320,6 +1383,7 @@ def read_repo_config(
         _unsupported_notes(text),
         _wall_value(text),
         _model_tier(text),
+        _grounding_budget_value(text),
     )
 
 

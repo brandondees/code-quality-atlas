@@ -35,6 +35,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import re
 import tarfile
@@ -2369,11 +2370,14 @@ _NO_DIFF_DISTANCE = 1 << 30
 
 # The grounding pre-pass's clocks: one declared command runs at most as
 # long as an execution tool's test process (#843), and the pass's wall
-# budget holds about three of those runs -- a repo whose CI runs a lint, a
-# type check and a test suite fits; a command the remainder cannot start
-# is named, never silently skipped.
+# budget defaults to 10 minutes (issue #1012), enough that a repo whose CI
+# runs a lint, a type check and a test suite starts all three; a command
+# the remainder cannot start is named, never silently skipped. A repo
+# sets its own budget with a `review_grounding_budget_seconds:` line in
+# its merge-base `REVIEW.md` (`repo_config`); this constant is what
+# stands without one.
 GROUNDING_RUN_BOUND_S = 180
-GROUNDING_BUDGET_S = 3.0 * GROUNDING_RUN_BOUND_S
+GROUNDING_BUDGET_S = 600.0
 
 
 @dataclass
@@ -2859,6 +2863,15 @@ class Bridge:
         gap the report cannot show is a gap the lens reads as a clean
         run."""
         budget_s = GROUNDING_BUDGET_S if budget_s is None else budget_s
+        if (
+            isinstance(budget_s, bool)
+            or not isinstance(budget_s, (int, float))
+            or not math.isfinite(budget_s)
+            or budget_s <= 0
+        ):
+            raise ValueError(
+                "the grounding budget must be a positive finite number of seconds"
+            )
         started = clock.monotonic()
         limits = ToolLimits(16 * 1024, GROUNDING_RUN_BOUND_S)
         per_command = GROUNDING_RUN_BOUND_S + EXEC_SLACK_S + MUTATE_STAGE_SLACK_S
@@ -2890,8 +2903,9 @@ class Bridge:
                             f"not fit this command ({max(remaining, 0.0):.0f}s "
                             f"left of a {budget_s:.0f}s budget, "
                             f"{per_command:.0f}s needed per command); the "
-                            "budget (GROUNDING_BUDGET_S, a code constant in "
-                            "atlas_reviewer/bridge.py) cannot cover the "
+                            "budget (the repo's merge-base REVIEW.md "
+                            "review_grounding_budget_seconds: line, default "
+                            f"{GROUNDING_BUDGET_S:.0f}s) cannot cover the "
                             "declared commands and should be raised"
                         ),
                     )

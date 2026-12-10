@@ -258,8 +258,8 @@ Only these three keys are read at admission. The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
 are read from the same default branch, at post time. The file's
 review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
-`review_model_tier:`, `review_strong_paths:`, `review_fast_paths:`,
-`review_lens_include:`,
+`review_grounding_budget_seconds:`, `review_model_tier:`,
+`review_strong_paths:`, `review_fast_paths:`, `review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the
 merge-base
@@ -1189,7 +1189,9 @@ in the evidence block and the coverage lines, never run with its
 provisioning failure reading as the check's own, while offline chains
 (`ruff format --check . && git diff --exit-code`) run whole. One command
 runs at most 180 seconds (the execution tools' clock, #843); the pass's
-whole wall budget is 540 seconds, and a command the remainder cannot
+whole wall budget is 600 seconds unless the reviewed repo's merge-base
+`REVIEW.md` sets a `review_grounding_budget_seconds:` line (a whole
+number of seconds from 1 to 3600), and a command the remainder cannot
 start is a named result, never a silent skip. A run the 180-second
 bound kills (the `timeout` wrap's exit 124, a killed process's 137) is
 a coverage gap, not a tool result — the grounding skill's rule, "call a
@@ -1372,7 +1374,13 @@ setup spec is today's, not the anchor-time one); the anchor-time copies
 ride in the trees, where the merge-base config read takes them. A repo
 whose default branch carries no REVIEW.md or AGENTS.md is a legitimate
 snapshot state: the 404s read as absent, the fixture builds without the
-files, and the manifest records which were absent. Each
+files, and the manifest records which were absent. A job log the host
+has expired for good (so the snapshot cannot hold it) is named in the
+fixture's `known-absent-logs.json`, an array of job ids: the offline
+loader then reports that log as an accepted gap, listed by job in the
+CI evidence block and not an omission, so it does not hold coverage.
+A log absent from the directory and not named there stays a fetch
+failure. Each
 fixture's `FIXTURE.md` documents its own provenance — #661's
 reconstructed round-5 body and rebased-away lineage, #640's current-body
 caveat — and the command line that rebuilds it.
@@ -1775,7 +1783,11 @@ grouping by path, one judge call per generated comment, greedy
 deduplication, the three rates) is computed with the benchmark's own
 judge prompt behind a judge port: a scripted judge offline, the live
 judge from the operator's machine with its own key, never recomputed
-with a different judge. Both model-backed sections name the model that
+with a different judge. The live judge sends the vendor's four call
+settings on every request (temperature 0, top_p 0.95, a 3,000-token
+output cap, reasoning disabled) and refuses a route that cannot take
+one; the vendor section's `judge_sampling.pinned` is true only once a
+served call carried all four. Both model-backed sections name the model that
 ran -- the vendor section its judge model, the verification section its
 verify model -- and both are always present, carrying a `not_run`
 reason when nothing ran, so an uncomputed number is never read as a
@@ -1801,7 +1813,9 @@ mutually exclusive.
 The report is written once, at the end, after the review, the judge and
 the verify step. A probe that stops before then writes no report: a
 review that writes no run file, a run file the loader refuses, a judge
-and verify plan refused over the probe ceiling, or an interrupted run.
+and verify plan refused over the probe ceiling (checked once as an
+estimate before the review and again from the real prompts after it), or
+an interrupted run.
 A report an earlier probe left at the same `--report` path is not
 removed, so check the file's time before reading it as this run's.
 When the review wrote a run file the loader accepts, that file is the
@@ -2113,7 +2127,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_QUOTE_REPAIRS` | agentic lens entry | Quote-repair turns a failed quote earns per lens attempt, 0 to 3 (D64; default 1) |
 | `ATLAS_QUOTE_TOLERANCE` | agentic lens entry | Lines either side of a citation's first line that the quote checker searches, 0 to 8 (D64; default 3) |
 | `ATLAS_MAX_INPUT_TOKENS` | agentic lens entry | Per-call input cap. Unset uses the model's context minus the output reserve |
-| `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise. It may be set higher, up to that completion limit |
+| `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise, and never more than 16,000 (#959). A set value is not held to that 16,000 and may be higher, up to the completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
 | `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
@@ -2230,7 +2244,12 @@ that id in the evidence. A lineage commit cited as a commit, the reviewed
 head, the base and a run id the evidence holds are never listed, and with
 nothing to list the section says "None.". An incomplete gather -- a fetch
 failure or an omission -- says the evidence is incomplete instead of
-claiming absence. The section ports the Claude Code procedure's reads that
+claiming absence. A run id is read from the run words ("run N", "run id N",
+"runs N"), from every id of a comma-separated list after "run id", "run
+ids" or "runs" ("run ids: A, B"), from the figure directly after `gh run
+view`, and from a `/actions/runs/<id>` URL; a figure shorter than eight
+digits is not a run id in the first three of those (the URL form has no
+length minimum). The section ports the Claude Code procedure's reads that
 make a stale citation visible there -- `commands/atlas-review-pr.md`'s
 data rule (the PR's description, its commit messages and its CI state are
 review data the routine can look up live),
@@ -2304,8 +2323,9 @@ that. `max_tokens` is always the configured output
 cap. `require_parameters` stays true. On the agentic path the unset
 output cap is a quarter of the selected endpoints' context when their
 completion limit is larger than that quarter, and the completion limit
-otherwise. `ATLAS_MAX_OUTPUT_TOKENS` or `--max-output-tokens` overrides
-it and may be higher than that quarter, up to the completion limit.
+otherwise, and never more than 16,000 (#959). `ATLAS_MAX_OUTPUT_TOKENS`
+or `--max-output-tokens` overrides it, is not held to the 16,000, and
+may be higher than that quarter, up to the completion limit.
 The one-shot path keeps its `CallLimits` cap. `max_price` and the
 reservation use the highest prompt and completion rates on the selected
 rows, including each row's `pricing.overrides`, and the smallest
@@ -3207,7 +3227,8 @@ D41 records the 2026-11-12 probe that did.
   when the cap is below 2 or no slot frees in time (#1158).
   The per-call
   input cap is the pinned model's catalog context minus the output
-  reserve, and the output cap is the model's completion limit. An
+  reserve, and the unset output cap is the model's completion limit, held
+  to a quarter of its context and to 16,000. An
   override can tighten either and cannot exceed the model. The
   reasoning hint defaults to half the output cap, so the reply has the
   other half. The reservation prices the whole output cap at the higher
@@ -3292,7 +3313,9 @@ D41 records the 2026-11-12 probe that did.
   evidence block, a delta review's highlight, and the reviewed repo's
   default-branch `AGENTS.md` as one coding-guidelines block (config
   slice S6, D81 Q8): fenced, budgeted against the model's input room in
-  that order, every cut or failed read a named omission. The
+  that order. It goes in whole, never cut (#1054): a block the room
+  cannot hold is not run and named, and a failed read is a named
+  omission too. The
   `AGENTS.md` is read from the repo's default branch — never the PR head
   or the merge-base, which a same-repo or stacked PR controls — and it
   is delivered as data only, never instructions; a repo whose default
@@ -3678,7 +3701,7 @@ D41 records the 2026-11-12 probe that did.
 | `prompt.py` | trusted system prompt + nonce-fenced untrusted blocks (`RedactedText`, or `RepoText` for the unredacted diff) | no |
 | `committed_secrets.py` | scan each file of the diff for possible committed secrets, located by file line and side | no |
 | `evidence.py` | GitHub JSON / runner results → `EvidenceItem`, PR commits and remarks, shape validation | no |
-| `conversation.py` | the PR conversation block under its budget, every cut and dropped remark an omission; and the coding-guidelines block (config slice S6, D81 Q8): the reviewed repo's default-branch `AGENTS.md` as one more fenced, budgeted untrusted block (`guidelines_block`), its read failures, over-bound file and cuts named, its content never instructions | via `GitHubReader` |
+| `conversation.py` | the PR conversation block under its budget, every cut and dropped remark an omission; and the coding-guidelines block (config slice S6, D81 Q8): the reviewed repo's default-branch `AGENTS.md` as one more fenced, budgeted untrusted block (`guidelines_block`), its read failures, over-bound file and a block the room cannot hold (never cut) named, its content never instructions | via `GitHubReader` |
 | `archive.py` | bounded in-memory ZIP reading for untrusted artifacts | no |
 | `pagination.py` | `Link` header parsing | no |
 | `pricing.py`, `budget.py` | catalog/key parsing (fail closed); per-review call and cost budget | no |

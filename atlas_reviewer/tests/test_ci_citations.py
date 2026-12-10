@@ -701,3 +701,85 @@ def test_a_citations_section_that_does_not_fit_is_cut_and_named(tmp_path):
         and "the end was cut" in omission.detail
         for omission in omissions
     )
+
+
+def _cited(text: str) -> list[str]:
+    """The ids the section lists for a body, in order (the same helper
+    shape the order pins read the section with)."""
+    return [
+        line.split("`")[1]
+        for line in _section(text).splitlines()
+        if line.startswith("- `")
+    ]
+
+
+def test_every_id_of_a_run_id_list_is_cited():
+    """ "run ids: A, B" cites both ids, not only the first (the mutant that
+    drops the list tail from the "run ids" shape cites only A and fails
+    here)."""
+    assert _cited(f"run ids: {STALE_RUN}, 12345678.") == [STALE_RUN, "12345678"]
+
+
+def test_a_runs_list_cites_each_id_with_and_and_code_spans():
+    """ "runs A, B, and C" and "runs `A`, `B`" are lists too (the mutant
+    that drops the optional "and" or the code-span tolerance in the tail
+    stops the list after the first id and fails here)."""
+    assert _cited("runs 11111111, 22222222, and 33333333 failed.") == [
+        "11111111",
+        "22222222",
+        "33333333",
+    ]
+    assert _cited("runs `11111111`, `22222222`.") == ["11111111", "22222222"]
+
+
+def test_a_held_id_inside_a_list_lists_nothing_and_a_stale_one_is_named():
+    """The held id in the list is backed and the stale second id is named
+    (the mutant that cites only the first id lists nothing and fails
+    here)."""
+    text = _section(f"run ids: {HELD_RUN}, {STALE_RUN}", held=(HELD_RUN,))
+    assert f"`{STALE_RUN}`, cited in the PR body: no run with that id" in text
+    assert str(HELD_RUN) not in text
+
+
+def test_a_list_stops_at_an_item_that_is_not_a_run_id():
+    """A short figure after the comma ends the list and is not cited, and
+    the ids after it are not either (the mutant that skips non-matching
+    items cites 33333333 and fails here)."""
+    assert _cited("runs 11111111, 4 shards, 33333333.") == ["11111111"]
+
+
+def test_the_singular_run_takes_no_list():
+    """Only "run id(s)" and "runs" take a list: "run 12345678, 20000000
+    bytes" cites the first figure only (the mutant that gives the singular
+    shape the list tail cites the byte count and fails here)."""
+    assert _cited("run 12345678, 20000000 bytes were read.") == ["12345678"]
+
+
+def test_gh_run_view_cites_the_run_id_and_ignores_trailing_flags():
+    """ "gh run view N --log-failed" cites N (the mutant that drops the
+    `gh run view` shape cites nothing and fails here)."""
+    assert _cited(f"Reproduce with `gh run view {STALE_RUN} --log-failed`.") == [
+        STALE_RUN
+    ]
+    assert _cited(f"gh run view {STALE_RUN}") == [STALE_RUN]
+
+
+def test_a_gh_run_view_flag_value_is_not_a_run_id():
+    """ "gh run view --job 12345678" names a job id, so it is not cited
+    (the mutant that lets flags sit between "view" and the figure cites
+    the job id and fails here); a short figure after "view" is not a run id
+    either."""
+    assert _cited("gh run view --job 12345678") == []
+    assert _cited("gh run view 1234567") == []
+
+
+def test_run_list_and_view_citations_keep_the_text_order():
+    """A list's ids and a `gh run view` id sort by where they sit in the
+    text (the mutant that collects one pattern after another instead of
+    sorting lists the "runs" list before the earlier `gh run view` id and
+    fails here)."""
+    assert _cited("gh run view 22222222 then runs 11111111, 33333333") == [
+        "22222222",
+        "11111111",
+        "33333333",
+    ]

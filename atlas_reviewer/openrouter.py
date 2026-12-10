@@ -94,7 +94,12 @@
   OpenRouter does not advertise the parameter, and a ZDR Bedrock
   endpoint still honors it (D57, amending D51). Other models keep the
   intersection. `max_tokens` is always sent, at the configured output
-  cap. `require_parameters` stays true.
+  cap, or at the cap a caller passes for one completion, which is then
+  also what the bound check and the reservation price. A caller that
+  asks for reasoning off (the bench judge) gets `reasoning:
+  {"enabled": false}` in place of the hint, and a route whose rows do
+  not all list `reasoning` refuses the call before it is sent.
+  `require_parameters` stays true.
 - `preflight()` must pass before any inference: it reads the key's own
   status (`GET /api/v1/key`) and refuses unless the key has credit
   left -- and, when a key ceiling is configured (`--key-ceiling-usd`
@@ -161,7 +166,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, NoReturn
 
@@ -1101,14 +1106,39 @@ class OpenRouterProvider:
         self._loaded = (self._route, terms, selected)
         return terms, selected
 
-    def complete(self, prompt: Prompt) -> str:
+    def complete(
+        self,
+        prompt: Prompt,
+        *,
+        sampling: Mapping[str, float] | None = None,
+        max_output_tokens: int | None = None,
+        reasoning_off: bool = False,
+    ) -> str:
+        """One completion. `sampling` names request parameters the caller
+        pins (the bench judge's `temperature` and `top_p`): each is sent
+        on the request, and a parameter some selected endpoint does not
+        list refuses the call before it is sent (#1147), never dropped.
+
+        `max_output_tokens` replaces the budget's output cap for this call
+        alone: it is the `max_tokens` sent, and the bound check and the
+        reservation are priced from it, so a cap above the route's
+        completion limit refuses before any request. `reasoning_off` sends
+        `reasoning: {"enabled": false}` in place of the reasoning hint, and
+        refuses the call when some selected endpoint does not list
+        `reasoning`, since a route that cannot be told to stop thinking is
+        not one the caller's pin holds on. A model with no reasoning
+        parameter at all is refused the same way: the pin is the
+        benchmark's, so a judge model that cannot be pinned is not used."""
         if self._key_status is None:
             self._refused(
                 BudgetRefusedError("refusing inference: key preflight has not passed")
             )
         try:
+            limits = self._call_limits(max_output_tokens)
             terms, selected = self.load_terms()
-            body = self._body(prompt, terms, selected)
+            body = self._body(
+                prompt, terms, selected, sampling or {}, limits, reasoning_off
+            )
         except BoundaryError as exc:
             # Every way this fails closed before a request is a refusal the
             # budget records (#664): a ZDR-list or catalog GET whose
@@ -1117,11 +1147,31 @@ class OpenRouterProvider:
             self._refused(exc)
         tokens = input_token_bound(prompt.system + prompt.user)
         try:
-            check_tokens(tokens, terms, self.budget.limits)
+            check_tokens(tokens, terms, limits)
         except BudgetRefusedError as exc:
             self._refused(exc)
-        worst = worst_case_usd(tokens, terms, self.budget.limits)
+        worst = worst_case_usd(tokens, terms, limits)
         return self._attempts(body, terms, worst)
+
+    def _call_limits(self, max_output_tokens: int | None) -> CallLimits:
+        """The limits this one call is sent and priced under: the budget's
+        own, or those with the output cap replaced. The reasoning hint
+        stays below the cap so the limits remain valid; a cap too small to
+        leave room for it refuses."""
+        limits = self.budget.limits
+        if max_output_tokens is None:
+            return limits
+        if max_output_tokens < 2:
+            raise BudgetRefusedError(
+                f"refusing inference: output cap {max_output_tokens} is below 2"
+            )
+        return replace(
+            limits,
+            max_output_tokens=max_output_tokens,
+            reasoning_max_tokens=min(
+                limits.reasoning_max_tokens, max_output_tokens - 1
+            ),
+        )
 
     def _refused(self, exc: BoundaryError) -> NoReturn:
         """Record a refusal that spent nothing and was not sent, then raise it."""
@@ -1204,17 +1254,33 @@ class OpenRouterProvider:
         return _completion(resp, terms, record, self.model_id, counts_byok=counts_byok)
 
     def _body(
-        self, prompt: Prompt, terms: ModelTerms, selected: SelectedEndpoints
+        self,
+        prompt: Prompt,
+        terms: ModelTerms,
+        selected: SelectedEndpoints,
+        sampling: Mapping[str, float],
+        limits: CallLimits,
+        reasoning_off: bool,
     ) -> bytes:
-        limits = self.budget.limits
+        unsupported = sorted(set(sampling) - selected.supported)
+        if unsupported:
+            raise BoundaryError(
+                "refusing inference: the route's endpoints do not all list "
+                f"the pinned sampling parameter(s) {', '.join(unsupported)}"
+            )
+        if reasoning_off and "reasoning" not in selected.supported:
+            raise BoundaryError(
+                "refusing inference: the route's endpoints do not all list "
+                "`reasoning`, so thinking cannot be turned off"
+            )
         payload: dict[str, Any] = {
             "model": self.model_id,
             "messages": [
                 {"role": "system", "content": prompt.system},
                 {"role": "user", "content": prompt.user},
             ],
-            # Always the configured output cap, even when the endpoint
-            # does not list max_tokens. The reservation prices this cap.
+            # Always the call's output cap, even when the endpoint does
+            # not list max_tokens. The reservation prices this cap.
             "max_tokens": limits.max_output_tokens,
             "stream": False,
             "provider": provider_preferences(
@@ -1227,10 +1293,15 @@ class OpenRouterProvider:
                 # The one-shot's `CallLimits` always carry the token hint,
                 # so the one-shot request keeps its `max_tokens` form and
                 # its `exclude`: no tool loop runs here to replay anything.
-                ReasoningSetting(max_tokens=limits.reasoning_max_tokens),
+                None
+                if reasoning_off
+                else ReasoningSetting(max_tokens=limits.reasoning_max_tokens),
                 model_id=self.model_id,
             )
         )
+        if reasoning_off:
+            payload["reasoning"] = {"enabled": False}
+        payload.update(sampling)
         return json.dumps(payload).encode()
 
     def _headers(self, *, authed: bool, json_body: bool = False) -> dict[str, str]:

@@ -33,9 +33,22 @@ from .agentic import COST, LIMITS, READ_ALL, final
 from .helpers import FakeClock
 from .test_lens_loop import attempt, job
 from .test_openrouter import catalog, completion, reply, zdr_payload
-from .test_tool_model import model, request, sent
+from .test_tool_model import model as _default_model
+from .test_tool_model import request, sent
 
 FULL = 64_000
+
+
+def model(*chat, **kwargs):
+    """The live adapter with the output cap set to the catalog fixture's
+    64_000 completion limit. These tests fit a cap below the resolved one,
+    so they need a resolved cap above the 16_000 default ceiling (#959);
+    an explicit cap is not held to that ceiling."""
+    lens, fake = _default_model(*chat, **kwargs)
+    lens.per_call = replace(AgenticLimits().resolve(), max_output_tokens=FULL)
+    return lens, fake
+
+
 BASE_USD = Decimal("0.10")
 PER_TOKEN_USD = Decimal("0.00001")
 

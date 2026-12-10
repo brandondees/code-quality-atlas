@@ -27,6 +27,7 @@ from atlas_reviewer.bridge import (
     _WRITE_REFUSAL,
     DEFAULT_LIMITS,
     EXEC_SLACK_S,
+    GROUNDING_BUDGET_S,
     GROUNDING_RUN_BOUND_S,
     MUTATE_STAGE_SLACK_S,
     MUTATION_SCRIPT,
@@ -3709,7 +3710,7 @@ def test_the_grounding_pass_runs_the_declared_commands_and_names_the_gaps(tmp_pa
     def body(bridge):
         plan = bridge.grounding_plan()
         ran.extend(bridge.grounding(plan.commands, clock=FakeClock()))
-        skipped.extend(bridge.grounding(plan.commands, clock=FakeClock(), budget_s=0.0))
+        skipped.extend(bridge.grounding(plan.commands, clock=FakeClock(), budget_s=1.0))
         return "done"
 
     bridge_run(tmp_path, body, source=_grounding_source(), sprites=sprites)
@@ -3724,8 +3725,11 @@ def test_the_grounding_pass_runs_the_declared_commands_and_names_the_gaps(tmp_pa
     )
     assert all(r.exit is None for r in skipped)
     # The note carries the operator-actionable numbers and the knob's name.
-    assert all("0s left of a 0s budget" in r.note for r in skipped)
-    assert all("GROUNDING_BUDGET_S" in r.note for r in skipped)
+    assert all("1s left of a 1s budget" in r.note for r in skipped)
+    # ...and says where the knob really lives: the repo's REVIEW.md line,
+    # not a code constant.
+    assert all("review_grounding_budget_seconds:" in r.note for r in skipped)
+    assert all("code constant" not in r.note for r in skipped)
     # The commands run behind the no-root guard in the sandbox, exactly
     # like the bash tool's own execs: the guard's marker is in the script.
     assert any("atlas-privilege-drop failed" in argv[-1] for argv in sprites.argv_seen)
@@ -6319,6 +6323,79 @@ def test_a_command_the_remaining_wall_cannot_fit_is_named_not_clamped(tmp_path):
         for r in results
     )
     assert all(r.exit is None for r in results)
+
+
+class _SteppedClock:
+    """A clock whose `monotonic` reads follow a script and then hold the
+    last value: the grounding pass reads it once at its start and once
+    before each command, so `[0, 0, 300]` is "the first command took 300s"."""
+
+    def __init__(self, reads: list[float]) -> None:
+        self._reads = list(reads)
+
+    def monotonic(self) -> float:
+        return self._reads.pop(0) if len(self._reads) > 1 else self._reads[0]
+
+
+def test_the_default_grounding_budget_is_ten_minutes_and_starts_a_second_command(
+    tmp_path,
+):
+    """Issue #1012: without a repo line the pass's budget is 600s, so a
+    second command that begins 300s in (300s left, 255s needed) starts.
+    A mutant restoring the old 540s default leaves 240s there and skips
+    it."""
+    assert GROUNDING_BUDGET_S == 600
+    results: list[object] = []
+
+    def body(bridge):
+        plan = bridge.grounding_plan()
+        results.extend(
+            bridge.grounding(plan.commands, clock=_SteppedClock([0, 0, 300]))
+        )
+        return "done"
+
+    bridge_run(tmp_path, body, source=_grounding_source())
+    assert [r.ran for r in results] == [True, True]
+
+
+def test_a_configured_grounding_budget_reaches_the_pass(tmp_path):
+    """Issue #1012: `budget_s` is the pass's whole wall. At 500s the same
+    second command (200s left, 255s needed) is named, not started, and the
+    note carries the configured figure. A mutant that ignores the argument
+    for the default starts it."""
+    results: list[object] = []
+
+    def body(bridge):
+        plan = bridge.grounding(
+            bridge.grounding_plan().commands,
+            clock=_SteppedClock([0, 0, 300]),
+            budget_s=500.0,
+        )
+        results.extend(plan)
+        return "done"
+
+    bridge_run(tmp_path, body, source=_grounding_source())
+    assert [r.ran for r in results] == [True, False]
+    assert "200s left of a 500s budget" in results[1].note
+
+
+def test_an_unusable_grounding_budget_is_refused_before_anything_runs(tmp_path):
+    """Issue #1012: a zero, negative, non-finite, boolean or non-numeric
+    budget raises rather than silently running with some other figure. A
+    mutant that drops the check lets `-1` skip every command quietly and
+    `"600"` raise a TypeError instead."""
+    refused: list[object] = []
+
+    def body(bridge):
+        commands = bridge.grounding_plan().commands
+        for bad in (0, -1, float("nan"), float("inf"), True, "600"):
+            with pytest.raises(ValueError, match="grounding budget"):
+                bridge.grounding(commands, clock=FakeClock(), budget_s=bad)
+            refused.append(bad)
+        return "done"
+
+    bridge_run(tmp_path, body, source=_grounding_source())
+    assert len(refused) == 6
 
 
 def test_sweep_groups_prefer_the_tests_the_pull_request_changed_and_cap():

@@ -37,8 +37,9 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from atlas_reviewer.bench_key import BenchRow
+from atlas_reviewer.openrouter import OpenRouterProvider
 from atlas_reviewer.parity_key import CitedFinding
-from atlas_reviewer.ports import ModelProvider, Prompt
+from atlas_reviewer.ports import Prompt
 
 VENDOR_EVAL_REVISION = "f9d7b048b15fb3c9b063333e0141c350bd885fe0"
 """The pinned revision of the vendor's evaluation code -- the aacr-bench
@@ -48,19 +49,25 @@ procedure are transcribed from."""
 
 JUDGE_PROMPT_VERSION = "match_llm_file_level@" + VENDOR_EVAL_REVISION[:12]
 
+JUDGE_OUTPUT_TOKENS = 3000
+
 VENDOR_JUDGE_SAMPLING = {
     "temperature": 0,
     "top_p": 0.95,
-    "max_output_tokens": 3000,
+    "max_output_tokens": JUDGE_OUTPUT_TOKENS,
     "thinking": "disabled",
 }
 """The vendor's own judge call settings at the pinned revision
-(`match_llm_file_level`'s chat call) -- the call's TARGETS. The report
-records them as targets, with the applied sampling unknown: the live
-judge's transport -- the provider port -- owns its request's sampling
-and the adapter does not enforce the vendor's settings yet, so the
-sampling stays unpinned until then, and the recording keeps that gap
-visible rather than silently presenting the targets as applied."""
+(`match_llm_file_level`'s chat call) -- the call's TARGETS. The live
+judge sends all four on its request (#1147): `SENT_JUDGE_SAMPLING` as
+request parameters, the output cap as the call's `max_tokens` and
+`thinking` disabled as `reasoning: {"enabled": false}`. The report
+records the targets, what was sent, and which were not."""
+
+SENT_JUDGE_SAMPLING: dict[str, float] = {"temperature": 0, "top_p": 0.95}
+"""The targets the live judge sends as plain request parameters. The
+vendor's output cap, `JUDGE_OUTPUT_TOKENS`, is the `max_tokens` every
+live judge call sends and the figure its reservation is priced from."""
 
 _ARRAY = re.compile(r"\[[\d,\s]*\]")
 
@@ -182,16 +189,25 @@ class OpenRouterJudge:
     call through the review's provider port, at the judge model the
     operator names. The adapter builds the vendor prompt and reads the
     matched numbers out of the reply; the provider owns the key, the
-    route and the spend, and no test constructs this judge. The vendor's
+    route and the spend. The vendor's
     own judge call pins its sampling (temperature 0, top_p 0.95, 3000
     output tokens, thinking disabled) -- recorded in the vendor section
-    as the benchmark's call shape; this transport's sampling is the
-    provider port's own, and pinning the vendor's settings on the wire
-    is the live adapter's remaining item, visible in the report rather
-    than silently smoothed over."""
+    as the benchmark's call shape. This transport sends all four on
+    every request: temperature and top_p as parameters, the 3000-token
+    cap as the call's `max_tokens` (the reservation is priced from it),
+    and thinking off as `reasoning: {"enabled": false}`. It refuses a
+    route that cannot take any of them rather than dropping one."""
 
     model: str
-    provider: ModelProvider
+    provider: OpenRouterProvider
+    calls: list[str] = field(default_factory=list)
+
+    def applied_sampling(self) -> dict[str, Any]:
+        """The settings that rode a served request: all four vendor
+        targets once a call has been served, empty before any. The
+        provider refuses a call whose endpoints cannot take any of them,
+        so a served call carried them."""
+        return dict(VENDOR_JUDGE_SAMPLING) if self.calls else {}
 
     def match(
         self,
@@ -211,7 +227,13 @@ class OpenRouterJudge:
                 reference_lines,
             ),
         )
-        reply = self.provider.complete(prompt)
+        reply = self.provider.complete(
+            prompt,
+            sampling=SENT_JUDGE_SAMPLING,
+            max_output_tokens=JUDGE_OUTPUT_TOKENS,
+            reasoning_off=True,
+        )
+        self.calls.append(path)
         return parse_matched(reply, len(reference_notes))
 
 
@@ -370,18 +392,7 @@ def vendor_metric(
         "judge_prompt_version": JUDGE_PROMPT_VERSION,
         "judge": type(judge).__name__,
         "judge_model": getattr(judge, "model", None),
-        # The vendor's settings are the call's TARGETS at the pinned
-        # revision; what the live transport actually applied is unknown
-        # -- the provider port owns the request's sampling and the
-        # adapter does not enforce the vendor's settings yet -- so the
-        # sampling is recorded as unpinned until then, not silently
-        # presented as applied.
-        "judge_sampling": {
-            "vendor_targets": dict(VENDOR_JUDGE_SAMPLING),
-            "applied": "unknown -- the provider transport owns the sampling; "
-            "the adapter does not enforce the vendor's settings yet",
-            "pinned": False,
-        },
+        "judge_sampling": _judge_sampling(judge),
         "expected_notes": expected_notes,
         "generated_notes": generated_notes,
         "matched_file_semantic_notes": len(covered),
@@ -390,6 +401,29 @@ def vendor_metric(
         "file_semantic_recall_rate": recall,
         "balanced_score": _balanced(precision, recall),
         "generated_comments": per_comment,
+    }
+
+
+def _judge_sampling(judge: object) -> dict[str, Any]:
+    """The report's sampling record: the vendor's targets, what the judge
+    reports it sent, and the targets it did not send. A judge that makes
+    no request of its own (the scripted one) reports no applied record,
+    so `applied` stays the unknown string and `pinned` False. `pinned` is
+    True only when every target was sent."""
+    targets = dict(VENDOR_JUDGE_SAMPLING)
+    reporter = getattr(judge, "applied_sampling", None)
+    if reporter is None:
+        return {
+            "vendor_targets": targets,
+            "applied": "unknown -- this judge makes no request of its own",
+            "pinned": False,
+        }
+    applied = dict(reporter())
+    return {
+        "vendor_targets": targets,
+        "applied": applied,
+        "not_applied": sorted(set(targets) - set(applied)),
+        "pinned": applied == targets,
     }
 
 

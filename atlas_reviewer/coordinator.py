@@ -1358,6 +1358,9 @@ def review_lenses(
             ci_backing=ci_backing,
             fleet=fleet,
             unpack=unpack,
+            # Issue #1012: the repo's merge-base grounding budget, None
+            # for the bridge's default.
+            grounding_budget_s=config.grounding_budget.value,
         )
         if fleet is None:
             return review
@@ -1608,6 +1611,7 @@ def _review_lenses(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
     fleet: ReviewFleet | None = None,
+    grounding_budget_s: float | None = None,
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1700,7 +1704,9 @@ def _review_lenses(
     # Created here because the memos' scope is the review, across the
     # pool's lenses and their continuations.
     shared_sweep = SharedSweep()
-    shared_grounding = SharedGrounding(lenses=frozenset(names))
+    shared_grounding = SharedGrounding(
+        lenses=frozenset(names), budget_s=grounding_budget_s
+    )
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.
     shared_cache_write = SharedCacheWrite()
