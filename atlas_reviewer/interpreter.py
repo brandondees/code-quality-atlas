@@ -122,6 +122,15 @@ def choose_python(text: str, named: Sequence[str] = ()) -> TrustedPython | None:
     return next((TrustedPython(p, ".".join(map(str, v))) for p, v in chosen), None)
 
 
+def reported_candidates(text: str) -> str:
+    """The interpreters the resolve exec answered for, one `path:version` each
+    and joined by commas, or a plain statement that none answered -- the
+    part of its output a setup failure note needs to say why the chosen
+    interpreter was the one it was."""
+    found = [f"{path}:{a}.{b}.{c}" for path, a, b, c in _CANDIDATE_RE.findall(text)]
+    return ", ".join(found) if found else "no candidate answered"
+
+
 def candidates_glob(candidates: Sequence[str] | None) -> str | None:
     """The shell word-list the resolve loop iterates: the caller's named
     interpreters, each quoted (they are controller-named paths, and the

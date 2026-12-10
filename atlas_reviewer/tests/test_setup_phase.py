@@ -309,6 +309,9 @@ def test_a_failing_setup_command_fails_the_run_and_still_destroys():
     # The note names the interpreter the placeholder resolved to, so a
     # failure like "No module named pip" says which python it came from.
     assert "with the resolved interpreter /" in report.note
+    # ...and what the resolve step answered for, so a system-python pick
+    # says whether pyenv answered at all.
+    assert "the resolve step answered for:" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 
