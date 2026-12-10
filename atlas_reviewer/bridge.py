@@ -2423,8 +2423,9 @@ class Bridge:
         default_factory=dict, repr=False
     )
     # Numbers every sweep chunk exec this bridge launches (issue #1001):
-    # each exec's scratch root and index are suffixed with its number,
-    # so no two of this bridge's sweep execs share them. It lives on
+    # each exec's scratch root, index and capture files are suffixed
+    # with its number, so no two of this bridge's sweep execs share
+    # them. It lives on
     # the bridge, not in one `sweep` call, so a chunk a first call left
     # hung in the guest cannot meet a later call's first chunk either.
     _sweep_execs: Iterator[int] = field(
@@ -2679,7 +2680,10 @@ class Bridge:
         and two execs staging one shared copy can race a half-written
         tree into a false verdict. That next exec can be this chunk's
         retry or a later chunk's first attempt, which is why the suffix
-        is per exec and not per attempt. The residue is named in D114:
+        is per exec and not per attempt. The chunk script's capture
+        files carry the same suffix, so the two execs write no file in
+        common in the bridge root; both still read the one staged
+        repository there. The residue is named in D114:
         the hung exec keeps consuming the guest until its own
         `timeout -k` bounds end it; no guest-side kill is added here."""
         failures: list[str] = []
@@ -2750,7 +2754,9 @@ class Bridge:
         detached command can still be running in the guest when the next
         exec starts -- this mutant's retry, or a later chunk's first
         attempt -- and two execs staging one shared copy can race a
-        half-written tree into a false verdict.
+        half-written tree into a false verdict. The chunk script's
+        capture files carry the same suffix, so a mutant's chunk reads
+        its edit's result from a file no other exec writes.
         The residue is named in D114: the hung exec keeps consuming the
         guest until its own `timeout -k` bounds end it; no guest-side
         kill is added here."""
@@ -4555,7 +4561,8 @@ def _sweep_run_line(
     group: SweepGroup,
     scratch_work: str,
     run_limit: ToolLimits,
-    name: str,
+    out: str,
+    err: str,
 ) -> str:
     """The guarded scoped run one sweep chunk executes: the group's
     importing test files, under the no-root guard, the copy's own file
@@ -4565,7 +4572,9 @@ def _sweep_run_line(
     without both interpreters before they build a chunk, and name the
     copy's own work path (slotted per exec by the bridge's sweep), which
     is both the run's working directory and the safe-directory value the
-    copy declares."""
+    copy declares, and the two capture files the run's output and error
+    streams are redirected to (`out`, `err`), already shell-quoted and
+    carrying the same slot."""
     assert staged.pytest is not None
     assert staged.shim_python is not None
     scratch = quote(scratch_work)
@@ -4578,7 +4587,7 @@ def _sweep_run_line(
         f"{guarded_env_exports(scratch_work)}"
         "export PYTHONDONTWRITEBYTECODE=1; "
         f"exec timeout -k {KILL_AFTER_S} {run_limit.timeout_s} {guarded} ) "
-        f"> {name}_out 2> {name}_err"
+        f"> {out} 2> {err}"
     )
 
 
@@ -4604,10 +4613,14 @@ def sweep_baseline_script(
     still runs in the guest build its copy under its own paths, so the
     two cannot race one staging against another and read a half-written
     copy as a verdict; each exec's answer is its own, read from that
-    exec's own detached directory. The `base_out`/`base_err` capture
-    files are not slotted: every baseline chunk run in one bridge root
-    writes the same two names."""
+    exec's own detached directory. The capture files the run is
+    redirected to carry the slot too (`base_out<slot>`, `base_err<slot>`,
+    in the bridge root), and the closing step removes them: two baseline
+    chunks built with different slots name no capture file in common.
+    With the default empty slot the names are `base_out` and `base_err`,
+    as before."""
     root = quote(staged.root)
+    out, err = quote(f"base_out{slot}"), quote(f"base_err{slot}")
     scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
     assert staged.pytest is not None
     assert staged.shim_python is not None
@@ -4620,16 +4633,16 @@ def sweep_baseline_script(
             ),
             "stage=$?",
             'if [ "$stage" = 0 ]; then',
-            _sweep_run_line(staged, group, scratch_work, run_limit, "base"),
+            _sweep_run_line(staged, group, scratch_work, run_limit, out, err),
             (
                 f'  echo "{_BASELINE_TAG}:{group.module.replace("/", "%")}:$?:'
-                "$(cat base_out base_err 2>/dev/null "
+                f"$(cat {out} {err} 2>/dev/null "
                 '| tail -c 200 | base64 -w0)"'
             ),
             "fi",
             (
                 f"rm -rf {quote(f'{staged.root}/{SCRATCH_DIR}{slot}')} "
-                f"{quote(f'{staged.root}/index-stage{slot}')} base_out base_err"
+                f"{quote(f'{staged.root}/index-stage{slot}')} {out} {err}"
             ),
         )
     )
@@ -4655,9 +4668,16 @@ def sweep_spec_script(
     mutant's tests write reaches the next chunk or any later call.
     `slot` suffixes the copy's scratch root and index, and the closing
     step removes both, for the same isolation between execs the baseline
-    chunk's docstring names; `mut_out`/`mut_err` are not slotted
-    either."""
+    chunk's docstring names. The capture files carry the slot too
+    (`mut_out<slot>`, `mut_err<slot>`, in the bridge root): the edit
+    writes them, the script reads the first line of its own
+    `mut_out<slot>` to decide whether the edit applied, the run then
+    writes them again, and the closing step removes them. Two mutant
+    chunks built with different slots name no capture file in common, so
+    one cannot read the other's edit result. With the default empty slot
+    the names are `mut_out` and `mut_err`, as before."""
     root = quote(staged.root)
+    out, err = quote(f"mut_out{slot}"), quote(f"mut_err{slot}")
     scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
     scratch = quote(scratch_work)
     assert staged.pytest is not None
@@ -4668,7 +4688,7 @@ def sweep_spec_script(
         f"{MUTATE_EDIT_TIMEOUT_S} "
         f"{staged.pytest.quoted} -I -c {quote(MUTATION_SCRIPT)} "
         f"{quote(spec.path)} {spec.line} "
-        f"{quote(spec.operator)}{operand} ) > mut_out 2> mut_err"
+        f"{quote(spec.operator)}{operand} ) > {out} 2> {err}"
     )
     return "\n".join(
         (
@@ -4680,22 +4700,22 @@ def sweep_spec_script(
             "stage=$?",
             'if [ "$stage" = 0 ]; then',
             f"  {edit}",
-            "  case $(head -n 1 mut_out) in",
+            f"  case $(head -n 1 {out}) in",
             '  "no "*)',
-            f'    echo "{SWEEP_TAG}:0:R:-:$(tail -c 200 mut_out | base64 -w0)";;',
+            f'    echo "{SWEEP_TAG}:0:R:-:$(tail -c 200 {out} | base64 -w0)";;',
             "  esac",
-            '  if [ $(head -n 1 mut_out | cut -d" " -f1) = "ok" ]; then',
-            _sweep_run_line(staged, group, scratch_work, run_limit, "mut"),
+            f'  if [ $(head -n 1 {out} | cut -d" " -f1) = "ok" ]; then',
+            _sweep_run_line(staged, group, scratch_work, run_limit, out, err),
             (
                 f'  echo "{SWEEP_TAG}:0:$?:'
-                "$(cat mut_out mut_err 2>/dev/null "
+                f"$(cat {out} {err} 2>/dev/null "
                 '| tail -c 200 | base64 -w0)"'
             ),
             "  fi",
             "fi",
             (
                 f"rm -rf {quote(f'{staged.root}/{SCRATCH_DIR}{slot}')} "
-                f"{quote(f'{staged.root}/index-stage{slot}')} mut_out mut_err"
+                f"{quote(f'{staged.root}/index-stage{slot}')} {out} {err}"
             ),
         )
     )
