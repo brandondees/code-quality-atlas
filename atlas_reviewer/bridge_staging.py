@@ -311,8 +311,11 @@ def git_resolve_script(
     interpreter cannot stop the rest being found: once for a pytest it can
     run isolated (D80), and once for running at all -- the no-root guard
     (`as_nobody`) runs through an interpreter, and the execution tools'
-    guard needs one even where pytest is absent. The script still exits
-    nonzero when git is missing."""
+    guard needs one even where pytest is absent. The script exits
+    nonzero when git is missing, and also -- printing `ROOT_TAG` with the
+    exec's uid and the root's listing, which `choose_git` reports first --
+    when the root cannot be created or is not writable by the exec's own
+    user."""
     candidates = " ".join(GIT_PATHS)
     words = " ".join(pytest_candidates)
     query = "import sys, pytest; print('%d.%d.%d' % sys.version_info[:3])"
@@ -327,8 +330,9 @@ def git_resolve_script(
         "fi; done"
     )
     return (
-        # The root must be creatable and writable by the user that will
-        # stage into it: a `mkdir` that failed here used to leave the
+        # The root must be creatable and writable by this exec's own user
+        # (`[ -w ]` tests that uid, and the staging exec is the same user
+        # on a sprite): a `mkdir` that failed here used to leave the
         # exec's exit untouched (the script ends on the git probe), the
         # upload endpoint then created the directory under another
         # owner, and staging died later on `git init` with a bare

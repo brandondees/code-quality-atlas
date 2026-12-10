@@ -2411,6 +2411,36 @@ def test_a_root_the_exec_cannot_create_fails_the_resolve_exec_by_name(tmp_path):
         choose_git(done.returncode, done.stdout)
 
 
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root writes through a mode-0555 directory"
+)
+def test_a_root_that_exists_but_is_not_writable_fails_the_resolve_exec_by_name(
+    tmp_path,
+):
+    """The `[ -w ]` branch: `mkdir -p` succeeds because the directories
+    exist, but the exec's user cannot write the root. The script exits
+    nonzero with the root-unwritable tag, and `choose_git` names the root."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG, choose_git
+
+    root = tmp_path / "bridge"
+    (root / "trees").mkdir(parents=True)
+    os.chmod(root, 0o555)
+    try:
+        done = subprocess.run(
+            ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    finally:
+        os.chmod(root, 0o755)
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+    with pytest.raises(BoundaryError, match="bridge root is not writable"):
+        choose_git(done.returncode, done.stdout)
+
+
 def test_a_refused_ancestor_chmod_does_not_fail_the_resolve_exec(tmp_path):
     """A chmod the exec's user cannot make is tolerated, not staged as a
     failure: the resolve exec runs for real with a `chmod` first on PATH
