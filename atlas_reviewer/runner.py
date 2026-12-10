@@ -115,6 +115,8 @@ from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
     SYSTEM_PYTHON,
+    UV_PATH,
+    UV_PLACEHOLDER,
     DiagnosticSpec,
     TrustedPython,
     bounded,
@@ -2907,10 +2909,8 @@ def setup_command_script(
     under its own `timeout -k` bound. The tokens are the repo's
     default-branch `REVIEW.md` grammar's output, so quoting is
     belt-and-braces, not the containment guarantee."""
-    argv = [
-        python.quoted if token == PYTHON_PLACEHOLDER else shlex.quote(token)
-        for token in command
-    ]
+    resolved = {PYTHON_PLACEHOLDER: python.quoted, UV_PLACEHOLDER: shlex.quote(UV_PATH)}
+    argv = [resolved.get(token) or shlex.quote(token) for token in command]
     return (
         f"mkdir -p {shlex.quote(neutral_dir)} && cd {shlex.quote(neutral_dir)} && "
         + bounded(" ".join(argv), SETUP_BOUND_S)
@@ -2993,7 +2993,8 @@ def _setup_phase(run: _Run) -> None:
         )  # fmt: skip
         if code != 0:
             raise BoundaryError(
-                f"setup command {n} failed (exit {code}): "
+                f"setup command {n} failed (exit {code}) with the resolved "
+                f"interpreter {python.path} ({python.version}): "
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
 

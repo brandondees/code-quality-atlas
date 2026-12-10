@@ -87,13 +87,30 @@ def test_no_text_or_no_line_reads_as_no_setup():
     assert parse_setup_commands("# policy only\n").notes == ()
 
 
-def test_the_placeholder_is_the_program_token_only():
-    # An argument cannot carry the placeholder: the argument grammar has
-    # no braces, so the line is unusable, like any other out-of-grammar
-    # token.
-    read = parse("{python} -m pip install {python}")
-    assert read.commands == ()
-    assert "review_setup_commands:" in read.notes[0]
+def test_python_may_be_an_argument_and_uv_is_a_program_only_placeholder():
+    # `{python}` is the controller's own resolved path, so it may also stand
+    # as an argument; `{uv}` (the image's uv by absolute path) is the
+    # program token only. A `{uv}` argument has no braces in the argument
+    # grammar, so the line is unusable, like any other out-of-grammar token.
+    ok = parse("{uv} pip install --python {python} -r requirements.txt")
+    assert ok.commands == (
+        ("{uv}", "pip", "install", "--python", "{python}", "-r", "requirements.txt"),
+    )
+    assert parse("{python} -m pip install {python}").commands != ()
+    bad = parse("{python} -m pip install {uv}")
+    assert bad.commands == ()
+    assert "review_setup_commands:" in bad.notes[0]
+
+
+def test_the_uv_placeholder_runs_the_images_uv_by_absolute_path_and_python_resolves():
+    from atlas_reviewer.interpreter import UV_PATH, TrustedPython
+    from atlas_reviewer.runner import setup_command_script
+
+    script = setup_command_script(
+        ("{uv}", "pip", "install", "--python", "{python}", "six"),
+        TrustedPython("/.sprite/x/bin/python3", "3.13.17"),
+    )
+    assert f"{UV_PATH} pip install --python /.sprite/x/bin/python3 six" in script
 
 
 # The fail-open note, verbatim: the key, the condition, and the default
@@ -102,7 +119,7 @@ UNUSABLE_NOTE = (
     "the reviewed repo's default-branch REVIEW.md carries a "
     "review_setup_commands: line it cannot use as the run's setup "
     "commands (a comma-separated list of declared setup commands, one "
-    "line per key, the program token may be the {python} placeholder); "
+    "line per key, the program token may be the {python} or {uv} placeholder); "
     "it is ignored and the runner runs no setup phase -- the execution "
     "tools stay as unavailable as they were without one"
 )
@@ -289,6 +306,9 @@ def test_a_failing_setup_command_fails_the_run_and_still_destroys():
     report = run_setup(api, SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.FAILED
     assert "setup command 1 failed" in report.note
+    # The note names the interpreter the placeholder resolved to, so a
+    # failure like "No module named pip" says which python it came from.
+    assert "with the resolved interpreter /" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 

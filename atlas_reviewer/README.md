@@ -963,7 +963,10 @@ lifecycle is unchanged: deny-all
 from the start, and the existing order tests still pin it. The value's
 grammar is the S7 proposals' token grammar with one addition: the program
 token may be the `{python}` placeholder, substituted with the interpreter
-the controller resolved by absolute path — `review_setup_commands: {python} -m pip install pytest`. The same fail-open rules apply: an
+the controller resolved by absolute path, or `{uv}`, the image's own uv by
+absolute path (`{python}` may also stand as an argument, `{uv}` only as the
+program) — `review_setup_commands: {python} -m pip install pytest` or
+`{uv} pip install --python {python} -r requirements.txt`. The same fail-open rules apply: an
 unusable value or a repeated key runs no setup phase and is named with a
 note that never echoes the rejected text; a command that fails, times out,
 or outlives its budget fails the run. A `review_setup_files:` line names

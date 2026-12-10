@@ -117,7 +117,9 @@ Today's keys:
   content is uploaded. Same token grammar as the S7 proposals, one
   addition: the program token may be the `{python}` placeholder,
   substituted with the interpreter the controller resolved by absolute
-  path. Parsed by `parse_setup_commands` from the **default branch**
+  path, or `{uv}` (the image's uv by absolute path); `{python}` may
+  also be an argument (`{uv} pip install --python {python} ...`).
+  Parsed by `parse_setup_commands` from the **default branch**
   (the same read source the S7 proposals take -- a PR that could carry
   its own setup commands would name installs into its own review's
   runner while the network is open), never from the merge-base, whose
@@ -497,6 +499,7 @@ SETUP_COMMANDS_LINE = re.compile(
 )
 SETUP_FILES_LINE = re.compile(r"^review_setup_files:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _SETUP_PLACEHOLDER = "{python}"
+_SETUP_UV_PLACEHOLDER = "{uv}"
 _MAX_SETUP_COMMANDS = 4
 _MAX_SETUP_FILES = 4
 # A declared file's name: repo-root-relative, plain path characters, no
@@ -543,9 +546,11 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
     the bridge's own path rule refuses, or the same command twice -- with
     the one addition the setup grammar carries: the program token may be
     the `{python}` placeholder, substituted with the resolved
-    interpreter's absolute path at run time. A placeholder anywhere but
-    the program position is not a token the grammar accepts, so it is
-    unusable, like any other out-of-grammar token."""
+    interpreter's absolute path at run time, or the `{uv}` placeholder,
+    the image's own uv by absolute path; `{python}` may also stand as an
+    argument. `{uv}` anywhere but the program position is not a token
+    the grammar accepts, so it is unusable, like any other
+    out-of-grammar token."""
     if raw is None or not raw.strip():
         return None
     commands: list[tuple[str, ...]] = []
@@ -554,13 +559,17 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
         if not tokens or len(tokens) > _MAX_COMMAND_TOKENS:
             return None
         program, *args = tokens
-        if program != _SETUP_PLACEHOLDER and (
+        if program not in (_SETUP_PLACEHOLDER, _SETUP_UV_PLACEHOLDER) and (
             not _COMMAND_PROGRAM_TOKEN.fullmatch(program)
             or path_problem(program) is not None
         ):
             return None
+        # `{python}` may also stand as an argument (`{uv} pip install
+        # --python {python} ...`): the controller's own resolved path,
+        # never a repo-named one.
         if not all(
-            _COMMAND_ARG_TOKEN.fullmatch(token) and token not in _TRAVERSAL_ARGS
+            token == _SETUP_PLACEHOLDER
+            or (_COMMAND_ARG_TOKEN.fullmatch(token) and token not in _TRAVERSAL_ARGS)
             for token in args
         ):
             return None
@@ -582,7 +591,7 @@ def _unusable_setup_note(lines: int) -> str:
             "review_setup_commands: line it cannot use as the run's setup "
             "commands (a comma-separated list of declared setup commands, "
             "one line per key, the program token may be the {python} "
-            "placeholder); it is ignored and the runner runs no setup "
+            "or {uv} placeholder); it is ignored and the runner runs no setup "
             "phase -- the execution tools stay as unavailable as they "
             "were without one"
         )
@@ -591,7 +600,7 @@ def _unusable_setup_note(lines: int) -> str:
         f"{lines} review_setup_commands: lines it cannot use as the run's "
         "setup commands (a comma-separated list of declared setup "
         "commands, one line per key, the program token may be the "
-        "{python} placeholder); they are ignored and the runner runs no "
+        "{python} or {uv} placeholder); they are ignored and the runner runs no "
         "setup phase -- the execution tools stay as unavailable as they "
         "were without one"
     )
