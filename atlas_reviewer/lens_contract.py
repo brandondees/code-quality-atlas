@@ -306,8 +306,9 @@ def confidence_from(value: Any) -> float | None:
     record are judged the same way.
 
     The range check alone -- not `math.isfinite` -- is what rejects
-    `NaN`/`inf` here: both fail every comparison against `0.0`/`1.0` by
-    IEEE 754's own rules, so the comparison already excludes them. Using
+    `NaN`/`inf` here: `NaN` fails every ordered comparison by IEEE 754's
+    own rules, and `inf`/`-inf` compare normally but fall outside
+    `[0, 1]` either way, so the comparison already excludes both. Using
     `math.isfinite` first would convert an arbitrary-precision `int` to
     `float` to test it, which raises `OverflowError` on one too large to
     represent (e.g. a stored or replied `confidence` of `10**400`) --

@@ -964,8 +964,9 @@ def _optional_confidence(
     untrusted model output, so a bad value here is a bug worth failing
     loudly on, unlike the lens contract's own leniency rule for it.
 
-    The range comparison alone rejects `NaN`/`inf` (both fail every
-    comparison against `0.0`/`1.0`) and any out-of-range `int`, however
+    The range comparison alone rejects `NaN`/`inf` (`NaN` fails every
+    ordered comparison; `inf`/`-inf` compare normally but fall outside
+    `[0, 1]` either way) and any out-of-range `int`, however
     large -- deliberately not `math.isfinite`, which would first convert
     an arbitrary-precision `int` to `float` and raise `OverflowError` on
     one too large to represent (e.g. `10**400`), short-circuiting past
