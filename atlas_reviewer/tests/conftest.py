@@ -77,3 +77,14 @@ def _clean_call_markers():
     reset_events()
     yield
     reset_events()
+
+
+@pytest.fixture(autouse=True)
+def _runner_retry_sleeps_do_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every runner retry loop sleeps through `atlas_reviewer.runner._sleep`.
+    A test that leaves it real waits out the jittered schedule (45 s of
+    waits on the verdict-loss poll) against its own wall-clock deadline and
+    flakes when CI is loaded (issue #1038); this default makes the wait a
+    no-op. A test that records the waits, or advances a fake clock, patches
+    `_sleep` itself: the later patch wins."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
