@@ -24,6 +24,14 @@ kill_timeout = "120s"
   # process refuses any other ATLAS_SERVICE_PORT.
   ATLAS_REVIEWER_STATE_DIR = "/data"
   ATLAS_SERVICE_HOST = "0.0.0.0"
+  # The strong tier's model (D1172). ATLAS_MODEL is unset, so the standard
+  # model is the default, and no fast tier is set: the provider pin is
+  # shared by every tier, and the cheaper non-Anthropic models are not
+  # served by it. A route with no eligible endpoint stops the boot (D1178).
+  ATLAS_MODEL_STRONG = "anthropic/claude-sonnet-5.5"
+  # The strong model is slower, so its derived wall may grow by up to 2x
+  # (D1177), under ATLAS_REVIEW_WALL_MAX_S.
+  ATLAS_MODEL_STRONG_WALL_FACTOR = "2"
 
 [http_service]
   internal_port = 8080
