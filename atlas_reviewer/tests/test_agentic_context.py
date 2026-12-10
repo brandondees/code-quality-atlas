@@ -36,11 +36,10 @@ from atlas_reviewer.ci_block import (
 from atlas_reviewer.ci_citations import HEADING as HEADING_989
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.conversation import (
-    GUIDELINE_CHARS,
-    ConversationBudget,
+    SOURCE as CONVERSATION_SOURCE,
 )
 from atlas_reviewer.conversation import (
-    SOURCE as CONVERSATION_SOURCE,
+    ConversationBudget,
 )
 from atlas_reviewer.domain import Missing, PrEvent, SourceKey, SourceKind
 from atlas_reviewer.evidence import parse_pull
@@ -1659,25 +1658,25 @@ def test_a_guideline_block_over_the_room_is_omitted_whole_by_name(tmp_path):
     assert "model input room" in lines
 
 
-def test_an_agents_md_over_its_cap_is_truncated_with_a_named_omission(tmp_path):
-    """Content past the block's own cap is cut at the cap with the marker
-    and the cut is named, and the shrunken block still reaches every
-    lens."""
-    fixtures = _agents_md_fixtures(tmp_path, "# rule\n\n" + "x" * 25_000)
-    code, draft, err = _run(tmp_path, "--depth", "review", "--fixtures", str(fixtures))
-    # The named cut is an omission, so the review cannot approve on it
-    # (D42) -- the same gate every other block's cut rides.
-    assert code == cli.EXIT_INCOMPLETE, err
-    assert '"coverage_complete": false' in draft
+def test_a_long_agents_md_reaches_every_lens_whole_with_no_cap_omission(tmp_path):
+    """A 25,000-character `AGENTS.md` (past the old 16,384 cap, #1054)
+    reaches every lens's first turn whole, its last line intact and no
+    truncation marker, and no coding-guidelines omission is recorded (a
+    reinstated fixed cap cuts it and names the cut)."""
+    fixtures = _agents_md_fixtures(
+        tmp_path, "# rule\n\n" + "x" * 25_000 + "\nthe last rule\n"
+    )
+    _code, draft, _err = _run(
+        tmp_path, "--depth", "review", "--fixtures", str(fixtures)
+    )
     assert Recording.first_turns
     for turn in Recording.first_turns:
         fenced = _guidelines_fence(turn)
         assert fenced is not None
-        assert len(fenced.group(1)) <= GUIDELINE_CHARS + TRUNCATION_MARKER_CHARS
-        assert "[... truncated by atlas_reviewer ...]" in fenced.group(1)
-    lines = "\n".join(_context_omission_lines(draft))
-    assert f"{GUIDELINE_CHARS}-character cap" in lines
-    assert "characters; the end was cut" in lines
+        assert fenced.group(1).rstrip().endswith("the last rule")
+        assert len(fenced.group(1)) > 25_000
+        assert "[... truncated by atlas_reviewer ...]" not in fenced.group(1)
+    assert "coding guidelines" not in "\n".join(_context_omission_lines(draft))
 
 
 def test_the_guidelines_block_takes_the_room_the_other_blocks_leave(

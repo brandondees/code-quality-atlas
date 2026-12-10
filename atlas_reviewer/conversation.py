@@ -19,9 +19,10 @@ when the budget names one; the agentic path builds at the model's input
 room instead when it names none, and that cut is named the same way.
 
 This module also builds the reviewed repo's coding-guidelines block
-(config slice S6): the default-branch `AGENTS.md` as one more bounded
-untrusted block, by the same assembly rules — fenced, budgeted, its
-omissions named. `guidelines_block` is its builder.
+(config slice S6): the default-branch `AGENTS.md` as one more untrusted
+block, by the same assembly rules — fenced, budgeted, its omissions
+named — but never cut: it goes in whole or is reported not run (#1054).
+`guidelines_block` is its builder.
 """
 
 from __future__ import annotations
@@ -54,8 +55,6 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 from atlas_reviewer.redact import (
     MIN_FIT_CHARS,
-    TRUNCATION_MARKER,
-    TRUNCATION_MARKER_CHARS,
     RedactedText,
     Redactor,
 )
@@ -468,12 +467,6 @@ block is one file until a decision adds one (D87)."""
 
 GUIDELINES_LABEL = "agents-md"
 GUIDELINES_SOURCE = "coding guidelines"
-GUIDELINE_CHARS = 16_384
-"""The block's own cap, the same size D52 gives the prior-round blocks and
-D73 gives the CI block: a working default pending the owner. Under a
-model-named room the cap shrinks to what the room holds, minus the
-truncation marker."""
-
 GUIDELINE_MAX_BYTES = 64 * 1024
 """The read bound, the same 64 KiB every `REVIEW.md` read keeps
 (`repo_config.MAX_CHECKED_BYTES`'s size; a test pins the two equal). A file
@@ -529,18 +522,18 @@ def guidelines_block(
     still hold after the conversation, CI-evidence and delta-highlight
     blocks are spent (the first turn's budget order), so all four together
     cannot exceed the fit. None: the model names no input room, so the
-    fixed cap stands and the per-call token check stays the only bound.
-    The sizing is the conversation block's: one build at the room minus
-    the truncation marker, and a multi-byte overflow rebuilds once at a
-    quarter of the room, whose byte bound holds by construction.
+    block goes in whole and the per-call token check stays the only
+    bound. The block is never cut (#1054): when its bytes exceed `room`,
+    or `room` is under the fit gate, it is left out whole and named, the
+    CI block's rule.
 
     A repo whose default branch carries no `AGENTS.md` is the ordinary
     unconfigured repo: no block and no omission -- the absence of optional
     content is not a gap (the reasoning D74 recorded for a missing round
     log; naming it would hold every first review at COMMENT, D42). What
     is named is everything else: a default branch that cannot be resolved,
-    a fetch that failed, a file over the read bound, and every cut the
-    block's cap or the room made. Error text is quoted data; the guideline
+    a fetch that failed, a file over the read bound, and a block the
+    room cannot hold. Error text is quoted data; the guideline
     content itself is never echoed into an omission."""
     raw, omissions = _fetch_guidelines(repo, github, scrub)
     if raw is None:
@@ -553,59 +546,26 @@ def guidelines_block(
     fixed = f"{_GUIDELINE_HEADER}\n\n{text}"
     if room is not None and room < MIN_FIT_CHARS:
         return None, (*omissions, _room_omission(room))
-    if room is None:
-        body, cut_from = _capped(fixed, GUIDELINE_CHARS)
-        return (
-            _guideline_block(body),
-            (*omissions, *_guideline_cut_omission(cut_from, GUIDELINE_CHARS)),
-        )
-    budget = min(GUIDELINE_CHARS, room - TRUNCATION_MARKER_CHARS)
-    body, cut_from = _capped(fixed, budget)
-    if len(body.encode("utf-8")) > room:
-        # The multi-byte rebuild (D67's round-2 arithmetic): a truncated
-        # build appends the marker after its cap, so a build at a quarter
-        # of the room's character count carries at most four bytes per
-        # content character plus the ASCII marker -- within the room by
-        # construction.
-        budget = (room - TRUNCATION_MARKER_CHARS) // 4
-        body, cut_from = _capped(fixed, budget)
-    return (
-        _guideline_block(body),
-        (*omissions, *_guideline_cut_omission(cut_from, budget)),
-    )
+    size = len(fixed.encode("utf-8"))
+    if room is not None and size > room:
+        # Guideline text is instruction-shaped: it goes in whole or the
+        # block is reported not run, never cut (#1054).
+        return None, (*omissions, _room_omission(room, size))
+    return _guideline_block(fixed), omissions
 
 
 def _guideline_block(body: str) -> UntrustedBlock:
     return UntrustedBlock(GUIDELINES_LABEL, RepoText(body))
 
 
-def _capped(text: str, budget: int) -> tuple[str, int | None]:
-    """The text at its cap, with the character count it was cut from (None
-    when it fit whole). The marker is controller text inside the fence,
-    the same one every truncated block carries."""
-    if len(text) <= budget:
-        return text, None
-    return text[:budget] + TRUNCATION_MARKER, len(text)
-
-
-def _guideline_cut_omission(cut_from: int | None, budget: int) -> tuple[Omission, ...]:
-    if cut_from is None:
-        return ()
-    return (
-        Omission(
-            GUIDELINES_SOURCE,
-            f"{budget}-character cap",
-            f"kept {budget} of {cut_from} characters; the end was cut",
-        ),
-    )
-
-
-def _room_omission(room: int) -> Omission:
+def _room_omission(room: int, size: int | None = None) -> Omission:
+    held = "" if size is None else f" ({size} bytes)"
     return Omission(
         GUIDELINES_SOURCE,
         "model input room",
-        f"the model's input room cannot hold the guidelines block ({room} "
-        "characters left for the context blocks), so it was left out",
+        f"the model's input room cannot hold the guidelines block{held} "
+        f"({room} characters left for the context blocks), so it was not "
+        "run and was not cut to fit",
     )
 
 
