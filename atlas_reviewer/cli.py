@@ -2161,11 +2161,13 @@ def _model_tier(
             floor=floor,
             fast_paths=config.model_tier.fast_paths,
         )
+        if tier.model is None:
+            return tier, TierScale()
+        # Read only once the review switches to a tier's model, like the
+        # tier models themselves (round-1 review of #1177).
         walls = tier_wall_factors(env)
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
-    if tier.model is None:
-        return tier, TierScale()
     usd, price_note = Decimal(1), ""
     if provider is not None:
         standard = _price_pair(provider)
@@ -2221,7 +2223,9 @@ def _tier_price_factor(
         return Decimal(1), unread
     try:
         return price_factor(standard, tier), ""
-    except ValueError:
+    except (ValueError, ArithmeticError):
+        # ArithmeticError: a ratio too large to round (round-1 review of
+        # #1177) is as unusable as an unreadable price.
         return Decimal(1), unread
 
 

@@ -901,7 +901,9 @@ def test_the_reviewed_repos_review_md_names_its_model_tier_and_strong_paths():
             }
         )
     )
-    assert read.model_tier == ModelTierRead("strong", ("auth/*", "*.tf"), "")
+    assert read.model_tier == ModelTierRead(
+        tier="strong", strong_paths=("auth/*", "*.tf")
+    )
     assert read.unsupported_notes == ()
     assert read_repo_config(_tarball({})).model_tier == ModelTierRead()
 
@@ -957,7 +959,9 @@ def test_the_reviewed_repos_review_md_names_its_fast_paths():
             }
         )
     )
-    assert read.model_tier == ModelTierRead(None, ("auth/*",), "", ("docs/*", "*.md"))
+    assert read.model_tier == ModelTierRead(
+        strong_paths=("auth/*",), fast_paths=("docs/*", "*.md")
+    )
     assert read.unsupported_notes == ()
 
 

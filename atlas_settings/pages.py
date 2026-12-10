@@ -11,7 +11,7 @@ import html
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from atlas_reviewer.model_tier import TIERS
+from atlas_reviewer.model_tier import FAST, STRONG, TIERS
 from atlas_settings.phrases import (
     CAP_STATEMENT,
     CONSENT_PROMPT,
@@ -19,6 +19,7 @@ from atlas_settings.phrases import (
     DELETE_CONFIRM_PROMPT,
     LIMITS_STATEMENT,
     TIER_FLOOR_STATEMENT,
+    TIER_FLOOR_UNSERVED,
 )
 
 
@@ -90,6 +91,7 @@ def settings_page(
     review_ceiling_usd: str | None = None,
     review_wall_s: int | None = None,
     model_tier_floor: str | None = None,
+    served_tiers: frozenset[str] = frozenset(),
     flash: str | None = None,
     prefill_base_url: str = "",
     prefill_model: str = "",
@@ -106,7 +108,7 @@ def settings_page(
     sections.append(_consent_section(consent_acknowledged_at, csrf))
     sections.append(_cap_section(daily_cap_usd, csrf))
     sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf))
-    sections.append(_tier_floor_section(model_tier_floor, csrf))
+    sections.append(_tier_floor_section(model_tier_floor, csrf, served_tiers))
     sections.append(
         _credentials_form_section(
             csrf,
@@ -220,19 +222,37 @@ def _limits_section(
 _TIER_OPTIONS = ("", *TIERS[1:])
 
 
-def _tier_floor_section(model_tier_floor: str | None, csrf: str) -> str:
+def _tier_floor_section(
+    model_tier_floor: str | None,
+    csrf: str,
+    served_tiers: frozenset[str] = frozenset(),
+) -> str:
     """The model-tier floor (D1173): a closed list, so the page never
-    renders a stored value it did not offer."""
+    renders a stored value it did not offer. D1178: the section names
+    the tiers this page's configuration has a model for, and warns when
+    the current floor is not one of them."""
     current = model_tier_floor if model_tier_floor in _TIER_OPTIONS else ""
     options = "".join(
         f'<option value="{option}"{" selected" if option == current else ""}>'
         f"{option or 'no floor'}</option>"
         for option in _TIER_OPTIONS
     )
+    own = [tier for tier in (FAST, STRONG) if tier in served_tiers]
+    models = (
+        f"Tiers with a model of their own: {', '.join(own)}."
+        if own
+        else "No tier has a model of its own: every review runs on the standard model."
+    )
+    unserved = (
+        f"\n<p><strong>{esc(TIER_FLOOR_UNSERVED)}</strong></p>"
+        if current == STRONG and STRONG not in served_tiers
+        else ""
+    )
     return f"""<section id="tier-floor">
 <h2>Model tier floor</h2>
-<p>Current floor: {current or "none set"}</p>
+<p>Current floor: {current or "none set"}</p>{unserved}
 <p>{esc(TIER_FLOOR_STATEMENT)}</p>
+<p>{models}</p>
 <form method="post" action="/settings/tier-floor">
 <input type="hidden" name="csrf" value="{esc_attr(csrf)}">
 <label>Lowest model tier

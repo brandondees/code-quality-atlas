@@ -165,11 +165,13 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
+from atlas_reviewer.tier_check import check_tier_routes
 from atlas_reviewer.tracing import header_values
 from atlas_reviewer.verdict import STATUS_PREFIX
 
 if TYPE_CHECKING:
     from atlas_reviewer.github_api import GitHubClient
+    from atlas_reviewer.http import Transport
 
 DEFAULT_REPO = "brandondees/code-quality-atlas"
 # A pool past this is a bad environment value, not a review budget. Each
@@ -3904,6 +3906,29 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(held)
 
 
+def tier_routes_served(
+    config: ServiceConfig,
+    env: Mapping[str, str],
+    transport: Transport,
+    log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
+) -> bool:
+    """The boot check on the model tiers' routes (D1178): False when a
+    tier's model has no eligible endpoint on a route a review may take,
+    with each such route logged. A route that could not be checked is
+    logged and does not stop the boot. An offline service makes no model
+    call and is not checked; no tier model set means no read at all."""
+    if config.provider != "openrouter":
+        return True
+    found = check_tier_routes(
+        env, transport, configured_model(env, MODEL_ID), load_funding_sources(env)
+    )
+    for line in found.unverified:
+        log(f"atlas-reviewer: could not check a model tier's route: {line}")
+    for line in found.refused:
+        log(f"atlas-reviewer: a model tier's route has no endpoint: {line}")
+    return not found.refused
+
+
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     del argv
     env = os.environ if env is None else env
@@ -3939,6 +3964,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             transport=UrllibTransport(),
             clock=SystemClock(),
         )
+        if not tier_routes_served(config, env, UrllibTransport()):
+            return 2
     except (ServiceError, ValueError, BoundaryError) as exc:
         print(f"atlas-reviewer: {exc}", file=sys.stderr)
         return 2

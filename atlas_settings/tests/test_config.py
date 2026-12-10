@@ -446,3 +446,15 @@ def test_an_unusable_review_limit_refuses_both_with_the_fixed_phrase(
     # The phrase names the bounds the parser and the store enforce.
     assert f"${MAX_CAP_USD}" in LIMITS_REFUSED
     assert str(MAX_REVIEW_WALL_S) in LIMITS_REFUSED
+
+
+def test_config_reads_which_tiers_have_a_model_and_refuses_a_bad_one() -> None:
+    """D1178: tier names only; a set value that is not a model id stops
+    the page as it stops the service."""
+    assert settings_config(dict(BASE_ENV)).served_tiers == frozenset()
+    env = {**BASE_ENV, "ATLAS_MODEL_STRONG": "vendor/large-1", "ATLAS_MODEL_FAST": ""}
+    config = settings_config(env)
+    assert config.served_tiers == frozenset({"strong"})
+    assert "vendor/large-1" not in repr(config)
+    with pytest.raises(SettingsConfigError, match="ATLAS_MODEL_FAST"):
+        settings_config({**BASE_ENV, "ATLAS_MODEL_FAST": "small"})

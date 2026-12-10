@@ -868,7 +868,7 @@ _UNUSABLE_FAST_PATHS_NOTE = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ModelTierRead:
     """The repo's model-tier lines (D1172, D1175): the tier its reviews
     run on, None when it set none, the path patterns whose changes run
@@ -935,10 +935,10 @@ def _model_tier(text: str) -> ModelTierRead:
         if bad
     ]
     return ModelTierRead(
-        None if tier_bad else tier,
-        strong.paths,
-        " ".join(notes),
+        tier=None if tier_bad else tier,
+        strong_paths=strong.paths,
         fast_paths=fast.paths,
+        note=" ".join(notes),
     )
 
 

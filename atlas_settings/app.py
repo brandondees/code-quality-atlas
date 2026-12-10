@@ -712,6 +712,7 @@ class SettingsApp:
             ),
             review_wall_s=None if record is None else record.review_wall_s,
             model_tier_floor=None if record is None else record.model_tier_floor,
+            served_tiers=self.config.served_tiers,
             flash=flash,
             prefill_base_url=prefill_base_url,
             prefill_model=prefill_model,
