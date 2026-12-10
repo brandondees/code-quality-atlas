@@ -3023,6 +3023,156 @@ def guest_lockdown_script() -> str:
     return "\n".join(lines)
 
 
+SEAL_TAG = "atlas-seal"
+SEAL_SEALED = "sealed"
+SEAL_FAILURES = {
+    "persistence-remains": "a guest service or automation outlived the seal before the checkpoint",
+    "unreadable": "the guest's services or automations could not be read",
+}
+SEAL_NO_ANSWER = "the seal script did not report a result"
+SEAL_BUDGET_S = 120.0
+# The guest's own control CLI on the Sprites 2 image. Its services and
+# automations are kept in the guest's files, so they are part of a
+# checkpoint and start again in every fork at boot -- before the fork's
+# own lockdown runs, with its routes back (the 2026-12-10 probe: a
+# service planted on the base connected out five times in a fork before
+# the lockdown). The only service the image itself defines is `http`,
+# with no process of its own.
+SPRITE_ENV = "/.sprite/bin/sprite-env"
+_SEAL_RE = re.compile(re.escape(SEAL_TAG) + r":([a-z-]+)")
+# The seal, run by the system Python in isolated mode. It stops every
+# other process of the guest user first (a daemon the PR's collection
+# left behind would otherwise put a service straight back), deletes
+# every service but the image's own `http` and every automation, stops
+# the user's processes again, and reads both lists back. Every answer is
+# a fixed tag.
+_SEAL_SOURCE = """import json, os, signal, subprocess, sys
+E = {env!r}
+TAG = {tag!r}
+
+
+def out(word, code):
+    print(f"{TAG}:{word}")
+    sys.exit(code)
+
+
+def call(*args):
+    try:
+        r = subprocess.run([E, *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        out("unreadable", 6)
+    return r
+
+
+def listing(*args):
+    r = call(*args)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else out("unreadable", 6)
+    except ValueError:
+        out("unreadable", 6)
+
+
+def services():
+    s = listing("services", "list").get("services")
+    return s if isinstance(s, dict) else out("unreadable", 6)
+
+
+def automations():
+    a = listing("automation", "list").get("data")
+    return a if isinstance(a, list) else out("unreadable", 6)
+
+
+def builtin(name, spec):
+    return name == "http" and isinstance(spec, dict) and "process" not in spec
+
+
+def ancestors():
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return seen
+
+
+def stop_others():
+    keep, uid = ancestors(), os.getuid()
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) not in keep:
+            try:
+                if os.stat(f"/proc/{d}").st_uid == uid:
+                    os.kill(int(d), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+stop_others()
+for name, spec in services().items():
+    if not builtin(name, spec):
+        call("services", "delete", name)
+for entry in automations():
+    if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+        call("automation", "delete", entry["name"])
+stop_others()
+left = [n for n, s in services().items() if not builtin(n, s)]
+if left or automations():
+    out("persistence-remains", 5)
+out("sealed", 0)
+"""
+
+
+def seal_script(env: str = SPRITE_ENV) -> str:
+    """The seal (D1217) as one shell line: the system Python, isolated,
+    running the controller's own source with the guest CLI's path and
+    the tag filled in."""
+    source = _SEAL_SOURCE.replace("{env!r}", repr(env)).replace(
+        "{tag!r}", repr(SEAL_TAG)
+    )
+    return f"{SYSTEM_PYTHON} -I -c {shlex.quote(source)}"
+
+
+def seal_verdict(code: int | None, text: str) -> str:
+    """`sealed`, or the fixed reason the seal did not hold, read the way
+    the lockdown's verdict is: the last tag, and `sealed` only under
+    exit 0."""
+    tags = _SEAL_RE.findall(text)
+    last = tags[-1] if tags else ""
+    if last == SEAL_SEALED and code == 0:
+        return SEAL_SEALED
+    return SEAL_FAILURES.get(last, SEAL_NO_ANSWER)
+
+
+def seal_before_checkpoint(run: _Run) -> None:
+    """On a lockdown backend, clear what a checkpoint would carry into
+    every fork's boot, and fail the prepare closed unless the guest
+    reports `sealed`. The caller runs it after staging -- the PR's test
+    collection is the last thing of the PR that runs on the base -- and
+    right before the checkpoint. A failed seal fails the base, and the
+    lenses take the per-lens runners, which lock down before any of the
+    PR exists on them and never reboot."""
+    if not run.guest_lockdown:
+        return
+    run.deadline.check("seal before checkpoint")
+    code, text = _exec(
+        run,
+        _Exec(
+            "egress", "seal before checkpoint", seal_script(), budget_s=SEAL_BUDGET_S
+        ),
+    )
+    verdict = seal_verdict(code, text)
+    sealed = verdict == SEAL_SEALED
+    run.telemetry.record(
+        "egress", "seal before checkpoint", {"verdict": verdict},
+        status=OK if sealed else ERROR,
+        error="" if sealed else f"the base's seal did not hold: {verdict}",
+    )  # fmt: skip
+    if not sealed:
+        raise PolicyNotEnforcedError(f"the base's seal did not hold: {verdict}")
+
+
 def lockdown_verdict(code: int | None, text: str) -> str:
     """`locked`, or the fixed reason the lockdown did not hold. Only the
     last tag the script printed counts, and only with the exit status

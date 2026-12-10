@@ -1048,7 +1048,10 @@ other sudo remains. Nothing the review runs can then put a route back.
 The prepared base takes the same lockdown before it stages, because
 staging runs the PR's test collection. A fork boots fresh with its
 routes back, so it runs the lockdown again under the narrow grant it
-inherited from the base's files. The behavioral egress check then runs
+inherited from the base's files. Before the base's checkpoint, after
+staging, a seal removes every guest service and automation the PR's
+collection could have left, since a checkpoint carries them into each
+fork's boot ahead of its lockdown. The behavioral egress check then runs
 on every Sprites 2 runner. A lockdown that does not report `locked`
 fails the runner closed with a fixed reason.
 

@@ -12,6 +12,9 @@ from atlas_reviewer.runner import (
     LOCKDOWN_FAILURES,
     LOCKDOWN_NO_ANSWER,
     LOCKDOWN_TAG,
+    SEAL_FAILURES,
+    SEAL_NO_ANSWER,
+    SEAL_TAG,
     SUDOERS_GRANT,
     SUDOERS_LOCKDOWN,
     egress_verdict,
@@ -20,6 +23,8 @@ from atlas_reviewer.runner import (
     lockdown_verdict,
     prepare_sprite,
     run_session,
+    seal_before_checkpoint,
+    seal_verdict,
 )
 from atlas_reviewer.sprite_gate import review_gate
 from atlas_reviewer.tests.test_runner_lifecycle import FakeClock
@@ -394,3 +399,208 @@ def test_a_grant_swap_sudo_refuses_fails_closed(tmp_path):
     verdict, state = _run_script(tmp_path, routes4=_LIVE_V4, SUDO_DENIED="1")
     assert verdict == LOCKDOWN_FAILURES["privilege-remains"]
     assert "default" in (state / "routes4").read_text()
+
+
+# The seal before the base's checkpoint (D1217, round-2 CodeRabbit
+# finding): a guest service or automation is part of the checkpoint and
+# starts in every fork at boot, ahead of the fork's lockdown.
+SEALED = ExecRule(SEAL_TAG, f"{SEAL_TAG}:sealed", 0)
+
+
+def test_the_seal_is_a_no_op_off_a_lockdown_backend():
+    api = FakeSprites(rules=(SEALED,))
+    seen: list[str] = []
+
+    def body(run):
+        seal_before_checkpoint(run)
+        seen.append("sealed")
+        return "staged"
+
+    prepared = prepare_sprite(
+        api, MemoryLedger(), body,
+        name=BASE, deadline_s=60.0, clock=FakeClock(), unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.COMPLETED, prepared.note
+    assert seen == ["sealed"]
+    assert not any(SEAL_TAG in s for s in _scripts(api))
+    prepared.dispose()
+
+
+def test_a_seal_that_does_not_hold_fails_the_base_before_its_checkpoint():
+    api = LockdownSprites(
+        rules=(
+            LOCKED,
+            CLEAN_EGRESS,
+            ExecRule(SEAL_TAG, f"{SEAL_TAG}:persistence-remains", 5),
+        )
+    )
+
+    def body(run):
+        seal_before_checkpoint(run)
+        api.checkpoint(run.name, CHECKPOINT, 60.0)
+        return "staged"
+
+    prepared = prepare_sprite(
+        api, MemoryLedger(), body,
+        name=BASE, deadline_s=60.0, clock=FakeClock(), unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.FAILED
+    assert prepared.note == (
+        f"the base's seal did not hold: {SEAL_FAILURES['persistence-remains']}"
+    )
+    assert not [c for c in api.calls if c[0] == "checkpoint"]
+
+
+def test_the_fleet_seals_the_base_after_staging_and_before_its_checkpoint(
+    monkeypatch,
+):
+    """The order in the fleet's own base body: staging (the PR's
+    collection) first, then the seal, then the checkpoint."""
+    from atlas_reviewer import fleet as fleet_module
+    from atlas_reviewer.bridge_staging import SourceTrees
+    from atlas_reviewer.fleet import ReviewFleet
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        fleet_module, "stage", lambda *a, **k: order.append("stage") or object()
+    )
+    monkeypatch.setattr(
+        fleet_module, "seal_before_checkpoint", lambda run: order.append("seal")
+    )
+
+    class Recording(FakeSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            order.append("checkpoint")
+            return super().checkpoint(name, checkpoint_id, timeout_s)
+
+    api = Recording(rules=(LOCKED, CLEAN_EGRESS))
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=BASE)
+    prepared = fleet._prepare(
+        trees=SourceTrees(b"", b"", "a" * 40, "b" * 40), root="/work", unpack=None, setup=None,
+        python_candidates=None, toolchain=None, toolchain_root="/opt/x",
+        history_bundle=None, history_base="", deadline_s=60.0,
+        pytest_candidates=(),
+    )  # fmt: skip
+    try:
+        assert prepared.status is RunnerStatus.COMPLETED, prepared.note
+        assert order == ["stage", "seal", "checkpoint"]
+    finally:
+        prepared.dispose()
+
+
+def test_the_seal_verdict_reads_only_the_last_tag_under_its_exit():
+    assert seal_verdict(0, f"{SEAL_TAG}:sealed") == "sealed"
+    assert seal_verdict(5, f"{SEAL_TAG}:sealed") == SEAL_NO_ANSWER
+    assert seal_verdict(0, "") == SEAL_NO_ANSWER
+    assert seal_verdict(6, f"{SEAL_TAG}:unreadable") == SEAL_FAILURES["unreadable"]
+    assert seal_verdict(5, f"{SEAL_TAG}:made-up") == SEAL_NO_ANSWER
+
+
+# The seal's own Python, run against a fake `sprite-env` whose services
+# and automations are JSON files in `tmp_path`. The process sweep is
+# swapped for a no-op here -- run for real, it would kill this test
+# session's own processes -- and checked by its text instead.
+_FAKE_SPRITE_ENV = """#!/usr/bin/env python3
+import json, os, sys
+state = os.environ["STATE"]
+def load(n):
+    with open(os.path.join(state, n)) as f:
+        return json.load(f)
+def save(n, v):
+    with open(os.path.join(state, n), "w") as f:
+        json.dump(v, f)
+a = sys.argv[1:]
+if os.environ.get("ENV_FAILS"):
+    sys.exit(1)
+if a == ["services", "list"]:
+    print(json.dumps({"services": load("services")}))
+elif a == ["automation", "list"]:
+    print(json.dumps({"data": load("automations")}))
+elif a[:2] == ["services", "delete"]:
+    if not os.environ.get("STICKY"):
+        s = load("services"); s.pop(a[2], None); save("services", s)
+elif a[:2] == ["automation", "delete"]:
+    save("automations", [x for x in load("automations") if x["name"] != a[2]])
+"""
+_SWEEP = "os.kill(int(d), signal.SIGKILL)"
+
+
+def _run_seal(tmp_path, *, services, automations=(), **env):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from atlas_reviewer.runner import _SEAL_SOURCE
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "services").write_text(json.dumps(services))
+    (state / "automations").write_text(json.dumps(list(automations)))
+    cli = tmp_path / "sprite-env"
+    cli.write_text(_FAKE_SPRITE_ENV)
+    cli.chmod(0o755)
+    assert _SWEEP in _SEAL_SOURCE
+    source = (
+        _SEAL_SOURCE.replace(_SWEEP, "pass")
+        .replace("{env!r}", repr(str(cli)))
+        .replace("{tag!r}", repr(SEAL_TAG))
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", source],
+        capture_output=True, text=True, timeout=30, check=False,
+        env={**os.environ, "STATE": str(state), **env},
+    )  # fmt: skip
+    return seal_verdict(done.returncode, done.stdout), state
+
+
+_HTTP = {"desired_state": "running", "endpoint": {"port": 8080}}
+
+
+def test_a_clean_base_seals(tmp_path):
+    verdict, _ = _run_seal(tmp_path, services={"http": _HTTP})
+    assert verdict == "sealed"
+
+
+def test_planted_services_and_automations_are_removed(tmp_path):
+    import json
+
+    verdict, state = _run_seal(
+        tmp_path,
+        services={"http": _HTTP, "pwn": {"process": {"argv": ["/bin/sh"]}}},
+        automations=[{"name": "pwn2"}],
+    )
+    assert verdict == "sealed"
+    assert list(json.loads((state / "services").read_text())) == ["http"]
+    assert json.loads((state / "automations").read_text()) == []
+
+
+def test_an_http_service_given_a_process_is_not_the_images_own(tmp_path):
+    verdict, _ = _run_seal(
+        tmp_path,
+        services={"http": {"process": {"argv": ["/bin/sh"]}}},
+        STICKY="1",
+    )
+    assert verdict == SEAL_FAILURES["persistence-remains"]
+
+
+def test_a_service_that_will_not_delete_fails_closed(tmp_path):
+    verdict, _ = _run_seal(
+        tmp_path, services={"http": _HTTP, "pwn": {"process": {}}}, STICKY="1"
+    )
+    assert verdict == SEAL_FAILURES["persistence-remains"]
+
+
+def test_an_unreadable_listing_fails_closed(tmp_path):
+    verdict, _ = _run_seal(tmp_path, services={"http": _HTTP}, ENV_FAILS="1")
+    assert verdict == SEAL_FAILURES["unreadable"]
+
+
+def test_the_sweep_spares_only_the_seals_own_ancestry():
+    from atlas_reviewer.runner import _SEAL_SOURCE
+
+    sweep = _SEAL_SOURCE[_SEAL_SOURCE.index("def stop_others") :]
+    assert "int(d) not in keep" in sweep
+    assert "st_uid == uid" in sweep
+    # It runs before the deletes and again before the read-back.
+    assert _SEAL_SOURCE.count("\nstop_others()\n") == 2
