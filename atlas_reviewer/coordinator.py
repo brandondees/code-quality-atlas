@@ -188,6 +188,7 @@ from atlas_reviewer.history_source import HistoryBundle
 from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
 from atlas_reviewer.lens_contract import ContractError, Finding, Severity
 from atlas_reviewer.lens_loop import (
+    GAP_STATUSES,
     AgenticLimits,
     Derivation,
     FinalReply,
@@ -5340,6 +5341,12 @@ def lens_summary(review: AgenticReview) -> list[dict[str, str | int]]:
     return [_lens_record(r) for r in review.lenses]
 
 
+# The `ToolUse.status` names that hold a lens partial or note a timeout (the
+# lens loop's `GAP_STATUSES`), so a `tool_gap` cause in the lens summary
+# comes with the tool and status behind it.
+_GAP_STATUS_NAMES = frozenset(s.name for s in GAP_STATUSES)
+
+
 def _lens_record(r: LensResult) -> dict[str, str | int]:
     record: dict[str, str | int] = {
         "lens": r.lens,
@@ -5359,6 +5366,11 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
             "dropped": len(o.dropped),
             "unread_files": len(o.unread),
             "causes": ",".join(sorted(c.name.lower() for c in o.causes)),
+            "tool_gaps": ",".join(
+                f"{t.tool}:{t.status.lower()}"
+                for t in o.tools
+                if t.status in _GAP_STATUS_NAMES
+            ),
             "nudges": ",".join(o.nudges),
             "limit": o.limit_hit.limit if o.limit_hit is not None else "",
             "diff_prefix": o.diff_prefix,

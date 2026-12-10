@@ -2199,6 +2199,7 @@ def test_the_status_line_is_the_drafts_first_line_and_only_controller_values():
                 "dropped": 0,
                 "unread_files": 0,
                 "causes": "",
+                "tool_gaps": "",
                 "nudges": "",
                 "limit": "",
                 "diff_prefix": "",
@@ -2246,6 +2247,7 @@ def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
         "dropped": 1,
         "unread_files": 2,
         "causes": "files_unread,input_cap",
+        "tool_gaps": "",
         "nudges": "unread-files,input-room",
         "limit": "per-call input cap",
         "diff_prefix": "diff prefix off",
@@ -9232,3 +9234,21 @@ def test_a_fatal_exit_names_the_lens_errors_held_before_it(monkeypatch):
     with pytest.raises(KeyboardInterrupt) as caught:
         list(coordinator._each_settled([failed, stopped]))
     assert caught.value.__notes__ == ["1 lens future(s) raised before it: ValueError"]
+
+
+def test_the_lens_summary_names_the_tool_and_status_behind_a_gap():
+    """A `tool_gap` cause comes with the tool and status that raised it
+    (live review, 2026-12-10: a partial lens with the cause and no way to
+    tell which call). Ok and noted-timeout calls are not listed."""
+    outcome = AttemptOutcome(
+        Attestation.ATTESTED,
+        causes=frozenset({Cause.TOOL_GAP}),
+        tools=(
+            ToolUse("read_file", "{}", "OK"),
+            ToolUse("run_tests", "{}", "UNAVAILABLE"),
+            ToolUse("mutate", "{}", "OVER_SESSION_LIMIT"),
+        ),
+    )
+    result = synthesize([LensResult(LENS, 1, DIGEST, outcome, attempts=1)])
+    (record,) = parse_status(status_line(result))["lens_summary"]
+    assert record["tool_gaps"] == "run_tests:unavailable,mutate:over_session_limit"
