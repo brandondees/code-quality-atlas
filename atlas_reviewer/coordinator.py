@@ -328,6 +328,13 @@ HALTED_REASON = (
     "(BYOK, a refused key, or a failed lens)"
 )
 LATE_REASON = "not started: the review deadline had passed"
+# The review wall's tail held back for the bounded post-lens calls
+# (D1212): the lenses stop this far before the review deadline, so the
+# merge/verify call -- and a delta review's carry-forward -- still has
+# one full request timeout to run in when the lenses take the whole wall.
+# The reserve is at most this share of the review wall, so a short wall
+# is not handed mostly to calls that may not run.
+POST_LENS_RESERVE_MAX_SHARE = 0.25
 NO_BODY_REASON = "no lens body in the bundle"
 SANDBOX_REFUSED_REASON = "not started: the sandbox could not be created"
 """The fixed reason a refused runner create renders (issue #926): the
@@ -1057,6 +1064,41 @@ def _limits_note(derivation: Derivation) -> str:
     )
 
 
+def post_lens_reserve_s(model: LensModel, review_wall_s: float, delta: bool) -> float:
+    """The seconds the lens phase leaves at the end of the review wall
+    for the bounded post-lens calls (D1212): one full request timeout
+    for the merge/verify call, and one more for a delta review's
+    carry-forward, capped at `POST_LENS_RESERVE_MAX_SHARE` of the wall.
+
+    The lenses' own stops already keep one request timeout before the
+    deadline they are given (`lens_loop._finalize_reserve`), but the
+    continuation rounds ran until that deadline, so the review deadline
+    had passed by the time the merge call -- the step that dedupes one
+    defect several lenses reported -- was due, and `_reserved_turn`
+    refused it: #1093's two wall-capped runs (Dec 9) posted 60 and 61
+    findings for 16 distinct locations, with no merge applied.
+    A model that names no timeout (a test double) gets no reserve, as
+    the lens loop's own clock checks do not gate it either."""
+    timeout_s = getattr(model, "timeout_s", None)
+    if not timeout_s or timeout_s <= 0:
+        return 0.0
+    calls = 2 if delta else 1
+    return min(timeout_s * calls, review_wall_s * POST_LENS_RESERVE_MAX_SHARE)
+
+
+def _reserve_note(reserve_s: float, review_wall_s: float) -> str:
+    """The draft's controller text naming the post-lens reserve (D1212),
+    so a lens's `review_wall_s` stop that fires before the configured
+    wall reads as the reserve, not as a clock that ran short. Empty when
+    nothing was reserved."""
+    if reserve_s <= 0:
+        return ""
+    return (
+        f"The lenses stopped {reserve_s:.0f}s before the {review_wall_s:.0f}s "
+        "review wall; that time is held for the merge call (D1212)."
+    )
+
+
 def review_lenses(
     event: PrEvent,
     lenses: Sequence[str],
@@ -1656,6 +1698,14 @@ def _review_lenses(
     spend = spend_for_picker(resolved, picker_spend, derivation=derivation)
     started = clock.monotonic()
     deadline = started + resolved.review_wall_s
+    # D1212: the lens phase ends `reserve_s` before the review deadline,
+    # so a review whose lenses run out the wall still has the time its
+    # merge call (and a delta review's carry-forward) needs. Everything
+    # lens-side -- the prelude, the fan-out, the org gate, the fleet, the
+    # continuations -- runs on `lens_deadline`; the post-lens calls run
+    # on `deadline`.
+    reserve_s = post_lens_reserve_s(model, resolved.review_wall_s, delta is not None)
+    lens_deadline = deadline - reserve_s
     runs: list[_LensRun] = []
     planned = tuple(lenses)
     decisions, prior_records, prior_note, decision_failure = _delta_prelude(
@@ -1667,7 +1717,7 @@ def _review_lenses(
         spend,
         resolved,
         clock,
-        deadline,
+        lens_deadline,
         fence_nonce,
         trace,
         redactor,
@@ -1690,7 +1740,7 @@ def _review_lenses(
     org_gate = review_gate(
         sprites,
         clock=clock,
-        deadline=deadline,
+        deadline=lens_deadline,
         reserve_s=resolved.lens_wall_s,
         telemetry=telemetry,
     )
@@ -1719,7 +1769,7 @@ def _review_lenses(
             toolchain_root=toolchain_root,
             history_bundle=history.bundle if history is not None else None,
             history_base=history.base_sha if history is not None else "",
-            deadline_s=max(deadline - clock.monotonic(), 0.0),
+            deadline_s=max(lens_deadline - clock.monotonic(), 0.0),
         )  # fmt: skip
     runner_setup = setup
     # The controller's pre-passes run once per review, not once per lens:
@@ -1745,7 +1795,7 @@ def _review_lenses(
         redactor=redactor,
         clock=clock,
         telemetry=telemetry,
-        deadline=deadline,
+        deadline=lens_deadline,
         gate=gate,
         create_retries=resolved.create_retries,
         bridge_root=bridge_root,
@@ -1767,7 +1817,7 @@ def _review_lenses(
     ) -> _LensRun:
         if spend.halted:
             return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
-        if clock.monotonic() >= deadline:
+        if clock.monotonic() >= lens_deadline:
             return _not_run(trace, lens, index, assigned, LATE_REASON, spend)
         slot = org_gate.acquire_slot(lens) if org_gate is not None else None
         if org_gate is not None and slot is None:
@@ -1816,7 +1866,7 @@ def _review_lenses(
             assigned=assigned,
             spend=spend,
             review_started=started,
-            review_deadline=deadline,
+            review_deadline=lens_deadline,
             runner_name=lens_runner_name(event, f"{lens}:{index}"),
             continuation=index > len(names),
             create_gate=gate,
@@ -1862,7 +1912,7 @@ def _review_lenses(
                 telemetry, names, runs, spend, changed, funding_source=funding
             )
     runs = _continuation_rounds(
-        runs, run, changed, library, spend, resolved, clock, deadline,
+        runs, run, changed, library, spend, resolved, clock, lens_deadline,
         telemetry, names, funding,
         fleet=fleet,
     )  # fmt: skip
@@ -1901,7 +1951,14 @@ def _review_lenses(
         flagged,
         context_omissions=omissions,
         other_pull_requests=other_pull_requests,
-        ceiling_note=_limits_note(derivation),
+        ceiling_note=" ".join(
+            note
+            for note in (
+                _limits_note(derivation),
+                _reserve_note(reserve_s, resolved.review_wall_s),
+            )
+            if note
+        ),
         rerank_note=_rerank_note(files, path_ranks, redactor),
         grounding=grounding,
         endpoint_class=endpoint_class(model),
@@ -2071,6 +2128,7 @@ def _continuation_rounds(
             break
         resume = _resume_by_lens(results)
         before = _pending_pairs(pending, resume)
+        batch: list[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]] = []
         for lens, paths in pending.items():
             at = tuple(
                 (path, offset)
@@ -2082,10 +2140,11 @@ def _continuation_rounds(
             if _continuation_blocked(runs, lens, fleet, telemetry):
                 continue
             handed[lens] = (paths, at)
-            runs.append(run(lens, paths, len(runs) + 1, at))
-            _record_progress(
-                telemetry, names, runs, spend, changed, funding_source=funding_source
-            )
+            batch.append((lens, paths, at))
+        runs = _run_round(
+            runs, batch, run, resolved.pool_size, telemetry, names, spend, changed,
+            funding_source,
+        )  # fmt: skip
         ended = tuple(ran.result for ran in runs)
         after = {
             lens: paths
@@ -2095,6 +2154,54 @@ def _continuation_rounds(
         if not before - _pending_pairs(after, _resume_by_lens(ended)):
             break
     return runs
+
+
+def _run_round(
+    runs: list[_LensRun],
+    batch: Sequence[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]],
+    run: Callable[..., _LensRun],
+    pool_size: int,
+    telemetry: Telemetry | None,
+    names: Sequence[str],
+    spend: Spend,
+    changed: frozenset[str],
+    funding_source: str,
+) -> list[_LensRun]:
+    """One continuation round's runs, appended to `runs` in hand-off
+    order (D1212): the round's lenses run up to `pool_size` at once, as
+    the first wave does, instead of one after another.
+
+    Run one after another, a round of ten continuations took the sum of
+    their times, and the lenses handed off last -- the alphabetical tail
+    -- were the ones the wall cut: on #1093's two wall-capped runs the
+    continuations not started were PR hygiene and correctness in one,
+    and those plus module design, naming and security in the other, and
+    both runs found 1 of the 5 Minors and Nits in the key. Run together, the
+    round takes its slowest continuation's time, and the wall, when it
+    comes, stops every lens's continuation at the same point rather than
+    the last few lenses' whole continuations. The indices are the ones the one-at-a-time loop assigned, so
+    the draft's ordering and mint ids do not move; progress is recorded
+    as each continuation settles, as the first wave's is."""
+    if not batch:
+        return runs
+    first = len(runs) + 1
+    with ThreadPoolExecutor(max_workers=max(1, min(pool_size, len(batch)))) as pool:
+        futures = [
+            submit_with_review_context(pool, run, lens, paths, first + offset, at)
+            for offset, (lens, paths, at) in enumerate(batch)
+        ]
+        completed: dict[int, _LensRun] = {}
+        for ran in _each_settled(futures):
+            completed[ran.result.index] = ran
+            _record_progress(
+                telemetry,
+                names,
+                [*runs, *(completed[index] for index in sorted(completed))],
+                spend,
+                changed,
+                funding_source=funding_source,
+            )
+    return [*runs, *(completed[index] for index in sorted(completed))]
 
 
 def _continuation_blocked(
