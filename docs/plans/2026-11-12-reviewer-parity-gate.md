@@ -31,10 +31,10 @@ pair for that head does not open the gate. The reference for each calibration pa
 the same repo, pull request, round, and reviewed commit. A reference
 copied into the pair file is not the one the gate scores.
 
-The gate is an operator-run step: only the `eval` command's `--gate`
-flag evaluates it (`cli.py`), and neither the review path nor the
-posting path (`service_post.py`) calls it. Wiring it into a poster is
-still undecided.
+The gate is an operator-run step: the `eval` command computes it and
+`--gate` makes its exit code reflect it (`cli.py`); neither the review
+path nor the posting path (`service_post.py`) calls it. Wiring it into
+a poster is still undecided.
 
 D36 still decides the draft's `review_event` line. That line is what a
 person reads. It is not permission to post `APPROVE`.

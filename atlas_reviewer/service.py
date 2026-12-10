@@ -2776,7 +2776,12 @@ class Worker:
             # Letting this reach `_fail_closed` would store FAILED and
             # drop the run directory, and the draft with it. The job
             # stays as it was; a restart reloads a posting job as
-            # post-pending and a running one as queued.
+            # post-pending and a running one as queued. A job superseded
+            # after the check above is the exception: it settles
+            # SUPERSEDED, as it did before the guard existed.
+            if job.superseded:
+                self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
+                return
             self._telemetry.record(
                 "service",
                 "worker error",

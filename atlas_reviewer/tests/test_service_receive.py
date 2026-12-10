@@ -2332,6 +2332,70 @@ def test_a_failed_pause_save_keeps_the_draft_and_the_posting_job(tmp_path, monke
     )
 
 
+def test_a_failed_release_save_keeps_the_running_job(tmp_path, monkeypatch):
+    """The RUNNING half of the stop guard: a stop whose `release_claim`
+    save fails leaves the job claimed and logs the failure. A mutant that
+    guards only the POSTING branch lets the OSError escape here."""
+    import atlas_reviewer.service_queue as queue_mod
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    board.enqueue(event, at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    job = board.claim()
+    assert job is not None
+    job.cancel.set()
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk")
+
+    monkeypatch.setattr(queue_mod, "_store", boom)
+    worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
+    assert job.state is JobState.RUNNING
+    assert any(
+        record.step == "worker error" and "stop save failed" in (record.error or "")
+        for record in worker._telemetry.events
+    )
+
+
+def test_a_job_superseded_during_a_failed_stop_save_still_settles(
+    tmp_path, monkeypatch
+):
+    """A job superseded after the early check, whose pause save then
+    fails, is settled SUPERSEDED rather than left POSTING: the guard that
+    protects a plain stop's draft must not strand a superseded job. A
+    mutant that swallows every failure leaves it POSTING with its run
+    directory."""
+    import atlas_reviewer.service_queue as queue_mod
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("the review\n", encoding="utf-8")
+    board.enqueue(event, at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+    calls = {"n": 0}
+
+    def flip_then_boom(*_args, **_kwargs):
+        # The supersede lands between the early check and the save.
+        job.superseded = True
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk")
+
+    monkeypatch.setattr(queue_mod, "_store", flip_then_boom)
+    worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
+    assert (SHA_A, JobState.SUPERSEDED) in board.states()
+
+
 def test_releasing_a_superseded_claim_does_not_leave_it_queued(tmp_path):
     board = Board(tmp_path / "queue.json")
     moment = datetime(2026, 11, 12, 20, tzinfo=UTC)
