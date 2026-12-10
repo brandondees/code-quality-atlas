@@ -4069,10 +4069,13 @@ def test_a_failed_holds_guest_text_and_status_land_on_its_span():
     assert event.fields.get("http_status") == 405
 
 
-def test_a_detached_wait_does_not_hold_the_exec_lock():
+def test_a_detached_wait_does_not_hold_the_exec_lock(monkeypatch):
     """The keepalive refreshes from its own thread; a detached command's
     polls must not starve it: the lock is taken per request and released
-    between polls."""
+    between polls. The poll's sleep stays real here (the suite default
+    makes it a no-op): the refresh thread needs the gap between polls to
+    take the lock."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", time.sleep)
     api = FakeSprites(
         rules=(*OK_RULES, ExecRule("echo done", "done", 0)), detached_polls=3
     )
@@ -5996,3 +5999,14 @@ def test_a_fork_retry_stays_inside_the_run_deadline(tmp_path, monkeypatch):
         create_retries=6,
     )  # fmt: skip
     assert report.status is RunnerStatus.DEADLINE_EXCEEDED
+
+
+def test_the_suite_default_makes_the_runner_sleep_a_no_op() -> None:
+    """The autouse fixture in conftest.py keeps a retry loop that a test did
+    not patch from sleeping for real (issue #1038): a mutant that drops the
+    fixture leaves `_sleep` waiting out its argument."""
+    from atlas_reviewer import runner
+
+    started = time.monotonic()
+    runner._sleep(6.0)
+    assert time.monotonic() - started < 3.0

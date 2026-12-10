@@ -138,7 +138,9 @@ def verify_rows(
     every left-side golden ungrounded.
 
     Rows the quote check cannot grade -- outside the Python slice, no
-    line span -- are skipped here with their reason. A left-side span is
+    line span -- are skipped here with their reason, as is a row that
+    repeats an earlier row of another dataset version (the pooled merge
+    call would fold the twin into it and score it as dropped). A left-side span is
     not a gap here: with the diff's old-side line numbers, the golden's
     span grounds on the removed lines the same way a right-side span
     grounds on the head's. A golden whose span grounds on nothing -- a
@@ -156,10 +158,11 @@ def verify_rows(
     names the refusal, and the survivors are the findings the quote
     check verified."""
     old_lines = old_lines_from_diff(diff)
-    in_scope = [row for row in rows if verify_skip_reason(row) is None]
+    reasons = _skip_reasons(rows)
+    in_scope = [row for row, reason in reasons if reason is None]
     skipped = [
         {"row_id": row.row_id, "reason": reason}
-        for row, reason in ((row, verify_skip_reason(row)) for row in rows)
+        for row, reason in reasons
         if reason is not None
     ]
     staged = _stage(in_scope, sources, old_lines)
@@ -198,6 +201,40 @@ def verify_rows(
         for outcome in outcomes
     )
     return _score(final, refusal, skipped, called, not_run)
+
+
+def _skip_reasons(rows: Sequence[BenchRow]) -> list[tuple[BenchRow, str | None]]:
+    """Each row with the reason it is left out, or None. Beyond
+    `verify_skip_reason`, a row identical to an earlier row of another
+    dataset version (same path, side, span, note and label) is left out:
+    the pooled merge call would fold the twin into the first, and the
+    folded row would score as a dropped golden the step never lost. The
+    key leaves out the head and base commits because every row of one
+    call is verified against one event head. A twin whose label differs
+    is deliberately still scored: the merge turn does not carry labels,
+    so such a pair can still fold, and which label wins is ambiguous."""
+    first: dict[tuple[object, ...], BenchRow] = {}
+    out: list[tuple[BenchRow, str | None]] = []
+    for row in rows:
+        reason = verify_skip_reason(row)
+        if reason is None:
+            key = (
+                row.pr,
+                row.path,
+                row.side,
+                row.line_start,
+                row.line_end,
+                row.note,
+                row.label,
+            )
+            twin = first.setdefault(key, row)
+            if twin.version != row.version:
+                reason = (
+                    f"the golden repeats {twin.row_id} from dataset "
+                    f"{twin.version}, which is verified instead"
+                )
+        out.append((row, reason))
+    return out
 
 
 @dataclass(frozen=True)
@@ -287,7 +324,7 @@ def planned_verify_prompt(
     it."""
     old_lines = old_lines_from_diff(diff)
     staged = _stage(
-        [row for row in rows if verify_skip_reason(row) is None],
+        [row for row, reason in _skip_reasons(rows) if reason is None],
         sources,
         old_lines,
     )

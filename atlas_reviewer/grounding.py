@@ -1581,7 +1581,8 @@ def grounding_coverage_lines(
     or the tree), what the budget never reached or whose run the
     per-command bound killed (a bound-killed run is a `timed out` Not-run
     line, never a Tools-run exit), which families carry no
-    configured command, and which changed file types no configured tool
+    configured command (or, when the pass itself failed, that none ran
+    because it failed), and which changed file types no configured tool
     covers. The Pending in CI line is the CI evidence's own to state and
     is not produced here. `quote` renders the repo-derived values (the
     commands, the workflow names, the file types) as quoted data for the
@@ -1645,7 +1646,13 @@ def grounding_coverage_lines(
         # wording says which absence it is -- a command the repo never
         # declared, or one the pass had but never ran (the Not run line
         # above carries the why).
-        if family in configured_families:
+        if outcome.failure:
+            # A pass with a recorded failure stores an empty plan, so it
+            # cannot tell a declared command from an absent one: say the pass failed
+            # (the line above carries the error), not that nothing is
+            # configured.
+            parts.append(f"{family} (not run: the pass failed)")
+        elif family in configured_families:
             parts.append(f"{family} (configured, none ran)")
         else:
             parts.append(f"{family} (no configured command)")
@@ -1656,7 +1663,9 @@ def grounding_coverage_lines(
         )
     if parts:
         lines.append("No deterministic coverage: " + "; ".join(parts) + ".")
-    types = _uncovered_types(outcome, changed)
+    # A failed pass has no plan to read tool coverage from, so it cannot
+    # say which types are uncovered.
+    types = () if outcome.failure else _uncovered_types(outcome, changed)
     if types:
         lines.append(
             "Changed file types with no configured tool: "
