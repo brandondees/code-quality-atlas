@@ -6142,16 +6142,28 @@ def test_a_dry_run_routes_a_wholly_low_risk_change_to_the_fast_tier(tmp_path):
     assert "review_fast_paths:" in out
 
 
-def test_an_unusable_tier_wall_factor_is_a_usage_error(tmp_path):
-    """D1177: the operator's wall factor is validated where the tier is
-    chosen; the service validates it at boot."""
+def test_an_unusable_tier_wall_factor_is_a_usage_error_when_a_tier_is_used(tmp_path):
+    """D1177: the operator's wall factor is read where the review
+    switches to a tier's model; a review on the standard model does not
+    read it, and the service validates it at boot."""
     fixtures = _fixture_copy(tmp_path)
+    script = ("--lens-script", str(FIXTURE / "scenarios" / "approve.json"))
+    bad = {"ATLAS_MODEL_STRONG_WALL_FACTOR": "0.5"}
+    code, _, err = _agentic_on(tmp_path, fixtures, *script, env=bad)
+    assert code == cli.EXIT_OK, err
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: strong\n", encoding="utf-8"
+    )
     code, _, err = _agentic_on(
-        tmp_path,
-        fixtures,
-        "--lens-script",
-        str(FIXTURE / "scenarios" / "approve.json"),
-        env={"ATLAS_MODEL_STRONG_WALL_FACTOR": "0.5"},
+        tmp_path, fixtures, *script, env={**bad, "ATLAS_MODEL_STRONG": "vendor/large-1"}
     )
     assert code == cli.EXIT_USAGE, err
     assert "ATLAS_MODEL_STRONG_WALL_FACTOR" in err
+
+
+def test_a_price_ratio_too_large_to_round_leaves_the_dollars_unscaled():
+    factor, note = cli._tier_price_factor(
+        (Decimal("1e-30"), Decimal("1e-30")), (Decimal(1), Decimal(1))
+    )
+    assert factor == Decimal(1)
+    assert "could not be compared" in note
