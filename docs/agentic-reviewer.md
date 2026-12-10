@@ -249,7 +249,13 @@ itself, and a timeout is a coverage gap.
   ceiling scales only when none is configured, up to $25, for a diff over
   1 MiB), and the fence applies to the clamped value, so a review with more than
   two lenses has less than $5 per lens at the default ceiling. The
-  per-call worst case is not printed when the review starts. The per-call input cap is the pinned
+  draft's cost section prices the fence once a lens call is reserved
+  (#959): the first lens call's worst case, and the settled spend at
+  which a lens is told to finalize at that worst case (the reservation
+  less two worst cases), or a note that two worst cases do not fit. The
+  number exists only once the model adapter builds a request, so it is
+  not known before the first call, and a later call with more input can
+  bring the point earlier. The per-call input cap is the pinned
   endpoints' context minus the output reserve. The output cap is those
   endpoints' completion limit, unless that limit is more than a quarter
   of the context, in which case the default is the quarter. Either
