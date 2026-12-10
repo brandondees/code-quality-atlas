@@ -7899,3 +7899,128 @@ def test_the_limits_resolver_answers_the_stored_tier_floor(tmp_path):
         store, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
     )
     assert source().tier_floor == "strong"
+
+
+_DELIVERY_ID = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+
+
+def _context_of(tmp_path, body, *, event="pull_request", delivery=_DELIVERY_ID):
+    """handle_delivery's result for a correctly signed delivery."""
+    headers = {"X-GitHub-Event": event, "X-Hub-Signature-256": _sign(body)}
+    if delivery is not None:
+        headers["X-GitHub-Delivery"] = delivery
+    board = Board(tmp_path / "queue.json")
+    return handle_delivery("POST", "/webhook", headers, body, _config(tmp_path), board)
+
+
+def test_an_ignored_delivery_carries_its_event_action_and_delivery(tmp_path):
+    """handle_delivery only: a mutant that leaves context empty fails."""
+    body = json.dumps({"action": "labeled", "pull_request": {"number": 7}})
+    result = _context_of(tmp_path, body.encode(), event="issues")
+    assert result.detail == "ignored:event"
+    assert result.context == f"event=issues action=labeled delivery={_DELIVERY_ID} pr=7"
+
+
+def test_the_context_names_which_edited_fields_changed_and_none_of_their_text(tmp_path):
+    """Only the known keys are named; a mutant that echoes the keys or
+    values from the sender fails here."""
+    body = json.dumps(
+        {
+            "action": "edited",
+            "changes": {"title": {"from": "secret old"}, "evil key": 1, "base": {}},
+            "pull_request": {"number": 7},
+        }
+    ).encode()
+    result = _context_of(tmp_path, body, event="issues")
+    assert "changes=base,title" in result.context
+    assert "secret" not in result.context
+    assert "evil" not in result.context
+    empty = json.dumps({"action": "edited", "changes": {"x": 1}}).encode()
+    assert "changes=none" in _context_of(tmp_path, empty, event="issues").context
+
+
+def test_the_context_replaces_sender_text_that_does_not_fit_its_shape(tmp_path):
+    """A mutant that drops the shape checks puts the raw text in the log."""
+    body = json.dumps(
+        {"action": "x\ninjected", "pull_request": {"number": "7; drop"}}
+    ).encode()
+    result = _context_of(tmp_path, body, event="Bad Event\n", delivery="not-a-uuid")
+    assert result.context == "event=other action=other delivery=none"
+
+
+def test_the_context_survives_a_body_that_is_not_a_json_object(tmp_path):
+    """A mutant that indexes the payload without checking it raises."""
+    result = _context_of(tmp_path, b"[1, 2]", event="issues", delivery=None)
+    assert result.context == "event=issues action=none delivery=none"
+
+
+def test_a_bool_is_not_a_pull_request_number(tmp_path):
+    """bool is an int subclass; a mutant without the bool guard logs pr=True."""
+    body = json.dumps({"action": "opened", "pull_request": {"number": True}}).encode()
+    assert "pr=" not in _context_of(tmp_path, body, event="issues").context
+
+
+def test_the_replies_sent_before_the_signature_check_carry_no_context(tmp_path):
+    """A mutant that computes the context ahead of the signature check
+    would give the 401 and 413 a context."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    body = _body()
+    bad = handle_delivery(
+        "POST",
+        "/webhook",
+        {"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": "sha256=00"},
+        body,
+        config,
+        board,
+    )
+    assert (bad.status, bad.context) == (401, "")
+    big = handle_delivery(
+        "POST",
+        "/webhook",
+        {"X-GitHub-Event": "pull_request"},
+        b"x" * (config.max_body_bytes + 1),
+        config,
+        board,
+    )
+    assert (big.status, big.context) == (413, "")
+    assert handle_delivery("GET", "/health", {}, b"", config, board).context == ""
+
+
+def test_the_http_log_line_ends_with_the_context(tmp_path):
+    """Through the socket: _respond must append the context to the line."""
+    log_lines: list[str] = []
+    server = ReviewServer(
+        _config(tmp_path), Board(tmp_path / "q.json"), log_lines.append
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    body = _body()
+    try:
+        conn = HTTPConnection(host, port, timeout=2)
+        conn.request(
+            "POST",
+            "/webhook",
+            body=body,
+            headers={
+                "Content-Length": str(len(body)),
+                "X-Hub-Signature-256": _sign(body),
+                "X-GitHub-Event": "issues",
+                "X-GitHub-Delivery": _DELIVERY_ID,
+            },
+        )
+        assert conn.getresponse().status == 202
+        conn.close()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not log_lines:
+            time.sleep(0.01)
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+    expected = (
+        "atlas-reviewer: http 202 POST /webhook ignored:event "
+        f"event=issues action=opened delivery={_DELIVERY_ID} pr=7"
+    )
+    assert log_lines == [expected]

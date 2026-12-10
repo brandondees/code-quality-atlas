@@ -74,6 +74,7 @@ SKIPPABLE_EVENTS = ACCEPTED_ACTIONS | {RETARGET_ACTION}
 # absorb them later.
 SIGNATURE_HEADER = "X-Hub-Signature-256"
 EVENT_HEADER = "X-GitHub-Event"
+DELIVERY_HEADER = "X-GitHub-Delivery"
 # A fenced code block's edge, the simple CommonMark subset the
 # review-side parse's unsupported scan walks (`repo_config._FENCE_MARKER`,
 # the same shape): up to three leading spaces, then at least three

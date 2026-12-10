@@ -26,6 +26,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import threading
@@ -113,6 +114,7 @@ from atlas_reviewer.review_wide import (
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service_admit import (
     COMMENT_EVENT,
+    DELIVERY_HEADER,
     EVENT_HEADER,
     MAX_ADMISSION_BYTES,
     NO_NARROWING,
@@ -402,6 +404,10 @@ class HttpResult:
     status: int
     body: bytes
     detail: str = ""
+    # The sanitized event/action/delivery/changes/pr fields of a
+    # signature-verified delivery, appended to the result log line (#941).
+    # Empty for the replies sent before the signature is checked.
+    context: str = ""
 
 
 # The read behind the comment trigger (D105): one repository and issue
@@ -470,7 +476,95 @@ def handle_delivery(
         return HttpResult(413, b"body too large\n", "body too large")
     if not signature_matches(body, _header(headers, SIGNATURE_HEADER), config.secret):
         return HttpResult(401, b"bad signature\n", "bad signature")
-    event_name = _header(headers, EVENT_HEADER)
+    context = _log_context(headers, body)
+    return replace(
+        _verified_delivery(
+            _header(headers, EVENT_HEADER),
+            body,
+            config,
+            board,
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            admission_reader=admission_reader,
+            comment_head_reader=comment_head_reader,
+            permission_reader=permission_reader,
+            spend=spend,
+            installations=installations,
+        ),
+        context=context,
+    )
+
+
+_LOG_EVENT = re.compile(r"[a-z_.]{1,40}")
+_LOG_ACTION = re.compile(r"[a-z_]{1,40}")
+_LOG_DELIVERY = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_LOG_CHANGE_KEYS = ("base", "body", "title")
+
+
+def _log_context(headers: Mapping[str, str], body: bytes) -> str:
+    """The log fields of a signature-verified delivery. Every value is
+    matched against a fixed shape and replaced by a placeholder when it
+    does not fit, so a sender cannot put free text in the log line; the
+    body is read defensively because it is only parsed here, not yet
+    validated."""
+    event = _header(headers, EVENT_HEADER) or ""
+    delivery = _header(headers, DELIVERY_HEADER) or ""
+    payload = parse_delivery(body)
+    action = payload.get("action") if payload is not None else None
+    changes = payload.get("changes") if payload is not None else None
+    fields = [
+        f"event={event if _LOG_EVENT.fullmatch(event) else 'other'}",
+        "action="
+        + (
+            "none"
+            if action is None
+            else action
+            if isinstance(action, str) and _LOG_ACTION.fullmatch(action)
+            else "other"
+        ),
+        f"delivery={delivery if _LOG_DELIVERY.fullmatch(delivery) else 'none'}",
+    ]
+    if isinstance(changes, dict):
+        kept = ",".join(key for key in _LOG_CHANGE_KEYS if key in changes)
+        fields.append(f"changes={kept or 'none'}")
+    number = _log_pr_number(payload)
+    if number is not None:
+        fields.append(f"pr={number}")
+    return " ".join(fields)
+
+
+def _log_pr_number(payload: Mapping[str, Any] | None) -> int | None:
+    """The pull request (or commented issue) number, only when it is an
+    integer; a bool is not one."""
+    if payload is None:
+        return None
+    for key in ("pull_request", "issue"):
+        holder = payload.get(key)
+        number = holder.get("number") if isinstance(holder, dict) else None
+        if isinstance(number, int) and not isinstance(number, bool):
+            return number
+    return None
+
+
+def _verified_delivery(
+    event_name: str | None,
+    body: bytes,
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    admission_reader: AdmissionReader | None,
+    comment_head_reader: CommentHeadReader | None,
+    permission_reader: PermissionReader | None,
+    spend: DailySpend | None,
+    installations: InstallationStore | None,
+) -> HttpResult:
+    """The dispatch of a delivery whose signature already matched."""
     if event_name == "ping":
         return HttpResult(200, b"pong\n", "ping")
     if event_name == "installation.deleted":
@@ -2857,8 +2951,10 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(result.status, result.body)
         route = self._route()
         detail = f" {result.detail}" if result.detail else ""
+        context = f" {result.context}" if result.context else ""
         self.server.log(
-            f"atlas-reviewer: http {result.status} {self.command} {route}{detail}"
+            f"atlas-reviewer: http {result.status} {self.command} {route}"
+            f"{detail}{context}"
         )
 
     def _send(self, status: int, body: bytes) -> None:
