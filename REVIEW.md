@@ -261,6 +261,14 @@ says so when it moved the value. The upper bound is the higher of the
 operator's longest wall (`ATLAS_REVIEW_WALL_MAX_S`) and the wall the
 review would have had without the line.
 
+The grounding pass, which runs the repo's declared CI commands before the
+lenses, has a time budget of 10 minutes by default. A line starting
+`review_grounding_budget_seconds:` followed by a whole number of seconds
+from 1 to 3600 sets it for this repo; a command the remaining budget
+cannot fit at its full per-command allowance is named in the review, not
+run. It is read from the same merge base, so a pull request cannot raise
+its own budget.
+
 The model a review runs on is chosen by tier, and a repo names a tier,
 never a model. The operator sets up to three: fast, standard and strong.
 A line starting `review_model_tier:` followed by one of those three

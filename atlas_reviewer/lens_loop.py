@@ -2767,7 +2767,9 @@ class SharedGrounding:
     section in the draft. `lenses` is the review's selected lens names,
     which the render reads to tell a family's owner is selected from an
     orphan family the selection names none for; empty means the render
-    falls back to the routing table's own lenses. The waiter's wait is
+    falls back to the routing table's own lenses. `budget_s` is the
+    pass's wall budget (the repo's `review_grounding_budget_seconds:`
+    line), None for the bridge's default. The waiter's wait is
     the bound its caller passes -- `run_attempt` passes the review's
     remaining wall -- and a waiter whose wait expires reads a failed
     outcome that names the expiry instead of running its own pass, as
@@ -2784,6 +2786,7 @@ class SharedGrounding:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entry: _GroundingEntry | None = None
     lenses: frozenset[str] = frozenset()
+    budget_s: float | None = None
 
     def outcome(
         self,
@@ -2921,7 +2924,11 @@ def _grounding_evidence(
                 scoped_results(
                     remaining,
                     job.changed,
-                    lambda commands: bridge.grounding(commands, clock=clock),
+                    lambda commands: bridge.grounding(
+                        commands,
+                        clock=clock,
+                        budget_s=shared.budget_s if shared is not None else None,
+                    ),
                     exists=lambda path: path in bridge.head_files(),
                 )
                 if remaining

@@ -5167,6 +5167,27 @@ def test_a_shared_grounding_failure_reaches_the_waiters():
     assert first == second
 
 
+def test_the_shared_grounding_budget_reaches_the_bridges_pass():
+    """Issue #1012: the review's `SharedGrounding.budget_s` (the repo's
+    `review_grounding_budget_seconds:` line) is the `budget_s` the owner
+    lens's bridge runs the pass under, and a review with no memo or no
+    budget passes None so the bridge's default stands. A mutant that drops
+    the keyword leaves every case at None."""
+    seen: list[float | None] = []
+
+    class RecordingBridge(_grounding_bridge([]).__class__):
+        def grounding(self, commands, *, clock, budget_s=None):
+            seen.append(budget_s)
+            return super().grounding(commands, clock=clock, budget_s=budget_s)
+
+    _grounding_evidence(
+        RecordingBridge(), job(), FakeClock(), SharedGrounding(budget_s=900.0), 60
+    )
+    _grounding_evidence(RecordingBridge(), job(), FakeClock(), SharedGrounding(), 60)
+    _grounding_evidence(RecordingBridge(), job(), FakeClock(), None, 60)
+    assert seen == [900.0, None, None]
+
+
 def test_a_grounding_waiter_whose_wait_expires_runs_no_pass_of_its_own():
     """Issue #874: a waiter the bounded wait expires on reads a failed
     outcome that names the expiry -- no tool evidence, and no second pass

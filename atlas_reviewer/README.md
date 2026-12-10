@@ -258,8 +258,8 @@ Only these three keys are read at admission. The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
 are read from the same default branch, at post time. The file's
 review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
-`review_model_tier:`, `review_strong_paths:`, `review_fast_paths:`,
-`review_lens_include:`,
+`review_grounding_budget_seconds:`, `review_model_tier:`,
+`review_strong_paths:`, `review_fast_paths:`, `review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the
 merge-base
@@ -1189,7 +1189,9 @@ in the evidence block and the coverage lines, never run with its
 provisioning failure reading as the check's own, while offline chains
 (`ruff format --check . && git diff --exit-code`) run whole. One command
 runs at most 180 seconds (the execution tools' clock, #843); the pass's
-whole wall budget is 540 seconds, and a command the remainder cannot
+whole wall budget is 600 seconds unless the reviewed repo's merge-base
+`REVIEW.md` sets a `review_grounding_budget_seconds:` line (a whole
+number of seconds from 1 to 3600), and a command the remainder cannot
 start is a named result, never a silent skip. A run the 180-second
 bound kills (the `timeout` wrap's exit 124, a killed process's 137) is
 a coverage gap, not a tool result — the grounding skill's rule, "call a

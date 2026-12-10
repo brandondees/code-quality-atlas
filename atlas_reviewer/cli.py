@@ -1585,6 +1585,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     config,
                     (
                         config.model_tier.note,
+                        config.grounding_budget.note,
                         tier.note,
                         *proposal_notes,
                         *setup_notes,
