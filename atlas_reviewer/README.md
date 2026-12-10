@@ -2097,7 +2097,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_SPRITES_TOKEN` | controller → Sprites adapter | Sprites org token for the outside control-plane API |
 | `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key's own credit limit is not checked unless a key ceiling is configured |
 | `ATLAS_REVIEWER_STATE_DIR` | controller | Runner ledger and single-review lock (default `.atlas-reviewer-state/`, gitignored) |
-| `ATLAS_RESERVATION_USD` | agentic lens entry | Dollar reservation for one agentic review (default 5). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count, clamped to the ceiling (D68); a set value wins |
+| `ATLAS_RESERVATION_USD` | agentic lens entry | Dollar reservation for one agentic review (default 5). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count, clamped to the ceiling (D68); a set value wins. The reservation also fences each lens: once the review's settled spend plus two of the last call's worst cases exceeds it, a lens that has made a successful tool call is told to finalize, so a set value too small for that margin halts lenses early |
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
 | `ATLAS_MAX_TURNS` | agentic lens entry | Turns of one lens attempt (default 50). A turn that brings a new page of a file's diff past the file's first is not counted, nor its call against `ATLAS_MAX_CALLS` (D1091) |
 | `ATLAS_LENS_WALL_S` | agentic lens entry | Seconds for one lens attempt (default 1200) |
@@ -3198,7 +3198,11 @@ D41 records the 2026-11-12 probe that did.
   the gated create -- its 429s are waited out the same way -- but takes
   no slot from the lens cap, because it is not a lens Sprite; the
   headroom is what keeps a sweep alongside its review inside the org's
-  limits.
+  limits. A fork-flow review's base Sprite is a running Sprite for the
+  whole fan-out, so it takes one slot, held from before its create to its
+  dispose (taken in `start()`, before the fan-out can claim the free slots) and released once on every path, a prepare that raises included; it is skipped, and every lens
+  provisions its own runner, when the cap is below 2 or no slot frees in
+  time (#1158).
   The per-call
   input cap is the pinned model's catalog context minus the output
   reserve, and the output cap is the model's completion limit. An

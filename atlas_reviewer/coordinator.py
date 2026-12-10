@@ -1310,59 +1310,74 @@ def review_lenses(
             # not started: derive again so the time it took comes off
             # what is left of the wall's cap (D1163, review round 3).
             derived, derivation = derive()
-    try:
-        return _traced_review(
+
+    def run(active: ReviewTrace) -> AgenticReview:
+        review = _review_lenses(
+            active,
             event,
-            trace,
-            redactor,
-            lambda active: _review_lenses(
-                active,
-                event,
-                lenses,
-                diff,
-                trees,
-                library=library,
-                model=model,
-                limits=limits,
-                ledger=ledger,
-                sprites=sprites,
-                runner_ledger=runner_ledger,
-                redactor=redactor,
-                clock=clock,
-                context=context,
-                context_omissions=context_omissions,
-                round_log=round_log,
-                prior_chars=prior_chars,
-                telemetry=telemetry,
-                nonce=nonce,
-                bridge_root=bridge_root,
-                contract=contract,
-                task_socket=task_socket,
-                model_for=model_for,
-                resolved=derived,
-                derivation=derivation,
-                picker_spend=picker_spend,
-                evidence_digest=evidence_digest,
-                delta=delta,
-                path_ranks=path_ranks,
-                run_proposals=run_proposals,
-                approval_channel=approval_channel,
-                setup=setup,
-                python_candidates=python_candidates,
-                toolchain=toolchain,
-                toolchain_root=toolchain_root,
-                history=history,
-                pr_body=pr_body,
-                # The eval run's diagnostic sink reaches the lenses only
-                # through this pass-through; dropping it here made every
-                # --tool-log file empty while the lenses made their calls
-                # (the validation run's blocker 3).
-                tool_log=tool_log,
-                ci_backing=ci_backing,
-                fleet=fleet,
-                unpack=unpack,
-            ),
+            lenses,
+            diff,
+            trees,
+            library=library,
+            model=model,
+            limits=limits,
+            ledger=ledger,
+            sprites=sprites,
+            runner_ledger=runner_ledger,
+            redactor=redactor,
+            clock=clock,
+            context=context,
+            context_omissions=context_omissions,
+            round_log=round_log,
+            prior_chars=prior_chars,
+            telemetry=telemetry,
+            nonce=nonce,
+            bridge_root=bridge_root,
+            contract=contract,
+            task_socket=task_socket,
+            model_for=model_for,
+            resolved=derived,
+            derivation=derivation,
+            picker_spend=picker_spend,
+            evidence_digest=evidence_digest,
+            delta=delta,
+            path_ranks=path_ranks,
+            run_proposals=run_proposals,
+            approval_channel=approval_channel,
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            history=history,
+            pr_body=pr_body,
+            # The eval run's diagnostic sink reaches the lenses only
+            # through this pass-through; dropping it here made every
+            # --tool-log file empty while the lenses made their calls
+            # (the validation run's blocker 3).
+            tool_log=tool_log,
+            ci_backing=ci_backing,
+            fleet=fleet,
+            unpack=unpack,
         )
+        if fleet is None:
+            return review
+        # The base's own destroy report joins the draft's runners before
+        # the review is finalised, so an unverified delete is named like
+        # a lens runner's (issue #1159).
+        report = fleet.dispose()
+        if report is None or report.cleanup is not CleanupStatus.DESTROY_UNVERIFIED:
+            return review
+        if telemetry is not None:
+            telemetry.record(
+                "fleet", "base delete unverified", {"base": report.runner_name}
+            )
+        span = current_review()
+        if span is not None:
+            span.set("atlas.fleet.base_delete_unverified", report.runner_name or "")
+        return replace(review, runners=review.runners + (report,))
+
+    try:
+        return _traced_review(event, trace, redactor, run)
     finally:
         if fleet is not None:
             fleet.dispose()
@@ -1663,6 +1678,9 @@ def _review_lenses(
         # gated api, so the base's create waits the org's capacity 429s
         # out under the review's deadline exactly as every lens's does.
         fleet.api = sprites
+        # The base is a running Sprite for the whole fan-out, so it takes
+        # an org slot like a lens does (#1158).
+        fleet.slot_gate = org_gate
         fleet.start(
             trees=trees,
             root=f"{bridge_root}-base",

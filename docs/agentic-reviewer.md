@@ -233,7 +233,23 @@ itself, and a timeout is a coverage gap.
   derived from the planned lens count under one absolute per-review
   dollar ceiling (default $10), and the per-lens values stay the knobs;
   an explicitly set review-wide limit still wins, and the ceiling
-  clamps the reservation even then. The per-call input cap is the pinned
+  clamps the reservation even then. The reservation is also a fence
+  (issue #906): a lens whose attempt has made a successful tool call is
+  told to finalize, with one turn and no more tool work, once the review's settled
+  spend plus two of its last call's worst cases (this turn's and the
+  finalize's) exceeds the reservation. The settled spend is every lens's
+  bills plus the reservations held for unanswered calls, so lenses share
+  the room. An explicit
+  `--reservation-usd` or `ATLAS_RESERVATION_USD` therefore halts lenses
+  early when it is not at least two worst cases above what the lenses
+  have settled, so lenses sharing a small explicit value stop once their
+  combined settled spend reaches the reservation less that margin. The derived reservation is `per_lens_usd` ($5 by
+  default) times the planned lenses, times a size/tier factor, plus the
+  picker's committed dollars, clamped to the ceiling ($10 by default; the
+  ceiling scales only when none is configured, up to $25, for a diff over
+  1 MiB), and the fence applies to the clamped value, so a review with more than
+  two lenses has less than $5 per lens at the default ceiling. The
+  per-call worst case is not printed when the review starts. The per-call input cap is the pinned
   endpoints' context minus the output reserve. The output cap is those
   endpoints' completion limit, unless that limit is more than a quarter
   of the context, in which case the default is the quarter.

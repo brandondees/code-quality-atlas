@@ -54,6 +54,11 @@ MAX_MEMBERS_CEILING = 2_000_000
 # member count (4,000,000 segments over 200,000 members). A member count
 # raised above the default scales the segment total at this rate.
 SEGMENTS_PER_MEMBER = 20
+# The archive-wide metadata total a member count raised above the default
+# scales at. A separate figure from the default total's own rate (about
+# 335 bytes a member, 64 MiB / 200,000; see `MAX_METADATA_TOTAL_BYTES`):
+# it has no recorded basis beyond sitting just above that rate.
+METADATA_BYTES_PER_MEMBER = 384
 
 
 def source_limits(env: Mapping[str, str]) -> UnpackLimits:
@@ -99,8 +104,8 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
         # refuse long before the member cap a deployment configured
         # could ever bind, and a fixed segment total allows an average
         # depth of only 2 at the member ceiling. The metadata
-        # total scales at 384 bytes a member (the default total is
-        # about 335 bytes a member, see `MAX_METADATA_TOTAL_BYTES`),
+        # total scales at `METADATA_BYTES_PER_MEMBER` (the default total
+        # is about 335 bytes a member, see `MAX_METADATA_TOTAL_BYTES`),
         # and the segment total at the default's own average depth,
         # `SEGMENTS_PER_MEMBER`. Only a count above the default scales
         # them: a count at or below the default keeps both defaults, so
@@ -109,7 +114,7 @@ def source_limits(env: Mapping[str, str]) -> UnpackLimits:
         total = DEFAULT_UNPACK.max_metadata_total_bytes
         components = DEFAULT_UNPACK.max_path_components
         if members > DEFAULT_UNPACK.max_members:
-            total = members * 384
+            total = members * METADATA_BYTES_PER_MEMBER
             components = members * SEGMENTS_PER_MEMBER
         limits = replace(
             limits,

@@ -1310,6 +1310,7 @@ def test_a_gated_fleet_review_runs_checkpoint_fork_and_keep_awake_through_the_ga
             library=StubLibrary({LENS: BODY}), sprites=sprites, fleet=fleet,
         )  # fmt: skip
         assert isinstance(fleet.api, ReviewGate)
+        assert fleet.slot_gate is fleet.api
     finally:
         fleet.dispose()
     # The base is checkpointed and leased awake, then the lens's fork is
@@ -1322,6 +1323,185 @@ def test_a_gated_fleet_review_runs_checkpoint_fork_and_keep_awake_through_the_ga
     assert base_lease[1] == checkpoint[1]
     assert fork_lease[1] != checkpoint[1], "the fork is leased, not the base again"
     assert fork[1:] == checkpoint[1:], ops
+
+
+def _base_fleet(sprites, limit, tmp_path, *, deadline_s=600.0):
+    """A fleet over the gated `sprites`, its slot gate the review's own
+    gate over a limiter of `limit`, started on the sweep fixtures."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+
+    clock = FakeClock()
+    limiter = SpriteSlotLimiter(limit)
+    sprite_gate._limiters[OrgSprites.org_key] = limiter
+    gate = review_gate(
+        sprites, clock=clock, deadline=clock.monotonic() + 600.0,
+        reserve_s=0.0, telemetry=None,
+    )  # fmt: skip
+    assert gate is not None
+    fleet = ReviewFleet(
+        gate, MemoryLedger(), clock=clock,
+        base_name=lens_runner_name(EVENT, "fleet-base"),
+    )  # fmt: skip
+    fleet.slot_gate = gate
+    fleet.start(
+        trees=SourceTrees(
+            source_tarball(SWEEP_BASE_FILES, TOP),
+            source_tarball(SWEEP_HEAD_FILES, TOP),
+            OLD,
+            HEAD,
+        ),
+        root=str(tmp_path / "base-root"),
+        unpack=DEFAULT_UNPACK,
+        deadline_s=deadline_s,
+    )
+    return fleet, limiter
+
+
+def test_a_prepared_base_holds_one_org_slot_until_dispose(tmp_path):
+    """The base is a running Sprite for the whole fan-out, so a completed
+    base holds one slot of the org limiter while the lenses run and gives
+    it back when the fleet is disposed -- once, so a second dispose frees
+    nothing more. Kills dropping the slot take (held stays 0 with the
+    base up) and dropping the release in dispose (held stays 1)."""
+    sprites = OrgSprites()
+    fleet, limiter = _base_fleet(sprites, 4, tmp_path)
+    try:
+        assert fleet.base() is not None
+        assert limiter._held == 1
+    finally:
+        fleet.dispose()
+    assert limiter._held == 0
+    fleet.dispose()
+    assert limiter._held == 0
+
+
+def test_a_failed_prepare_frees_the_bases_slot_and_the_lenses_fall_back(tmp_path):
+    """A prepare that ends without completing destroyed its own runner,
+    so its slot is free as soon as the fleet settles, before any
+    dispose, and `base()` answers None so the lenses provision their
+    own. Kills a release left to dispose alone (held is still 1 here)."""
+    from atlas_reviewer.ports import BoundaryError
+
+    class CheckpointFails(OrgSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            raise BoundaryError("the test ends at the checkpoint")
+
+    fleet, limiter = _base_fleet(CheckpointFails(), 4, tmp_path)
+    try:
+        assert fleet.base() is None
+        assert limiter._held == 0
+    finally:
+        fleet.dispose()
+    assert limiter._held == 0
+
+
+def test_a_prepare_that_raises_frees_the_bases_slot_at_once(tmp_path):
+    """A prepare that raises (not one that returns a failed report) made
+    nothing to dispose, so its slot is free once the fleet settles, before
+    any dispose. Kills releasing only on the non-completed return path
+    (held stays 1 until dispose)."""
+
+    class CreateRaises(OrgSprites):
+        def create(self, name):
+            raise RuntimeError("an unexpected create failure")
+
+    fleet, limiter = _base_fleet(CreateRaises(), 4, tmp_path)
+    try:
+        assert fleet.base() is None
+        assert limiter._held == 0
+    finally:
+        fleet.dispose()
+    assert limiter._held == 0
+
+
+def test_a_cap_below_two_skips_the_base_instead_of_starving_the_lenses(tmp_path):
+    """With a cap of 1 the base would hold the only slot to the review's
+    end while every lens queued behind it, so the base is skipped: no
+    create for it, no slot held, the lens path left open, and the reason
+    named. Kills dropping the cap floor (the base takes the one slot)."""
+    sprites = OrgSprites()
+    fleet, limiter = _base_fleet(sprites, 1, tmp_path)
+    try:
+        assert fleet.base() is None
+        assert "cap is 1" in fleet.failure_note()
+        assert limiter._held == 0
+        assert not sprites.alive
+    finally:
+        fleet.dispose()
+    assert limiter._held == 0
+
+
+def test_a_base_whose_slot_never_frees_is_skipped(tmp_path):
+    """A base queued behind a full org gives up when the review's time
+    runs out and leaves the lenses to provision their own, holding
+    nothing. Kills treating a None slot as a grant."""
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+
+    sprites = OrgSprites()
+    clock = FakeClock()
+    limiter = SpriteSlotLimiter(2)
+    sprite_gate._limiters[OrgSprites.org_key] = limiter
+    gate = review_gate(
+        sprites, clock=clock, deadline=clock.monotonic() - 1.0,
+        reserve_s=0.0, telemetry=None,
+    )  # fmt: skip
+    assert gate is not None
+    # The limiter is full: two lens slots are held, so the base cannot
+    # be granted and its queue is already past the review's time.
+    assert limiter.acquire(lambda: 1.0) and limiter.acquire(lambda: 1.0)
+    fleet = ReviewFleet(
+        gate, MemoryLedger(), clock=clock,
+        base_name=lens_runner_name(EVENT, "fleet-base"),
+    )  # fmt: skip
+    fleet.slot_gate = gate
+    fleet.start(
+        trees=SourceTrees(
+            source_tarball(SWEEP_BASE_FILES, TOP),
+            source_tarball(SWEEP_HEAD_FILES, TOP),
+            OLD,
+            HEAD,
+        ),
+        root=str(tmp_path / "base-root"),
+        unpack=DEFAULT_UNPACK,
+        deadline_s=60.0,
+    )
+    try:
+        assert fleet.base() is None
+        assert "no org slot" in fleet.failure_note()
+        assert limiter._held == 2
+        assert not sprites.alive
+    finally:
+        fleet.dispose()
+    assert limiter._held == 2
+
+
+def test_disposing_while_the_base_prepares_frees_its_slot_once(tmp_path):
+    """A review that ends while the prepare is still running joins it,
+    ends what it made, and only then frees the slot: the slot is still
+    held while the create is blocked and free after dispose returns.
+    Kills releasing before the join (held reads 0 mid-prepare)."""
+    created = threading.Event()
+    release = threading.Event()
+
+    class SlowCreate(OrgSprites):
+        def create(self, name):
+            created.set()
+            release.wait(10)
+            return super().create(name)
+
+    fleet, limiter = _base_fleet(SlowCreate(), 4, tmp_path)
+    assert created.wait(5)
+    assert limiter._held == 1
+    disposer = threading.Thread(target=fleet.dispose)
+    disposer.start()
+    time.sleep(0.3)
+    assert limiter._held == 1
+    release.set()
+    disposer.join(10)
+    assert not disposer.is_alive()
+    assert limiter._held == 0
 
 
 def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monkeypatch):

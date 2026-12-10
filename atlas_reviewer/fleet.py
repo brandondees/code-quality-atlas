@@ -26,6 +26,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from atlas_reviewer.bridge_staging import (
     PYTEST_CANDIDATES,
@@ -34,6 +35,7 @@ from atlas_reviewer.bridge_staging import (
     UnpackLimits,
     stage,
 )
+from atlas_reviewer.domain import RunnerReport
 from atlas_reviewer.ports import Clock, RunnerLedger, SpritesApi, context_target
 from atlas_reviewer.runner import (
     TOOLCHAIN_ROOT,
@@ -48,6 +50,9 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.telemetry import ERROR
 from atlas_reviewer.toolchain import ToolchainArchive
+
+if TYPE_CHECKING:
+    from atlas_reviewer.sprite_gate import ReviewGate, SpriteSlot
 
 # The one checkpoint id a review's base carries: the forks name it
 # explicitly, so a stale checkpoint an earlier review left on a same-named
@@ -84,7 +89,14 @@ class ReviewFleet:
     clock: Clock
     base_name: str
     telemetry: Telemetry | None = None
+    # The org's gate, when the review's api is a live Sprites client: the
+    # base then holds one running slot from before its create to dispose
+    # (#1158), like a lens's Sprite does, and is skipped -- every lens on
+    # the per-lens path -- when the cap is below 2 or no slot frees in
+    # time, so a cap of 1 is never held by a base while every lens queues.
+    slot_gate: ReviewGate | None = None
 
+    _slot: SpriteSlot | None = field(default=None, init=False)
     _prepared: PreparedSprite | None = field(default=None, init=False)
     _staged: Staged | None = field(default=None, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
@@ -126,8 +138,15 @@ class ReviewFleet:
         if self._thread is not None:
             return
 
+        # The slot is taken here, before the thread and the fan-out, so
+        # lens workers cannot take every free slot first and leave the base
+        # queued behind lenses that are themselves waiting on the base.
+        slot_ok = self._take_slot()
+
         def run() -> None:
             try:
+                if not slot_ok:
+                    return
                 self._prepared = self._prepare(
                     trees=trees, root=root, unpack=unpack, setup=setup,
                     python_candidates=python_candidates, toolchain=toolchain,
@@ -142,6 +161,9 @@ class ReviewFleet:
                     # the same way is recognized as the base's failure
                     # repeating.
                     self._failure = self._prepared.note
+                    # A prepare that did not complete destroyed its own
+                    # runner, so its slot is free now, not at dispose.
+                    self._release_slot()
                     if self.telemetry is not None:
                         self.telemetry.record(
                             "fleet", "prepare did not complete",
@@ -163,6 +185,9 @@ class ReviewFleet:
                     )
             except Exception as exc:  # noqa: BLE001 - any failed prepare is the fallback's trigger
                 self._failure = str(exc)
+                # A prepare that raised made no report to dispose, so its
+                # slot is free now rather than at dispose.
+                self._release_slot()
                 if self.telemetry is not None:
                     self.telemetry.record(
                         "fleet", "prepare failed",
@@ -185,6 +210,7 @@ class ReviewFleet:
             # the per-lens path, and the launch's failure is named in the
             # telemetry like every other prepare failure.
             self._thread = None
+            self._release_slot()
             self._done.set()
             if self.telemetry is not None:
                 self.telemetry.record(
@@ -208,24 +234,63 @@ class ReviewFleet:
             return None
         return PreparedBase(self._prepared.name, CHECKPOINT_ID, self._staged)
 
-    def dispose(self) -> None:
+    def dispose(self) -> RunnerReport | None:
         """End the base: the prepare joined, the Sprite destroyed and
         verified. A review that ends while the prepare is still running
         waits for it here, so what the prepare made is what the dispose
         ends -- nothing is left to the review wall's watchdog that the
         caller's own teardown could have caught. A prepare that failed
         destroyed its own runner already, so this is the completed base's
-        teardown."""
+        teardown. Returns the destroy's report so the caller can name an
+        unverified delete, or None when there is no base left to end (a
+        prepare that failed, or a second dispose)."""
         if self._thread is not None:
             self._done.wait()
-        if self._prepared is not None:
-            self._prepared.dispose()
-            self._prepared = None
+        report: RunnerReport | None = None
+        try:
+            if self._prepared is not None:
+                report = self._prepared.dispose()
+                self._prepared = None
+        finally:
+            self._release_slot()
+        return report
+
+    def _take_slot(self) -> bool:
+        """Take the base's org slot before its create; False, with the
+        failure noted, when the base is skipped instead: the cap is below
+        2, or the queue ran past the review's remaining time."""
+        gate = self.slot_gate
+        if gate is None:
+            return True
+        reason = ""
+        if gate.limit < 2:
+            reason = (
+                f"the org cap is {gate.limit}: base skipped, lenses provision their own"
+            )
+        else:
+            self._slot = gate.acquire_slot("fleet-base")
+            if self._slot is None:
+                reason = "no org slot freed for the base: lenses provision their own"
+        if not reason:
+            return True
+        self._failure = reason
+        if self.telemetry is not None:
+            self.telemetry.record(
+                "fleet", "base skipped", {"base": self.base_name, "reason": reason}
+            )
+        return False
+
+    def _release_slot(self) -> None:
+        if self._slot is not None:
+            self._slot.release()
+            self._slot = None
 
     def failure_note(self) -> str:
-        """The failed prepare's own note, or "" when none is known: the
-        text the fallback breaker seeds its first signature from, so a
-        fallback runner failing the base's own failure repeats a count."""
+        """The failed prepare's own note, or the reason the base was
+        skipped (an org cap below 2, no slot freed), or "" when none is
+        known: the text the fallback breaker seeds its first signature
+        from, so a fallback runner failing the base's own failure repeats
+        a count."""
         self._done.wait()
         return self._failure
 

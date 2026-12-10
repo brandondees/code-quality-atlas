@@ -3723,6 +3723,9 @@ def test_the_grounding_pass_runs_the_declared_commands_and_names_the_gaps(tmp_pa
         for r in skipped
     )
     assert all(r.exit is None for r in skipped)
+    # The note carries the operator-actionable numbers and the knob's name.
+    assert all("0s left of a 0s budget" in r.note for r in skipped)
+    assert all("GROUNDING_BUDGET_S" in r.note for r in skipped)
     # The commands run behind the no-root guard in the sandbox, exactly
     # like the bash tool's own execs: the guard's marker is in the script.
     assert any("atlas-privilege-drop failed" in argv[-1] for argv in sprites.argv_seen)
@@ -6308,6 +6311,11 @@ def test_a_command_the_remaining_wall_cannot_fit_is_named_not_clamped(tmp_path):
     assert results
     assert all(
         "the grounding pass's remaining wall could not fit this command" in r.note
+        for r in results
+    )
+    assert all(
+        f"{per_command - 1:.0f}s left of a {per_command - 1:.0f}s budget, "
+        f"{per_command:.0f}s needed per command" in r.note
         for r in results
     )
     assert all(r.exit is None for r in results)
