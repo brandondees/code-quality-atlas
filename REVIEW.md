@@ -360,8 +360,10 @@ atlas_reviewer.env_validate` builds the environment the way a runner does
 (each setup command from a directory holding only the declared files),
 then runs every verify command from the repo root, and exits non-zero
 when any of them fails, so a broken spec shows up in your own CI before a
-review meets it. `templates/review-env-validate.yml` is a workflow that
-runs it.
+review meets it. It reads the checkout it is given, not the default
+branch, so a pull request that changes the spec can be checked before it
+merges, and it stops on an unusable line instead of ignoring it.
+`templates/review-env-validate.yml` is a workflow that runs it.
 
 review_setup_commands: {python} -m pip install --no-user -r requirements.txt   # this repo's own setting; not a default for copies
 review_setup_files: requirements.txt   # this repo's own setting; not a default for copies

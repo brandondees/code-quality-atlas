@@ -9,11 +9,13 @@
 # Each setup command runs from a scratch directory holding only the
 # declared setup files, as in the review runner, so a spec that leans on
 # the checkout without declaring it fails here too. Verify commands run
-# from the repo root. This job cannot prove the review sandbox's own
+# from the repo root. On a pull request it validates the PR's own
+# REVIEW.md, so a spec change can be checked before it merges; the review
+# service itself reads only the default branch's copy. This job cannot prove the review sandbox's own
 # image or network behave the same way; it catches the spec's own faults.
 #
 # Edit the three marked places: the paths list (add the lockfiles your
-# setup reads), the Python version, and ATLAS_REF (a commit of
+# setup reads), your repo's Python version, and ATLAS_REF (a commit of
 # brandondees/code-quality-atlas; the job fails until you set it).
 name: review-env-validate
 
@@ -57,17 +59,27 @@ jobs:
           ref: ${{ env.ATLAS_REF }}
           path: .atlas-validator
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      # Two interpreters: your repo's, which {python} binds to, and the
+      # validator's own, which needs 3.12 or newer. The second setup puts
+      # 3.12 first on PATH; the first is passed by its absolute path.
+      - id: target
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"  # EDIT: the version your {python} should be
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"  # the validator's own; leave at 3.12+
       # The validator is stdlib-only: no install, just the checkout on
-      # PYTHONPATH. {python} binds to this interpreter, {uv} to uv on PATH.
+      # PYTHONPATH. {uv} binds to uv on PATH, if any. --require fails the
+      # job when REVIEW.md declares nothing, so a mistyped key is not green.
       - name: validate the review environment
         env:
           PYTHONPATH: .atlas-validator
+          TARGET_PYTHON: ${{ steps.target.outputs.python-path }}
         run: >-
           python -m atlas_reviewer.env_validate
-          --repo-root repo --record env-validation.json
+          --repo-root repo --python "$TARGET_PYTHON" --require
+          --record env-validation.json
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

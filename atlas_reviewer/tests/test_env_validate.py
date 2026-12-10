@@ -292,3 +292,48 @@ def test_the_cli_names_a_record_it_cannot_write(tmp_path, capsys):
     code = main(["--repo-root", str(repo), "--record", str(tmp_path / "no" / "r.json")])
     assert code == EXIT_USAGE
     assert "--record could not be written" in capsys.readouterr().out
+
+
+def test_the_live_runner_keeps_what_a_timed_out_command_printed(tmp_path):
+    code, tail, note = SubprocessCommands(bound_s=1).run(
+        [
+            sys.executable,
+            "-c",
+            "import time; print('SENTINEL', flush=True); time.sleep(30)",
+        ],
+        cwd=tmp_path,
+    )
+    assert code is None and "1s bound" in note
+    assert tail == "SENTINEL"
+
+
+def test_the_live_runner_keeps_only_a_bounded_tail_of_a_noisy_command(tmp_path):
+    code, tail, _ = SubprocessCommands().run(
+        [sys.executable, "-c", "import sys; sys.stdout.write('x' * 5_000_000 + 'END')"],
+        cwd=tmp_path,
+    )
+    assert code == 0
+    assert len(tail) == env_validate.TAIL_CHARS and tail.endswith("END")
+
+
+def test_the_cli_names_a_spec_that_is_not_utf8(tmp_path, capsys):
+    (tmp_path / "REVIEW.md").write_bytes(b"review_verify_commands: \xff\n")
+    assert main(["--repo-root", str(tmp_path)]) == EXIT_USAGE
+    assert "not valid UTF-8" in capsys.readouterr().out
+
+
+def test_require_fails_a_spec_that_declares_nothing(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    repo = _repo(tmp_path, "review_verify_command: ruff --version\n")  # mistyped key
+    assert main(["--repo-root", str(repo)]) == EXIT_VALIDATED
+    assert main(["--repo-root", str(repo), "--require"]) == EXIT_FAILING
+    assert "::warning" not in capsys.readouterr().out
+
+
+def test_an_unvalidated_spec_in_actions_draws_a_warning_annotation(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    repo = _repo(tmp_path, "# nothing declared\n")
+    assert main(["--repo-root", str(repo)]) == EXIT_VALIDATED
+    assert "::warning title=review environment unvalidated::" in capsys.readouterr().out

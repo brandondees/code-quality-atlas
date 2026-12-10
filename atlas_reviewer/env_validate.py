@@ -25,9 +25,15 @@ prove: the runner's image, its interpreter candidates, and its deny-all
 network after setup. Validation in the service, against the real
 sandbox, is the plan's next validation slice.
 
-The commands run under the caller's own environment. This is the owner's
-own CI running the owner's own default-branch spec, which is a different
-trust position from the review runner's: nothing here reads PR content.
+The commands run under the caller's own environment, from whatever
+checkout `--repo-root` names. That is where this differs from the
+service's read on purpose: the service reads `REVIEW.md` and the declared
+files from the default branch only, while the validator reads the
+checkout it is given, so a pull request that changes the spec can be
+validated before it merges. It runs in the owner's own CI, with the
+owner's own trust in that checkout; it is not a review runner. And where
+the service fails open on an unusable line, the validator stops with a
+usage error, because an ignored line is the answer the owner is after.
 
 Stdlib only, so an owner's CI job can run it from a pinned checkout of
 this repo with no install: `python -m atlas_reviewer.env_validate`.
@@ -38,6 +44,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -46,7 +53,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, TextIO
+from typing import IO, Literal, Protocol, TextIO
 
 from atlas_reviewer.interpreter import PYTHON_PLACEHOLDER, UV_PLACEHOLDER
 from atlas_reviewer.repo_config import (
@@ -146,34 +153,44 @@ class Commands(Protocol):
 
 @dataclass(frozen=True)
 class SubprocessCommands:
-    """Each argv as a real subprocess, no shell, stdin closed, stdout and
-    stderr merged, bounded. The bound kills the command's whole process
+    """Each argv as a real subprocess, no shell, stdin closed, bounded.
+    Its stdout and stderr go, merged, to a temporary file rather than a
+    pipe, so a command that prints without end costs disk for at most its
+    bound and never memory, and the tail it printed before a timeout is
+    still there to report. The bound kills the command's whole process
     group, as the bake's runner does."""
 
     bound_s: int = COMMAND_BOUND_S
 
     def run(self, argv: Sequence[str], *, cwd: Path) -> tuple[int | None, str, str]:
-        try:
-            proc = subprocess.Popen(
-                list(argv),
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return None, "", f"could not run: {exc}"
-        try:
-            out, _ = proc.communicate(timeout=self.bound_s)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
-            return None, "", f"did not finish within its {self.bound_s}s bound"
-        return proc.returncode, _tail(out), ""
+        with tempfile.TemporaryFile() as sink:
+            try:
+                proc = subprocess.Popen(
+                    list(argv),
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=sink,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return None, "", f"could not run: {exc}"
+            try:
+                proc.wait(timeout=self.bound_s)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                note = f"did not finish within its {self.bound_s}s bound"
+                return None, _tail(sink), note
+            return proc.returncode, _tail(sink), ""
 
 
-def _tail(data: bytes | None) -> str:
-    return (data or b"").decode("utf-8", "replace")[-TAIL_CHARS:].strip()
+def _tail(sink: IO[bytes]) -> str:
+    """The last `TAIL_CHARS` of what the command wrote, read from the end
+    of its output file without loading the rest. Four bytes a character
+    covers any UTF-8 the tail could hold."""
+    size = sink.seek(0, os.SEEK_END)
+    sink.seek(max(0, size - TAIL_CHARS * 4))
+    return sink.read().decode("utf-8", "replace")[-TAIL_CHARS:].strip()
 
 
 def substitute(argv: Sequence[str], python: str, uv: str | None) -> list[str] | None:
@@ -289,6 +306,8 @@ def read_spec(review_md: Path) -> tuple[SetupRead, VerifyRead]:
         text = review_md.read_text(encoding="utf-8")
     except OSError as exc:
         raise UsageError(f"{review_md} could not be read: {exc}") from None
+    except UnicodeDecodeError:
+        raise UsageError(f"{review_md} is not valid UTF-8") from None
     setup = parse_setup_commands(text)
     verify = parse_verify_commands(text)
     notes = (*setup.notes, *verify.notes)
@@ -351,6 +370,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--uv", help="the uv {uv} binds to (default: uv on PATH, if any)")
     p.add_argument("--record", help="write the validation record as JSON here")
     p.add_argument(
+        "--require",
+        action="store_true",
+        help="fail when the spec declares nothing to validate, so a missing "
+        "or mistyped key cannot pass as green",
+    )
+    p.add_argument(
         "--bound-seconds",
         type=int,
         default=COMMAND_BOUND_S,
@@ -391,7 +416,12 @@ def main(argv: Sequence[str] | None = None, out: TextIO | None = None) -> int:
         except OSError as exc:
             out.write(f"error: --record could not be written: {exc}\n")
             return EXIT_USAGE
-    return EXIT_FAILING if record.state == "failing" else EXIT_VALIDATED
+    if record.state == "unvalidated" and os.environ.get("GITHUB_ACTIONS") == "true":
+        # A quiet pass in CI is easy to miss; the annotation is not.
+        out.write(f"::warning title=review environment unvalidated::{record.note}\n")
+    if record.state == "failing" or (record.state == "unvalidated" and args.require):
+        return EXIT_FAILING
+    return EXIT_VALIDATED
 
 
 if __name__ == "__main__":  # pragma: no cover
