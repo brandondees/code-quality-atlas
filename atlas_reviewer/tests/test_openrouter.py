@@ -1192,6 +1192,24 @@ def test_a_credential_straddling_the_scan_window_still_cannot_leak():
     assert "aaaa" not in error.body_excerpt
 
 
+def test_a_window_ending_on_a_clean_boundary_keeps_its_final_word():
+    """Round-2 review nit on #1191: the window-boundary backout used to
+    fire whenever the body was longer than the window, even when the
+    window's own last byte already ended a complete word (a space, not a
+    token character) -- dropping a final word that was never actually
+    cut. The window's last kept byte is a space right after `TAIL`, so
+    nothing straddles the boundary, mirroring the final cut's own 'ends
+    on a boundary' case below."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - 5)
+    body = padding + b"TAIL" + b" " + b"garbage " * 1000
+    assert len(padding + b"TAIL" + b" ") == _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert error.body_excerpt == "TAIL"
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error
