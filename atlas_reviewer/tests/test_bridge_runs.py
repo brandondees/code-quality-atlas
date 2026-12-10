@@ -2394,7 +2394,8 @@ def test_a_root_the_exec_cannot_create_fails_the_resolve_exec_by_name(tmp_path):
     shims.mkdir()
     mkdir = shims / "mkdir"
     mkdir.write_text(
-        "#!/bin/sh\necho 'mkdir: Permission denied' >&2\nexit 1\n", encoding="utf-8"
+        "#!/bin/sh\necho first-complaint >&2\necho second-complaint >&2\nexit 1\n",
+        encoding="utf-8",
     )
     os.chmod(mkdir, 0o755)
     root = str(tmp_path / "bridge")
@@ -2412,7 +2413,9 @@ def test_a_root_the_exec_cannot_create_fails_the_resolve_exec_by_name(tmp_path):
         choose_git(done.returncode, done.stdout)
     # What names the cause rides the error: mkdir's own complaint, and
     # the listing of the root's parents folded onto the one line.
-    assert "mkdir: Permission denied" in str(raised.value)
+    # A two-line complaint folds onto the one line, so the second line
+    # (and the listings after it) survive `choose_git`'s first-line cut.
+    assert "first-complaint second-complaint" in str(raised.value)
     assert str(tmp_path) in str(raised.value)
     assert "\n" not in done.stdout.split(f"{ROOT_TAG}:")[1].split("\n")[0]
 

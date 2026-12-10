@@ -345,7 +345,7 @@ def git_resolve_script(
         f"r=ok; if e=$(mkdir -p {quote(root)}/trees 2>&1) "
         f"&& [ -w {quote(root)} ] && [ -w {quote(root)}/trees ]; then "
         f"{ancestor_search_steps(root)}; else r=bad; "
-        f'echo "{ROOT_TAG}:$(id -u):mkdir=[$e] '
+        f"echo \"{ROOT_TAG}:$(id -u):mkdir=[$(printf '%s' \"$e\" | tr '\\n' ' ')] "
         f"$(ls -ld {quote(root)} / /work 2>&1 | tr '\\n' ' ')\"; fi; "
         f"g=''; for p in {candidates}; do "
         'if [ -z "$g" ] && [ -f "$p" ] && [ -x "$p" ]; then g=$p; fi; done; '
