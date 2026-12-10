@@ -1278,6 +1278,26 @@ def test_a_quoted_multi_word_value_split_by_the_scan_window_cannot_leak(value):
             assert word not in excerpt, (offset, excerpt)
 
 
+def test_the_open_value_backout_drops_a_quoted_key_and_stays_linear():
+    """Round-1 review of #1197: the key before an open value goes with
+    it, quotes included (`{"api_key": "correct horse` leaves `{`), and the
+    key search is bounded so a hostile long word-class run before an
+    opener cannot make it quadratic (`'a' * 8000 + '!="correct'` takes
+    ~0.6 s unbounded). Kills the mutants that leave the key's quotes
+    behind and that search the whole text."""
+    import time
+
+    from atlas_reviewer.ports import _drop_open_quoted_value
+
+    assert _drop_open_quoted_value('x {"api_key": "correct horse') == "x {"
+    assert _drop_open_quoted_value("secret: 'correct horse") == ""
+    assert _drop_open_quoted_value('password="correct horse') == ""
+    hostile = "a" * 8000 + '!="correct horse'
+    started = time.perf_counter()
+    _drop_open_quoted_value(hostile)
+    assert time.perf_counter() - started < 0.1
+
+
 def test_a_closed_quoted_value_and_prose_apostrophes_survive_the_window_cut():
     """The open-quote backout drops only a value still open at the
     window's end: a closed value stays (redacted by the scrubber as

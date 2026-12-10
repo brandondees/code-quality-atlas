@@ -126,9 +126,16 @@ _QUOTE_OPENER = re.compile(r"[=:]\s*([\"'])")
 that could hold spaces (issue #1048, quoted-secret follow-up), so a
 prose apostrophe (`it's`) never reads as one."""
 
-_KEY_TAIL = re.compile(r"[\w.\-\[\]]*\s*[=:]\s*$")
-"""The `key=` / `key:` run directly before a quote opener, backed out
-together with the open value so the excerpt never ends on a bare key."""
+_KEY_TAIL = re.compile(r"""["']?[\w.\-\[\]]*["']?\s*[=:]$""")
+"""The `key=` / `key:` (or `"key":`) run ending a bounded tail, backed out
+together with the open value so the excerpt never ends on a bare key.
+Searched only over `_KEY_WINDOW` characters, because an unanchored
+search from every offset of a long word-class run is quadratic on a body
+the remote server controls (round-1 review of #1197)."""
+
+_KEY_WINDOW = 128
+"""How far back from a value's opener the key is looked for. A key name
+longer than this is not a real key, so the bound loses nothing."""
 
 
 def _drop_open_quoted_value(text: str) -> str:
@@ -142,7 +149,8 @@ def _drop_open_quoted_value(text: str) -> str:
     last word -- so `password="correct` would survive into the excerpt.
     Walk the text the way a reader would: an opener-style quote opens a
     value, the same quote character (not backslash-escaped) closes it,
-    and a value still open at the end is dropped from its key onward."""
+    and a value still open at the end is dropped from its key onward
+    (the key's own quotes included)."""
     quote = ""
     opened_at = -1
     i = 0
@@ -164,7 +172,11 @@ def _drop_open_quoted_value(text: str) -> str:
         i += 1
     if not quote:
         return text
-    return _KEY_TAIL.sub("", text[:opened_at] + "=").rstrip()
+    start = max(0, opened_at - _KEY_WINDOW)
+    tail = text[start : opened_at + 1]
+    key = _KEY_TAIL.search(tail)
+    cut = start + (key.start() if key else len(tail))
+    return text[:cut].rstrip()
 
 
 BODY_DETAIL_MARKER = " (body: "
