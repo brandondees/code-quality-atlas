@@ -3078,7 +3078,7 @@ def _self_test_model(
 def _probe_self_test(
     args: argparse.Namespace, run: _Run, out: TextIO, telemetry: Telemetry
 ) -> bool:
-    """The service's periodic self-test (D-self-test): one fresh disposable
+    """The service's periodic self-test (D1216): one fresh disposable
     runner through the review's own provisioning -- create, the deny-all
     flip and its read-back -- then the behavioral egress proof on it, and
     the model route's no-cost preflight. One JSON line, prefixed

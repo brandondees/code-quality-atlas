@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The service's periodic self-test, shown on `/status` (D-self-test).
+"""The service's periodic self-test, shown on `/status` (D1216).
 
 `/health` says the process is up, and `/status` (#1142) says whether a
 deploy would throw work away. Neither says whether a review *could* run:

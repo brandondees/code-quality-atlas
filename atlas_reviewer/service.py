@@ -351,7 +351,7 @@ class ServiceConfig:
     # empty -- the default -- leaves the native trigger off, and the
     # comment trigger is the only way to ask.
     request_logins: frozenset[str] = frozenset()
-    # The periodic self-test (D-self-test): its period and the delay
+    # The periodic self-test (D1216): its period and the delay
     # before the first run after boot, in seconds. 0 -- this dataclass's
     # default, so a config built in code runs none -- turns it off;
     # `config_from_env` defaults it on, every 6 hours.
@@ -479,7 +479,7 @@ def status_body(
     request or head in it, since the route needs no signature. ``idle``
     is true when nothing is running or posting; ``draining`` is true
     once a stop has begun waiting for the work in flight. ``self_test``
-    is the periodic self-test's last result (D-self-test): fixed labels
+    is the periodic self-test's last result (D1216): fixed labels
     and a UTC time, ``off`` when the schedule is off; absent when the
     service runs none. A self-test in flight makes the service not idle,
     so a deploy waits for its Sprite to be destroyed."""
