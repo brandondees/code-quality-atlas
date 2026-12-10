@@ -776,6 +776,9 @@ class _Run:
     # provisioning and never asks the guest socket. Set once at framing
     # from the api the run carries.
     wakefulness: str = WAKEFULNESS_TASKS
+    # Whether the run's last keep-awake lease attempt failed, so the
+    # setup and toolchain phases know to try the lease once more.
+    lease_failed: list[bool] = field(default_factory=lambda: [False])
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -2435,8 +2438,10 @@ def _provision(run: _Run) -> None:
         # exec is not activity, and the setup or toolchain phase this
         # provisioning may run next can hold the runner silent for
         # minutes. A lease that still cannot be had is recorded, never
-        # fatal -- the execs' long polls are the activity fallback --
-        # and the failure's evidence rides the record.
+        # fatal -- the execs' long polls are the activity fallback, and
+        # the toolchain and setup phases ask for the lease once more
+        # (`_relase_for_phase`) -- and the failure's evidence rides the
+        # record.
         _lease_awake(run, "lease the runner", "lease failed; long polls stand in")
     spec = run.setup if run.setup is not None and run.setup.commands else None
     if run.toolchain is not None:
@@ -2553,7 +2558,11 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
     _lease_awake(
-        run, "lease the run", "lease failed; the controller's task hold takes over"
+        run,
+        "lease the run",
+        "lease failed; long polls stand in"
+        if run.wakefulness == WAKEFULNESS_LEASE
+        else "lease failed; the controller's task hold takes over",
     )
 
 
@@ -2564,10 +2573,14 @@ def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
     recorded with its failure evidence, never fatal. What the failure
     means is the caller's: a tasks-wakefulness fork reads the report and
     holds the runner with the guest task hold (round-8 review of #1071);
-    a lease-wakefulness runner's fallback is the execs' long polls, so
-    the lease is latency insurance either way, not correctness."""
+    a lease-wakefulness runner takes no task hold at all (the
+    coordinator's `_lens_hold`), so its fallback is the execs' long
+    polls, and a failed lease is tried once more at the start of the
+    toolchain or setup phase (`_relase_for_phase`). The lease is
+    latency insurance either way, not correctness."""
     api, t = run.api, run.telemetry
     lease = _lease_ms(run)
+    run.lease_failed[0] = False
     try:
         t.span(
             "keep-awake", step,
@@ -2584,6 +2597,20 @@ def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
             status=ERROR, error=str(exc),
         )  # fmt: skip
         LEASE_LOST.set(True)
+        run.lease_failed[0] = True
+
+
+def _relase_for_phase(run: _Run) -> None:
+    """One more try at the lease where the long quiet stretch begins: on a
+    lease-wakefulness run whose provisioning lease failed, the toolchain
+    extract and the setup execs have no activity signal of their own (the
+    long polls cover detached execs only), so the lease is asked for
+    again before they run. A run whose lease landed, or a backend that is
+    not lease-wakefulness, takes no second lease."""
+    if run.wakefulness == WAKEFULNESS_LEASE and run.lease_failed[0]:
+        _lease_awake(
+            run, "re-lease the runner", "lease failed again; long polls stand in"
+        )
 
 
 def _lease_ms(run: _Run) -> int:
@@ -2716,6 +2743,7 @@ def _toolchain_phase(run: _Run) -> None:
     runner before anything of the review could execute."""
     toolchain = run.toolchain
     assert toolchain is not None
+    _relase_for_phase(run)
     refused = refused_toolchain_archive(toolchain.data)
     if refused is not None:
         raise BoundaryError(refused)
@@ -2860,6 +2888,7 @@ def _setup_phase(run: _Run) -> None:
     right after; nothing of the review runs before it."""
     spec = run.setup
     assert spec is not None and spec.commands
+    _relase_for_phase(run)
     python = run.telemetry.span(
         "interpreter",
         "resolve trusted python",

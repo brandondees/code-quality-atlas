@@ -4441,16 +4441,22 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     review ends. What the lenses review does not move: the fork's disk is
     the staged state a per-lens runner would have been given."""
     from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.telemetry import Telemetry
 
     api = LocalSprites()
     base_name = _sprite_name("fleet-base")
-    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    telemetry = Telemetry(FakeClock())
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=base_name,
+        telemetry=telemetry,
+    )  # fmt: skip
     models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
     try:
         result, sprites = _lenses(
             tmp_path, PLAN, models[0], models=models,
             limits=replace(LIMITS, pool_size=len(PLAN)),
             library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
         )  # fmt: skip
     finally:
         fleet.dispose()
@@ -4460,6 +4466,17 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     assert len(creates) == 1, creates
     forks = [c for c in sprites.calls if c[0] == "fork"]
     assert len(forks) == len(PLAN), forks
+    # The decision points are recorded events: the base's success half
+    # names the base and its checkpoint, and each lens's fork names the
+    # lens and the base it forked from.
+    prepared = [e for e in telemetry.events if e.step == "base prepared"]
+    assert len(prepared) == 1, [e.step for e in telemetry.events]
+    assert prepared[0].fields["base"].startswith(base_name)
+    assert prepared[0].fields["checkpoint"]
+    forked = [e for e in telemetry.events if e.step == "forked from the base"]
+    assert {e.fields["lens"] for e in forked} == set(PLAN)
+    assert len(forked) == len(PLAN)
+    assert {e.fields["base"] for e in forked} == {prepared[0].fields["base"]}
     # The forks all name one base, and the staging's own writes all carry
     # that base's name: no lens staged anything of its own.
     base_used = forks[0][1]

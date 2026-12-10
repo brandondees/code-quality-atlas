@@ -3857,8 +3857,21 @@ def test_a_lease_wakefulness_runner_leases_early_and_never_asks_the_socket(
         wakefulness = WAKEFULNESS_LEASE
 
     api = Beta(rules=OK_RULES, detached_polls=2)
-    outcome = run(api)
+    telemetry = Telemetry(FakeClock())
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
     assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    # The runner-level wakefulness decision is its own recorded event, made
+    # once per run however many detached execs ask.
+    decided = [
+        e
+        for e in telemetry.events
+        if (e.phase, e.step) == ("keepalive", "wakefulness decided")
+    ]
+    assert len(decided) == 1, [(e.phase, e.step) for e in telemetry.events]
+    assert decided[0].fields["path"].startswith("control-plane lease")
     sequence = ops(api)
     # The lease lands right after the create settles, before the first
     # exec -- the first long-running command is whatever provisioning or
@@ -3906,6 +3919,72 @@ def test_a_lease_wakefulness_runner_whose_lease_fails_still_runs(monkeypatch):
     scripts = _scripts(api)
     polls = [s for s in scripts if DETACHED_POLL_TAG in s]
     assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+
+
+def test_a_lease_wakefulness_runner_retries_a_failed_lease_before_setup(monkeypatch):
+    """Option (a) of issue #1168: the provisioning lease was refused, and
+    the setup phase's execs are quiet (a long poll covers detached execs
+    only), so the lease is asked for once more before the first setup
+    exec. Kills the mutant that drops the retry from the setup phase: one
+    keep-awake call, and the setup stretch runs with no wakefulness."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class LeaseRefusedOnce(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            first = not [c for c in self.calls if c[0] == "keep_awake"]
+            self._record("keep_awake", name, str(duration_ms))
+            if first:
+                raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    from atlas_reviewer.runner import SetupSpec, run_session
+
+    spec = SetupSpec(commands=(("echo", "setup"),), files={})
+    rules = (*OK_RULES, ExecRule("echo setup", "setup\n", 0))
+    api = LeaseRefusedOnce(rules=rules, detached_polls=2)
+    telemetry = Telemetry(FakeClock())
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=600.0,
+        clock=FakeClock(), telemetry=telemetry, setup=spec,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    sequence = ops(api)
+    assert sequence.count("keep_awake") == 2, sequence
+    second = [i for i, op in enumerate(sequence) if op == "keep_awake"][1]
+    setup_exec = next(
+        i
+        for i, c in enumerate(api.calls)
+        if c[0] == "exec" and "echo setup" in " ".join(c[2:])
+    )
+    assert second < setup_exec
+    steps = [e.step for e in telemetry.events if e.phase == "keep-awake"]
+    assert "lease failed; long polls stand in" in steps
+    assert "re-lease the runner" in steps
+
+
+def test_a_lease_wakefulness_runner_whose_lease_landed_takes_no_second_lease(
+    monkeypatch,
+):
+    """The retry is for a failed lease only: a runner whose provisioning
+    lease landed takes exactly one, setup or not. Kills the mutant that
+    re-leases unconditionally at the start of the setup phase."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class Beta(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+    from atlas_reviewer.runner import SetupSpec, run_session
+
+    spec = SetupSpec(commands=(("echo", "setup"),), files={})
+    rules = (*OK_RULES, ExecRule("echo setup", "setup\n", 0))
+    api = Beta(rules=rules, detached_polls=2)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=600.0,
+        clock=FakeClock(), setup=spec,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert ops(api).count("keep_awake") == 1
 
 
 def test_a_tasks_wakefulness_runner_takes_no_provisioning_lease():
@@ -5853,6 +5932,32 @@ def test_a_refused_lease_hands_the_runner_to_the_task_hold():
     )  # fmt: skip
     assert report.status is RunnerStatus.COMPLETED, report.note
     assert LEASE_LOST.get() is True
+
+
+def test_a_lease_backend_fork_whose_lease_fails_names_the_long_polls():
+    """A lease-wakefulness fork takes no task hold (the coordinator's
+    `_lens_hold` is a no-op there), so a refused lease's event must name
+    the long polls as the fallback, not the controller's task hold. Kills
+    the mutant that picks the tasks-backend text regardless of the run's
+    wakefulness."""
+
+    class BetaRefused(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = BetaRefused(rules=OK_RULES)
+    _prepared_base(api)
+    telemetry = Telemetry(FakeClock())
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT), telemetry=telemetry,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    steps = [e.step for e in telemetry.events if e.phase == "keep-awake"]
+    assert "lease failed; long polls stand in" in steps, steps
+    assert not any("task hold" in step for step in steps), steps
 
 
 def test_a_transient_lease_loss_is_retried_and_the_lease_lands(monkeypatch):
