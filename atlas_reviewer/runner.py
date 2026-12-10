@@ -262,6 +262,16 @@ def wakefulness_of(api: SpritesApi) -> str:
     return found if found in WAKEFULNESSES else WAKEFULNESS_TASKS
 
 
+def guest_lockdown_of(api: SpritesApi) -> bool:
+    """Whether the backend behind one api needs the in-guest lockdown
+    (`_guest_lockdown`) beside its network policy: the adapter's own
+    marker, answered through the review's gate like `wakefulness_of`.
+    Only a literal `True` turns it on; an api that names nothing -- the
+    Sprites 1 client, every fake -- keeps the policy as its only egress
+    control, the behavior it was built with."""
+    return getattr(api, "guest_lockdown", False) is True
+
+
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
 PROBE_TAG = "atlas-probe"
@@ -810,6 +820,9 @@ class _Run:
     # by the body (`Session.setup_failure`), so the execution tools can
     # name it instead of running over a half-built environment.
     setup_failure: list[str] = field(default_factory=list)
+    # Whether this run's backend needs the in-guest lockdown after the
+    # deny-all flip (`guest_lockdown_of`), set once at framing.
+    guest_lockdown: bool = False
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -1288,6 +1301,7 @@ def _frame(
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
         wakefulness=wakefulness_of(api),
+        guest_lockdown=guest_lockdown_of(api),
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     ledger.record(run.name)
@@ -2613,7 +2627,11 @@ def _provision(run: _Run) -> None:
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
-    if run.toolchain is not None or spec is not None:
+    if run.guest_lockdown:
+        _guest_lockdown(run)
+    if run.guest_lockdown or run.toolchain is not None or spec is not None:
+        # A lockdown backend's fresh image is open by default, so its
+        # runners prove the flip whether or not a setup phase ran.
         _egress_proof(run)
 
 
@@ -2670,6 +2688,10 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         ),
         after=lambda _: {"deny_all": True, "inherited": True},
     )  # fmt: skip
+    if run.guest_lockdown:
+        # A fork boots fresh: the base's lockdown lived in its kernel, not
+        # its checkpoint, so every fork locks itself down again.
+        _guest_lockdown(run)
     _egress_proof(run)
     run.deadline.check("resource policy")
     t.span(
@@ -2978,6 +3000,271 @@ def _require_deny_all(policy: Json) -> None:
         raise PolicyNotEnforcedError(
             f"network policy read-back is not deny-all: {rules!r}"
         )
+
+
+LOCKDOWN_TAG = "atlas-lockdown"
+LOCKDOWN_LOCKED = "locked"
+# The lockdown's fixed failure answers, keyed by the tag the script
+# prints. The guest's own words never reach a message: the tag picks one
+# of these, and anything else reads as the script not answering.
+LOCKDOWN_FAILURES = {
+    "route-remains": "a route out of the guest remained after the default routes were removed",
+    "privilege-remains": "the guest user could still use sudo beyond removing default routes",
+}
+LOCKDOWN_NO_ANSWER = "the lockdown script did not report a result"
+LOCKDOWN_BUDGET_S = 60.0
+# The sudoers grant the Sprites 2 image gives its guest user (all
+# commands, no password), and the narrow grant the lockdown puts in its
+# place: deleting a default route, by the `ip` binary's resolved path,
+# and nothing else. sudo-rs matches the command by path, so the script
+# always runs that exact path.
+SUDOERS_GRANT = "/etc/sudoers.d/sprite"
+SUDOERS_LOCKDOWN = "/etc/sudoers.d/atlas-lockdown"
+# The lockdown's own PATH, so the `ip` and `sudo` it runs are the image's.
+LOCKDOWN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+_LOCKDOWN_RE = re.compile(re.escape(LOCKDOWN_TAG) + r":([a-z-]+)")
+
+
+def guest_lockdown_script() -> str:
+    """The in-guest lockdown (D1217), one controller-built script, the
+    same on every runner. The Sprites 2 network policy filters names only
+    -- a raw IP connects under deny-all (the 2026-12-10 probes) -- so:
+
+    1. While the image's full sudo grant is still there (a fresh runner,
+       before anything of the PR exists on it), the grant is replaced by
+       one that allows deleting a default route and nothing else. A fork
+       inherits the narrow grant from its base's files, which is all its
+       own lockdown needs.
+    2. The default routes are deleted under that grant, which leaves only
+       the link to the guest's own gateway.
+    3. The routing tables are read back: any default or gateway (`via`)
+       route left, or a table that cannot be read, fails.
+    4. Any sudo beyond the narrow grant fails.
+
+    Nothing the review runs can then put a route back. Each failure
+    prints a fixed tag and exits non-zero."""
+    remains = f"{{ echo {LOCKDOWN_TAG}:route-remains; exit 3; }}"
+    privileged = f"{{ echo {LOCKDOWN_TAG}:privilege-remains; exit 4; }}"
+    grant = (
+        "$(id -un) ALL=(root) NOPASSWD: $ip -4 route del default\\n"
+        "$(id -un) ALL=(root) NOPASSWD: $ip -6 route del default\\n"
+    )
+    lines = [
+        f"export PATH={LOCKDOWN_PATH}",
+        f'ip=$(command -v ip) && ip=$(readlink -f "$ip") || {remains}',
+        (
+            f"if [ -e {SUDOERS_GRANT} ]; then "
+            f'printf "{grant}" | sudo -n tee {SUDOERS_LOCKDOWN} >/dev/null && '
+            f"sudo -n chmod 0440 {SUDOERS_LOCKDOWN} && "
+            f"sudo -n rm -f {SUDOERS_GRANT} || {privileged}; fi"
+        ),
+        (
+            "for f in -4 -6; do n=0; "
+            'while [ $n -lt 8 ] && sudo -n "$ip" $f route del default 2>/dev/null; '
+            "do n=$((n+1)); done; done"
+        ),
+        # Each table is read into a variable first, so a listing that
+        # fails (no `ip`, a form the image does not take) fails closed
+        # instead of reading as an empty table.
+        f'out4=$("$ip" -4 route show table all type unicast) || {remains}',
+        f'out6=$("$ip" -6 route show table all type unicast) || {remains}',
+        (
+            "if printf '%s\\n' \"$out4\" \"$out6\" | grep -q -E '^default| via '; "
+            f"then {remains}; fi"
+        ),
+        f"if sudo -n true 2>/dev/null; then {privileged}; fi",
+        f"echo {LOCKDOWN_TAG}:{LOCKDOWN_LOCKED}",
+    ]
+    return "\n".join(lines)
+
+
+SEAL_TAG = "atlas-seal"
+SEAL_SEALED = "sealed"
+SEAL_FAILURES = {
+    "persistence-remains": "a guest service or automation outlived the seal before the checkpoint",
+    "unreadable": "the guest's services or automations could not be read",
+}
+SEAL_NO_ANSWER = "the seal script did not report a result"
+SEAL_BUDGET_S = 120.0
+# The guest's own control CLI on the Sprites 2 image. Its services and
+# automations are kept in the guest's files, so they are part of a
+# checkpoint and start again in every fork at boot -- before the fork's
+# own lockdown runs, with its routes back (the 2026-12-10 probe: a
+# service planted on the base connected out five times in a fork before
+# the lockdown). The only service the image itself defines is `http`,
+# with no process of its own.
+SPRITE_ENV = "/.sprite/bin/sprite-env"
+_SEAL_RE = re.compile(re.escape(SEAL_TAG) + r":([a-z-]+)")
+# The seal, run by the system Python in isolated mode. It stops every
+# other process of the guest user first (a daemon the PR's collection
+# left behind would otherwise put a service straight back), deletes
+# every service but the image's own `http` and every automation, stops
+# the user's processes again, and reads both lists back. Every answer is
+# a fixed tag.
+_SEAL_SOURCE = """import json, os, signal, subprocess, sys
+E = {env!r}
+TAG = {tag!r}
+
+
+def out(word, code):
+    print(f"{TAG}:{word}")
+    sys.exit(code)
+
+
+def call(*args):
+    try:
+        r = subprocess.run([E, *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        out("unreadable", 6)
+    return r
+
+
+def listing(*args):
+    r = call(*args)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else out("unreadable", 6)
+    except ValueError:
+        out("unreadable", 6)
+
+
+def services():
+    s = listing("services", "list").get("services")
+    return s if isinstance(s, dict) else out("unreadable", 6)
+
+
+def automations():
+    a = listing("automation", "list").get("data")
+    return a if isinstance(a, list) else out("unreadable", 6)
+
+
+def builtin(name, spec):
+    return name == "http" and isinstance(spec, dict) and "process" not in spec
+
+
+def ancestors():
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return seen
+
+
+def stop_others():
+    keep, uid = ancestors(), os.getuid()
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) not in keep:
+            try:
+                if os.stat(f"/proc/{d}").st_uid == uid:
+                    os.kill(int(d), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+stop_others()
+for name, spec in services().items():
+    if not builtin(name, spec):
+        call("services", "delete", name)
+for entry in automations():
+    if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+        call("automation", "delete", entry["name"])
+stop_others()
+left = [n for n, s in services().items() if not builtin(n, s)]
+if left or automations():
+    out("persistence-remains", 5)
+out("sealed", 0)
+"""
+
+
+def seal_script(env: str = SPRITE_ENV) -> str:
+    """The seal (D1217) as one shell line: the system Python, isolated,
+    running the controller's own source with the guest CLI's path and
+    the tag filled in."""
+    source = _SEAL_SOURCE.replace("{env!r}", repr(env)).replace(
+        "{tag!r}", repr(SEAL_TAG)
+    )
+    return f"{SYSTEM_PYTHON} -I -c {shlex.quote(source)}"
+
+
+def seal_verdict(code: int | None, text: str) -> str:
+    """`sealed`, or the fixed reason the seal did not hold, read the way
+    the lockdown's verdict is: the last tag, and `sealed` only under
+    exit 0."""
+    tags = _SEAL_RE.findall(text)
+    last = tags[-1] if tags else ""
+    if last == SEAL_SEALED and code == 0:
+        return SEAL_SEALED
+    return SEAL_FAILURES.get(last, SEAL_NO_ANSWER)
+
+
+def seal_before_checkpoint(run: _Run) -> None:
+    """On a lockdown backend, clear what a checkpoint would carry into
+    every fork's boot, and fail the prepare closed unless the guest
+    reports `sealed`. The caller runs it after staging -- the PR's test
+    collection is the last thing of the PR that runs on the base -- and
+    right before the checkpoint. A failed seal fails the base, and the
+    lenses take the per-lens runners, which lock down before any of the
+    PR exists on them and never reboot."""
+    if not run.guest_lockdown:
+        return
+    run.deadline.check("seal before checkpoint")
+    code, text = _exec(
+        run,
+        _Exec(
+            "egress", "seal before checkpoint", seal_script(), budget_s=SEAL_BUDGET_S
+        ),
+    )
+    verdict = seal_verdict(code, text)
+    sealed = verdict == SEAL_SEALED
+    run.telemetry.record(
+        "egress", "seal before checkpoint", {"verdict": verdict},
+        status=OK if sealed else ERROR,
+        error="" if sealed else f"the base's seal did not hold: {verdict}",
+    )  # fmt: skip
+    if not sealed:
+        raise PolicyNotEnforcedError(f"the base's seal did not hold: {verdict}")
+
+
+def lockdown_verdict(code: int | None, text: str) -> str:
+    """`locked`, or the fixed reason the lockdown did not hold. Only the
+    last tag the script printed counts, and only with the exit status
+    that tag is printed with: a `locked` under a failing exit is not a
+    lockdown."""
+    tags = _LOCKDOWN_RE.findall(text)
+    last = tags[-1] if tags else ""
+    if last == LOCKDOWN_LOCKED and code == 0:
+        return LOCKDOWN_LOCKED
+    return LOCKDOWN_FAILURES.get(last, LOCKDOWN_NO_ANSWER)
+
+
+def _guest_lockdown(run: _Run) -> None:
+    """Run the lockdown on this runner and fail the run closed unless it
+    reports `locked`. It runs after the deny-all flip and before the
+    behavioral egress proof, which then shows the result from the
+    guest's side."""
+    run.deadline.check("guest lockdown")
+    code, text = _exec(
+        run,
+        _Exec(
+            "egress",
+            "guest lockdown",
+            guest_lockdown_script(),
+            budget_s=LOCKDOWN_BUDGET_S,
+        ),
+    )
+    verdict = lockdown_verdict(code, text)
+    locked = verdict == LOCKDOWN_LOCKED
+    run.telemetry.record(
+        "egress", "guest lockdown",
+        {"verdict": verdict},
+        status=OK if locked else ERROR,
+        error="" if locked else f"the guest lockdown did not hold: {verdict}",
+    )  # fmt: skip
+    if not locked:
+        raise PolicyNotEnforcedError(f"the guest lockdown did not hold: {verdict}")
 
 
 def setup_command_script(

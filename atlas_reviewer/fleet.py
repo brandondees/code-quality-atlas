@@ -46,6 +46,7 @@ from atlas_reviewer.runner import (
     Telemetry,
     control_retries,
     prepare_sprite,
+    seal_before_checkpoint,
     toolchain_python,
 )
 from atlas_reviewer.telemetry import ERROR
@@ -377,6 +378,11 @@ class ReviewFleet:
                 history_base=history_base,
             )  # fmt: skip
             self._staged = staged
+            # On Sprites 2 a checkpoint carries the guest's services and
+            # automations into every fork's boot, ahead of its lockdown:
+            # the seal clears them, after the PR's collection, or fails
+            # the base closed (D1217).
+            seal_before_checkpoint(run)
             self.api.checkpoint(run.name, CHECKPOINT_ID, CHECKPOINT_BUDGET_S)
             # The base's lease rides the verdict schedule like every
             # control-plane call: a 5xx or a lost answer is retried, and
