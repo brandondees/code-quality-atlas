@@ -1935,6 +1935,33 @@ def test_the_dollar_reservation_holds_a_finalize_turn(tmp_path):
     assert outcome.turns == 4
 
 
+def test_the_dollar_reservation_does_not_halt_a_lens_that_fits(tmp_path):
+    """Issue #959: the fence is settled + 2 x the last call's worst case
+    against the reservation, and a lens whose settled spend plus those
+    two worst cases fits at every turn is not stopped. Here settled spend
+    reaches $0.06 before the last turn and $0.06 + 2 x $0.10 is under
+    the $0.30 reservation, so the attempt is clean with no limit hit and
+    no nudge. A mutant that holds back a third worst case halts it as
+    partial."""
+    limits = replace(
+        LIMITS, reservation_usd=Decimal("0.30"), max_calls=20, max_turns=10
+    )
+    script = [
+        READ_ALL,
+        replace(_tool_turn("t2"), cost_usd=Decimal("0.02")),
+        replace(_tool_turn("t3"), cost_usd=Decimal("0.02")),
+        final(finding()),
+    ]
+    model = ScriptedLensModel(script, worst_usd=Decimal("0.10"))
+    outcome, _, spend = attempt(tmp_path, [], limits=limits, model=model)
+    assert outcome.state is LensState.CLEAN
+    assert outcome.limit_hit is None
+    assert outcome.causes == set()
+    assert outcome.nudges == ()
+    assert outcome.turns == 4
+    assert spend.committed_usd + 2 * Decimal("0.10") <= Decimal("0.30")
+
+
 def test_an_attempt_that_finishes_before_any_limit_earns_no_reserve(tmp_path):
     """Issue #906's unchanged case: an attempt that gives its final reply
     with room to spare settles clean, with no limit nudge and no stop."""
