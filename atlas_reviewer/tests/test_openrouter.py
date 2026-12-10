@@ -1250,6 +1250,47 @@ def test_an_assignment_value_straddling_the_window_still_cannot_leak():
     assert "abc" not in error.body_excerpt
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        'password="correct horse battery staple xyzzy"',
+        "secret: 'correct horse battery staple xyzzy'",
+        '{"api_key": "correct horse battery staple xyzzy"}',
+    ],
+)
+def test_a_quoted_multi_word_value_split_by_the_scan_window_cannot_leak(value):
+    """Issue #1048, quoted-secret follow-up: the scan window can end
+    inside a quoted value with spaces. The scrubber redacts the whole
+    `password="correct horse ..."` but has no shape for its cut-off
+    prefix, and backing out only the last word left `password="correct`
+    in the excerpt. A leading run of whitespace (flattened away) puts the
+    value inside the first 200 characters, and the window is slid across
+    every offset of the value. Kills the mutant that drops the
+    open-quoted-value backout (only `_NON_SPACE_TAIL` runs)."""
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES, body_excerpt
+
+    for offset in range(len(value) + 1):
+        body = (
+            (" " * (_EXCERPT_SCAN_BYTES - offset)).encode() + value.encode() + b" tail"
+        )
+        excerpt = body_excerpt(body)
+        for word in ("correct", "horse", "battery", "staple", "xyzzy"):
+            assert word not in excerpt, (offset, excerpt)
+
+
+def test_a_closed_quoted_value_and_prose_apostrophes_survive_the_window_cut():
+    """The open-quote backout drops only a value still open at the
+    window's end: a closed value stays (redacted by the scrubber as
+    usual) and a prose apostrophe never opens one, so ordinary text
+    before the window edge is kept. Kills a mutant that drops everything
+    from the first quote of any kind."""
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES, body_excerpt
+
+    head = b'it\'s fine, status="ok" '
+    body = head + b" " * (_EXCERPT_SCAN_BYTES - len(head) - 5) + b"tail1 tail2"
+    assert body_excerpt(body).startswith('it\'s fine, status="ok"')
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error

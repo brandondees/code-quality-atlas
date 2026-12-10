@@ -120,6 +120,53 @@ there. The window cut runs *before* `redact()` ever sees the text, so it
 can't rely on the scrubber having already redacted a value straddling
 the boundary -- it has to drop the whole ambiguous tail itself."""
 
+_QUOTE_OPENER = re.compile(r"[=:]\s*([\"'])")
+"""A quote that opens an assignment's value (`key="`, `key: '`,
+`{"key": "`): the only quotes the window cut treats as opening a value
+that could hold spaces (issue #1048, quoted-secret follow-up), so a
+prose apostrophe (`it's`) never reads as one."""
+
+_KEY_TAIL = re.compile(r"[\w.\-\[\]]*\s*[=:]\s*$")
+"""The `key=` / `key:` run directly before a quote opener, backed out
+together with the open value so the excerpt never ends on a bare key."""
+
+
+def _drop_open_quoted_value(text: str) -> str:
+    """`text` with its trailing still-open quoted assignment value (and
+    the key before it) removed, or `text` unchanged when no value is open.
+
+    Issue #1048, quoted-secret follow-up: the scan window can end inside a
+    quoted multi-word value (`password="correct horse`). The scrubber
+    redacts the complete `password="correct horse battery"` but has no
+    shape for the cut-off prefix, and `_NON_SPACE_TAIL` only backs out the
+    last word -- so `password="correct` would survive into the excerpt.
+    Walk the text the way a reader would: an opener-style quote opens a
+    value, the same quote character (not backslash-escaped) closes it,
+    and a value still open at the end is dropped from its key onward."""
+    quote = ""
+    opened_at = -1
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        else:
+            match = _QUOTE_OPENER.match(text, i)
+            if match is not None:
+                quote = match.group(1)
+                opened_at = i
+                i = match.end()
+                continue
+        i += 1
+    if not quote:
+        return text
+    return _KEY_TAIL.sub("", text[:opened_at] + "=").rstrip()
+
+
 BODY_DETAIL_MARKER = " (body: "
 """The separator a failure detail writes before the error's body excerpt
 (`lens_loop._failure_detail`). The controller part of a detail -- the
@@ -182,6 +229,7 @@ def body_excerpt(body: bytes | None) -> str:
         )
         if not edge.isspace() and not dropped_byte.isspace():
             text = _NON_SPACE_TAIL.sub("", text).rstrip()
+        text = _drop_open_quoted_value(text)
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
