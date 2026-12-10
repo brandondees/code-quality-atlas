@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""D1212: the review wall keeps time for the merge call, and a
+"""D1215: the review wall keeps time for the merge call, and a
 continuation round runs its lenses side by side.
 
 On #1093's Dec 9 runs the continuation rounds ran one lens at a time up

@@ -329,7 +329,7 @@ HALTED_REASON = (
 )
 LATE_REASON = "not started: the review deadline had passed"
 # The review wall's tail held back for the bounded post-lens calls
-# (D1212): the lenses stop this far before the review deadline, so the
+# (D1215): the lenses stop this far before the review deadline, so the
 # merge/verify call -- and a delta review's carry-forward -- still has
 # one full request timeout to run in when the lenses take the whole wall.
 # The reserve is at most this share of the review wall, so a short wall
@@ -1066,7 +1066,7 @@ def _limits_note(derivation: Derivation) -> str:
 
 def post_lens_reserve_s(model: LensModel, review_wall_s: float, delta: bool) -> float:
     """The seconds the lens phase leaves at the end of the review wall
-    for the bounded post-lens calls (D1212): one full request timeout
+    for the bounded post-lens calls (D1215): one full request timeout
     for the merge/verify call, and one more for a delta review's
     carry-forward, capped at `POST_LENS_RESERVE_MAX_SHARE` of the wall.
 
@@ -1087,7 +1087,7 @@ def post_lens_reserve_s(model: LensModel, review_wall_s: float, delta: bool) -> 
 
 
 def _reserve_note(reserve_s: float, review_wall_s: float) -> str:
-    """The draft's controller text naming the post-lens reserve (D1212),
+    """The draft's controller text naming the post-lens reserve (D1215),
     so a lens's `review_wall_s` stop that fires before the configured
     wall reads as the reserve, not as a clock that ran short. Empty when
     nothing was reserved."""
@@ -1095,7 +1095,7 @@ def _reserve_note(reserve_s: float, review_wall_s: float) -> str:
         return ""
     return (
         f"The lenses stopped {reserve_s:.0f}s before the {review_wall_s:.0f}s "
-        "review wall; that time is held for the merge call (D1212)."
+        "review wall; that time is held for the merge call (D1215)."
     )
 
 
@@ -1698,7 +1698,7 @@ def _review_lenses(
     spend = spend_for_picker(resolved, picker_spend, derivation=derivation)
     started = clock.monotonic()
     deadline = started + resolved.review_wall_s
-    # D1212: the lens phase ends `reserve_s` before the review deadline,
+    # D1215: the lens phase ends `reserve_s` before the review deadline,
     # so a review whose lenses run out the wall still has the time its
     # merge call (and a delta review's carry-forward) needs. Everything
     # lens-side -- the prelude, the fan-out, the org gate, the fleet, the
@@ -2168,7 +2168,7 @@ def _run_round(
     funding_source: str,
 ) -> list[_LensRun]:
     """One continuation round's runs, appended to `runs` in hand-off
-    order (D1212): the round's lenses run up to `pool_size` at once, as
+    order (D1215): the round's lenses run up to `pool_size` at once, as
     the first wave does, instead of one after another.
 
     Run one after another, a round of ten continuations took the sum of
