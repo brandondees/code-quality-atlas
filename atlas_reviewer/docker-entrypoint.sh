@@ -25,6 +25,12 @@ if [ "${1:-}" = "serve" ]; then
   shift
   exec python -m atlas_reviewer.service "$@"
 fi
+# `wait-idle` is the service app's release_command (#1142): it holds the
+# deploy until the running release has no review in flight.
+if [ "${1:-}" = "wait-idle" ]; then
+  shift
+  exec python -m atlas_reviewer.service_wait_idle "$@"
+fi
 if [ -n "${ATLAS_EVENT_JSON:-}" ]; then
   printf '%s\n' "$ATLAS_EVENT_JSON" > /home/atlas/event.json
 fi

@@ -228,6 +228,17 @@ before_send: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.Con
     "atlas_review_before_send", default=None
 )
 _POLL_S = 0.2
+# How long a stop waits for the running review before it cancels it
+# (#1142). Fly sends the kill signal, waits ``kill_timeout`` (300 s, its
+# maximum) and then ends the Machine. The drain, the cancelled child's
+# Sprite cleanup (``CLEANUP_WAIT_S``, 90 s) and 30 s for the parent to
+# exit have to fit inside that, so the drain gets what is left: 180 s.
+SHUTDOWN_DRAIN_S = 180.0
+# The job states that hold paid work in flight. A stop that lands while
+# one of them is set throws that work away, so the drain waits on them
+# and ``/status`` reports the service busy. A queued or post-pending job
+# is on the volume and is picked up again after a restart.
+_IN_FLIGHT = frozenset({JobState.RUNNING, JobState.POSTING})
 _REQUEST_TIMEOUT_S = 20.0
 # How long one request body may take, separate from the socket's idle
 # timeout so a test can shorten it without also shortening every read.
@@ -442,6 +453,28 @@ class CommentHead:
 
 # The fixed reason a comment trigger's head resolution failed under.
 HEAD_READ_REASON = "head"
+STATUS_ROUTE = "/status"
+
+
+def status_body(board: Board, worker: Worker | None) -> bytes:
+    """The ``/status`` reply (#1142): whether a deploy would throw work
+    away right now. Counts only, by job state, with no repository, pull
+    request or head in it, since the route needs no signature. ``idle``
+    is true when nothing is running or posting; ``draining`` is true
+    once a stop has begun waiting for the work in flight."""
+    counts = {state.value: 0 for state in JobState}
+    for _sha, state in board.states():
+        counts[state.value] += 1
+    in_flight = sum(counts[state.value] for state in _IN_FLIGHT)
+    body = {
+        "idle": in_flight == 0,
+        "draining": worker is not None and worker.draining,
+        "running": counts[JobState.RUNNING.value],
+        "posting": counts[JobState.POSTING.value],
+        "queued": counts[JobState.QUEUED.value],
+        "post_pending": counts[JobState.POST_PENDING.value],
+    }
+    return (json.dumps(body, sort_keys=True) + "\n").encode("utf-8")
 
 
 def handle_delivery(
@@ -470,6 +503,8 @@ def handle_delivery(
     route = path.split("?", 1)[0]
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
+    if method == "GET" and route == STATUS_ROUTE:
+        return HttpResult(200, status_body(board, worker))
     if method != "POST" or route != "/webhook":
         return HttpResult(404, b"not found\n")
     if len(body) > config.max_body_bytes:
@@ -1728,6 +1763,9 @@ class Worker:
         self._now = now or time.time
         self._random = random.random
         self._stop = threading.Event()
+        # Set by `drain`: no new review or post is claimed, while the one
+        # already running is left to finish (#1142).
+        self._draining = threading.Event()
         self._threads: list[threading.Thread] = []
         # The per-tenant daily bounds (config slice S9, D81): the
         # preflight re-check runs here, inside the worker, because a
@@ -1811,14 +1849,48 @@ class Worker:
         for thread in self._threads:
             thread.join(timeout=timeout)
 
+    @property
+    def draining(self) -> bool:
+        return self._draining.is_set()
+
+    def in_flight(self) -> int:
+        """How many jobs are running or posting now."""
+        return sum(1 for _sha, state in self._board.states() if state in _IN_FLIGHT)
+
+    def drain(
+        self,
+        budget_s: float = SHUTDOWN_DRAIN_S,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> bool:
+        """Stop claiming work and wait for the jobs in flight (#1142).
+
+        A review or post already running is left to finish, for up to
+        ``budget_s`` seconds. Queued and post-pending jobs stay on the
+        volume for the next boot. True when nothing was left in flight;
+        False when the budget ran out first, and the caller's ``stop``
+        then cancels what is still running. The workers stay alive, so
+        ``/health`` keeps answering 200 through the drain."""
+        self._draining.set()
+        self._board.wake()
+        deadline = clock() + budget_s
+        while self.in_flight():
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return False
+            self._stop.wait(min(_POLL_S, remaining))
+        return True
+
     def run_one(self) -> bool:
-        if self._stop.is_set():
+        if self._stop.is_set() or self._draining.is_set():
             return False
         self._recover()
         job = self._board.claim()
         if job is None:
             return False
-        if self._stop.is_set():
+        # A drain that began while this claim was being made puts the job
+        # back, the same as a stop: it has not started, so nothing is lost.
+        if self._stop.is_set() or self._draining.is_set():
             self._release_stopped(job, _fields(job.event))
             return False
         try:
@@ -1829,6 +1901,11 @@ class Worker:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            if self._draining.is_set():
+                # Nothing is claimed while draining, so the wait below
+                # would return at once for a queued job and spin.
+                self._stop.wait(_POLL_S)
+                continue
             try:
                 self._board.wait_for_work(
                     _POLL_S,
@@ -1858,7 +1935,7 @@ class Worker:
     def _retry_post(self) -> None:
         if self._publisher is None:
             return
-        if self._stop.is_set():
+        if self._stop.is_set() or self._draining.is_set():
             return
         job = self._board.claim_post(self._now(), stop=self._stop)
         if job is None:
@@ -3626,14 +3703,61 @@ def serve(
                 else ""
             )
         )
-        try:
-            server.serve_forever()
-        finally:
-            worker.stop()
-            server.server_close()
+        _serve_until_stopped(server, worker, log)
     finally:
         sink.__exit__(None, None, None)
     return 0
+
+
+def _serve_until_stopped(
+    server: ThreadingHTTPServer, worker: Worker, log: Callable[[str], None]
+) -> None:
+    """Serve until the first stop signal, drain, then stop the worker."""
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        _drain_on_stop(server, worker, log)
+    finally:
+        worker.stop()
+        server.server_close()
+
+
+def _drain_on_stop(
+    server: ThreadingHTTPServer,
+    worker: Worker,
+    log: Callable[[str], None],
+    budget_s: float = SHUTDOWN_DRAIN_S,
+) -> None:
+    """The first stop signal (#1142): finish the work in flight when it
+    can, instead of cancelling it at once.
+
+    The HTTP server goes back up on a helper thread, so a delivery that
+    lands during the drain is still queued on the volume for the next
+    boot, while the worker claims nothing new. Later signals are ignored
+    (`stops.install_interrupts`), so Fly's follow-up SIGTERM does not cut
+    the drain or the cleanup after it short. The caller's ``stop`` then
+    cancels whatever is still running."""
+    running = worker.in_flight()
+    log(
+        "atlas-reviewer: stop received; draining"
+        f" {running} job(s) in flight for up to {budget_s:.0f}s"
+    )
+    serving = threading.Thread(
+        target=server.serve_forever, name="atlas-drain-http", daemon=True
+    )
+    serving.start()
+    try:
+        finished = worker.drain(budget_s)
+    finally:
+        server.shutdown()
+        serving.join(timeout=_REQUEST_TIMEOUT_S)
+    if finished:
+        log("atlas-reviewer: drained; nothing was in flight at exit")
+    else:
+        log(
+            "atlas-reviewer: drain budget spent;"
+            f" cancelling {worker.in_flight()} job(s) still in flight"
+        )
 
 
 _CLASSIFY_TIMEOUT_S = 5.0

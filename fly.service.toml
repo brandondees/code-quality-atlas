@@ -4,11 +4,23 @@
 
 app = "atlas-reviewer-service"
 primary_region = "iad"
-# A review's Sprite cleanup may take 60s plus one 30s Sprites call. The
-# parent waits that out before SIGKILL. This is longer, so Fly's own
-# SIGKILL does not land while that cleanup is still running.
+# A stop first drains: the running review gets up to 180s to finish
+# (SHUTDOWN_DRAIN_S, #1142). Then it is cancelled, and its Sprite cleanup
+# may take 60s plus one 30s Sprites call, which the parent waits out.
+# 300s is Fly's maximum and covers both plus 30s for the exit, so Fly's
+# own kill does not land while that cleanup is still running.
 kill_signal = "SIGINT"
-kill_timeout = "120s"
+kill_timeout = "300s"
+
+# Before any Machine is replaced, a temporary Machine with the new image
+# waits until the running release has no review in flight (#1142), so a
+# deploy lands between reviews. It always exits 0: after 30 minutes of
+# reviews, or with no /status to read, the deploy goes on and the stop
+# drain above is the fallback. The command timeout is that wait plus
+# room for the temporary Machine to boot.
+[deploy]
+  release_command = "wait-idle --url https://atlas-reviewer-service.fly.dev/status --timeout 1800"
+  release_command_timeout = "35m"
 
 [build]
   dockerfile = "Dockerfile"
