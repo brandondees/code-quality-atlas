@@ -24,6 +24,10 @@ kill_timeout = "120s"
   # process refuses any other ATLAS_SERVICE_PORT.
   ATLAS_REVIEWER_STATE_DIR = "/data"
   ATLAS_SERVICE_HOST = "0.0.0.0"
+  # The repositories the service reviews (the invite-only gate). One
+  # installation id covers both, so the GitHub App's installation must
+  # include each of them. A repo not listed here is ignored at admission.
+  ATLAS_REVIEW_REPOS = "brandondees/code-quality-atlas,brandondees/gentle-ember"
   # The strong tier's model (D1172). ATLAS_MODEL is unset, so the standard
   # model is the default, and no fast tier is set: the provider pin is
   # shared by every tier, and the cheaper non-Anthropic models are not
