@@ -203,6 +203,13 @@ class Staged:
     # its first runner-side read or execution copy re-stages from the
     # controller-held tarballs, whatever the probe's verdict was.
     collection_ran: bool = False
+    # Why the test interpreter is withheld when the repo's declared setup
+    # failed (D0000): the failure's note. Set with `pytest` cleared, so
+    # the built-in `run_tests`, `mutate` and the sweep refuse by this
+    # reason instead of running over whatever the failed command left half
+    # installed. Empty on every other runner. The `bash` tool is not gated
+    # on it: git, grep and a tool the image itself ships still work.
+    environment_gap: str = ""
 
     @property
     def revs(self) -> frozenset[Rev]:

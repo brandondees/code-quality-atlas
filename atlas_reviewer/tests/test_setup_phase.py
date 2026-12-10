@@ -992,3 +992,116 @@ def test_the_setup_events_mirror_into_trace_spans():
         "egress check",
     } <= names
     assert "body" in names
+
+
+# ------------------------------------------------- a tolerated setup failure
+
+
+def _tolerant(*commands):
+    return SetupSpec(commands, tolerate_failure=True)
+
+
+def test_a_tolerated_setup_failure_lets_the_run_continue_under_deny_all():
+    """D0000 (amending D95): a spec that tolerates failure records the
+    failed command's note and goes on to the flip, so the body still runs,
+    verified deny-all, and the runner is still destroyed. The session
+    tells the body what failed."""
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    seen = []
+
+    def body(session):
+        seen.append(session.setup_failure)
+        session.exec("body", "true")
+        return "done"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=120.0, clock=FakeClock(),
+        setup=_tolerant(SETUP_ECHO),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    (note,) = seen
+    assert "setup command 1 failed" in note
+    assert "with the resolved interpreter /" in note
+    sequence = ops(api)
+    flip = sequence.index("set_network_policy")
+    assert sequence[flip : flip + 2] == ["set_network_policy", "get_network_policy"]
+    assert api.policy_deny_at_exec[-1] is True
+
+
+def test_a_tolerated_failure_still_ends_the_run_when_the_machinery_failed():
+    """Only a command's non-zero exit is tolerated. A setup that cannot
+    resolve an interpreter at all is the image or the control plane, not
+    the repo's declared environment, and still fails the run."""
+    api = FakeSprites(rules=DENY_EGRESS, pythons=())
+    report = run_setup(api, _tolerant(SETUP_ECHO))
+    assert report.status is RunnerStatus.FAILED
+    assert "no trusted interpreter" in report.note
+
+
+def test_a_setup_failure_without_tolerance_is_still_fatal():
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    report = run_setup(api, SetupSpec((SETUP_ECHO,), tolerate_failure=False))
+    assert report.status is RunnerStatus.FAILED
+    assert "setup command 1 failed" in report.note
+
+
+def test_a_tolerated_failure_withholds_the_test_interpreter_by_name(tmp_path):
+    """Through the bridge: the staging probe finds pytest on the runner the
+    failed install half built, but the bridge refuses `run_tests` and
+    `mutate` with the setup failure as the reason, and the sweep names it
+    too -- a half-built environment never produces a test result. The
+    runner still completes, and `bash` is not gated."""
+    sprites = FakeSprites(
+        rules=(
+            ExecRule("pip install", "ERROR: no matching distribution", 1),
+            ExecRule(
+                "atlas-git",
+                (
+                    "atlas-git:/usr/bin/git\ngit version 2.43.0\n"
+                    "atlas-pytest:/usr/bin/python3:3.12.3\n"
+                    "atlas-shim:/usr/bin/python3:3.12.3\n"
+                ),
+                0,
+            ),
+            ExecRule(
+                "atlas-staged",
+                f"atlas-staged:base:{'b' * 40}\natlas-staged:head:{'c' * 40}\n",
+                0,
+            ),
+            ExecRule("atlas-collect", "atlas-collect:0:", 0),
+        )
+    )
+    results = []
+
+    def body(bridge):
+        assert bridge.staged.pytest is None
+        assert bridge.staged.shim_python is not None
+        results.append(bridge.call("run_tests", {}))
+        results.append(
+            bridge.call(
+                "mutate",
+                {"path": "calc.py", "line": 2, "operator": "negate-condition"},
+            )
+        )
+        return "done"
+
+    report = run_bridge(
+        sprites,
+        MemoryLedger(),
+        _trees(),
+        body,
+        redactor=Redactor(),
+        changed=frozenset({"calc.py"}),
+        name=NAME,
+        deadline_s=300.0,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        setup=_tolerant(("pip", "install", "pytest")),
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    for result in results:
+        assert result.status is Status.UNAVAILABLE
+        assert "the repo's declared setup did not complete" in result.error.text
+        assert "setup command 1 failed" in result.error.text

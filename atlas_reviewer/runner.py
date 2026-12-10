@@ -543,6 +543,21 @@ class SetupSpec:
 
     commands: tuple[tuple[str, ...], ...] = ()
     files: Mapping[str, bytes] = MappingProxyType({})
+    # Whether a setup command that exits non-zero ends the run (the
+    # default: the setup-timing and eval callers want the failure raised)
+    # or is recorded and the run goes on without the execution tools
+    # (`SetupCommandFailed`, D0000's amendment of D95). The review path
+    # sets it, because a repo's optional enrichment must not discard the
+    # lenses' read-only work.
+    tolerate_failure: bool = False
+
+
+class SetupCommandFailed(BoundaryError):
+    """A declared setup command exited non-zero. Distinct from every other
+    setup-phase failure (a lost interpreter resolution, a failed upload,
+    a stream that went quiet, the deadline), which stay fatal: those say
+    the machinery or the image is broken, where this says the repo's own
+    declared environment did not build."""
 
 
 SETUP_FILE_MAX_BYTES = 8 * 1024 * 1024
@@ -782,6 +797,11 @@ class _Run:
     # Whether the run's last keep-awake lease attempt failed, so the
     # setup and toolchain phases know to try the lease once more.
     lease_failed: list[bool] = field(default_factory=lambda: [False])
+    # The note of a setup command that failed under a spec that tolerates
+    # it, empty otherwise. Set once, in the provisioning phase, and read
+    # by the body (`Session.setup_failure`), so the execution tools can
+    # name it instead of running over a half-built environment.
+    setup_failure: list[str] = field(default_factory=list)
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -1486,6 +1506,13 @@ class Session:
         from `parse_exit`. Raises `BoundaryError` (a `StreamTimeoutError`
         when output stopped) and `DeadlineExceededError`."""
         return _exec(self._run, _Exec(stage, purpose, script, budget_s=budget_s))
+
+    @property
+    def setup_failure(self) -> str:
+        """The note of the declared setup command that failed and was
+        tolerated, or empty when the environment built (or none was
+        declared)."""
+        return self._run.setup_failure[0] if self._run.setup_failure else ""
 
     def upload(self, data: bytes, path: str, purpose: str) -> None:
         """Writes `data` to the controller-chosen `path` and verifies the
@@ -2500,7 +2527,7 @@ def _provision(run: _Run) -> None:
         # reach its indexes; every setup exec is still before any PR
         # content is uploaded or unpacked. The deny-all flip below is
         # what ends the phase, and nothing of the review runs before it.
-        _setup_phase(run)
+        _tolerant_setup_phase(run)
     run.deadline.check("network policy")
     # Every policy call names the Sprite the create actually settled: the
     # name a rotation moved is the retry's, never the failed attempt's.
@@ -2838,7 +2865,7 @@ def _toolchain_phase(run: _Run) -> None:
         # The mismatch is a mismatched archive, the same legitimate state a
         # stale one is: the declared setup phase runs while egress is still
         # available, and the flip that follows gates the review as always.
-        _setup_phase(run)
+        _tolerant_setup_phase(run)
 
 
 def _toolchain_base_answer(text: str) -> str | None:
@@ -2918,6 +2945,28 @@ def setup_command_script(
     )
 
 
+def _tolerant_setup_phase(run: _Run) -> None:
+    """The setup phase, with a failed command recorded instead of raised
+    when the spec tolerates it (D0000's amendment of D95). The run goes on
+    to the deny-all flip and its read-back exactly as after a success --
+    nothing about the policy changes -- and the body is told
+    (`Session.setup_failure`) that the environment did not build, so the
+    execution tools refuse by name rather than run over whatever the
+    failed command left half installed. Every other failure of the phase
+    still ends the run."""
+    spec = run.setup
+    try:
+        _setup_phase(run)
+    except SetupCommandFailed as exc:
+        if spec is None or not spec.tolerate_failure:
+            raise
+        run.setup_failure.append(str(exc))
+        run.telemetry.record(
+            "setup", "setup failed; the review continues without tool evidence",
+            {"tolerated": True}, status=ERROR, error=str(exc),
+        )  # fmt: skip
+
+
 def _setup_phase(run: _Run) -> None:
     """The repo's declared setup commands, one exec each, while egress is
     still allowed (issue #819, D95). The interpreter is resolved first --
@@ -2993,7 +3042,7 @@ def _setup_phase(run: _Run) -> None:
             ),
         )  # fmt: skip
         if code != 0:
-            raise BoundaryError(
+            raise SetupCommandFailed(
                 f"setup command {n} failed (exit {code}) with the resolved "
                 f"interpreter {python.path} ({python.version}; the resolve "
                 f"step answered for: {reported_candidates(answered)}): "

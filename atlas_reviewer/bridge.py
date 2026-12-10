@@ -2546,9 +2546,10 @@ class Bridge:
                     spec,
                     "inconclusive",
                     note=(
-                        "no pytest-capable interpreter was staged for the "
-                        "runner, so the sweep could not run it"
-                    ),
+                        self.staged.environment_gap
+                        or "no pytest-capable interpreter was staged for the runner"
+                    )
+                    + ", so the sweep could not run it",
                 )
                 for spec in specs
             )
@@ -3214,7 +3215,8 @@ class Bridge:
             return self._failed(
                 call,
                 Status.UNAVAILABLE,
-                "no pytest-capable interpreter was staged for the runner",
+                self.staged.environment_gap
+                or "no pytest-capable interpreter was staged for the runner",
                 started,
             )
         if self.staged.shim_python is None:
@@ -4052,6 +4054,25 @@ def run_bridge(
                     "git_version": staged.git_version,
                     "pytest": staged.pytest.path if staged.pytest else "none",
                 },
+            )  # fmt: skip
+        if session.setup_failure:
+            # The repo's declared setup failed and the run continued
+            # (D0000): the test interpreter is withheld by name, so a half
+            # built environment cannot produce evidence that reads as a
+            # real test result.
+            staged = replace(
+                staged,
+                pytest=None,
+                environment_gap=(
+                    "the repo's declared setup did not complete, so the "
+                    "test environment was not built and the test tools are "
+                    f"unavailable on this review: {session.setup_failure}"
+                ),
+            )
+            telemetry.record(
+                "bridge staging", "test interpreter withheld",
+                {"reason": "setup failed"}, status=ERROR,
+                error=session.setup_failure,
             )  # fmt: skip
         return body(
             Bridge(

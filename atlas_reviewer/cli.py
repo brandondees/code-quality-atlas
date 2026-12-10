@@ -1988,7 +1988,7 @@ def _setup_commands(
             )
         except BoundaryError:
             return None, (_setup_file_note(name, "could not be fetched"),)
-    spec = SetupSpec(read.commands, files)
+    spec = SetupSpec(read.commands, files, tolerate_failure=True)
     return spec, read.notes
 
 

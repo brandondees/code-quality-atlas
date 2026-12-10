@@ -968,8 +968,13 @@ absolute path (`{python}` may also stand as an argument, `{uv}` only as the
 program) — `review_setup_commands: {python} -m pip install pytest` or
 `{uv} pip install --python {python} -r requirements.txt`. The same fail-open rules apply: an
 unusable value or a repeated key runs no setup phase and is named with a
-note that never echoes the rejected text; a command that fails, times out,
-or outlives its budget fails the run. A `review_setup_files:` line names
+note that never echoes the rejected text; a command that exits non-zero
+does not end the review (D0000): the failure is recorded in the trace, the
+run goes on to the verified deny-all flip, and `run_tests`, `mutate` and the
+sweep are refused by name with the failure as the reason (`bash` is not
+gated), so a half-built environment never produces a test result. A command
+that times out, or outlives its budget, still fails the run, as does any
+failure of the phase's own machinery. A `review_setup_files:` line names
 the **default-branch files the setup commands read** — repo-root-relative
 paths, each fetched from the same default branch and uploaded into the
 runner's setup directory under its own name before the first command, so
