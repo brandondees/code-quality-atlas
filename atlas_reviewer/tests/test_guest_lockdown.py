@@ -1,0 +1,233 @@
+"""The in-guest lockdown (D1217): on a backend whose network policy
+filters names but not addresses (Sprites 2), every runner removes the
+guest's routes out after the deny-all flip, and every runner that runs
+the review also removes the guest user's sudo, before the behavioral
+egress proof and before anything of the review runs."""
+
+from atlas_reviewer.domain import RunnerStatus
+from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.runner import (
+    DENY_ALL,
+    EGRESS_TARGETS,
+    LOCKDOWN_FAILURES,
+    LOCKDOWN_NO_ANSWER,
+    LOCKDOWN_TAG,
+    SUDOERS_GRANT,
+    egress_verdict,
+    guest_lockdown_of,
+    guest_lockdown_script,
+    lockdown_verdict,
+    prepare_sprite,
+    run_session,
+)
+from atlas_reviewer.sprite_gate import review_gate
+from atlas_reviewer.tests.test_runner_lifecycle import FakeClock
+
+NAME = "cqa-rev-lockdown"
+BASE = "cqa-rev-lockdown-base"
+CHECKPOINT = "review"
+LOCKED = ExecRule(LOCKDOWN_TAG, f"{LOCKDOWN_TAG}:locked", 0)
+CLEAN_EGRESS = ExecRule(
+    "atlas-egress",
+    "\n".join(f"atlas-egress:{t}:tried:oserror-101:0" for t in EGRESS_TARGETS),
+    0,
+)
+
+
+class LockdownSprites(FakeSprites):
+    guest_lockdown = True
+
+
+class LockdownOrg(LockdownSprites):
+    """A lockdown fake that names its org, so a review gates it."""
+
+    org_key = "sprites-org-under-test"
+
+
+def _scripts(api):
+    return [c[2] for c in api.calls if c[0] == "exec"]
+
+
+def _lockdowns(api):
+    return [s for s in _scripts(api) if LOCKDOWN_TAG in s]
+
+
+def _body(seen):
+    def body(session):
+        session.exec("review step", "echo marker-review-step", budget_s=30.0)
+        seen.append("body")
+        return "ran"
+
+    return body
+
+
+def test_a_lockdown_backend_runner_locks_down_after_the_flip_and_drops_sudo():
+    """A disposable runner on a lockdown backend runs the lockdown once,
+    after the deny-all flip and its read-back and before the egress proof
+    and the review's first exec, and that lockdown removes the sudo grant:
+    this runner is the one the review's commands run on."""
+    api = LockdownSprites(rules=(LOCKED, CLEAN_EGRESS))
+    seen: list[str] = []
+    report = run_session(
+        api, MemoryLedger(), _body(seen), name=NAME, deadline_s=60.0,
+        clock=FakeClock(),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert seen == ["body"]
+    scripts = _scripts(api)
+    lockdowns = _lockdowns(api)
+    assert len(lockdowns) == 1
+    assert SUDOERS_GRANT in lockdowns[0]
+    order = [
+        s
+        for s in scripts
+        if LOCKDOWN_TAG in s or "atlas-egress" in s or "marker-review-step" in s
+    ]
+    assert [
+        "lockdown"
+        if LOCKDOWN_TAG in s
+        else "egress"
+        if "atlas-egress" in s
+        else "review"
+        for s in order
+    ] == ["lockdown", "egress", "review"]
+    # The lockdown ran under the verified deny-all, never before the flip.
+    at = scripts.index(lockdowns[0])
+    assert api.policy_deny_at_exec[at] is True
+
+
+def test_a_fork_on_a_lockdown_backend_locks_itself_down_again():
+    """A fork boots fresh, so the base's routes come back in it: the fork
+    runs its own lockdown, with the sudo drop, after the inherited
+    policy's read-back and before its egress proof."""
+    api = LockdownSprites(rules=(LOCKED, CLEAN_EGRESS))
+    api.create(BASE)
+    api.set_network_policy(BASE, DENY_ALL)
+    api.checkpoint(BASE, CHECKPOINT, 60.0)
+    seen: list[str] = []
+    report = run_session(
+        api, MemoryLedger(), _body(seen), name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(BASE, CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    lockdowns = _lockdowns(api)
+    assert len(lockdowns) == 1
+    assert SUDOERS_GRANT in lockdowns[0]
+    scripts = _scripts(api)
+    first_egress = next(i for i, s in enumerate(scripts) if "atlas-egress" in s)
+    assert scripts.index(lockdowns[0]) < first_egress
+
+
+def test_the_prepared_base_locks_its_routes_but_keeps_sudo_for_its_forks():
+    """The base runs controller-built staging only, and its forks need
+    sudo to lock themselves down, so its lockdown removes the routes and
+    leaves the grant in place; the egress proof still runs on it."""
+    api = LockdownSprites(rules=(LOCKED, CLEAN_EGRESS))
+    prepared = prepare_sprite(
+        api, MemoryLedger(), lambda session: "staged",
+        name=BASE, deadline_s=60.0, clock=FakeClock(), unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.COMPLETED, prepared.note
+    lockdowns = _lockdowns(api)
+    assert len(lockdowns) == 1
+    assert SUDOERS_GRANT not in lockdowns[0]
+    assert any("atlas-egress" in s for s in _scripts(api))
+    prepared.dispose()
+
+
+def test_a_lockdown_that_does_not_hold_fails_the_run_before_the_review():
+    """A route left behind fails the runner closed with the fixed reason,
+    and nothing of the review runs."""
+    api = LockdownSprites(
+        rules=(ExecRule(LOCKDOWN_TAG, f"{LOCKDOWN_TAG}:route-remains", 3), CLEAN_EGRESS)
+    )
+    seen: list[str] = []
+    report = run_session(
+        api, MemoryLedger(), _body(seen), name=NAME, deadline_s=60.0,
+        clock=FakeClock(),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.FAILED
+    assert report.note == (
+        f"the guest lockdown did not hold: {LOCKDOWN_FAILURES['route-remains']}"
+    )
+    assert seen == []
+    assert not any("marker-review-step" in s for s in _scripts(api))
+
+
+def test_a_backend_without_the_marker_runs_no_lockdown():
+    """The Sprites 1 client and every fake name no marker: their network
+    policy stays the only egress control, and no lockdown script runs."""
+    api = FakeSprites(rules=(LOCKED, CLEAN_EGRESS))
+    report = run_session(
+        api, MemoryLedger(), _body([]), name=NAME, deadline_s=60.0,
+        clock=FakeClock(),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert _lockdowns(api) == []
+    assert guest_lockdown_of(api) is False
+
+
+def test_only_a_literal_true_marker_turns_the_lockdown_on():
+    class Truthy:
+        guest_lockdown = "yes"
+
+    class On:
+        guest_lockdown = True
+
+    assert guest_lockdown_of(Truthy()) is False
+    assert guest_lockdown_of(On()) is True
+
+
+def test_the_review_gate_answers_for_the_lockdown_marker_it_wraps():
+    """A gate that swallowed the marker would run a Sprites 2 review with
+    raw-IP egress open: the wrapper answers for the adapter it wraps."""
+    gate = review_gate(
+        LockdownOrg(), clock=FakeClock(),
+        deadline=FakeClock().monotonic() + 600.0, reserve_s=0.0, telemetry=None,
+    )  # fmt: skip
+    assert gate is not None
+    assert gate.guest_lockdown is True
+    assert guest_lockdown_of(gate) is True
+
+
+def test_the_sprites2_adapter_carries_the_marker():
+    from atlas_reviewer.sprites2 import Sprites2Client
+    from atlas_reviewer.sprites_api import SpritesClient
+
+    assert Sprites2Client.guest_lockdown is True
+    assert getattr(SpritesClient, "guest_lockdown", False) is False
+
+
+def test_the_lockdown_verdict_reads_only_the_last_tag_under_its_exit():
+    assert lockdown_verdict(0, f"{LOCKDOWN_TAG}:locked") == "locked"
+    # A locked tag under a failing exit is not a lockdown.
+    assert lockdown_verdict(1, f"{LOCKDOWN_TAG}:locked") == LOCKDOWN_NO_ANSWER
+    assert lockdown_verdict(None, "") == LOCKDOWN_NO_ANSWER
+    # The guest's own words never become the reason.
+    assert lockdown_verdict(5, f"{LOCKDOWN_TAG}:whatever-it-says") == LOCKDOWN_NO_ANSWER
+    assert (
+        lockdown_verdict(4, f"{LOCKDOWN_TAG}:locked\n{LOCKDOWN_TAG}:privilege-remains")
+        == LOCKDOWN_FAILURES["privilege-remains"]
+    )
+
+
+def test_the_lockdown_script_checks_rather_than_trusts_its_deletes():
+    keep = guest_lockdown_script(drop_privilege=False)
+    drop = guest_lockdown_script(drop_privilege=True)
+    for script in (keep, drop):
+        assert "route del default" in script
+        assert "route show table all type unicast" in script
+        assert script.rstrip().endswith(f"echo {LOCKDOWN_TAG}:locked")
+    assert SUDOERS_GRANT not in keep and "sudo -n true" not in keep
+    assert drop.index(f"rm -f {SUDOERS_GRANT}") < drop.index("sudo -n true")
+
+
+def test_an_unreachable_network_reads_as_no_outbound_connection():
+    """The live lockdown's answers (2026-12-10): the IP literal fails with
+    ENETUNREACH and the name times out at the bound. Both are no
+    connection, so a locked-down runner passes the egress proof."""
+    text = (
+        f"atlas-egress:{EGRESS_TARGETS[0]}:tried:oserror-101:0\n"
+        f"atlas-egress:{EGRESS_TARGETS[1]}:tried::124"
+    )
+    assert egress_verdict(0, text, EGRESS_TARGETS).startswith("no outbound connection")

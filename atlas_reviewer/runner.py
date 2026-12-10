@@ -254,6 +254,16 @@ def wakefulness_of(api: SpritesApi) -> str:
     return found if found in WAKEFULNESSES else WAKEFULNESS_TASKS
 
 
+def guest_lockdown_of(api: SpritesApi) -> bool:
+    """Whether the backend behind one api needs the in-guest lockdown
+    (`_guest_lockdown`) beside its network policy: the adapter's own
+    marker, answered through the review's gate like `wakefulness_of`.
+    Only a literal `True` turns it on; an api that names nothing -- the
+    Sprites 1 client, every fake -- keeps the policy as its only egress
+    control, the behavior it was built with."""
+    return getattr(api, "guest_lockdown", False) is True
+
+
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
 PROBE_TAG = "atlas-probe"
@@ -802,6 +812,14 @@ class _Run:
     # by the body (`Session.setup_failure`), so the execution tools can
     # name it instead of running over a half-built environment.
     setup_failure: list[str] = field(default_factory=list)
+    # Whether this run's backend needs the in-guest lockdown after the
+    # deny-all flip (`guest_lockdown_of`), set once at framing.
+    guest_lockdown: bool = False
+    # Whether the lockdown leaves the guest user's sudo in place: only the
+    # prepared base, which runs controller-built staging alone and whose
+    # forks need sudo to lock themselves down. Every runner that runs the
+    # review -- a fork, a disposable runner -- drops it.
+    keeps_privilege: bool = False
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -1262,6 +1280,7 @@ def _frame(
     toolchain: ToolchainArchive | None = None,
     toolchain_root: str = TOOLCHAIN_ROOT,
     unique_names: bool = False,
+    keeps_privilege: bool = False,
 ) -> tuple[_Run, _Destroyer]:
     """One run's frame, shared by the disposable lifecycle and the
     prepared base's: the deadline, the per-attempt name, the create state
@@ -1280,6 +1299,8 @@ def _frame(
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
         wakefulness=wakefulness_of(api),
+        guest_lockdown=guest_lockdown_of(api),
+        keeps_privilege=keeps_privilege,
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     ledger.record(run.name)
@@ -1431,6 +1452,7 @@ def prepare_sprite(
         create_retries=create_retries, create_gate=create_gate, setup=setup,
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
+        keeps_privilege=True,
     )  # fmt: skip
     try:
         watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
@@ -2558,7 +2580,11 @@ def _provision(run: _Run) -> None:
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
-    if run.toolchain is not None or spec is not None:
+    if run.guest_lockdown:
+        _guest_lockdown(run)
+    if run.guest_lockdown or run.toolchain is not None or spec is not None:
+        # A lockdown backend's fresh image is open by default, so its
+        # runners prove the flip whether or not a setup phase ran.
         _egress_proof(run)
 
 
@@ -2615,6 +2641,10 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         ),
         after=lambda _: {"deny_all": True, "inherited": True},
     )  # fmt: skip
+    if run.guest_lockdown:
+        # A fork boots fresh: the base's lockdown lived in its kernel, not
+        # its checkpoint, so every fork locks itself down again.
+        _guest_lockdown(run)
     _egress_proof(run)
     run.deadline.check("resource policy")
     t.span(
@@ -2923,6 +2953,97 @@ def _require_deny_all(policy: Json) -> None:
         raise PolicyNotEnforcedError(
             f"network policy read-back is not deny-all: {rules!r}"
         )
+
+
+LOCKDOWN_TAG = "atlas-lockdown"
+LOCKDOWN_LOCKED = "locked"
+# The lockdown's fixed failure answers, keyed by the tag the script
+# prints. The guest's own words never reach a message: the tag picks one
+# of these, and anything else reads as the script not answering.
+LOCKDOWN_FAILURES = {
+    "route-remains": "a route out of the guest remained after the default routes were removed",
+    "privilege-remains": "the guest user could still use sudo after its grant was removed",
+}
+LOCKDOWN_NO_ANSWER = "the lockdown script did not report a result"
+LOCKDOWN_BUDGET_S = 60.0
+# The sudoers grant the Sprites 2 image gives its guest user. Removing it
+# is the lockdown's last privileged act; the check after it is what holds
+# the line, so an image that grants sudo some other way fails closed.
+SUDOERS_GRANT = "/etc/sudoers.d/sprite"
+_LOCKDOWN_RE = re.compile(re.escape(LOCKDOWN_TAG) + r":([a-z-]+)")
+
+
+def guest_lockdown_script(drop_privilege: bool) -> str:
+    """The in-guest lockdown (D1217), one controller-built script. The
+    Sprites 2 network policy filters names only -- a raw IP connects
+    under deny-all (the 2026-12-10 probes) -- so the guest's default
+    routes are removed, which leaves only the link to its own gateway and
+    makes every outside address unreachable. The check that follows reads
+    the routing tables rather than trusting the deletes: any default or
+    gateway (`via`) route left in any table fails. `drop_privilege` then
+    removes the guest user's sudo grant, so nothing the review runs can
+    put a route back, and checks that sudo is gone."""
+    routes_out = "'^default| via '"
+    lines = [
+        "export PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        (
+            "for f in -4 -6; do n=0; "
+            "while [ $n -lt 8 ] && sudo -n ip $f route del default 2>/dev/null; "
+            "do n=$((n+1)); done; done"
+        ),
+        (
+            f"if ip -4 route show table all type unicast | grep -q -E {routes_out} || "
+            f"ip -6 route show table all type unicast | grep -q -E {routes_out}; "
+            f"then echo {LOCKDOWN_TAG}:route-remains; exit 3; fi"
+        ),
+    ]
+    if drop_privilege:
+        lines += [
+            f"sudo -n rm -f {SUDOERS_GRANT} 2>/dev/null",
+            f"if sudo -n true 2>/dev/null; then echo {LOCKDOWN_TAG}:privilege-remains; exit 4; fi",
+        ]
+    lines.append(f"echo {LOCKDOWN_TAG}:{LOCKDOWN_LOCKED}")
+    return "\n".join(lines)
+
+
+def lockdown_verdict(code: int | None, text: str) -> str:
+    """`locked`, or the fixed reason the lockdown did not hold. Only the
+    last tag the script printed counts, and only with the exit status
+    that tag is printed with: a `locked` under a failing exit is not a
+    lockdown."""
+    tags = _LOCKDOWN_RE.findall(text)
+    last = tags[-1] if tags else ""
+    if last == LOCKDOWN_LOCKED and code == 0:
+        return LOCKDOWN_LOCKED
+    return LOCKDOWN_FAILURES.get(last, LOCKDOWN_NO_ANSWER)
+
+
+def _guest_lockdown(run: _Run) -> None:
+    """Run the lockdown on this runner and fail the run closed unless it
+    reports `locked`. It runs after the deny-all flip and before the
+    behavioral egress proof, which then shows the result from the
+    guest's side."""
+    run.deadline.check("guest lockdown")
+    drop = not run.keeps_privilege
+    code, text = _exec(
+        run,
+        _Exec(
+            "egress",
+            "guest lockdown",
+            guest_lockdown_script(drop_privilege=drop),
+            budget_s=LOCKDOWN_BUDGET_S,
+        ),
+    )
+    verdict = lockdown_verdict(code, text)
+    locked = verdict == LOCKDOWN_LOCKED
+    run.telemetry.record(
+        "egress", "guest lockdown",
+        {"verdict": verdict, "privilege_dropped": drop and locked},
+        status=OK if locked else ERROR,
+        error="" if locked else f"the guest lockdown did not hold: {verdict}",
+    )  # fmt: skip
+    if not locked:
+        raise PolicyNotEnforcedError(f"the guest lockdown did not hold: {verdict}")
 
 
 def setup_command_script(

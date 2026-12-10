@@ -1038,6 +1038,19 @@ one re-provision unchanged. The backend is selected by configuration
 (`ATLAS_SPRITES_BACKEND`, the env table above); Sprites 1 reviews run
 exactly as this section describes.
 
+**On Sprites 2 the guest also locks itself down (D1217).** The beta's
+network policy filters names, not addresses: under deny-all a raw IP
+still connects. So every Sprites 2 runner, after the flip and its
+read-back, deletes the guest's default routes and checks that no route
+out is left. A runner that runs the review (a fork, or a per-lens
+runner) also removes the guest user's sudo grant and checks that sudo
+is gone, so nothing the review runs can put a route back. The prepared
+base keeps sudo, because it runs controller-built staging only and its
+forks need sudo to lock themselves down. A fork boots fresh, with its
+routes back, so it runs its own lockdown. The behavioral egress check
+then runs on every Sprites 2 runner. A lockdown that does not report
+`locked` fails the runner closed with a fixed reason.
+
 **Install where `-I` can see it.** The setup commands run under the
 runner's minimal environment with `HOME=/tmp`, and the Sprite's
 interpreter tree is not writable by the exec user in the way pip's
