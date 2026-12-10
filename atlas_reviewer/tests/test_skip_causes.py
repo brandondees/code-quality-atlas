@@ -183,3 +183,10 @@ def test_the_lens_summary_parse_keeps_the_cause():
         {"lens_summary": [{"lens": "a", "state": "not_run", "cause": "deadline"}]}
     )
     assert record["cause"] == "deadline"
+
+
+def test_a_refusal_before_any_runner_never_says_a_runner_failed():
+    for failure in ("source-refused", "tool-limits-refused"):
+        reason = skip_causes.runner_reason(failure, "upload / size check")
+        assert "before a runner was created" in reason
+        assert "its runner failed" not in reason

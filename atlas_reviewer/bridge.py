@@ -4030,7 +4030,7 @@ def run_bridge(
             CleanupStatus.NOT_CREATED,
             name,
             str(exc),
-            skip_causes.RUNNER_FAILED,
+            skip_causes.TOOL_LIMITS_REFUSED,
             "tool limits / refused",
         )
     try:

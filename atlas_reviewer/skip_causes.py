@@ -28,6 +28,8 @@ EXEC_TIMEOUT = "exec-timeout"
 RUNNER_FAILED = "runner-failed"
 # The source tree refused before any runner was created (archive limits).
 SOURCE_REFUSED = "source-refused"
+# The run's tool limits refused before any runner was created.
+TOOL_LIMITS_REFUSED = "tool-limits-refused"
 # A runner that completed but left no attempt, or no runner report at all.
 NO_ATTEMPT = "no-attempt"
 # The coordinator's own fixed NOT RUN reasons.
@@ -46,6 +48,7 @@ CAUSES = frozenset(
         EXEC_TIMEOUT,
         RUNNER_FAILED,
         SOURCE_REFUSED,
+        TOOL_LIMITS_REFUSED,
         NO_ATTEMPT,
         HALTED,
         DEADLINE,
@@ -73,6 +76,9 @@ _RUNNER_REASONS = {
     SOURCE_REFUSED: (
         "not run: the pull request's source tree was refused before a "
         "runner was created (unreadable, or over the archive limits)"
+    ),
+    TOOL_LIMITS_REFUSED: (
+        "not run: the run's tool limits were refused before a runner was created"
     ),
 }
 
