@@ -2970,6 +2970,8 @@ LOCKDOWN_BUDGET_S = 60.0
 # is the lockdown's last privileged act; the check after it is what holds
 # the line, so an image that grants sudo some other way fails closed.
 SUDOERS_GRANT = "/etc/sudoers.d/sprite"
+# The lockdown's own PATH, so the `ip` and `sudo` it runs are the image's.
+LOCKDOWN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 _LOCKDOWN_RE = re.compile(re.escape(LOCKDOWN_TAG) + r":([a-z-]+)")
 
 
@@ -2980,21 +2982,26 @@ def guest_lockdown_script(drop_privilege: bool) -> str:
     routes are removed, which leaves only the link to its own gateway and
     makes every outside address unreachable. The check that follows reads
     the routing tables rather than trusting the deletes: any default or
-    gateway (`via`) route left in any table fails. `drop_privilege` then
+    gateway (`via`) route left in any table fails, and so does a table
+    that cannot be read. `drop_privilege` then
     removes the guest user's sudo grant, so nothing the review runs can
     put a route back, and checks that sudo is gone."""
-    routes_out = "'^default| via '"
+    remains = f"{{ echo {LOCKDOWN_TAG}:route-remains; exit 3; }}"
     lines = [
-        "export PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        f"export PATH={LOCKDOWN_PATH}",
         (
             "for f in -4 -6; do n=0; "
             "while [ $n -lt 8 ] && sudo -n ip $f route del default 2>/dev/null; "
             "do n=$((n+1)); done; done"
         ),
+        # Each table is read into a variable first, so a listing that
+        # fails (no `ip`, a form the image does not take) fails closed
+        # instead of reading as an empty table.
+        f"out4=$(ip -4 route show table all type unicast) || {remains}",
+        f"out6=$(ip -6 route show table all type unicast) || {remains}",
         (
-            f"if ip -4 route show table all type unicast | grep -q -E {routes_out} || "
-            f"ip -6 route show table all type unicast | grep -q -E {routes_out}; "
-            f"then echo {LOCKDOWN_TAG}:route-remains; exit 3; fi"
+            "if printf '%s\\n' \"$out4\" \"$out6\" | grep -q -E '^default| via '; "
+            f"then {remains}; fi"
         ),
     ]
     if drop_privilege:

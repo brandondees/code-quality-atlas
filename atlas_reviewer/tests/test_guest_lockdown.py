@@ -231,3 +231,120 @@ def test_an_unreachable_network_reads_as_no_outbound_connection():
         f"atlas-egress:{EGRESS_TARGETS[1]}:tried::124"
     )
     assert egress_verdict(0, text, EGRESS_TARGETS).startswith("no outbound connection")
+
+
+# The script itself, run under /bin/sh against a fake `ip` and `sudo`:
+# the routing tables and the sudo grant are files in `tmp_path`, so each
+# branch of the shell is exercised, not only its text (round-1 review).
+_FAKE_IP = """#!/bin/sh
+fam=$1; shift
+f="$STATE/routes${fam#-}"
+case "$1 $2" in
+  "route del")
+    [ -n "$IP_DEL_FAILS" ] && exit 2
+    grep -q '^default' "$f" || exit 2
+    grep -v '^default' "$f" > "$f.new"; mv "$f.new" "$f";;
+  "route show")
+    [ -n "$IP_SHOW_FAILS" ] && { echo "Error: unsupported" >&2; exit 1; }
+    cat "$f";;
+esac
+"""
+_FAKE_SUDO = """#!/bin/sh
+[ "$1" = "-n" ] && shift
+[ -f "$STATE/grant" ] || { echo "sudo: not allowed" >&2; exit 1; }
+case "$1" in
+  true) exit 0;;
+  rm) [ -n "$GRANT_STICKS" ] || mv "$STATE/grant" "$STATE/grant.removed"; exit 0;;
+  ip) shift; exec ip "$@";;
+esac
+"""
+
+
+def _run_script(tmp_path, *, drop, routes4, routes6="", ip=True, **env):
+    import os
+    import shutil
+    import subprocess
+
+    from atlas_reviewer.runner import LOCKDOWN_PATH
+
+    bin_dir = tmp_path / "bin"
+    state = tmp_path / "state"
+    bin_dir.mkdir()
+    state.mkdir()
+    for tool in ("grep", "cat", "mv"):
+        found = shutil.which(tool)
+        assert found
+        (bin_dir / tool).symlink_to(found)
+    if ip:
+        (bin_dir / "ip").write_text(_FAKE_IP)
+        (bin_dir / "ip").chmod(0o755)
+    (bin_dir / "sudo").write_text(_FAKE_SUDO)
+    (bin_dir / "sudo").chmod(0o755)
+    (state / "routes4").write_text(routes4)
+    (state / "routes6").write_text(routes6)
+    (state / "grant").write_text("sprite ALL=(ALL) NOPASSWD:ALL\n")
+    script = guest_lockdown_script(drop_privilege=drop).replace(
+        f"export PATH={LOCKDOWN_PATH}", f"export PATH={bin_dir}"
+    )
+    assert str(bin_dir) in script
+    done = subprocess.run(
+        ["/bin/sh", "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "STATE": str(state), **env},
+        timeout=30,
+        check=False,
+    )
+    return lockdown_verdict(done.returncode, done.stdout), state
+
+
+_LIVE_V4 = (
+    "default via 172.16.2.201 dev eth0\n"
+    "172.16.2.200/30 dev eth0 proto kernel scope link src 172.16.2.202\n"
+)
+
+
+def test_the_script_removes_the_default_route_and_the_grant(tmp_path):
+    verdict, state = _run_script(tmp_path, drop=True, routes4=_LIVE_V4)
+    assert verdict == "locked"
+    assert "default" not in (state / "routes4").read_text()
+    assert "scope link" in (state / "routes4").read_text()
+    assert not (state / "grant").exists()
+
+
+def test_the_base_script_keeps_the_grant(tmp_path):
+    verdict, state = _run_script(tmp_path, drop=False, routes4=_LIVE_V4)
+    assert verdict == "locked"
+    assert (state / "grant").exists()
+
+
+def test_an_unreadable_routing_table_fails_closed(tmp_path):
+    """The round-1 finding: a listing that errors must not read as an
+    empty table."""
+    verdict, _ = _run_script(tmp_path, drop=True, routes4=_LIVE_V4, IP_SHOW_FAILS="1")
+    assert verdict == LOCKDOWN_FAILURES["route-remains"]
+
+
+def test_a_guest_without_ip_fails_closed(tmp_path):
+    verdict, _ = _run_script(tmp_path, drop=True, routes4=_LIVE_V4, ip=False)
+    assert verdict == LOCKDOWN_FAILURES["route-remains"]
+
+
+def test_a_gateway_route_the_deletes_missed_fails_closed(tmp_path):
+    verdict, _ = _run_script(
+        tmp_path, drop=True, routes4="0.0.0.0/1 via 172.16.2.201 dev eth0\n"
+    )
+    assert verdict == LOCKDOWN_FAILURES["route-remains"]
+
+
+def test_a_default_route_that_will_not_delete_fails_closed(tmp_path):
+    verdict, _ = _run_script(
+        tmp_path, drop=True, routes4=_LIVE_V4, routes6="default via fe80::1 dev eth0\n",
+        IP_DEL_FAILS="1",
+    )  # fmt: skip
+    assert verdict == LOCKDOWN_FAILURES["route-remains"]
+
+
+def test_sudo_that_survives_the_grant_removal_fails_closed(tmp_path):
+    verdict, _ = _run_script(tmp_path, drop=True, routes4=_LIVE_V4, GRANT_STICKS="1")
+    assert verdict == LOCKDOWN_FAILURES["privilege-remains"]
