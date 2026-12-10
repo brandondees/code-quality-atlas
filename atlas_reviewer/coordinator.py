@@ -1230,7 +1230,7 @@ def review_lenses(
                 if callable(operator_wall_max)
                 else operator_wall_max
             ),
-            # D1190: the model tier's price and wall factors.
+            # D1177: the model tier's price and wall factors.
             tier_scale=tier_scale,
         )
 

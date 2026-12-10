@@ -63,7 +63,7 @@ longest wall (`ATLAS_REVIEW_WALL_MAX_S`, default three hours), and that
 cap bounds the raise only: the wall is never below what the lens count
 derives. A diff at or under the base size derives what it always did.
 
-D1190 adds the model tier. The per-lens dollar budget and the default
+D1177 adds the model tier. The per-lens dollar budget and the default
 ceiling were set for the standard model, so a review that runs on a
 tier whose model costs more has the derived reservation and the default
 ceiling multiplied by `TierScale.usd`, the tier model's price over the
@@ -422,7 +422,7 @@ def derive_review_wide(
     own value is, and `repo_wall_source` names who set the wall in the
     note.
 
-    D1190: `tier_scale` raises the dollar limits and the wall for the
+    D1177: `tier_scale` raises the dollar limits and the wall for the
     model tier the review runs on. Its `usd` multiplies the derived
     reservation's per-lens part and the default ceiling, under the same
     `ceiling_max` cap size has. Its `wall` multiplies the derived wall,

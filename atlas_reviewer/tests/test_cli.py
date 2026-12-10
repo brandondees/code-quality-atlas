@@ -3598,7 +3598,7 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
     assert [route.model_id for route in routes] == ["vendor/large-1"]
     assert routes[0].providers == ("amazon-bedrock",)
     assert routes[0].require_zdr is True
-    # D1190: the dollar factor is the higher of the two price ratios,
+    # D1177: the dollar factor is the higher of the two price ratios,
     # 3/1 over 4/2, and with no operator wall factor the wall stands.
     assert (scale.tier, scale.usd, scale.wall) == ("strong", Decimal("3.00"), 1.0)
     assert "multiplied by 3.00, the strong model's price" in tier.note
@@ -6143,7 +6143,7 @@ def test_a_dry_run_routes_a_wholly_low_risk_change_to_the_fast_tier(tmp_path):
 
 
 def test_an_unusable_tier_wall_factor_is_a_usage_error(tmp_path):
-    """D1190: the operator's wall factor is validated where the tier is
+    """D1177: the operator's wall factor is validated where the tier is
     chosen; the service validates it at boot."""
     fixtures = _fixture_copy(tmp_path)
     code, _, err = _agentic_on(

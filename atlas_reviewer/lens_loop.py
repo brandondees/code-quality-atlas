@@ -694,7 +694,7 @@ class Derivation:
     or `tier_usd_factor` (capped at the operator's max per review)."""
     tier: str = ""
     tier_usd_factor: Decimal = Decimal(1)
-    """D1190: the model tier the review runs on, and how many times its
+    """D1177: the model tier the review runs on, and how many times its
     model costs what the standard model costs, as the multiplier on the
     derived reservation and the default ceiling. 1 when the review runs
     on the standard model or the tier's model costs no more."""

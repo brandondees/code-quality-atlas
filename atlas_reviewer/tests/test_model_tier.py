@@ -221,7 +221,7 @@ def test_a_rename_out_of_a_strong_path_still_runs_on_the_strong_tier():
 
 
 def test_the_price_factor_is_the_higher_ratio_rounded_up_and_never_below_one():
-    """D1190."""
+    """D1177."""
     one = (Decimal(3), Decimal(15))
     assert price_factor(one, (Decimal(15), Decimal(75))) == Decimal("5.00")
     assert price_factor(one, (Decimal(5), Decimal(16))) == Decimal("1.67")

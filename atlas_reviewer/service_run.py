@@ -158,7 +158,7 @@ _CHILD_ALLOWED = frozenset(
         # standard model above. The child picks the tier.
         ENV_MODEL_FAST,
         ENV_MODEL_STRONG,
-        # D1190: the operator's wall factors for those two tiers.
+        # D1177: the operator's wall factors for those two tiers.
         ENV_FAST_WALL_FACTOR,
         ENV_STRONG_WALL_FACTOR,
         ENV_PROVIDERS,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model tiers (D1172, D1175, D1190): three names for the model a review runs on.
+"""Model tiers (D1172, D1175, D1177): three names for the model a review runs on.
 
 The operator names the models. `ATLAS_MODEL` is the **standard** tier, as
 it always was; `ATLAS_MODEL_FAST` and `ATLAS_MODEL_STRONG` name a cheaper
@@ -28,7 +28,7 @@ the service's boot check does not test that pin against a tier's model.
 A tier model those providers do not serve fails the review at the
 endpoint check, before any lens runs.
 
-D1190: the review's dollar limits follow the tier's price. The per-lens
+D1177: the review's dollar limits follow the tier's price. The per-lens
 dollar budget and the default ceiling were set for the standard model,
 so a review on a tier whose model costs more gets them multiplied by
 `price_factor`, the tier model's price over the standard model's. The
@@ -84,7 +84,7 @@ def tier_models(env: Mapping[str, str]) -> dict[str, str]:
 @dataclass(frozen=True)
 class TierScale:
     """How far a review's limits are raised for the tier it runs on
-    (D1190). `usd` multiplies the per-lens dollar budget and the default
+    (D1177). `usd` multiplies the per-lens dollar budget and the default
     ceiling; `wall` multiplies the derived review wall. Both are at
     least 1: a tier never lowers a limit. `tier` names the tier in a
     limit stop's text."""

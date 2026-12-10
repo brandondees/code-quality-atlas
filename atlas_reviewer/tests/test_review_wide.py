@@ -1383,7 +1383,7 @@ def test_the_installations_tier_floor_is_read_from_the_reviews_environment():
 
 
 def test_a_costlier_tier_scales_the_reservation_and_the_default_ceiling():
-    """D1190: the per-lens dollars and the default ceiling were set for
+    """D1177: the per-lens dollars and the default ceiling were set for
     the standard model; the tier's price factor raises both, under the
     operator's max per review. The call budget does not move."""
     plain, _ = derive_review_wide(AgenticLimits(), 1)

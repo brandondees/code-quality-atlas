@@ -2145,7 +2145,7 @@ def _model_tier(
     tier: the service validates both at boot. A dry run has no provider
     and records the choice alone.
 
-    D1190: also how far the tier raises the review's limits. The dollar
+    D1177: also how far the tier raises the review's limits. The dollar
     factor is the tier model's price over the standard model's, read
     from the provider's endpoint prices on both sides of the switch. The
     wall factor is the operator's. Neither applies unless the review
