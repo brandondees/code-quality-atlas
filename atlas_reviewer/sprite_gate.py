@@ -52,9 +52,10 @@ the 429 wait is what keeps any review -- here or in another process --
 from failing lenses over a busy org that is about to free a slot.
 
 The fork-per-lens flow's base Sprite rides this gate too: its create
-waits the org's 429s out, and it holds one slot, taken in the fleet's own
-thread before the create and released when the base is disposed (or
-sooner, when its prepare did not complete). The base is skipped -- the
+waits the org's 429s out, and it holds one slot, taken in the fleet's
+`start()` on the caller's thread, before the prepare thread and the lens
+fan-out, and released when the base is disposed (or sooner, when its
+prepare did not complete). The base is skipped -- the
 lenses provision their own Sprites -- when the cap is below 2, so a cap
 of 1 is never held by a base while every lens queues, and when the queue
 runs past the review's remaining time. Only the background sweep's runner
