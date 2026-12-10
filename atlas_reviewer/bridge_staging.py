@@ -56,6 +56,8 @@ BRIDGE_ROOT = "/work/bridge"
 GIT_PATHS = ("/usr/bin/git", "/bin/git")
 GIT_TAG = "atlas-git"
 ROOT_TAG = "atlas-root-unwritable"
+# Room for mkdir's complaint plus three directory listings.
+ROOT_DETAIL_CHARS = 700
 STAGED_TAG = "atlas-staged"
 MUTANT_REF = "refs/tags/atlas-mutant"
 MUTANT_TAG = "atlas-mutant"
@@ -337,10 +339,14 @@ def git_resolve_script(
         # upload endpoint then created the directory under another
         # owner, and staging died later on `git init` with a bare
         # "Permission denied" (live review, 2026-12-10).
-        f"r=ok; if mkdir -p {quote(root)}/trees "
+        # The failure line carries what names the cause on one line:
+        # `mkdir`'s own complaint and the listings of the root, `/` and
+        # `/work` (their owners and modes), newlines folded to spaces.
+        f"r=ok; if e=$(mkdir -p {quote(root)}/trees 2>&1) "
         f"&& [ -w {quote(root)} ] && [ -w {quote(root)}/trees ]; then "
         f"{ancestor_search_steps(root)}; else r=bad; "
-        f'echo "{ROOT_TAG}:$(id -u):$(ls -ld {quote(root)} 2>&1)"; fi; '
+        f"echo \"{ROOT_TAG}:$(id -u):mkdir=[$(printf '%s' \"$e\" | tr '\\n' ' ')] "
+        f"$(ls -ld {quote(root)} / /work 2>&1 | tr '\\n' ' ')\"; fi; "
         f"g=''; for p in {candidates}; do "
         'if [ -z "$g" ] && [ -f "$p" ] && [ -x "$p" ]; then g=$p; fi; done; '
         f'if [ -n "$g" ]; then echo "{GIT_TAG}:$g"; "$g" --version; '
@@ -852,8 +858,9 @@ def choose_git(code: int | None, text: str) -> tuple[str, str]:
     if f"{ROOT_TAG}:" in text:
         _, _, detail = text.rpartition(f"{ROOT_TAG}:")
         raise BoundaryError(
-            "the bridge root is not writable by the staging user (uid:listing): "
-            f"{guest_text(detail.partition(chr(10))[0], GUEST_TAIL_CHARS)}"
+            "the bridge root is not writable by the staging user "
+            "(uid:mkdir output and listings of the root, / and /work): "
+            f"{guest_text(detail.partition(chr(10))[0], ROOT_DETAIL_CHARS)}"
         )
     _, found, after = text.rpartition(f"{GIT_TAG}:")
     path, _, version = after.partition("\n")
