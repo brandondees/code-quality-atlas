@@ -26,6 +26,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from atlas_reviewer.bridge_staging import (
     PYTEST_CANDIDATES,
@@ -49,6 +50,9 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.telemetry import ERROR
 from atlas_reviewer.toolchain import ToolchainArchive
+
+if TYPE_CHECKING:
+    from atlas_reviewer.sprite_gate import ReviewGate, SpriteSlot
 
 # The one checkpoint id a review's base carries: the forks name it
 # explicitly, so a stale checkpoint an earlier review left on a same-named
@@ -85,7 +89,14 @@ class ReviewFleet:
     clock: Clock
     base_name: str
     telemetry: Telemetry | None = None
+    # The org's gate, when the review's api is a live Sprites client: the
+    # base then holds one running slot from before its create to dispose
+    # (#1158), like a lens's Sprite does, and is skipped -- every lens on
+    # the per-lens path -- when the cap is below 2 or no slot frees in
+    # time, so a cap of 1 is never held by a base while every lens queues.
+    slot_gate: ReviewGate | None = None
 
+    _slot: SpriteSlot | None = field(default=None, init=False)
     _prepared: PreparedSprite | None = field(default=None, init=False)
     _staged: Staged | None = field(default=None, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
@@ -129,6 +140,8 @@ class ReviewFleet:
 
         def run() -> None:
             try:
+                if not self._take_slot():
+                    return
                 self._prepared = self._prepare(
                     trees=trees, root=root, unpack=unpack, setup=setup,
                     python_candidates=python_candidates, toolchain=toolchain,
@@ -143,6 +156,9 @@ class ReviewFleet:
                     # the same way is recognized as the base's failure
                     # repeating.
                     self._failure = self._prepared.note
+                    # A prepare that did not complete destroyed its own
+                    # runner, so its slot is free now, not at dispose.
+                    self._release_slot()
                     if self.telemetry is not None:
                         self.telemetry.record(
                             "fleet", "prepare did not complete",
@@ -221,11 +237,44 @@ class ReviewFleet:
         prepare that failed, or a second dispose)."""
         if self._thread is not None:
             self._done.wait()
-        if self._prepared is None:
-            return None
-        report = self._prepared.dispose()
-        self._prepared = None
+        report: RunnerReport | None = None
+        try:
+            if self._prepared is not None:
+                report = self._prepared.dispose()
+                self._prepared = None
+        finally:
+            self._release_slot()
         return report
+
+    def _take_slot(self) -> bool:
+        """Take the base's org slot before its create; False, with the
+        failure noted, when the base is skipped instead: the cap is below
+        2, or the queue ran past the review's remaining time."""
+        gate = self.slot_gate
+        if gate is None:
+            return True
+        reason = ""
+        if gate.limit < 2:
+            reason = (
+                f"the org cap is {gate.limit}: base skipped, lenses provision their own"
+            )
+        else:
+            self._slot = gate.acquire_slot("fleet-base")
+            if self._slot is None:
+                reason = "no org slot freed for the base: lenses provision their own"
+        if not reason:
+            return True
+        self._failure = reason
+        if self.telemetry is not None:
+            self.telemetry.record(
+                "fleet", "base skipped", {"base": self.base_name, "reason": reason}
+            )
+        return False
+
+    def _release_slot(self) -> None:
+        if self._slot is not None:
+            self._slot.release()
+            self._slot = None
 
     def failure_note(self) -> str:
         """The failed prepare's own note, or "" when none is known: the

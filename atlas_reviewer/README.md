@@ -3198,7 +3198,11 @@ D41 records the 2026-11-12 probe that did.
   the gated create -- its 429s are waited out the same way -- but takes
   no slot from the lens cap, because it is not a lens Sprite; the
   headroom is what keeps a sweep alongside its review inside the org's
-  limits.
+  limits. A fork-flow review's base Sprite is a running Sprite for the
+  whole fan-out, so it takes one slot, held from before its create to its
+  dispose and released once on every path; it is skipped, and every lens
+  provisions its own runner, when the cap is below 2 or no slot frees in
+  time (#1158).
   The per-call
   input cap is the pinned model's catalog context minus the output
   reserve, and the output cap is the model's completion limit. An

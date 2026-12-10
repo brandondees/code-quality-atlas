@@ -1678,6 +1678,9 @@ def _review_lenses(
         # gated api, so the base's create waits the org's capacity 429s
         # out under the review's deadline exactly as every lens's does.
         fleet.api = sprites
+        # The base is a running Sprite for the whole fan-out, so it takes
+        # an org slot like a lens does (#1158).
+        fleet.slot_gate = org_gate
         fleet.start(
             trees=trees,
             root=f"{bridge_root}-base",

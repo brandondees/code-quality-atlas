@@ -51,10 +51,14 @@ limits; the headroom is what keeps a second process's reviews possible;
 the 429 wait is what keeps any review -- here or in another process --
 from failing lenses over a busy org that is about to free a slot.
 
-The fork-per-lens flow is the seam's next consumer, not a wired one:
-when that flow's client carries its own org identity, it will share its
-own org's limiter and wait its own 429s out through this same gate,
-whatever the main flow's process is doing; nothing wires it yet.
+The fork-per-lens flow's base Sprite rides this gate too: its create
+waits the org's 429s out, and it holds one slot, taken in the fleet's own
+thread before the create and released when the base is disposed (or
+sooner, when its prepare did not complete). The base is skipped -- the
+lenses provision their own Sprites -- when the cap is below 2, so a cap
+of 1 is never held by a base while every lens queues, and when the queue
+runs past the review's remaining time. Only the background sweep's runner
+takes no slot.
 """
 
 from __future__ import annotations
