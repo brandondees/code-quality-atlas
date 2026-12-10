@@ -22,6 +22,7 @@ from atlas_reviewer.github_auth import (
 )
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.post_markdown import render_quoted
 from atlas_reviewer.repo_config import PostConfigRead
 from atlas_reviewer.service import (
     PostAuthError,
@@ -516,7 +517,7 @@ def test_a_finished_review_is_one_comment_with_the_banner_and_the_lists(tmp_path
         "PARTIAL",
         "src/a.py",
         "too large for one review pass",
-        "actual $0.10",
+        r"actual \$0.10",
         "## Findings",
         "## Lenses run",
         "## Lenses not run",
@@ -822,8 +823,9 @@ def test_the_cut_drops_whole_findings_and_never_splits_a_span():
     cut = render_comment(report, key, identity)
     assert cut.endswith("\n\n" + mark)
     assert len(cut) <= 65_000
-    assert findings[0] in cut and findings[1] in cut
-    assert findings[2] not in cut
+    shown = [render_quoted(f) for f in findings]
+    assert shown[0] in cut and shown[1] in cut
+    assert shown[2] not in cut
     findings_part = cut.split("## Findings", 1)[1].split("## Lenses run", 1)[0]
     assert drop_note in findings_part
     assert "[comment cut to fit the post limit]" not in cut
@@ -845,7 +847,7 @@ def test_the_hard_cut_fallback_lands_on_a_line_boundary():
 
     # A tail of span-carrying one-line items sized to overflow the limit:
     # every rendered line is whole, so the cut must land between lines.
-    stops = tuple(_SPAN_ITEM.format(i=i) for i in range(1600))
+    stops = tuple(_SPAN_ITEM.format(i=i) for i in range(2000))
     report = ReviewReport(
         (), (), "note", (), stops, (), "COMMENT", coverage_complete=True
     )
@@ -858,8 +860,8 @@ def test_the_hard_cut_fallback_lands_on_a_line_boundary():
     from atlas_reviewer.notes import quote_untrusted
 
     expected = {
-        f"- {quote_untrusted(_SPAN_ITEM.format(i=i), scrub=identity)}"
-        for i in range(1600)
+        f"- {render_quoted(quote_untrusted(_SPAN_ITEM.format(i=i), scrub=identity))}"
+        for i in range(2000)
     }
     assert last in expected, last
 
@@ -1054,8 +1056,8 @@ def test_a_secret_and_markup_in_the_report_do_not_reach_the_comment(tmp_path):
     body = _posted_body(github)["body"]
     assert secret not in body
     assert "<!-- hide" not in body
-    assert r"\u003c!-- hide" in body
-    assert "[REDACTED]" in body
+    assert r"\<\!-- hide" in body
+    assert r"\[REDACTED\]" in body
 
 
 def test_a_failed_lens_reason_does_not_carry_its_secret_to_the_comment(tmp_path):
@@ -2697,8 +2699,8 @@ def test_the_payload_gains_the_comments_array(tmp_path):
             "path": "calc.py",
             "side": "RIGHT",
             "line": 2,
-            "body": '**L1-F1** (minor): `"the sum rounds before it '
-            'accumulates"` Fix: `"sum first, round last"`',
+            "body": "**L1-F1** (minor): the sum rounds before it accumulates "
+            "Fix: sum first, round last",
         }
     ]
     body = payload["body"]
@@ -2731,7 +2733,7 @@ def test_a_multiline_quote_spans_its_range_in_the_payload(tmp_path):
             "start_line": 2,
             "start_side": "RIGHT",
             "line": 3,
-            "body": '**L1-F1** (minor): `"spans both added lines"`',
+            "body": "**L1-F1** (minor): spans both added lines",
         }
     ]
 

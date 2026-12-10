@@ -642,7 +642,18 @@ review" banner above the findings, and its empty Findings section names
 the incompleteness instead of the bare "None." (issue #750): a
 budget-stopped review cannot be mistaken for a clean one. The
 draft's own APPROVE or REQUEST_CHANGES line is quoted as a recommendation
-and is not sent. A retry of the same commit does not post a second time:
+and is not sent. Every quoted value in the post -- each finding field,
+lens name, limit stop and cost line, in the summary and in the inline
+comments -- is rendered by `post_markdown.render_quoted` from the draft's
+JSON-literal span into Markdown that reads as written (issue #1053): a
+value with no space becomes a plain code span; prose keeps its own
+balanced backtick code spans, has every other Markdown or HTML character
+backslash-escaped, as are any unmatched backtick and a leading list,
+rule or setext marker, puts each `@name`
+in a code span, and leaves control and bidirectional characters as
+`\uXXXX`. Nested quoting (a limit stop built from quoted parts) is
+unwrapped level by level. The draft and the notes a model reads keep the
+JSON form. A retry of the same commit does not post a second time:
 the key `repo#pr#sha` is stored after GitHub accepts the review, and a
 review is reused only when it carries that marker, its `commit_id` is this
 SHA, and its author is this App's bot (`ATLAS_GITHUB_APP_SLUG` plus
