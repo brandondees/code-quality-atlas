@@ -815,11 +815,6 @@ class _Run:
     # Whether this run's backend needs the in-guest lockdown after the
     # deny-all flip (`guest_lockdown_of`), set once at framing.
     guest_lockdown: bool = False
-    # Whether the lockdown leaves the guest user's sudo in place: only the
-    # prepared base, which runs controller-built staging alone and whose
-    # forks need sudo to lock themselves down. Every runner that runs the
-    # review -- a fork, a disposable runner -- drops it.
-    keeps_privilege: bool = False
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -1280,7 +1275,6 @@ def _frame(
     toolchain: ToolchainArchive | None = None,
     toolchain_root: str = TOOLCHAIN_ROOT,
     unique_names: bool = False,
-    keeps_privilege: bool = False,
 ) -> tuple[_Run, _Destroyer]:
     """One run's frame, shared by the disposable lifecycle and the
     prepared base's: the deadline, the per-attempt name, the create state
@@ -1300,7 +1294,6 @@ def _frame(
         toolchain=toolchain, toolchain_root=toolchain_root,
         wakefulness=wakefulness_of(api),
         guest_lockdown=guest_lockdown_of(api),
-        keeps_privilege=keeps_privilege,
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     ledger.record(run.name)
@@ -1452,7 +1445,6 @@ def prepare_sprite(
         create_retries=create_retries, create_gate=create_gate, setup=setup,
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
-        keeps_privilege=True,
     )  # fmt: skip
     try:
         watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
@@ -2962,54 +2954,72 @@ LOCKDOWN_LOCKED = "locked"
 # of these, and anything else reads as the script not answering.
 LOCKDOWN_FAILURES = {
     "route-remains": "a route out of the guest remained after the default routes were removed",
-    "privilege-remains": "the guest user could still use sudo after its grant was removed",
+    "privilege-remains": "the guest user could still use sudo beyond removing default routes",
 }
 LOCKDOWN_NO_ANSWER = "the lockdown script did not report a result"
 LOCKDOWN_BUDGET_S = 60.0
-# The sudoers grant the Sprites 2 image gives its guest user. Removing it
-# is the lockdown's last privileged act; the check after it is what holds
-# the line, so an image that grants sudo some other way fails closed.
+# The sudoers grant the Sprites 2 image gives its guest user (all
+# commands, no password), and the narrow grant the lockdown puts in its
+# place: deleting a default route, by the `ip` binary's resolved path,
+# and nothing else. sudo-rs matches the command by path, so the script
+# always runs that exact path.
 SUDOERS_GRANT = "/etc/sudoers.d/sprite"
+SUDOERS_LOCKDOWN = "/etc/sudoers.d/atlas-lockdown"
 # The lockdown's own PATH, so the `ip` and `sudo` it runs are the image's.
 LOCKDOWN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 _LOCKDOWN_RE = re.compile(re.escape(LOCKDOWN_TAG) + r":([a-z-]+)")
 
 
-def guest_lockdown_script(drop_privilege: bool) -> str:
-    """The in-guest lockdown (D1217), one controller-built script. The
-    Sprites 2 network policy filters names only -- a raw IP connects
-    under deny-all (the 2026-12-10 probes) -- so the guest's default
-    routes are removed, which leaves only the link to its own gateway and
-    makes every outside address unreachable. The check that follows reads
-    the routing tables rather than trusting the deletes: any default or
-    gateway (`via`) route left in any table fails, and so does a table
-    that cannot be read. `drop_privilege` then
-    removes the guest user's sudo grant, so nothing the review runs can
-    put a route back, and checks that sudo is gone."""
+def guest_lockdown_script() -> str:
+    """The in-guest lockdown (D1217), one controller-built script, the
+    same on every runner. The Sprites 2 network policy filters names only
+    -- a raw IP connects under deny-all (the 2026-12-10 probes) -- so:
+
+    1. While the image's full sudo grant is still there (a fresh runner,
+       before anything of the PR exists on it), the grant is replaced by
+       one that allows deleting a default route and nothing else. A fork
+       inherits the narrow grant from its base's files, which is all its
+       own lockdown needs.
+    2. The default routes are deleted under that grant, which leaves only
+       the link to the guest's own gateway.
+    3. The routing tables are read back: any default or gateway (`via`)
+       route left, or a table that cannot be read, fails.
+    4. Any sudo beyond the narrow grant fails.
+
+    Nothing the review runs can then put a route back. Each failure
+    prints a fixed tag and exits non-zero."""
     remains = f"{{ echo {LOCKDOWN_TAG}:route-remains; exit 3; }}"
+    privileged = f"{{ echo {LOCKDOWN_TAG}:privilege-remains; exit 4; }}"
+    grant = (
+        "$(id -un) ALL=(root) NOPASSWD: $ip -4 route del default\\n"
+        "$(id -un) ALL=(root) NOPASSWD: $ip -6 route del default\\n"
+    )
     lines = [
         f"export PATH={LOCKDOWN_PATH}",
+        f'ip=$(command -v ip) && ip=$(readlink -f "$ip") || {remains}',
+        (
+            f"if [ -e {SUDOERS_GRANT} ]; then "
+            f'printf "{grant}" | sudo -n tee {SUDOERS_LOCKDOWN} >/dev/null && '
+            f"sudo -n chmod 0440 {SUDOERS_LOCKDOWN} && "
+            f"sudo -n rm -f {SUDOERS_GRANT} || {privileged}; fi"
+        ),
         (
             "for f in -4 -6; do n=0; "
-            "while [ $n -lt 8 ] && sudo -n ip $f route del default 2>/dev/null; "
+            'while [ $n -lt 8 ] && sudo -n "$ip" $f route del default 2>/dev/null; '
             "do n=$((n+1)); done; done"
         ),
         # Each table is read into a variable first, so a listing that
         # fails (no `ip`, a form the image does not take) fails closed
         # instead of reading as an empty table.
-        f"out4=$(ip -4 route show table all type unicast) || {remains}",
-        f"out6=$(ip -6 route show table all type unicast) || {remains}",
+        f'out4=$("$ip" -4 route show table all type unicast) || {remains}',
+        f'out6=$("$ip" -6 route show table all type unicast) || {remains}',
         (
             "if printf '%s\\n' \"$out4\" \"$out6\" | grep -q -E '^default| via '; "
             f"then {remains}; fi"
         ),
+        f"if sudo -n true 2>/dev/null; then {privileged}; fi",
+        f"echo {LOCKDOWN_TAG}:{LOCKDOWN_LOCKED}",
     ]
-    if drop_privilege:
-        lines += [
-            f"sudo -n rm -f {SUDOERS_GRANT} 2>/dev/null",
-            f"if sudo -n true 2>/dev/null; then echo {LOCKDOWN_TAG}:privilege-remains; exit 4; fi",
-        ]
-    lines.append(f"echo {LOCKDOWN_TAG}:{LOCKDOWN_LOCKED}")
     return "\n".join(lines)
 
 
@@ -3031,13 +3041,12 @@ def _guest_lockdown(run: _Run) -> None:
     behavioral egress proof, which then shows the result from the
     guest's side."""
     run.deadline.check("guest lockdown")
-    drop = not run.keeps_privilege
     code, text = _exec(
         run,
         _Exec(
             "egress",
             "guest lockdown",
-            guest_lockdown_script(drop_privilege=drop),
+            guest_lockdown_script(),
             budget_s=LOCKDOWN_BUDGET_S,
         ),
     )
@@ -3045,7 +3054,7 @@ def _guest_lockdown(run: _Run) -> None:
     locked = verdict == LOCKDOWN_LOCKED
     run.telemetry.record(
         "egress", "guest lockdown",
-        {"verdict": verdict, "privilege_dropped": drop and locked},
+        {"verdict": verdict},
         status=OK if locked else ERROR,
         error="" if locked else f"the guest lockdown did not hold: {verdict}",
     )  # fmt: skip

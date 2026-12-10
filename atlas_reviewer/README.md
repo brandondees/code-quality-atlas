@@ -1041,15 +1041,16 @@ exactly as this section describes.
 **On Sprites 2 the guest also locks itself down (D1217).** The beta's
 network policy filters names, not addresses: under deny-all a raw IP
 still connects. So every Sprites 2 runner, after the flip and its
-read-back, deletes the guest's default routes and checks that no route
-out is left. A runner that runs the review (a fork, or a per-lens
-runner) also removes the guest user's sudo grant and checks that sudo
-is gone, so nothing the review runs can put a route back. The prepared
-base keeps sudo, because it runs controller-built staging only and its
-forks need sudo to lock themselves down. A fork boots fresh, with its
-routes back, so it runs its own lockdown. The behavioral egress check
-then runs on every Sprites 2 runner. A lockdown that does not report
-`locked` fails the runner closed with a fixed reason.
+read-back, runs one lockdown script. It replaces the guest user's full
+sudo grant with one that can only delete a default route, deletes the
+default routes, checks that no route out is left, and checks that no
+other sudo remains. Nothing the review runs can then put a route back.
+The prepared base takes the same lockdown before it stages, because
+staging runs the PR's test collection. A fork boots fresh with its
+routes back, so it runs the lockdown again under the narrow grant it
+inherited from the base's files. The behavioral egress check then runs
+on every Sprites 2 runner. A lockdown that does not report `locked`
+fails the runner closed with a fixed reason.
 
 **Install where `-I` can see it.** The setup commands run under the
 runner's minimal environment with `HOME=/tmp`, and the Sprite's

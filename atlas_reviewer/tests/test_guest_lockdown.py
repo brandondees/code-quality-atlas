@@ -1,8 +1,8 @@
 """The in-guest lockdown (D1217): on a backend whose network policy
-filters names but not addresses (Sprites 2), every runner removes the
-guest's routes out after the deny-all flip, and every runner that runs
-the review also removes the guest user's sudo, before the behavioral
-egress proof and before anything of the review runs."""
+filters names but not addresses (Sprites 2), every runner, after the
+deny-all flip and before the behavioral egress proof and anything of the
+review, swaps the guest user's full sudo for a grant that can only delete
+a default route, deletes the default routes, and checks both."""
 
 from atlas_reviewer.domain import RunnerStatus
 from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
@@ -13,6 +13,7 @@ from atlas_reviewer.runner import (
     LOCKDOWN_NO_ANSWER,
     LOCKDOWN_TAG,
     SUDOERS_GRANT,
+    SUDOERS_LOCKDOWN,
     egress_verdict,
     guest_lockdown_of,
     guest_lockdown_script,
@@ -61,11 +62,10 @@ def _body(seen):
     return body
 
 
-def test_a_lockdown_backend_runner_locks_down_after_the_flip_and_drops_sudo():
+def test_a_lockdown_backend_runner_locks_down_after_the_flip():
     """A disposable runner on a lockdown backend runs the lockdown once,
     after the deny-all flip and its read-back and before the egress proof
-    and the review's first exec, and that lockdown removes the sudo grant:
-    this runner is the one the review's commands run on."""
+    and the review's first exec."""
     api = LockdownSprites(rules=(LOCKED, CLEAN_EGRESS))
     seen: list[str] = []
     report = run_session(
@@ -77,7 +77,7 @@ def test_a_lockdown_backend_runner_locks_down_after_the_flip_and_drops_sudo():
     scripts = _scripts(api)
     lockdowns = _lockdowns(api)
     assert len(lockdowns) == 1
-    assert SUDOERS_GRANT in lockdowns[0]
+    assert guest_lockdown_script() in lockdowns[0]
     order = [
         s
         for s in scripts
@@ -98,8 +98,8 @@ def test_a_lockdown_backend_runner_locks_down_after_the_flip_and_drops_sudo():
 
 def test_a_fork_on_a_lockdown_backend_locks_itself_down_again():
     """A fork boots fresh, so the base's routes come back in it: the fork
-    runs its own lockdown, with the sudo drop, after the inherited
-    policy's read-back and before its egress proof."""
+    runs its own lockdown after the inherited policy's read-back and
+    before its egress proof."""
     api = LockdownSprites(rules=(LOCKED, CLEAN_EGRESS))
     api.create(BASE)
     api.set_network_policy(BASE, DENY_ALL)
@@ -112,25 +112,33 @@ def test_a_fork_on_a_lockdown_backend_locks_itself_down_again():
     assert report.status is RunnerStatus.COMPLETED, report.note
     lockdowns = _lockdowns(api)
     assert len(lockdowns) == 1
-    assert SUDOERS_GRANT in lockdowns[0]
+    assert guest_lockdown_script() in lockdowns[0]
     scripts = _scripts(api)
     first_egress = next(i for i, s in enumerate(scripts) if "atlas-egress" in s)
     assert scripts.index(lockdowns[0]) < first_egress
 
 
-def test_the_prepared_base_locks_its_routes_but_keeps_sudo_for_its_forks():
-    """The base runs controller-built staging only, and its forks need
-    sudo to lock themselves down, so its lockdown removes the routes and
-    leaves the grant in place; the egress proof still runs on it."""
+def test_the_prepared_base_takes_the_same_lockdown_before_staging():
+    """The base runs the PR's test collection while it stages, so it gets
+    the same lockdown as any other runner, before its body runs (the
+    round-1 CodeRabbit finding). Its forks inherit the narrow grant, which
+    is all their own lockdown needs."""
     api = LockdownSprites(rules=(LOCKED, CLEAN_EGRESS))
+    staged: list[int] = []
+
+    def body(session):
+        staged.append(len(_lockdowns(api)))
+        return "staged"
+
     prepared = prepare_sprite(
-        api, MemoryLedger(), lambda session: "staged",
+        api, MemoryLedger(), body,
         name=BASE, deadline_s=60.0, clock=FakeClock(), unique_names=False,
     )  # fmt: skip
     assert prepared.status is RunnerStatus.COMPLETED, prepared.note
     lockdowns = _lockdowns(api)
     assert len(lockdowns) == 1
-    assert SUDOERS_GRANT not in lockdowns[0]
+    assert guest_lockdown_script() in lockdowns[0]
+    assert staged == [1]
     assert any("atlas-egress" in s for s in _scripts(api))
     prepared.dispose()
 
@@ -211,15 +219,13 @@ def test_the_lockdown_verdict_reads_only_the_last_tag_under_its_exit():
     )
 
 
-def test_the_lockdown_script_checks_rather_than_trusts_its_deletes():
-    keep = guest_lockdown_script(drop_privilege=False)
-    drop = guest_lockdown_script(drop_privilege=True)
-    for script in (keep, drop):
-        assert "route del default" in script
-        assert "route show table all type unicast" in script
-        assert script.rstrip().endswith(f"echo {LOCKDOWN_TAG}:locked")
-    assert SUDOERS_GRANT not in keep and "sudo -n true" not in keep
-    assert drop.index(f"rm -f {SUDOERS_GRANT}") < drop.index("sudo -n true")
+def test_the_lockdown_script_swaps_the_grant_before_it_deletes_routes():
+    script = guest_lockdown_script()
+    deletes = script.index("for f in -4 -6")
+    assert script.index(f"rm -f {SUDOERS_GRANT}") < deletes
+    assert deletes < script.index("route show table all")
+    assert script.index("route show table all") < script.index("sudo -n true")
+    assert script.rstrip().endswith(f"echo {LOCKDOWN_TAG}:locked")
 
 
 def test_an_unreachable_network_reads_as_no_outbound_connection():
@@ -234,8 +240,9 @@ def test_an_unreachable_network_reads_as_no_outbound_connection():
 
 
 # The script itself, run under /bin/sh against a fake `ip` and `sudo`:
-# the routing tables and the sudo grant are files in `tmp_path`, so each
-# branch of the shell is exercised, not only its text (round-1 review).
+# the routing tables and the two sudoers grants are files in `tmp_path`,
+# so each branch of the shell is exercised, not only its text (round-1
+# review).
 _FAKE_IP = """#!/bin/sh
 fam=$1; shift
 f="$STATE/routes${fam#-}"
@@ -249,18 +256,31 @@ case "$1 $2" in
     cat "$f";;
 esac
 """
+# The image's grant allows everything; the narrow grant allows only the
+# resolved `ip` deleting a default route, matched by path the way sudo-rs
+# matches it.
 _FAKE_SUDO = """#!/bin/sh
 [ "$1" = "-n" ] && shift
-[ -f "$STATE/grant" ] || { echo "sudo: not allowed" >&2; exit 1; }
+full=; [ -f "$STATE/grant" ] && [ -z "$SUDO_DENIED" ] && full=1
+if [ -z "$full" ]; then
+  if [ -f "$STATE/narrow" ] && [ "$1" = "$IP_PATH" ] && [ "$3 $4 $5" = "route del default" ]; then
+    exec "$@"
+  fi
+  echo "sudo: not allowed" >&2; exit 1
+fi
 case "$1" in
   true) exit 0;;
-  rm) [ -n "$GRANT_STICKS" ] || mv "$STATE/grant" "$STATE/grant.removed"; exit 0;;
-  ip) shift; exec ip "$@";;
+  tee) cat > "$2";;
+  chmod) exit 0;;
+  rm) [ -n "$GRANT_STICKS" ] || mv "$3" "$3.removed";;
+  *) exec "$@";;
 esac
 """
 
 
-def _run_script(tmp_path, *, drop, routes4, routes6="", ip=True, **env):
+def _run_script(
+    tmp_path, *, routes4, routes6="", grant=True, narrow=False, ip=True, **env
+):
     import os
     import shutil
     import subprocess
@@ -271,7 +291,7 @@ def _run_script(tmp_path, *, drop, routes4, routes6="", ip=True, **env):
     state = tmp_path / "state"
     bin_dir.mkdir()
     state.mkdir()
-    for tool in ("grep", "cat", "mv"):
+    for tool in ("grep", "cat", "mv", "readlink", "id"):
         found = shutil.which(tool)
         assert found
         (bin_dir / tool).symlink_to(found)
@@ -282,16 +302,27 @@ def _run_script(tmp_path, *, drop, routes4, routes6="", ip=True, **env):
     (bin_dir / "sudo").chmod(0o755)
     (state / "routes4").write_text(routes4)
     (state / "routes6").write_text(routes6)
-    (state / "grant").write_text("sprite ALL=(ALL) NOPASSWD:ALL\n")
-    script = guest_lockdown_script(drop_privilege=drop).replace(
-        f"export PATH={LOCKDOWN_PATH}", f"export PATH={bin_dir}"
+    if grant:
+        (state / "grant").write_text("sprite ALL=(ALL) NOPASSWD:ALL\n")
+    if narrow:
+        (state / "narrow").write_text("narrow\n")
+    script = (
+        guest_lockdown_script()
+        .replace(f"export PATH={LOCKDOWN_PATH}", f"export PATH={bin_dir}")
+        .replace(SUDOERS_GRANT, str(state / "grant"))
+        .replace(SUDOERS_LOCKDOWN, str(state / "narrow"))
     )
-    assert str(bin_dir) in script
+    assert "/etc/sudoers.d" not in script
     done = subprocess.run(
         ["/bin/sh", "-c", script],
         capture_output=True,
         text=True,
-        env={**os.environ, "STATE": str(state), **env},
+        env={
+            **os.environ,
+            "STATE": str(state),
+            "IP_PATH": str(bin_dir / "ip"),
+            **env,
+        },
         timeout=30,
         check=False,
     )
@@ -304,47 +335,62 @@ _LIVE_V4 = (
 )
 
 
-def test_the_script_removes_the_default_route_and_the_grant(tmp_path):
-    verdict, state = _run_script(tmp_path, drop=True, routes4=_LIVE_V4)
+def test_a_fresh_guest_swaps_its_grant_and_loses_its_routes(tmp_path):
+    verdict, state = _run_script(tmp_path, routes4=_LIVE_V4)
     assert verdict == "locked"
     assert "default" not in (state / "routes4").read_text()
     assert "scope link" in (state / "routes4").read_text()
     assert not (state / "grant").exists()
+    narrow = (state / "narrow").read_text()
+    ip = tmp_path / "bin" / "ip"
+    assert f"{ip} -4 route del default" in narrow
+    assert f"{ip} -6 route del default" in narrow
 
 
-def test_the_base_script_keeps_the_grant(tmp_path):
-    verdict, state = _run_script(tmp_path, drop=False, routes4=_LIVE_V4)
+def test_a_fork_locks_down_under_the_inherited_narrow_grant(tmp_path):
+    """A fork carries the base's files, so the full grant is already gone
+    and the narrow one is what deletes its fresh default route."""
+    verdict, state = _run_script(tmp_path, routes4=_LIVE_V4, grant=False, narrow=True)
     assert verdict == "locked"
-    assert (state / "grant").exists()
+    assert "default" not in (state / "routes4").read_text()
+
+
+def test_a_guest_with_no_grant_at_all_cannot_lock_down(tmp_path):
+    verdict, _ = _run_script(tmp_path, routes4=_LIVE_V4, grant=False)
+    assert verdict == LOCKDOWN_FAILURES["route-remains"]
 
 
 def test_an_unreadable_routing_table_fails_closed(tmp_path):
     """The round-1 finding: a listing that errors must not read as an
     empty table."""
-    verdict, _ = _run_script(tmp_path, drop=True, routes4=_LIVE_V4, IP_SHOW_FAILS="1")
+    verdict, _ = _run_script(tmp_path, routes4=_LIVE_V4, IP_SHOW_FAILS="1")
     assert verdict == LOCKDOWN_FAILURES["route-remains"]
 
 
 def test_a_guest_without_ip_fails_closed(tmp_path):
-    verdict, _ = _run_script(tmp_path, drop=True, routes4=_LIVE_V4, ip=False)
+    verdict, _ = _run_script(tmp_path, routes4=_LIVE_V4, ip=False)
     assert verdict == LOCKDOWN_FAILURES["route-remains"]
 
 
 def test_a_gateway_route_the_deletes_missed_fails_closed(tmp_path):
-    verdict, _ = _run_script(
-        tmp_path, drop=True, routes4="0.0.0.0/1 via 172.16.2.201 dev eth0\n"
-    )
+    verdict, _ = _run_script(tmp_path, routes4="0.0.0.0/1 via 172.16.2.201 dev eth0\n")
     assert verdict == LOCKDOWN_FAILURES["route-remains"]
 
 
 def test_a_default_route_that_will_not_delete_fails_closed(tmp_path):
     verdict, _ = _run_script(
-        tmp_path, drop=True, routes4=_LIVE_V4, routes6="default via fe80::1 dev eth0\n",
+        tmp_path, routes4=_LIVE_V4, routes6="default via fe80::1 dev eth0\n",
         IP_DEL_FAILS="1",
     )  # fmt: skip
     assert verdict == LOCKDOWN_FAILURES["route-remains"]
 
 
-def test_sudo_that_survives_the_grant_removal_fails_closed(tmp_path):
-    verdict, _ = _run_script(tmp_path, drop=True, routes4=_LIVE_V4, GRANT_STICKS="1")
+def test_a_full_grant_that_survives_its_removal_fails_closed(tmp_path):
+    verdict, _ = _run_script(tmp_path, routes4=_LIVE_V4, GRANT_STICKS="1")
     assert verdict == LOCKDOWN_FAILURES["privilege-remains"]
+
+
+def test_a_grant_swap_sudo_refuses_fails_closed(tmp_path):
+    verdict, state = _run_script(tmp_path, routes4=_LIVE_V4, SUDO_DENIED="1")
+    assert verdict == LOCKDOWN_FAILURES["privilege-remains"]
+    assert "default" in (state / "routes4").read_text()
