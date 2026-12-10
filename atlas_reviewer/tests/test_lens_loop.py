@@ -272,6 +272,28 @@ def test_a_failed_call_settles_at_the_cost_its_response_reported():
     assert spend.settled_usd == Decimal("0.05")
 
 
+def test_a_reservation_stop_splits_its_observed_figure_into_billed_and_reserved():
+    """D102: the stop's observed figure is committed spend plus the refused
+    call's worst case, and the text names the billed part beside the
+    reserved rest. One settled call bills $0.30; a second stays in flight
+    at $0.60; the refused third call would add $0.50 against a $1.00 cap.
+    Kills the old text (a bare `$1.40`, no billed figure) and a mutant that
+    reports the billed figure as committed spend or drops the reserved
+    remainder. Calls `Spend.reserve` only, so it claims that hop and not
+    the text's path to a draft."""
+    spend = Spend(replace(LIMITS, reservation_usd=Decimal("1.00")).resolve())
+    assert spend.reserve(Decimal("0.40")) is None
+    spend.settle(Decimal("0.40"), Decimal("0.30"))
+    assert spend.reserve(Decimal("0.60")) is None
+    refused = spend.reserve(Decimal("0.50"))
+    assert refused is not None
+    assert refused.limit == "reservation_usd"
+    assert refused.observed == (
+        "$1.40 (billed $0.30 + reserved $1.10 for in-flight calls, "
+        "held reservations and this call)"
+    )
+
+
 def test_every_exception_path_after_a_reservation_settles_it_as_spent():
     """Round-2 review of #717, m-6, as D92's fix round settles the rule:
     a call that will never report an actual settles at its reservation on

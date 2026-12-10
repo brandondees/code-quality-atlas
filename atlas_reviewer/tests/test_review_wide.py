@@ -415,7 +415,8 @@ def test_a_reservation_stop_names_the_derivation_the_ceiling_and_the_knobs(tmp_p
         "; the $10.00 per-review ceiling is above it)"
     )
     assert hit.observed == (
-        "$15.00; the $1.00 left covers 0 output tokens, under "
+        "$15.00 (billed $0 + reserved $15.00 for in-flight calls, held "
+        "reservations and this call); the $1.00 left covers 0 output tokens, under "
         "min_output_tokens 16000 (--min-output-tokens or ATLAS_MIN_OUTPUT_TOKENS)"
     )
     assert hit.setting == (
