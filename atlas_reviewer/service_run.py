@@ -1037,6 +1037,7 @@ _LENS_SUMMARY_TYPES: Mapping[str, type] = {
     "limit": str,
     "diff_prefix": str,
     "page_masks": str,
+    "setup_failed": int,
 }
 _LENS_SUMMARY_CHARS = 400
 LENS_SUMMARY_KEYS: tuple[str, ...] = tuple(_LENS_SUMMARY_TYPES)

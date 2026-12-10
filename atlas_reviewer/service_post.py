@@ -72,7 +72,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
     parse_location,
 )
-from atlas_reviewer.notes import quote_untrusted
+from atlas_reviewer.notes import quote_untrusted, setup_failed_banner_text
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
 from atlas_reviewer.redact import Redactor
@@ -507,6 +507,7 @@ def render_comment(
                 f"early: {scrub(report.review_error)}{not_run}. What ran before "
                 "the stop stands below."
             ),
+            *_setup_failed_head(report, scrub),
             *_trace_line(report, scrub),
         )
     elif report.review_error:
@@ -525,6 +526,7 @@ def render_comment(
         )
         if incomplete:
             head += (_INCOMPLETE,)
+        head += _setup_failed_head(report, scrub)
         head += _trace_line(report, scrub)
     config = post or DEFAULT_POST_CONFIG
     # The placements annotate the findings before the floor partitions
@@ -652,6 +654,27 @@ def render_comment(
     # line the plain cut would have split is dropped whole instead.
     cut = body.rfind("\n", 0, max(keep, 0)) + 1
     return body[: cut or max(keep, 0)] + ending
+
+
+def _setup_failed_head(
+    report: ReviewReport, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """The no-tool-evidence banner (D1203's follow-up slice), from the
+    status line's per-lens records: a lens with a run whose declared
+    setup failed is named once, against the lenses with a recorded
+    outcome -- the draft's own count. Empty when no run's setup failed, and on a draft from before
+    the record carried the flag."""
+    failed = sorted(
+        {str(r["lens"]) for r in report.lens_summaries if r.get("setup_failed") == 1}
+    )
+    if not failed:
+        return ()
+    # The draft's denominator is the lenses with a recorded outcome; a
+    # record carries `attestation` exactly when its outcome was recorded
+    # (`coordinator._lens_record`), so the two count the same lenses.
+    ran = len({r["lens"] for r in report.lens_summaries if "attestation" in r})
+    named = scrub(", ".join(failed))
+    return (setup_failed_banner_text(len(failed), ran, named),)
 
 
 def _trace_line(report: ReviewReport, scrub: Callable[[str], str]) -> tuple[str, ...]:

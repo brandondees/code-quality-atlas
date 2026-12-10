@@ -171,3 +171,18 @@ def quote_untrusted(
         json.dumps(cut, ensure_ascii=True).replace("`", "\\u0060"),
     )
     return f"`{literal}`"
+
+
+def setup_failed_banner_text(failed: int, ran: int, named: str = "") -> str:
+    """The no-tool-evidence banner (D1203's follow-up slice), shared by
+    the draft (`coordinator.render_draft`) and the post (`service_post`)
+    so the two cannot drift apart. Controller text: the counts are the
+    controller's and `named` holds manifest lens names only."""
+    which = f" ({named})" if named else ""
+    return (
+        f"> **NO TOOL EVIDENCE on {failed} of {ran} lens(es){which}.** The "
+        "repo's declared setup did not complete on their runners, so no "
+        "tests, mutation, sweep or grounding pre-pass ran for them; their "
+        "results come from reading the code alone. Fix the `REVIEW.md` "
+        "setup line to restore tool evidence."
+    )

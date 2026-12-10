@@ -972,9 +972,15 @@ note that never echoes the rejected text; a command that exits non-zero
 does not end the review (D1203): the failure is recorded in the trace, the
 run goes on to the verified deny-all flip, and `run_tests` (an approved
 proposed command included), `mutate`, the sweep and the grounding pre-pass
-are refused by name with the failure as the reason (`bash` is not gated), so a half-built environment never produces a test result. A command
-that times out, or outlives its budget, still fails the run, as does any
-failure of the phase's own machinery. A `review_setup_files:` line names
+are refused by name with the failure as the reason (`bash` is not gated),
+so a half-built environment never produces a test result. Every attempt on
+such a runner is flagged (`setup_failed` on its outcome and its
+`lens_summary` record), the status line counts the flagged lenses
+(`setup_failed_lenses`), and both the draft and the post open with a
+**NO TOOL EVIDENCE** banner naming them, so a review without tool evidence
+never reads as one with it. A command that times out, or outlives its
+budget, still fails the run, as does any failure of the phase's own
+machinery. A `review_setup_files:` line names
 the **default-branch files the setup commands read** — repo-root-relative
 paths, each fetched from the same default branch and uploaded into the
 runner's setup directory under its own name before the first command, so
@@ -3636,8 +3642,11 @@ D41 records the 2026-11-12 probe that did.
     with a recorded attempt, `attestation`, `turns`, `tool_calls`,
     `findings`, `dropped`, `unread_files`, `causes` and `nudges` (each a
     comma-joined list of controller labels), `limit` (the limit that
-    stopped it, or empty), `diff_prefix` and `page_masks`. It carries
-    counts and controller text only: no detail, reason or path. A delta review adds four counts -- `carried`
+    stopped it, or empty), `diff_prefix`, `page_masks` and
+    `setup_failed` (1 when the runner's declared setup failed, D1203).
+    `setup_failed_lenses` counts the lenses with such a run, each once.
+    The records carry counts and controller text only: no detail, reason or
+    path. A delta review adds four counts -- `carried`
     (re-anchored, verified carried findings), `carried_unverified`
     (carried without a verified quote, raw unparsed lines included, so
     an all-clear on `carried` cannot hide them), `resolved`, and

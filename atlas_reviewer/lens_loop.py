@@ -2001,6 +2001,9 @@ class _PageSlot:
 @dataclass
 class _Progress:
     changed: frozenset[str] = frozenset()
+    # The runner's declared setup failed and the run went on without it
+    # (D1203): every outcome this attempt hands back says so.
+    setup_failed: bool = False
     causes: set[Cause] = field(default_factory=set)
     tools: list[ToolUse] = field(default_factory=list)
     turns: int = 0
@@ -3181,6 +3184,7 @@ def run_attempt(
         prefixed=prefix is not None,
         prefix_note=prefix_note,
         read_source=prefix is not None,
+        setup_failed=bridge.setup_failed,
     )
     retry_request: TurnRequest | None = None
     retried_request: TurnRequest | None = None
@@ -3547,10 +3551,13 @@ def _with_session_stop(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
 
 def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
     """What the attempt hands back: the outcome with the repeated-refusal
-    stop attached (`_with_session_stop`) and, when read diff pages were
+    stop attached (`_with_session_stop`), marked when the runner's declared
+    setup failed (D1203), and, when read diff pages were
     masked, the controller's record of it (D1085), so the ledger and the
     draft say how much of the conversation was replaced."""
     done = _with_session_stop(done, p)
+    if p.setup_failed:
+        done = replace(done, setup_failed=True)
     record = "; ".join(
         part
         for part in (
