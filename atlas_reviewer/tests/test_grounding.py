@@ -2615,6 +2615,45 @@ def test_shell_control_flow_around_a_check_marks_it():
     ]
 
 
+def test_a_nested_opener_after_then_do_or_else_keeps_the_depth():
+    """Round-1 review of the #1092 follow-up: an opener that follows
+    `then`, `do` or `else` on the same line (`if a; then if b; then`,
+    `else if c`, `do while d`) used to be missed, so the inner `fi` or
+    `done` cancelled the outer opener and a check still inside the outer
+    block read as unmarked. A mutant that drops the prefix stripping
+    leaves `tests_after_*` unmarked."""
+    shapes = _shapes(
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  j:\n"
+        b"    steps:\n"
+        b"      - run: |\n"
+        b"          if a; then if b; then\n"
+        b"            true\n"
+        b"          fi\n"
+        b"          python3 -m pytest tests_after_then/ -q\n"
+        b"          fi\n"
+        b"          if a; then\n"
+        b"            true\n"
+        b"          else if c; then\n"
+        b"            true\n"
+        b"          fi\n"
+        b"          python3 -m pytest tests_after_else/ -q\n"
+        b"          fi\n"
+        b"          for x in 1\n"
+        b"          do while d; do\n"
+        b"            true\n"
+        b"          done\n"
+        b"          python3 -m pytest tests_after_do/ -q\n"
+        b"          done\n"
+        b"          python3 -m pytest tests_plain/ -q\n"
+    )
+    for name in ("tests_after_then/", "tests_after_else/", "tests_after_do/"):
+        assert [c for c in shapes if name in c], name
+        assert all(s for c, s in shapes.items() if name in c), name
+    assert shapes["python3 -m pytest tests_plain/ -q"] is False
+
+
 def test_a_pipe_earlier_in_a_chain_does_not_mark_a_later_check():
     """`a | b; pytest`: the pipe ends before the check starts, so the
     check is not a pipeline's element. A pipe after the check, or joining

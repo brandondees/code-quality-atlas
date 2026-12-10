@@ -768,13 +768,24 @@ def _segment_head(segment: str) -> str:
     return words[0] if words else ""
 
 
+_CONTROL_PREFIXES = ("then", "do", "else", "time", "!")
+"""Words that may lead a segment before its real head: `then if b`,
+`else if c`, `do while d`, `time if e` (round-1 review of #1092 follow-up:
+an opener after one of them was missed, so a later `fi` cancelled the
+outer opener and a check still inside the outer block went unmarked)."""
+
+
 def _control_depth_delta(line: str) -> int:
     """The change in control-flow depth a run line makes: one per
-    `;`/`&&`/`||`/`|`-separated segment leading with an opener, minus one
-    per segment leading with a closer."""
+    `;`/`&&`/`||`/`|`-separated segment leading with an opener (after any
+    `then`/`do`/`else`/`time`/`!` prefix), minus one per segment leading
+    with a closer."""
     delta = 0
     for segment in _CHAIN_SPLIT.split(line)[0::2]:
-        head = _segment_head(segment)
+        words = segment.split()
+        while words and words[0] in _CONTROL_PREFIXES:
+            words = words[1:]
+        head = words[0] if words else ""
         if head in _CONTROL_OPENERS:
             delta += 1
         elif head in _CONTROL_CLOSERS:
