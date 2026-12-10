@@ -3308,6 +3308,26 @@ def test_a_kept_citation_covers_its_thread(tmp_path, kept_at, stale):
     assert bool(reported) is stale
 
 
+def test_a_merged_findings_inline_comment_names_its_kept_citations(tmp_path):
+    """One thread per defect (issue #822): a merged finding posts one
+    inline comment at its own lines, and that comment names the kept
+    citations (D1210) a merged-away member cited, so the author sees
+    every line the defect touches without a second thread. Mutant: the
+    kept citations left off the comment body, which posts the thread
+    with no pointer to calc.py:9."""
+    merged = PLACED + '. Also cited at: `"calc.py:9"`. Also reported: `"L2-F1: same"`'
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(merged))
+    payload = _posted_body(github)
+    assert [c["body"] for c in payload["comments"]] == [
+        (
+            "**L1-F1** (minor): the sum rounds before it accumulates "
+            "Fix: sum first, round last Also cited at: `calc.py:9`"
+        )
+    ]
+
+
 def test_a_raising_sink_costs_the_report_not_the_post(tmp_path):
     """The report is best-effort at both destinations: a sink that
     raises after GitHub accepted the review costs the log line, and the

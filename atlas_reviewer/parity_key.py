@@ -137,6 +137,11 @@ class FindingGrades:
     grades: tuple[str, ...]
     extras: int
     extra_majors: int
+    duplicates: int = 0
+    """Unused candidates that would have found or partly found a key
+    finding another candidate already took: one defect posted more than
+    once (issue #822). Counted among ``extras`` too; recorded, never a
+    failure, like every extra."""
 
 
 def load_key(path: Path) -> tuple[KeyFinding, ...]:
@@ -388,7 +393,8 @@ def grade_findings(
     are both found when each can take a different candidate. A find is a
     verified citation that sits inside the defect span. A citation of the
     whole function overlaps and is partial. ``extra_majors`` counts unused
-    majors only, in any capitalization.
+    majors only, in any capitalization. ``duplicates`` counts unused
+    candidates that cite a key finding another candidate already took.
     """
     used: set[int] = set()
     grades = [LOST for _finding in findings]
@@ -398,7 +404,12 @@ def grade_findings(
         candidates[index] for index in range(len(candidates)) if index not in used
     ]
     majors = sum(_rank(item) == _RANK["major"] for item in unused)
-    return FindingGrades(tuple(grades), len(unused), majors)
+    taken = [finding for finding, grade in zip(findings, grades) if grade != LOST]
+    duplicates = sum(
+        any(_is_found(f, item) or _is_partial(f, item) for f in taken)
+        for item in unused
+    )
+    return FindingGrades(tuple(grades), len(unused), majors, duplicates)
 
 
 def _assign(
@@ -743,6 +754,7 @@ def _run_row(
         },
         "extras": graded.extras,
         "extra_majors": graded.extra_majors,
+        "duplicates": graded.duplicates,
         "false_positive_majors": run.false_positive_majors,
         "lenses_clean": run.lenses_clean,
         "lenses_planned": run.lenses_planned,

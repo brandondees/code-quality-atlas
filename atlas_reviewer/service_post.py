@@ -251,13 +251,20 @@ def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
     """An inline comment's text: the minted id and severity, the finding
     and its fix -- the same inert spans the summary bullet carries, so
     the line's comment says exactly what the list's bullet says, minus
-    the evidence, which is the code the comment sits on."""
+    the evidence, which is the code the comment sits on. A merged
+    finding's kept citations (D1210) are named after the fix, so the one
+    thread for the defect points at every line a lens cited for it,
+    rather than opening a thread on each (issue #822)."""
     severity = f" ({parsed.severity.value})" if parsed.severity is not None else ""
     text = f"**{parsed.id}**{severity}: "
     text += quote_untrusted(parsed.finding, INLINE_FINDING_CHARS, scrub=scrub)
     if parsed.fix:
         text += (
             f" Fix: {quote_untrusted(parsed.fix, INLINE_FINDING_CHARS, scrub=scrub)}"
+        )
+    if parsed.also_cited_at:
+        text += " Also cited at: " + quote_untrusted(
+            parsed.also_cited_at, INLINE_FINDING_CHARS, scrub=scrub
         )
     return render_quoted(text)
 
