@@ -2114,7 +2114,7 @@ class Worker:
             for entry in run.events_trail:
                 self._telemetry.record(
                     "service",
-                    "review event",
+                    REVIEW_EVENT_STEP,
                     {**fields, **{f"child_{k}": v for k, v in entry.items()}},
                 )
         except Exception:  # noqa: BLE001, S110 -- the log itself failed; the decision stands
@@ -3345,9 +3345,27 @@ class _LoggingSink:
             line += f" reason={reason}"
         if event.step == LENS_SUMMARY_STEP:
             line += _lens_summary_text(event.fields)
+        if event.step == REVIEW_EVENT_STEP:
+            line += _child_event_text(event.fields)
         if event.error:
             line += f" error={event.error}"
         self._log(line)
+
+
+REVIEW_EVENT_STEP = "review event"
+_CHILD_PREFIX = "child_"
+
+
+def _child_event_text(fields: Mapping[str, object]) -> str:
+    """A relayed child event's own fields (`child_*`) as ` key=value`
+    pairs for the operator log line, so the platform's log shows what
+    the review child did and not only that an event was relayed. The
+    values are already scrubbed and bounded when they reach here."""
+    return "".join(
+        f" {key}={_log_value(value)}"
+        for key, value in fields.items()
+        if key.startswith(_CHILD_PREFIX) and value != ""
+    )
 
 
 def _lens_summary_text(fields: Mapping[str, object]) -> str:
