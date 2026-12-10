@@ -72,6 +72,7 @@ from atlas_reviewer.ports import (
     BoundaryError,
     GitHubReader,
     Json,
+    KnownAbsentError,
     Listing,
     ResponseTooLargeError,
 )
@@ -105,6 +106,10 @@ class Collected:
     items: list[EvidenceItem] = field(default_factory=list)
     failures: list[Missing] = field(default_factory=list)
     omissions: list[Omission] = field(default_factory=list)
+    # Logs the offline fixture names as expired for good: named in the CI
+    # evidence block, never a failure or omission, so they do not hold
+    # coverage (issue #1013). Only a fixture read fills it.
+    accepted_gaps: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     links: list[Link] = field(default_factory=list)
     commits: list[PrCommit] = field(default_factory=list)
@@ -492,6 +497,12 @@ def _gather_job_log(ctx: _Ctx, job: Job) -> None:
             f"{limit}-byte download cap",
             "log too large",
             key,
+        )
+        return
+    except KnownAbsentError:
+        ctx.out.accepted_gaps.append(
+            f"log of job:{job.job_id}: expired from GitHub, not restorable "
+            "(named by the fixture's known-absent-logs.json)"
         )
         return
     except BoundaryError as exc:

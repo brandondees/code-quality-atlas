@@ -1865,3 +1865,53 @@ def test_the_prior_rounds_lose_the_room_the_guidelines_block_takes(
     # And the real `prior` is what the full sum leaves -- below the cap.
     assert seen["prior_chars"] == max(1, fit - used)
     assert seen["prior_chars"] < PRIOR_ROUND_CHARS
+
+
+def _fixtures_without_log_7001(tmp_path, manifest):
+    """A copy of the sample fixture whose `job-log-7001.txt` is gone, with
+    `known-absent-logs.json` holding `manifest` when it is not None."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "job-log-7001.txt").unlink()
+    if manifest is not None:
+        (fixtures / "known-absent-logs.json").write_text(json.dumps(manifest))
+    return fixtures
+
+
+def _run_absent_log(tmp_path, manifest):
+    fixtures = _fixtures_without_log_7001(tmp_path, manifest)
+    return _run(
+        tmp_path,
+        "--depth", "review",
+        "--fixtures", str(fixtures),
+        "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+    )  # fmt: skip
+
+
+def test_a_known_absent_job_log_is_named_and_does_not_hold_coverage(tmp_path):
+    """Issue #1013: a log the fixture lists as expired is an accepted gap.
+    The review stays complete, and the CI block the lenses read names the
+    gap by job. The mutant that drops the manifest check in
+    `FixtureGitHub.get_job_logs` makes it a fetch failure and fails the
+    exit code; the mutant that drops the block's gap section fails the
+    naming assertion."""
+    code, draft, err = _run_absent_log(tmp_path, [7001])
+    assert code == cli.EXIT_OK, err
+    assert '"coverage_complete": true' in draft
+    assert not _context_omission_lines(draft)
+    fenced = _ci_fence(Recording.first_turns[0])
+    assert fenced is not None
+    assert "## Accepted fixture gaps" in fenced.group(1)
+    assert "log of job:7001" in fenced.group(1)
+
+
+@pytest.mark.parametrize("manifest", [None, [7002]], ids=["no-manifest", "other-id"])
+def test_an_unlisted_absent_job_log_still_holds_coverage(tmp_path, manifest):
+    """The same missing log, not named in the manifest (no manifest, or a
+    manifest naming another job), is still a fetch failure: a typo or a
+    deleted file is not hidden. The mutant that treats every absent log
+    as an accepted gap fails here."""
+    code, draft, err = _run_absent_log(tmp_path, manifest)
+    assert code == cli.EXIT_INCOMPLETE, err
+    assert '"coverage_complete": false' in draft
+    assert "fetch failed" in "\n".join(_context_omission_lines(draft))

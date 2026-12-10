@@ -245,6 +245,12 @@ class NotFoundError(BoundaryError):
     """The external resource does not exist (HTTP 404)."""
 
 
+class KnownAbsentError(NotFoundError):
+    """A resource the offline fixture names as expired and unrestorable
+    (its `known-absent-logs.json`). Only `FixtureGitHub` raises it; the
+    live client never does, so a live 404 stays a `NotFoundError`."""
+
+
 class RefusedError(BoundaryError):
     """The server answered with a 4xx other than 404: it refused the
     request and did not act on it."""

@@ -1374,7 +1374,13 @@ setup spec is today's, not the anchor-time one); the anchor-time copies
 ride in the trees, where the merge-base config read takes them. A repo
 whose default branch carries no REVIEW.md or AGENTS.md is a legitimate
 snapshot state: the 404s read as absent, the fixture builds without the
-files, and the manifest records which were absent. Each
+files, and the manifest records which were absent. A job log the host
+has expired for good (so the snapshot cannot hold it) is named in the
+fixture's `known-absent-logs.json`, an array of job ids: the offline
+loader then reports that log as an accepted gap, listed by job in the
+CI evidence block and not an omission, so it does not hold coverage.
+A log absent from the directory and not named there stays a fetch
+failure. Each
 fixture's `FIXTURE.md` documents its own provenance — #661's
 reconstructed round-5 body and rebased-away lineage, #640's current-body
 caveat — and the command line that rebuilds it.
