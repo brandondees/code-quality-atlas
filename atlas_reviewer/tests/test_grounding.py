@@ -102,6 +102,22 @@ def test_the_plan_runs_at_most_its_command_cap_and_names_the_rest():
     assert not any("lint (no configured command)" in line for line in lines)
 
 
+def test_a_failed_pass_is_not_reported_as_an_unconfigured_family():
+    """A pass that ended on an error stores an empty plan; the coverage
+    line must say the pass failed, not "no configured command" (a mutant
+    that drops the failure branch turns every family back into the
+    unconfigured wording), and must not list every changed type as
+    having no configured tool."""
+    outcome = GroundingOutcome(GroundingPlan((), ()), (), failure="503 from sprites")
+    lines = grounding_coverage_lines(outcome, {"a.py"})
+    assert lines == (
+        "The pre-pass itself failed: 503 from sprites",
+        "No deterministic coverage: "
+        + "; ".join(f"{family} (not run: the pass failed)" for family in FAMILIES)
+        + ".",
+    )
+
+
 def test_the_plan_joins_continuations_and_classifies_by_segment():
     """A run step is a shell script, not a list of lines: a backslash or
     operator continuation joins, and each `&&`/`||`/`;` segment of the
