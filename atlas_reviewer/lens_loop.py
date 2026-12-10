@@ -1530,6 +1530,11 @@ class Spend:
     to the reported actual -- which can sit above the reservation and
     pass the ceiling (D82's Cost paragraph) -- and the note is what makes
     that visible."""
+    first_worst: Decimal | None = None
+    """The worst case the review's first lens call reserved (issue #959),
+    None until a lens call is reserved. The draft's fence line prices the
+    dollar fence at it, because the per-call worst case exists only once
+    the model adapter has built a request."""
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
@@ -1749,6 +1754,14 @@ class Spend:
             self.settled_usd += worst_usd
             self.held_usd += worst_usd
             self._settled.notify_all()
+
+    def note_first_worst(self, worst_usd: Decimal) -> None:
+        """Record a lens call's worst case as the review's first, unless
+        one is already recorded (issue #959). Concurrent first turns race
+        here; the lock keeps the first one."""
+        with self._lock:
+            if self.first_worst is None:
+                self.first_worst = worst_usd
 
     def snapshot(self) -> tuple[Decimal, Decimal, Decimal]:
         """Committed, settled, and held, read under one lock.
@@ -2415,6 +2428,7 @@ def _place_call(
         return p.cut(*reserved)
     worst = reserved.worst
     p.last_worst = worst
+    spend.note_first_worst(worst)
     send = reserved.request
     _flush_pending_repair(p)
     call_started = clock.monotonic()
@@ -4038,6 +4052,39 @@ def _finalize_reserve(
     if settled + 2 * worst > spend.limits.reservation_usd:
         return _reservation_hit(spend, worst)
     return None
+
+
+def dollar_fence_note(spend: Spend) -> str:
+    """The draft's dollar-fence line (issue #959): the first lens call's
+    worst case, and the settled spend at which the reservation's fence
+    (`_finalize_reserve`) tells a lens to finalize at that worst case --
+    the reservation less two worst cases. Empty when no lens call was
+    reserved. Controller text: figures only, no PR data.
+
+    A later call carries more input, so its worst case, and with it the
+    point, can be higher; the line says so rather than promising a stop
+    point it cannot hold to."""
+    worst = spend.first_worst
+    if worst is None:
+        return ""
+    reservation = spend.limits.reservation_usd
+    point = reservation - 2 * worst
+    head = (
+        f"Dollar fence: the first lens call's worst case was ${worst:.4f}, "
+        f"against a ${reservation:.2f} reservation."
+    )
+    if point <= 0:
+        return (
+            f"{head} Two worst cases do not fit in it, so a lens is told "
+            "to finalize after its first tool turn; raise the reservation "
+            "or lower the output cap."
+        )
+    return (
+        f"{head} At that worst case, a lens is told to finalize once the "
+        f"review's settled spend passes ${point:.2f} (the reservation less "
+        "two worst cases); later calls carry more input, so the point can "
+        "come earlier."
+    )
 
 
 def _limit_finalize_nudge(reserve: LimitHit) -> str:

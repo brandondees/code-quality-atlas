@@ -206,6 +206,7 @@ from atlas_reviewer.lens_loop import (
     _refusal_cause,
     _reserve_call,
     _Reserved,
+    dollar_fence_note,
     finding_contract,
     retry_reasons,
     run_attempt,
@@ -454,6 +455,11 @@ class AgenticReview:
     the settings deprioritized and says the ordering never dropped a
     file. Empty when nothing ranked, so an unconfigured review's draft
     reads exactly as it did."""
+    fence_note: str = ""
+    """Controller text pricing the dollar fence (issue #959): the first
+    lens call's worst case and the settled spend at which the fence tells
+    a lens to finalize. Empty when no lens call was reserved, so a dry
+    run's draft reads as it did."""
     settle_overruns: tuple[str, ...] = ()
     """Per-settle notes for calls whose reported cost came in above the
     worst case reserved for them (D82's tripwire, round-1 review of
@@ -730,6 +736,7 @@ def synthesize(
         rerank_note=rerank_note,
         grounding=grounding,
         settle_overruns=tuple(spend.overruns) if spend is not None else (),
+        fence_note="" if spend is None else dollar_fence_note(spend),
         endpoint_class=endpoint_class,
         billed_usd="0" if spend is None else str(spend.billed_usd()),
         held_usd="0" if spend is None else str(spend.held_usd),
@@ -5532,6 +5539,10 @@ def render_draft(
             f" {len(review.settle_overruns)} settle(s) reported a cost above "
             "their reservation (D82's tripwire): " + "; ".join(review.settle_overruns)
         )
+    if review.fence_note:
+        # Controller text pricing the dollar fence (issue #959): figures
+        # only, so a run's reader can tell a fence stop from a model miss.
+        lines.append(review.fence_note)
     if review.ceiling_note:
         # Controller text about the ceiling (D68): no PR data in it, so it
         # needs no quoting.
