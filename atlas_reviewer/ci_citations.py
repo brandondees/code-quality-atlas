@@ -31,15 +31,16 @@ What counts as cited, and what is never listed:
   directly after `gh run view` ("gh run view 43429340358 --log-failed";
   a flag between "view" and the id, as in "gh run view --job 12345678",
   stops the citation, since the figure then belongs to the flag) -- or by
-  a `/actions/runs/<id>` URL. A run id is a long figure (an Actions run id carries at least eight
-  digits today), so a shorter number after the run words is a count, not a
-  citation -- "runs 4 shards" and "run 3 times" are prose -- and the
+  a `/actions/runs/<id>` URL. A run id is a long figure (an Actions run
+  id carries at least eight digits today), so a shorter number after the
+  run words is a count, not a citation -- "runs 4 shards" and "run 3 times" are prose -- and the
   digits end at a non-alphanumeric character, so a SHA's digits are never
   half a run id. The gap between the words and the digits stays on their
   own line; a paragraph ending in "run" and a decimal number opening the
   next is prose, not a citation. The citations follow the text's own order
-  within each shape -- the run-word citations, then the
-  `/actions/runs/<id>` URLs, then the SHAs -- body before commit subjects.
+  within each shape -- the run-word citations (the lists and the
+  `gh run view` form sit with them), then the `/actions/runs/<id>` URLs,
+  then the SHAs -- body before commit subjects.
   A run id the evidence holds lists
   nothing.
 - A commit SHA is cited by 7 to 40 hex characters in either case, matched

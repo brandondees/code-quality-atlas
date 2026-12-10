@@ -411,8 +411,13 @@ DEFAULT_PROBE_CEILING_USD = Decimal("10.00")
 # token log is committed, and the issue's report is the only evidence
 # (planned reservations of $0.62-$4.01 a PR against cents spent). The cap
 # is twice that figure, never below the floor, which stays well above one
-# short verdict so a reply with some reasoning is not cut off. The verify
-# step's one merge call scales it by the row count. The probe
+# short verdict so a reply with some reasoning is not cut off. For the
+# judge's one call the floor, not the headroom, sets the cap (300 x 2 is
+# below it); the headroom bites only where the verify step's merge call
+# scales the estimate by the row count (four rows or more). The judge cap
+# is below the vendor's 3000-token target on purpose: the reply is a
+# short list of matched numbers, and the vendor figure is recorded, not
+# sent (see #1147). The probe
 # prints the per-call spend it observed so the estimate can be corrected.
 PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS = 300
 PROBE_JUDGE_HEADROOM = 2
@@ -4010,9 +4015,10 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(f"--run-file {run_file}: {exc}") from exc
     # The probe steps' own budgets are sized here, after the review but
     # before either step's first call: the judge's workload is the
-    # review's output, so the plan is computable only now, and the
-    # ceiling's plan refusal must fire before the first judge or verify
-    # call spends. The verify step's cap is set later, at what the
+    # review's output, so the plan from the real prompts is computable
+    # only now; it is the second ceiling check, after the pre-review
+    # estimate, and its refusal must fire before the first judge or
+    # verify call spends. The verify step's cap is set later, at what the
     # ceiling has left after the judge's calls settle.
     verify_plan: tuple[CallLimits, Decimal, str | None] | None = None
     if judge_provider is not None or verify_provider is not None:

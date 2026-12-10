@@ -1912,7 +1912,19 @@ def _ceiling_probe_world(tmp_path):
     judge_id = "fixture/judge-model"
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
-    zdr = {"data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"]}
+    # The judge pins temperature and top_p (#1147), so its endpoints list them.
+    judge_params = zdr_payload(
+        model=judge_id,
+        parameters=[
+            "reasoning",
+            "include_reasoning",
+            "max_tokens",
+            "tools",
+            "temperature",
+            "top_p",
+        ],
+    )["data"]
+    zdr = {"data": judge_params + zdr_payload()["data"]}
     fake = OpenRouterFake(
         *[reply(completion(model=judge_id)) for _ in range(5)],
         reply(completion()),

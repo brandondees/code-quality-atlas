@@ -331,7 +331,7 @@ flyp machine run "$IMAGE" \
   --env ATLAS_EVENT_JSON="$EVENT" \
   --env ATLAS_HOLD_SECONDS=3600 \
   --env ATLAS_REQUIRE_ZDR=true \
-  --env ATLAS_MAX_OUTPUT_TOKENS=128000 \
+  --env ATLAS_MAX_OUTPUT_TOKENS=16000 \
   -- review --event /home/atlas/event.json \
        --out /home/atlas/out/draft.md \
        --events /home/atlas/out/events.jsonl \
@@ -340,11 +340,11 @@ flyp machine run "$IMAGE" \
 
 `ATLAS_REQUIRE_ZDR=true` is the default; set it to `false` on that
 Machine to drop the ZDR requirement. Safety Retention stays opt-in
-either way. `ATLAS_MAX_OUTPUT_TOKENS=128000` is the completion limit
-both `anthropic/claude-haiku-5.5` (the default) and
-`anthropic/claude-sonnet-5.5` report on their 1,000,000-token context.
-Unset, the cap there is 16,000, so this line raises it above the unset
-default.
+either way. `ATLAS_MAX_OUTPUT_TOKENS=16000` is the unset default cap on
+the 1,000,000-token context that both `anthropic/claude-haiku-5.5` (the
+default) and `anthropic/claude-sonnet-5.5` report; their completion
+limit is 128,000. Setting 128000 raises the per-call worst case to about
+$2.2, so a $5 reservation halts lenses after about two turns each.
 Set another positive integer to override the per-call output cap.
 Omit either variable to keep its default.
 

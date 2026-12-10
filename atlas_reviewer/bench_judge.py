@@ -187,7 +187,7 @@ class OpenRouterJudge:
     call through the review's provider port, at the judge model the
     operator names. The adapter builds the vendor prompt and reads the
     matched numbers out of the reply; the provider owns the key, the
-    route and the spend, and no test constructs this judge. The vendor's
+    route and the spend. The vendor's
     own judge call pins its sampling (temperature 0, top_p 0.95, 3000
     output tokens, thinking disabled) -- recorded in the vendor section
     as the benchmark's call shape. This transport sends temperature and
