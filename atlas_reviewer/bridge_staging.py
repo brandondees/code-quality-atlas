@@ -55,6 +55,7 @@ from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 BRIDGE_ROOT = "/work/bridge"
 GIT_PATHS = ("/usr/bin/git", "/bin/git")
 GIT_TAG = "atlas-git"
+ROOT_TAG = "atlas-root-unwritable"
 STAGED_TAG = "atlas-staged"
 MUTANT_REF = "refs/tags/atlas-mutant"
 MUTANT_TAG = "atlas-mutant"
@@ -326,12 +327,21 @@ def git_resolve_script(
         "fi; done"
     )
     return (
-        f"mkdir -p {quote(root)}/trees && {ancestor_search_steps(root)}; "
+        # The root must be creatable and writable by the user that will
+        # stage into it: a `mkdir` that failed here used to leave the
+        # exec's exit untouched (the script ends on the git probe), the
+        # upload endpoint then created the directory under another
+        # owner, and staging died later on `git init` with a bare
+        # "Permission denied" (live review, 2026-12-10).
+        f"r=ok; if mkdir -p {quote(root)}/trees "
+        f"&& [ -w {quote(root)} ] && [ -w {quote(root)}/trees ]; then "
+        f"{ancestor_search_steps(root)}; else r=bad; "
+        f'echo "{ROOT_TAG}:$(id -u):$(ls -ld {quote(root)} 2>&1)"; fi; '
         f"g=''; for p in {candidates}; do "
         'if [ -z "$g" ] && [ -f "$p" ] && [ -x "$p" ]; then g=$p; fi; done; '
         f'if [ -n "$g" ]; then echo "{GIT_TAG}:$g"; "$g" --version; '
         f"else echo {GIT_TAG}:none; fi; "
-        f'{pytest_loop}; test -n "$g"'
+        f'{pytest_loop}; test -n "$g" && [ "$r" = ok ]'
     )
 
 
@@ -835,6 +845,12 @@ def choose_git(code: int | None, text: str) -> tuple[str, str]:
     marker: the same exec carries the pytest probe's labelled output, the
     live run's telemetry showed it glued past git's own newline, and the
     version is the one field that must not quote the probe's lines."""
+    if f"{ROOT_TAG}:" in text:
+        _, _, detail = text.rpartition(f"{ROOT_TAG}:")
+        raise BoundaryError(
+            "the bridge root is not writable by the staging user (uid:listing): "
+            f"{guest_text(detail.partition(chr(10))[0], GUEST_TAIL_CHARS)}"
+        )
     _, found, after = text.rpartition(f"{GIT_TAG}:")
     path, _, version = after.partition("\n")
     version = version.split("atlas-")[0].rstrip()

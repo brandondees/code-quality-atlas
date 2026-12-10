@@ -2379,6 +2379,38 @@ def test_the_resolve_exec_widens_the_ancestor_chain_it_creates_the_root_under(
         assert os.stat(directory).st_mode & stat.S_IXOTH, directory
 
 
+def test_a_root_the_exec_cannot_create_fails_the_resolve_exec_by_name(tmp_path):
+    """A `mkdir` that fails used to leave the resolve exec's exit at the
+    git probe's, so staging died later on `git init` with a bare
+    "Permission denied" (live review, 2026-12-10). With a `mkdir` first
+    on PATH that refuses, the script now exits nonzero, prints the
+    root-unwritable tag with the exec's uid and the root's listing, and
+    `choose_git` raises a `BoundaryError` that names the root instead of
+    blaming git."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG, choose_git
+
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    mkdir = shims / "mkdir"
+    mkdir.write_text(
+        "#!/bin/sh\necho 'mkdir: Permission denied' >&2\nexit 1\n", encoding="utf-8"
+    )
+    os.chmod(mkdir, 0o755)
+    root = str(tmp_path / "bridge")
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(root, (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+    with pytest.raises(BoundaryError, match="bridge root is not writable"):
+        choose_git(done.returncode, done.stdout)
+
+
 def test_a_refused_ancestor_chmod_does_not_fail_the_resolve_exec(tmp_path):
     """A chmod the exec's user cannot make is tolerated, not staged as a
     failure: the resolve exec runs for real with a `chmod` first on PATH
