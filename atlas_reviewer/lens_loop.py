@@ -4798,12 +4798,19 @@ def _max_repeat(p: _Progress) -> int:
 def _new_findings(outcome: AttemptOutcome, p: _Progress) -> bool:
     """Whether the judged reply carried a verified finding the attempt has
     not recorded before (D66's second progress signal), recording the new
-    ones as it answers. A repeat finding is not progress."""
+    ones as it answers. A repeat finding is not progress.
+
+    The signature excludes `confidence` (issue #907): it is the lens's
+    own self-assessed number, advisory only and never part of what makes
+    a finding the *same* finding. Without this, a reply that repeats a
+    finding verbatim except for a changed confidence would register as
+    new progress and reset the stall window (D66), silently extending
+    how long a genuinely stalled lens keeps running."""
     fresh = False
     for checked in outcome.findings:
         if not checked.verified:
             continue
-        sig = repr(checked.finding)
+        sig = repr(replace(checked.finding, confidence=None))
         if sig not in p.finding_sigs:
             p.finding_sigs.add(sig)
             fresh = True
