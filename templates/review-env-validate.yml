@@ -13,8 +13,8 @@
 # image or network behave the same way; it catches the spec's own faults.
 #
 # Edit the three marked places: the paths list (add the lockfiles your
-# setup reads), the Python version, and ATLAS_REF (pin a commit of
-# brandondees/code-quality-atlas rather than following main).
+# setup reads), the Python version, and ATLAS_REF (a commit of
+# brandondees/code-quality-atlas; the job fails until you set it).
 name: review-env-validate
 
 on:
@@ -35,7 +35,10 @@ permissions:
   contents: read
 
 env:
-  ATLAS_REF: main  # EDIT: pin a commit SHA of brandondees/code-quality-atlas
+  # EDIT: a commit SHA of brandondees/code-quality-atlas. The placeholder
+  # is not a ref, so an unedited copy fails at checkout instead of running
+  # whatever is on main.
+  ATLAS_REF: REPLACE_WITH_ATLAS_COMMIT_SHA
 
 jobs:
   validate:

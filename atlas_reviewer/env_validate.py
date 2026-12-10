@@ -36,6 +36,7 @@ this repo with no install: `python -m atlas_reviewer.env_validate`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -114,6 +115,11 @@ class ValidationRecord:
             "format": "atlas-env-validation/1",
             "state": self.state,
             "spec_sha256": self.identity,
+            # The setup spec's identity alone does not move when only the
+            # verify list changes; this one does.
+            "verify_sha256": hashlib.sha256(
+                json.dumps([list(a) for a in self.verify]).encode()
+            ).hexdigest(),
             "verify_commands": [list(argv) for argv in self.verify],
             "note": self.note,
             "results": [
@@ -378,9 +384,13 @@ def main(argv: Sequence[str] | None = None, out: TextIO | None = None) -> int:
         )
     report(record, out)
     if args.record:
-        Path(args.record).write_text(
-            json.dumps(record.to_json(), indent=2) + "\n", encoding="utf-8"
-        )
+        try:
+            Path(args.record).write_text(
+                json.dumps(record.to_json(), indent=2) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            out.write(f"error: --record could not be written: {exc}\n")
+            return EXIT_USAGE
     return EXIT_FAILING if record.state == "failing" else EXIT_VALIDATED
 
 

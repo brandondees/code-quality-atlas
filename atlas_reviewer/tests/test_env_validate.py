@@ -275,3 +275,20 @@ def test_the_cli_refuses_a_declared_file_over_the_read_bound(
     )
     assert main(["--repo-root", str(repo)]) == EXIT_USAGE
     assert "read bound" in capsys.readouterr().out
+
+
+def test_the_record_names_the_verify_list_apart_from_the_setup_spec(tmp_path):
+    record, _, _ = _validate(tmp_path, FakeCommands())
+    (tmp_path / "b").mkdir()
+    other, _, _ = _validate(
+        tmp_path / "b", FakeCommands(), verify=VerifyRead((("ruff", "check"),))
+    )
+    assert record.identity == other.identity
+    assert record.to_json()["verify_sha256"] != other.to_json()["verify_sha256"]
+
+
+def test_the_cli_names_a_record_it_cannot_write(tmp_path, capsys):
+    repo = _repo(tmp_path, "review_verify_commands: {python} --version\n")
+    code = main(["--repo-root", str(repo), "--record", str(tmp_path / "no" / "r.json")])
+    assert code == EXIT_USAGE
+    assert "--record could not be written" in capsys.readouterr().out
