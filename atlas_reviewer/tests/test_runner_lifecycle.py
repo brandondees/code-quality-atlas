@@ -5736,6 +5736,67 @@ def test_a_prepared_sprite_whose_body_fails_is_destroyed():
     prepared.dispose()
 
 
+def _timer_that_cannot_start(monkeypatch):
+    """Makes the deadline watchdog's `Timer.start` raise, as a process out
+    of threads does."""
+    from atlas_reviewer import runner as runner_module
+
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(runner_module.threading.Timer, "start", refuse)
+
+
+def test_a_watchdog_that_cannot_start_fails_the_run_before_any_runner_exists(
+    monkeypatch,
+):
+    """`_watchdog_for` arms the deadline wall; when the Timer's thread
+    cannot start, the run does not go on without the wall and the error
+    does not escape past the ledger entry `_frame` wrote. The body never
+    runs, the report is FAILED and names the launch error, no runner was
+    created, and the ledger entry is cleared. Kills the mutant that leaves
+    `_watchdog_for` unguarded: the RuntimeError escapes `run_session`
+    instead of becoming a report."""
+    _timer_that_cannot_start(monkeypatch)
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    ran: list[str] = []
+
+    report = run_session(
+        api, ledger, lambda session: ran.append("body") or "done",
+        name=NAME, deadline_s=60.0, clock=FakeClock(),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.FAILED
+    assert "watchdog could not start" in report.note
+    assert "can't start new thread" in report.note
+    assert ran == []
+    assert report.cleanup is CleanupStatus.NOT_CREATED
+    assert not [c for c in api.calls if c[0] == "create"]
+    assert ledger.pending() == ()
+
+
+def test_a_prepared_sprite_whose_watchdog_cannot_start_is_failed(
+    monkeypatch,
+):
+    """The prepared base arms the same watchdog before its own try: a
+    Timer that cannot start answers a FAILED handle (so the review falls
+    back to per-lens runners) with nothing outstanding, and the handle's
+    dispose is still safe with no watchdog to cancel. Kills the mutant
+    that leaves the arm unguarded: `prepare_sprite` raises."""
+    _timer_that_cannot_start(monkeypatch)
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    prepared = prepare_sprite(
+        api, ledger, lambda session: "staged", name=_BASE, deadline_s=60.0,
+        clock=FakeClock(), unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.FAILED
+    assert "watchdog could not start" in prepared.note
+    assert not api.exists(_BASE)
+    assert ledger.pending() == ()
+    assert prepared.dispose().status is RunnerStatus.FAILED
+
+
 def test_a_forked_session_runs_without_a_create_of_its_own():
     """The forked lens runner is born from the checkpoint: no create call
     carries its name, the inherited deny-all is read back before the body

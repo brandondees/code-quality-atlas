@@ -4534,6 +4534,62 @@ def test_a_forked_lens_carries_the_history_bundle(tmp_path, monkeypatch):
     ), fork_calls
 
 
+def test_a_forked_lens_refetches_the_history_after_a_restage(tmp_path):
+    """End to end through the coordinator: a forked lens that runs PR
+    code (run_tests marks its bridge suspect) and then reads again is
+    re-staged from the controller-held tarballs, which rebuilds the
+    repository without the real history; the re-stage then fetches the
+    history bundle's ref again, and the lens's `git_log` after it still
+    reads the pull request's real commits. The bridge-level hop is
+    pinned in test_bridge_runs; this pins that a fork's bridge carries
+    the bundle that hop needs. Kills the mutant that drops the bundle
+    from the fork's bridge (no re-fetch exec follows the re-stage) and
+    the one that skips the re-fetch (the post-restage `git_log` reports
+    the history gap)."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    from .test_bridge_runs import _seed_history
+
+    _repo, base, head, bundle_bytes = _seed_history(tmp_path)
+    files = {
+        "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+        "test_calc.py": (
+            b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n"
+        ),
+    }
+    the_trees = SourceTrees(
+        source_tarball(files, TOP), source_tarball(files, TOP), base, head
+    )
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=_sprite_name("fleet-base")
+    )
+    lines: list[str] = []
+    model = ScriptedLensModel(
+        [tools(("run_tests", {})), tools(("git_log", {})), _acknowledge]
+    )
+    try:
+        _, sprites = _lenses(
+            tmp_path, [LENS], model,
+            library=StubLibrary({LENS: BODY}), sprites=api, fleet=fleet,
+            the_trees=the_trees, tool_log=lines.append,
+            history=HistoryBundle(bundle=bundle_bytes, base_sha=base),
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    entries = [json.loads(line) for line in lines]
+    assert [e["tool"] for e in entries[:2]] == ["run_tests", "git_log"], entries
+    assert entries[0]["status"] == "OK", entries[0]
+    assert entries[1]["status"] == "OK", entries[1]
+    assert "the change under review" in entries[1]["text"]
+    (fork,) = [c for c in sprites.calls if c[0] == "fork"]
+    fork_name = fork[3]
+    execs = [c[2] for c in sprites.calls if c[0] == "exec" and c[1] == fork_name]
+    fetches = [script for script in execs if "refs/atlas-history/head" in script]
+    # The restage's own fetch reads the keeper's copy of the bundle.
+    assert any("keeper" in script for script in fetches), fetches
+
+
 def test_the_bases_lease_is_retried_before_the_prepare_fails(tmp_path):
     """The base's own keep-awake lease rides the verdict schedule: a 5xx
     on the first attempt is retried, the second lands, and the prepare

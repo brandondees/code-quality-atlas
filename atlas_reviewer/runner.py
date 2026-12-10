@@ -1281,6 +1281,18 @@ def _watchdog_for(
     return watchdog
 
 
+def _unarmed_report(run: _Run, destroyer: _Destroyer, exc: Exception) -> RunnerReport:
+    """A watchdog that could not start leaves the run without its
+    deadline wall, so nothing of the review runs on it: the final
+    destroy runs (it is idempotent, clears the ledger entry `_frame`
+    wrote, and finds no runner yet created) and the report is a failure
+    naming the launch error, the way `fleet.start` settles a thread that will not start."""
+    with held():
+        cleanup = destroyer.destroy("final")
+    note = run.telemetry.scrub(f"the deadline watchdog could not start: {exc}")
+    return RunnerReport(RunnerStatus.FAILED, cleanup, run.name, note)
+
+
 def _disposable(
     api: SpritesApi,
     ledger: RunnerLedger,
@@ -1313,7 +1325,10 @@ def _disposable(
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    try:
+        watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
+        return _unarmed_report(run, destroyer, exc)
     try:
         status, note = _guarded(run, body, fork_from=fork_from)
     finally:
@@ -1330,7 +1345,9 @@ class PreparedSprite:
     (the watchdog cancelled, the destroy run under the hold) and answers
     the final report with the destroy's own cleanup status; the deadline's
     watchdog destroys it too, and the destroyer is idempotent, so a base
-    the review lost track of still dies at the wall."""
+    the review lost track of still dies at the wall. A watchdog that could
+    not start leaves `None` here: the base was already destroyed and the
+    handle's status is FAILED."""
 
     def __init__(
         self,
@@ -1338,7 +1355,7 @@ class PreparedSprite:
         status: RunnerStatus,
         note: str,
         destroyer: _Destroyer,
-        watchdog: threading.Timer,
+        watchdog: threading.Timer | None,
     ) -> None:
         self.name = name
         self.status = status
@@ -1349,7 +1366,8 @@ class PreparedSprite:
     def dispose(self) -> RunnerReport:
         """End the prepared base: the watchdog cancelled, the destroy run
         under the hold, the report carrying the destroy's own verdict."""
-        self._watchdog.cancel()
+        if self._watchdog is not None:
+            self._watchdog.cancel()
         with held():
             cleanup = self._destroyer.destroy("final")
         return RunnerReport(self.status, cleanup, self.name, self.note)
@@ -1391,7 +1409,11 @@ def prepare_sprite(
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    try:
+        watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
+        report = _unarmed_report(run, destroyer, exc)
+        return PreparedSprite(run.name, report.status, report.note, destroyer, None)
     try:
         status, note = _guarded(run, body)
     except BaseException:
