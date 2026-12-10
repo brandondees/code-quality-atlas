@@ -1680,17 +1680,29 @@ class Spend:
     def _reservation_stop(self, projected: Decimal) -> LimitHit:
         """The dollar cap's stop, same split: the derivation's configured
         text names the formula, the clamp and the absolute ceiling, and
-        its setting names the per-lens knob and the ceiling's own."""
+        its setting names the per-lens knob and the ceiling's own.
+
+        The observed figure is the committed spend plus the refused call's
+        worst case, which is not a bill (D102). The text splits it into the
+        billed part (`billed_usd`) and the reserved rest -- in-flight worst
+        cases, held reservations and this call's own worst case -- so an
+        operator can see how much of it was billed. The admission rule is
+        unchanged. Callers hold the lock."""
+        billed = self.billed_usd()
+        observed = (
+            f"${projected} (billed ${billed} + reserved ${projected - billed} "
+            "for in-flight calls, held reservations and this call)"
+        )
         if self.derivation is None:
             return hit(
                 "reservation_usd",
                 f"${self.limits.reservation_usd}",
-                f"${projected}",
+                observed,
             )
         return LimitHit(
             "reservation_usd",
             self.derivation.reservation_configured(),
-            f"${projected}",
+            observed,
             self.derivation.reservation_setting(),
         )
 
@@ -2952,7 +2964,7 @@ def _grounding_evidence(
                 ]
                 if step_gated:
                     # Commands whose step carries an `if:` or runs under a
-                    # `shell:` other than bash -- the two causes
+                    # `shell:` other than bash or sh -- the two causes
                     # `GroundingCommand.step_skipped` merges -- back
                     # nothing either; they get their own list so a trace
                     # can tell them from the swallowed ones (trace-only,

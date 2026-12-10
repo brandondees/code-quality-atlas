@@ -2080,7 +2080,7 @@ PIPELINE_WORKFLOW = {
         b"        run: python3 -m pytest tests_teebash/ -q | tee out.txt\n"
         b"  sh-override:\n"
         b"    steps:\n"
-        b"      - shell: sh\n"
+        b"      - shell: pwsh\n"
         b"        run: python3 -m pytest tests_sh/ -q\n"
         b"  pipefail-explicit:\n"
         b"    steps:\n"
@@ -2150,7 +2150,7 @@ def test_pipelines_and_shell_overrides_read_by_their_own_semantics():
     GitHub's `shell: bash` sets it, the default shell does not, and an
     explicit `set -o pipefail` in the run text does -- so `| tee` marks
     the command under the default shell and under an unknown override
-    (`shell: sh` marks the step's commands outright, its semantics the
+    (`shell: pwsh` marks the step's commands outright, its semantics the
     parse cannot know), while the same pipeline under `shell: bash` or
     under an explicit pipefail stays backable."""
     plan = grounding_plan(PIPELINE_WORKFLOW)
@@ -2328,7 +2328,7 @@ DEFAULTS_SHELL_WORKFLOW = {
         b"      - run: python3 -m pytest tests_jobdef/ -q\n"
         b"    defaults:\n"
         b"      run:\n"
-        b"        shell: sh\n"
+        b"        shell: pwsh\n"
         b"  workflow-bash:\n"
         b"    steps:\n"
         b"      - uses: actions/checkout@v4\n"
@@ -2345,7 +2345,7 @@ def test_the_effective_shell_resolves_through_the_defaults():
     step's own `shell:` still wins."""
     plan = grounding_plan(DEFAULTS_SHELL_WORKFLOW)
     shapes = _swallow_shapes(plan.commands)
-    # The job's `defaults.run.shell: sh` is an override the parse cannot
+    # The job's `defaults.run.shell: pwsh` is an override the parse cannot
     # know the semantics of: the step's commands are marked even without
     # a pipeline in them.
     assert shapes["python3 -m pytest tests_jobdef/ -q"] is True
@@ -2571,3 +2571,132 @@ def test_an_unparseable_header_fails_closed():
     )
     touched = workflows_touched_in_diff(diff)
     assert touched
+
+
+def _shapes(workflow: bytes) -> dict[str, bool]:
+    plan = grounding_plan({".github/workflows/ci.yml": workflow})
+    return _swallow_shapes(plan.commands)
+
+
+def test_shell_control_flow_around_a_check_marks_it():
+    """A check inside `if`/`for`/`while`/`case` may not have run, so its
+    command is marked. Multi-line blocks mark the lines inside, a
+    `do`-led line is never lifted as unmarked, a one-line block is not
+    lifted as unmarked either, a balanced block's
+    depth does not leak onto the plain line after it, and a plain line
+    before one stays unmarked. A mutant that drops the control term from
+    `failure_swallowed` fails the marked lines."""
+    shapes = _shapes(
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  j:\n"
+        b"    steps:\n"
+        b"      - run: |\n"
+        b"          python3 -m pytest tests_before/ -q\n"
+        b'          if [ -n "$X" ]; then\n'
+        b"            python3 -m pytest tests_inside/ -q\n"
+        b"          fi\n"
+        b"          for d in a b\n"
+        b"          do python3 -m pytest tests_do/ -q\n"
+        b"          done\n"
+        b"          if true; then python3 -m pytest tests_oneline/ -q; fi\n"
+        b"          python3 -m pytest tests_after/ -q\n"
+    )
+    assert shapes["python3 -m pytest tests_before/ -q"] is False
+    assert shapes["python3 -m pytest tests_inside/ -q"] is True
+    assert shapes["python3 -m pytest tests_after/ -q"] is False
+    assert not [
+        c for c, swallowed in shapes.items() if "tests_oneline/" in c and not swallowed
+    ]
+    # A `do`-led line is not classified as a check at all, which also
+    # fails safe: no unmarked command carries it.
+    assert not [
+        c for c, swallowed in shapes.items() if "tests_do/" in c and not swallowed
+    ]
+
+
+def test_a_nested_opener_after_then_do_or_else_keeps_the_depth():
+    """Round-1 review of the #1092 follow-up: an opener that follows
+    `then`, `do` or `else` on the same line (`if a; then if b; then`,
+    `else if c`, `do while d`) used to be missed, so the inner `fi` or
+    `done` cancelled the outer opener and a check still inside the outer
+    block read as unmarked. A mutant that drops the prefix stripping
+    leaves `tests_after_*` unmarked."""
+    shapes = _shapes(
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  j:\n"
+        b"    steps:\n"
+        b"      - run: |\n"
+        b"          if a; then if b; then\n"
+        b"            true\n"
+        b"          fi\n"
+        b"          python3 -m pytest tests_after_then/ -q\n"
+        b"          fi\n"
+        b"          if a; then\n"
+        b"            true\n"
+        b"          else if c; then\n"
+        b"            true\n"
+        b"          fi\n"
+        b"          python3 -m pytest tests_after_else/ -q\n"
+        b"          fi\n"
+        b"          for x in 1\n"
+        b"          do while d; do\n"
+        b"            true\n"
+        b"          done\n"
+        b"          python3 -m pytest tests_after_do/ -q\n"
+        b"          done\n"
+        b"          python3 -m pytest tests_plain/ -q\n"
+    )
+    for name in ("tests_after_then/", "tests_after_else/", "tests_after_do/"):
+        assert [c for c in shapes if name in c], name
+        assert all(s for c, s in shapes.items() if name in c), name
+    assert shapes["python3 -m pytest tests_plain/ -q"] is False
+
+
+def test_a_pipe_earlier_in_a_chain_does_not_mark_a_later_check():
+    """`a | b; pytest`: the pipe ends before the check starts, so the
+    check is not a pipeline's element. A pipe after the check, or joining
+    it to the segment before it, still marks. A mutant that reads every
+    separator of the line marks the first."""
+    shapes = _shapes(
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  j:\n"
+        b"    steps:\n"
+        b"      - run: |\n"
+        b"          echo a | cat; python3 -m pytest tests_semi/ -q\n"
+        b"          python3 -m pytest tests_after_pipe/ -q | tee o\n"
+        b"          echo a | python3 -m pytest tests_before_pipe/ -q\n"
+    )
+    assert shapes["echo a | cat; python3 -m pytest tests_semi/ -q"] is False
+    assert shapes["python3 -m pytest tests_after_pipe/ -q | tee o"] is True
+    assert shapes["echo a | python3 -m pytest tests_before_pipe/ -q"] is True
+
+
+def test_sh_shell_is_the_default_shell_and_an_if_that_cannot_skip_is_ignored():
+    """`shell: sh` runs `sh -e`: errexit on, no pipefail, the default
+    shell's semantics, so a plain command is unmarked and a pipeline still
+    marks. An `if:` of `always()` or `success()` (bare or wrapped) cannot
+    skip the step, while any other condition still does."""
+    shapes = _shapes(
+        b"name: ci\n"
+        b"jobs:\n"
+        b"  j:\n"
+        b"    steps:\n"
+        b"      - shell: sh\n"
+        b"        run: python3 -m pytest tests_sh_plain/ -q\n"
+        b"      - shell: sh\n"
+        b"        run: python3 -m pytest tests_sh_pipe/ -q | tee o\n"
+        b"      - if: always()\n"
+        b"        run: python3 -m pytest tests_always/ -q\n"
+        b"      - if: ${{ success() }}\n"
+        b"        run: python3 -m pytest tests_success/ -q\n"
+        b"      - if: ${{ always() && x }}\n"
+        b"        run: python3 -m pytest tests_cond/ -q\n"
+    )
+    assert shapes["python3 -m pytest tests_sh_plain/ -q"] is False
+    assert shapes["python3 -m pytest tests_sh_pipe/ -q | tee o"] is True
+    assert shapes["python3 -m pytest tests_always/ -q"] is False
+    assert shapes["python3 -m pytest tests_success/ -q"] is False
+    assert shapes["python3 -m pytest tests_cond/ -q"] is True

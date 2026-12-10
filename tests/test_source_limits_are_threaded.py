@@ -17,7 +17,9 @@ or an attribute of an imported module that defines the check
 is not a check call -- a method that happens to share a name is not the
 boundary -- so `reader.measure(data)` passes. Not detected: a check
 bound through a call result (`r = importlib.import_module(...)`), a
-rebind through a function parameter, an attribute, or a container, and
+call made directly on a call result (`get_runner().refused_archive(data)`,
+where the receiver is no `Name`/`Attribute` chain so `_dotted` gives
+None), a rebind through a function parameter, an attribute, or a container, and
 a rebind of a rebind that the one tree-walk pass reaches out of order.
 Tests are exempt: a test's
 default-limits call is a pin on the default, not a run's boundary."""
