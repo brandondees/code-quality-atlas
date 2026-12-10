@@ -5295,13 +5295,22 @@ def _status_log_note(note: str) -> str:
     return note
 
 
-def _first_limit_stop(review: AgenticReview) -> LimitHit | None:
-    """The first limit that stopped a lens, or None when none did."""
+def _first_limit_stop_with_lens(
+    review: AgenticReview,
+) -> tuple[str, LimitHit] | None:
+    """The first limit that stopped a lens, with the name of the lens
+    whose result carried it, or None when none did."""
     for result in review.lenses:
         found = None if result.outcome is None else result.outcome.limit_hit
         if found is not None:
-            return found
+            return result.lens, found
     return None
+
+
+def _first_limit_stop(review: AgenticReview) -> LimitHit | None:
+    """The first limit that stopped a lens, or None when none did."""
+    first = _first_limit_stop_with_lens(review)
+    return None if first is None else first[1]
 
 
 def lens_summary(review: AgenticReview) -> list[dict[str, str | int]]:
@@ -5343,8 +5352,11 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
 
 
 def _limit_stop(review: AgenticReview) -> dict[str, str] | None:
-    stop = _first_limit_stop(review)
-    return None if stop is None else stop.as_dict()
+    first = _first_limit_stop_with_lens(review)
+    if first is None:
+        return None
+    lens, stop = first
+    return {"lens": lens, **stop.as_dict()}
 
 
 def _grounding_section(review: AgenticReview, scrub: Callable[[str], str]) -> list[str]:

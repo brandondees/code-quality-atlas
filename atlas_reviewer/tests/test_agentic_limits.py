@@ -31,7 +31,7 @@ from atlas_reviewer.verdict import parse_status
 from .agentic import LIMITS
 from .helpers import FakeClock
 from .test_attestation import KEY
-from .test_coordinator import lens_result
+from .test_coordinator import lens_result, scoped
 from .test_lens_loop import job
 from .test_openrouter import catalog, completion, reply, zdr_payload
 from .test_tool_model import model, request, sent
@@ -233,7 +233,24 @@ def test_the_loop_records_an_input_cap_as_its_own_cause():
     assert outcome.limit_hit.observed == "400"
     parsed = parse_status(status_line(synthesize([lens_result(outcome)])))
     assert parsed is not None
-    assert parsed["limit_stop"] == outcome.limit_hit.as_dict()
+    assert parsed["limit_stop"] == {
+        "lens": lens_result(outcome).lens,
+        **outcome.limit_hit.as_dict(),
+    }
+
+
+def test_the_status_line_names_the_lens_that_hit_the_limit():
+    """Issue #668: the status line's `limit_stop` carries the name of the
+    lens whose result held the limit, not only the limit's own fields. The
+    second lens hit the limit and the first did not, so a mutant that
+    names the first lens in the review, or drops the `lens` key, fails."""
+    stop = hit("max_turns", "8", "9")
+    quiet = scoped("quiet-lens", ["a.py"])
+    stopped = scoped("stopped-lens", ["a.py"])
+    stopped = replace(stopped, outcome=replace(stopped.outcome, limit_hit=stop))
+    parsed = parse_status(status_line(synthesize([quiet, stopped])))
+    assert parsed is not None
+    assert parsed["limit_stop"] == {"lens": "stopped-lens", **stop.as_dict()}
 
 
 def test_a_limit_hit_round_trips_through_the_ledger(tmp_path):
