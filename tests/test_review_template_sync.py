@@ -44,7 +44,7 @@ _SETUP_LINE = re.compile(r"^[ \t]*#?[ \t]*review_setup_commands:.*$", re.MULTILI
 # as a unit, so the fence markers (which exist only to package the
 # lines) do not read as drift.
 _SETUP_EXAMPLE_BLOCK = re.compile(
-    r"^```[^\n]*\n(?:#[^\n]*review_setup_(?:commands|files):[^\n]*\n)+```(?:\n)?",
+    r"^```[^\n]*\n(?:#[^\n]*review_(?:setup_(?:commands|files)|verify_commands):[^\n]*\n)+```(?:\n)?",
     re.MULTILINE,
 )
 # The third allowed difference (D95's setup-spec update): the
@@ -54,12 +54,15 @@ _SETUP_EXAMPLE_BLOCK = re.compile(
 # live pair and the template's fenced pair read the same.
 _FILES_LINE = re.compile(r"^[ \t]*#?[ \t]*review_setup_files:.*$", re.MULTILINE)
 _SETUP_LINES_RUN = re.compile(
-    r"(?:^[ \t]*#?[ \t]*review_setup_(?:commands|files):.*$\n?)+",
+    r"(?:^[ \t]*#?[ \t]*review_(?:setup_(?:commands|files)|verify_commands):.*$\n?)+",
     re.MULTILINE,
 )
 # The fourth allowed difference (D105): the service's admission skip
 # line, live in the root copy, commented out inside its own fenced
 # example in the template — the same shape as the other three.
+# D1208's verify line rides in the same run and the same fenced block as
+# the two setup lines: live in the root copy, commented out in the template.
+_VERIFY_LINE = re.compile(r"^[ \t]*#?[ \t]*review_verify_commands:.*$", re.MULTILINE)
 _SKIP_EVENTS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_skip_events:.*$", re.MULTILINE)
 _SKIP_EVENTS_EXAMPLE_BLOCK = re.compile(
     r"^```[^\n]*\n#[^\n]*review_skip_events:[^\n]*\n```$", re.MULTILINE
@@ -125,6 +128,13 @@ def test_each_copy_carries_exactly_one_setup_files_line():
     both copies."""
     for rel in ("REVIEW.md", "templates/REVIEW.md"):
         assert len(_FILES_LINE.findall(_read(rel))) == 1, rel
+
+
+def test_each_copy_carries_exactly_one_verify_line():
+    """The same pin for the verify-commands line (D1208), which the
+    setup run's normalization covers with the two setup lines."""
+    for rel in ("REVIEW.md", "templates/REVIEW.md"):
+        assert len(_VERIFY_LINE.findall(_read(rel))) == 1, rel
 
 
 def test_each_copy_carries_exactly_one_skip_events_line():
