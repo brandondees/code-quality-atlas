@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Fixed cause labels for a lens that did not run (D<this PR>).
+"""Fixed cause labels for a lens that did not run (D1213).
 
 A lens that never reached its first model call used to render only
 "no attempt was recorded" (issue #926 kept the runner's own error text
