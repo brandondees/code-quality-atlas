@@ -5,6 +5,7 @@ model, Sprite or GitHub call is made."""
 
 import json
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -4534,7 +4535,7 @@ def test_a_forked_lens_carries_the_history_bundle(tmp_path, monkeypatch):
     ), fork_calls
 
 
-def test_a_forked_lens_refetches_the_history_after_a_restage(tmp_path):
+def test_a_forked_lens_refetches_the_history_after_a_restage(tmp_path, monkeypatch):
     """End to end through the coordinator: a forked lens that runs PR
     code (run_tests marks its bridge suspect) and then reads again is
     re-staged from the controller-held tarballs, which rebuilds the
@@ -4546,10 +4547,22 @@ def test_a_forked_lens_refetches_the_history_after_a_restage(tmp_path):
     from the fork's bridge (no re-fetch exec follows the re-stage) and
     the one that skips the re-fetch (the post-restage `git_log` reports
     the history gap)."""
+    import atlas_reviewer.coordinator as coordinator_module
     from atlas_reviewer.fleet import ReviewFleet
 
     from .test_bridge_runs import _seed_history
 
+    # The default candidates are the image's pyenv interpreters and the
+    # system python, so whether `run_tests` finds a pytest-capable one
+    # depends on the machine; name this machine's own interpreter, the way
+    # test_bridge_runs does.
+    real_run_bridge = coordinator_module.run_bridge
+
+    def with_this_interpreter(*args, **kwargs):
+        kwargs.setdefault("pytest_candidates", (sys.executable,))
+        return real_run_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator_module, "run_bridge", with_this_interpreter)
     _repo, base, head, bundle_bytes = _seed_history(tmp_path)
     files = {
         "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
