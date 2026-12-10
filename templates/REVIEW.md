@@ -357,9 +357,22 @@ the first command runs, so a relative `-r requirements.txt` resolves; a
 named file the default branch does not hold, or one over the read
 bound, leaves no setup phase with the note that says so.
 
+A `review_verify_commands:` line names the commands that **prove the
+environment works** once it is built (`{python} -m pytest --collect-only
+-q`, `{python} -m ruff --version`): the setup commands' grammar and
+placeholders, the same default-branch read, the same fail-open rule. No
+review runs them yet. The owner-side validator does: `python -m
+atlas_reviewer.env_validate` builds the environment the way a runner does
+(each setup command from a directory holding only the declared files),
+then runs every verify command from the repo root, and exits non-zero
+when any of them fails, so a broken spec shows up in your own CI before a
+review meets it. `templates/review-env-validate.yml` is a workflow that
+runs it.
+
 ```text
 # review_setup_commands: {python} -m pip install --no-user -r requirements.txt   # example — uncomment and set your repo's own value, or delete to run no setup phase
 # review_setup_files: requirements.txt   # example — the default-branch files the setup commands read; uncomment with the commands line, or delete to run no setup phase
+# review_verify_commands: {python} -m pytest --collect-only -q   # example — the commands that prove the environment works; checked by the validator, not yet run by a review
 ```
 
 ## Scope discipline

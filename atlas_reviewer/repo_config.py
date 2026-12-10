@@ -138,6 +138,15 @@ Today's keys:
   setup phase with the note that says so -- never a PR-named file, and
   nothing of the PR ever reaches the setup phase.
 
+- `review_verify_commands:` (DXXXX) -- the commands that must exit 0
+  inside the built environment for it to count as working (`{python} -m
+  pytest --collect-only -q`). The setup commands' grammar and bounds, the
+  same default-branch read source, and the same fail-open rule: an
+  unusable line leaves no verify commands, with a named note. Parsed by
+  `parse_verify_commands`; run today only by the owner-side validator
+  (`env_validate.py`, `python -m atlas_reviewer.env_validate`), never by
+  a review.
+
 The admission-class keys (`review_base_include:` /
 `review_base_exclude:` / `review_skip_events:`, #756 and #761) are
 `service_admit.py`'s -- read from the repo's default branch, a different
@@ -706,6 +715,86 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     return SetupRead(commands or (), files or ())
 
 
+# `review_verify_commands:` (DXXXX) -- the commands that must pass inside
+# the built environment for it to count as working: `pytest
+# --collect-only -q`, `ruff --version`. The setup commands' own grammar,
+# placeholders included, and the same default-branch read source. Read
+# today by the owner-side validator (`env_validate.py`) only; no review
+# runs them yet.
+VERIFY_COMMANDS_LINE = re.compile(
+    r"^review_verify_commands:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+
+
+def _unusable_verify_note(lines: int) -> str:
+    """The note for the offending `review_verify_commands:` lines: the
+    key, the condition, the count, and the default that stands -- no
+    verify commands -- and never any rejected value."""
+    if lines == 1:
+        return (
+            f"the reviewed repo's default-branch {REVIEW_MD} carries a "
+            "review_verify_commands: line it cannot use as the environment's "
+            "verify commands (a comma-separated list of commands in the "
+            "setup commands' grammar, one line per key); it is ignored and "
+            "the environment has no verify commands"
+        )
+    return (
+        f"the reviewed repo's default-branch {REVIEW_MD} carries "
+        f"{lines} review_verify_commands: lines it cannot use as the "
+        "environment's verify commands (a comma-separated list of commands "
+        "in the setup commands' grammar, one line per key); they are "
+        "ignored and the environment has no verify commands"
+    )
+
+
+@dataclass(frozen=True)
+class VerifyRead:
+    """What the reviewed repo's default-branch `REVIEW.md` declared as its
+    environment's **verify commands** (DXXXX): the argv tuples that must
+    exit 0 inside the built environment for it to count as working, in
+    the setup commands' grammar (`{python}` and `{uv}` placeholders
+    included). `notes` is controller text, non-empty only when a line was
+    seen and ignored; it names the key and the condition, never the
+    rejected text."""
+
+    commands: tuple[tuple[str, ...], ...]
+    notes: tuple[str, ...] = ()
+
+
+DEFAULT_VERIFY = VerifyRead((), ())
+
+
+def parse_verify_commands(text: str | None) -> VerifyRead:
+    """The `review_verify_commands:` line, parsed from one `REVIEW.md`
+    text by the setup commands' own grammar and bounds. No file or no
+    line reads as no verify commands, silently. A line that is present
+    but unusable -- an empty or out-of-grammar value, or the key more
+    than once -- drops every verify command, with the note that says so.
+    A verify line needs no setup line: a repo whose tools the image
+    already ships can still name the commands that prove them. Fence-blind,
+    exactly as the other known keys' parsers are."""
+    if text is None:
+        return DEFAULT_VERIFY
+    commands: tuple[tuple[str, ...], ...] | None = None
+    unusable = False
+    lines = 0
+    for line in text.splitlines():
+        match = VERIFY_COMMANDS_LINE.match(line)
+        if match is None:
+            continue
+        lines += 1
+        parsed = _setup_commands(match.group(1))
+        if parsed is None or commands is not None:
+            unusable = True
+        else:
+            commands = parsed
+    if unusable:
+        return VerifyRead((), (_unusable_verify_note(lines),))
+    if commands is None:
+        return DEFAULT_VERIFY
+    return VerifyRead(commands)
+
+
 def parse_post_config(text: str | None) -> PostConfigRead:
     """The service's two post-window lines, parsed from one `REVIEW.md`
     **text** -- the default-branch file the service fetches, never the
@@ -1218,6 +1307,7 @@ _KNOWN_KEYS = frozenset(
         "review_test_commands",
         "review_setup_commands",
         "review_setup_files",
+        "review_verify_commands",
     }
 )
 # How many distinct unsupported keys one note names; the remainder is

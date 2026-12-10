@@ -1,0 +1,73 @@
+# Review environment validation (code-quality-atlas, DXXXX)
+#
+# Copy to .github/workflows/review-env-validate.yml in the reviewed repo.
+# It builds the review environment your REVIEW.md declares
+# (review_setup_commands: / review_setup_files:) the way a review runner
+# does, then runs your review_verify_commands:, so a broken setup spec
+# fails here, on your own CI, before a review hits it.
+#
+# Each setup command runs from a scratch directory holding only the
+# declared setup files, as in the review runner, so a spec that leans on
+# the checkout without declaring it fails here too. Verify commands run
+# from the repo root. This job cannot prove the review sandbox's own
+# image or network behave the same way; it catches the spec's own faults.
+#
+# Edit the three marked places: the paths list (add the lockfiles your
+# setup reads), the Python version, and ATLAS_REF (pin a commit of
+# brandondees/code-quality-atlas rather than following main).
+name: review-env-validate
+
+on:
+  push:
+    branches: [main]  # your default branch
+    paths:
+      - REVIEW.md
+      - requirements.txt  # EDIT: every file your review_setup_files: line names
+      - .github/workflows/review-env-validate.yml
+  pull_request:
+    paths:
+      - REVIEW.md
+      - requirements.txt  # EDIT: the same list as above
+      - .github/workflows/review-env-validate.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ATLAS_REF: main  # EDIT: pin a commit SHA of brandondees/code-quality-atlas
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Your repo in its own directory, so the validator's checkout below
+      # sits outside it and your verify commands never see it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: brandondees/code-quality-atlas
+          ref: ${{ env.ATLAS_REF }}
+          path: .atlas-validator
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"  # EDIT: the version your {python} should be
+      # The validator is stdlib-only: no install, just the checkout on
+      # PYTHONPATH. {python} binds to this interpreter, {uv} to uv on PATH.
+      - name: validate the review environment
+        env:
+          PYTHONPATH: .atlas-validator
+        run: >-
+          python -m atlas_reviewer.env_validate
+          --repo-root repo --record env-validation.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: review-env-validation
+          path: env-validation.json
+          if-no-files-found: ignore
