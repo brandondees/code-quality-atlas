@@ -551,6 +551,11 @@ class ReviewRun:
     child's stderr sits on the volume where only a shell reads it; the
     worker relays this tail into the service log so the operator reads
     the cause there."""
+    events_trail: tuple[dict[str, Any], ...] = ()
+    """The tail of the review child's own event trail for this run, set
+    on the same case as `stderr_tail`: a child that finishes clean and
+    silent with no lens run says why only in its events file. Each entry
+    is one event cut to its scalar fields, oldest first."""
 
 
 def run_dir(root: Path, event: PrEvent) -> Path:
@@ -816,6 +821,11 @@ def make_runner(
                 _tail(stderr_path, _NO_LENS_STDERR_KEPT)
                 if not report.lenses_run
                 else ""
+            ),
+            events_trail=(
+                events_trail(*event_files, start_offsets=offsets)
+                if not report.lenses_run
+                else ()
             ),
         )
 
@@ -1616,6 +1626,49 @@ def sprites_failures(
         except OSError:
             continue
     return tuple(failures)
+
+
+# How many of one run's events the no-lens relay carries, and how much
+# of any one text value: enough to read the child's last steps, bounded
+# so a noisy child cannot balloon the service log.
+_EVENTS_TRAIL_KEPT = 40
+_EVENTS_TEXT_KEPT = 300
+
+
+def events_trail(
+    *paths: Path, start_offsets: Sequence[int] | None = None
+) -> tuple[dict[str, Any], ...]:
+    """The last `_EVENTS_TRAIL_KEPT` events of this run's span of the
+    child's events files, oldest first, each cut to its scalar fields
+    with text trimmed. The span is anchored at the launch offsets like
+    `sprites_failures`. A file or line that cannot be read contributes
+    nothing: evidence, not a gate."""
+    trail: deque[dict[str, Any]] = deque(maxlen=_EVENTS_TRAIL_KEPT)
+    offsets = (0,) * len(paths) if start_offsets is None else tuple(start_offsets)
+    for path, offset in zip(paths, offsets, strict=True):
+        try:
+            with path.open("rb") as handle:
+                handle.seek(max(offset, 0))
+                raw = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            trail.append(
+                {
+                    str(key): value[:_EVENTS_TEXT_KEPT]
+                    if isinstance(value, str)
+                    else value
+                    for key, value in data.items()
+                    if isinstance(value, (str, int, float, bool))
+                }
+            )
+    return tuple(trail)
 
 
 def launch_offsets(*paths: Path) -> tuple[int, ...]:

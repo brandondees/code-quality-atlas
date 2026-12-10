@@ -2102,16 +2102,21 @@ class Worker:
         and its draft names no cause; the child's stderr tail, scrubbed
         on the way in, is the cause. Evidence, not a gate: a sink that
         cannot take the record must not cost the review its outcome."""
-        if not run.stderr_tail:
-            return
         try:
-            self._telemetry.record(
-                "service",
-                "review stderr",
-                fields,
-                status=ERROR,
-                error=run.stderr_tail,
-            )
+            if run.stderr_tail:
+                self._telemetry.record(
+                    "service",
+                    "review stderr",
+                    fields,
+                    status=ERROR,
+                    error=run.stderr_tail,
+                )
+            for entry in run.events_trail:
+                self._telemetry.record(
+                    "service",
+                    "review event",
+                    {**fields, **{f"child_{k}": v for k, v in entry.items()}},
+                )
         except Exception:  # noqa: BLE001, S110 -- the log itself failed; the decision stands
             pass
 
