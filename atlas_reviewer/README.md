@@ -258,7 +258,7 @@ Only these three keys are read at admission. The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
 are read from the same default branch, at post time. The file's
 review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
-`review_model_tier:`, `review_strong_paths:`,
+`review_model_tier:`, `review_strong_paths:`, `review_fast_paths:`,
 `review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the

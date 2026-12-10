@@ -140,7 +140,7 @@ from atlas_reviewer.delta import (
     delta_block,
     delta_scope,
 )
-from atlas_reviewer.diffs import PathRanks, diff_paths
+from atlas_reviewer.diffs import PathRanks, diff_file_paths, diff_paths
 from atlas_reviewer.domain import (
     _REPO,
     CleanupStatus,
@@ -214,7 +214,7 @@ from atlas_reviewer.lenses import (
     plan_agentic_lenses,
 )
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
-from atlas_reviewer.model_tier import TierChoice, choose_tier
+from atlas_reviewer.model_tier import ChangedFile, TierChoice, choose_tier
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     MODEL_ID,
@@ -1435,7 +1435,12 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # model. The route's other parts are the ones the review started
         # with; only the model moves.
         tier = _model_tier(
-            args, env, config, diff_paths(diff), tier_provider, installation.tier_floor
+            args,
+            env,
+            config,
+            diff_file_paths(diff),
+            tier_provider,
+            installation.tier_floor,
         )
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
@@ -2119,7 +2124,7 @@ def _model_tier(
     args: argparse.Namespace,
     env: Mapping[str, str],
     config: RepoConfig,
-    paths: Sequence[str],
+    paths: Sequence[ChangedFile],
     provider: OpenRouterProvider | None,
     floor: str | None = None,
 ) -> TierChoice:
@@ -2139,6 +2144,7 @@ def _model_tier(
             model_flag=args.model is not None,
             tenant=args.provider == "tenant",
             floor=floor,
+            fast_paths=config.model_tier.fast_paths,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc

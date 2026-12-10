@@ -267,8 +267,14 @@ A line starting `review_model_tier:` followed by one of those three
 names sets the tier this repo's reviews run on. A line starting
 `review_strong_paths:` followed by comma-separated path patterns names
 the sensitive paths: a change that touches a matching path runs on the
-strong tier whatever the first line says. Both are read from the same
-merge base, so a pull request cannot lower the tier of its own review.
+strong tier whatever the first line says. A line starting
+`review_fast_paths:` followed by comma-separated path patterns names
+the low-risk paths: a change whose every changed file matches one runs
+on the fast tier whatever the first line says, unless it also touches a
+sensitive path. A renamed or copied file is judged by both its old and
+its new path. All three are read from the same merge base, so a pull
+request cannot change these lines for its own review. An installation's
+tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 

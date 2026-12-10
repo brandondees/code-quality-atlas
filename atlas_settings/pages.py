@@ -11,6 +11,7 @@ import html
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from atlas_reviewer.model_tier import TIERS
 from atlas_settings.phrases import (
     CAP_STATEMENT,
     CONSENT_PROMPT,
@@ -214,7 +215,9 @@ def _limits_section(
 </section>"""
 
 
-_TIER_OPTIONS = ("", "fast", "standard", "strong")
+# Fast is the lowest tier, so a fast floor raises nothing: the page
+# offers only the floors that bind, and shows a stored fast as no floor.
+_TIER_OPTIONS = ("", *TIERS[1:])
 
 
 def _tier_floor_section(model_tier_floor: str | None, csrf: str) -> str:
