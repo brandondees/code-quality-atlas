@@ -44,6 +44,8 @@ class _NoSweepBridge:
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
 
+    setup_failed = False
+
     def sweep_plan(self, diff):
         return ()
 
@@ -924,6 +926,25 @@ def test_a_ledger_line_from_before_the_page_mask_record_reads_as_none(tmp_path):
     assert _outcome_from(old).page_masks == ""
     with pytest.raises(TypeError, match="page_masks"):
         _outcome_from({**data, "page_masks": 2})
+
+
+def test_the_setup_failed_flag_round_trips_through_the_ledger():
+    """D1203: the flag is ledger state, so a restarted controller's draft
+    still banners the lens; a line from before the flag reads as not
+    failed, and a value that is not a boolean is refused."""
+    from atlas_reviewer.attestation import (
+        AttemptOutcome,
+        Attestation,
+        _outcome_from,
+        _outcome_json,
+    )
+
+    data = _outcome_json(AttemptOutcome(Attestation.ATTESTED, setup_failed=True), str)
+    assert _outcome_from(data).setup_failed is True
+    old = {k: v for k, v in data.items() if k != "setup_failed"}
+    assert _outcome_from(old).setup_failed is False
+    with pytest.raises(TypeError, match="setup_failed"):
+        _outcome_from({**data, "setup_failed": 1})
 
 
 def test_the_diff_prefix_note_round_trips_through_the_ledger(tmp_path):

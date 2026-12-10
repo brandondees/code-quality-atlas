@@ -215,7 +215,11 @@ from atlas_reviewer.lens_loop import (
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
 from atlas_reviewer.model_tier import TierScale
-from atlas_reviewer.notes import quote_untrusted, recovered_note
+from atlas_reviewer.notes import (
+    quote_untrusted,
+    recovered_note,
+    setup_failed_banner_text,
+)
 from atlas_reviewer.openrouter import OpenRouterProvider
 from atlas_reviewer.ports import (
     KEY_OUT_OF_CREDIT,
@@ -5259,6 +5263,7 @@ def status_line(review: AgenticReview) -> str:
         "round_log_note": _status_log_note(review.round_log_cause),
         "limit_stop": _limit_stop(review),
         "lens_summary": lens_summary(review),
+        "setup_failed_lenses": len(setup_failed_lenses(review)),
     }
     if review.review_error:
         # The refused-key cause (D92), fixed controller text: the service
@@ -5375,9 +5380,42 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
             "limit": o.limit_hit.limit if o.limit_hit is not None else "",
             "diff_prefix": o.diff_prefix,
             "page_masks": o.page_masks,
+            "setup_failed": int(o.setup_failed),
         }
     )
     return record
+
+
+def setup_failed_lenses(review: AgenticReview) -> tuple[str, ...]:
+    """The lenses with a run whose runner's declared setup failed and
+    went on without it (D1203), sorted and named once each: their test
+    tools, mutation, sweep and grounding were withheld, so what they found
+    came from reading the code alone."""
+    return tuple(
+        sorted(
+            {
+                r.lens
+                for r in review.lenses
+                if r.outcome is not None and r.outcome.setup_failed
+            }
+        )
+    )
+
+
+def _setup_failed_banner(review: AgenticReview) -> list[str]:
+    """The review-level warning (D1203's follow-up slice): a review some
+    of whose lenses ran without the repo's declared environment must never
+    read as one with tool evidence. Controller text only -- lens names are
+    the manifest's, and the setup failure's own note stays in the trace
+    and the tools' refusals, where it is quoted."""
+    failed = setup_failed_lenses(review)
+    if not failed:
+        return []
+    ran = len({r.lens for r in review.lenses if r.outcome is not None})
+    return [
+        "",
+        setup_failed_banner_text(len(failed), ran, ", ".join(failed)),
+    ]
 
 
 def _limit_stop(review: AgenticReview) -> dict[str, str] | None:
@@ -5422,6 +5460,7 @@ def render_draft(
         return scrubber(text).text
 
     lines = [status_line(review), "", _headline(review, scrub)]
+    lines += _setup_failed_banner(review)
     if review.review_error and not _ran_before_the_stop(review):
         # An error report, not a review (D92): the draft carries the
         # ledger and the cost, never a Findings section an empty one

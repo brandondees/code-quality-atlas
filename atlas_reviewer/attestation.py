@@ -267,6 +267,13 @@ class AttemptOutcome:
     # chain got past the first page of. A file absent from it was not
     # started. Empty on a ledger line from before this was recorded.
     resume: tuple[tuple[str, int], ...] = ()
+    # The repo's declared setup did not complete on this attempt's runner
+    # and the run went on without it (D1203): the test tools, mutation,
+    # the sweep and the grounding pre-pass were withheld, so whatever the
+    # attempt found came from reading the code alone. The draft's banner
+    # and the lens summary read it (D1203's follow-up slice). False on a
+    # ledger line from before it was recorded.
+    setup_failed: bool = False
 
     @property
     def state(self) -> LensState:
@@ -539,6 +546,7 @@ def _outcome_json(
         "detail": scrub(outcome.detail),
         "unread": [scrub(path) for path in outcome.unread],
         "resume": [[scrub(path), offset] for path, offset in outcome.resume],
+        "setup_failed": outcome.setup_failed,
         "changed_files": outcome.changed_files,
         "test_runs": outcome.test_runs,
         "mutants_survived": outcome.mutants_survived,
@@ -633,6 +641,9 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
     page_masks = data.get("page_masks", "")
     if not isinstance(page_masks, str):
         raise TypeError("page_masks must be a string")
+    setup_failed = data.get("setup_failed", False)
+    if not isinstance(setup_failed, bool):
+        raise TypeError("setup_failed must be a boolean")
     return AttemptOutcome(
         Attestation[data["attestation"]],
         frozenset(Cause[c] for c in data["causes"]),
@@ -654,6 +665,7 @@ def _outcome_from(data: Mapping[str, Any]) -> AttemptOutcome:
         _revises_from(data.get("revises", ())),
         page_masks,
         tuple((path, offset) for path, offset in resume),
+        setup_failed,
     )
 
 

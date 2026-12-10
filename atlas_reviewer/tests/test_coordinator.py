@@ -2204,8 +2204,10 @@ def test_the_status_line_is_the_drafts_first_line_and_only_controller_values():
                 "limit": "",
                 "diff_prefix": "",
                 "page_masks": "",
+                "setup_failed": 0,
             }
         ],
+        "setup_failed_lenses": 0,
     }
 
 
@@ -2252,6 +2254,7 @@ def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
         "limit": "per-call input cap",
         "diff_prefix": "diff prefix off",
         "page_masks": "2 read page(s) masked",
+        "setup_failed": 0,
     }
     assert second == {
         "lens": "other-lens",
@@ -9239,7 +9242,9 @@ def test_a_fatal_exit_names_the_lens_errors_held_before_it(monkeypatch):
 def test_the_lens_summary_names_the_tool_and_status_behind_a_gap():
     """A `tool_gap` cause comes with the tool and status that raised it
     (live review, 2026-12-10: a partial lens with the cause and no way to
-    tell which call). Ok and noted-timeout calls are not listed."""
+    tell which call). Ok calls are not listed; a noted timeout is, since
+    `TIMED_OUT` is a gap status even when the timeout policy only notes
+    it (round-1 review of #1198)."""
     outcome = AttemptOutcome(
         Attestation.ATTESTED,
         causes=frozenset({Cause.TOOL_GAP}),
@@ -9247,8 +9252,38 @@ def test_the_lens_summary_names_the_tool_and_status_behind_a_gap():
             ToolUse("read_file", "{}", "OK"),
             ToolUse("run_tests", "{}", "UNAVAILABLE"),
             ToolUse("mutate", "{}", "OVER_SESSION_LIMIT"),
+            ToolUse("bash", "{}", "TIMED_OUT"),
         ),
+        noted_tools=("bash",),
     )
     result = synthesize([LensResult(LENS, 1, DIGEST, outcome, attempts=1)])
     (record,) = parse_status(status_line(result))["lens_summary"]
-    assert record["tool_gaps"] == "run_tests:unavailable,mutate:over_session_limit"
+    assert record["tool_gaps"] == (
+        "run_tests:unavailable,mutate:over_session_limit,bash:timed_out"
+    )
+
+
+def test_a_lens_whose_setup_failed_is_counted_and_bannered():
+    """D1203's follow-up slice: a lens whose runner's declared setup
+    failed is flagged in its summary record, counted once on the status
+    line however many entries it has, and named in a banner under the
+    headline, so a review without tool evidence never reads as one with
+    it. A review with no such lens carries no banner."""
+    failed = AttemptOutcome(Attestation.ATTESTED, setup_failed=True)
+    clean = AttemptOutcome(Attestation.ATTESTED)
+    result = synthesize(
+        [
+            LensResult(LENS, 1, DIGEST, failed, attempts=1),
+            LensResult(LENS, 2, DIGEST, failed, attempts=1),
+            LensResult("other-lens", 3, DIGEST, clean, attempts=1),
+        ]
+    )
+    status = parse_status(status_line(result))
+    assert status["setup_failed_lenses"] == 1
+    assert [r["setup_failed"] for r in status["lens_summary"]] == [1, 1, 0]
+    draft = render_draft(result, Redactor())
+    banner = f"> **NO TOOL EVIDENCE on 1 of 2 lens(es) ({LENS}).**"
+    assert banner in draft
+    assert draft.index(banner) < draft.index("## Lens coverage")
+    plain = synthesize([LensResult("other-lens", 1, DIGEST, clean, attempts=1)])
+    assert "NO TOOL EVIDENCE" not in render_draft(plain, Redactor())

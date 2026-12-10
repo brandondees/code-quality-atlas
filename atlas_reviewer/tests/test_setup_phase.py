@@ -1083,6 +1083,8 @@ def test_a_tolerated_failure_withholds_the_test_interpreter_by_name(tmp_path):
     def body(bridge):
         assert bridge.staged.pytest is None
         assert bridge.staged.shim_python is not None
+        # The flag every attempt's outcome carries (D1203's follow-up).
+        assert bridge.setup_failed is True
         # An approved proposed command passes the built-in gate on a
         # runner with no pytest, so the gate itself is read directly.
         declared.append(

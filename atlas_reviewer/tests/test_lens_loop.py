@@ -119,6 +119,8 @@ class _NoSweepBridge:
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
 
+    setup_failed = False
+
     def sweep_plan(self, diff):
         return ()
 
@@ -2313,6 +2315,8 @@ def test_a_runner_deadline_inside_a_tool_call_ends_the_lens_partial(tmp_path):
     clock = FakeClock()
 
     class DeadBridge:
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -4611,6 +4615,8 @@ def test_a_failed_sweep_degrades_to_no_evidence(monkeypatch):
     from atlas_reviewer.ports import BoundaryError
 
     class ExplodingBridge:
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return (SweepSpec("calc.py", 2, "negate-condition"),)
 
@@ -4633,6 +4639,8 @@ def _sweep_bridge(runs: list[int], *, block: threading.Event | None = None):
         parking until an event releases it (the slow winner). The
         grounding inventory is empty, so these tests exercise the sweep's
         sharing alone."""
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return (SweepSpec("calc.py", 2, "negate-condition"),)
@@ -4783,6 +4791,8 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
             if fail:
                 raise BoundaryError("the grounding exec died")
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return ()
@@ -5123,6 +5133,8 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
             clock.advance(100.0)
             return (GroundingResult(commands[0], exit=0),)
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return (SweepSpec("calc.py", 2, "negate-condition"),)
 
@@ -5322,6 +5334,8 @@ def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
             self.runs.append([command.command for command in commands])
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5384,6 +5398,8 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
         def grounding(self, commands, *, clock, budget_s=None):
             self.runs.append([command.command for command in commands])
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return ()
@@ -5452,6 +5468,8 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
                 GroundingResult(command, exit=1, tail="F401 unused")
                 for command in commands
             )
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return ()
@@ -5539,6 +5557,8 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
                 for command in commands
             )
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5621,6 +5641,8 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
                 ),
             )
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5688,6 +5710,8 @@ def test_the_span_names_step_gated_and_swallowed_commands_in_separate_lists():
         def grounding(self, commands, *, clock, budget_s=None):
             return tuple(GroundingResult(command, exit=0) for command in commands)
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5745,6 +5769,8 @@ def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
     )
 
     class LongSweepBridge:
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return tuple(
                 SweepSpec("calc.py", line, "negate-condition") for line in range(2, 42)
@@ -5974,3 +6000,34 @@ def test_a_held_reply_keeps_its_own_offsets_when_the_follow_up_read_further():
     kept = _held_with(held, p)
     assert kept.unread == ("calc.py",)
     assert kept.resume == (("calc.py", 80),)
+
+
+def test_an_attempt_on_a_runner_whose_setup_failed_says_so():
+    """D1203: the bridge knows the runner's declared setup failed, and
+    every outcome the attempt hands back carries the flag -- a stopped
+    attempt as much as a finished one -- so the draft can banner the lens.
+    A bridge whose setup built hands back an unflagged outcome."""
+    from atlas_reviewer.ports import BoundaryError
+
+    class ModelFails:
+        name = "model-error"
+
+        def worst_case_usd(self, request):
+            return Decimal("0.10")
+
+        def turn(self, request):
+            raise BoundaryError("the model refused")
+
+    class SetupFailedBridge(_NoSweepBridge):
+        setup_failed = True
+
+    for bridge, flagged in ((SetupFailedBridge(), True), (_NoSweepBridge(), False)):
+        clock = FakeClock()
+        outcome = run_attempt(
+            job(), bridge, ModelFails(), Spend(LIMITS.resolve()), clock,
+            review_deadline=clock.monotonic() + 600,
+            review_started=clock.monotonic(),
+            sleep=clock.advance,
+        )  # fmt: skip
+        assert Cause.MODEL_ERROR in outcome.causes
+        assert outcome.setup_failed is flagged

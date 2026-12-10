@@ -2983,6 +2983,13 @@ class Bridge:
             stderr_tail=run.stderr.decode("utf-8", errors="replace"),
         )
 
+    @property
+    def setup_failed(self) -> bool:
+        """The runner's declared setup failed and the run went on without
+        it (D1203): every attempt this bridge serves ran without the test
+        environment, and its outcome says so."""
+        return bool(self.session.setup_failure)
+
     def begin_attempt(self, lens: str, number: int) -> None:
         """Start one attempt's budget (#693): the call and output counters
         the session limits spend begin again -- the execution tools' caps
