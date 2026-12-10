@@ -1234,6 +1234,64 @@ def test_the_bases_create_rides_the_gate_too(tmp_path, monkeypatch):
     ]
 
 
+def test_a_gated_fleet_review_runs_checkpoint_fork_and_keep_awake_through_the_gate(
+    tmp_path,
+):
+    """A fleet review of a gated org api drives the fork flow's three
+    operations end to end: the base is checkpointed and leased awake, the
+    lens's runner is forked from that checkpoint naming the base, and the
+    fork is leased awake -- in that order -- and the api the fleet holds is the review's
+    gate, not the raw client. Kills the wiring revert that drops the
+    `fleet.api = sprites` hand-off: the operations would still run, but
+    on the ungated client, and the fleet's api would not be the gate."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    base_name = lens_runner_name(EVENT, "fleet-base")
+    ops: list[tuple[str, ...]] = []
+
+    class Recording(OrgSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            ops.append(("checkpoint", name, checkpoint_id))
+            return super().checkpoint(name, checkpoint_id, timeout_s)
+
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            ops.append(("fork", name, checkpoint_id))
+            return super().fork(name, checkpoint_id, new_name, timeout_s)
+
+        def keep_awake(self, name, duration_ms):
+            ops.append(("keep_awake", name))
+            super().keep_awake(name, duration_ms)
+
+    sprites = Recording()
+    sprite_gate._limiters[OrgSprites.org_key] = SpriteSlotLimiter(10)
+    fleet = ReviewFleet(sprites, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    try:
+        _lenses(
+            tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+            diff=SWEEP_DIFF,
+            the_trees=SourceTrees(
+                source_tarball(SWEEP_BASE_FILES, TOP),
+                source_tarball(SWEEP_HEAD_FILES, TOP),
+                OLD,
+                HEAD,
+            ),
+            library=StubLibrary({LENS: BODY}), sprites=sprites, fleet=fleet,
+        )  # fmt: skip
+        assert isinstance(fleet.api, ReviewGate)
+    finally:
+        fleet.dispose()
+    # The base is checkpointed and leased awake, then the lens's fork is
+    # taken from that checkpoint and leased awake in turn.
+    assert [op[0] for op in ops] == [
+        "checkpoint", "keep_awake", "fork", "keep_awake",
+    ], ops  # fmt: skip
+    checkpoint, base_lease, fork, fork_lease = ops
+    assert checkpoint[1].startswith(base_name)
+    assert base_lease[1] == checkpoint[1]
+    assert fork_lease[1] != checkpoint[1], "the fork is leased, not the base again"
+    assert fork[1:] == checkpoint[1:], ops
+
+
 def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monkeypatch):
     """The background sweep's runner shares the gated api and takes no
     slot: its create waits the org's 429 out through the gate -- the
