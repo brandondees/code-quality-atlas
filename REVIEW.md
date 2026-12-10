@@ -330,7 +330,10 @@ The execution tools (`run_tests`, `mutate`) need a pytest-capable
 interpreter, and a fresh runner image ships none. This file may declare a
 **setup spec** — a `review_setup_commands:` line, a comma-separated list
 of commands, each one program token plus optional fixed argument tokens,
-where the program token may be the `{python}` placeholder — that the
+where the program token may be the `{python}` placeholder (the resolved
+interpreter, also valid as an argument) or `{uv}` (the image's uv, program
+position only), for example `{uv} pip install --python {python} -r
+requirements.txt` — that the
 runner executes **before** the review phase, with egress still allowed so
 installs reach their indexes. The network is then turned off: deny-all is
 set and read back exactly, and a behavioral egress check proves it held,

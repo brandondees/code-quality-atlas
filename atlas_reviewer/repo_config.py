@@ -118,7 +118,8 @@ Today's keys:
   addition: the program token may be the `{python}` placeholder,
   substituted with the interpreter the controller resolved by absolute
   path, or `{uv}` (the image's uv by absolute path); `{python}` may
-  also be an argument (`{uv} pip install --python {python} ...`). Parsed by `parse_setup_commands` from the **default branch**
+  also be an argument (`{uv} pip install --python {python} ...`).
+  Parsed by `parse_setup_commands` from the **default branch**
   (the same read source the S7 proposals take -- a PR that could carry
   its own setup commands would name installs into its own review's
   runner while the network is open), never from the merge-base, whose
