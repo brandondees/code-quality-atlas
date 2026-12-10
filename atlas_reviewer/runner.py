@@ -700,18 +700,24 @@ class _Create:
 
 
 def _next_nonce() -> str:
-    """A fresh per-attempt name suffix: four hex digits over the caller's
-    base, so two runs deriving the same base collide only against 65,536
-    -- and a collision is a 409 refusal, never a touched Sprite."""
-    return secrets.token_hex(2)
+    """A fresh per-attempt name suffix: ten hex digits (40 bits) over the
+    caller's base, so two attempts deriving the same base draw the same
+    name with probability 1 in 2**40. A create the API refuses with a
+    4xx (the 409 for a name that exists) deletes nothing. The width is
+    for the other case (issue #1037): an owned create whose verdict was
+    lost deletes its name (`_clean_the_name`) with no ownership check,
+    so a sibling that created the same name would lose its Sprite. The
+    width makes that unlikely; it is not a proof of ownership."""
+    return secrets.token_hex(5)
 
 
 @dataclass
 class _Attempt:
     """The runner name one create attempt owns. A run with `owned_names`
     starts every attempt -- the first included -- on its own nonce over
-    the caller's base name, so no sibling review can hold the name it is
-    about to create, and rotates to a fresh nonce after a create whose
+    the caller's base name, so a sibling review is unlikely to hold the
+    name it is about to create (the odds are `_next_nonce`'s; it is not a
+    proof of ownership), and rotates to a fresh nonce after a create whose
     verdict was lost was deleted and verified absent. Without it the name
     is exactly the caller's, deterministic and shared by construction."""
 
@@ -740,10 +746,10 @@ class _Run:
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
     # Whether this run owns its name: `unique_names` minted the current
-    # attempt's nonce, so no sibling review can hold the name and a create
-    # whose verdict was lost may delete it, verify it absent, and retry
-    # under a fresh one. False keeps the caller's exact name and the
-    # #934-only delete-verify.
+    # attempt's nonce, so a sibling review is unlikely to hold the name
+    # (`_next_nonce` gives the odds) and a create whose verdict was lost
+    # may delete it, verify it absent, and retry under a fresh one. False
+    # keeps the caller's exact name and the #934-only delete-verify.
     owned_names: bool = False
     setup: SetupSpec | None = None
     # The baked toolchain archive (issue #819, D95): present and matching,
@@ -812,6 +818,12 @@ class _Exec:
     quiet: bool = False
 
 
+# The DNS label limit (RFC 1035) a runner's whole name -- base plus the
+# per-attempt nonce -- is held to on the create path: `_provision`
+# refuses a longer one. The fork phase does not check.
+MAX_RUNNER_NAME_CHARS = 63
+
+
 def runner_name(
     clock: Clock, token_hex: Callable[[int], str] = secrets.token_hex
 ) -> str:
@@ -832,11 +844,13 @@ def lens_runner_name(event: PrEvent, lens: str) -> str:
     on `event_runner_name` alone, and one lens's cleanup deletes by name,
     so the suffix is 12 hex digits: a collision would delete a sibling's
     Sprite. This is the name's *base*: a live review's per-attempt nonce
-    (S2, `_Attempt`) appends `-` plus four more hex digits, so the whole
-    name stays under the 63-character DNS label while the pull request's
-    number is at most 13 digits -- `cqa-rev-pr` plus the number, the
-    commit's 12, the repo digest's 8, the lens digest's 12 and the
-    nonce's 4, with their separators."""
+    (S2, `_Attempt`) appends `-` plus ten more hex digits, so the whole
+    name is 56 characters plus the pull request number's digits --
+    `cqa-rev-pr` plus the number, the commit's 12, the repo digest's 8,
+    the lens digest's 12 and the nonce's 10, with their four separators
+    -- and fits the 63-character DNS label (`MAX_RUNNER_NAME_CHARS`)
+    while the number is at most 7 digits. This function does not check
+    the length: `_provision` refuses to create a longer name."""
     extra = hashlib.sha256(lens.encode()).hexdigest()[:12]
     return f"{event_runner_name(event)}-{extra}"
 
@@ -2281,10 +2295,11 @@ def _create_attempts(run: _Run) -> None:
             # review of the commit holds is refused with a 4xx, which
             # completes instead of stalling -- and an owned run may also
             # recover a stall whose status refused or said nothing, the
-            # nonce making the name its own. A stall whose status line is
-            # a 4xx refusal delivered its verdict; retrying would only
-            # replay it -- which is `_is_verdict_loss`'s own answer for a
-            # stalled status.
+            # nonce making the name its own short of a collision
+            # (`_next_nonce`). A stall whose status line is a 4xx refusal
+            # delivered its verdict; retrying would only replay it --
+            # which is `_is_verdict_loss`'s own answer for a stalled
+            # status.
             recoverable = _answered_success(exc) or (
                 run.owned_names and _is_verdict_loss(exc)
             )
@@ -2346,12 +2361,14 @@ def _delete_unsettled_create(run: _Run) -> bool:
     whose name this run owns: either the success answer the server sent
     (the status line is this run's own, so the Sprite was made -- the
     2026-12-01 probe leaked exactly that, `cqa-rev-*` sitting until a
-    `sweep --force-live`) or the per-attempt nonce that puts the name
-    beyond any sibling review's reach. The delete is sent whatever the
-    name's current state -- a 404 is the answer where nothing was made
-    -- and the existence check after it is the verdict: True, and the
-    create's outcome `cleaned`, only when the name is verified absent, so
-    a retry starts from an empty name and a give-up leaves nothing behind.
+    `sweep --force-live`) or the per-attempt nonce, which makes a
+    sibling review holding the name unlikely but not impossible: the
+    delete checks no ownership (`_next_nonce`). The delete is sent
+    whatever the name's current state -- a 404 is the answer where
+    nothing was made -- and the existence check after it is the verdict:
+    True, and the create's outcome `cleaned`, only when the name is
+    verified absent, so a retry starts from an empty name and a give-up
+    leaves nothing behind.
     False leaves the outcome `unknown`, and the caller stops: retrying a
     create over a name nothing verified can only end in the refusal that
     reads like another review's Sprite, and the ledger entry stays for the
@@ -2393,6 +2410,16 @@ def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
 def _provision(run: _Run) -> None:
     api, t = run.api, run.telemetry
     run.deadline.check("create")
+    if len(run.name) > MAX_RUNNER_NAME_CHARS:
+        # Refused before the create, never shortened: a truncated name
+        # would drop the nonce or the digests that keep runners apart.
+        # A rotation keeps the length, so this one check covers every
+        # attempt of the run.
+        raise BoundaryError(
+            f"refusing to create runner {run.name}: its name is "
+            f"{len(run.name)} characters, over the {MAX_RUNNER_NAME_CHARS}-"
+            "character DNS label a runner name is held to"
+        )
     try:
         _create_with_backoff(run)
     except (RefusedError, NotFoundError) as exc:

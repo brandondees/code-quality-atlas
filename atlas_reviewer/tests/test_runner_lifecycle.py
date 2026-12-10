@@ -1593,15 +1593,78 @@ def test_a_lens_runner_name_has_a_twelve_digit_suffix_and_fits_a_dns_label():
     assert len(name) <= 63
 
 
-def test_the_whole_runner_name_with_its_nonce_fits_the_dns_label():
-    """The per-attempt nonce rides the base: a 13-digit pull request
-    number -- the largest the 63-character DNS label admits once the
-    nonce's `-` and four hex digits are appended -- keeps the whole name
-    a label."""
+def test_the_per_attempt_nonce_is_ten_hex_digits():
+    """Forty bits per attempt (issue #1037): a nonce cut back to
+    `token_hex(2)` -- the four digits it was -- fails the length, and the
+    budget the next two tests pin is counted against this width."""
+    from atlas_reviewer.runner import _next_nonce
+
+    nonce = _next_nonce()
+    assert len(nonce) == 10 and all(c in "0123456789abcdef" for c in nonce)
+
+
+def test_the_longest_in_budget_runner_name_is_exactly_the_dns_label():
+    """A 7-digit pull request number with a real nonce is 63 characters,
+    the whole label: a nonce or a digest one digit wider would pass 63,
+    and a limit moved off 63 would break the equality."""
+    from atlas_reviewer.runner import (
+        MAX_RUNNER_NAME_CHARS,
+        _Attempt,
+        _next_nonce,
+        lens_runner_name,
+    )
+
+    event = PrEvent("example-org/example-app", 9_999_999, "b" * 40)
+    name = _Attempt(lens_runner_name(event, "any-lens"), _next_nonce()).name
+    assert len(name) == MAX_RUNNER_NAME_CHARS == 63
+
+
+def test_an_owned_name_over_the_dns_label_is_refused_before_any_create():
+    """An 8-digit pull request number puts the nonce-bearing name at 64
+    characters. `run_disposable` creates nothing under it and does not
+    shorten it: the run fails with the length named, no API call is
+    made, and the ledger ends empty. Without the check in `_provision`
+    the fake would create the 64-character name and the run complete."""
     from atlas_reviewer.runner import lens_runner_name
 
-    event = PrEvent("example-org/example-app", 9_999_999_999_999, "b" * 40)
-    assert len(f"{lens_runner_name(event, 'any-lens')}-9f2e") <= 63
+    event = PrEvent("example-org/example-app", 10_000_000, "b" * 40)
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api,
+        ledger,
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=lens_runner_name(event, "any-lens"),
+        deadline_s=60.0,
+        clock=FakeClock(),
+        unique_names=True,
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "64 characters, over the 63-character DNS label" in outcome.report.note
+    assert api.calls == []
+    assert ledger.pending() == ()
+
+
+def test_a_callers_exact_name_over_the_dns_label_is_refused_too():
+    """The length check does not depend on the nonce: a run without
+    `unique_names` keeps the caller's exact name, and a 64-character one
+    is refused the same way, with no API call and an empty ledger. A
+    check that only held owned runs (`run.owned_names and len(...)`)
+    would let the fake create this name and the run complete."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api,
+        ledger,
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name="cqa-" + "x" * 60,
+        deadline_s=60.0,
+        clock=FakeClock(),
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "64 characters, over the 63-character DNS label" in outcome.report.note
+    assert api.calls == []
+    assert ledger.pending() == ()
 
 
 def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch):
