@@ -3517,6 +3517,56 @@ def test_a_slotted_sweep_chunk_script_removes_its_own_scratch_and_index(tmp_path
         assert f"{root}/index-stage-e7" in closing
 
 
+def _capture_names(script):
+    """Every capture file name a sweep chunk script mentions, slot suffix
+    included: `base_out`, `mut_err-e7` and the like."""
+    return set(re.findall(r"\b(?:base|mut)_(?:out|err)(?:-\w+)?", script))
+
+
+def test_two_slotted_sweep_chunk_scripts_share_no_capture_file(tmp_path):
+    """The capture files a chunk script redirects its edit and its run
+    into are written in the bridge root, where every exec's script runs,
+    so a script built with a slot names them under that slot: every
+    mention -- the redirects, the reads that build the tag line, a
+    mutant chunk's read of its edit's first line -- and the closing
+    `rm -rf`. Two scripts built with different slots then name none in
+    common. With the unslotted names (`base_out`, `mut_out`) both slots'
+    scripts name the same files and the disjointness assert fails; a
+    builder that slotted the redirect but not a reader, or not the
+    closing step, fails the per-script asserts. The default empty slot
+    keeps the bare names."""
+    import shlex
+
+    staged = Staged(
+        str(tmp_path / "root"),
+        "/usr/bin/git",
+        MappingProxyType({Rev.HEAD: "h" * 40}),
+        pytest=TrustedPython(SYSTEM_PYTHON, "3.12.3"),
+        shim_python=TrustedPython(SYSTEM_PYTHON, "3.12.3"),
+    )
+    spec = SweepSpec("clamp.py", 2, "negate-condition")
+    group = SweepGroup("clamp.py", ("test_clamp.py",), (spec,))
+    limits = ToolLimits(16 * 1024, 60)
+
+    def build(slot):
+        return {
+            "base": sweep_baseline_script(staged, group, limits, slot),
+            "mut": sweep_spec_script(staged, group, spec, limits, slot),
+        }
+
+    for slot in ("-e7", "-e8", ""):
+        for stem, script in build(slot).items():
+            names = {f"{stem}_out{slot}", f"{stem}_err{slot}"}
+            assert _capture_names(script) == names
+            closing = shlex.split(script.splitlines()[-1])
+            assert closing[:2] == ["rm", "-rf"]
+            assert names <= set(closing)
+    for stem in ("base", "mut"):
+        assert not _capture_names(build("-e7")[stem]) & _capture_names(
+            build("-e8")[stem]
+        )
+
+
 def test_added_lines_counts_a_line_whose_content_starts_with_plus():
     # The old `not startswith("+++")` guard dropped a genuinely added
     # line whose content begins with `++` (here `++counter`) and shifted
@@ -4427,6 +4477,55 @@ def test_every_sweep_exec_builds_under_its_own_scratch_root_and_index(tmp_path):
     assert len(slots) == 5  # the baseline, three mutants, one retry
     assert all(scratch == index for scratch, index in slots)
     assert len(set(slots)) == len(slots)
+
+
+def test_every_sweep_exec_names_its_capture_files_under_its_own_slot(tmp_path):
+    """The scripts the bridge's sweep launches carry the exec's slot on
+    their capture files as well as on the scratch root: a mutant's chunk
+    reads the first line of its `mut_out` to decide whether its edit
+    applied, so an exec that overlapped a hung earlier one on a shared
+    name could read the other's edit result. This reads every recorded
+    sweep launch of one `sweep` call, the failing chunk's retry included,
+    and asserts each names one out file and one err file, both suffixed
+    with the slot its scratch root carries. With the unslotted names the
+    launches name bare `base_out`/`mut_out` and the suffix assert
+    fails."""
+    silent = AlwaysSilentForOneSpecRule()
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", spec_rule=silent)
+
+    def body(bridge):
+        bridge.sweep(bridge.sweep_plan(CALC_TWO_GUARD_DIFF), clock=FakeClock())
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-captures",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    launches = [
+        call[2]
+        for call in sprites.calls
+        if call[0] == "exec"
+        and "atlas-detach-launch" in call[2]
+        and ("atlas-sweep" in call[2] or "atlas-baseline" in call[2])
+    ]
+    assert len(launches) == 5  # the baseline, three mutants, one retry
+    seen = set()
+    for launch in launches:
+        (slot,) = set(re.findall(r"/scratch(-\w+)/", launch))
+        names = _capture_names(launch)
+        assert len(names) == 2
+        assert all(name.endswith(slot) for name in names)
+        seen |= names
+    assert len(seen) == 10  # no capture file named by two launches
 
 
 def test_a_later_sweep_call_shares_no_scratch_with_an_earlier_one(tmp_path):
