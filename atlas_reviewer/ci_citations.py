@@ -24,8 +24,14 @@ What counts as cited, and what is never listed:
 
 - A run id is cited by digits after the run words -- "run 43429340358",
   "run: 43429340358", "run #43429340358", "run `43429340358`",
-  "run id 43429340358", "runs 43429340358" -- or by a `/actions/runs/<id>`
-  URL. A run id is a long figure (an Actions run id carries at least eight
+  "run id 43429340358", "runs 43429340358" -- by every id of a comma-
+  separated list after "run id", "run ids" or "runs" ("run ids: A, B",
+  "runs A, B and C"; a singular "run A, B" cites only A, since a figure
+  after a comma there is prose more often than a second run) -- by the id
+  directly after `gh run view` ("gh run view 43429340358 --log-failed";
+  a flag between "view" and the id, as in "gh run view --job 12345678",
+  stops the citation, since the figure then belongs to the flag) -- or by
+  a `/actions/runs/<id>` URL. A run id is a long figure (an Actions run id carries at least eight
   digits today), so a shorter number after the run words is a count, not a
   citation -- "runs 4 shards" and "run 3 times" are prose -- and the
   digits end at a non-alphanumeric character, so a SHA's digits are never
@@ -83,10 +89,26 @@ SUBJECT_WHERE = "a commit subject"
 # and the gap stays on the citation's own line, so a paragraph ending in
 # "run" and a number opening the next is prose.
 _RUN_ID = re.compile(r"(?i)\brun\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])")
+# "run id" / "run ids" / "runs" take a list: the first id, then any number of
+# further ids each after a comma (and an optional "and"). Every id in the
+# list ends at a non-alphanumeric character like a lone one, so a list stops
+# at the first item that is not a run id's shape. The singular "run" takes
+# no list: "run 12345678, 20000000 bytes" cites only the first figure.
+_LIST_TAIL = r"((?:[ \t]*,[ \t]*(?:and[ \t]+)?`?#?\d{8,}`?(?![0-9A-Za-z]))*)"
 _RUN_ID_WORDS = re.compile(
     r"(?i)\brun[ \t]+ids?\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])"
+    + _LIST_TAIL
 )
-_RUNS = re.compile(r"(?i)\bruns\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])")
+_RUNS = re.compile(
+    r"(?i)\bruns\b[ \t]*(?:[:#][ \t]*)*`?(\d{8,})`?(?![0-9A-Za-z])" + _LIST_TAIL
+)
+# `gh run view <id>`: the id directly after "view", so a flag that takes a
+# value ("--job 12345678") is never read as the run id; flags after the id
+# ("--log-failed") are not part of the match.
+_GH_RUN_VIEW = re.compile(
+    r"(?i)\bgh[ \t]+run[ \t]+view[ \t]+`?#?(\d{8,})`?(?![0-9A-Za-z])"
+)
+_LIST_ID = re.compile(r"\d{8,}")
 _RUN_URL = re.compile(r"/actions/runs/(\d+)")
 # A 7-to-40-hex token in either case, delimited by non-hex on both sides,
 # so a longer hex run (a 64-character digest) matches nowhere inside
@@ -192,12 +214,17 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
         # run-word citations follow the text, not the pattern list; the
         # URL citations and the SHAs follow them.
         figures = sorted(
-            (match.start(), match.group(1))
-            for pattern in (_RUN_ID, _RUN_ID_WORDS, _RUNS)
+            (
+                (match.start(), [match.group(1), *_LIST_ID.findall(match.group(2))])
+                if pattern in (_RUN_ID_WORDS, _RUNS)
+                else (match.start(), [match.group(1)])
+            )
+            for pattern in (_RUN_ID, _RUN_ID_WORDS, _RUNS, _GH_RUN_VIEW)
             for match in pattern.finditer(text)
         )
-        for _, digits in figures:
-            add_run(int(digits), where)
+        for _, ids in figures:
+            for digits in ids:
+                add_run(int(digits), where)
         for match in _RUN_URL.finditer(text):
             add_run(int(match.group(1)), where)
         for match in _SHA.finditer(text):

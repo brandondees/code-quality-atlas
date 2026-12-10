@@ -2232,7 +2232,11 @@ that id in the evidence. A lineage commit cited as a commit, the reviewed
 head, the base and a run id the evidence holds are never listed, and with
 nothing to list the section says "None.". An incomplete gather -- a fetch
 failure or an omission -- says the evidence is incomplete instead of
-claiming absence. The section ports the Claude Code procedure's reads that
+claiming absence. A run id is read from the run words ("run N", "run id N",
+"runs N"), from every id of a comma-separated list after "run id", "run
+ids" or "runs" ("run ids: A, B"), from the figure directly after `gh run
+view`, and from a `/actions/runs/<id>` URL; a figure shorter than eight
+digits is not a run id in any of them. The section ports the Claude Code procedure's reads that
 make a stale citation visible there -- `commands/atlas-review-pr.md`'s
 data rule (the PR's description, its commit messages and its CI state are
 review data the routine can look up live),
