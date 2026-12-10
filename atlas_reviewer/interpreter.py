@@ -45,6 +45,10 @@ PYENV_VERSIONS = f"{PYENV_ROOT}/versions"
 SYSTEM_PYTHON = "/usr/bin/python3"
 NEUTRAL_DIR = "/tmp/atlas-neutral"
 PYTHON_PLACEHOLDER = "{python}"
+# The image's own uv, named by absolute path so a setup command never
+# resolves it through PATH (Sprites 2 beta image, probed 2026-12-10).
+UV_PLACEHOLDER = "{uv}"
+UV_PATH = "/.sprite/bin/uv"
 PYTHON_TAG = "atlas-python"
 DIAG_TAG = "atlas-diag"
 _VERSION = r"(\d+)\.(\d+)\.(\d+)"

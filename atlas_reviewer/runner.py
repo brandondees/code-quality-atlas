@@ -115,6 +115,8 @@ from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
     SYSTEM_PYTHON,
+    UV_PATH,
+    UV_PLACEHOLDER,
     DiagnosticSpec,
     TrustedPython,
     bounded,
@@ -2908,7 +2910,11 @@ def setup_command_script(
     default-branch `REVIEW.md` grammar's output, so quoting is
     belt-and-braces, not the containment guarantee."""
     argv = [
-        python.quoted if token == PYTHON_PLACEHOLDER else shlex.quote(token)
+        python.quoted
+        if token == PYTHON_PLACEHOLDER
+        else shlex.quote(UV_PATH)
+        if token == UV_PLACEHOLDER
+        else shlex.quote(token)
         for token in command
     ]
     return (
@@ -2993,7 +2999,8 @@ def _setup_phase(run: _Run) -> None:
         )  # fmt: skip
         if code != 0:
             raise BoundaryError(
-                f"setup command {n} failed (exit {code}): "
+                f"setup command {n} failed (exit {code}) with the resolved "
+                f"interpreter {python.path} ({python.version}): "
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
 
