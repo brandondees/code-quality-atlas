@@ -1213,11 +1213,10 @@ def test_a_window_ending_on_a_clean_boundary_keeps_its_final_word():
 def test_a_run_ending_exactly_at_the_window_also_keeps_its_final_word():
     """Round-1 review nit on #1193: the sibling of the case above, with
     the two checked bytes swapped -- the window's own last kept byte
-    ends a complete word on its own (a token character, `TAIL`'s `L`),
-    and the first byte the window *drops* is the one that isn't a token
-    character (a space). Pins that the guard needs both edges to be
-    token characters, not either one: `_TOKEN_TAIL.match(edge) or
-    _TOKEN_TAIL.match(dropped_byte)` passes the sibling test above but
+    ends a complete word on its own (non-space, `TAIL`'s `L`), and the
+    first byte the window *drops* is the one that's whitespace. Pins
+    that the guard needs both edges to be non-space, not either one:
+    an `or` in place of the `and` passes the sibling test above but
     fails this one -- checked directly against the live code before
     settling on `and`, not just asserted in prose."""
     from atlas_reviewer.openrouter import key_refusal_or_boundary
@@ -1228,6 +1227,27 @@ def test_a_run_ending_exactly_at_the_window_also_keeps_its_final_word():
     assert len(padding + b"TAIL") == _EXCERPT_SCAN_BYTES
     error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
     assert error.body_excerpt == "TAIL"
+
+
+def test_an_assignment_value_straddling_the_window_still_cannot_leak():
+    """CodeRabbit finding on #1193 (Major, security): `_TOKEN_TAIL`'s
+    charset doesn't cover every character an assignment-shaped value
+    allows (`redact._ASSIGNMENT`/`_LOOSE_VALUE` permit `!` and other
+    punctuation `_TOKEN_TAIL` excludes). The window cut used to land on
+    `password=abc!defgh` right after the `c`, see a non-`_TOKEN_TAIL`
+    `!` as the first dropped byte, wrongly call that a clean boundary,
+    and ship `password=abc` -- too short for `_ASSIGNMENT`'s own
+    8-character minimum to catch, and raw. The fix drops the whole
+    straddling non-whitespace run, not just a `_TOKEN_TAIL`-shaped one."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - len(b"password=abc"))
+    body = padding + b"password=abc!defgh"
+    assert len(padding + b"password=abc") == _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert "password=abc" not in error.body_excerpt
+    assert "abc" not in error.body_excerpt
 
 
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():

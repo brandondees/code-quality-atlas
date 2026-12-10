@@ -105,6 +105,21 @@ classes the shape scrubber's patterns know -- the bearer token's
 token's slash-separated segments -- so a cut can never leave a fragment
 of any shape the scrubber knows."""
 
+_NON_SPACE_TAIL = re.compile(r"\S+$")
+"""A non-whitespace run at the scan window's own boundary (issue #1048,
+round-2 review of #1193): broader than `_TOKEN_TAIL`, because an
+assignment-shaped value (`redact._ASSIGNMENT`/`_LOOSE_VALUE`) allows
+punctuation `_TOKEN_TAIL` doesn't cover (e.g. `!`) -- a `password=abc!`
+window cut has a non-token `!` as its last byte, which `_TOKEN_TAIL`
+alone would read as "the window already ends on a boundary" and wrongly
+skip the backout, leaving `password=abc` (too short for `_ASSIGNMENT`'s
+own 8-character minimum to catch) in the excerpt. `_TOKEN_TAIL` is still
+safe for the *final* cut below: by the time that cut runs, `redact()`
+has already scrubbed the complete text, so a known shape is never split
+there. The window cut runs *before* `redact()` ever sees the text, so it
+can't rely on the scrubber having already redacted a value straddling
+the boundary -- it has to drop the whole ambiguous tail itself."""
+
 BODY_DETAIL_MARKER = " (body: "
 """The separator a failure detail writes before the error's body excerpt
 (`lens_loop._failure_detail`). The controller part of a detail -- the
@@ -123,14 +138,17 @@ def body_excerpt(body: bytes | None) -> str:
     full, so the redaction guarantee below is unchanged, but the work
     stays bounded instead of scaling with a body the transport let
     through at up to 50 MiB. When the window itself is the cut (the body
-    is longer than the window) *and* a token run actually straddles it,
-    that run is backed out of the decoded text *before* it reaches the
-    scrubber, the same shape of fragment the final cut below guards
-    against -- otherwise a credential split by the window, not the final
-    cut, could be too short for the scrubber's own patterns to
-    recognise, and a body whose flattened, window-cut text is already
-    under `ERROR_BODY_CHARS` would reach `return text` without ever
-    exercising that cut's own backout.
+    is longer than the window) *and* a non-whitespace run actually
+    straddles it, that whole trailing run is backed out of the decoded
+    text *before* it reaches the scrubber, the same shape of fragment
+    the final cut below guards against -- otherwise a credential or an
+    assignment-shaped value split by the window, not the final cut,
+    could be too short for the scrubber's own patterns to recognise
+    (`_NON_SPACE_TAIL`'s own docstring has the `password=abc!defgh`
+    repro that motivated using it here instead of `_TOKEN_TAIL`), and a
+    body whose flattened, window-cut text is already under
+    `ERROR_BODY_CHARS` would reach `return text` without ever exercising
+    that cut's own backout.
     The flattened body is scrubbed of its known credential shapes before
     the cut (issue #1047): a secret the shape scrubber knows is redacted
     whole, so no cut can split it, and the rest stays raw for the
@@ -146,12 +164,13 @@ def body_excerpt(body: bytes | None) -> str:
         body[:_EXCERPT_SCAN_BYTES].decode("utf-8", errors="replace").split()
     )
     if window_cut:
-        # A run only straddles the window if the last byte the window
-        # keeps AND the first byte it drops are both token characters;
+        # A word or value only straddles the window if the last byte the
+        # window keeps AND the first byte it drops are both non-space;
         # decoded one at a time so an incomplete multi-byte sequence at
-        # either edge reads as a replacement character, not a token one.
-        # When the window's own last byte already isn't a token
-        # character, whatever run precedes it ended inside the window on
+        # either edge reads as a replacement character, which also
+        # counts as non-space (the conservative direction: back out when
+        # uncertain). When the window's own last byte is already
+        # whitespace, whatever preceded it ended inside the window on
         # its own, and the final word stands -- the same "ends on a
         # boundary" case the final cut below makes (round-2 review nit
         # on #1191).
@@ -161,10 +180,8 @@ def body_excerpt(body: bytes | None) -> str:
         dropped_byte = body[_EXCERPT_SCAN_BYTES : _EXCERPT_SCAN_BYTES + 1].decode(
             "utf-8", errors="replace"
         )
-        if _TOKEN_TAIL.match(edge) and _TOKEN_TAIL.match(dropped_byte):
-            run = _TOKEN_TAIL.search(text)
-            if run is not None:
-                text = text[: run.start()].rstrip()
+        if not edge.isspace() and not dropped_byte.isspace():
+            text = _NON_SPACE_TAIL.sub("", text).rstrip()
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
