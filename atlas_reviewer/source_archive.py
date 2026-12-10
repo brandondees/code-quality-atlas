@@ -72,8 +72,8 @@ MAX_METADATA_BYTES = 1024 * 1024
 # binary size: 16 MiB for 50,000 members (D39), four times that when
 # the member default went to 200,000 -- about 335 bytes a member
 # (64 MiB / 200,000). `source_limits` scales a member count raised
-# above the default at 384 bytes a member instead, a separate figure
-# with no recorded basis, so the total steps up from 64 MiB to
+# above the default at `METADATA_BYTES_PER_MEMBER` (384) instead, a
+# separate figure with no recorded basis, so the total steps up from 64 MiB to
 # 76,800,384 bytes at 200,001 members.
 MAX_METADATA_TOTAL_BYTES = 64 * 1024 * 1024
 # PATH_MAX; a longer name is never a source path.
