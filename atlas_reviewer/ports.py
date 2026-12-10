@@ -145,9 +145,25 @@ def body_excerpt(body: bytes | None) -> str:
         body[:_EXCERPT_SCAN_BYTES].decode("utf-8", errors="replace").split()
     )
     if window_cut:
-        run = _TOKEN_TAIL.search(text)
-        if run is not None:
-            text = text[: run.start()].rstrip()
+        # A run only straddles the window if the last byte the window
+        # keeps AND the first byte it drops are both token characters;
+        # decoded one at a time so an incomplete multi-byte sequence at
+        # either edge reads as a replacement character, not a token one.
+        # When the window's own last byte already isn't a token
+        # character, whatever run precedes it ended inside the window on
+        # its own, and the final word stands -- the same "ends on a
+        # boundary" case the final cut below makes (round-2 review nit
+        # on #1191).
+        edge = body[_EXCERPT_SCAN_BYTES - 1 : _EXCERPT_SCAN_BYTES].decode(
+            "utf-8", errors="replace"
+        )
+        following = body[_EXCERPT_SCAN_BYTES : _EXCERPT_SCAN_BYTES + 1].decode(
+            "utf-8", errors="replace"
+        )
+        if _TOKEN_TAIL.match(edge) and _TOKEN_TAIL.match(following):
+            run = _TOKEN_TAIL.search(text)
+            if run is not None:
+                text = text[: run.start()].rstrip()
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
