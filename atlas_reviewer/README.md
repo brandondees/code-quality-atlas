@@ -970,9 +970,9 @@ program) — `review_setup_commands: {python} -m pip install pytest` or
 unusable value or a repeated key runs no setup phase and is named with a
 note that never echoes the rejected text; a command that exits non-zero
 does not end the review (D1203): the failure is recorded in the trace, the
-run goes on to the verified deny-all flip, and `run_tests`, `mutate` and the
-sweep are refused by name with the failure as the reason (`bash` is not
-gated), so a half-built environment never produces a test result. A command
+run goes on to the verified deny-all flip, and `run_tests` (an approved
+proposed command included), `mutate`, the sweep and the grounding pre-pass
+are refused by name with the failure as the reason (`bash` is not gated), so a half-built environment never produces a test result. A command
 that times out, or outlives its budget, still fails the run, as does any
 failure of the phase's own machinery. A `review_setup_files:` line names
 the **default-branch files the setup commands read** — repo-root-relative

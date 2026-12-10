@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from atlas_reviewer.bridge import Status, run_bridge
+from atlas_reviewer.bridge_args import Call
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.cli import (
     _SETUP_FETCH_NOTE,
@@ -23,6 +24,7 @@ from atlas_reviewer.cli import (
 )
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import PYENV_PYTHON, ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.grounding import GroundingCommand
 from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import parse_setup_commands, read_repo_config
@@ -37,7 +39,7 @@ from atlas_reviewer.runner import (
 from atlas_reviewer.sprite_hold import hold_script
 
 from .helpers import HEAD, OLD, FakeClock, hold_call, source_tarball
-from .test_bridge_runs import framed
+from .test_bridge_runs import CALC_SWEEP_DIFF, SUITE, SWEEP_MODULE, framed
 from .test_bridge_runs import staged as staged_reply
 
 LINE = "review_setup_commands: {value}"
@@ -1074,10 +1076,29 @@ def test_a_tolerated_failure_withholds_the_test_interpreter_by_name(tmp_path):
         )
     )
     results = []
+    declared = []
+    grounded = []
+    swept = []
 
     def body(bridge):
         assert bridge.staged.pytest is None
         assert bridge.staged.shim_python is not None
+        # An approved proposed command passes the built-in gate on a
+        # runner with no pytest, so the gate itself is read directly.
+        declared.append(
+            bridge._runner_gates(
+                Call("run_tests", (("command", "sh run.sh"),)), "sh run.sh", 0.0
+            )
+        )
+        grounded.extend(
+            bridge.grounding(
+                (GroundingCommand("type", "mypy .", "mypy", "ci.yml"),),
+                clock=FakeClock(),
+            )
+        )
+        swept.extend(
+            bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=FakeClock())
+        )
         results.append(bridge.call("run_tests", {}))
         results.append(
             bridge.call(
@@ -1090,7 +1111,12 @@ def test_a_tolerated_failure_withholds_the_test_interpreter_by_name(tmp_path):
     report = run_bridge(
         sprites,
         MemoryLedger(),
-        _trees(),
+        SourceTrees(
+            source_tarball({**SUITE, "clamp.py": SWEEP_MODULE}),
+            source_tarball({**SUITE, "clamp.py": SWEEP_MODULE}),
+            OLD,
+            HEAD,
+        ),
         body,
         redactor=Redactor(),
         changed=frozenset({"calc.py"}),
@@ -1105,3 +1131,18 @@ def test_a_tolerated_failure_withholds_the_test_interpreter_by_name(tmp_path):
         assert result.status is Status.UNAVAILABLE
         assert "the repo's declared setup did not complete" in result.error.text
         assert "setup command 1 failed" in result.error.text
+    # The proposed command, the grounding pre-pass and the sweep are held
+    # back for the same reason: a declared mypy or pytest would report the
+    # half-built environment's missing imports as findings.
+    (gate,) = declared
+    assert gate is not None and gate.status is Status.UNAVAILABLE
+    assert "setup command 1 failed" in gate.error.text
+    (ground,) = grounded
+    assert "the repo's declared setup did not complete" in ground.note
+    assert swept
+    assert all(
+        v.outcome == "inconclusive"
+        and v.note.startswith("the repo's declared setup did not complete")
+        and "so the sweep could not run it" not in v.note
+        for v in swept
+    )
