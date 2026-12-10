@@ -2295,6 +2295,43 @@ def test_a_failed_pause_save_restores_a_superseded_post(tmp_path, monkeypatch):
     assert job.cancel.is_set()
 
 
+def test_a_failed_pause_save_keeps_the_draft_and_the_posting_job(tmp_path, monkeypatch):
+    """``_stopped_or_superseded`` logs a failed stop save and returns.
+
+    A mutant that drops the ``try`` lets the OSError reach ``_fail_closed``
+    through ``run_one``, which settles the job FAILED and deletes draft.md.
+    Here the call is made directly, so the claim is only that hop: the
+    job stays POSTING, the draft stays, and a worker error is recorded.
+    """
+    import atlas_reviewer.service_queue as queue_mod
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("the review\n", encoding="utf-8")
+    board.enqueue(event, at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    job.cancel.set()
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk")
+
+    monkeypatch.setattr(queue_mod, "_store", boom)
+    worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
+    assert job.state is JobState.POSTING
+    assert (directory / "draft.md").exists()
+    assert any(
+        record.step == "worker error" and "stop save failed" in (record.error or "")
+        for record in worker._telemetry.events
+    )
+
+
 def test_releasing_a_superseded_claim_does_not_leave_it_queued(tmp_path):
     board = Board(tmp_path / "queue.json")
     moment = datetime(2026, 11, 12, 20, tzinfo=UTC)
