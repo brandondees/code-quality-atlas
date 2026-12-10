@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import posixpath
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -52,7 +53,10 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
-BRIDGE_ROOT = "/work/bridge"
+# Under /tmp, which every exec user can create in: the sprite exec user is
+# not root on the Sprites 2 beta, and `/` is root-owned with no `/work`.
+# The resolve script checks the root is this exec's own, not a symlink.
+BRIDGE_ROOT = "/tmp/atlas-bridge"
 GIT_PATHS = ("/usr/bin/git", "/bin/git")
 GIT_TAG = "atlas-git"
 ROOT_TAG = "atlas-root-unwritable"
@@ -341,12 +345,19 @@ def git_resolve_script(
         # "Permission denied" (live review, 2026-12-10).
         # The failure line carries what names the cause on one line:
         # `mkdir`'s own complaint and the listings of the root, `/` and
-        # `/work` (their owners and modes), newlines folded to spaces.
+        # the root's parent (their owners and modes), newlines folded to
+        # spaces.
+        # Under a world-writable parent the root must also be this
+        # exec's own, and no symlink: `mkdir -p` and `[ -w ]` pass for a
+        # directory another uid made first, which a name under `/tmp`
+        # lets anyone do (review of D1195).
         f"r=ok; if e=$(mkdir -p {quote(root)}/trees 2>&1) "
+        f"&& [ ! -L {quote(root)} ] && [ ! -L {quote(root)}/trees ] "
+        f"&& [ -O {quote(root)} ] && [ -O {quote(root)}/trees ] "
         f"&& [ -w {quote(root)} ] && [ -w {quote(root)}/trees ]; then "
         f"{ancestor_search_steps(root)}; else r=bad; "
         f"echo \"{ROOT_TAG}:$(id -u):mkdir=[$(printf '%s' \"$e\" | tr '\\n' ' ')] "
-        f"$(ls -ld {quote(root)} / /work 2>&1 | tr '\\n' ' ')\"; fi; "
+        f"$(ls -ld {quote(root)} / {quote(posixpath.dirname(root))} 2>&1 | tr '\\n' ' ')\"; fi; "
         f"g=''; for p in {candidates}; do "
         'if [ -z "$g" ] && [ -f "$p" ] && [ -x "$p" ]; then g=$p; fi; done; '
         f'if [ -n "$g" ]; then echo "{GIT_TAG}:$g"; "$g" --version; '
@@ -859,7 +870,7 @@ def choose_git(code: int | None, text: str) -> tuple[str, str]:
         _, _, detail = text.rpartition(f"{ROOT_TAG}:")
         raise BoundaryError(
             "the bridge root is not writable by the staging user "
-            "(uid:mkdir output and listings of the root, / and /work): "
+            "(uid:mkdir output and listings of the root, / and the root's parent): "
             f"{guest_text(detail.partition(chr(10))[0], ROOT_DETAIL_CHARS)}"
         )
     _, found, after = text.rpartition(f"{GIT_TAG}:")

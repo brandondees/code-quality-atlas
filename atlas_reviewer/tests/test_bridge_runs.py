@@ -1487,7 +1487,7 @@ def test_the_default_execution_caps_sit_below_the_default_call_cap():
 
 def test_the_built_argv_is_pytest_module_mode_isolated_and_fixed():
     staged = Staged(
-        "/work/bridge",
+        "/tmp/atlas-bridge",
         "/usr/bin/git",
         MappingProxyType({Rev.HEAD: "h" * 40}),
         pytest=choose_pytest(f"atlas-pytest:{PYTEST}:3.12.3\n", (PYTEST,)),
@@ -2448,6 +2448,56 @@ def test_a_root_that_exists_but_is_not_writable_fails_the_resolve_exec_by_name(
     assert f"{ROOT_TAG}:" in done.stdout
     with pytest.raises(BoundaryError, match="bridge root is not writable"):
         choose_git(done.returncode, done.stdout)
+
+
+def test_a_root_that_is_a_symlink_fails_the_resolve_exec_by_name(tmp_path):
+    """A name under a world-writable parent can be pre-made by anyone: a
+    symlink at the root's path must fail the probe, not be written through."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG, choose_git
+
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "trees").mkdir(parents=True)
+    root = tmp_path / "bridge"
+    root.symlink_to(elsewhere)
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+    with pytest.raises(BoundaryError, match="bridge root is not writable"):
+        choose_git(done.returncode, done.stdout)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="chown to another uid needs root")
+def test_a_root_owned_by_another_uid_fails_the_resolve_exec_by_name(tmp_path):
+    """A root another uid created first passes `mkdir -p` and `[ -w ]` (mode
+    777) but is not this exec's own: the probe fails by name."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG
+
+    root = tmp_path / "bridge"
+    (root / "trees").mkdir(parents=True)
+    for d in (root, root / "trees"):
+        os.chown(d, 65534, 65534)
+        os.chmod(d, 0o777)
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+
+
+def test_the_bridge_root_lives_under_tmp():
+    from atlas_reviewer.bridge_staging import BRIDGE_ROOT
+
+    assert BRIDGE_ROOT == "/tmp/atlas-bridge"
 
 
 def test_a_refused_ancestor_chmod_does_not_fail_the_resolve_exec(tmp_path):
