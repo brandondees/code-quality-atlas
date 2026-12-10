@@ -500,10 +500,15 @@ def _gather_job_log(ctx: _Ctx, job: Job) -> None:
         )
         return
     except KnownAbsentError:
-        ctx.out.accepted_gaps.append(
+        gap = (
             f"log of job:{job.job_id}: expired from GitHub, not restorable "
             "(named by the fixture's known-absent-logs.json)"
         )
+        ctx.out.accepted_gaps.append(gap)
+        # Also a note: notes reach the draft on every path and are part of
+        # the snapshot digest, so the one-shot path and the evidence digest
+        # see the gap too (round-1 review of #1013).
+        ctx.out.notes.append(f"Accepted fixture gap: {gap}")
         return
     except BoundaryError as exc:
         ctx.out.failures.append(Missing(key, f"could not fetch: {exc}"))

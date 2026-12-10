@@ -1048,6 +1048,10 @@ def test_a_known_absent_log_is_an_accepted_gap_not_a_failure(tmp_path):
     (root / "known-absent-logs.json").write_text("[7001]")
     out = gather(FixtureGitHub(root))
     assert [g for g in out.accepted_gaps if "job:7001" in g]
+    # The gap is also a note, which the draft and the snapshot digest
+    # carry on every path; the mutant that drops the note leaves the
+    # one-shot path and the digest blind to it.
+    assert [n for n in out.notes if "Accepted fixture gap" in n and "job:7001" in n]
     assert "ci / test" not in missing_reasons(out)
     assert not [o for o in out.omissions if "7001" in o.source]
 

@@ -1126,7 +1126,9 @@ class OpenRouterProvider:
         `reasoning: {"enabled": false}` in place of the reasoning hint, and
         refuses the call when some selected endpoint does not list
         `reasoning`, since a route that cannot be told to stop thinking is
-        not one the caller's pin holds on."""
+        not one the caller's pin holds on. A model with no reasoning
+        parameter at all is refused the same way: the pin is the
+        benchmark's, so a judge model that cannot be pinned is not used."""
         if self._key_status is None:
             self._refused(
                 BudgetRefusedError("refusing inference: key preflight has not passed")
