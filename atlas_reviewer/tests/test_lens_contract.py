@@ -164,13 +164,21 @@ def test_a_finding_with_no_confidence_key_is_unknown():
         float("nan"),
         float("inf"),
         float("-inf"),
+        10**400,
+        -(10**400),
     ],
 )
 def test_an_invalid_confidence_is_unknown_not_a_contract_error(value):
     """Missing, the wrong type, out of range, or NaN/inf all read as
     unknown -- never a dropped finding and never a refused reply, unlike
     an unknown severity (issue #907's contract: confidence is never
-    guessed or clamped, and an unusable value never costs the finding)."""
+    guessed or clamped, and an unusable value never costs the finding).
+
+    The two oversized ints (`10**400`) pin a real bug: an earlier
+    version of `confidence_from` called `math.isfinite` before the
+    range check, which raises `OverflowError` converting an int this
+    large to `float` -- an exception this function promises never to
+    raise, surfaced by review on PR #1218."""
     (f,) = parse_reply(reply(finding(confidence=value))).findings
     assert f.confidence is None
     assert f.severity is Severity.MAJOR

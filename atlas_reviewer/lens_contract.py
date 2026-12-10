@@ -23,7 +23,6 @@ never guessed or clamped into range."""
 from __future__ import annotations
 
 import json
-import math
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -304,10 +303,18 @@ def confidence_from(value: Any) -> float | None:
     refuse the reply, so this never raises; it is also never guessed or
     clamped into range. Shared with `attestation.py`'s ledger read-back,
     so a value written by this parser and one read back from a stored
-    record are judged the same way."""
+    record are judged the same way.
+
+    The range check alone -- not `math.isfinite` -- is what rejects
+    `NaN`/`inf` here: both fail every comparison against `0.0`/`1.0` by
+    IEEE 754's own rules, so the comparison already excludes them. Using
+    `math.isfinite` first would convert an arbitrary-precision `int` to
+    `float` to test it, which raises `OverflowError` on one too large to
+    represent (e.g. a stored or replied `confidence` of `10**400`) --
+    exactly the exception this function promises never to raise."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+    if not 0.0 <= value <= 1.0:
         return None
     return float(value)
 

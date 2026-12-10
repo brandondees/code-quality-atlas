@@ -122,6 +122,16 @@ def test_a_run_directory_round_trips_and_optional_counts_may_be_null(tmp_path: P
             lambda body: body["findings"][0].update(confidence=float("nan")),
             "confidence must be",
         ),
+        (
+            # Pins a real bug (surfaced by review on PR #1218): an
+            # earlier `_optional_confidence` called `math.isfinite`
+            # before the range check, which raises `OverflowError`
+            # converting an int this large to `float` -- an
+            # unhandled exception instead of this validator's own
+            # `EvalFormatError`.
+            lambda body: body["findings"][0].update(confidence=10**400),
+            "confidence must be",
+        ),
         (lambda body: body.update(model="  "), "model must be a non-empty string"),
         (
             lambda body: body.update(head_sha="72c56eb"),

@@ -962,14 +962,20 @@ def _optional_confidence(
     anything else out of `[0, 1]` is refused outright rather than
     degraded to unknown -- a run file is this suite's own export, not
     untrusted model output, so a bad value here is a bug worth failing
-    loudly on, unlike the lens contract's own leniency rule for it."""
+    loudly on, unlike the lens contract's own leniency rule for it.
+
+    The range comparison alone rejects `NaN`/`inf` (both fail every
+    comparison against `0.0`/`1.0`) and any out-of-range `int`, however
+    large -- deliberately not `math.isfinite`, which would first convert
+    an arbitrary-precision `int` to `float` and raise `OverflowError` on
+    one too large to represent (e.g. `10**400`), short-circuiting past
+    this function's own `EvalFormatError`."""
     if key not in body or body[key] is None:
         return None
     value = body[key]
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(value)
         or not 0.0 <= value <= 1.0
     ):
         raise EvalFormatError(f"{name} {key} must be a number in [0, 1]")
