@@ -2438,6 +2438,28 @@ def test_pipefail_is_positional_within_a_line_and_last_set_wins():
     assert shapes[on_again] is False
 
 
+def test_a_set_that_is_a_pipeline_element_sets_nothing():
+    """A `set -o pipefail` joined to its neighbour by `|` runs in a
+    subshell, so it does not cover the pipeline it is part of: both the
+    trailing form (`check | set -o pipefail`) and the leading form
+    (`set -o pipefail | check`) still mark. A mutant that reads every
+    `set` segment whatever its separators backs both pipelines."""
+    trail = "python3 -m pytest tests_ptrail/ -q | set -o pipefail"
+    lead = "set -o pipefail | python3 -m pytest tests_plead/ -q"
+    plan = grounding_plan(
+        {
+            ".github/workflows/ci.yml": (
+                "name: ci\njobs:\n  gated:\n    steps:\n"
+                f"      - run: {trail}\n"
+                f"      - run: {lead}\n"
+            ).encode()
+        }
+    )
+    shapes = {command.command: command.failure_swallowed for command in plan.commands}
+    assert shapes[trail] is True
+    assert shapes[lead] is True
+
+
 def test_a_check_left_of_any_continuation_is_not_proven():
     """bash's errexit does not exit on a non-final left-side failure --
     `check && next` with a red check runs `next` and ends green -- so a

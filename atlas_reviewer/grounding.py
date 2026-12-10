@@ -663,8 +663,10 @@ def _workflow_commands(
                 # the state updates before the line's own commands are
                 # classified -- a `set -o pipefail` above a pipeline makes
                 # the pipeline backable, one below it does not. A set to
-                # the right of a check on the same line needs a `;`, `&&`
-                # or `||` after the check, which marks it as chained.
+                # the right of a check on the same line is chained
+                # behind a `;`, `&&` or `||` after the check, which marks
+                # it; a set joined to the check by `|` is a subshell's
+                # and counts for nothing.
                 pipefail_on = _pipefail_after(pipefail_on, line)
                 chain = _CHAIN_SPLIT.split(line)
                 segments = chain[0::2]
@@ -751,8 +753,18 @@ def _defaults_shell(mapping: Mapping[str, object]) -> str | None:
 def _pipefail_after(pipefail_on: bool, line: str) -> bool:
     """The pipefail state after one run line: the line's own `set -o
     pipefail` / `set +o pipefail` segments, the last one winning, else
-    the state it inherited."""
-    for segment in _CHAIN_SPLIT.split(line)[0::2]:
+    the state it inherited. A `set` that is an element of a pipeline
+    (joined to a neighbour by `|`) runs in a subshell and counts for
+    nothing."""
+    parts = _CHAIN_SPLIT.split(line)
+    for index in range(0, len(parts), 2):
+        # A pipeline element runs in a subshell, so a `set` joined to its
+        # neighbour by `|` sets nothing for the line.
+        if (index > 0 and parts[index - 1] == "|") or (
+            index + 1 < len(parts) and parts[index + 1] == "|"
+        ):
+            continue
+        segment = parts[index]
         stripped = segment.strip().rstrip(";").strip() if segment else ""
         if stripped == "set -o pipefail":
             pipefail_on = True
