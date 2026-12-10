@@ -228,7 +228,7 @@ def _tier_floor_section(
     served_tiers: frozenset[str] = frozenset(),
 ) -> str:
     """The model-tier floor (D1173): a closed list, so the page never
-    renders a stored value it did not offer. D1191: the section names
+    renders a stored value it did not offer. D1178: the section names
     the tiers this page's configuration has a model for, and warns when
     the current floor is not one of them."""
     current = model_tier_floor if model_tier_floor in _TIER_OPTIONS else ""

@@ -676,7 +676,7 @@ def test_an_unknown_tier_floor_is_refused_and_changes_nothing(tmp_path: Path) ->
 def test_the_page_warns_when_the_floor_names_a_tier_with_no_model(
     tmp_path: Path,
 ) -> None:
-    """D1191: the page reads which tiers the operator named a model for
+    """D1178: the page reads which tiers the operator named a model for
     and says when a strong floor would run on the standard model."""
     from atlas_settings.phrases import TIER_FLOOR_UNSERVED
 

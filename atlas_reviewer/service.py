@@ -3912,7 +3912,7 @@ def tier_routes_served(
     transport: Transport,
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
 ) -> bool:
-    """The boot check on the model tiers' routes (D1191): False when a
+    """The boot check on the model tiers' routes (D1178): False when a
     tier's model has no eligible endpoint on a route a review may take,
     with each such route logged. A route that could not be checked is
     logged and does not stop the boot. An offline service makes no model

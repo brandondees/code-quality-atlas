@@ -24,7 +24,7 @@ is chosen once, before the picker runs.
 
 The provider pin is not per tier. `ATLAS_PROVIDERS`, `--providers` and a
 funding source's providers apply to whichever model the tier names.
-D1191: the service checks at boot that each tier's model has an
+D1178: the service checks at boot that each tier's model has an
 eligible endpoint on every route a review may take (`tier_check`), and
 does not start when one has none. Where that check could not read the
 endpoint list, or outside the service, a tier model those providers do

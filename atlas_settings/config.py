@@ -22,7 +22,7 @@ operator section, added with this stack's final layer, documents each
 variable's purpose, required-or-optional status, and default; nothing
 here is set in any deployment yet.
 
-D1191: the page also reads the service's two tier-model variables
+D1178: the page also reads the service's two tier-model variables
 (`ATLAS_MODEL_FAST`, `ATLAS_MODEL_STRONG`), only to know which tiers
 have a model, so it can tell an admin when a tier floor would not be
 served. They are optional; a set value that is not a model id stops the
@@ -114,7 +114,7 @@ class SettingsConfig:
     app_private_key: str
     allowlist: frozenset[str]
     # The tiers the operator named a model for in this page's own
-    # environment (D1191): tier names only, never a model id.
+    # environment (D1178): tier names only, never a model id.
     served_tiers: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:

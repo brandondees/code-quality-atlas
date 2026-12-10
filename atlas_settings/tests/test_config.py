@@ -449,7 +449,7 @@ def test_an_unusable_review_limit_refuses_both_with_the_fixed_phrase(
 
 
 def test_config_reads_which_tiers_have_a_model_and_refuses_a_bad_one() -> None:
-    """D1191: tier names only; a set value that is not a model id stops
+    """D1178: tier names only; a set value that is not a model id stops
     the page as it stops the service."""
     assert settings_config(dict(BASE_ENV)).served_tiers == frozenset()
     env = {**BASE_ENV, "ATLAS_MODEL_STRONG": "vendor/large-1", "ATLAS_MODEL_FAST": ""}

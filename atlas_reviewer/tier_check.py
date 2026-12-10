@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The boot check that each model tier's route has an endpoint (D1191).
+"""The boot check that each model tier's route has an endpoint (D1178).
 
 A tier's model is served through the same provider pin as the standard
 model: `ATLAS_PROVIDERS`, or each funding source's own providers. A tier

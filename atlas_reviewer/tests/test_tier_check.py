@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The boot check on the model tiers' routes (D1191): a tier model the
+"""The boot check on the model tiers' routes (D1178): a tier model the
 pinned providers do not serve stops the boot, and a list that cannot be
 read does not."""
 

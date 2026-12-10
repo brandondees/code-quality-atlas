@@ -129,7 +129,7 @@ TIER_FLOOR_STATEMENT = (
     "the review runs on the standard model and says so. A review on this "
     "installation's own model endpoint uses that endpoint's one model."
 )
-# D1191: shown under the floor when the tier it names has no model in
+# D1178: shown under the floor when the tier it names has no model in
 # this page's own configuration. The page shares the service's
 # environment shape but is its own process, so the text says whose
 # configuration was read.
