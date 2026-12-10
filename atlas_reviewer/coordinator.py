@@ -1086,6 +1086,7 @@ def review_lenses(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
     fleet: ReviewFleet | None = None,
+    not_picked: tuple[tuple[str, str], ...] = (),
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1094,6 +1095,10 @@ def review_lenses(
     Partial coverage still cannot approve. `picker_spend` is the calls and
     dollars the lens picker already committed; they count toward this
     review's `max_calls` and `reservation_usd`.
+
+    `not_picked` is the picked lenses that did not run, with why: the
+    review carries it before its round record is written, so the stored
+    event is the one the review posts (#678).
 
     `path_ranks` is the reviewed repo's path-ranking config (config slice
     S5, D81 Q6), read from the merge-base tree by `repo_config` before
@@ -1358,6 +1363,7 @@ def review_lenses(
             ci_backing=ci_backing,
             fleet=fleet,
             unpack=unpack,
+            not_picked=not_picked,
             # Issue #1012: the repo's merge-base grounding budget, None
             # for the bridge's default.
             grounding_budget_s=config.grounding_budget.value,
@@ -1612,6 +1618,7 @@ def _review_lenses(
     unpack: UnpackLimits = DEFAULT_UNPACK,
     fleet: ReviewFleet | None = None,
     grounding_budget_s: float | None = None,
+    not_picked: tuple[tuple[str, str], ...] = (),
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1963,6 +1970,11 @@ def _review_lenses(
             if delta is not None
             else frozenset(),
             lens_decisions=decisions,
+            # The picked lenses that did not run (#678) are set before the
+            # record is written: `not_picked` makes `coverage_complete`
+            # false, so the stored event is the demoted COMMENT the
+            # review posts, not the pre-demotion APPROVE.
+            not_picked=not_picked,
             # The refused-key cause is read from the spend one last time,
             # after every composition step (D92's fix round): a carry or a
             # re-assessment call can be the call the key refused, and both

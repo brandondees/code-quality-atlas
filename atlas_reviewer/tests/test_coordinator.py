@@ -5274,6 +5274,33 @@ def test_a_continuation_adds_no_round_record_of_its_own(tmp_path):
     assert [(record.lens, record.event) for record in records] == [(LENS, "APPROVE")]
 
 
+def test_a_not_picked_lens_demotes_the_event_the_round_record_stores(tmp_path):
+    """`review_lenses` carries `not_picked` into the review before the round
+    record is written (#678): the record stores the COMMENT the review
+    posts. A mutant that drops the `not_picked=` argument from the
+    finalising replace leaves the stored event at the pre-demotion APPROVE."""
+    from atlas_reviewer.rounds import RoundLog
+
+    log = RoundLog(tmp_path / "state" / "rounds.jsonl")
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            tools(("diff_file", {"path": "config/keys.py"})),
+            final(),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        not_picked=(("made-up-lens", "no body.md"),),
+    )
+    assert result.event is ReviewEvent.COMMENT
+    records = log.read().records
+    assert [record.event for record in records] == ["COMMENT"]
+
+
 def test_a_pooled_review_reads_the_round_log_once_for_every_lens(tmp_path):
     from atlas_reviewer.rounds import RoundLog, RoundRecord
 

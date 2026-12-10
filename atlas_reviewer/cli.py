@@ -1695,6 +1695,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     used = sum(len(b.content.text.encode("utf-8")) for b in context)
                     prior = min(PRIOR_ROUND_CHARS, max(1, fit - used))
                 runner_ledger = _runner_ledger(args, env)
+                not_picked = tuple(
+                    (use.name, use.reason)
+                    for use in plan.uses
+                    if use.status is LensStatus.NOT_RUN
+                )
                 review = review_lenses(
                     event,
                     names,
@@ -1749,15 +1754,15 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     tool_log=tool_log_sink,
                     ci_backing=ci_grounding,
                     unpack=_source_limits,
+                    not_picked=not_picked,
                 )
+                # `not_picked` also went into `review_lenses` so the round
+                # record stores the demoted event; the replace keeps it on
+                # a review that stopped before the record (a refused key).
                 review = replace(
                     review,
                     selection_note=selection.note,
-                    not_picked=tuple(
-                        (use.name, use.reason)
-                        for use in plan.uses
-                        if use.status is LensStatus.NOT_RUN
-                    ),
+                    not_picked=not_picked,
                     planned_lenses=names,
                 )
                 run.review = review
