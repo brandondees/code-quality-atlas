@@ -2596,7 +2596,17 @@ class Worker:
             # nothing that judged the code), an incomplete one is
             # `incomplete` (neutral -- partially judged), and only a
             # fully covered review concludes success.
-            self._status_update(job.event, _posted_phase(report))
+            # The post module imports this one, so its helper is read
+            # here, where the review is already posted.
+            from atlas_reviewer.service_post import shared_skip_cause
+
+            phase = _posted_phase(report)
+            cause = (
+                shared_skip_cause(report)[0]
+                if phase != service_status.COMPLETED
+                else ""
+            )
+            self._status_update(job.event, phase, cause)
 
     def _cleanup_request(
         self, job: Job, report: ReviewReport, fields: dict[str, str | int]

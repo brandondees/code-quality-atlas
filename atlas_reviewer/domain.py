@@ -223,3 +223,10 @@ class RunnerReport:
     cleanup: CleanupStatus
     runner_name: str | None
     note: str
+    failure: str = ""
+    """The failure's fixed label (`skip_causes`), set when the runner
+    failed or ran out of time: chosen from the exception's type, never
+    from its text, so the post and the check run may carry it."""
+    failure_step: str = ""
+    """The failing span's controller label (`phase / step`), when a
+    telemetry span labelled the failure; empty otherwise."""

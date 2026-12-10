@@ -46,6 +46,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     DIFF_READ_PERMISSIONS,
@@ -508,6 +509,7 @@ def render_comment(
                 f"early: {scrub(report.review_error)}{not_run}. What ran before "
                 "the stop stands below."
             ),
+            *_shared_cause_head(report, scrub),
             *_setup_failed_head(report, scrub),
             *_trace_line(report, scrub),
         )
@@ -527,6 +529,7 @@ def render_comment(
         )
         if incomplete:
             head += (_INCOMPLETE,)
+        head += _shared_cause_head(report, scrub)
         head += _setup_failed_head(report, scrub)
         head += _trace_line(report, scrub)
     config = post or DEFAULT_POST_CONFIG
@@ -676,6 +679,42 @@ def _setup_failed_head(
     ran = len({r["lens"] for r in report.lens_summaries if "attestation" in r})
     named = scrub(", ".join(failed))
     return (setup_failed_banner_text(len(failed), ran, named),)
+
+
+def shared_skip_cause(report: ReviewReport) -> tuple[str, int, int]:
+    """The cause most of the lenses that did not run share, from the
+    status line's per-lens records: the fixed label, how many lenses
+    carry it and how many did not run in all. A lens is counted once,
+    by its last record. Empty label when no lens did not run, when no
+    cause is shared by two lenses or more, or when it is not most of
+    them -- a mix of causes is left to the Lenses not run list."""
+    causes = {
+        str(r["lens"]): str(r["cause"])
+        for r in report.lens_summaries
+        if r.get("cause") and "attestation" not in r
+    }
+    cause, count, total = skip_causes.dominant(causes.values())
+    if not cause or count < 2 or count * 2 <= total:
+        return "", count, total
+    return cause, count, total
+
+
+def _shared_cause_head(
+    report: ReviewReport, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """One line naming the shared cause when most lenses that did not run
+    stopped for the same reason (the #1093 outage: every lens refused by
+    the runner's egress check, rendered fourteen times as "no attempt was
+    recorded"). Controller text and a fixed label only."""
+    cause, count, total = shared_skip_cause(report)
+    if not cause:
+        return ()
+    share = f"All {total}" if count == total else f"{count} of {total}"
+    line = (
+        f"> **{share} lenses that did not run stopped for one cause: "
+        f"`{scrub(cause)}`.** The reason is listed under Lenses not run."
+    )
+    return (line,)
 
 
 def _trace_line(report: ReviewReport, scrub: Callable[[str], str]) -> tuple[str, ...]:

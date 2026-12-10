@@ -47,6 +47,7 @@ from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.approval import RunApprovals
 from atlas_reviewer.bridge_args import (
     MAX_READ_LINES,
@@ -4025,14 +4026,24 @@ def run_bridge(
     except BoundaryError as exc:
         telemetry.record("tool limits", "refused", status=ERROR, error=str(exc))
         return RunnerReport(
-            RunnerStatus.FAILED, CleanupStatus.NOT_CREATED, name, str(exc)
+            RunnerStatus.FAILED,
+            CleanupStatus.NOT_CREATED,
+            name,
+            str(exc),
+            skip_causes.RUNNER_FAILED,
+            "tool limits / refused",
         )
     try:
         check_sizes(trees, unpack=unpack)
     except BoundaryError as exc:
         telemetry.record("upload", "size check", status=ERROR, error=str(exc))
         return RunnerReport(
-            RunnerStatus.FAILED, CleanupStatus.NOT_CREATED, name, str(exc)
+            RunnerStatus.FAILED,
+            CleanupStatus.NOT_CREATED,
+            name,
+            str(exc),
+            skip_causes.SOURCE_REFUSED,
+            "upload / size check",
         )
 
     def session_body(session: Session) -> str:
