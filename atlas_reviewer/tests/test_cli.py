@@ -6115,6 +6115,59 @@ def test_the_fleet_shares_the_runners_ledger_instance():
     assert fleet.ledger is ledger
 
 
+def test_the_reviews_own_call_hands_the_fleet_the_runners_ledger(tmp_path, monkeypatch):
+    """Through the review command's own call into `review_lenses`, the
+    fleet it is handed holds the very ledger object passed as its
+    `runner_ledger`. A mutant that builds the fleet from a second
+    `_runner_ledger(...)` call (or passes it no ledger) leaves two
+    instances on one runners.ledger file, each with its own lock."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    class Live(OpenRouterProvider):
+        def preflight(self):
+            return None
+
+        def complete(self, prompt):
+            return '{"lenses": ["reviewing-test-quality"]}'
+
+    class Reached(Exception):
+        pass
+
+    captured = {}
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        raise Reached
+
+    monkeypatch.setattr(cli, "review_lenses", spy)
+    monkeypatch.setattr(
+        cli, "AppInstallationTokens",
+        lambda transport, clock, **kw: type("T", (), {"secrets": lambda self: ()})(),
+    )  # fmt: skip
+    monkeypatch.setattr(
+        cli, "GitHubClient", lambda transport, t: FixtureGitHub(FIXTURE)
+    )
+    out, err = io.StringIO(), io.StringIO()
+    with pytest.raises(Reached):
+        cli.main(
+            ["--state-dir", str(tmp_path), "agentic-review", "--event", EVENT,
+             "--provider", "openrouter", "--allow-live-inference",
+             "--depth", "review", "--pool-size", "1", "--max-calls", "2",
+             "--max-turns", "2", "--reservation-usd", "0.50"],
+            env={
+                **APP_ENV,
+                cli.ENV_OPENROUTER_KEY: "sk-or-v1-x",
+                "ATLAS_SPRITES_BACKEND": "sprites2",
+                "ATLAS_SPRITES2_TOKEN": "t2",
+            },
+            out=out, err=err,
+            sprites_factory=scripted_sprites,
+            openrouter_factory=lambda key, limits: Live(object(), key, limits=limits),
+        )  # fmt: skip
+    assert captured["fleet"] is not None, err.getvalue()
+    assert captured["fleet"].ledger is captured["runner_ledger"]
+
+
 def test_the_fleet_is_built_only_for_the_backend_that_forks():
     """The fork-based review runs on the backend that has the operation:
     a `sprites2` selection builds the fleet over that adapter, and any
