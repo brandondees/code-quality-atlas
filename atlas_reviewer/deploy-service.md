@@ -74,6 +74,10 @@ ATLAS_REVIEW_REQUEST_LOGINS=
 ATLAS_OTEL_ENDPOINT=
 ATLAS_OTEL_HEADERS=
 ATLAS_OTEL_EXPORT_BODIES=
+# The periodic self-test (default every 21600 s, first run 120 s after
+# boot; 0 turns it off). See "The periodic self-test" below.
+ATLAS_SELF_TEST_INTERVAL_S=
+ATLAS_SELF_TEST_FIRST_DELAY_S=
 ```
 
 `ATLAS_GITHUB_WEBHOOK_SECRET` is new. It is the App webhook secret, at
@@ -296,15 +300,42 @@ has none and answers 404), it lets the release go on, and the stop drain
 above is the fallback. A queued review is not "busy": it is on the
 volume and runs after the restart.
 
-`/status` is unauthenticated and carries counts only:
+`/status` is unauthenticated and carries counts and the self-test's fixed
+labels only:
 
 ```text
-{"draining": false, "idle": true, "post_pending": 0, "posting": 0, "queued": 0, "running": 0}
+{"draining": false, "idle": true, "post_pending": 0, "posting": 0, "queued": 0, "running": 0,
+ "self_test": {"at": "2026-12-10T20:00:00Z", "egress": "held", "model": "ok", "ok": true, "runner": "completed", "state": "ok"}}
 ```
 
 Read it by hand before a deploy that must not wait, or that should not
 start until a review is done:
 `curl -s https://atlas-reviewer-service.fly.dev/status`.
+
+### The periodic self-test
+
+`/health` says the process is up; it does not say a review could run. The
+service therefore runs `probe-runner --sequence self-test` as a child,
+120 seconds after boot and then every 6 hours, skipping (and retrying 5
+minutes later) while a review is running or posting. The child creates
+one disposable Sprite through the review's own provisioning, flips it to
+deny-all, reads the policy back, runs the behavioral egress check on it,
+destroys it, and then reads the model key's status and the route's
+endpoint list, which bills nothing.
+
+`/status`'s `self_test` shows the last result: `state` is `never-run`,
+`ok`, `failed` or `off`; a failure carries its `failure` label (the same
+vocabulary as a lens that did not run, D1213, plus `timeout`,
+`no-result`, `exit-code` and `launch-failed`) and the failing `step`.
+`egress` is `held`, `unverified` or `not run`; `model` is `ok`,
+`skipped` (no `ATLAS_OPENROUTER_API_KEY`), `refused` or `unreachable`.
+Each run is also one `self-test result` line in the service log, an
+error line when it failed. While a self-test runs, `idle` is false, so a
+deploy waits for its Sprite to be destroyed. Its runner ledger is
+`/data/self-test/runners.ledger`.
+
+Run the same check by hand from a trusted machine with
+`python -m atlas_reviewer --state-dir /tmp/selftest probe-runner --sequence self-test`.
 
 After that, restarts keep the queue and the post
 ledger. The queue refuses a new job when 2,000 active jobs (`queued`, `running`, `post_pending`, `posting`) belong to other pull requests. A newer head of a pull request that already has an active job takes that slot. Replacing a job that is still `running` or `posting` can leave the count at 2,000 plus those superseded jobs, and that extra is at most the worker concurrency. The dedupe list keeps every pull request's current head, so it

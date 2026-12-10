@@ -116,6 +116,10 @@ from atlas_reviewer.review_wide import (
     operator_review_wall_max,
 )
 from atlas_reviewer.runner import event_runner_name
+from atlas_reviewer.self_test import ENV_INTERVAL_S as ENV_SELF_TEST_INTERVAL_S
+from atlas_reviewer.self_test import SelfTest
+from atlas_reviewer.self_test import first_delay_from as self_test_first_delay_from
+from atlas_reviewer.self_test import interval_from as self_test_interval_from
 from atlas_reviewer.service_admit import (
     COMMENT_EVENT,
     DELIVERY_HEADER,
@@ -161,6 +165,7 @@ from atlas_reviewer.service_run import (
     ReviewRun,
     RunConfig,
     RunSecrets,
+    child_env,
     known_review_error,
     make_runner,
     review_cost,
@@ -346,6 +351,12 @@ class ServiceConfig:
     # empty -- the default -- leaves the native trigger off, and the
     # comment trigger is the only way to ask.
     request_logins: frozenset[str] = frozenset()
+    # The periodic self-test (D-self-test): its period and the delay
+    # before the first run after boot, in seconds. 0 -- this dataclass's
+    # default, so a config built in code runs none -- turns it off;
+    # `config_from_env` defaults it on, every 6 hours.
+    self_test_interval_s: float = 0.0
+    self_test_first_delay_s: float = 0.0
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -460,25 +471,40 @@ HEAD_READ_REASON = "head"
 STATUS_ROUTE = "/status"
 
 
-def status_body(board: Board, worker: Worker | None) -> bytes:
+def status_body(
+    board: Board, worker: Worker | None, self_test: SelfTest | None = None
+) -> bytes:
     """The ``/status`` reply (#1142): whether a deploy would throw work
     away right now. Counts only, by job state, with no repository, pull
     request or head in it, since the route needs no signature. ``idle``
     is true when nothing is running or posting; ``draining`` is true
-    once a stop has begun waiting for the work in flight."""
+    once a stop has begun waiting for the work in flight. ``self_test``
+    is the periodic self-test's last result (D-self-test): fixed labels
+    and a UTC time, ``off`` when the schedule is off; absent when the
+    service runs none. A self-test in flight makes the service not idle,
+    so a deploy waits for its Sprite to be destroyed."""
     counts = {state.value: 0 for state in JobState}
     for _sha, state in board.states():
         counts[state.value] += 1
     in_flight = sum(counts[state.value] for state in _IN_FLIGHT)
-    body = {
-        "idle": in_flight == 0,
+    testing = self_test is not None and self_test.running
+    body: dict[str, object] = {
+        "idle": in_flight == 0 and not testing,
         "draining": worker is not None and worker.draining,
         "running": counts[JobState.RUNNING.value],
         "posting": counts[JobState.POSTING.value],
         "queued": counts[JobState.QUEUED.value],
         "post_pending": counts[JobState.POST_PENDING.value],
     }
+    if self_test is not None:
+        body["self_test"] = self_test.status()
     return (json.dumps(body, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _in_flight(board: Board) -> bool:
+    """True while a review is running or posting: the self-test waits,
+    so it never competes with a review for the same Sprite slots."""
+    return any(state in _IN_FLIGHT for _sha, state in board.states())
 
 
 def handle_delivery(
@@ -497,6 +523,7 @@ def handle_delivery(
     permission_reader: PermissionReader | None = None,
     spend: DailySpend | None = None,
     installations: InstallationStore | None = None,
+    self_test: SelfTest | None = None,
 ) -> HttpResult:
     """One HTTP request. A bad signature is refused. Everything else that
     is not a queued review is acknowledged so GitHub does not keep the
@@ -508,7 +535,7 @@ def handle_delivery(
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
     if method == "GET" and route == STATUS_ROUTE:
-        return HttpResult(200, status_body(board, worker))
+        return HttpResult(200, status_body(board, worker, self_test))
     if method != "POST" or route != "/webhook":
         return HttpResult(404, b"not found\n")
     if len(body) > config.max_body_bytes:
@@ -3107,6 +3134,7 @@ class _Handler(BaseHTTPRequestHandler):
             permission_reader=getattr(self.server, "permission_reader", None),
             spend=getattr(self.server, "spend", None),
             installations=getattr(self.server, "installations", None),
+            self_test=getattr(self.server, "self_test", None),
         )
         self._send(result.status, result.body)
         route = self._route()
@@ -3174,6 +3202,7 @@ class ReviewServer(ThreadingHTTPServer):
     permission_reader: PermissionReader | None = None
     spend: DailySpend | None = None
     installations: InstallationStore | None = None
+    self_test: SelfTest | None = None
 
     def __init__(
         self,
@@ -3257,6 +3286,8 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # for.
         tiers = tier_models(env)
         tier_wall_factors(env)
+        self_test_interval = self_test_interval_from(env)
+        self_test_delay = self_test_first_delay_from(env)
         sources = load_funding_sources(env)
         if sources is not None:
             standard = configured_model(env, MODEL_ID)
@@ -3284,6 +3315,8 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         review_command_login=command_login,
         app_slug=app_slug,
         request_logins=request_logins,
+        self_test_interval_s=self_test_interval,
+        self_test_first_delay_s=self_test_delay,
     )
 
 
@@ -3648,6 +3681,15 @@ def serve(
         server.permission_reader = permission_reader
         server.spend = spend
         server.installations = store
+        self_test = SelfTest(
+            config.state_dir / "self-test",
+            child_env(env),
+            telemetry,
+            lambda: _in_flight(board),
+            interval_s=config.self_test_interval_s,
+            first_delay_s=config.self_test_first_delay_s,
+        )
+        server.self_test = self_test
         # A pending head stranded by a crash or a failed save (round-1
         # review of #747, F7) is queued here at boot, before any worker
         # runs, and the same recovery runs on the worker's idle passes.
@@ -3721,6 +3763,7 @@ def serve(
                 f" ({post_config_reason})"
             )
         worker.start()
+        _start_self_test(self_test, log)
         log(
             "atlas-reviewer: service listening"
             f" on {config.host}:{config.port};"
@@ -3740,10 +3783,26 @@ def serve(
                 else ""
             )
         )
-        _serve_until_stopped(server, worker, log)
+        try:
+            _serve_until_stopped(server, worker, log)
+        finally:
+            self_test.stop()
     finally:
         sink.__exit__(None, None, None)
     return 0
+
+
+def _start_self_test(self_test: SelfTest, log: Callable[[str], None]) -> None:
+    """Start the schedule, or name its absence at boot: a service with
+    no self-test has no check between reviews, and that is a named gap,
+    not a silent one."""
+    self_test.start()
+    if not self_test.enabled:
+        log(
+            "atlas-reviewer: the periodic self-test is off"
+            f" ({ENV_SELF_TEST_INTERVAL_S}=0): /status reports no"
+            " Sprite, egress or model check between reviews"
+        )
 
 
 def _serve_until_stopped(

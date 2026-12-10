@@ -41,6 +41,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO, cast
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import CommandProposal
@@ -260,6 +261,7 @@ from atlas_reviewer.ports import (
     SpritesApi,
     context_target,
 )
+from atlas_reviewer.pricing import PricingUnknownError
 from atlas_reviewer.prompt import Prompt, RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
 from atlas_reviewer.quotes import read_sources
@@ -290,9 +292,11 @@ from atlas_reviewer.runner import (
     SETUP_FILE_MAX_BYTES,
     TOOLCHAIN_ROOT,
     TRIVIAL_TOOL,
+    CreateRefusedError,
     Diagnostic,
     ProbeOutcome,
     RunnerJob,
+    Session,
     SetupSpec,
     Swept,
     ToolAbsent,
@@ -3032,6 +3036,101 @@ def _tool_report(result: ToolResult, redactor: Redactor) -> str:
     raise TypeError(f"not a tool result: {result!r}")  # pragma: no cover
 
 
+SELF_TEST_PREFIX = "self-test: "
+SELF_TEST_NOTE = "self-test: the runner was provisioned and the lockdown held"
+
+
+def _self_test_egress(events: Sequence[Event]) -> str:
+    """The behavioral egress check's verdict class, from the runner's own
+    events: `held` when it reported no outbound connection, `unverified`
+    when the check ran but could not tell, `not run` when no check was
+    recorded. An `OPEN` verdict never reaches here -- it fails the run."""
+    checks = [e for e in events if (e.phase, e.step) == ("egress", "behavioral check")]
+    if not checks:
+        return "not run"
+    return "held" if checks[-1].status == OK else "unverified"
+
+
+def _self_test_model(
+    args: argparse.Namespace, env: Mapping[str, str], telemetry: Telemetry
+) -> str:
+    """The model route's reachability with no completion: the key's own
+    status and the route's endpoint list, the same reads a review's
+    preflight makes, so nothing is billed. `skipped` when no key is
+    configured, `refused` for a key or route the controller refuses,
+    `unreachable` for any other boundary failure. Fixed labels only."""
+    key = env.get(ENV_OPENROUTER_KEY, "")
+    if not key:
+        return "skipped"
+    factory = getattr(args, "openrouter_factory", None) or _live_openrouter
+    try:
+        provider = factory(key, CallLimits())
+        provider.configure(model_route(env))
+        telemetry.span("self-test", "model key status", provider.preflight)
+        telemetry.span("self-test", "model route", provider.load_terms)
+    except PricingUnknownError:
+        return "refused"
+    except (BoundaryError, ValueError):
+        return "unreachable"
+    return "ok"
+
+
+def _probe_self_test(
+    args: argparse.Namespace, run: _Run, out: TextIO, telemetry: Telemetry
+) -> bool:
+    """The service's periodic self-test (D-self-test): one fresh disposable
+    runner through the review's own provisioning -- create, the deny-all
+    flip and its read-back -- then the behavioral egress proof on it, and
+    the model route's no-cost preflight. One JSON line, prefixed
+    `self-test: `, carries the result for the service to read: fixed
+    labels and counts only, never an error's text, because `/status`
+    shows it without a signature."""
+    clock: Clock = SystemClock()
+    ledger = FileLedger(
+        _state_dir(args, run.env) / "runners.ledger",
+        backend=_sprites_backend(run.env),
+    )
+    child = Telemetry(
+        clock, telemetry.sink, scrub=telemetry.scrub, mirror=telemetry.mirror
+    )
+
+    def body(session: Session) -> str:
+        session.prove_egress()
+        return SELF_TEST_NOTE
+
+    try:
+        report = run_session(
+            args.sprites_factory(run.env),
+            ledger,
+            body,
+            name=runner_name(clock),
+            deadline_s=args.deadline_seconds,
+            clock=clock,
+            telemetry=child,
+            first_frame_s=args.first_frame_seconds,
+            unique_names=True,
+        )
+        failure, step = report.failure, report.failure_step
+        status = report.status.value
+    except CreateRefusedError:
+        failure, step, status = skip_causes.SANDBOX_REFUSED, "create", "failed"
+    runner_ok = status == RunnerStatus.COMPLETED.value
+    egress = _self_test_egress(child.events) if runner_ok else "not run"
+    model = _self_test_model(args, run.env, telemetry)
+    ok = runner_ok and egress == "held" and model in {"ok", "skipped"}
+    labels = {
+        "runner": status,
+        "failure": failure,
+        "step": step,
+        "egress": egress,
+        "model": model,
+    }
+    telemetry.record("self-test", "result", labels, status=OK if ok else ERROR)
+    result = {"ok": ok, **labels}
+    out.write(SELF_TEST_PREFIX + json.dumps(result, sort_keys=True) + "\n")
+    return ok
+
+
 _PROBE_SEQUENCES: dict[
     str,
     Callable[[argparse.Namespace, _Run, TextIO, Telemetry], bool],
@@ -3039,6 +3138,7 @@ _PROBE_SEQUENCES: dict[
     "protocol": _probe_protocol,
     "review": _probe_review_sequence,
     "setup-timing": _probe_setup_timing,
+    "self-test": _probe_self_test,
 }
 
 
@@ -3474,7 +3574,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="protocol: tool check, framing, 3 MiB stdin; review: tool check, "
         "upload, unpack and tools, exactly as a review runs them; "
         "setup-timing: the repo's declared setup phase, timed on a fresh "
-        "runner",
+        "runner; self-test: the service's periodic check -- a fresh runner's "
+        "deny-all flip and egress proof, and the model route's no-cost "
+        "preflight",
     )
     probe.add_argument("--tarball", help="--sequence review: a local .tar.gz checkout")
     probe.add_argument(
