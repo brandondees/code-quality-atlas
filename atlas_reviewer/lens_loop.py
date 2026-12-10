@@ -2952,7 +2952,7 @@ def _grounding_evidence(
                 ]
                 if step_gated:
                     # Commands whose step carries an `if:` or runs under a
-                    # `shell:` other than bash -- the two causes
+                    # `shell:` other than bash or sh -- the two causes
                     # `GroundingCommand.step_skipped` merges -- back
                     # nothing either; they get their own list so a trace
                     # can tell them from the swallowed ones (trace-only,
