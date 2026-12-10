@@ -91,8 +91,8 @@ PR's stack with `gh api repos/brandondees/code-quality-atlas/pulls/<n> --jq
 .stack`, and list a stack with `gh api
 "repos/brandondees/code-quality-atlas/stacks?pull_request=<n>"`. A stack is
 linear. A PR with parallel siblings on one parent lives in its own stack,
-whose trunk is the parent PR's branch. Today the reviewer stack is #606 → #607
-→ #613, and #612 → #614 is a second stack rooted on #607's branch.
+whose trunk is the parent PR's branch. No stack names are kept here, since
+they go stale once merged: list the open PRs and check each one's `.stack`.
 
 - Push fixes to the layer that owns them, as a normal fast-forward. Never
   merge `main` or a lower branch into a stacked branch, and never use Update
