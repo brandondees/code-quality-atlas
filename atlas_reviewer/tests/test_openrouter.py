@@ -1210,6 +1210,26 @@ def test_a_window_ending_on_a_clean_boundary_keeps_its_final_word():
     assert error.body_excerpt == "TAIL"
 
 
+def test_a_run_ending_exactly_at_the_window_also_keeps_its_final_word():
+    """Round-1 review nit on #1193: the sibling of the case above, with
+    the two checked bytes swapped -- the window's own last kept byte
+    ends a complete word on its own (a token character, `TAIL`'s `L`),
+    and the first byte the window *drops* is the one that isn't a token
+    character (a space). Pins that the guard needs both edges to be
+    token characters, not either one: `_TOKEN_TAIL.match(edge) or
+    _TOKEN_TAIL.match(dropped_byte)` passes the sibling test above but
+    fails this one -- checked directly against the live code before
+    settling on `and`, not just asserted in prose."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - 4)
+    body = padding + b"TAIL" + b" " + b"garbage " * 1000
+    assert len(padding + b"TAIL") == _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert error.body_excerpt == "TAIL"
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error

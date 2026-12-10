@@ -123,13 +123,14 @@ def body_excerpt(body: bytes | None) -> str:
     full, so the redaction guarantee below is unchanged, but the work
     stays bounded instead of scaling with a body the transport let
     through at up to 50 MiB. When the window itself is the cut (the body
-    is longer than the window), a trailing token-like run is backed out
-    of the decoded text *before* it reaches the scrubber, the same shape
-    of fragment the final cut below guards against -- otherwise a
-    credential split by the window, not the final cut, could be too
-    short for the scrubber's own patterns to recognise, and a body whose
-    flattened, window-cut text is already under `ERROR_BODY_CHARS` would
-    reach `return text` without ever exercising that cut's own backout.
+    is longer than the window) *and* a token run actually straddles it,
+    that run is backed out of the decoded text *before* it reaches the
+    scrubber, the same shape of fragment the final cut below guards
+    against -- otherwise a credential split by the window, not the final
+    cut, could be too short for the scrubber's own patterns to
+    recognise, and a body whose flattened, window-cut text is already
+    under `ERROR_BODY_CHARS` would reach `return text` without ever
+    exercising that cut's own backout.
     The flattened body is scrubbed of its known credential shapes before
     the cut (issue #1047): a secret the shape scrubber knows is redacted
     whole, so no cut can split it, and the rest stays raw for the
@@ -157,10 +158,10 @@ def body_excerpt(body: bytes | None) -> str:
         edge = body[_EXCERPT_SCAN_BYTES - 1 : _EXCERPT_SCAN_BYTES].decode(
             "utf-8", errors="replace"
         )
-        following = body[_EXCERPT_SCAN_BYTES : _EXCERPT_SCAN_BYTES + 1].decode(
+        dropped_byte = body[_EXCERPT_SCAN_BYTES : _EXCERPT_SCAN_BYTES + 1].decode(
             "utf-8", errors="replace"
         )
-        if _TOKEN_TAIL.match(edge) and _TOKEN_TAIL.match(following):
+        if _TOKEN_TAIL.match(edge) and _TOKEN_TAIL.match(dropped_byte):
             run = _TOKEN_TAIL.search(text)
             if run is not None:
                 text = text[: run.start()].rstrip()
