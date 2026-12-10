@@ -1888,9 +1888,11 @@ fit in 240 characters is replaced with a short JSON object, so
 `tool.parameters` stays valid JSON. Every string attribute passes
 through the review's redactor before it is set, and the tool span's
 name is the fixed name `tool`. The SDK does not record the raw
-exception. The scrubbed message is the span status, including when the
-review or lens span itself raises. One exporter serves the process. The SDK's own exit hook is off. At
-process exit the controller flushes that exporter and waits at most one
+exception (`record_exception=False`), because its exception event
+carries the message and stacktrace as attributes that skip the redactor.
+The scrubbed message is the span status, including when the review or
+lens span itself raises. One exporter serves the process. The SDK's own
+exit hook is off. At process exit the controller flushes that exporter and waits at most one
 second, so a review that exits immediately still exports its spans and
 a dead collector does not hold the process open. Export is best-effort
 (issue #653): a finished span goes onto an in-memory queue and a
@@ -3613,9 +3615,12 @@ D41 records the 2026-11-12 probe that did.
     empty, or, when the log could not be written, the text
     `the round log was not written:` followed by a space, the error
     class and its strerror (the class and the error's non-integer
-    arguments when it has no strerror). `limit_stop` is the first limit that stopped a lens -- a
-    lens's own run, or its latest re-assessment's refused reservation or
-    spent-out call cap (round-1 review of #731, N4) -- or null. Paths
+    arguments when it has no strerror). `limit_stop` is the first limit
+    that stopped a lens -- a lens's own run, or its latest
+    re-assessment's refused reservation or spent-out call cap (round-1
+    review of #731, N4) -- or null; when set it carries a `lens` key
+    naming the lens whose result held it, which the service's status
+    reader ignores. Paths
     stay out of the line. `lens_summary` (D1105) is one record per
     lens entry in the draft (a continuation or recovery run of a lens
     is its own entry with its own `index`; a lens a delta review reused

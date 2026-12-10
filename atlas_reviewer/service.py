@@ -2760,14 +2760,36 @@ class Worker:
 
     def _stopped_or_superseded(self, job: Job, fields: dict[str, str | int]) -> None:
         """A real supersede ends the job. A stop puts it back so the same
-        commit is reviewed or posted after the process starts again."""
+        commit is reviewed or posted after the process starts again. When
+        the save behind that put-back fails, the job and its run
+        directory are left as they were and the failure is logged."""
         if job.superseded:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
-        if job.state is JobState.POSTING:
-            stored = self._board.pause_post(job)
-        else:
-            stored = self._board.release_claim(job)
+        try:
+            if job.state is JobState.POSTING:
+                stored = self._board.pause_post(job)
+            else:
+                stored = self._board.release_claim(job)
+        except Exception as exc:  # noqa: BLE001 -- a failed save must not settle the job FAILED
+            # The Board put the in-memory state back before re-raising.
+            # Letting this reach `_fail_closed` would store FAILED and
+            # drop the run directory, and the draft with it. The job
+            # stays as it was; a restart reloads a posting job as
+            # post-pending and a running one as queued. A job superseded
+            # after the check above is the exception: it settles
+            # SUPERSEDED, as it did before the guard existed.
+            if job.superseded:
+                self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
+                return
+            self._telemetry.record(
+                "service",
+                "worker error",
+                fields,
+                status=ERROR,
+                error=f"stop save failed: {type(exc).__name__}: {exc}",
+            )
+            return
         if stored is JobState.SUPERSEDED:
             self._stored_supersede(job, stored)
             return

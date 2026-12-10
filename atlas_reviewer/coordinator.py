@@ -431,6 +431,11 @@ class AgenticReview:
     other_pull_requests: int = 0
     trace_id: str = ""
     round_log_note: str = ""
+    round_log_cause: str = ""
+    """The error class and strerror of a failed round-log write, with no
+    filename (`_log_write_cause`), set beside `round_log_note`. The
+    status line reads this, so the path-bearing Detail text in the note
+    never has to be split back out of it."""
     ceiling_note: str = ""
     """Controller text about the review's dollar ceiling (D68), non-empty
     only when the reviewed repo's merge-base REVIEW.md carried a
@@ -1086,6 +1091,7 @@ def review_lenses(
     ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
     unpack: UnpackLimits = DEFAULT_UNPACK,
     fleet: ReviewFleet | None = None,
+    not_picked: tuple[tuple[str, str], ...] = (),
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1094,6 +1100,10 @@ def review_lenses(
     Partial coverage still cannot approve. `picker_spend` is the calls and
     dollars the lens picker already committed; they count toward this
     review's `max_calls` and `reservation_usd`.
+
+    `not_picked` is the picked lenses that did not run, with why: the
+    review carries it before its round record is written, so the stored
+    event is the one the review posts (#678).
 
     `path_ranks` is the reviewed repo's path-ranking config (config slice
     S5, D81 Q6), read from the merge-base tree by `repo_config` before
@@ -1358,6 +1368,7 @@ def review_lenses(
             ci_backing=ci_backing,
             fleet=fleet,
             unpack=unpack,
+            not_picked=not_picked,
             # Issue #1012: the repo's merge-base grounding budget, None
             # for the bridge's default.
             grounding_budget_s=config.grounding_budget.value,
@@ -1612,6 +1623,7 @@ def _review_lenses(
     unpack: UnpackLimits = DEFAULT_UNPACK,
     fleet: ReviewFleet | None = None,
     grounding_budget_s: float | None = None,
+    not_picked: tuple[tuple[str, str], ...] = (),
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1963,6 +1975,11 @@ def _review_lenses(
             if delta is not None
             else frozenset(),
             lens_decisions=decisions,
+            # The picked lenses that did not run (#678) are set before the
+            # record is written: `not_picked` makes `coverage_complete`
+            # false, so the stored event is the demoted COMMENT the
+            # review posts, not the pre-demotion APPROVE.
+            not_picked=not_picked,
             # The refused-key cause is read from the spend one last time,
             # after every composition step (D92's fix round): a carry or a
             # re-assessment call can be the call the key refused, and both
@@ -4947,8 +4964,9 @@ def _record_round(
             )
         )
     except OSError as exc:
-        note = f"the round log was not written: {_log_write_cause(exc)}. Detail: {exc}"
-        return replace(review, round_log_note=note)
+        cause = _log_write_cause(exc)
+        note = f"the round log was not written: {cause}. Detail: {exc}"
+        return replace(review, round_log_note=note, round_log_cause=cause)
     return review
 
 
@@ -5237,7 +5255,7 @@ def status_line(review: AgenticReview) -> str:
         "context_omissions": len(review.context_omissions),
         "other_pull_requests": review.other_pull_requests,
         "withdrawn": _withdrawn_count(review),
-        "round_log_note": _status_log_note(review.round_log_note),
+        "round_log_note": _status_log_note(review.round_log_cause),
         "limit_stop": _limit_stop(review),
         "lens_summary": lens_summary(review),
     }
@@ -5259,7 +5277,7 @@ def status_line(review: AgenticReview) -> str:
         fields["resolved"] = len(review.resolved)
         fields["reused"] = len(review.reused_lenses)
         if review.delta_note:
-            fields["delta_note"] = _status_log_note(review.delta_note)
+            fields["delta_note"] = review.delta_note
     if review.merge is not None:
         # The merge/verify call's standing (the plan's step 7): a
         # pipeline gating on the status line can tell a review whose
@@ -5287,21 +5305,29 @@ def _log_write_cause(exc: OSError) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-def _status_log_note(note: str) -> str:
-    """The status-line form of a log-write note: the cause, not the path."""
-    marker = ". Detail: "
-    if marker in note:
-        return note.split(marker, 1)[0]
-    return note
+def _status_log_note(cause: str) -> str:
+    """The status-line form of a log-write failure: the cause, not the path.
+
+    Empty when the round log was written."""
+    return f"the round log was not written: {cause}" if cause else ""
+
+
+def _first_limit_stop_with_lens(
+    review: AgenticReview,
+) -> tuple[str, LimitHit] | None:
+    """The first limit that stopped a lens, with the name of the lens
+    whose result carried it, or None when none did."""
+    for result in review.lenses:
+        found = None if result.outcome is None else result.outcome.limit_hit
+        if found is not None:
+            return result.lens, found
+    return None
 
 
 def _first_limit_stop(review: AgenticReview) -> LimitHit | None:
     """The first limit that stopped a lens, or None when none did."""
-    for result in review.lenses:
-        found = None if result.outcome is None else result.outcome.limit_hit
-        if found is not None:
-            return found
-    return None
+    first = _first_limit_stop_with_lens(review)
+    return None if first is None else first[1]
 
 
 def lens_summary(review: AgenticReview) -> list[dict[str, str | int]]:
@@ -5343,8 +5369,11 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
 
 
 def _limit_stop(review: AgenticReview) -> dict[str, str] | None:
-    stop = _first_limit_stop(review)
-    return None if stop is None else stop.as_dict()
+    first = _first_limit_stop_with_lens(review)
+    if first is None:
+        return None
+    lens, stop = first
+    return {"lens": lens, **stop.as_dict()}
 
 
 def _grounding_section(review: AgenticReview, scrub: Callable[[str], str]) -> list[str]:

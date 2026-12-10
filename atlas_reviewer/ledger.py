@@ -41,9 +41,9 @@ class FileLedger:
     def record(self, name: str) -> None:
         line = name if self.backend is None else f"{name} {self.backend}"
         with self._lock:
-            _make_dirs_synced(self._path.parent)
-            _write_synced(self._path, "a", line + "\n")
-            _sync_dir(self._path.parent)
+            make_dirs_synced(self._path.parent)
+            write_synced(self._path, "a", line + "\n")
+            sync_dir(self._path.parent)
 
     def backends(self) -> dict[str, str | None]:
         """Each pending name's backend annotation: None for a record
@@ -68,9 +68,9 @@ class FileLedger:
                 seen.add(n)
                 remaining.append(f"{n} {b}" if b else n)
             tmp = self._path.with_name(self._path.name + ".clearing")
-            _write_synced(tmp, "w", "".join(n + "\n" for n in remaining))
+            write_synced(tmp, "w", "".join(n + "\n" for n in remaining))
             tmp.replace(self._path)
-            _sync_dir(self._path.parent)
+            sync_dir(self._path.parent)
 
     def pending(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(name for name, _ in self._entries()))
@@ -84,7 +84,7 @@ class FileLedger:
                 yield parts[0], (parts[1] if len(parts) == 2 else None)
 
 
-def _write_synced(path: Path, mode: str, text: str) -> None:
+def write_synced(path: Path, mode: str, text: str) -> None:
     """Write `text` and fsync it. The file is mode 0600 on every write,
     including when it already existed with a wider mode. A symlink at
     `path` itself is not followed: the open fails with an OSError and
@@ -121,14 +121,14 @@ def make_private_dirs(path: Path) -> tuple[Path, ...]:
     return tuple(reversed(missing))
 
 
-def _make_dirs_synced(path: Path) -> None:
+def make_dirs_synced(path: Path) -> None:
     """A new directory's entry lives in its parent, so each one created here
     is synced there too, or a crash could lose the ledger's directory."""
     for created in make_private_dirs(path):
-        _sync_dir(created.parent)
+        sync_dir(created.parent)
 
 
-def _sync_dir(path: Path) -> None:
+def sync_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)

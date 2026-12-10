@@ -739,11 +739,12 @@ def _dry_run_wiring(
     event_path: Path,
     provider: ModelProvider,
     telemetry: Telemetry,
+    credentials: _Credentials,
 ) -> _Wiring:
     fixtures = Path(args.fixtures) if args.fixtures else event_path.parent
     if not fixtures.is_dir():
         raise UsageError(f"fixture directory {fixtures} does not exist")
-    redactor = Redactor()
+    redactor = credentials.redactor
     clock = SystemClock()
     deps = Deps(
         github=FixtureGitHub(fixtures),
@@ -980,7 +981,9 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             CallLimits(max_calls=args.max_model_calls),
         )
         if args.dry_run:
-            wiring = _dry_run_wiring(args, event_path, provider, telemetry)
+            wiring = _dry_run_wiring(
+                args, event_path, provider, telemetry, run.credentials
+            )
         else:
             runner = event_runner_name(event)
             err.write(f"atlas_reviewer: runner Sprite for this review: {runner}\n")
@@ -1381,7 +1384,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             script = _lens_script(args, fixtures)
             github = FixtureGitHub(fixtures)
             sprites = LocalSprites()
-            redactor = Redactor()
+            redactor = run.credentials.redactor
             if script is not None:
                 lens_model, model_factory = _scripted_lens_models(script)
             else:
@@ -1692,6 +1695,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     used = sum(len(b.content.text.encode("utf-8")) for b in context)
                     prior = min(PRIOR_ROUND_CHARS, max(1, fit - used))
                 runner_ledger = _runner_ledger(args, env)
+                not_picked = tuple(
+                    (use.name, use.reason)
+                    for use in plan.uses
+                    if use.status is LensStatus.NOT_RUN
+                )
                 review = review_lenses(
                     event,
                     names,
@@ -1746,15 +1754,15 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     tool_log=tool_log_sink,
                     ci_backing=ci_grounding,
                     unpack=_source_limits,
+                    not_picked=not_picked,
                 )
+                # `not_picked` also went into `review_lenses` so the round
+                # record stores the demoted event; the replace keeps it on
+                # a review that stopped before the record (a refused key).
                 review = replace(
                     review,
                     selection_note=selection.note,
-                    not_picked=tuple(
-                        (use.name, use.reason)
-                        for use in plan.uses
-                        if use.status is LensStatus.NOT_RUN
-                    ),
+                    not_picked=not_picked,
                     planned_lenses=names,
                 )
                 run.review = review

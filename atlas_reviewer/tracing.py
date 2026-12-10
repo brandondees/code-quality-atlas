@@ -51,16 +51,19 @@ from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from opentelemetry import trace as otel_trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-    InMemorySpanExporter,
-)
 from opentelemetry.trace import Status, StatusCode, Tracer
+
+if TYPE_CHECKING:
+    # The SDK is imported inside `trace_from_env` and `memory_trace`, so a
+    # process that never exports does not pay for it at import time.
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
 
 from atlas_reviewer.attestation import Cause
 from atlas_reviewer.bridge import Bridge, BridgeResult
@@ -407,6 +410,10 @@ class ReviewTrace:
             finally:
                 _unmark_review(token)
             return
+        # record_exception=False: OTel's exception event would carry the
+        # message and stacktrace as raw attributes that skip scrub and
+        # redact. Errors reach a span through `_Note.error`, which scrubs
+        # the text and caps it at _ERROR_CHARS.
         with self._tracer.start_as_current_span(
             name, record_exception=False, set_status_on_exception=False
         ) as span:
@@ -448,6 +455,8 @@ def trace_from_env(env: Mapping[str, str], scrub: Scrub) -> ReviewTrace:
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
         OTLPSpanExporter,
     )
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     # The HTTP exporter merges these process-wide variables in its
     # constructor. cli.main builds this exporter on the main thread,
@@ -479,6 +488,12 @@ def memory_trace(
     scrub: Scrub, *, bodies: bool = False, clock: ClockFn = time.perf_counter
 ) -> tuple[ReviewTrace, InMemorySpanExporter]:
     """A trace that keeps finished spans in memory. Tests use this."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
     exporter = InMemorySpanExporter()
     provider = TracerProvider(shutdown_on_exit=False)
     provider.add_span_processor(SimpleSpanProcessor(exporter))

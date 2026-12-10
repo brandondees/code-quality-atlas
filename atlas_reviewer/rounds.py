@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from atlas_reviewer.domain import Omission
-from atlas_reviewer.ledger import _make_dirs_synced, _sync_dir, _write_synced
+from atlas_reviewer.ledger import make_dirs_synced, sync_dir, write_synced
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.prompt import RepoText, UntrustedBlock
 
@@ -186,14 +186,14 @@ class RoundLog:
 
     def append(self, record: RoundRecord) -> None:
         stored = replace(record, repo=record.repo.casefold())
-        _make_dirs_synced(self.path.parent)
+        make_dirs_synced(self.path.parent)
         # A crash can leave the file ending mid-line. Without a newline
         # first, this record would join that fragment on one line that
         # does not parse, and `read` would drop the record with it.
         lead = "\n" if _ends_mid_line(self.path) else ""
         text = lead + json.dumps(_dump(stored), sort_keys=True) + "\n"
-        _write_synced(self.path, "a", text)
-        _sync_dir(self.path.parent)
+        write_synced(self.path, "a", text)
+        sync_dir(self.path.parent)
 
     def read(self) -> LogRead:
         try:
@@ -243,7 +243,7 @@ class RoundLog:
             os.replace(self.path, target)
         except OSError:
             return ""
-        _sync_dir(self.path.parent)
+        sync_dir(self.path.parent)
         return str(target)
 
 
