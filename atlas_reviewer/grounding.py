@@ -1647,8 +1647,8 @@ def grounding_coverage_lines(
         # declared, or one the pass had but never ran (the Not run line
         # above carries the why).
         if outcome.failure:
-            # A failed pass stores an empty plan, so it cannot tell a
-            # declared command from an absent one: say the pass failed
+            # A pass with a recorded failure stores an empty plan, so it
+            # cannot tell a declared command from an absent one: say the pass failed
             # (the line above carries the error), not that nothing is
             # configured.
             parts.append(f"{family} (not run: the pass failed)")

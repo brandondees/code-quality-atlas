@@ -681,7 +681,7 @@ def git_ensure_commit(repo_root: Path, sha: str) -> None:
     )
     if fetched.returncode != 0:
         # A fork's head commit the origin no longer serves exits 128
-        # here; name it so the bench can skip the row as no-fixture.
+        # here; refuse it by name rather than crash.
         detail = fetched.stderr.strip() or f"exit {fetched.returncode}"
         raise SnapshotFetchError(
             f"commit {sha} is not in the checkout and `git fetch origin "

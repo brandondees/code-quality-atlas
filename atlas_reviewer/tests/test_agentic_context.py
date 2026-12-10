@@ -26,13 +26,13 @@ from typing import ClassVar
 import pytest
 
 from atlas_reviewer import cli
+from atlas_reviewer.ci_block import _UNUSABLE_DETAIL, ci_block
 from atlas_reviewer.ci_block import (
     LABEL as CI_LABEL,
 )
 from atlas_reviewer.ci_block import (
     SOURCE as CI_SOURCE,
 )
-from atlas_reviewer.ci_block import ci_block
 from atlas_reviewer.ci_citations import HEADING as HEADING_989
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.conversation import (
@@ -915,9 +915,8 @@ def test_a_ci_fetch_failure_detail_never_reaches_the_posted_comment(tmp_path):
     `summarize_draft` and `render_comment` and pins that the posted comment
     names the CI evidence omission by its fixed detail and carries none of
     the failure's text. A mutant that lets `_omission_detail` return the
-    failure's own reason fails the draft-side assertions here too, and a
-    post-side rendering that re-read the reason from elsewhere fails the
-    comment-side ones."""
+    failure's own reason fails the comment-side assertions here, and so
+    does a post-side rendering that re-read the reason from elsewhere."""
     fixtures = tmp_path / "fixtures"
     shutil.copytree(FIXTURE, fixtures)
     (fixtures / "check-runs.json").unlink()
@@ -941,6 +940,7 @@ def test_a_ci_fetch_failure_detail_never_reaches_the_posted_comment(tmp_path):
     )
     assert "CI evidence" in body
     assert "fetch failed" in body
+    assert _UNUSABLE_DETAIL in body
     assert "https://" not in body
     assert "http://" not in body
     assert "could not fetch" not in body

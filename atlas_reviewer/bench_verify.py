@@ -208,7 +208,11 @@ def _skip_reasons(rows: Sequence[BenchRow]) -> list[tuple[BenchRow, str | None]]
     `verify_skip_reason`, a row identical to an earlier row of another
     dataset version (same path, side, span, note and label) is left out:
     the pooled merge call would fold the twin into the first, and the
-    folded row would score as a dropped golden the step never lost."""
+    folded row would score as a dropped golden the step never lost. The
+    key leaves out the head and base commits because every row of one
+    call is verified against one event head. A twin whose label differs
+    is deliberately still scored: the merge turn does not carry labels,
+    so such a pair can still fold, and which label wins is ambiguous."""
     first: dict[tuple[object, ...], BenchRow] = {}
     out: list[tuple[BenchRow, str | None]] = []
     for row in rows:

@@ -6005,8 +6005,6 @@ def test_the_suite_default_makes_the_runner_sleep_a_no_op() -> None:
     """The autouse fixture in conftest.py keeps a retry loop that a test did
     not patch from sleeping for real (issue #1038): a mutant that drops the
     fixture leaves `_sleep` waiting out its argument."""
-    import time
-
     from atlas_reviewer import runner
 
     started = time.monotonic()
