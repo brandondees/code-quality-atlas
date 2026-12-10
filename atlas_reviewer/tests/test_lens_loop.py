@@ -58,6 +58,7 @@ from atlas_reviewer.lens_loop import (
     _cache_write_claim,
     _DiffPages,
     _grounding_evidence,
+    _new_findings,
     _Progress,
     _quote_repair_nudge,
     _repair,
@@ -4191,6 +4192,42 @@ def test_an_unverified_finding_is_not_progress(tmp_path):
     assert isinstance(nudge, UserText)
     assert "No turn since turn 1" in nudge.text
     assert "2 turns without progress, as of turn 3" in nudge.text
+
+
+def test_confidence_alone_does_not_make_a_repeated_finding_new_progress():
+    """issue #907 regression (round-1 review on PR #1218, outside-diff
+    finding on this function): confidence is the lens's own self-assessed
+    number, advisory only -- a finding repeated verbatim except for a
+    changed confidence is still the same finding, and must not look like
+    new progress (D66). A `repr`-based signature that included
+    `confidence` would reset the stall window on every such repeat,
+    silently extending how long a genuinely stalled lens keeps running."""
+    from atlas_reviewer.attestation import QuoteSource
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+
+    def checked(confidence):
+        f = Finding(
+            LineRange("calc.py", 2, 2), Severity.MAJOR, Valence.DEFECT, Route.ENG,
+            Attribution.INTRODUCED, "something", "fix it", "return sum(xs)",
+            confidence=confidence,
+        )  # fmt: skip
+        return AttemptOutcome(
+            Attestation.ATTESTED, findings=(CheckedFinding(f, QuoteSource.REMOVED),)
+        )
+
+    p = _Progress()
+    assert _new_findings(checked(0.4), p) is True
+    # Same finding, confidence changed both ways: never progress.
+    assert _new_findings(checked(0.9), p) is False
+    assert _new_findings(checked(None), p) is False
+    assert _new_findings(checked(0.4), p) is False
 
 
 def test_seen_calls_reach_across_turns(tmp_path):

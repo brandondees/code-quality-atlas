@@ -46,6 +46,7 @@ from atlas_reviewer.lens_contract import (
     Route,
     Severity,
     Valence,
+    confidence_from,
     parse_location,
 )
 from atlas_reviewer.limit_stop import LimitHit
@@ -581,6 +582,7 @@ def _checked_json(
         "fix": scrub(f.fix),
         "evidence": scrub(f.evidence),
         "siblings": scrub(f.siblings),
+        "confidence": f.confidence,
         "source": None if checked.source is None else checked.source.name,
         "problem": scrub(checked.problem),
         "drift": checked.drift,
@@ -761,6 +763,7 @@ def _checked_from(data: Mapping[str, Any]) -> CheckedFinding:
             _str(data["fix"]),
             _str(data["evidence"]),
             _str(data["siblings"]),
+            confidence_from(data.get("confidence")),
         ),
         None if source is None else QuoteSource[source],
         _str(data["problem"]),

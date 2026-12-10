@@ -5141,6 +5141,51 @@ def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     assert payload["lenses_clean"] == 2
 
 
+def test_the_run_files_findings_carry_the_lens_confidence():
+    """issue #907: the benchmark export (`eval-run`'s run file) carries
+    each verified finding's own confidence, known or unknown, so #886
+    can score precision/recall by threshold."""
+    from atlas_reviewer.coordinator import AgenticReview, Verdict
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+
+    def minted(finding_id: str, confidence: float | None) -> MintedFinding:
+        return MintedFinding(
+            id=finding_id,
+            lens="reviewing-test-quality",
+            finding=Finding(
+                LineRange("a.py", 3, 3),
+                Severity.MINOR,
+                Valence.DEFECT,
+                Route.ENG,
+                Attribution.INTRODUCED,
+                "off by one",
+                "fix it",
+                evidence="the line",
+                confidence=confidence,
+            ),
+            verified=True,
+            source="head",
+        )
+
+    review = AgenticReview(
+        (),
+        (minted("L1-F1", 0.8), minted("L1-F2", None)),
+        Verdict.APPROVE,
+    )
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    confidences = [f["confidence"] for f in payload["findings"]]
+    assert confidences == [0.8, None]
+
+
 def test_eval_run_usage_log_writes_one_line_per_model_call(tmp_path, monkeypatch):
     """`eval-run --usage-log` records each settled lens model call: one
     JSON line per call naming the lens that made it, and the lens's

@@ -5408,6 +5408,10 @@ def _run_file_from(
             "quote": minted.finding.evidence,
             "verified": True,
             "lens": minted.lens,
+            # The lens's own confidence (issue #907), null when unknown;
+            # never read back to change the verdict or what gets
+            # posted -- it's #886's benchmark scoring input.
+            "confidence": minted.finding.confidence,
         }
         if isinstance(location, LineRange):
             finding["line"] = location.start
