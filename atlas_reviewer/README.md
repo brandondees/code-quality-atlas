@@ -1801,7 +1801,9 @@ mutually exclusive.
 The report is written once, at the end, after the review, the judge and
 the verify step. A probe that stops before then writes no report: a
 review that writes no run file, a run file the loader refuses, a judge
-and verify plan refused over the probe ceiling, or an interrupted run.
+and verify plan refused over the probe ceiling (checked once as an
+estimate before the review and again from the real prompts after it), or
+an interrupted run.
 A report an earlier probe left at the same `--report` path is not
 removed, so check the file's time before reading it as this run's.
 When the review wrote a run file the loader accepts, that file is the

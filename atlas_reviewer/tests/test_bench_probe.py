@@ -1795,8 +1795,11 @@ def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
     naming the setting, no model call made. The judge's workload is the
     review's output, so the plan is computable only after the review --
     the refusal fires there, before the judge's or the verify step's
-    first paid call. Fails on revert, where nothing priced the plan
-    against a probe-level ceiling: the probe runs on and spends."""
+    first paid call. A ceiling the pre-review estimate (issue #1148) also
+    exceeds is refused earlier; the review stub here is never reached, which
+    `test_an_over_ceiling_probe_is_refused_before_the_review_runs` pins.
+    Fails on revert, where nothing priced the plan against a probe-level
+    ceiling: the probe runs on and spends."""
     from atlas_reviewer.tests.test_openrouter import (
         OpenRouterFake,
         catalog,
@@ -1890,6 +1893,140 @@ def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
     assert "planned judge and verify calls" in err.getvalue()
     assert "ATLAS_PROBE_CEILING_USD" in err.getvalue()
     assert fake.chat_requests() == []
+
+
+def _ceiling_probe_world(tmp_path):
+    """Rows, fixture, a fake OpenRouter and its factory for a probe whose
+    judge and verify providers are live."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.tests.test_openrouter import (
+        OpenRouterFake,
+        catalog,
+        completion,
+        key_status,
+        reply,
+        zdr_payload,
+    )
+
+    rows, fixture = _live_probe_fixture(tmp_path)
+    judge_id = "fixture/judge-model"
+    judge_catalog = catalog()
+    judge_catalog["data"]["id"] = judge_id
+    zdr = {"data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"]}
+    fake = OpenRouterFake(
+        *[reply(completion(model=judge_id)) for _ in range(5)],
+        reply(completion()),
+        key=reply(key_status(limit=20, remaining=20)),
+        catalogs={judge_id: reply(judge_catalog)},
+        zdr=reply(zdr),
+    )
+
+    def factory(key, limits):
+        return OpenRouterProvider(fake, key, limits=limits)
+
+    return rows, fixture, fake, factory
+
+
+def test_an_over_ceiling_probe_is_refused_before_the_review_runs(tmp_path, monkeypatch):
+    """Issue #1148: a probe whose planned cost already exceeds the ceiling
+    is refused before the review, so no review attempt is spent on it. The
+    review function is never invoked and no model call is made. Fails on
+    revert of the pre-review check, where the review runs first and the
+    refusal only fires after it."""
+    rows, fixture, fake, factory = _ceiling_probe_world(tmp_path)
+    reviews: list[int] = []
+
+    def review(args, run, fixture_path):
+        reviews.append(1)
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*_live_probe_argv(rows, fixture, tmp_path), "--probe-ceiling-usd", "0.000001"],
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_USAGE, err.getvalue()
+    assert "before the review" in err.getvalue()
+    assert "--probe-ceiling-usd" in err.getvalue()
+    assert reviews == []
+    assert fake.chat_requests() == []
+
+
+def test_a_cheap_probe_fits_a_small_ceiling_and_prints_its_figures(
+    tmp_path, monkeypatch
+):
+    """Issue #1148: the judge's and verify step's reservations are sized
+    to the estimated reply, not the model's whole output cap, so a probe
+    whose real cost is cents fits a $0.25 ceiling that the worst-case plan
+    refused. The probe prints the planned reservation and the per-call
+    spend it observed. Fails on revert of the sizing, where the five judge
+    calls reserve the default cap and the plan is refused over $0.25."""
+    rows, fixture, _fake, factory = _ceiling_probe_world(tmp_path)
+    run_file = tmp_path / "probe" / "run.json"
+    findings = [
+        {
+            "path": "calc.py",
+            "quote": f"generated comment {number} about the rounding",
+            "severity": "major",
+            "verified": True,
+            "line": 3,
+            "end_line": 3,
+        }
+        for number in range(5)
+    ]
+
+    def review(args, run, fixture_path):
+        run_file.parent.mkdir(parents=True, exist_ok=True)
+        run_file.write_text(
+            json.dumps({**_RUN_FILE_BODY, "findings": findings}), encoding="utf-8"
+        )
+        return cli.EXIT_OK
+
+    monkeypatch.setattr(cli, "_probe_review", review)
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [*_live_probe_argv(rows, fixture, tmp_path), "--probe-ceiling-usd", "0.25"],
+        env={"ATLAS_OPENROUTER_API_KEY": "sk-test"},
+        out=out,
+        err=err,
+        openrouter_factory=factory,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    assert "probe planned reservation: judge $" in out.getvalue()
+    assert "over 5 call(s)" in out.getvalue()
+    assert "probe judge observed spend: $" in out.getvalue()
+    assert "5 call(s)" in out.getvalue().split("observed spend")[1]
+
+
+def test_the_probe_output_caps_follow_the_estimate_floor_and_headroom():
+    """The judge's cap is the observed estimate times the headroom, never
+    below the floor; the verify call's scales with the row count. The
+    step limits carry the cap and keep a valid reasoning hint. Fails if
+    the floor, the headroom or the row scaling is dropped."""
+    floor = cli.PROBE_JUDGE_OUTPUT_FLOOR_TOKENS
+    per_row = cli.PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS * cli.PROBE_JUDGE_HEADROOM
+    assert cli.probe_judge_output_cap_tokens() == max(floor, per_row)
+    assert cli.probe_verify_output_cap_tokens(0) == floor
+    big = floor // per_row + 5
+    assert cli.probe_verify_output_cap_tokens(big) == big * per_row
+    assert cli.probe_verify_output_cap_tokens(big) > floor
+    # The owner's 2x headroom over the observed per-call estimate, spelled
+    # out so a constant changed on both sides of the formula still fails.
+    assert cli.PROBE_JUDGE_HEADROOM == 2
+    assert cli.probe_verify_output_cap_tokens(10) == (
+        10 * cli.PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS * 2
+    )
+    limits = cli._probe_step_limits(2, Decimal(1), output_cap=floor)
+    assert limits.max_output_tokens == floor
+    assert limits.reasoning_max_tokens < floor
+    assert (
+        cli._probe_step_limits(2, Decimal(1)).max_output_tokens
+        == cli.CallLimits().max_output_tokens
+    )
 
 
 def test_the_probe_ceiling_resolves_from_the_flag_over_the_env():
@@ -2154,11 +2291,12 @@ def test_a_verify_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     }
     # The judge's settled spend sits just under the ceiling, so the
     # verify step's cap is what is left: enough for one attempt, not for
-    # the retry a timed-out attempt's held reservation would need.
+    # the retry a timed-out attempt's held reservation would need (a
+    # sized verify call reserves about $0.07, so about $0.10 is left).
     overrun = reply(
         completion(
             model=judge_id,
-            usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 8.9},
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "cost": 9.85},
         )
     )
     fake = OpenRouterFake(
@@ -2292,7 +2430,10 @@ def test_the_verify_plan_is_priced_with_the_run_s_own_nonce(tmp_path, monkeypatc
     executed_nonce = re.search(
         r'id="([0-9a-f]{16})"', json.loads(body)["messages"][0]["content"]
     ).group(1)
-    assert planned_with == [executed_nonce]
+    # The pre-review check prices the merge prompt under a throwaway
+    # nonce; the post-review sizing pass is the one the call runs under.
+    assert len(planned_with) == 2
+    assert planned_with[-1] == executed_nonce
 
 
 def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):

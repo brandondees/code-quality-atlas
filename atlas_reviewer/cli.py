@@ -397,12 +397,26 @@ PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
 # as not run, the judge's paid results staying in the report. The default
 # is the figure the agentic review itself is bounded at: the plan's
 # dollars are reservation dollars -- each planned call priced at the
-# whole output cap, the way every reservation here is priced -- not a
-# forecast of the actual bill, so the default covers one pull request's
-# judge and verify reservations with room while the actual spend sits far
-# below it.
+# output cap the step is sized to (below), the way every reservation here
+# is priced -- not a forecast of the actual bill, so the default covers
+# one pull request's judge and verify reservations with room while the
+# actual spend sits far below it.
 ENV_PROBE_CEILING_USD = "ATLAS_PROBE_CEILING_USD"
 DEFAULT_PROBE_CEILING_USD = Decimal("10.00")
+# The judge's per-call output cap, and so the reservation each judge call
+# makes (issue #1148). Priced at the model's whole default output cap, a
+# judge call reserved dollars where the run spent cents, and a probe whose
+# real cost fit a small ceiling was refused as over it. The figure for an
+# observed judge reply is a working estimate, not a measurement: no judge
+# token log is committed, and the issue's report is the only evidence
+# (planned reservations of $0.62-$4.01 a PR against cents spent). The cap
+# is twice that figure, never below the floor, which stays well above one
+# short verdict so a reply with some reasoning is not cut off. The verify
+# step's one merge call scales it by the row count. The probe
+# prints the per-call spend it observed so the estimate can be corrected.
+PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS = 300
+PROBE_JUDGE_HEADROOM = 2
+PROBE_JUDGE_OUTPUT_FLOOR_TOKENS = 1_024
 # One retry allowance per planned call: the step budget's call cap is the
 # planned count times one plus this, and each completion's attempts are
 # bounded at one plus this, so one call's burst of retryable failures
@@ -3973,6 +3987,12 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     verify_drops = (
         _verify_drops(args.verify_script) if args.verify_script is not None else None
     )
+    # The plan is checked against the ceiling before the review spends:
+    # an over-ceiling probe is refused here, so no review attempt is
+    # wasted on one the judge and verify steps could not then afford.
+    _check_probe_plan_before_review(
+        ceiling, judge_provider, verify_provider, pr_rows, fixture, limits
+    )
     run_file = Path(args.run_file)
     run_file.parent.mkdir(parents=True, exist_ok=True)
     # A run file a previous probe left behind is unlinked before the
@@ -3996,7 +4016,14 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
     verify_plan: tuple[CallLimits, Decimal, str | None] | None = None
     if judge_provider is not None or verify_provider is not None:
         verify_plan = _size_probe_steps(
-            ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded, limits
+            ceiling,
+            judge_provider,
+            verify_provider,
+            pr_rows,
+            fixture,
+            recorded,
+            limits,
+            out=run.out,
         )
     benchmarks = []
     for version in _row_versions(pr_rows):
@@ -4012,6 +4039,13 @@ def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
                 dataset_revision=revision,
                 vendor=vendor,
             )
+        )
+    if judge_provider is not None and judge_provider.budget.calls:
+        spent = judge_provider.budget.committed_usd()
+        made = len(judge_provider.budget.calls)
+        run.out.write(
+            f"probe judge observed spend: ${spent:.4f} over {made} call(s), "
+            f"${spent / made:.6f} a call\n"
         )
     # The verify step's own budget is capped at what the ceiling has left
     # after the judge's calls settled, so the two steps' committed spend
@@ -4480,7 +4514,25 @@ def _bench_provider(
     return provider
 
 
-def _probe_step_limits(planned_calls: int, ceiling: Decimal) -> CallLimits:
+def probe_judge_output_cap_tokens() -> int:
+    """The output cap one judge call is sized to: the observed reply
+    estimate with its headroom, never below the floor."""
+    return probe_verify_output_cap_tokens(1)
+
+
+def probe_verify_output_cap_tokens(row_count: int) -> int:
+    """The output cap the verify step's merge call is sized to: the
+    observed per-call estimate times the rows it judges, with the same
+    headroom, never below the floor. One row is the judge's call."""
+    return max(
+        PROBE_JUDGE_OUTPUT_FLOOR_TOKENS,
+        row_count * PROBE_JUDGE_OBSERVED_OUTPUT_TOKENS * PROBE_JUDGE_HEADROOM,
+    )
+
+
+def _probe_step_limits(
+    planned_calls: int, ceiling: Decimal, output_cap: int | None = None
+) -> CallLimits:
     """One probe step's own call limits, built from the calls its inputs
     need: the planned count plus one retry allowance per planned call --
     the retry shape the provider's attempt loop gives a budget, where a
@@ -4492,13 +4544,85 @@ def _probe_step_limits(planned_calls: int, ceiling: Decimal) -> CallLimits:
     review's limits: D25's per-review ceilings do not govern them. The
     probe ceiling governs their dollars: the judge's budget caps at it,
     and the verify step's budget caps at what the ceiling has left after
-    the judge's calls settle."""
+    the judge's calls settle. `output_cap`, when given, replaces the
+    default per-call output cap -- and with it the reservation each call
+    makes -- and halves into the reasoning hint so the limits stay valid;
+    both probe steps pass one (`probe_judge_output_cap_tokens`,
+    `probe_verify_output_cap_tokens`)."""
+    sized: dict[str, int] = {}
+    if output_cap is not None:
+        sized = {
+            "max_output_tokens": output_cap,
+            "reasoning_max_tokens": max(1, output_cap // 2),
+        }
     return CallLimits(
         max_calls=max(1, planned_calls * (1 + RETRY_ALLOWANCE_PER_CALL)),
         attempts_per_call=1 + RETRY_ALLOWANCE_PER_CALL,
         budget_usd=ceiling,
         per_review=False,
+        **sized,
     )
+
+
+def _planned_verify_prompt(
+    pr_rows: Sequence[BenchRow], fixture: Path, limits: UnpackLimits
+) -> tuple[str | None, str]:
+    """The verify step's merge prompt priced with a fresh nonce, and that
+    nonce. The plan is priced with the run's own nonce, which the verify
+    call will use too: the fence hides nonce occurrences from the block
+    content, so a placeholder nonce could measure a prompt shorter than
+    the one the call sends whenever a golden note happens to contain it."""
+    event = load_event(fixture / "event.json")
+    diff = (fixture / "pull.diff").read_text(encoding="utf-8")
+    sources = read_sources(
+        (fixture / "source.tar.gz").read_bytes(),
+        diff,
+        sorted({row.path for row in pr_rows}),
+        limits,
+    )
+    nonce = secrets.token_hex(NONCE_BYTES)
+    return planned_verify_prompt(pr_rows, event, sources, diff, nonce), nonce
+
+
+def _check_probe_plan_before_review(
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    verify_provider: OpenRouterProvider | None,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    limits: UnpackLimits,
+) -> None:
+    """Refuse a probe whose planned cost already exceeds the ceiling,
+    before the review spends (issue #1148). The judge's real workload is
+    the review's output, so the plan here estimates it: one judge call
+    per reference row, each at its output reservation with the input left
+    out, plus the verify step's merge call priced as it will be sent. The
+    post-review plan (`_size_probe_steps`) still prices the real prompts."""
+    planned = Decimal(0)
+    if judge_provider is not None:
+        terms, _selected = judge_provider.load_terms()
+        judge_limits = _probe_step_limits(
+            1, ceiling, output_cap=probe_judge_output_cap_tokens()
+        )
+        planned += len(pr_rows) * worst_case_usd(0, terms, judge_limits)
+    if verify_provider is not None:
+        prompt, _nonce = _planned_verify_prompt(pr_rows, fixture, limits)
+        if prompt is not None:
+            terms, _selected = verify_provider.load_terms()
+            planned += worst_case_usd(
+                input_token_bound(prompt),
+                terms,
+                _probe_step_limits(
+                    1, ceiling, output_cap=probe_verify_output_cap_tokens(len(pr_rows))
+                ),
+            )
+    if planned > ceiling:
+        raise UsageError(
+            f"the probe's planned judge and verify calls are estimated to "
+            f"reserve ${planned:.4f} before the review, over the ${ceiling} "
+            f"probe ceiling set by --probe-ceiling-usd or {ENV_PROBE_CEILING_USD}; "
+            "raise the ceiling to run this probe"
+        )
 
 
 def _size_probe_steps(
@@ -4509,6 +4633,7 @@ def _size_probe_steps(
     fixture: Path,
     recorded: ParityRun,
     limits: UnpackLimits,
+    out: TextIO | None = None,
 ) -> tuple[CallLimits, Decimal, str | None]:
     """The probe steps' own budgets, sized before either step's first
     call: the judge's is installed here, the verify step's is returned
@@ -4527,7 +4652,12 @@ def _size_probe_steps(
     (`_install_verify_budget`): the judge's budget caps at the ceiling,
     and the verify step's cap is the ceiling minus what the judge's
     calls committed, so the reservations the two steps make cannot pass
-    the ceiling together."""
+    the ceiling together.
+
+    The judge's calls and the verify step's merge call are sized to the
+    `probe_*_output_cap_tokens` caps rather than the default output cap,
+    so each reserves a realistic figure (issue #1148). When `out` is given
+    the plan's dollars are written to it."""
     judge_prompts: list[str] = []
     if judge_provider is not None:
         for version in _row_versions(pr_rows):
@@ -4536,25 +4666,17 @@ def _size_probe_steps(
     nonce: str | None = None
     verify_prompts: list[str] = []
     if verify_provider is not None:
-        event = load_event(fixture / "event.json")
-        diff = (fixture / "pull.diff").read_text(encoding="utf-8")
-        sources = read_sources(
-            (fixture / "source.tar.gz").read_bytes(),
-            diff,
-            sorted({row.path for row in pr_rows}),
-            limits,
-        )
-        # The plan is priced with the run's own nonce, which the verify
-        # call below will use too: the fence hides nonce occurrences from
-        # the block content, so a placeholder nonce could measure a
-        # prompt shorter than the one the call sends whenever a golden
-        # note happens to contain it.
-        nonce = secrets.token_hex(NONCE_BYTES)
-        prompt = planned_verify_prompt(pr_rows, event, sources, diff, nonce)
+        prompt, nonce = _planned_verify_prompt(pr_rows, fixture, limits)
         if prompt is not None:
             verify_prompts.append(prompt)
-    judge_limits = _probe_step_limits(len(judge_prompts), ceiling)
-    verify_limits = _probe_step_limits(len(verify_prompts), ceiling)
+    judge_limits = _probe_step_limits(
+        len(judge_prompts), ceiling, output_cap=probe_judge_output_cap_tokens()
+    )
+    verify_limits = _probe_step_limits(
+        len(verify_prompts),
+        ceiling,
+        output_cap=probe_verify_output_cap_tokens(len(pr_rows)),
+    )
     judge_planned = Decimal(0)
     if judge_provider is not None and judge_prompts:
         terms, _selected = judge_provider.load_terms()
@@ -4574,6 +4696,12 @@ def _size_probe_steps(
                 for prompt in verify_prompts
             ),
             Decimal(0),
+        )
+    if out is not None:
+        out.write(
+            f"probe planned reservation: judge ${judge_planned:.4f} over "
+            f"{len(judge_prompts)} call(s), verify ${verify_planned:.4f}, "
+            f"ceiling ${ceiling}\n"
         )
     if judge_planned + verify_planned > ceiling:
         raise UsageError(
