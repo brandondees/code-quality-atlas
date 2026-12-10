@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The owner-side environment validator (DXXXX): the
+"""The owner-side environment validator (D1208): the
 `review_verify_commands:` parse, the build-then-verify order, where each
 command runs from, the record, and the CLI's exit codes. Offline: a
 recording fake runs the commands, except two tests that run a real

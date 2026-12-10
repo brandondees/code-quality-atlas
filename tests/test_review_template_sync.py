@@ -60,7 +60,7 @@ _SETUP_LINES_RUN = re.compile(
 # The fourth allowed difference (D105): the service's admission skip
 # line, live in the root copy, commented out inside its own fenced
 # example in the template — the same shape as the other three.
-# DXXXX's verify line rides in the same run and the same fenced block as
+# D1208's verify line rides in the same run and the same fenced block as
 # the two setup lines: live in the root copy, commented out in the template.
 _VERIFY_LINE = re.compile(r"^[ \t]*#?[ \t]*review_verify_commands:.*$", re.MULTILINE)
 _SKIP_EVENTS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_skip_events:.*$", re.MULTILINE)
@@ -131,7 +131,7 @@ def test_each_copy_carries_exactly_one_setup_files_line():
 
 
 def test_each_copy_carries_exactly_one_verify_line():
-    """The same pin for the verify-commands line (DXXXX), which the
+    """The same pin for the verify-commands line (D1208), which the
     setup run's normalization covers with the two setup lines."""
     for rel in ("REVIEW.md", "templates/REVIEW.md"):
         assert len(_VERIFY_LINE.findall(_read(rel))) == 1, rel

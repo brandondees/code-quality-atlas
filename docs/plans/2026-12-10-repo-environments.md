@@ -4,7 +4,7 @@
 ("do both 1 and 3, CI first") — validation runs in the owner's CI and in
 the service, CI first, and the non-fatal failure policy (§5) lands first,
 as D1203. Q2 answered the same day: explicit commands plus verify
-first (DXXXX, which adds `review_verify_commands:` and the owner-side
+first (D1208, which adds `review_verify_commands:` and the owner-side
 validator). Q4 and Q5 stay open. Of the rest, §5's first slice and the
 CI half of validation (§4) are built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive

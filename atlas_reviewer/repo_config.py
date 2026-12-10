@@ -138,7 +138,7 @@ Today's keys:
   setup phase with the note that says so -- never a PR-named file, and
   nothing of the PR ever reaches the setup phase.
 
-- `review_verify_commands:` (DXXXX) -- the commands that must exit 0
+- `review_verify_commands:` (D1208) -- the commands that must exit 0
   inside the built environment for it to count as working (`{python} -m
   pytest --collect-only -q`). The setup commands' grammar and bounds, the
   same default-branch read source, and the same fail-open rule: an
@@ -715,7 +715,7 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     return SetupRead(commands or (), files or ())
 
 
-# `review_verify_commands:` (DXXXX) -- the commands that must pass inside
+# `review_verify_commands:` (D1208) -- the commands that must pass inside
 # the built environment for it to count as working: `pytest
 # --collect-only -q`, `ruff --version`. The setup commands' own grammar,
 # placeholders included, and the same default-branch read source. Read
@@ -750,7 +750,7 @@ def _unusable_verify_note(lines: int) -> str:
 @dataclass(frozen=True)
 class VerifyRead:
     """What the reviewed repo's default-branch `REVIEW.md` declared as its
-    environment's **verify commands** (DXXXX): the argv tuples that must
+    environment's **verify commands** (D1208): the argv tuples that must
     exit 0 inside the built environment for it to count as working, in
     the setup commands' grammar (`{python}` and `{uv}` placeholders
     included). `notes` is controller text, non-empty only when a line was

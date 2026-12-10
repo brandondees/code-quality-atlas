@@ -1,4 +1,4 @@
-# Review environment validation (code-quality-atlas, DXXXX)
+# Review environment validation (code-quality-atlas, D1208)
 #
 # Copy to .github/workflows/review-env-validate.yml in the reviewed repo.
 # It builds the review environment your REVIEW.md declares

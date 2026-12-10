@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Owner-side validation of a repo's review environment (DXXXX).
+"""Owner-side validation of a repo's review environment (D1208).
 
 The first slice of `docs/plans/2026-12-10-repo-environments.md` §4 after
 D1203 settled "validation runs in the owner's CI and in the service, CI
