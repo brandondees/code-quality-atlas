@@ -31,15 +31,17 @@ Each item is read from the code or the docs, at `main` on 2026-12-10.
 
 - **The spec is a command list.** `REVIEW.md`'s `review_setup_commands:`
   and `review_setup_files:` lines (grammar in `repo_config.py`) declare
-  commands and the default-branch files they need. `{python}` and `{uv}`
-  are placeholders the runner binds to an interpreter it resolved
-  itself (`interpreter.py`, `runner.py:setup_command_script`).
+  commands and the default-branch files they need. `{python}` is bound
+  to the interpreter the runner resolved itself, and may also appear as
+  an argument. `{uv}` is bound to the image's uv by absolute path
+  (`/.sprite/bin/uv`) and is allowed only as the program token
+  (`interpreter.py`, `runner.py:setup_command_script`, `REVIEW.md`).
 - **It runs fresh, per lens, every review.** `_setup_phase` resolves an
   interpreter, uploads the declared files, runs each command with egress
   allowed, then the policy flips to deny-all. Any failure raises a
-  `BoundaryError` and the run ends with every lens `not_run`: D95's
-  "a setup the repo declared and did not get is not a review to
-  continue".
+  `BoundaryError` and the run ends with every lens `not_run`. The
+  rule is D95's, as the `_setup_phase` docstring states it: "a setup the
+  repo declared and did not get is not a review to continue".
 - **A baked-archive path exists.** `toolchain.py` hashes the spec into an
   identity, bakes a venv once on a trusted host (`bake-toolchain`), and
   ships the archive into each runner; with no matching archive the run
@@ -49,23 +51,31 @@ Each item is read from the code or the docs, at `main` on 2026-12-10.
   current API before relying on it)*. The archive is Python-shaped: it
   needs the bake's interpreter path to match the runner's (`{uv}` as a
   bake command is refused, `toolchain.bake_toolchain`).
-- **Nothing validates a spec before a review uses it.** The first signal
-  that a spec does not work is a review that fails. #1093's reviews
-  since #1199 are the instance: the same failure each time, with no way
-  for the owner to see it coming or check a fix without posting a review.
+- **Nothing runs or checks a spec's commands before a review uses
+  them.** The grammar is checked up front (`repo_config.py` names an
+  unusable `review_setup_commands:` line before the run), but whether
+  the commands actually work in the sandbox is first learned when a
+  review fails. #1093's reviews since #1199 are the instance: the same
+  failure each time, with no way for the owner to see it coming or check
+  a fix without posting a review.
 - **CI evidence is already read separately.** D73 (Part A of
   [`2026-11-13-agentic-execution-and-ci-evidence.md`](2026-11-13-agentic-execution-and-ci-evidence.md))
-  gives the lenses the head SHA's check runs and workflow state. That
-  is the *results* half. This plan is the *reproduce locally* half.
+  first gave the lenses the head SHA's check runs and workflow state,
+  and D96 widened that to whole-branch CI evidence with job logs, where
+  only head-SHA evidence counts as current. That is the *results* half. This plan is the *reproduce locally* half.
 
-What the #1093 failure showed, and what it did not. The note named the
-interpreter and the one candidate the resolve step answered for
-(`/usr/bin/python3:3.14.4`, no pip). It did not show why pyenv was
+What the #1093 failure showed, and what it did not. The note, in the
+form D1199 gave it and D1201 extended with the answered-candidates
+list, named the interpreter and the one candidate the resolve step
+answered for (`/usr/bin/python3:3.14.4`, no pip), on the review run
+after the D1201 deploy. It did not show why pyenv was
 missing from the answer, and a fresh Sprites 2 sprite probed by hand on
 2026-12-10 listed the pyenv interpreter first, so the cause is still
 unknown. This plan does not need it: a validated environment makes the
-cause visible to the owner at validation time, and §4 makes the
-sandbox's own python irrelevant for repos that bring their own.
+cause visible to the owner at validation time, and a CI-derived source
+(§3.1) runs the owner's own steps instead of relying on the sandbox's
+python. Whether the archive carrier can serve repos that are not
+venv-shaped is Q4.
 
 ## 3. The environment, as a thing with a definition
 
@@ -110,8 +120,7 @@ slice, not claims about what the parser can do today.)*
 
 Validation = build the environment from its source with egress allowed,
 run every verify command, record the result against the spec identity.
-It runs on **spec change** (a default-branch push touching the spec or
-a declared file) and on demand. A review uses an environment only if its
+It runs on the triggers listed in §6 and on demand. A review uses an environment only if its
 identity matches a `validated` record; otherwise it takes the §5 path.
 
 Where it runs is the open choice (§7, Q1):
@@ -150,9 +159,14 @@ review is an anomaly, not an owner error, and stays a loud failure.
 - **Visibility.** The settings page shows each repo's environment state,
   the spec identity, the sha it was validated at, and the last failure
   note. The status is also posted as a check on the default branch.
-- **Drift.** Re-validate when the spec, a declared file, or (for
-  CI-derived) the named workflow job changes. A lockfile change is the
-  common trigger.
+- **Drift.** The one trigger list, used by §4: a default-branch push
+  that changes the spec, a declared file, or (for CI-derived) the named
+  workflow job's steps, or a lockfile those steps read. A lockfile can
+  change without touching the spec, so the environment's identity must
+  cover the lockfiles the setup reads (as `review_setup_files` does
+  today), and for a CI-derived source it must also cover the job's
+  steps. §3.1 has to say which files a job reads before that slice is
+  built.
 - **Failing loudly, once.** A newly `failing` environment opens or
   updates one issue on the repo, not one per review.
 - **Onboarding.** `atlas-init` proposes a CI-derived environment when it
