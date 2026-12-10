@@ -1032,6 +1032,7 @@ _LENS_SUMMARY_TYPES: Mapping[str, type] = {
     "dropped": int,
     "unread_files": int,
     "causes": str,
+    "tool_gaps": str,
     "nudges": str,
     "limit": str,
     "diff_prefix": str,

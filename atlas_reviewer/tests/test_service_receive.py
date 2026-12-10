@@ -4578,7 +4578,8 @@ def test_the_operator_log_line_carries_the_lens_summary_record():
             "attempts": 1,
             "turns": 7,
             "unread_files": 8,
-            "causes": "files_unread",
+            "causes": "files_unread,tool_gap",
+            "tool_gaps": "run_tests:unavailable",
             "limit": "",
             "page_masks": "2 pass(es) masked 9 page(s)",
             "trace_id": "c" * 32,
@@ -4588,7 +4589,7 @@ def test_the_operator_log_line_carries_the_lens_summary_record():
         "atlas-reviewer: lens summary status=ok pr=7 sha=aaaaaaaaaaaa attempts=1"
     )
     assert " lens=tracing index=3 state=partial turns=7 unread_files=8" in line
-    assert " causes=files_unread" in line
+    assert " causes=files_unread,tool_gap tool_gaps=run_tests:unavailable" in line
     assert ' page_masks="2 pass(es) masked 9 page(s)"' in line
     assert line.endswith(" trace_id=" + "c" * 32)
     # An empty value prints nothing, and attempts prints once.
