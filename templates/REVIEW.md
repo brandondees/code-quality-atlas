@@ -279,6 +279,10 @@ When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 
 ```text
+# review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
+```
+
+```text
 # review_ceiling_usd: 25   # example — uncomment and set your repo's own value, or delete to take the deployment's default
 ```
 
