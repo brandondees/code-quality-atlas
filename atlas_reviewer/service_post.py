@@ -661,17 +661,20 @@ def _setup_failed_head(
 ) -> tuple[str, ...]:
     """The no-tool-evidence banner (D1203's follow-up slice), from the
     status line's per-lens records: a lens with a run whose declared
-    setup failed is named once, against the lenses with any recorded
-    attempt. Empty when no run's setup failed, and on a draft from before
+    setup failed is named once, against the lenses with a recorded
+    outcome -- the draft's own count. Empty when no run's setup failed, and on a draft from before
     the record carried the flag."""
     failed = sorted(
         {str(r["lens"]) for r in report.lens_summaries if r.get("setup_failed") == 1}
     )
     if not failed:
         return ()
-    ran = len({r["lens"] for r in report.lens_summaries if r.get("attempts")})
+    # The draft's denominator is the lenses with a recorded outcome; a
+    # record carries `attestation` exactly when its outcome was recorded
+    # (`coordinator._lens_record`), so the two count the same lenses.
+    ran = len({r["lens"] for r in report.lens_summaries if "attestation" in r})
     named = scrub(", ".join(failed))
-    return (setup_failed_banner_text(len(failed), max(ran, len(failed)), named),)
+    return (setup_failed_banner_text(len(failed), ran, named),)
 
 
 def _trace_line(report: ReviewReport, scrub: Callable[[str], str]) -> tuple[str, ...]:

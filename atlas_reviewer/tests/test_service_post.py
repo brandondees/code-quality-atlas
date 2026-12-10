@@ -911,15 +911,38 @@ def test_a_review_whose_setup_failed_posts_the_no_tool_evidence_banner():
         REPORT,
         coverage_complete=True,
         lens_summaries=(
-            {"lens": "tracing", "attempts": 1, "setup_failed": 1},
-            {"lens": "tracing", "attempts": 1, "setup_failed": 1},
-            {"lens": "security", "attempts": 1, "setup_failed": 0},
+            {
+                "lens": "tracing",
+                "attempts": 1,
+                "attestation": "attested",
+                "setup_failed": 1,
+            },
+            {
+                "lens": "tracing",
+                "attempts": 1,
+                "attestation": "attested",
+                "setup_failed": 1,
+            },
+            {
+                "lens": "security",
+                "attempts": 1,
+                "attestation": "attested",
+                "setup_failed": 0,
+            },
+            {"lens": "naming", "attempts": 0},
         ),
     )
     body = render_comment(flagged, post_key(EVENT), lambda item: item)
     banner = "> **NO TOOL EVIDENCE on 1 of 2 lens(es) (tracing).**"
     assert banner in body
     assert body.index(banner) < body.index("## Findings")
+    # A review that stopped early after its lenses ran posts the partial
+    # head, and the banner rides on that head too.
+    stopped = replace(flagged, review_error="model key out of credit")
+    partial = render_comment(stopped, post_key(EVENT), lambda item: item)
+    assert "REVIEW PARTIAL" in partial
+    assert banner in partial
+    assert partial.index(banner) < partial.index("## Findings")
     old = replace(flagged, lens_summaries=({"lens": "tracing", "attempts": 1},))
     assert "NO TOOL EVIDENCE" not in render_comment(
         old, post_key(EVENT), lambda item: item
