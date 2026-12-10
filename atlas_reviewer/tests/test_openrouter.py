@@ -2817,3 +2817,36 @@ def test_install_limits_refuses_to_recap_a_budget_that_already_ran():
     assert refused.budget.refusals
     with pytest.raises(BoundaryError, match="it is not replaced"):
         refused.install_limits(step)
+
+
+def test_pinned_sampling_reaches_the_request_body():
+    """A completion called with `sampling` carries each named parameter
+    on the chat request. A mutant that drops `payload.update(sampling)`
+    sends neither."""
+    params = zdr_payload(parameters=["reasoning", "max_tokens", "temperature", "top_p"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    provider(fake).complete(SMALL, sampling={"temperature": 0, "top_p": 0.95})
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert sent["temperature"] == 0
+    assert sent["top_p"] == 0.95
+
+
+def test_a_completion_without_sampling_sends_no_sampling_parameters():
+    fake = OpenRouterFake(reply(completion()))
+    provider(fake).complete(SMALL)
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert "temperature" not in sent and "top_p" not in sent
+
+
+def test_pinned_sampling_the_route_cannot_take_refuses_before_any_request():
+    """An endpoint that does not list `top_p` refuses the call, records
+    the refusal and sends no chat request. A mutant that drops the
+    supported check sends the request without the parameter or lets the
+    router decide."""
+    params = zdr_payload(parameters=["reasoning", "max_tokens", "temperature"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    adapter = provider(fake)
+    with pytest.raises(BoundaryError, match="top_p"):
+        adapter.complete(SMALL, sampling={"temperature": 0, "top_p": 0.95})
+    assert fake.chat_requests() == []
+    assert any("top_p" in refusal for refusal in adapter.budget.refusals)

@@ -1101,14 +1101,20 @@ class OpenRouterProvider:
         self._loaded = (self._route, terms, selected)
         return terms, selected
 
-    def complete(self, prompt: Prompt) -> str:
+    def complete(
+        self, prompt: Prompt, *, sampling: Mapping[str, float] | None = None
+    ) -> str:
+        """One completion. `sampling` names request parameters the caller
+        pins (the bench judge's `temperature` and `top_p`): each is sent
+        on the request, and a parameter some selected endpoint does not
+        list refuses the call before it is sent (#1147), never dropped."""
         if self._key_status is None:
             self._refused(
                 BudgetRefusedError("refusing inference: key preflight has not passed")
             )
         try:
             terms, selected = self.load_terms()
-            body = self._body(prompt, terms, selected)
+            body = self._body(prompt, terms, selected, sampling or {})
         except BoundaryError as exc:
             # Every way this fails closed before a request is a refusal the
             # budget records (#664): a ZDR-list or catalog GET whose
@@ -1204,8 +1210,18 @@ class OpenRouterProvider:
         return _completion(resp, terms, record, self.model_id, counts_byok=counts_byok)
 
     def _body(
-        self, prompt: Prompt, terms: ModelTerms, selected: SelectedEndpoints
+        self,
+        prompt: Prompt,
+        terms: ModelTerms,
+        selected: SelectedEndpoints,
+        sampling: Mapping[str, float],
     ) -> bytes:
+        unsupported = sorted(set(sampling) - selected.supported)
+        if unsupported:
+            raise BoundaryError(
+                "refusing inference: the route's endpoints do not all list "
+                f"the pinned sampling parameter(s) {', '.join(unsupported)}"
+            )
         limits = self.budget.limits
         payload: dict[str, Any] = {
             "model": self.model_id,
@@ -1231,6 +1247,7 @@ class OpenRouterProvider:
                 model_id=self.model_id,
             )
         )
+        payload.update(sampling)
         return json.dumps(payload).encode()
 
     def _headers(self, *, authed: bool, json_body: bool = False) -> dict[str, str]:

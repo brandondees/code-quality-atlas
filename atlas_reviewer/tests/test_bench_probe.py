@@ -1424,6 +1424,17 @@ def _live_probe_harness(tmp_path):
     return rows, judge_script, verify_script, fixture
 
 
+# The judge endpoints list the sampling parameters the live judge pins
+# (#1147); an endpoint without them refuses the judge's call.
+JUDGE_PARAMETERS = [
+    "reasoning",
+    "include_reasoning",
+    "max_tokens",
+    "tools",
+    "temperature",
+    "top_p",
+]
+
 _RUN_FILE_BODY = {
     "pr": 42,
     "model": "probe-review-model",
@@ -1705,7 +1716,8 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
     # One ZDR list serving both providers' routes: the judge's named
     # model and the verify step's default.
     zdr = {
-        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
+        + zdr_payload()["data"],
     }
     fake = OpenRouterFake(
         # The chat list is shared and popped in order: the judge's
@@ -1821,7 +1833,8 @@ def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
     zdr = {
-        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
+        + zdr_payload()["data"],
     }
     fake = OpenRouterFake(
         key=reply(key_status(limit=20, remaining=20)),
@@ -2035,7 +2048,8 @@ def test_a_judges_spend_past_its_plan_degrades_the_verify_step(tmp_path, monkeyp
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
     zdr = {
-        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
+        + zdr_payload()["data"],
     }
     # The judge's last reply settles a reported cost just under the
     # ceiling, far above its reservation: the budget's own tripwire
@@ -2135,7 +2149,8 @@ def test_a_verify_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
     zdr = {
-        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
+        + zdr_payload()["data"],
     }
     # The judge's settled spend sits just under the ceiling, so the
     # verify step's cap is what is left: enough for one attempt, not for
@@ -2240,7 +2255,8 @@ def test_the_verify_plan_is_priced_with_the_run_s_own_nonce(tmp_path, monkeypatc
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
     zdr = {
-        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
+        + zdr_payload()["data"],
     }
     fake = OpenRouterFake(
         *[reply(completion(model=judge_id)) for _ in range(5)],
@@ -2325,7 +2341,8 @@ def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     judge_catalog = catalog()
     judge_catalog["data"]["id"] = judge_id
     zdr = {
-        "data": zdr_payload(model=judge_id)["data"] + zdr_payload()["data"],
+        "data": zdr_payload(model=judge_id, parameters=JUDGE_PARAMETERS)["data"]
+        + zdr_payload()["data"],
     }
     fake = OpenRouterFake(
         reply({}, status=400),

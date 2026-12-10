@@ -606,9 +606,8 @@ def test_the_vendor_section_names_the_judge_model_and_its_call_settings():
         rows, generated, bench_judge.ScriptedJudge({"unused": (1,)})
     )
     assert metric["judge_model"] is None
-    # The vendor's settings are the call's targets; the applied sampling
-    # is unknown and the sampling is recorded as unpinned until the
-    # adapter enforces them.
+    # The vendor's settings are the call's targets; the scripted judge
+    # makes no request, so the applied sampling is unknown and unpinned.
     assert metric["judge_sampling"] == {
         "vendor_targets": {
             "temperature": 0,
@@ -616,10 +615,59 @@ def test_the_vendor_section_names_the_judge_model_and_its_call_settings():
             "max_output_tokens": 3000,
             "thinking": "disabled",
         },
-        "applied": "unknown -- the provider transport owns the sampling; "
-        "the adapter does not enforce the vendor's settings yet",
+        "applied": "unknown -- this judge makes no request of its own",
         "pinned": False,
     }
+
+
+class _AppliedJudge(bench_judge.ScriptedJudge):
+    """A scripted judge that reports the sampling it sent, the way the
+    live judge does: the report reads `applied_sampling`."""
+
+    def __init__(self, applied: dict[str, float]) -> None:
+        super().__init__({})
+        object.__setattr__(self, "_applied", applied)
+
+    def applied_sampling(self) -> dict[str, float]:
+        return dict(self._applied)  # type: ignore[attr-defined]
+
+
+def test_the_report_lists_the_sampling_the_judge_sent_and_what_it_did_not():
+    """The report's `applied` is exactly what the judge reports sent,
+    `not_applied` names the vendor targets missing from it, and `pinned`
+    is False while any target is missing. A mutant that reports
+    `pinned` True from the targets, or omits `not_applied`, fails."""
+    sent = {"temperature": 0, "top_p": 0.95}
+    metric = bench_judge.vendor_metric([_row()], [], _AppliedJudge(sent))
+    sampling = metric["judge_sampling"]
+    assert sampling["applied"] == sent
+    assert sampling["not_applied"] == ["max_output_tokens", "thinking"]
+    assert sampling["pinned"] is False
+
+    every = dict(bench_judge.VENDOR_JUDGE_SAMPLING)
+    full = bench_judge.vendor_metric([_row()], [], _AppliedJudge(every))
+    assert full["judge_sampling"]["pinned"] is True
+    assert full["judge_sampling"]["not_applied"] == []
+
+
+def test_the_live_judge_sends_its_sampling_on_the_request_and_reports_it_once_served():
+    """`OpenRouterJudge.match` passes `SENT_JUDGE_SAMPLING` to the provider
+    and reports it applied only after a call was served. Calls the judge
+    with a recording provider: a mutant that drops the `sampling` argument
+    leaves it empty, and one that reports before any call fails the
+    first assertion."""
+    seen: list[dict[str, float] | None] = []
+
+    class Recorder:
+        def complete(self, prompt, *, sampling=None):
+            seen.append(sampling)
+            return "[1]"
+
+    judge = bench_judge.OpenRouterJudge("m", Recorder())  # type: ignore[arg-type]
+    assert judge.applied_sampling() == {}
+    assert judge.match("app.py", "n", "1-1", ["r"], ["1-1"]) == (1,)
+    assert seen == [{"temperature": 0, "top_p": 0.95}]
+    assert judge.applied_sampling() == {"temperature": 0, "top_p": 0.95}
 
 
 def test_a_generated_comment_on_a_file_with_no_references_judges_nothing():
