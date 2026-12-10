@@ -83,4 +83,7 @@ matches by candidate index. Each candidate is used at most once. Two
 candidates that cite one span for one key finding are two records: one
 matches, and the other is an extra. That extra counts in `extra_majors`
 when its severity is major. An unused blocker is an extra and is not a
-major.
+major. An extra that would have found or partly found a key finding
+another candidate already took also counts in `duplicates`: one defect
+posted more than once (issue #822). Like every extra, it is recorded and
+never fails a run.

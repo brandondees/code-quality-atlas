@@ -541,6 +541,32 @@ def test_a_major_or_a_blocker_on_the_span_is_found():
     )
 
 
+def test_one_defect_posted_twice_counts_a_duplicate_and_merged_counts_none():
+    """#822's eval: two lenses seeded on one defect. Unmerged, the second
+    citation of the key finding is an extra and a duplicate; merged into
+    one finding, the same key finding is found with no duplicate. A
+    finding elsewhere is an extra but not a duplicate. Mutant: duplicates
+    counted as every unused candidate, which calls the stray finding a
+    duplicate too."""
+    finding = _key("640-m1")
+    queue = "atlas_reviewer/service_queue.py"
+    unmerged = grade_findings(
+        [finding],
+        [
+            _cite(queue, 329, lens="reviewing-test-quality"),
+            _cite(queue, 329, lens="hunting-silent-failures"),
+            _cite(queue, 1, lens="tracing-correctness-and-invariants"),
+        ],
+    )
+    assert unmerged.grades == (FOUND,)
+    assert unmerged.extras == 2
+    assert unmerged.duplicates == 1
+    merged = grade_findings([finding], [_cite(queue, 329)])
+    assert merged.grades == (FOUND,)
+    assert (merged.extras, merged.duplicates) == (0, 0)
+    assert grade_findings([finding], [_cite(queue, 1), _cite(queue, 2)]).duplicates == 0
+
+
 def test_two_lenses_on_one_span_count_once_and_a_blocker_is_not_a_major():
     finding = _key("640-m1")
     queue = "atlas_reviewer/service_queue.py"
