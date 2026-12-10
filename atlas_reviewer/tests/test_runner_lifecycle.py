@@ -3963,6 +3963,38 @@ def test_a_lease_wakefulness_runner_retries_a_failed_lease_before_setup(monkeypa
     assert "re-lease the runner" in steps
 
 
+def test_a_lease_that_fails_again_before_setup_is_recorded_and_not_fatal(
+    monkeypatch,
+):
+    """Issue #1168: the retry is best effort. A lease refused both times
+    leaves the run completing on its long polls, with two keep-awake
+    calls and a "lease failed again" event. Kills the mutant that lets
+    the retry's failure end the run, and the one that drops its event."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class LeaseAlwaysRefused(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            self._record("keep_awake", name, str(duration_ms))
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    from atlas_reviewer.runner import SetupSpec, run_session
+
+    spec = SetupSpec(commands=(("echo", "setup"),), files={})
+    rules = (*OK_RULES, ExecRule("echo setup", "setup\n", 0))
+    api = LeaseAlwaysRefused(rules=rules, detached_polls=2)
+    telemetry = Telemetry(FakeClock())
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=600.0,
+        clock=FakeClock(), telemetry=telemetry, setup=spec,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert ops(api).count("keep_awake") == 2
+    steps = [e.step for e in telemetry.events if e.phase == "keep-awake"]
+    assert "lease failed again; long polls stand in" in steps
+
+
 def test_a_lease_wakefulness_runner_whose_lease_landed_takes_no_second_lease(
     monkeypatch,
 ):

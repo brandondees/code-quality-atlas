@@ -1191,6 +1191,36 @@ def test_probe_runner_fails_when_one_runner_among_several_is_unusable(
     assert api.live_names() == ()
 
 
+def test_probe_runner_names_every_failed_sibling_on_stderr(tmp_path):
+    """Issue #928: a concurrent probe where creates are refused raises one
+    runner's error with a note naming the siblings. The CLI writes
+    `str(exc)`, which leaves notes out, so a handler that dropped the
+    notes would print only the one refusal and fail the count lines here."""
+    lock = threading.Lock()
+    created = []
+
+    class OnlyFirstCreateLands(FakeSprites):
+        def create(self, name):
+            with lock:
+                created.append(name)
+                landed = len(created) == 1
+            if not landed:
+                raise RefusedError("Sprites HTTP 409: refused")
+            super().create(name)
+
+    api = OnlyFirstCreateLands()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "3"],
+        env={}, out=out, err=err, sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code != cli.EXIT_OK
+    text = err.getvalue()
+    assert "2 of 3 concurrent probe runners failed" in text
+    assert "1 passed" in text
+    assert api.live_names() == ()
+
+
 def test_probe_runner_exits_nonzero_when_the_upload_round_trip_fails(
     tmp_path, monkeypatch
 ):

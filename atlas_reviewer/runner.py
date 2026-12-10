@@ -1696,8 +1696,9 @@ def probe_concurrently(
     before this returns, so no Sprite outlives the probe whatever any
     sibling did; a thread that ended without an outcome is the failure
     it is, raised after the joins -- the lowest-index runner's error,
-    with a note naming the siblings that also failed. The telemetry is one shared sink: the
-    runners' events interleave in it, in the order they happened."""
+    with a note naming the siblings that also failed. The telemetry is
+    one shared sink: the runners' events interleave in it, in the order
+    they happened."""
     outcomes: list[ProbeOutcome | None] = [None] * len(names)
     failures: list[tuple[int, BaseException]] = []
 
@@ -2643,7 +2644,9 @@ def _relase_for_phase(run: _Run) -> None:
     extract and the setup execs have no activity signal of their own (the
     long polls cover detached execs only), so the lease is asked for
     again before they run. A run whose lease landed, or a backend that is
-    not lease-wakefulness, takes no second lease."""
+    not lease-wakefulness, takes no second lease. `LEASE_LOST` stays set
+    for the run once the first lease has failed, even if this one lands;
+    its one reader, `_lens_hold`, takes no hold on a lease backend."""
     if run.wakefulness == WAKEFULNESS_LEASE and run.lease_failed[0]:
         _lease_awake(
             run, "re-lease the runner", "lease failed again; long polls stand in"
