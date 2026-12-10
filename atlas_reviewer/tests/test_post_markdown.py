@@ -107,3 +107,21 @@ def test_nesting_past_the_depth_bound_renders_as_prose():
     # The level past the bound is prose: its quoted span is kept as a
     # balanced code span, inert, instead of being unwrapped again.
     assert rendered == 'x x x x `"x a b"`'
+
+
+def test_a_value_starting_with_a_block_marker_cannot_open_a_block():
+    """Round 1 of #1207: a value can start a line (a section bullet's text,
+    the fallback inline body), where a leading list, rule or setext marker
+    would render as a block, not as the text written."""
+    cases = {
+        "- foo bar": r"\- foo bar",
+        "+ foo bar": r"\+ foo bar",
+        "1. foo bar": r"1\. foo bar",
+        "12) foo bar": r"12\) foo bar",
+        "--- rule": r"\--- rule",
+        "=== heading": r"\=== heading",
+        "plain - mid": "plain - mid",
+    }
+    for value, expected in cases.items():
+        assert render_quoted(_q(value)) == expected, value
+    assert render_quoted(_q("---")) == "`---`"

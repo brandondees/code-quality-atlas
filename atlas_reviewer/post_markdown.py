@@ -20,7 +20,8 @@ renders the value as written and still cannot act as markup:
   is escaped, so it cannot open a span that swallows the controller text
   after it; every other character Markdown gives a meaning to (emphasis,
   links and images, HTML, entities, math, tables, headings) is
-  backslash-escaped, so it renders as itself; and an ``@name`` is put in a
+  backslash-escaped, so it renders as itself, as is a list, rule or
+  setext marker the value starts with, since a value can start a line; and an ``@name`` is put in a
   code span, so a quoted value cannot notify anyone.
 - A control or invisible format character (a bidirectional override, a
   zero-width character) keeps its ``\\uXXXX`` escape, so it cannot reorder
@@ -51,6 +52,11 @@ MENTION = re.compile(r"(?<![\w.@`])@[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)
 # Markdown or GitHub-flavored markup when it appears mid-line.
 MARKUP_CHARS = re.compile(r"([\\*_~\[\]<>!#|&$])")
 MAX_DEPTH = 4
+# A block marker at the start of a value: a value can start a line (a
+# section bullet's text, an inline comment's whole body), where `- x`,
+# `+ x`, `1. x`, `1) x`, `---` or `===` would open a list, a rule or a
+# heading. `#` and `>` are already in MARKUP_CHARS.
+LEADING_BLOCK = re.compile(r"^(?:([-+=])|(\d+)([.)]))")
 # Control, format (bidirectional overrides, zero-width characters),
 # separator, private-use and surrogate code points: decoded raw they could
 # reorder or hide what the post displays, so they stay escaped.
@@ -82,6 +88,18 @@ def _value(value: str, depth: int) -> str:
         return '`""`'
     if not any(c.isspace() or c == "`" for c in value):
         return _code(value)
+    return _unblock(_rendered(value, depth))
+
+
+def _unblock(text: str) -> str:
+    return LEADING_BLOCK.sub(
+        lambda m: f"\\{m.group(1)}" if m.group(1) else f"{m.group(2)}\\{m.group(3)}",
+        text,
+        count=1,
+    )
+
+
+def _rendered(value: str, depth: int) -> str:
     if depth >= MAX_DEPTH:
         return _prose(value)
     parts: list[str] = []

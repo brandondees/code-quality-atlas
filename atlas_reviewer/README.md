@@ -648,7 +648,8 @@ comments -- is rendered by `post_markdown.render_quoted` from the draft's
 JSON-literal span into Markdown that reads as written (issue #1053): a
 value with no space becomes a plain code span; prose keeps its own
 balanced backtick code spans, has every other Markdown or HTML character
-backslash-escaped and any unmatched backtick escaped, puts each `@name`
+backslash-escaped, as are any unmatched backtick and a leading list,
+rule or setext marker, puts each `@name`
 in a code span, and leaves control and bidirectional characters as
 `\uXXXX`. Nested quoting (a limit stop built from quoted parts) is
 unwrapped level by level. The draft and the notes a model reads keep the
