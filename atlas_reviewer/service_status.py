@@ -75,6 +75,7 @@ from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol
 from urllib.parse import quote
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     POST_PERMISSIONS,
@@ -368,10 +369,19 @@ def check_summary(event: PrEvent, phase: str, reason: str = "") -> str:
     if phase == COMPLETED:
         return _COMPLETED_SENTENCE.format(sha12=sha12)
     if phase == INCOMPLETE:
-        return _INCOMPLETE_SENTENCE.format(sha12=sha12)
+        return _INCOMPLETE_SENTENCE.format(sha12=sha12) + _cause_sentence(reason)
     if phase == NO_LENS:
-        return _NO_LENS_SENTENCE.format(sha12=sha12)
+        return _NO_LENS_SENTENCE.format(sha12=sha12) + _cause_sentence(reason)
     return _REASON_SENTENCES[reason].format(sha12=sha12)
+
+
+def _cause_sentence(cause: str) -> str:
+    """The shared skip cause a partial or no-lens review names, when most
+    lenses that did not run stopped for one cause. Only a label from the
+    fixed vocabulary is named; anything else adds nothing."""
+    if cause not in skip_causes.CAUSES:
+        return ""
+    return f" Most lenses that did not run stopped for one cause: `{cause}`."
 
 
 def status_body(event: PrEvent, phase: str, reason: str = "") -> str:

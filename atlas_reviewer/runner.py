@@ -102,8 +102,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, NamedTuple
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerReport, RunnerStatus
 from atlas_reviewer.guest_unpack import (
@@ -158,7 +159,14 @@ from atlas_reviewer.sprite_hold import (
     exec_task_name,
 )
 from atlas_reviewer.stops import held
-from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
+from atlas_reviewer.telemetry import (
+    ERROR,
+    OK,
+    Fields,
+    Telemetry,
+    failure_evidence,
+    failure_step,
+)
 from atlas_reviewer.toolchain import (
     TOOLCHAIN_UNPACK,
     ToolchainArchive,
@@ -1353,12 +1361,19 @@ def _disposable(
     except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
         return _unarmed_report(run, destroyer, exc)
     try:
-        status, note = _guarded(run, body, fork_from=fork_from)
+        guarded = _guarded(run, body, fork_from=fork_from)
     finally:
         watchdog.cancel()
         with held():
             cleanup = destroyer.destroy("final")
-    return RunnerReport(status, cleanup, run.name, note)
+    return RunnerReport(
+        guarded.status,
+        cleanup,
+        run.name,
+        guarded.note,
+        guarded.failure,
+        guarded.step,
+    )
 
 
 class PreparedSprite:
@@ -1438,7 +1453,7 @@ def prepare_sprite(
         report = _unarmed_report(run, destroyer, exc)
         return PreparedSprite(run.name, report.status, report.note, destroyer, None)
     try:
-        status, note = _guarded(run, body)
+        status, note, _failure, _step = _guarded(run, body)
     except BaseException:
         watchdog.cancel()
         with held():
@@ -1454,13 +1469,34 @@ def prepare_sprite(
     return PreparedSprite(run.name, status, note, destroyer, watchdog)
 
 
+class _Guarded(NamedTuple):
+    status: RunnerStatus
+    note: str
+    failure: str = ""
+    step: str = ""
+
+
+def failure_class(exc: BaseException) -> str:
+    """The fixed label (`skip_causes`) for a runner failure, chosen from
+    the exception's type alone -- never its message, which can quote URLs
+    and runner output (issue #926)."""
+    if isinstance(exc, PolicyNotEnforcedError):
+        return skip_causes.EGRESS_NOT_ENFORCED
+    if isinstance(exc, DeadlineExceededError):
+        return skip_causes.RUNNER_DEADLINE
+    if isinstance(exc, StreamTimeoutError):
+        return skip_causes.EXEC_TIMEOUT
+    return skip_causes.RUNNER_FAILED
+
+
 def _guarded(
     run: _Run, body: Body, fork_from: tuple[str, str] | None = None
-) -> tuple[RunnerStatus, str]:
+) -> _Guarded:
     """Steps that are never fatal (diagnostics, the stdin check) swallow
     their own errors, so a body can return normally after the deadline
     passed; that run is not complete either. A `fork_from` runner's
-    provisioning is the fork phase, not a create."""
+    provisioning is the fork phase, not a create. A failure carries its
+    fixed label and the failing span's name beside the note."""
     try:
         if fork_from is None:
             _provision(run)
@@ -1468,21 +1504,31 @@ def _guarded(
             _fork_phase(run, *fork_from)
         note = body(run)
     except DeadlineExceededError as exc:
-        return _deadline_reached(run, str(exc))
+        return _deadline_reached(run, str(exc), failure_step(exc))
     except CreateRefusedError:
         raise
     except BoundaryError as exc:
         if run.deadline.remaining() <= 0:
-            return _deadline_reached(run, f"deadline reached: {exc}")
-        return RunnerStatus.FAILED, run.telemetry.scrub(str(exc))
+            return _deadline_reached(run, f"deadline reached: {exc}", failure_step(exc))
+        return _Guarded(
+            RunnerStatus.FAILED,
+            run.telemetry.scrub(str(exc)),
+            failure_class(exc),
+            failure_step(exc),
+        )
     if run.deadline.remaining() <= 0:
         return _deadline_reached(run, f"deadline reached by the last step ({note})")
-    return RunnerStatus.COMPLETED, run.telemetry.scrub(note)
+    return _Guarded(RunnerStatus.COMPLETED, run.telemetry.scrub(note))
 
 
-def _deadline_reached(run: _Run, note: str) -> tuple[RunnerStatus, str]:
+def _deadline_reached(run: _Run, note: str, step: str = "") -> _Guarded:
     run.telemetry.record("deadline", "exceeded", status=ERROR, error=note)
-    return RunnerStatus.DEADLINE_EXCEEDED, run.telemetry.scrub(note)
+    return _Guarded(
+        RunnerStatus.DEADLINE_EXCEEDED,
+        run.telemetry.scrub(note),
+        skip_causes.RUNNER_DEADLINE,
+        step,
+    )
 
 
 @dataclass(frozen=True)

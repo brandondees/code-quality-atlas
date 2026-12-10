@@ -1166,6 +1166,12 @@ def test_a_cut_short_lens_is_partial_and_not_retried(tmp_path):
     assert not result.coverage_complete
 
 
+SOURCE_REFUSED_TEXT = (
+    "not run: the pull request's source tree was refused before a runner "
+    "was created (unreadable, or over the archive limits)"
+)
+
+
 def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_path):
     broken = replace(trees(), head=b"not a tarball")
     model = ScriptedLensModel([READ_DIFF, final()])
@@ -1179,8 +1185,10 @@ def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_
     assert lens.state is LensState.NOT_RUN
     # Fix round 2 on #1042: the runner's own note -- its error text -- is
     # debug detail; the reason renders fixed, and the note stays on the
-    # runner report and the draft's Runner line.
-    assert lens.reason == "no attempt was recorded"
+    # runner report and the draft's Runner line. The fixed reason names
+    # the refusal's class (the source tree), never its text.
+    assert lens.reason == SOURCE_REFUSED_TEXT
+    assert lens.cause == "source-refused"
     assert "gzip" not in lens.reason
     assert model.requests == []
     assert not result.coverage_complete
@@ -1191,13 +1199,14 @@ def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_
     from atlas_reviewer.service_run import MODE_AGENTIC, summarize_draft
 
     report = summarize_draft(draft, expect=MODE_AGENTIC)
-    assert report.lenses_not_run == (f"{LENS}: no attempt was recorded",)
+    assert report.lenses_not_run == (f"{LENS}: {SOURCE_REFUSED_TEXT}",)
+    assert report.lens_summaries[0]["cause"] == "source-refused"
     body = render_comment(
         report,
         post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
         lambda item: item,
     )
-    assert "no attempt was recorded" in body
+    assert SOURCE_REFUSED_TEXT in body
     assert "gzip" not in body
 
 
@@ -2261,6 +2270,9 @@ def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
         "index": 2,
         "state": "not_run",
         "attempts": 0,
+        # A reason the controller did not write maps to the fixed `other`
+        # label, never to its own text.
+        "cause": "other",
     }
     assert "MODEL-WRITTEN" not in line
     assert "PR-WRITTEN" not in line
@@ -3843,8 +3855,15 @@ def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(
     assert lost.state is LensState.NOT_RUN and lost.outcome is None
     # Fix round 2 on #1042: the runner's own note is debug detail; the
     # reason renders fixed, and the note stays on the Runner line and the
-    # re-provision note -- draft only, never the post.
-    assert lost.reason == "no attempt was recorded"
+    # re-provision note -- draft only, never the post. The reason names
+    # the failure's class and the failing span (both controller text),
+    # not "no attempt was recorded", and never the 502 itself.
+    assert lost.reason == (
+        "not run: its runner failed at `upload / 221-byte tarball` before "
+        "the lens's first model call"
+    )
+    assert lost.cause == "runner-failed"
+    assert "502" not in lost.reason
     assert not result.coverage_complete
     assert result.event is not ReviewEvent.APPROVE
     draft = render_draft(result, Redactor())

@@ -86,6 +86,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Self, cast
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.agentic_config import load_agentic_limits
 from atlas_reviewer.approval import (
     ApprovalChannel,
@@ -385,6 +386,11 @@ class LensResult:
     reassess_note: str = ""
     """Controller text about the re-assessments (D73) recorded for this
     reused result, for the lens line; empty when there were none."""
+    cause: str = ""
+    """A NOT RUN lens's fixed cause label (`skip_causes`), when the site
+    that settled it knew more than its reason constant says -- a runner
+    failure's class. Empty elsewhere: `not_run_cause` reads the label off
+    the fixed reason instead."""
     reprovision_note: str = ""
     """Controller text naming this lens's one re-provision (S3): the
     first runner failed before the lens's first model call and the lens
@@ -2825,6 +2831,7 @@ def _review_one(
         scope=scope,
         reprovision_note=reprovision_note,
     )
+    result = _with_runner_cause(result, report)
     _record_lens_failure(telemetry, scrub, lens, result)
     _record_not_run(telemetry, scrub, lens, result, report.note)
     secrets = list(session.secrets)
@@ -4845,6 +4852,51 @@ def _attempts(
     return f"lens {job.lens}: {len(ledger.attempts(key))} attempt(s)"
 
 
+_REASON_CAUSES = {
+    HALTED_REASON: skip_causes.HALTED,
+    LATE_REASON: skip_causes.DEADLINE,
+    NO_BODY_REASON: skip_causes.NO_LENS_BODY,
+    SANDBOX_REFUSED_REASON: skip_causes.SANDBOX_REFUSED,
+    SPRITE_QUEUE_REASON: skip_causes.SPRITE_CAPACITY,
+    SPRITE_QUEUE_REPROVISION_REASON: skip_causes.SPRITE_CAPACITY,
+    NO_ATTEMPT_REASON: skip_causes.NO_ATTEMPT,
+}
+
+
+def not_run_cause(result: LensResult) -> str:
+    """The fixed cause label of a NOT RUN lens: the one its settling site
+    recorded, else the one its fixed reason maps to; a credit refusal's
+    reason is built from its own fixed text, and anything else is
+    `other`. Empty for a lens with an outcome."""
+    if result.outcome is not None:
+        return ""
+    if result.cause:
+        return result.cause
+    mapped = _REASON_CAUSES.get(result.reason)
+    if mapped:
+        return mapped
+    if result.reason.startswith("not started: "):
+        return skip_causes.CREDIT_REFUSED
+    return skip_causes.OTHER
+
+
+def _with_runner_cause(result: LensResult, report: RunnerReport) -> LensResult:
+    """A never-attempted lens whose runner failed or ran out of time gets
+    that failure's fixed reason and label in place of the bare "no
+    attempt was recorded" -- both chosen from the failure's class, never
+    its text, so issue #926's rule holds: the runner's own note stays on
+    the Runner line, the trace and the telemetry."""
+    if result.outcome is not None or result.reason != NO_ATTEMPT_REASON:
+        return result
+    if report.status is RunnerStatus.COMPLETED or not report.failure:
+        return result
+    return replace(
+        result,
+        reason=skip_causes.runner_reason(report.failure, report.failure_step),
+        cause=report.failure,
+    )
+
+
 def _result(
     key: LensKey,
     attempts: tuple[Attempt, ...],
@@ -5369,6 +5421,7 @@ def _lens_record(r: LensResult) -> dict[str, str | int]:
     }
     o = r.outcome
     if o is None:
+        record["cause"] = not_run_cause(r)
         return record
     record.update(
         {
