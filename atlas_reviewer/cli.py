@@ -4663,10 +4663,10 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
     as something it is not."""
     repo_root = Path(args.repo_root)
     body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else None
-    for sha in (args.head_sha, args.base_sha):
-        git_ensure_commit(repo_root, sha)
     reader = GhApiReader()
     try:
+        for sha in (args.head_sha, args.base_sha):
+            git_ensure_commit(repo_root, sha)
         # The default cutoff needs the anchor commit locally, which the
         # ensure-commit fetch above may have brought in -- derive it
         # here, inside the boundary conversion, never before the fetch.

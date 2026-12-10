@@ -813,6 +813,34 @@ def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
     assert not (out2 / "REVIEW.md").exists()
 
 
+def test_snapshot_build_refuses_cleanly_when_the_head_commit_cannot_be_fetched(
+    tmp_path, monkeypatch
+):
+    """A head commit absent from the checkout whose `git fetch origin
+    <sha>` fails (the seed repo has no origin, so git exits non-zero as
+    it does for a fork commit the origin no longer serves) is a boundary
+    refusal naming the commit, not an uncaught CalledProcessError. Fails
+    if the fetch step is moved back outside the snapshot build's error
+    conversion, or if `git_ensure_commit` lets the CalledProcessError
+    escape (the traceback this test would then see instead of an exit
+    code)."""
+    base, _first, _head = _seed_repo(tmp_path / "seed")
+    missing = "0" * 40
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _FakeRouteReader({}))
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _snapshot_build_argv("o/r", missing, base, out, tmp_path / "seed"),
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
+    assert "the snapshot build failed" in out_err.getvalue()
+    assert f"commit {missing} is not in the checkout" in out_err.getvalue()
+    assert not out.exists()
+
+
 def test_the_reader_parses_the_trailing_status_not_the_first_mention():
     """gh's stderr carries the code in its trailing ``(HTTP <code>)``; a
     failure whose text merely mentions another status earlier -- a docs

@@ -672,13 +672,21 @@ def git_ensure_commit(repo_root: Path, sha: str) -> None:
     )
     if probe.returncode == 0 and probe.stdout.strip() == "commit":
         return
-    subprocess.run(
+    fetched = subprocess.run(
         ["git", "-C", str(repo_root), "fetch", "origin", sha],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         env=_git_env(),
     )
+    if fetched.returncode != 0:
+        # A fork's head commit the origin no longer serves exits 128
+        # here; name it so the bench can skip the row as no-fixture.
+        detail = fetched.stderr.strip() or f"exit {fetched.returncode}"
+        raise SnapshotFetchError(
+            f"commit {sha} is not in the checkout and `git fetch origin "
+            f"{sha}` failed: {detail}"
+        )
 
 
 def git_ancestors(repo_root: Path, head_sha: str) -> frozenset[str]:
