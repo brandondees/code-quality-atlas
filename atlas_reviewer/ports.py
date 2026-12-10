@@ -126,12 +126,15 @@ _QUOTE_OPENER = re.compile(r"[=:]\s*([\"'])")
 that could hold spaces (issue #1048, quoted-secret follow-up), so a
 prose apostrophe (`it's`) never reads as one."""
 
-_KEY_TAIL = re.compile(r"""["']?[\w.\-\[\]]*["']?\s*[=:]$""")
+_KEY_TAIL = re.compile(r"""(?:(["'])[\w.\-\[\]]*\1|[\w.\-\[\]]*)\s*[=:]$""")
 """The `key=` / `key:` (or `"key":`) run ending a bounded tail, backed out
 together with the open value so the excerpt never ends on a bare key.
-Searched only over `_KEY_WINDOW` characters, because an unanchored
-search from every offset of a long word-class run is quadratic on a body
-the remote server controls (round-1 review of #1197)."""
+A quoted key needs both its quotes, so the closing quote of the
+previous value (`"abc"password="`) is not reused as a key quote
+(round-2 review of #1197). Searched only over
+`_KEY_WINDOW` characters, because an unanchored search from every offset
+of a long word-class run is quadratic on a body the remote server
+controls (round-1 review of #1197)."""
 
 _KEY_WINDOW = 128
 """How far back from a value's opener the key is looked for. A key name
@@ -173,10 +176,16 @@ def _drop_open_quoted_value(text: str) -> str:
     if not quote:
         return text
     start = max(0, opened_at - _KEY_WINDOW)
-    tail = text[start : opened_at + 1]
-    key = _KEY_TAIL.search(tail)
-    cut = start + (key.start() if key else len(tail))
-    return text[:cut].rstrip()
+    key = _KEY_TAIL.search(text, start, opened_at + 1)
+    if key is None or (start > 0 and key.start() == start):
+        # No key, or the match begins at the window's own edge: the run
+        # before the opener is longer than the window, so it may be a
+        # credential, not a key (round-2 review of #1197: a 140-character
+        # token before `: "open value` was cut to its last 128 characters,
+        # leaving a prefix too short for the scrubber). Keep that run
+        # whole for the scrubber and drop only the `=`/`:` and the value.
+        return text[:opened_at].rstrip()
+    return text[: key.start()].rstrip()
 
 
 BODY_DETAIL_MARKER = " (body: "

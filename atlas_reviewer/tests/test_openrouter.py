@@ -1298,6 +1298,32 @@ def test_the_open_value_backout_drops_a_quoted_key_and_stays_linear():
     assert time.perf_counter() - started < 0.1
 
 
+def test_the_key_recovery_never_reuses_a_closing_quote_or_cuts_a_credential():
+    """Round-2 review of #1197. (1) The closing quote of a previous value
+    (`token="abc"password="open`) is not a key quote: the earlier value
+    keeps its closing quote. (2) A run longer than the key window before
+    an opener may be a credential, not a key: `Bearer` plus 140 token
+    characters before `: "open value` was cut to its last 128 characters,
+    leaving a prefix shorter than the scrubber's minimum, so the run stays
+    whole for the scrubber and only the opener and value go. Kills the
+    mutants that let a key quote follow a word character and that drop the
+    window-edge match."""
+    from atlas_reviewer.ports import (
+        _EXCERPT_SCAN_BYTES,
+        _drop_open_quoted_value,
+        body_excerpt,
+    )
+
+    assert (
+        _drop_open_quoted_value('token="abcdefghijklmnop"password="cont')
+        == 'token="abcdefghijklmnop"'
+    )
+    prefix = b"Bearer " + b"a" * 140 + b': "open value '
+    body = b" " * (_EXCERPT_SCAN_BYTES - len(prefix)) + prefix + b'continued"'
+    excerpt = body_excerpt(body)
+    assert "aaaa" not in excerpt
+
+
 def test_a_closed_quoted_value_and_prose_apostrophes_survive_the_window_cut():
     """The open-quote backout drops only a value still open at the
     window's end: a closed value stays (redacted by the scrubber as
