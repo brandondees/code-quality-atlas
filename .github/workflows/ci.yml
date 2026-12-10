@@ -1079,6 +1079,20 @@ jobs:
         # resolve without any network.
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
         run: python -m pytest atlas_settings/tests -q --cov=atlas_settings
+      - name: review environment validation (REVIEW.md)
+        # This repo's own use of the owner-side validator (D1208): build
+        # the environment REVIEW.md's setup spec declares into a fresh,
+        # empty venv the way a review runner does, then run its
+        # review_verify_commands:. A fresh venv, not this job's
+        # interpreter, so a spec that only works because the step above
+        # already installed everything fails here. --require turns an
+        # undeclared spec into a failure too. REVIEW.md is in the
+        # `python` filter, so a spec-only PR still reaches this step.
+        if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
+        run: |
+          python -m venv "$RUNNER_TEMP/review-env"
+          python -m atlas_reviewer.env_validate --repo-root . \
+            --python "$RUNNER_TEMP/review-env/bin/python" --require
 
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
