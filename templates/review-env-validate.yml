@@ -11,8 +11,9 @@
 # the checkout without declaring it fails here too. Verify commands run
 # from the repo root. On a pull request it validates the PR's own
 # REVIEW.md, so a spec change can be checked before it merges; the review
-# service itself reads only the default branch's copy. This job cannot prove the review sandbox's own
-# image or network behave the same way; it catches the spec's own faults.
+# service itself reads only the default branch's copy. This job cannot
+# prove the review sandbox's own image or network behave the same way; it
+# catches the spec's own faults.
 #
 # Edit the three marked places: the paths list (add the lockfiles your
 # setup reads), your repo's Python version, and ATLAS_REF (a commit of
