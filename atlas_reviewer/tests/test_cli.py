@@ -3590,7 +3590,7 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
     config = RepoConfig(
         CeilingRead(None, ""),
         LensPreferencesRead(None, ""),
-        model_tier=ModelTierRead("strong"),
+        model_tier=ModelTierRead(tier="strong"),
     )
     env = {"ATLAS_MODEL_STRONG": "vendor/large-1", "ATLAS_MODEL": "vendor/base-1"}
     tier, scale = cli._model_tier(args, env, config, ("a.py",), _Provider())

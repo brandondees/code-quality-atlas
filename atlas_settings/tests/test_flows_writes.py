@@ -671,3 +671,36 @@ def test_an_unknown_tier_floor_is_refused_and_changes_nothing(tmp_path: Path) ->
     assert TIER_FLOOR_REFUSED in refused.body.decode()
     assert world.app.store.load("42") is None
     assert world.app.audit.entries("42", "set-tier-floor") == []
+
+
+def test_the_page_warns_when_the_floor_names_a_tier_with_no_model(
+    tmp_path: Path,
+) -> None:
+    """D1191: the page reads which tiers the operator named a model for
+    and says when a strong floor would run on the standard model."""
+    from atlas_settings.phrases import TIER_FLOOR_UNSERVED
+
+    def floor_page(world: object) -> str:
+        sign_in(world)
+        world.app.post(
+            "/settings/tier-floor",
+            {"csrf": world.csrf(), "tier_floor": "strong"},
+            world.cookie,
+            "1.2.3.4",
+        )
+        return world.page_text()
+
+    bare = build_world(tmp_path / "bare")
+    sign_in(bare)
+    before = bare.page_text()
+    assert "No tier has a model of its own" in before
+    assert TIER_FLOOR_UNSERVED not in before
+    assert TIER_FLOOR_UNSERVED in floor_page(bare)
+
+    served = build_world(
+        tmp_path / "served", env_extra={"ATLAS_MODEL_STRONG": "vendor/large-1"}
+    )
+    page = floor_page(served)
+    assert "Tiers with a model of their own: strong." in page
+    assert TIER_FLOOR_UNSERVED not in page
+    assert "vendor/large-1" not in page

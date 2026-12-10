@@ -129,6 +129,15 @@ TIER_FLOOR_STATEMENT = (
     "the review runs on the standard model and says so. A review on this "
     "installation's own model endpoint uses that endpoint's one model."
 )
+# D1191: shown under the floor when the tier it names has no model in
+# this page's own configuration. The page shares the service's
+# environment shape but is its own process, so the text says whose
+# configuration was read.
+TIER_FLOOR_UNSERVED = (
+    "This page's configuration names no model for the strong tier, so a "
+    "review held to this floor runs on the standard model and its draft "
+    "says so. The operator sets the strong tier's model."
+)
 TIER_FLOOR_REFUSED = (
     "the model-tier floor must be fast, standard or strong, or no floor. "
     "Nothing was changed"
@@ -157,6 +166,7 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     LIMITS_STATEMENT,
     LIMITS_REFUSED,
     TIER_FLOOR_STATEMENT,
+    TIER_FLOOR_UNSERVED,
     TIER_FLOOR_REFUSED,
     STORE_REFUSED_PREFIX,
     ENDPOINT_REFUSED_PREFIX,

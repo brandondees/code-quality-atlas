@@ -21,6 +21,12 @@ installation's coverage, not the variable's presence. The README's
 operator section, added with this stack's final layer, documents each
 variable's purpose, required-or-optional status, and default; nothing
 here is set in any deployment yet.
+
+D1191: the page also reads the service's two tier-model variables
+(`ATLAS_MODEL_FAST`, `ATLAS_MODEL_STRONG`), only to know which tiers
+have a model, so it can tell an admin when a tier floor would not be
+served. They are optional; a set value that is not a model id stops the
+page, as it stops the service.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 
 from atlas_reviewer.installation_store import ENV_STORE_KEY
+from atlas_reviewer.model_tier import tier_models
 from atlas_settings.phrases import CAP_REFUSED, LIMITS_REFUSED
 
 ENV_CLIENT_ID = "ATLAS_SETTINGS_GITHUB_CLIENT_ID"
@@ -106,6 +113,9 @@ class SettingsConfig:
     app_id: str
     app_private_key: str
     allowlist: frozenset[str]
+    # The tiers the operator named a model for in this page's own
+    # environment (D1191): tier names only, never a model id.
+    served_tiers: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return (
@@ -186,6 +196,10 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         raise SettingsConfigError(
             f"{ENV_SESSION_KEY} must be at least {_MIN_SESSION_KEY_CHARS} characters"
         )
+    try:
+        served_tiers = frozenset(tier_models(environ))
+    except ValueError as exc:
+        raise SettingsConfigError(str(exc)) from None
     return SettingsConfig(
         client_id=environ[ENV_CLIENT_ID].strip(),
         client_secret=environ[ENV_CLIENT_SECRET].strip(),
@@ -196,6 +210,7 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         app_id=app_id,
         app_private_key=environ[ENV_APP_KEY],
         allowlist=_allowlist(environ),
+        served_tiers=served_tiers,
     )
 
 

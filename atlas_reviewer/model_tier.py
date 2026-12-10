@@ -23,10 +23,12 @@ the tier of its own review. One model serves the whole review: the tier
 is chosen once, before the picker runs.
 
 The provider pin is not per tier. `ATLAS_PROVIDERS`, `--providers` and a
-funding source's providers apply to whichever model the tier names, and
-the service's boot check does not test that pin against a tier's model.
-A tier model those providers do not serve fails the review at the
-endpoint check, before any lens runs.
+funding source's providers apply to whichever model the tier names.
+D1191: the service checks at boot that each tier's model has an
+eligible endpoint on every route a review may take (`tier_check`), and
+does not start when one has none. Where that check could not read the
+endpoint list, or outside the service, a tier model those providers do
+not serve fails the review at the endpoint check, before any lens runs.
 
 D1177: the review's dollar limits follow the tier's price. The per-lens
 dollar budget and the default ceiling were set for the standard model,
@@ -206,13 +208,12 @@ def choose_tier(
     and the tier is fast. A changed path that matches
     `review_strong_paths:` makes it strong, over both. A rename or copy
     is judged by both its paths. Then the tier needs a model: the
-    operator's for
-    that tier, or the standard model when the operator set none, with a
-    note that says the tier was asked for and not served. `model_flag`
-    (an explicit `--model`) and `tenant` (the installation's own
-    endpoint, which has one model) both leave the model alone and say
-    so. The note names tiers, counts and operator settings only, never a
-    path or a pattern.
+    operator's for that tier, or the standard model when the operator
+    set none, with a note that says the tier was asked for and not
+    served. `model_flag` (an explicit `--model`) and `tenant` (the
+    installation's own endpoint, which has one model) both leave the
+    model alone and say so. The note names tiers, counts and operator
+    settings only, never a path or a pattern.
 
     D1173: `floor` is the installation's tier floor, set by its admin on
     the settings page. It is applied last and only raises: a repo below
