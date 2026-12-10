@@ -25,6 +25,7 @@ from atlas_reviewer.interpreter import (
     SYSTEM_PYTHON,
     TrustedPython,
     choose_python,
+    reported_candidates,
     resolve_script,
     shim_script,
     summarize,
@@ -430,8 +431,6 @@ def test_the_shim_script_reads_the_shim_as_text_without_running_it(tmp_path):
 
 
 def test_reported_candidates_lists_what_the_resolve_step_answered_for():
-    from atlas_reviewer.interpreter import reported_candidates
-
     text = (
         "atlas-python:/.sprite/languages/python/pyenv/versions/3.13.17/bin/python3:3.13.17\n"
         "atlas-python:/usr/bin/python3:3.14.4\n"

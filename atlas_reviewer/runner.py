@@ -2930,18 +2930,11 @@ def _setup_phase(run: _Run) -> None:
     spec = run.setup
     assert spec is not None and spec.commands
     _relase_for_phase(run)
-    answers: list[str] = []
-
-    def resolve() -> Resolved:
-        found, text = _resolve_python_text(run)
-        answers.append(text)
-        return found
-
-    python = run.telemetry.span(
+    python, answered = run.telemetry.span(
         "interpreter",
         "resolve trusted python",
-        resolve,
-        after=_python_fields,
+        lambda: _resolve_python_text(run),
+        after=lambda resolved: _python_fields(resolved[0]),
     )
     if isinstance(python, ExecFailed):
         # The resolution exec itself failed -- a machinery failure this
@@ -3003,7 +2996,7 @@ def _setup_phase(run: _Run) -> None:
             raise BoundaryError(
                 f"setup command {n} failed (exit {code}) with the resolved "
                 f"interpreter {python.path} ({python.version}; the resolve "
-                f"step answered for: {reported_candidates(answers[-1])}): "
+                f"step answered for: {reported_candidates(answered)}): "
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
 
