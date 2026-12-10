@@ -316,8 +316,9 @@ start until a review is done:
 
 `/health` says the process is up; it does not say a review could run. The
 service therefore runs `probe-runner --sequence self-test` as a child,
-120 seconds after boot and then every 6 hours, skipping (and retrying 5
-minutes later) while a review is running or posting. The child creates
+120 seconds after boot and then every 6 hours. It does not start while a
+review is running or posting, and retries 5 minutes later; a review that
+arrives while a self-test runs still proceeds. The child creates
 one disposable Sprite through the review's own provisioning, flips it to
 deny-all, reads the policy back, runs the behavioral egress check on it,
 destroys it, and then reads the model key's status and the route's
@@ -329,6 +330,9 @@ vocabulary as a lens that did not run, D1213, plus `timeout`,
 `no-result`, `exit-code` and `launch-failed`) and the failing `step`.
 `egress` is `held`, `unverified` or `not run`; `model` is `ok`,
 `skipped` (no `ATLAS_OPENROUTER_API_KEY`), `refused` or `unreachable`.
+An `ok` with `model: skipped` checked the Sprite and the lockdown only,
+not the model route. A service stop terminates a self-test in flight, and
+the child destroys its Sprite as a review child does.
 Each run is also one `self-test result` line in the service log, an
 error line when it failed. While a self-test runs, `idle` is false, so a
 deploy waits for its Sprite to be destroyed. Its runner ledger is

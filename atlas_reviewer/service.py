@@ -502,8 +502,8 @@ def status_body(
 
 
 def _in_flight(board: Board) -> bool:
-    """True while a review is running or posting: the self-test waits,
-    so it never competes with a review for the same Sprite slots."""
+    """True while a review is running or posting: a self-test does not
+    start then, so it does not add a Sprite to a review's in flight."""
     return any(state in _IN_FLIGHT for _sha, state in board.states())
 
 

@@ -18,14 +18,22 @@ verdict classes) and a UTC time: `/status` needs no signature, so no
 error text, repository or pull request reaches it. The failure's own
 text stays in the child's telemetry and the service log.
 
-A run is skipped, and retried a few minutes later, while a review is in
-flight: the self-test would compete for the same Sprite slots, and a
-review in flight is itself the evidence it collects.
+A run does not start while a review is in flight, and is retried a few
+minutes later: the self-test would compete for the same Sprite slots,
+and a review in flight is itself the evidence it collects. This is a
+check at start, not exclusion: a review admitted while a self-test runs
+proceeds, and the two share the org's slots for those few minutes.
+
+A service stop terminates a self-test child in flight the way a review
+child is stopped (SIGTERM, which the child turns into an unwind that
+destroys its Sprite, then a kill after the cleanup budget), so a plain
+restart does not leave its runner behind.
 """
 
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -34,6 +42,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from atlas_reviewer.service_run import CLEANUP_WAIT_S
 from atlas_reviewer.telemetry import ERROR, OK, Telemetry
 
 ENV_INTERVAL_S = "ATLAS_SELF_TEST_INTERVAL_S"
@@ -108,25 +117,7 @@ def self_test_argv(state_dir: Path) -> list[str]:
 
 
 Launch = Callable[[list[str], Mapping[str, str]], tuple[int | None, str]]
-
-
-def launch(argv: list[str], env: Mapping[str, str]) -> tuple[int | None, str]:
-    """Run the child to completion under `CHILD_TIMEOUT_S`; its exit code
-    (None on a timeout) and its stdout. Stderr is dropped: the child's
-    telemetry goes to its own events file and the service log keeps the
-    result."""
-    try:
-        done = subprocess.run(
-            argv,
-            env=dict(env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=CHILD_TIMEOUT_S,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, ""
-    return done.returncode, done.stdout.decode("utf-8", errors="replace")
+_KILL_WAIT_S = 5.0
 
 
 def interval_from(env: Mapping[str, str]) -> float:
@@ -171,7 +162,7 @@ class SelfTest:
         *,
         interval_s: float = DEFAULT_INTERVAL_S,
         first_delay_s: float = DEFAULT_FIRST_DELAY_S,
-        run_child: Launch = launch,
+        run_child: Launch | None = None,
         now: Callable[[], str] = _now,
     ) -> None:
         self._state_dir = state_dir
@@ -180,8 +171,9 @@ class SelfTest:
         self._busy = busy
         self.interval_s = interval_s
         self.first_delay_s = first_delay_s
-        self._run_child = run_child
+        self._run_child = run_child or self._launch
         self._now = now
+        self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._last: SelfTestResult | None = None
         self._stop = threading.Event()
@@ -259,8 +251,43 @@ class SelfTest:
         )
         self._thread.start()
 
+    def _launch(
+        self, argv: list[str], env: Mapping[str, str]
+    ) -> tuple[int | None, str]:
+        """Run the child to completion under `CHILD_TIMEOUT_S`: its exit
+        code (None on a timeout or a stop) and its stdout. Stderr is
+        dropped: the child's telemetry goes to its own events file and
+        the service log keeps the result. The handle is kept so `stop`
+        can end it."""
+        proc = subprocess.Popen(
+            argv,
+            env=dict(env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        with self._lock:
+            self._proc = proc
+        try:
+            out, _ = proc.communicate(timeout=CHILD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            _terminate(proc)
+            return None, ""
+        finally:
+            with self._lock:
+                self._proc = None
+        if self._stop.is_set():
+            return None, ""
+        return proc.returncode, out.decode("utf-8", errors="replace")
+
     def stop(self) -> None:
+        """End the schedule and any child in flight: SIGTERM, which the
+        child turns into an unwind that destroys its Sprite, then a kill
+        once the cleanup budget runs out."""
         self._stop.set()
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            _terminate(proc)
 
     def _loop(self) -> None:
         wait = self.first_delay_s
@@ -273,3 +300,14 @@ class SelfTest:
                 )
                 result = None
             wait = self.interval_s if result is not None else BUSY_RETRY_S
+
+
+def _terminate(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=CLEANUP_WAIT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=_KILL_WAIT_S)

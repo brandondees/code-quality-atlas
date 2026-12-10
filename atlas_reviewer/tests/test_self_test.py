@@ -316,3 +316,36 @@ def test_a_self_test_in_flight_keeps_the_service_from_reading_idle(tmp_path):
     monitor.run_once()
     assert seen == [False]
     assert json.loads(status_body(board, None, monitor))["idle"] is True
+
+
+def test_a_stop_terminates_the_child_in_flight(tmp_path):
+    import sys
+    import threading
+    import time
+
+    monitor = SelfTest(tmp_path, {}, Telemetry(FakeClock()), lambda: False)
+    answer: list[tuple[int | None, str]] = []
+    worker = threading.Thread(
+        target=lambda: answer.append(
+            monitor._launch([sys.executable, "-c", "import time; time.sleep(60)"], {})
+        )
+    )
+    started = time.monotonic()
+    worker.start()
+    deadline = time.monotonic() + 10
+    while monitor._proc is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    monitor.stop()
+    worker.join(timeout=10)
+    assert answer == [(None, "")]
+    assert time.monotonic() - started < 30
+
+
+def test_a_finished_child_returns_its_code_and_stdout(tmp_path):
+    import sys
+
+    monitor = SelfTest(tmp_path, {}, Telemetry(FakeClock()), lambda: False)
+    code, out = monitor._launch(
+        [sys.executable, "-c", "print('self-test: {}'); raise SystemExit(3)"], {}
+    )
+    assert (code, out.strip()) == (3, "self-test: {}")
