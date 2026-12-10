@@ -1888,7 +1888,8 @@ fit in 240 characters is replaced with a short JSON object, so
 `tool.parameters` stays valid JSON. Every string attribute passes
 through the review's redactor before it is set, and the tool span's
 name is the fixed name `tool`. The SDK does not record the raw
-exception. The scrubbed message is the span status, including when the
+exception (`record_exception=False`), because its exception event carries the
+message and stacktrace as attributes that skip the redactor. The scrubbed message is the span status, including when the
 review or lens span itself raises. One exporter serves the process. The SDK's own exit hook is off. At
 process exit the controller flushes that exporter and waits at most one
 second, so a review that exits immediately still exports its spans and
