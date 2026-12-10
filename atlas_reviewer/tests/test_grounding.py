@@ -2398,6 +2398,68 @@ def test_pipefail_counts_only_from_earlier_lines():
     assert shapes["python3 -m pytest tests_after/ -q | tee out.txt"] is False
 
 
+def test_pipefail_is_positional_within_a_line_and_last_set_wins():
+    """A `set -o pipefail` covers a pipeline only when it comes before it:
+    a same-line trailing set does not cover the pipe on its left (that
+    line is also marked by the `;` after the check), a leading same-line
+    set does, and the LAST setting before the pipe wins in either order:
+    set then `set +o pipefail` leaves it off, `set +o pipefail` then set
+    leaves it on. A mutant that takes the first setting on the line
+    instead of the last backs the first pipeline and marks the second."""
+    trail = "python3 -m pytest tests_trail/ -q | tee o; set -o pipefail"
+    lead = "set -o pipefail; python3 -m pytest tests_lead/ -q | tee o"
+    off_same = (
+        "set -o pipefail; set +o pipefail; python3 -m pytest tests_off1/ -q | tee o"
+    )
+    on_again = (
+        "set +o pipefail; set -o pipefail; python3 -m pytest tests_on/ -q | tee o"
+    )
+    off_lines = "python3 -m pytest tests_off/ -q | tee o"
+    plan = grounding_plan(
+        {
+            ".github/workflows/ci.yml": (
+                "name: ci\njobs:\n  gated:\n    steps:\n"
+                f"      - run: {trail}\n"
+                f"      - run: {lead}\n"
+                "      - run: |\n"
+                "          set -o pipefail\n"
+                "          set +o pipefail\n"
+                f"          {off_lines}\n"
+                f"      - run: {off_same}\n"
+                f"      - run: {on_again}\n"
+            ).encode()
+        }
+    )
+    shapes = {command.command: command.failure_swallowed for command in plan.commands}
+    assert shapes[trail] is True
+    assert shapes[lead] is False
+    assert shapes[off_lines] is True
+    assert shapes[off_same] is True
+    assert shapes[on_again] is False
+
+
+def test_a_set_that_is_a_pipeline_element_sets_nothing():
+    """A `set -o pipefail` joined to its neighbour by `|` runs in a
+    subshell, so it does not cover the pipeline it is part of: both the
+    trailing form (`check | set -o pipefail`) and the leading form
+    (`set -o pipefail | check`) still mark. A mutant that reads every
+    `set` segment whatever its separators backs both pipelines."""
+    trail = "python3 -m pytest tests_ptrail/ -q | set -o pipefail"
+    lead = "set -o pipefail | python3 -m pytest tests_plead/ -q"
+    plan = grounding_plan(
+        {
+            ".github/workflows/ci.yml": (
+                "name: ci\njobs:\n  gated:\n    steps:\n"
+                f"      - run: {trail}\n"
+                f"      - run: {lead}\n"
+            ).encode()
+        }
+    )
+    shapes = {command.command: command.failure_swallowed for command in plan.commands}
+    assert shapes[trail] is True
+    assert shapes[lead] is True
+
+
 def test_a_check_left_of_any_continuation_is_not_proven():
     """bash's errexit does not exit on a non-final left-side failure --
     `check && next` with a red check runs `next` and ends green -- so a

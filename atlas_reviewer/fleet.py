@@ -134,7 +134,17 @@ class ReviewFleet:
         pytest_candidates: tuple[str, ...] = PYTEST_CANDIDATES,
     ) -> None:
         """Start the base's prepare in its own thread. Idempotent: a
-        second start is the first one, still running."""
+        second start is the first one, still running.
+
+        With a slot gate attached and a cap of 2 or more, the base's org
+        slot is taken first, on the caller's thread, and that call
+        blocks (with no gate it returns at once, and with a cap below 2
+        the base is skipped at once): the slot queue is fair, so the caller waits
+        until a slot is granted or the gate's remaining time (the
+        review's wall less its reserve) runs out, in which case the base
+        is skipped. The caller does not reach the fan-out until then,
+        which is deliberate: a base queued behind lenses that are
+        themselves waiting on it is the worse ordering."""
         if self._thread is not None:
             return
 
