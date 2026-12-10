@@ -55,6 +55,8 @@ from atlas_reviewer.rounds import (
     RoundRecord,
     UnreadableLine,
 )
+from atlas_reviewer.service_post import post_key, render_comment
+from atlas_reviewer.service_run import MODE_AGENTIC, summarize_draft
 from atlas_reviewer.tests.helpers import FIXTURE
 
 EVENT = str(FIXTURE / "event.json")
@@ -904,6 +906,45 @@ def test_a_ci_fetch_failure_is_an_omission_and_holds_the_review_at_comment(
         fenced = _ci_fence(turn)
         assert fenced is not None
         assert "could not fetch" in fenced.group(1)
+
+
+def test_a_ci_fetch_failure_detail_never_reaches_the_posted_comment(tmp_path):
+    """Issue #1049: #1042's detail rule, followed past the draft. The
+    failing listing's own reason (its URL and error text) stays on the
+    evidence's Missing item; this follows the draft through
+    `summarize_draft` and `render_comment` and pins that the posted comment
+    names the CI evidence omission by its fixed detail and carries none of
+    the failure's text. A mutant that lets `_omission_detail` return the
+    failure's own reason fails the draft-side assertions here too, and a
+    post-side rendering that re-read the reason from elsewhere fails the
+    comment-side ones."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "check-runs.json").unlink()
+    code, draft, err = _run(
+        tmp_path,
+        "--depth", "review",
+        "--fixtures", str(fixtures),
+        "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+    )  # fmt: skip
+    assert code == cli.EXIT_INCOMPLETE, err
+    # The failure's own text exists in the run (the fenced evidence), so
+    # the absence below is the posting path's doing, not an empty fixture.
+    fenced = _ci_fence(Recording.first_turns[0])
+    assert fenced is not None
+    assert "could not fetch" in fenced.group(1)
+    report = summarize_draft(draft, expect=MODE_AGENTIC)
+    body = render_comment(
+        report,
+        post_key(PrEvent("example-org/example-app", 7, HEAD_SHA)),
+        lambda item: item,
+    )
+    assert "CI evidence" in body
+    assert "fetch failed" in body
+    assert "https://" not in body
+    assert "http://" not in body
+    assert "could not fetch" not in body
+    assert "Traceback" not in body
 
 
 def test_skipped_jobs_hold_nothing_back_and_the_review_stays_complete(tmp_path):
