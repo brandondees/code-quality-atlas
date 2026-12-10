@@ -1560,6 +1560,15 @@ class Session:
         declared)."""
         return self._run.setup_failure[0] if self._run.setup_failure else ""
 
+    def prove_egress(self) -> None:
+        """The behavioral egress proof every runner with a setup or
+        toolchain phase already runs after the deny-all flip, on demand:
+        the self-test runs it on a bare runner so a lockdown that reads
+        back deny-all but still connects out is caught between reviews.
+        Raises `PolicyNotEnforcedError` on `OPEN`, as the provisioning
+        does."""
+        _egress_proof(self._run)
+
     def upload(self, data: bytes, path: str, purpose: str) -> None:
         """Writes `data` to the controller-chosen `path` and verifies the
         guest holds exactly those bytes (one `fs/write` request and its
