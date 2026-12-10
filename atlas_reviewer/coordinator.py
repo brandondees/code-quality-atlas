@@ -4384,7 +4384,8 @@ def _merge_section_note(result: MergeResult) -> str:
     """The applied merge's one-line note, for the draft's section: what
     the call did, or that it kept everything, plus what the reply
     proposed that the controller dropped -- a second mention of a
-    finding, or a cluster that would shrink a citation (issue #1011)."""
+    finding, or a cluster with a member in another file (issue #1011,
+    D1210)."""
     if not result.clusters and not result.proposals and not result.ignored:
         return "the merge call kept every finding as the controller holds it"
     parts = []
@@ -5487,6 +5488,7 @@ def render_draft(
             lines += [
                 f"- {f.id} {quote_untrusted(str(f.finding.location), QUOTED_CHARS, scrub=scrub)}: "
                 f"{quote_untrusted(f.problem, QUOTED_CHARS, scrub=scrub)}"
+                f"{_also_cited(f, scrub)}"
                 f"{_merge_annotation(f, review.merge, scrub)}"
                 for f in review.unverified
             ]
@@ -6150,6 +6152,7 @@ def _finding_line(
             f"{quote_untrusted(str(x.location), QUOTED_CHARS, scrub=scrub)} "
             f"({quote_untrusted(_attribution(f), QUOTED_CHARS, scrub=scrub)}): "
             f"{quote_untrusted(x.finding, QUOTED_CHARS, scrub=scrub)}"
+            f"{_also_cited(f, scrub)}"
             f"{_merge_annotation(f, merge, scrub)}"
         )
     if f.source == QuoteSource.REMOVED.value:
@@ -6168,7 +6171,20 @@ def _finding_line(
         )
     if x.siblings:
         text += f". Siblings: {quote_untrusted(x.siblings, QUOTED_CHARS, scrub=scrub)}"
-    return text + _merge_annotation(f, merge, scrub)
+    return text + _also_cited(f, scrub) + _merge_annotation(f, merge, scrub)
+
+
+def _also_cited(f: MintedFinding, scrub: Callable[[str], str]) -> str:
+    """The merged-away members' kept citations (D1210), appended to the
+    representative's line as one span: each member's id, its own
+    location and its own statement, so one defect two lenses anchored at
+    different lines reads as one finding with every line either cited.
+    Empty when the merge kept no citation beside the finding's own."""
+    if not f.also_cited:
+        return ""
+    text = "; ".join(f"{c.id} {c.location}: {c.finding}" for c in f.also_cited)
+    cap = QUOTED_CHARS * len(f.also_cited)
+    return f". Also cited: {quote_untrusted(text, cap, scrub=scrub)}"
 
 
 def _merge_section(review: AgenticReview, scrub: Callable[[str], str]) -> list[str]:

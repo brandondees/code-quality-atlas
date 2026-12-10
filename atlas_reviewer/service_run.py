@@ -1231,6 +1231,7 @@ _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
     ("fix", ". Fix: "),
     ("evidence", ". Evidence: "),
     ("siblings", ". Siblings: "),
+    ("also", ". Also cited: "),
     ("merge", " Merge: "),
 )
 
@@ -1240,7 +1241,7 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     not a finding line this coordinator renders.
 
     The line's spans are read in order -- finding, fix, evidence,
-    siblings, merge -- each named by the controller text between the
+    siblings, also cited, merge -- each named by the controller text between the
     spans, so a `. Fix: ` written inside a finding's own text cannot be
     mistaken for the fix's label: only the text *between* spans is read
     for labels, and a span never carries a raw backtick. The span

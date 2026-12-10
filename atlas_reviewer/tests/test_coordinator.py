@@ -2858,13 +2858,14 @@ def test_a_merge_reply_that_names_a_finding_a_second_time_still_applies(tmp_path
     assert "a disposition names L1-F1 a second time" in draft
 
 
-def test_a_merge_cluster_that_would_shrink_a_citation_keeps_the_findings(tmp_path):
-    """r4's shape (issue #1011, the clustering contract): the reply
-    folds a narrow representative over a finding whose citation is
-    wider; the cluster is ignored, both findings stand, the review still
-    completes, and the note names the ignored cluster. Mutant: the span
-    check dropped, which folds the pair into one finding citing only the
-    representative's line."""
+def test_a_merge_cluster_keeps_a_wider_members_citation_on_the_draft(tmp_path):
+    """r4's shape (issue #1011) under D1210: the reply folds a narrow
+    representative over a same-file finding whose citation is wider.
+    The cluster applies, one finding is listed, and its draft line keeps
+    the member's id, citation and statement beside the representative's
+    own, so the posted line still names every line either lens cited.
+    Mutant: the kept citation left off the line, which posts calc.py:2
+    alone and loses the member's statement."""
     narrow = finding(
         location="calc.py:2",
         severity="blocker",
@@ -2895,12 +2896,21 @@ def test_a_merge_cluster_that_would_shrink_a_citation_keeps_the_findings(tmp_pat
     )
     assert result.coverage_complete
     assert result.merge is not None and result.merge.applied
-    assert result.merge.merged == ()
-    assert [f.id for f in result.verified] == ["L1-F1", "L2-F1"]
-    assert result.merge.ignored and "L1-F1" in result.merge.ignored[0]
-    assert "L2-F1" in result.merge.ignored[0]
+    assert result.merge.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.merge.ignored == ()
+    assert [f.id for f in result.verified] == ["L1-F1"]
     draft = render_draft(result, Redactor())
-    assert "does not carry every member's citation" in draft
+    (line,) = [x for x in draft.splitlines() if x.startswith("- **L1-F1**")]
+    assert (
+        '. Also cited: `"L2-F1 calc.py:1-2: the whole total function rounds '
+        'before it sums"`'
+    ) in line
+    assert line.index(". Also cited: ") < line.index(" Merge: ")
+    from atlas_reviewer.service_run import parsed_finding
+
+    parsed = parsed_finding(line)
+    assert parsed is not None
+    assert parsed.finding == "the rounding at line 2 is the defect"
 
 
 def test_a_merge_call_the_review_limits_refuse_is_not_sent_and_fails_closed():

@@ -39,12 +39,14 @@ and the composition fails closed (D31, D54):
   the draft keeps the unmerged findings with the refusal named. A
   finding named a second time is not a refusal (issue #1011): the
   second mention is dropped or uniqued, the rest of the reply applies,
-  and the result names what was ignored. Nor does a cluster that would
-  shrink a citation refuse the reply: it is ignored whole, because a
-  merge must not fold findings into a representative that no longer
-  cites what a merged-away member cited -- distinct defects stay
-  separate findings, which the instructions charge the call with
-  judging and the span check enforces where the controller can.
+  and the result names what was ignored. A merge never drops a
+  citation: a member whose citation the representative's location does
+  not carry, in the same file, stays on the merged finding as a kept
+  citation with its own statement (D1210, amending D1018 -- one defect
+  two lenses anchored at different lines is one finding, and nothing
+  either lens cited or said leaves the post). A cluster with a member
+  in another file, or at a location with no path, is ignored whole
+  rather than refusing the reply: its findings stand separate.
 
 The call spends against the review's shared `Spend` (D68's derived
 limits and dollar ceiling) like every other call, reserved at its worst
@@ -62,7 +64,7 @@ from typing import Any
 
 from atlas_reviewer.dedupe import stronger
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import (
     MAX_FINDINGS,
     NO_OBJECT,
@@ -133,9 +135,10 @@ your dispositions:
   introduced defect and a pre-existing one -- so only restatements of
   the same claim can merge. Findings that state distinct defects stay
   separate findings even when they cite the same lines: never fold two
-  defects into one, and never let the surviving finding cite less than
-  a merged member cited -- the controller ignores a cluster that would
-  shrink a citation.
+  defects into one. One defect two lenses anchored at different lines
+  of the same file is still one cluster: the controller keeps every
+  member's citation and statement on the surviving finding. It ignores
+  a cluster whose findings sit in different files.
 - When two findings conflict -- they read the same lines opposite ways
   -- judge which reading the evidence supports and downgrade or drop
   the one that does not hold, with the conflict named in the reason.
@@ -205,8 +208,8 @@ class MergeResult:
     ids merged away under it, and `proposals` carries the downgrade and
     drop annotations as `(id, text)` pairs the draft appends to the
     finding's line. `ignored` names the reply's second mentions and the
-    clusters the controller could not apply without shrinking a
-    citation, which it dropped while the rest applied (issue #1011)."""
+    clusters the controller could not apply without dropping a
+    citation (a member in another file, D1210), which it dropped while the rest applied (issue #1011)."""
 
     applied: bool
     note: str = ""
@@ -389,15 +392,18 @@ def reconcile(
     mention, or the cluster reduced below two members by the drop, or
     the disposition that named it again), the rest applies, and the
     result's `ignored` names what was dropped, alongside any cluster
-    ignored for shrinking a citation (issue #1011). An id is recorded as
+    ignored for a citation it could not keep (issue #1011). An id is recorded as
     named when the cluster or disposition naming it applies, so an id
     first mentioned by a cluster the controller ignored is free to be
     named again. A downgrade
     must be strictly below the finding's own severity -- never a raise.
-    A cluster whose representative would not still cite every member's
-    span is ignored whole: a merge must not shrink a citation to a line
-    a merged-away member cited, and distinct defects stay separate
-    findings (issue #1011's clustering contract). The reply's clusters
+    A cluster never drops a citation: a member whose citation the
+    representative's location does not carry is kept on the
+    representative as a `CoCitation` -- its id, location and statement
+    -- when it cites the representative's file (D1210, amending
+    D1018's ignore of every such cluster); a cluster with a member in
+    another file, or at a location with no path, is ignored whole and
+    its findings stand separate. The reply's clusters
     and dispositions are PROPOSALS the controller composes: a cluster
     replaces its members with the strongest of them, every lens
     attribution carried; a downgrade or drop stays an annotation on the
@@ -450,18 +456,24 @@ def reconcile(
         representative = held[ids[0]]
         for identifier in ids[1:]:
             representative = stronger(representative, held[identifier])
-        shrunken = [
-            str(held[i].finding.location)
-            for i in ids[1:]
-            if not _carries(representative.finding.location, held[i].finding.location)
+        uncarried = [
+            held[i]
+            for i in ids
+            if i != representative.id
+            and not _carries(representative.finding.location, held[i].finding.location)
         ]
-        if shrunken:
+        elsewhere = [
+            str(member.finding.location)
+            for member in uncarried
+            if not _same_file(representative.finding.location, member.finding.location)
+        ]
+        if elsewhere:
             ignored.append(
                 f"a cluster of {', '.join(ids)} is ignored -- its "
                 f"representative cites {representative.finding.location}, which "
-                "does not carry every member's citation ("
-                f"{', '.join(dict.fromkeys(shrunken))}), and a merge must not "
-                "shrink a citation"
+                "does not carry every member's citation and is not in the same "
+                f"file as {', '.join(dict.fromkeys(elsewhere))}, and a merge "
+                "must not drop a citation"
             )
             continue
         lenses: list[str] = []
@@ -469,7 +481,9 @@ def reconcile(
             member = held[identifier]
             lenses.extend(member.lenses or (member.lens,))
         held[representative.id] = replace(
-            representative, lenses=tuple(dict.fromkeys(lenses))
+            representative,
+            lenses=tuple(dict.fromkeys(lenses)),
+            also_cited=_co_citations(representative, ids, held, uncarried),
         )
         merged.append(
             (
@@ -538,7 +552,7 @@ def _considered(
     reply. Naming records at application: the caller marks an id in
     `named` only when the cluster or disposition naming it applies, so
     an id first mentioned by a cluster the controller later ignores --
-    a shrink, or a drop below two members -- names nothing and cannot
+    a member in another file, or a drop below two members -- names nothing and cannot
     block a later mention (round-1 review of #1018, issue #1011)."""
     seen: set[str] = set()
     ids: list[str] = []
@@ -563,8 +577,8 @@ def _carries(representative: Location, member: Location) -> bool:
     """Whether the representative's citation still carries a merged-away
     member's own: the same path contained in it, a whole file over
     anything in that file, or the identical location for the kinds that
-    cite no span. A merge must not shrink a citation (issue #1011's
-    clustering contract); this is containment, not `dedupe._overlap`'s
+    cite no span. A member it does not carry is kept beside it as a
+    `CoCitation` when it cites the same file (D1210); this is containment, not `dedupe._overlap`'s
     proximity question."""
     if representative == member:
         return True
@@ -579,6 +593,46 @@ def _carries(representative: Location, member: Location) -> bool:
             and member.end <= representative.end
         )
     return False
+
+
+def _same_file(representative: Location, member: Location) -> bool:
+    """Whether a member the representative does not carry still cites
+    the representative's own file, so the merge can keep the member's
+    citation beside it (D1210): both locations name a path, and it is
+    the same path. A design reference, the pull request body, or another
+    file is never folded under a citation it does not share."""
+    return (
+        isinstance(representative, LineRange | WholeFile)
+        and isinstance(member, LineRange | WholeFile)
+        and representative.path == member.path
+    )
+
+
+def _co_citations(
+    representative: MintedFinding,
+    ids: Sequence[str],
+    held: dict[str, MintedFinding],
+    uncarried: Sequence[MintedFinding],
+) -> tuple[CoCitation, ...]:
+    """The merged finding's kept citations (D1210): the representative's
+    own, then every member's in reply order -- the citations an earlier
+    cluster folded under a member travel with it -- and each member the
+    representative's location does not carry, with its own statement.
+    One entry per id."""
+    kept: dict[str, CoCitation] = {c.id: c for c in representative.also_cited}
+    away = {member.id for member in uncarried}
+    for identifier in ids:
+        if identifier == representative.id:
+            continue
+        member = held[identifier]
+        for citation in member.also_cited:
+            kept.setdefault(citation.id, citation)
+        if identifier in away:
+            kept.setdefault(
+                identifier,
+                CoCitation(identifier, member.finding.location, member.finding.finding),
+            )
+    return tuple(kept.values())
 
 
 def merged_away(f: MintedFinding, merge: MergeResult) -> tuple[str, ...] | None:
