@@ -2486,10 +2486,15 @@ def test_the_child_env_carries_the_tier_models():
             "PATH": "/usr/bin",
             "ATLAS_MODEL_FAST": "vendor/small-1",
             "ATLAS_MODEL_STRONG": "vendor/large-1",
+            "ATLAS_MODEL_FAST_WALL_FACTOR": "1",
+            "ATLAS_MODEL_STRONG_WALL_FACTOR": "2",
         }
     )
     assert env["ATLAS_MODEL_FAST"] == "vendor/small-1"
     assert env["ATLAS_MODEL_STRONG"] == "vendor/large-1"
+    # D1190: and the operator's wall factors for them.
+    assert env["ATLAS_MODEL_FAST_WALL_FACTOR"] == "1"
+    assert env["ATLAS_MODEL_STRONG_WALL_FACTOR"] == "2"
 
 
 def test_the_child_env_carries_the_installations_tier_floor():

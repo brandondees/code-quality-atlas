@@ -691,7 +691,20 @@ class Derivation:
     a diff at or under the base size."""
     ceiling_scaled: bool = False
     """True when `ceiling` is the default ceiling raised by `size_factor`
-    (capped at the operator's max per review)."""
+    or `tier_usd_factor` (capped at the operator's max per review)."""
+    tier: str = ""
+    tier_usd_factor: Decimal = Decimal(1)
+    """D1190: the model tier the review runs on, and how many times its
+    model costs what the standard model costs, as the multiplier on the
+    derived reservation and the default ceiling. 1 when the review runs
+    on the standard model or the tier's model costs no more."""
+
+    def _tier_term(self) -> str:
+        """The tier's price multiplier as a term of the derived
+        reservation, empty when the tier did not scale it."""
+        if self.tier_usd_factor <= 1:
+            return ""
+        return f" x {self.tier_usd_factor} for the {self.tier} model tier's price"
 
     def _size_term(self) -> str:
         """The size multiplier as a term of a derived formula, empty for
@@ -735,13 +748,18 @@ class Derivation:
         """The configured value a `reservation_usd` stop names: the effective
         reservation, with its derivation and the absolute ceiling."""
         derived = (
-            self.per_lens_usd * self.planned_lenses * self.size_factor + self.picker_usd
+            self.per_lens_usd
+            * self.planned_lenses
+            * self.size_factor
+            * self.tier_usd_factor
+            + self.picker_usd
         )
         lens = "lens" if self.planned_lenses == 1 else "lenses"
         if self.reservation_derived:
             formula = (
                 f"derived ${derived:.2f} = ${self.per_lens_usd:.2f} per lens x "
                 f"{self.planned_lenses} planned {lens}{self._size_term()}"
+                f"{self._tier_term()}"
                 + (
                     f" + ${self.picker_usd:.2f} the picker committed"
                     if self.picker_usd
@@ -757,8 +775,16 @@ class Derivation:
         else:
             tail = f", which is the ${self.ceiling:.2f} per-review ceiling"
         if self.ceiling_scaled:
+            by = " and ".join(
+                what
+                for scaled, what in (
+                    (self.size_factor > 1, "the diff's size"),
+                    (self.tier_usd_factor > 1, "the model tier's price"),
+                )
+                if scaled
+            )
             tail += (
-                " (the default ceiling scaled by the diff's size, up to the "
+                f" (the default ceiling scaled by {by}, up to the "
                 "operator's max per review, ATLAS_REPO_CEILING_MAX_USD)"
             )
         return f"${self.reservation_usd:.2f} ({formula}{tail})"

@@ -3558,8 +3558,27 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
     routes = []
 
     class _Provider:
+        """The standard model costs $1/$2 a token unit, the tier's $3/$4."""
+
+        def __init__(self, unreadable=False):
+            self.unreadable = unreadable
+
         def configure(self, route):
             routes.append(route)
+
+        def load_terms(self):
+            import types
+
+            if self.unreadable:
+                raise cli.BoundaryError("no endpoint list")
+            switched = bool(routes)
+            return (
+                types.SimpleNamespace(
+                    input_rate=Decimal(3 if switched else 1),
+                    completion_rate=Decimal(4 if switched else 2),
+                ),
+                None,
+            )
 
     args = argparse.Namespace(
         model=None,
@@ -3574,15 +3593,28 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
         model_tier=ModelTierRead("strong"),
     )
     env = {"ATLAS_MODEL_STRONG": "vendor/large-1", "ATLAS_MODEL": "vendor/base-1"}
-    tier = cli._model_tier(args, env, config, ("a.py",), _Provider())
+    tier, scale = cli._model_tier(args, env, config, ("a.py",), _Provider())
     assert tier.model == "vendor/large-1"
     assert [route.model_id for route in routes] == ["vendor/large-1"]
     assert routes[0].providers == ("amazon-bedrock",)
     assert routes[0].require_zdr is True
+    # D1190: the dollar factor is the higher of the two price ratios,
+    # 3/1 over 4/2, and with no operator wall factor the wall stands.
+    assert (scale.tier, scale.usd, scale.wall) == ("strong", Decimal("3.00"), 1.0)
+    assert "multiplied by 3.00, the strong model's price" in tier.note
+    assert "review wall" not in tier.note
     # No tier asked for: the provider is left as the review configured it.
     plain = RepoConfig(CeilingRead(None, ""), LensPreferencesRead(None, ""))
-    cli._model_tier(args, env, plain, ("a.py",), _Provider())
+    _, unscaled = cli._model_tier(args, env, plain, ("a.py",), _Provider())
     assert len(routes) == 1
+    assert (unscaled.usd, unscaled.wall) == (Decimal(1), 1.0)
+    # Prices that cannot be read leave the dollars unscaled and say so;
+    # the operator's wall factor still applies.
+    walled = {**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "1.5"}
+    tier, scale = cli._model_tier(args, walled, config, ("a.py",), _Provider(True))
+    assert (scale.usd, scale.wall) == (Decimal(1), 1.5)
+    assert "could not be compared" in tier.note
+    assert "multiplied by 1.5 (ATLAS_MODEL_STRONG_WALL_FACTOR)" in tier.note
 
 
 def test_a_dry_run_applies_the_installations_tier_floor(tmp_path):
@@ -6108,3 +6140,18 @@ def test_a_dry_run_routes_a_wholly_low_risk_change_to_the_fast_tier(tmp_path):
     assert code == cli.EXIT_OK, err
     assert "the review ran on the fast model tier, vendor/small-1" in out
     assert "review_fast_paths:" in out
+
+
+def test_an_unusable_tier_wall_factor_is_a_usage_error(tmp_path):
+    """D1190: the operator's wall factor is validated where the tier is
+    chosen; the service validates it at boot."""
+    fixtures = _fixture_copy(tmp_path)
+    code, _, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_MODEL_STRONG_WALL_FACTOR": "0.5"},
+    )
+    assert code == cli.EXIT_USAGE, err
+    assert "ATLAS_MODEL_STRONG_WALL_FACTOR" in err

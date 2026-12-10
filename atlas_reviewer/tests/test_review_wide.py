@@ -27,6 +27,7 @@ from atlas_reviewer.lens_loop import (
     TurnRequest,
     _reserve_call,
 )
+from atlas_reviewer.model_tier import STRONG, TierScale
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.review_wide import (
     DEFAULT_REPO_CEILING_MAX_USD,
@@ -1379,3 +1380,64 @@ def test_the_installations_tier_floor_is_read_from_the_reviews_environment():
     )
     with pytest.raises(ValueError, match=ENV_INSTALLATION_TIER_FLOOR):
         installation_limits({ENV_INSTALLATION_TIER_FLOOR: "opus"})
+
+
+def test_a_costlier_tier_scales_the_reservation_and_the_default_ceiling():
+    """D1190: the per-lens dollars and the default ceiling were set for
+    the standard model; the tier's price factor raises both, under the
+    operator's max per review. The call budget does not move."""
+    plain, _ = derive_review_wide(AgenticLimits(), 1)
+    scale = TierScale(STRONG, Decimal("2.00"))
+    derived, record = derive_review_wide(AgenticLimits(), 1, tier_scale=scale)
+    assert derived.max_calls == plain.max_calls
+    assert derived.reservation_usd == Decimal("10.00")
+    assert (record.ceiling, record.ceiling_scaled) == (Decimal("20.00"), True)
+    capped, record = derive_review_wide(
+        AgenticLimits(), 12, tier_scale=TierScale(STRONG, Decimal("5.00"))
+    )
+    assert capped.reservation_usd == record.ceiling == Decimal("25.00")
+    assert record.clamped
+
+
+def test_a_tier_does_not_scale_a_ceiling_someone_set():
+    scale = TierScale(STRONG, Decimal("3.00"))
+    _, by_repo = derive_review_wide(
+        AgenticLimits(), 2, repo_ceiling=Decimal("12.00"), tier_scale=scale
+    )
+    assert (by_repo.ceiling, by_repo.ceiling_scaled) == (Decimal("12.00"), False)
+    configured = replace(AgenticLimits(), review_ceiling_usd=Decimal("8.00"))
+    _, by_operator = derive_review_wide(configured, 2, tier_scale=scale)
+    assert by_operator.ceiling == Decimal("8.00")
+
+
+def test_the_tier_wall_factor_raises_the_derived_wall_under_the_cap():
+    plain, _ = derive_review_wide(POOLED, 4)
+    scale = TierScale(STRONG, wall=1.5)
+    raised, _ = derive_review_wide(POOLED, 4, tier_scale=scale)
+    assert raised.review_wall_s == plain.review_wall_s * 1.5
+    capped, _ = derive_review_wide(
+        POOLED, 4, tier_scale=TierScale(STRONG, wall=10.0), wall_max_s=5000.0
+    )
+    assert capped.review_wall_s == max(plain.review_wall_s, 5000.0)
+    explicit = replace(
+        POOLED, review_wall_s=4000.0, explicit=frozenset({"review_wall_s"})
+    )
+    kept, _ = derive_review_wide(explicit, 4, tier_scale=scale)
+    assert kept.review_wall_s == 4000.0
+    by_repo, _ = derive_review_wide(POOLED, 4, tier_scale=scale, repo_wall_s=2400.0)
+    assert by_repo.review_wall_s == 2400.0
+
+
+def test_a_stop_names_the_tier_term_beside_the_size_term():
+    scale = TierScale(STRONG, Decimal("1.50"))
+    _, record = derive_review_wide(POOLED, 1, tier_scale=scale)
+    assert record.reservation_configured() == (
+        "$7.50 (derived $7.50 = $5.00 per lens x 1 planned lens"
+        " x 1.50 for the strong model tier's price; the $15.00 per-review"
+        " ceiling is above it (the default ceiling scaled by the model tier's"
+        " price, up to the operator's max per review, ATLAS_REPO_CEILING_MAX_USD))"
+    )
+    _, both = derive_review_wide(POOLED, 1, diff_bytes=2 * MIB, tier_scale=scale)
+    assert "scaled by the diff's size and the model tier's price" in (
+        both.reservation_configured()
+    )
