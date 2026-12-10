@@ -431,6 +431,11 @@ class AgenticReview:
     other_pull_requests: int = 0
     trace_id: str = ""
     round_log_note: str = ""
+    round_log_cause: str = ""
+    """The error class and strerror of a failed round-log write, with no
+    filename (`_log_write_cause`), set beside `round_log_note`. The
+    status line reads this, so the path-bearing Detail text in the note
+    never has to be split back out of it."""
     ceiling_note: str = ""
     """Controller text about the review's dollar ceiling (D68), non-empty
     only when the reviewed repo's merge-base REVIEW.md carried a
@@ -4959,8 +4964,9 @@ def _record_round(
             )
         )
     except OSError as exc:
-        note = f"the round log was not written: {_log_write_cause(exc)}. Detail: {exc}"
-        return replace(review, round_log_note=note)
+        cause = _log_write_cause(exc)
+        note = f"the round log was not written: {cause}. Detail: {exc}"
+        return replace(review, round_log_note=note, round_log_cause=cause)
     return review
 
 
@@ -5249,7 +5255,7 @@ def status_line(review: AgenticReview) -> str:
         "context_omissions": len(review.context_omissions),
         "other_pull_requests": review.other_pull_requests,
         "withdrawn": _withdrawn_count(review),
-        "round_log_note": _status_log_note(review.round_log_note),
+        "round_log_note": _status_log_note(review.round_log_cause),
         "limit_stop": _limit_stop(review),
         "lens_summary": lens_summary(review),
     }
@@ -5271,7 +5277,7 @@ def status_line(review: AgenticReview) -> str:
         fields["resolved"] = len(review.resolved)
         fields["reused"] = len(review.reused_lenses)
         if review.delta_note:
-            fields["delta_note"] = _status_log_note(review.delta_note)
+            fields["delta_note"] = review.delta_note
     if review.merge is not None:
         # The merge/verify call's standing (the plan's step 7): a
         # pipeline gating on the status line can tell a review whose
@@ -5299,12 +5305,11 @@ def _log_write_cause(exc: OSError) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-def _status_log_note(note: str) -> str:
-    """The status-line form of a log-write note: the cause, not the path."""
-    marker = ". Detail: "
-    if marker in note:
-        return note.split(marker, 1)[0]
-    return note
+def _status_log_note(cause: str) -> str:
+    """The status-line form of a log-write failure: the cause, not the path.
+
+    Empty when the round log was written."""
+    return f"the round log was not written: {cause}" if cause else ""
 
 
 def _first_limit_stop_with_lens(

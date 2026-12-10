@@ -1917,6 +1917,28 @@ def test_a_log_error_with_no_strerror_names_only_its_class():
     assert _log_write_cause(OSError(28, "", "/secret/path")) == "OSError"
 
 
+def test_a_status_note_holding_the_old_detail_marker_is_not_truncated(tmp_path):
+    """`status_line` called directly on a review whose cause text and
+    delta note both contain `. Detail: `. The status line carries the
+    cause field and the delta note whole. A mutant that splits the note on
+    the marker again truncates both at it."""
+    from atlas_reviewer.coordinator import status_line
+
+    result, _, _ = review(tmp_path, [READ_ALL, final()])
+    result = replace(
+        result,
+        delta_from=OLD,
+        delta_note="carry failed. Detail: scrubbed",
+        round_log_note="the round log was not written: a. Detail: b. Detail: /p",
+        round_log_cause="OSError: a. Detail: b",
+    )
+    fields = parse_status(status_line(result))
+    assert fields["round_log_note"] == (
+        "the round log was not written: OSError: a. Detail: b"
+    )
+    assert fields["delta_note"] == "carry failed. Detail: scrubbed"
+
+
 def test_other_pull_requests_are_on_the_status_line(tmp_path):
     from atlas_reviewer.rounds import RoundLog, RoundRecord
 
