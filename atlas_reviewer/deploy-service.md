@@ -357,9 +357,15 @@ read-token mint requests all five, so an installation whose App is
 missing any of them fails every mint at review start and no review
 posts.
 
-`ATLAS_REVIEW_REPOS` defaults to that repository. Leave it unset until a
-second repository is an explicit decision. One installation id cannot
-cover a repository on another account.
+`ATLAS_REVIEW_REPOS` defaults to that repository, and `fly.service.toml`
+now sets it to `brandondees/code-quality-atlas` and
+`brandondees/gentle-ember`. One installation id cannot cover a repository
+on another account. The installation must cover **every** repository on
+the allowlist **before** the value is deployed: the read and posting
+token mints each name the whole allowlist, so GitHub can refuse the
+request for all of them when one is not covered, and every review fails
+until the installation or the allowlist is corrected. Add a repository to
+the installation first, then to `ATLAS_REVIEW_REPOS`, then deploy.
 
 ## What a delivery does
 
