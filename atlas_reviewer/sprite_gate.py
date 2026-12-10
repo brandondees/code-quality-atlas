@@ -207,6 +207,7 @@ class SpriteSlotLimiter:
 
 
 _limiters: dict[str, SpriteSlotLimiter] = {}
+_key_locks: dict[str, threading.Lock] = {}
 _registry_lock = threading.Lock()
 
 
@@ -217,21 +218,29 @@ def limiter_for(
 ) -> SpriteSlotLimiter:
     """The org's limiter for this process: the first caller resolves the
     cap and every later caller shares it, so concurrent reviews in one
-    process queue on one line. Resolution is single-flight -- the
-    registry lock is held across the probe and the insert -- so concurrent
-    first-touches of one org fire one fleet read and record one `cap
-    resolved` event, not one apiece; the probe is one bounded control
-    call, and first-touch is the only thing that waits on it. The cap
-    that landed, and the source that set it, are that one event, so a
-    cap pinned by a failed probe is visible as the default it fell back
-    to."""
+    process queue on one line. Resolution is single-flight per org -- a
+    per-key lock is held across the probe and the insert, and the
+    registry lock only guards the dicts -- so concurrent first-touches of
+    one org fire one fleet read and record one `cap resolved` event, not
+    one apiece, while another org's first touch does not wait on this
+    org's probe; the probe is one bounded control call, and only the same
+    org's first-touch waits on it. The cap that landed, and the source
+    that set it, are that one event, so a cap pinned by a failed probe is
+    visible as the default it fell back to."""
     with _registry_lock:
         found = _limiters.get(key)
         if found is not None:
             return found
+        key_lock = _key_locks.setdefault(key, threading.Lock())
+    with key_lock:
+        with _registry_lock:
+            found = _limiters.get(key)
+        if found is not None:
+            return found
         limit, source = _resolve_cap(running_limit)
         limiter = SpriteSlotLimiter(limit)
-        _limiters[key] = limiter
+        with _registry_lock:
+            _limiters[key] = limiter
         if telemetry is not None:
             telemetry.record(
                 "sprite slot",
@@ -539,3 +548,4 @@ def reset_registry() -> None:
     empties."""
     with _registry_lock:
         _limiters.clear()
+        _key_locks.clear()

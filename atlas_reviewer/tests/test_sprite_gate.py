@@ -891,6 +891,38 @@ def test_concurrent_first_touch_fires_one_probe_and_one_event():
     assert all(same is results[0] for same in results)
 
 
+def test_another_orgs_first_touch_is_not_blocked_by_a_slow_probe():
+    """One org's cap probe in flight does not hold up a different org's
+    first touch: a mutant that holds the registry lock across the probe
+    leaves org B waiting until org A's probe returns."""
+    in_probe = threading.Event()
+    release = threading.Event()
+
+    def slow_probe():
+        in_probe.set()
+        release.wait(10)
+        return 6
+
+    slow = threading.Thread(
+        target=limiter_for, args=("sprites-org-slow",), kwargs={"running_limit": slow_probe}
+    )  # fmt: skip
+    slow.start()
+    try:
+        assert in_probe.wait(10)
+        done: list[object] = []
+        other = threading.Thread(
+            target=lambda: done.append(
+                limiter_for("sprites-org-other", running_limit=lambda: 4)
+            )
+        )
+        other.start()
+        other.join(2)
+        assert done, "org B's first touch waited on org A's probe"
+    finally:
+        release.set()
+        slow.join(10)
+
+
 def test_a_waiter_whose_time_runs_out_leaves_the_line():
     """A queued lens whose remaining time is gone leaves the queue and
     reports it, so its own NOT RUN handling owns the wait's end instead
