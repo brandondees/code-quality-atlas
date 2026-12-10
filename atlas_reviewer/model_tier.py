@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Model tiers (D1172, D1175): three names for the model a review runs on.
+"""Model tiers (D1172, D1175, D1177): three names for the model a review runs on.
 
 The operator names the models. `ATLAS_MODEL` is the **standard** tier, as
 it always was; `ATLAS_MODEL_FAST` and `ATLAS_MODEL_STRONG` name a cheaper
@@ -27,13 +27,23 @@ funding source's providers apply to whichever model the tier names, and
 the service's boot check does not test that pin against a tier's model.
 A tier model those providers do not serve fails the review at the
 endpoint check, before any lens runs.
+
+D1177: the review's dollar limits follow the tier's price. The per-lens
+dollar budget and the default ceiling were set for the standard model,
+so a review on a tier whose model costs more gets them multiplied by
+`price_factor`, the tier model's price over the standard model's. The
+wall follows an operator factor (`ATLAS_MODEL_FAST_WALL_FACTOR`,
+`ATLAS_MODEL_STRONG_WALL_FACTOR`), because no price says how fast a
+model answers. Both only raise (`TierScale`).
 """
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
 from fnmatch import fnmatchcase
 
 FAST = "fast"
@@ -44,6 +54,13 @@ TIERS = (FAST, STANDARD, STRONG)
 ENV_MODEL_FAST = "ATLAS_MODEL_FAST"
 ENV_MODEL_STRONG = "ATLAS_MODEL_STRONG"
 TIER_ENV = {FAST: ENV_MODEL_FAST, STRONG: ENV_MODEL_STRONG}
+
+ENV_FAST_WALL_FACTOR = "ATLAS_MODEL_FAST_WALL_FACTOR"
+ENV_STRONG_WALL_FACTOR = "ATLAS_MODEL_STRONG_WALL_FACTOR"
+TIER_WALL_ENV = {FAST: ENV_FAST_WALL_FACTOR, STRONG: ENV_STRONG_WALL_FACTOR}
+# The most an operator factor may multiply the wall by. The operator's
+# longest wall (`ATLAS_REVIEW_WALL_MAX_S`) still caps the result.
+MAX_WALL_FACTOR = 10.0
 
 _MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
 
@@ -62,6 +79,65 @@ def tier_models(env: Mapping[str, str]) -> dict[str, str]:
             raise ValueError(f"{name} is not an OpenRouter model id")
         models[tier] = raw
     return models
+
+
+@dataclass(frozen=True)
+class TierScale:
+    """How far a review's limits are raised for the tier it runs on
+    (D1177). `usd` multiplies the per-lens dollar budget and the default
+    ceiling; `wall` multiplies the derived review wall. Both are at
+    least 1: a tier never lowers a limit. `tier` names the tier in a
+    limit stop's text."""
+
+    tier: str = STANDARD
+    usd: Decimal = Decimal(1)
+    wall: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.tier not in TIERS:
+            raise ValueError(f"unknown model tier {self.tier!r}")
+        if not self.usd.is_finite() or self.usd < 1:
+            raise ValueError("a tier's dollar factor must be at least 1")
+        if not math.isfinite(self.wall) or self.wall < 1:
+            raise ValueError("a tier's wall factor must be at least 1")
+
+
+def tier_wall_factors(env: Mapping[str, str]) -> dict[str, float]:
+    """The operator's wall factors for the fast and strong tiers, by tier
+    name. An unset or empty variable leaves its tier out, which means 1.
+    A set value that is not a number from 1 to `MAX_WALL_FACTOR` raises
+    `ValueError` naming the variable."""
+    factors: dict[str, float] = {}
+    for tier, name in TIER_WALL_ENV.items():
+        raw = env.get(name, "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            value = float("nan")
+        if not math.isfinite(value) or not 1 <= value <= MAX_WALL_FACTOR:
+            raise ValueError(
+                f"{name} must be a number from 1 to {MAX_WALL_FACTOR:g}, not {raw!r}"
+            )
+        factors[tier] = value
+    return factors
+
+
+def price_factor(
+    standard: tuple[Decimal, Decimal], tier: tuple[Decimal, Decimal]
+) -> Decimal:
+    """How many times the tier's model costs what the standard model
+    costs: the higher of the input-rate ratio and the completion-rate
+    ratio, rounded up to a hundredth, and never below 1. Each pair is
+    (input rate, completion rate). A standard rate that is not positive
+    raises `ValueError`: there is nothing to compare against."""
+    if any(not rate.is_finite() or rate <= 0 for rate in standard):
+        raise ValueError("the standard model has no positive price to compare")
+    if any(not rate.is_finite() or rate < 0 for rate in tier):
+        raise ValueError("the tier's model has no usable price to compare")
+    ratio = max(tier[0] / standard[0], tier[1] / standard[1])
+    return max(Decimal(1), ratio.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
 
 
 @dataclass(frozen=True)

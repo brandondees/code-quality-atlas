@@ -86,7 +86,11 @@ from atlas_reviewer.installation_store import (
     retention_days,
 )
 from atlas_reviewer.ledger import make_private_dirs
-from atlas_reviewer.model_tier import tier_models, tiers_fit_sources
+from atlas_reviewer.model_tier import (
+    tier_models,
+    tier_wall_factors,
+    tiers_fit_sources,
+)
 from atlas_reviewer.openrouter import MODEL_ID
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -2994,6 +2998,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # so does a tier model the chosen funding source could not pay
         # for.
         tiers = tier_models(env)
+        tier_wall_factors(env)
         sources = load_funding_sources(env)
         if sources is not None:
             standard = configured_model(env, MODEL_ID)

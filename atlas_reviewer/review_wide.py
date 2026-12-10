@@ -63,6 +63,14 @@ longest wall (`ATLAS_REVIEW_WALL_MAX_S`, default three hours), and that
 cap bounds the raise only: the wall is never below what the lens count
 derives. A diff at or under the base size derives what it always did.
 
+D1177 adds the model tier. The per-lens dollar budget and the default
+ceiling were set for the standard model, so a review that runs on a
+tier whose model costs more has the derived reservation and the default
+ceiling multiplied by `TierScale.usd`, the tier model's price over the
+standard model's. The derived wall is multiplied by `TierScale.wall`,
+an operator factor. The same caps hold as for size, the call budget is
+not scaled, and a ceiling or a wall someone set is not scaled.
+
 An operator-set `--max-calls`, `--reservation-usd` or
 `--review-wall-seconds` still wins for that one limit
 (`AgenticLimits.explicit` records which), and the ceiling clamps the
@@ -86,7 +94,7 @@ from atlas_reviewer.lens_loop import (
     Limits,
     _check_cross_limits,
 )
-from atlas_reviewer.model_tier import TIERS
+from atlas_reviewer.model_tier import TIERS, TierScale
 
 # The per-lens defaults are the 2026-11-11 review-wide defaults re-scoped
 # per lens, so an unconfigured one-lens review keeps the numbers it always
@@ -368,6 +376,7 @@ def derive_review_wide(
     wall_max_s: float | None = None,
     repo_wall_s: float | None = None,
     repo_wall_source: str = REPO_SOURCE,
+    tier_scale: TierScale | None = None,
 ) -> tuple[Limits, Derivation]:
     """The review-wide limits a multi-lens review runs on (D68), derived
     from `limits`' per-lens values and `planned_lenses`, with the picker's
@@ -411,7 +420,16 @@ def derive_review_wide(
     installation's settings-page default arrives when the repo set none
     (`pick_ceiling`, `pick_wall`); it is treated exactly as the repo's
     own value is, and `repo_wall_source` names who set the wall in the
-    note."""
+    note.
+
+    D1177: `tier_scale` raises the dollar limits and the wall for the
+    model tier the review runs on. Its `usd` multiplies the derived
+    reservation's per-lens part and the default ceiling, under the same
+    `ceiling_max` cap size has. Its `wall` multiplies the derived wall,
+    under the same `wall_max_s` cap. It does not scale the call budget,
+    a ceiling the operator, the repo or the installation set, an
+    explicit reservation or wall, or the repo's own wall."""
+    scale = TierScale() if tier_scale is None else tier_scale
     resolved = limits.resolve(cross_limits=False)
     if (
         isinstance(planned_lenses, bool)
@@ -424,9 +442,10 @@ def derive_review_wide(
     factor = size_factor(diff_bytes)
     ceiling = resolve_ceiling(resolved.review_ceiling_usd, repo_ceiling)
     ceiling_scaled = False
-    if repo_ceiling is None and resolved.review_ceiling_usd is None and factor > 1:
+    usd_factor = factor * scale.usd
+    if repo_ceiling is None and resolved.review_ceiling_usd is None and usd_factor > 1:
         cap = DEFAULT_REPO_CEILING_MAX_USD if ceiling_max is None else ceiling_max
-        scaled = max(ceiling, min(ceiling * factor, cap))
+        scaled = max(ceiling, min(ceiling * usd_factor, cap))
         ceiling_scaled = scaled > ceiling
         ceiling = scaled
     waves = -(-planned_lenses // resolved.pool_size)
@@ -443,7 +462,7 @@ def derive_review_wide(
     else:
         max_calls = resolved.max_calls
     reservation_derived = "reservation_usd" not in limits.explicit
-    derived_usd = per_lens_usd * planned_lenses * factor + picker_usd
+    derived_usd = per_lens_usd * planned_lenses * usd_factor + picker_usd
     raw_reservation = derived_usd if reservation_derived else resolved.reservation_usd
     clamped = raw_reservation > ceiling
     reservation = min(raw_reservation, ceiling)
@@ -452,7 +471,7 @@ def derive_review_wide(
     if wall_derived:
         by_count = max(resolved.review_wall_s, resolved.lens_wall_s * waves)
         cap_s = DEFAULT_REVIEW_WALL_MAX_S if wall_max_s is None else wall_max_s
-        by_size = min(by_count * float(factor), cap_s)
+        by_size = min(by_count * float(factor) * scale.wall, cap_s)
         review_wall_s = max(by_count, by_size)
     wall_note = ""
     if repo_wall_s is not None:
@@ -501,5 +520,7 @@ def derive_review_wide(
         size_factor=factor,
         ceiling_scaled=ceiling_scaled,
         wall_note=wall_note,
+        tier=scale.tier,
+        tier_usd_factor=scale.usd,
     )
     return derived, record

@@ -78,7 +78,12 @@ from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.lens_contract import Severity
 from atlas_reviewer.limit_stop import LimitHit
-from atlas_reviewer.model_tier import ENV_MODEL_FAST, ENV_MODEL_STRONG
+from atlas_reviewer.model_tier import (
+    ENV_FAST_WALL_FACTOR,
+    ENV_MODEL_FAST,
+    ENV_MODEL_STRONG,
+    ENV_STRONG_WALL_FACTOR,
+)
 from atlas_reviewer.notes import RECOVERED_NOTE_PATTERN
 from atlas_reviewer.openrouter import (
     ENV_ALLOW_SAFETY_RETENTION,
@@ -153,6 +158,9 @@ _CHILD_ALLOWED = frozenset(
         # standard model above. The child picks the tier.
         ENV_MODEL_FAST,
         ENV_MODEL_STRONG,
+        # D1177: the operator's wall factors for those two tiers.
+        ENV_FAST_WALL_FACTOR,
+        ENV_STRONG_WALL_FACTOR,
         ENV_PROVIDERS,
         ENV_ALLOW_SAFETY_RETENTION,
         ENV_REQUIRE_ZDR,

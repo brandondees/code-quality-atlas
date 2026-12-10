@@ -908,3 +908,7 @@ def test_a_tier_model_a_standard_source_cannot_serve_is_a_boot_failure(tmp_path)
         config_from_env({**env, "ATLAS_MODEL_STRONG": "openai/gpt-large"})
     with pytest.raises(ServiceError, match="ATLAS_MODEL_FAST"):
         config_from_env({**env, "ATLAS_MODEL_FAST": "small"})
+    # D1177: a mistyped tier wall factor stops the process too.
+    config_from_env({**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "2"})
+    with pytest.raises(ServiceError, match="ATLAS_MODEL_STRONG_WALL_FACTOR"):
+        config_from_env({**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "fast"})

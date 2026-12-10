@@ -214,7 +214,15 @@ from atlas_reviewer.lenses import (
     plan_agentic_lenses,
 )
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
-from atlas_reviewer.model_tier import ChangedFile, TierChoice, choose_tier
+from atlas_reviewer.model_tier import (
+    TIER_WALL_ENV,
+    ChangedFile,
+    TierChoice,
+    TierScale,
+    choose_tier,
+    price_factor,
+    tier_wall_factors,
+)
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
     MODEL_ID,
@@ -1434,7 +1442,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # and the changed paths, before the picker or any lens calls the
         # model. The route's other parts are the ones the review started
         # with; only the model moves.
-        tier = _model_tier(
+        tier, tier_scale = _model_tier(
             args,
             env,
             config,
@@ -1703,6 +1711,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     operator_ceiling_max=ceiling_max,
                     operator_wall_max=lambda: _wall_left(wall_max, launched),
                     installation=installation,
+                    tier_scale=tier_scale,
                     run_proposals=proposals,
                     setup=setup,
                     toolchain=toolchain,
@@ -2127,14 +2136,20 @@ def _model_tier(
     paths: Sequence[ChangedFile],
     provider: OpenRouterProvider | None,
     floor: str | None = None,
-) -> TierChoice:
+) -> tuple[TierChoice, TierScale]:
     """The review's model tier (D1172), applied to the live OpenRouter
     provider when the tier has a model of its own. Only the route's
     model moves; its providers and data policy are read as they were
     when the review started. An operator tier variable that is not a
     model id is a usage error, raised only when a review asks for a
     tier: the service validates both at boot. A dry run has no provider
-    and records the choice alone."""
+    and records the choice alone.
+
+    D1177: also how far the tier raises the review's limits. The dollar
+    factor is the tier model's price over the standard model's, read
+    from the provider's endpoint prices on both sides of the switch. The
+    wall factor is the operator's. Neither applies unless the review
+    switched to the tier's model."""
     try:
         tier = choose_tier(
             config.model_tier.tier,
@@ -2146,9 +2161,14 @@ def _model_tier(
             floor=floor,
             fast_paths=config.model_tier.fast_paths,
         )
+        walls = tier_wall_factors(env)
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
-    if tier.model is not None and provider is not None:
+    if tier.model is None:
+        return tier, TierScale()
+    usd, price_note = Decimal(1), ""
+    if provider is not None:
+        standard = _price_pair(provider)
         provider.configure(
             model_route(
                 env,
@@ -2158,7 +2178,51 @@ def _model_tier(
                 require_zdr=False if args.no_require_zdr else None,
             )
         )
-    return tier
+        usd, price_note = _tier_price_factor(standard, _price_pair(provider))
+    scale = TierScale(tier.tier, usd, walls.get(tier.tier, 1.0))
+    notes = [tier.note, price_note]
+    if scale.usd > 1:
+        notes.append(
+            f"the per-lens dollar budget and the default ceiling were multiplied "
+            f"by {scale.usd}, the {tier.tier} model's price over the standard "
+            "model's"
+        )
+    if scale.wall > 1:
+        notes.append(
+            f"the derived review wall was multiplied by {scale.wall:g} "
+            f"({TIER_WALL_ENV[tier.tier]})"
+        )
+    return replace(tier, note="; ".join(note for note in notes if note)), scale
+
+
+def _price_pair(provider: OpenRouterProvider) -> tuple[Decimal, Decimal] | None:
+    """The provider's current route's input and completion rates, or
+    None when its endpoint prices cannot be read. A tier's limits are
+    not worth failing a review over: the caller leaves them unscaled and
+    says so, and the review's own endpoint check still refuses a route
+    it cannot price."""
+    try:
+        terms, _ = provider.load_terms()
+    except BoundaryError:
+        return None
+    return terms.input_rate, terms.completion_rate
+
+
+def _tier_price_factor(
+    standard: tuple[Decimal, Decimal] | None, tier: tuple[Decimal, Decimal] | None
+) -> tuple[Decimal, str]:
+    """The tier's dollar factor and a note for the draft when it could
+    not be worked out."""
+    unread = (
+        "the model tier's price could not be compared with the standard "
+        "model's, so the dollar limits were not scaled for it"
+    )
+    if standard is None or tier is None:
+        return Decimal(1), unread
+    try:
+        return price_factor(standard, tier), ""
+    except ValueError:
+        return Decimal(1), unread
 
 
 def _installation_limits(env: Mapping[str, str]) -> InstallationLimits:

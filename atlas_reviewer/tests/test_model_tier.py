@@ -4,18 +4,25 @@ tier, and a sensitive path raises it."""
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 from atlas_reviewer.model_tier import (
+    ENV_FAST_WALL_FACTOR,
     ENV_MODEL_FAST,
     ENV_MODEL_STRONG,
+    ENV_STRONG_WALL_FACTOR,
     FAST,
     STANDARD,
     STRONG,
     TierChoice,
+    TierScale,
     choose_tier,
     matching_paths,
+    price_factor,
     tier_models,
+    tier_wall_factors,
     tiers_fit_sources,
 )
 
@@ -211,3 +218,39 @@ def test_a_rename_out_of_a_strong_path_still_runs_on_the_strong_tier():
     choice = choose_tier(None, ("auth/*",), moved, TIERED, fast_paths=("docs/*",))
     assert choice.model == "vendor/large-1"
     assert "1 changed file(s)" in choice.note
+
+
+def test_the_price_factor_is_the_higher_ratio_rounded_up_and_never_below_one():
+    """D1177."""
+    one = (Decimal(3), Decimal(15))
+    assert price_factor(one, (Decimal(15), Decimal(75))) == Decimal("5.00")
+    assert price_factor(one, (Decimal(5), Decimal(16))) == Decimal("1.67")
+    assert price_factor(one, (Decimal("0.25"), Decimal("1.25"))) == Decimal(1)
+    assert price_factor(one, one) == Decimal(1)
+    for bad in ((Decimal(0), Decimal(1)), (Decimal("NaN"), Decimal(1))):
+        with pytest.raises(ValueError, match="standard model"):
+            price_factor(bad, one)
+    with pytest.raises(ValueError, match="tier's model"):
+        price_factor(one, (Decimal(-1), Decimal(1)))
+
+
+def test_the_operator_wall_factors_are_read_and_bounded():
+    assert tier_wall_factors({}) == {}
+    assert tier_wall_factors(
+        {ENV_STRONG_WALL_FACTOR: " 2 ", ENV_FAST_WALL_FACTOR: ""}
+    ) == {STRONG: 2.0}
+    for raw in ("0.5", "11", "nan", "fast", "-1"):
+        with pytest.raises(ValueError, match=ENV_STRONG_WALL_FACTOR):
+            tier_wall_factors({ENV_STRONG_WALL_FACTOR: raw})
+
+
+def test_a_tier_scale_only_raises():
+    assert TierScale() == TierScale(STANDARD, Decimal(1), 1.0)
+    for bad in (
+        {"usd": Decimal("0.5")},
+        {"wall": 0.9},
+        {"wall": float("inf")},
+        {"tier": "opus"},
+    ):
+        with pytest.raises(ValueError):
+            TierScale(**bad)

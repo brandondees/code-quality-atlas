@@ -213,6 +213,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
+from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import quote_untrusted, recovered_note
 from atlas_reviewer.openrouter import OpenRouterProvider
 from atlas_reviewer.ports import (
@@ -1071,6 +1072,7 @@ def review_lenses(
     operator_ceiling_max: Decimal | None = None,
     operator_wall_max: float | Callable[[], float] | None = None,
     installation: InstallationLimits | None = None,
+    tier_scale: TierScale | None = None,
     run_proposals: tuple[CommandProposal, ...] = (),
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
@@ -1228,6 +1230,8 @@ def review_lenses(
                 if callable(operator_wall_max)
                 else operator_wall_max
             ),
+            # D1177: the model tier's price and wall factors.
+            tier_scale=tier_scale,
         )
 
     derived, derivation = derive()
