@@ -134,6 +134,68 @@ def test_a_per_finding_lens_key_is_accepted_and_ignored():
     assert not hasattr(f, "lens")
 
 
+# --------------------------------------------------------------- confidence
+
+
+@pytest.mark.parametrize("value", [0, 0.5, 1, 0.0, 1.0])
+def test_a_confidence_in_range_is_recorded(value):
+    """issue #907: 0 and 1 are the closed boundary, inclusive both ends."""
+    (f,) = parse_reply(reply(finding(confidence=value))).findings
+    assert f.confidence == float(value)
+
+
+def test_a_finding_with_no_confidence_key_is_unknown():
+    (f,) = parse_reply(reply(finding())).findings
+    assert f.confidence is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        -0.01,
+        1.01,
+        2,
+        -1,
+        "0.5",
+        True,
+        False,
+        None,
+        [0.5],
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_an_invalid_confidence_is_unknown_not_a_contract_error(value):
+    """Missing, the wrong type, out of range, or NaN/inf all read as
+    unknown -- never a dropped finding and never a refused reply, unlike
+    an unknown severity (issue #907's contract: confidence is never
+    guessed or clamped, and an unusable value never costs the finding)."""
+    (f,) = parse_reply(reply(finding(confidence=value))).findings
+    assert f.confidence is None
+    assert f.severity is Severity.MAJOR
+
+
+def test_an_invalid_confidence_does_not_affect_severity_drop_behavior():
+    """A finding whose severity is unknown is still dropped exactly the
+    same way whether or not it also carries a bad confidence -- the two
+    checks are independent."""
+    parsed = parse_reply(
+        reply(finding(severity="urgent", confidence=7), finding(confidence=0.9))
+    )
+    assert [f.confidence for f in parsed.findings] == [0.9]
+    assert len(parsed.dropped) == 1
+
+
+def test_confidence_is_not_a_required_key_and_not_an_unknown_one():
+    """`confidence` is accepted as a key without appearing in the
+    contract-violation message a stray key would produce."""
+    parsed = parse_reply(reply(finding(confidence=0.3)))
+    assert parsed.dropped == ()
+    (f,) = parsed.findings
+    assert f.confidence == 0.3
+
+
 def test_the_closed_sets_ignore_case_as_the_contract_capitalises_them():
     (f,) = parse_reply(reply(finding(severity="Blocker", route="ENG"))).findings
     assert f.severity is Severity.BLOCKER

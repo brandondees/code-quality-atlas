@@ -785,6 +785,20 @@ def test_synthesizer_contract_carries_quote_the_line_evidence_field():
     )
 
 
+def test_synthesizer_contract_carries_an_optional_confidence_field():
+    # issue #907: an optional confidence field, 0-1, asked for honestly and
+    # never guessed when a lens leaves it out or gives something unusable.
+    md = build_synthesizer_md(_manifest_with_synthesizer())
+    assert "**confidence**" in md
+    assert "optional" in md
+    # the field is listed beside the other per-finding fields, not folded
+    # into the output template or the verdict/posting rules
+    assert "**fix** — the suggested change" in md
+    contract = md.split("## Finding contract", 1)[1]
+    confidence_bullet = contract.split("- **confidence**", 1)[1]
+    assert "never guessed" in confidence_bullet.split("\n\n", 1)[0]
+
+
 def test_synthesizer_contract_defines_bare_file_path_location_and_deleted_line_evidence():
     # PR #530 round-1 CodeRabbit findings: (1) the evidence bullet exempted a
     # "repo-audit finding with no single anchor line" without the location

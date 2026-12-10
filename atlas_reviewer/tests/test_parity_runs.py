@@ -106,6 +106,22 @@ def test_a_run_directory_round_trips_and_optional_counts_may_be_null(tmp_path: P
         (lambda body: body["findings"][0].update(end_line=1), "end_line must be"),
         (lambda body: body["findings"][0].pop("line"), "end_line must be"),
         (lambda body: body["findings"][0].update(lens="  "), "lens must be"),
+        (
+            lambda body: body["findings"][0].update(confidence=1.01),
+            "confidence must be",
+        ),
+        (
+            lambda body: body["findings"][0].update(confidence=-0.5),
+            "confidence must be",
+        ),
+        (
+            lambda body: body["findings"][0].update(confidence="0.5"),
+            "confidence must be",
+        ),
+        (
+            lambda body: body["findings"][0].update(confidence=float("nan")),
+            "confidence must be",
+        ),
         (lambda body: body.update(model="  "), "model must be a non-empty string"),
         (
             lambda body: body.update(head_sha="72c56eb"),
@@ -146,6 +162,30 @@ def test_a_null_lens_is_absent(tmp_path: Path):
     body["findings"][0]["lens"] = None
     (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
     assert load_runs(tmp_path)[0].findings[0].lens is None
+
+
+def test_a_findings_confidence_round_trips(tmp_path: Path):
+    """issue #907: the eval export carries a lens's own confidence."""
+    body = _payload()
+    body["findings"][0]["confidence"] = 0.6
+    (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
+    assert load_runs(tmp_path)[0].findings[0].confidence == 0.6
+
+
+def test_a_missing_confidence_key_is_absent(tmp_path: Path):
+    """A run file written before #907 has no `confidence` key at all --
+    not even a null -- and still loads, with confidence unknown."""
+    body = _payload()
+    assert "confidence" not in body["findings"][0]
+    (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
+    assert load_runs(tmp_path)[0].findings[0].confidence is None
+
+
+def test_a_null_confidence_is_absent(tmp_path: Path):
+    body = _payload()
+    body["findings"][0]["confidence"] = None
+    (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
+    assert load_runs(tmp_path)[0].findings[0].confidence is None
 
 
 def test_a_mixed_case_minor_is_found_and_an_unknown_severity_is_lost(tmp_path: Path):
