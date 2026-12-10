@@ -252,8 +252,9 @@ itself, and a timeout is a coverage gap.
   per-call worst case is not printed when the review starts. The per-call input cap is the pinned
   endpoints' context minus the output reserve. The output cap is those
   endpoints' completion limit, unless that limit is more than a quarter
-  of the context, in which case the default is the quarter.
-  `ATLAS_MAX_OUTPUT_TOKENS` overrides it. The reasoning value is a hint;
+  of the context, in which case the default is the quarter. Either
+  default is held to 16,000 (#959). `ATLAS_MAX_OUTPUT_TOKENS` overrides
+  it and is not held to the 16,000. The reasoning value is a hint;
   the reservation does
   not depend on it. The tool-calling adapter and the Sprite keepalive
   are built offline (D41), and the D41 probe (2026-11-12) is recorded
@@ -342,7 +343,7 @@ the call.
 | Per-lens turn cap | 50, provisional default (2026-11-11) | Headroom, configurable, and no greater than the review's call cap. D31 suggested 12. |
 | Per-lens and per-review wall clocks | 20 minutes per lens and 60 minutes per review, provisional defaults (2026-11-11) | Headroom, configurable. The per-lens clock is no greater than the review clock. Crossing either ends the lens or review as partial, never clean. On `agentic-review` the review clock is derived from the lens count and the diff's size (D68, D1163), and the reviewed repo's merge-base `REVIEW.md` may set it with a `review_wall_seconds:` line, which replaces the derived clock and `ATLAS_REVIEW_WALL_S` and is held between the lens clock and the higher of the operator's longest wall, `ATLAS_REVIEW_WALL_MAX_S`, and the clock the review would have had without the line (D1165). An installation's admin may set a default clock on the settings page; it applies where the repo sets none and is held between the same bounds (D1169). |
 | Per-call input cap | the pinned model's `context_length` minus the output reserve | An override (`--max-input-tokens` or `ATLAS_MAX_INPUT_TOKENS`) can tighten it and cannot exceed the model's context. Unknown context fails closed. The one-shot path stays at 200,000. |
-| Per-call output cap | the pinned model's `max_completion_tokens` | An override cannot exceed that completion limit. The reasoning hint defaults to half the output cap, so the reply has the other half, and is not a price. A turn that stops with `finish_reason=length` is this cap's stop, not a model error. |
+| Per-call output cap | the pinned model's `max_completion_tokens`, held to a quarter of its context and to 16,000 (#959) | An override is not held to the 16,000 and cannot exceed that completion limit. The reasoning hint defaults to half the output cap, so the reply has the other half, and is not a price. A turn that stops with `finish_reason=length` is this cap's stop, not a model error. |
 | PR conversation budget split | about 64 KiB total, working default | The body and comment caps within it. |
 | Branch-wide CI budget | check runs at up to 20 other commits of the PR, working default (`IngestConfig.max_ci_commits`) | How many commits back. Each commit's list keeps the client's page cap; jobs, logs and artifacts are still read at the head SHA only, under the one-shot caps. |
 | Per-tool timeout and output caps for the baked toolchain | none | A timeout is a coverage gap. |

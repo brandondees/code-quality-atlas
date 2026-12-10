@@ -3722,7 +3722,7 @@ def _agentic_limit_args(parser: argparse.ArgumentParser) -> None:
         (
             "--max-output-tokens",
             "max_output_tokens",
-            "per-call output cap; unset uses a quarter of the endpoint context when the completion limit is larger, otherwise that limit",
+            "per-call output cap; unset uses a quarter of the endpoint context when the completion limit is larger, otherwise that limit, and never more than 16,000. A value set here is not held to that ceiling",
         ),
         (
             "--reasoning-max-tokens",

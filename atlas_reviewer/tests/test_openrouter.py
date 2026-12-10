@@ -2510,8 +2510,9 @@ def test_a_null_max_prompt_tokens_is_no_ceiling_on_either_path():
     # rates are the max price (#695).
     assert sent["provider"]["max_price"] == {"prompt": 2.0, "completion": 10.0}
     call = resolve_per_call(AgenticLimits().resolve(), terms)
-    assert call.max_output_tokens == 128_000
-    assert call.max_input_tokens == 1_000_000 - 128_000
+    # The 128_000 completion limit is held to the 16_000 default ceiling.
+    assert call.max_output_tokens == 16_000
+    assert call.max_input_tokens == 1_000_000 - 16_000
     lens = OpenRouterLensModel(adapter)
     lens.per_call = AgenticLimits().resolve()
     lens.turn(request())

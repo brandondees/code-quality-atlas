@@ -812,6 +812,14 @@ class Derivation:
 # thinking bounded so the reply and the next tool call still fit.
 REASONING_HINT_CAP = 8_192
 
+# The ceiling on the default per-call output cap (issue #959, owner
+# decision). Observed completions are 0.5k-2.3k tokens, but the fence
+# prices a call at its output cap, so a 128,000-token default priced one
+# call near $2.2 and stopped lenses after two turns on a $5 reservation.
+# Only the default is clamped: an explicit `--max-output-tokens` or
+# `ATLAS_MAX_OUTPUT_TOKENS` is not.
+DEFAULT_OUTPUT_CEILING = 16_000
+
 
 def default_reasoning_tokens(output: int, model_id: str = "") -> int:
     """Half of `output`, so the reply has the other half -- capped at
@@ -845,21 +853,20 @@ def default_output_tokens(context_length: int, max_completion_tokens: int) -> in
     input. When the endpoint's completion limit is larger than a quarter
     of its context, the default is that quarter (at least 2, and never
     above the completion limit). Otherwise the default is the completion
-    limit itself. On a 262,144-token context the quarter is 65,536
-    output tokens, which leaves 196,608 for input. On a 1,000,000-token
-    context whose completion limit is already 128,000 — the limit both
-    default ids report — the default stays 128,000.
-    `ATLAS_MAX_OUTPUT_TOKENS` can set a larger cap, up to the
-    completion limit, as long as one input token remains.
+    limit itself. Either result is then held to `DEFAULT_OUTPUT_CEILING`
+    (16,000), so a 262,144-token context and a 1,000,000-token context
+    with a 128,000 completion limit both default to 16,000, while a
+    4,000-token quarter stays 4,000. `ATLAS_MAX_OUTPUT_TOKENS` is not
+    held to the ceiling: it can set a larger cap, up to the completion
+    limit, as long as one input token remains.
     """
     quarter = context_length // 4
     if max_completion_tokens > quarter:
         cap = max(quarter, 2)
     else:
         cap = max_completion_tokens
-    if cap > max_completion_tokens:
-        return max_completion_tokens
-    return cap
+    cap = min(cap, max_completion_tokens)
+    return min(cap, DEFAULT_OUTPUT_CEILING)
 
 
 def resolve_per_call(limits: Limits, terms: ModelTerms) -> ResolvedCall:
@@ -868,7 +875,7 @@ def resolve_per_call(limits: Limits, terms: ModelTerms) -> ResolvedCall:
     Hard caps exist to stop a runaway call, not to make a review shallow.
     With no override, the output cap is `default_output_tokens`: the
     completion limit, unless that limit would leave less than three
-    quarters of the context for input. The input cap is the context that
+    quarters of the context for input, and never above 16,000. The input cap is the context that
     cap leaves. The reasoning value defaults to half that output cap
     (`default_reasoning_tokens`), capped at `REASONING_HINT_CAP` for a
     model outside `anthropic/`, so the reply has the other half.

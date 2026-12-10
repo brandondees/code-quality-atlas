@@ -138,7 +138,8 @@ caching does not depend on that switch: Anthropic-family routes send
 `ATLAS_MAX_OUTPUT_TOKENS` overrides the per-call output cap. Unset, that
 cap is a quarter of the selected endpoints' context when their
 completion limit is larger than that quarter, and the completion limit
-otherwise. `ATLAS_MODEL` and `ATLAS_PROVIDERS` select the model and the
+otherwise, and never more than 16,000 (#959). A set value is not held to
+that 16,000. `ATLAS_MODEL` and `ATLAS_PROVIDERS` select the model and the
 `provider.only` pin. The webhook service's review child, the
 `python -m atlas_reviewer review` process, receives `ATLAS_MODEL`,
 `ATLAS_PROVIDERS`, `ATLAS_ALLOW_SAFETY_RETENTION`, `ATLAS_REQUIRE_ZDR`,
@@ -341,8 +342,9 @@ flyp machine run "$IMAGE" \
 Machine to drop the ZDR requirement. Safety Retention stays opt-in
 either way. `ATLAS_MAX_OUTPUT_TOKENS=128000` is the completion limit
 both `anthropic/claude-haiku-5.5` (the default) and
-`anthropic/claude-sonnet-5.5` report on their 1,000,000-token context,
-which is also the unset default there.
+`anthropic/claude-sonnet-5.5` report on their 1,000,000-token context.
+Unset, the cap there is 16,000, so this line raises it above the unset
+default.
 Set another positive integer to override the per-call output cap.
 Omit either variable to keep its default.
 

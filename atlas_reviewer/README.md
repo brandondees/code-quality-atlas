@@ -2115,7 +2115,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_QUOTE_REPAIRS` | agentic lens entry | Quote-repair turns a failed quote earns per lens attempt, 0 to 3 (D64; default 1) |
 | `ATLAS_QUOTE_TOLERANCE` | agentic lens entry | Lines either side of a citation's first line that the quote checker searches, 0 to 8 (D64; default 3) |
 | `ATLAS_MAX_INPUT_TOKENS` | agentic lens entry | Per-call input cap. Unset uses the model's context minus the output reserve |
-| `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise. It may be set higher, up to that completion limit |
+| `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise, and never more than 16,000 (#959). A set value is not held to that 16,000 and may be higher, up to the completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
 | `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
@@ -2306,8 +2306,9 @@ that. `max_tokens` is always the configured output
 cap. `require_parameters` stays true. On the agentic path the unset
 output cap is a quarter of the selected endpoints' context when their
 completion limit is larger than that quarter, and the completion limit
-otherwise. `ATLAS_MAX_OUTPUT_TOKENS` or `--max-output-tokens` overrides
-it and may be higher than that quarter, up to the completion limit.
+otherwise, and never more than 16,000 (#959). `ATLAS_MAX_OUTPUT_TOKENS`
+or `--max-output-tokens` overrides it, is not held to the 16,000, and
+may be higher than that quarter, up to the completion limit.
 The one-shot path keeps its `CallLimits` cap. `max_price` and the
 reservation use the highest prompt and completion rates on the selected
 rows, including each row's `pricing.overrides`, and the smallest
@@ -3209,7 +3210,8 @@ D41 records the 2026-11-12 probe that did.
   when the cap is below 2 or no slot frees in time (#1158).
   The per-call
   input cap is the pinned model's catalog context minus the output
-  reserve, and the output cap is the model's completion limit. An
+  reserve, and the unset output cap is the model's completion limit, held
+  to a quarter of its context and to 16,000. An
   override can tighten either and cannot exceed the model. The
   reasoning hint defaults to half the output cap, so the reply has the
   other half. The reservation prices the whole output cap at the higher
