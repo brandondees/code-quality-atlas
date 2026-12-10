@@ -1,0 +1,192 @@
+# Plan: a repo's review environment — defined, validated, maintained
+
+**Status: proposed 2026-12-10 — nothing here is decided or built.**
+Brandon asked for this plan on 2026-12-10, after four consecutive
+diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
+`REVIEW.md` setup line failed inside the review sandbox. The open
+choices are in §7; D95's fail-closed rule is what §5 would amend, and
+it stays in force until a decision record says otherwise.
+
+## 1. What we are solving for
+
+A repo owner should be able to set the review app up for their repo so
+that it uses **all the CI evidence and the codebase's own dev tooling**
+(tests, linters, type checkers, build) to find and verify problems. That
+needs three things the service does not give an owner today:
+
+1. **A way to define the repo's environment** that is not specific to
+   one language. Python's tooling is the brittle case we hit, not the
+   only one.
+2. **Proof that the environment works** before a review relies on it.
+3. **A way to keep it working** as the project's dependencies and
+   tooling move, without finding out from a failed review.
+
+Making a broken setup non-fatal is part of this (§5), but it is the
+safety net, not the goal: an owner should be able to get to a working
+environment and stay there.
+
+## 2. What exists today
+
+Each item is read from the code or the docs, at `main` on 2026-12-10.
+
+- **The spec is a command list.** `REVIEW.md`'s `review_setup_commands:`
+  and `review_setup_files:` lines (grammar in `repo_config.py`) declare
+  commands and the default-branch files they need. `{python}` and `{uv}`
+  are placeholders the runner binds to an interpreter it resolved
+  itself (`interpreter.py`, `runner.py:setup_command_script`).
+- **It runs fresh, per lens, every review.** `_setup_phase` resolves an
+  interpreter, uploads the declared files, runs each command with egress
+  allowed, then the policy flips to deny-all. Any failure raises a
+  `BoundaryError` and the run ends with every lens `not_run`: D95's
+  "a setup the repo declared and did not get is not a review to
+  continue".
+- **A baked-archive path exists.** `toolchain.py` hashes the spec into an
+  identity, bakes a venv once on a trusted host (`bake-toolchain`), and
+  ships the archive into each runner; with no matching archive the run
+  falls back to the setup phase. Its own docstring records why it is an
+  archive and not an image: the Sprites API had no image-bearing create
+  or create-from-checkpoint at OpenAPI 0.1.12 *(verify against the
+  current API before relying on it)*. The archive is Python-shaped: it
+  needs the bake's interpreter path to match the runner's (`{uv}` as a
+  bake command is refused, `toolchain.bake_toolchain`).
+- **Nothing validates a spec before a review uses it.** The first signal
+  that a spec does not work is a review that fails. #1093's reviews
+  since #1199 are the instance: the same failure each time, with no way
+  for the owner to see it coming or check a fix without posting a review.
+- **CI evidence is already read separately.** D73 (Part A of
+  [`2026-11-13-agentic-execution-and-ci-evidence.md`](2026-11-13-agentic-execution-and-ci-evidence.md))
+  gives the lenses the head SHA's check runs and workflow state. That
+  is the *results* half. This plan is the *reproduce locally* half.
+
+What the #1093 failure showed, and what it did not. The note named the
+interpreter and the one candidate the resolve step answered for
+(`/usr/bin/python3:3.14.4`, no pip). It did not show why pyenv was
+missing from the answer, and a fresh Sprites 2 sprite probed by hand on
+2026-12-10 listed the pyenv interpreter first, so the cause is still
+unknown. This plan does not need it: a validated environment makes the
+cause visible to the owner at validation time, and §4 makes the
+sandbox's own python irrelevant for repos that bring their own.
+
+## 3. The environment, as a thing with a definition
+
+An **environment** is:
+
+- a **source**: how to build it (§3.1);
+- **verify commands**: commands that must pass inside the built
+  environment for it to count as working (`pytest --collect-only -q`,
+  `ruff --version`, `tsc --noEmit`). Verification is what turns "the
+  install exited 0" into "the tools the lenses will call exist";
+- an **evidence set**: the commands the reviewer may run as tool
+  evidence (test, lint, type-check, build), named so a lens can cite a
+  result by name instead of improvising a command line.
+
+It is identified by a hash over its source and declared files (the
+toolchain archive's identity, generalized), and it has a **state**:
+`unvalidated`, `validated @ <default-branch sha>`, or `failing`.
+
+### 3.1 Sources, easiest for the owner first
+
+| Source | The owner writes | Why it is easy to maintain |
+|---|---|---|
+| **CI-derived** | Names a workflow job (`review_env_from: ci:lint-and-test`). The service reads that job's `steps` from the default branch. | The owner already has a working definition that their own CI keeps honest. Nothing new to maintain. |
+| **Devcontainer / Dockerfile** | Points at `devcontainer.json` or a Dockerfile target. | Same property, for repos that use one. |
+| **Explicit commands** | Today's `review_setup_commands` plus the new `verify` list. | The fallback, and the migration path: existing specs keep working, and gain verification. |
+
+CI-derived is the one that moves the Python brittleness out of the
+service. `uv sync --locked`, `pip install -r`, `npm ci`, `bundle
+install` are whatever the owner's CI runs. The service stops guessing
+which interpreter is present and runs the owner's own steps.
+
+Two limits to settle before this is promised. GitHub Actions steps use
+`uses:` actions (setup-python, setup-node) that have no meaning inside a
+sandbox: the plan has to say which are translated, which are skipped
+with a recorded note, and that a job with an untranslatable step is
+`unsupported` and not silently partial. And `run:` steps may read
+`${{ secrets.* }}` or matrix variables; the first version should refuse
+those and say so, not guess. *(Both are design questions for the first
+slice, not claims about what the parser can do today.)*
+
+## 4. Validation
+
+Validation = build the environment from its source with egress allowed,
+run every verify command, record the result against the spec identity.
+It runs on **spec change** (a default-branch push touching the spec or
+a declared file) and on demand. A review uses an environment only if its
+identity matches a `validated` record; otherwise it takes the §5 path.
+
+Where it runs is the open choice (§7, Q1):
+
+- **In the owner's CI**, as a job the owner adds from a template. It runs
+  the same source in the repo's own runner, reports pass or fail as a
+  check on the default branch, and the owner debugs it where they already
+  look. It cannot prove the Sprites sandbox behaves the same way.
+- **In the service**, on a setup sprite that never sees PR code (the
+  toolchain module's trusted-host model). It proves the real sandbox
+  works, but a failure is only visible through the service's own surfaces.
+- **Both:** CI for fast feedback while the owner is editing the spec,
+  the service for the record a review actually trusts.
+
+Validation output is the diagnostic the last four PRs were trying to
+get out of a failed review: the interpreter, each command's exit and
+tail, and each verify command's result, in one place the owner can open.
+
+## 5. Failure policy
+
+Amends D95's fail-closed rule, if accepted. A review whose environment
+is `unvalidated` or `failing` **runs**, without tool evidence, and says
+so at the top of the review in the same place the "REVIEW INCOMPLETE"
+banner goes today, with the validation failure note attached. The
+banner is not decorative: a review without evidence must never read as
+one with it, which is the property D95 was protecting. What changes is
+that the lenses' read-only work is no longer discarded because an
+optional enrichment failed.
+
+D95's reasoning still holds for one case, worth keeping explicit: a
+spec that is `validated` at review time and then fails *during* the
+review is an anomaly, not an owner error, and stays a loud failure.
+
+## 6. Maintenance
+
+- **Visibility.** The settings page shows each repo's environment state,
+  the spec identity, the sha it was validated at, and the last failure
+  note. The status is also posted as a check on the default branch.
+- **Drift.** Re-validate when the spec, a declared file, or (for
+  CI-derived) the named workflow job changes. A lockfile change is the
+  common trigger.
+- **Failing loudly, once.** A newly `failing` environment opens or
+  updates one issue on the repo, not one per review.
+- **Onboarding.** `atlas-init` proposes a CI-derived environment when it
+  finds a workflow job that runs tests or lint, and prints the validation
+  result before it writes anything.
+
+## 7. Open questions for Brandon
+
+1. **Where does validation run:** the owner's CI, the service, or both
+   (§4)? *Recommend both, CI first.*
+2. **First source to build:** CI-derived or explicit-commands-plus-verify
+   (§3.1)? *Recommend explicit-plus-verify first.* It is the smallest
+   slice, it migrates this repo's own `REVIEW.md` and gives the owner a
+   working check on day one, and CI-derived then lands on a verification
+   path that already exists.
+3. **Does §5 land first, ahead of everything else?** It unblocks #1093
+   without any of the new machinery, and is independent of the rest.
+4. **Does the archive carry on as the environment's carrier, or is a
+   different one needed for non-Python repos?** The identity and
+   fallback logic generalize; the venv-shaped payload does not.
+5. **Scope of "all the dev tooling":** are builds and a repo's own
+   service dependencies (a database for integration tests) in scope for
+   the first version, or only commands that run offline after setup?
+
+## 8. A possible order, if the questions resolve as recommended
+
+1. §5: non-fatal failure with the banner, and the D95 amendment.
+   Independent of everything below.
+2. `verify` commands and a validation record, run in the service against
+   today's explicit specs, surfaced on the settings page.
+3. The CI template for owner-side validation, and the default-branch
+   check.
+4. CI-derived sources, with the unsupported-step policy decided first.
+5. Generalize the archive carrier beyond a venv.
+
+Each is its own PR. None of it is queued until the questions above are
+answered.
