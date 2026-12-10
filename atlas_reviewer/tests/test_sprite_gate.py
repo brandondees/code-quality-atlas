@@ -1396,6 +1396,25 @@ def test_a_failed_prepare_frees_the_bases_slot_and_the_lenses_fall_back(tmp_path
     assert limiter._held == 0
 
 
+def test_a_prepare_that_raises_frees_the_bases_slot_at_once(tmp_path):
+    """A prepare that raises (not one that returns a failed report) made
+    nothing to dispose, so its slot is free once the fleet settles, before
+    any dispose. Kills releasing only on the non-completed return path
+    (held stays 1 until dispose)."""
+
+    class CreateRaises(OrgSprites):
+        def create(self, name):
+            raise RuntimeError("an unexpected create failure")
+
+    fleet, limiter = _base_fleet(CreateRaises(), 4, tmp_path)
+    try:
+        assert fleet.base() is None
+        assert limiter._held == 0
+    finally:
+        fleet.dispose()
+    assert limiter._held == 0
+
+
 def test_a_cap_below_two_skips_the_base_instead_of_starving_the_lenses(tmp_path):
     """With a cap of 1 the base would hold the only slot to the review's
     end while every lens queued behind it, so the base is skipped: no

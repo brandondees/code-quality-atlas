@@ -3200,7 +3200,7 @@ D41 records the 2026-11-12 probe that did.
   headroom is what keeps a sweep alongside its review inside the org's
   limits. A fork-flow review's base Sprite is a running Sprite for the
   whole fan-out, so it takes one slot, held from before its create to its
-  dispose and released once on every path; it is skipped, and every lens
+  dispose (taken in `start()`, before the fan-out can claim the free slots) and released once on every path, a prepare that raises included; it is skipped, and every lens
   provisions its own runner, when the cap is below 2 or no slot frees in
   time (#1158).
   The per-call

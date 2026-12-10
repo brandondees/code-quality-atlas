@@ -106,7 +106,9 @@ def _aliases(tree: ast.Module) -> dict[str, str]:
     binds `x` to `x` (the attribute form is resolved on its receiver). A
     module-level or local `r = runner` / `r = pkg.runner` whose right
     side starts at an import binds `r` to what that name resolves to;
-    one pass in tree-walk order, so a chain of rebinds is not followed."""
+    one pass in tree-walk order, so a chain of rebinds is followed only
+    when each link is reached before the next; an out-of-order chain is
+    missed, as is a rebind through an annotated assignment."""
     bound: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

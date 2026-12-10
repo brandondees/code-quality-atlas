@@ -5044,11 +5044,15 @@ def test_an_unverified_base_delete_reaches_the_draft(tmp_path, monkeypatch):
     api = BaseDeleteUnverified()
     fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
     models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    from atlas_reviewer.telemetry import Telemetry
+
+    telemetry = Telemetry(FakeClock())
     try:
         result, _ = _lenses(
             tmp_path, PLAN, models[0], models=models,
             limits=replace(LIMITS, pool_size=len(PLAN)),
             library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
         )  # fmt: skip
     finally:
         fleet.dispose()
@@ -5060,6 +5064,14 @@ def test_an_unverified_base_delete_reaches_the_draft(tmp_path, monkeypatch):
     assert len(unverified) == 1 and unverified[0].startswith(base_name)
     draft = render_draft(result, Redactor())
     assert f"Runner delete NOT verified for `{unverified[0]}`" in draft
+    # The trace names it too: dropping the telemetry record leaves the
+    # events file silent about the base.
+    events = [
+        e
+        for e in telemetry.events
+        if (e.phase, e.step) == ("fleet", "base delete unverified")
+    ]
+    assert len(events) == 1 and events[0].fields["base"] == unverified[0]
 
 
 def test_the_base_does_not_outlive_a_review_whose_lens_failed(tmp_path):

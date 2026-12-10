@@ -2890,7 +2890,7 @@ class Bridge:
                             f"not fit this command ({max(remaining, 0.0):.0f}s "
                             f"left of a {budget_s:.0f}s budget, "
                             f"{per_command:.0f}s needed per command); the "
-                            "budget (GROUNDING_BUDGET_S in "
+                            "budget (GROUNDING_BUDGET_S, a code constant in "
                             "atlas_reviewer/bridge.py) cannot cover the "
                             "declared commands and should be raised"
                         ),

@@ -138,9 +138,14 @@ class ReviewFleet:
         if self._thread is not None:
             return
 
+        # The slot is taken here, before the thread and the fan-out, so
+        # lens workers cannot take every free slot first and leave the base
+        # queued behind lenses that are themselves waiting on the base.
+        slot_ok = self._take_slot()
+
         def run() -> None:
             try:
-                if not self._take_slot():
+                if not slot_ok:
                     return
                 self._prepared = self._prepare(
                     trees=trees, root=root, unpack=unpack, setup=setup,
@@ -180,6 +185,9 @@ class ReviewFleet:
                     )
             except Exception as exc:  # noqa: BLE001 - any failed prepare is the fallback's trigger
                 self._failure = str(exc)
+                # A prepare that raised made no report to dispose, so its
+                # slot is free now rather than at dispose.
+                self._release_slot()
                 if self.telemetry is not None:
                     self.telemetry.record(
                         "fleet", "prepare failed",
@@ -202,6 +210,7 @@ class ReviewFleet:
             # the per-lens path, and the launch's failure is named in the
             # telemetry like every other prepare failure.
             self._thread = None
+            self._release_slot()
             self._done.set()
             if self.telemetry is not None:
                 self.telemetry.record(
@@ -277,9 +286,11 @@ class ReviewFleet:
             self._slot = None
 
     def failure_note(self) -> str:
-        """The failed prepare's own note, or "" when none is known: the
-        text the fallback breaker seeds its first signature from, so a
-        fallback runner failing the base's own failure repeats a count."""
+        """The failed prepare's own note, or the reason the base was
+        skipped (an org cap below 2, no slot freed), or "" when none is
+        known: the text the fallback breaker seeds its first signature
+        from, so a fallback runner failing the base's own failure repeats
+        a count."""
         self._done.wait()
         return self._failure
 
