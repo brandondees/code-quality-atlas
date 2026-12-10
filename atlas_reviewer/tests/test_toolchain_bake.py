@@ -189,6 +189,23 @@ def test_an_empty_spec_bakes_nothing(tmp_path):
         bake_toolchain((), {}, tmp_path / "bake", sys.executable, FakeBake())
 
 
+def test_a_uv_placeholder_spec_is_refused_before_anything_is_built(tmp_path):
+    """`{uv}` names the runner image's uv; the bake runs on the operator's
+    host, so the literal token would fail late as an unrunnable program.
+    It is refused up front, by name, with nothing built."""
+    runner = FakeBake()
+    with pytest.raises(BoundaryError, match=r"\{uv\}"):
+        bake_toolchain(
+            (("{uv}", "pip", "install", "--python", "{python}", "six"),),
+            {},
+            tmp_path / "bake",
+            sys.executable,
+            runner,
+        )
+    assert runner.runs == []
+    assert not (tmp_path / "bake").exists()
+
+
 def test_a_dirty_workspace_is_refused(tmp_path):
     (tmp_path / "bake" / TOOLCHAIN_DIR).mkdir(parents=True)
     with pytest.raises(BoundaryError, match="workspace"):

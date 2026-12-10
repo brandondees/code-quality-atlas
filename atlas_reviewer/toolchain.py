@@ -67,7 +67,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
-from atlas_reviewer.interpreter import PYTHON_PLACEHOLDER
+from atlas_reviewer.interpreter import PYTHON_PLACEHOLDER, UV_PLACEHOLDER
 from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.source_archive import UnpackLimits, measure
 
@@ -671,6 +671,16 @@ def bake_toolchain(
     if not commands:
         raise BoundaryError(
             "the setup spec declares no commands; there is nothing to bake"
+        )
+    if any(command[0] == UV_PLACEHOLDER for command in commands):
+        # The setup grammar accepts `{uv}` (the runner image's uv), but a
+        # bake runs on the operator's host, which has no such path to
+        # substitute: refuse it before anything is built rather than let
+        # the literal token fail as an unrunnable program.
+        raise BoundaryError(
+            f"the setup spec uses {UV_PLACEHOLDER}, which a bake cannot run "
+            "(it names the runner image's uv); use "
+            f"`{PYTHON_PLACEHOLDER} -m pip` in a spec that is baked"
         )
     workspace = Path(workspace).resolve()
     tree = workspace / TOOLCHAIN_DIR
