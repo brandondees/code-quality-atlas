@@ -337,3 +337,22 @@ def test_an_unvalidated_spec_in_actions_draws_a_warning_annotation(
     repo = _repo(tmp_path, "# nothing declared\n")
     assert main(["--repo-root", str(repo)]) == EXIT_VALIDATED
     assert "::warning title=review environment unvalidated::" in capsys.readouterr().out
+
+
+def test_the_tail_buffer_never_holds_more_than_its_bound():
+    import io
+
+    buffer = env_validate._TailBuffer()
+    buffer.drain(io.BufferedReader(io.BytesIO(b"y" * 3_000_000 + b"LAST")))
+    assert len(buffer._data) == env_validate.TAIL_KEEP_BYTES
+    assert buffer.text().endswith("LAST")
+
+
+def test_the_tail_buffer_stops_quietly_on_a_pipe_closed_under_it():
+    import io
+
+    stream = io.BufferedReader(io.BytesIO(b"gone"))
+    stream.close()
+    buffer = env_validate._TailBuffer()
+    buffer.drain(stream)
+    assert buffer.text() == ""

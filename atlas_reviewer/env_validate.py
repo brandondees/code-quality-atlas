@@ -42,13 +42,16 @@ this repo with no install: `python -m atlas_reviewer.env_validate`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -63,7 +66,7 @@ from atlas_reviewer.repo_config import (
     parse_setup_commands,
     parse_verify_commands,
 )
-from atlas_reviewer.toolchain import _kill_process_group, spec_identity
+from atlas_reviewer.toolchain import spec_identity
 
 # One command's bound, the runner's own setup bound (`runner.SETUP_BOUND_S`,
 # asserted equal by the tests) -- a command slower than this here would
@@ -154,43 +157,83 @@ class Commands(Protocol):
 @dataclass(frozen=True)
 class SubprocessCommands:
     """Each argv as a real subprocess, no shell, stdin closed, bounded.
-    Its stdout and stderr go, merged, to a temporary file rather than a
-    pipe, so a command that prints without end costs disk for at most its
-    bound and never memory, and the tail it printed before a timeout is
-    still there to report. The bound kills the command's whole process
-    group, as the bake's runner does."""
+    Its stdout and stderr, merged, are drained by a reader thread that
+    keeps only the last `TAIL_KEEP_BYTES`, so a command that prints without
+    end costs neither memory nor disk past that, and what a timed-out
+    command printed before its bound is still reported. The bound kills
+    the command's whole process group, as the bake's runner does."""
 
     bound_s: int = COMMAND_BOUND_S
 
     def run(self, argv: Sequence[str], *, cwd: Path) -> tuple[int | None, str, str]:
-        with tempfile.TemporaryFile() as sink:
-            try:
-                proc = subprocess.Popen(
-                    list(argv),
-                    cwd=cwd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=sink,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                return None, "", f"could not run: {exc}"
-            try:
-                proc.wait(timeout=self.bound_s)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc)
-                note = f"did not finish within its {self.bound_s}s bound"
-                return None, _tail(sink), note
-            return proc.returncode, _tail(sink), ""
+        try:
+            proc = subprocess.Popen(
+                list(argv),
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return None, "", f"could not run: {exc}"
+        assert proc.stdout is not None  # stdout=PIPE above
+        tail = _TailBuffer()
+        reader = threading.Thread(target=tail.drain, args=(proc.stdout,), daemon=True)
+        reader.start()
+        try:
+            proc.wait(timeout=self.bound_s)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            _finish(reader, proc.stdout)
+            return None, tail.text(), f"did not finish within its {self.bound_s}s bound"
+        _finish(reader, proc.stdout)
+        return proc.returncode, tail.text(), ""
 
 
-def _tail(sink: IO[bytes]) -> str:
-    """The last `TAIL_CHARS` of what the command wrote, read from the end
-    of its output file without loading the rest. Four bytes a character
-    covers any UTF-8 the tail could hold."""
-    size = sink.seek(0, os.SEEK_END)
-    sink.seek(max(0, size - TAIL_CHARS * 4))
-    return sink.read().decode("utf-8", "replace")[-TAIL_CHARS:].strip()
+# How many trailing bytes of a command's output are kept: four a
+# character covers any UTF-8 the reported tail could hold.
+TAIL_KEEP_BYTES = TAIL_CHARS * 4
+_READ_CHUNK = 64 * 1024
+# A descendant that called setsid survives the group kill and can hold
+# the pipe open; the reader gets this long before the pipe is closed
+# under it, so the wait stays bounded.
+_REAP_BOUND_S = 5
+
+
+class _TailBuffer:
+    """The last `TAIL_KEEP_BYTES` of a stream, kept as it is read."""
+
+    def __init__(self) -> None:
+        self._data = bytearray()
+
+    def drain(self, stream: IO[bytes]) -> None:
+        try:
+            while chunk := stream.read1(_READ_CHUNK):  # type: ignore[attr-defined]
+                self._data += chunk
+                if len(self._data) > TAIL_KEEP_BYTES:
+                    del self._data[: len(self._data) - TAIL_KEEP_BYTES]
+        except (OSError, ValueError):
+            return  # the pipe was closed under a reader that outlived the reap bound
+
+    def text(self) -> str:
+        return bytes(self._data).decode("utf-8", "replace")[-TAIL_CHARS:].strip()
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """SIGKILL the command's whole process group (the child leads it,
+    `start_new_session`) and reap the child, bounded."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=_REAP_BOUND_S)
+
+
+def _finish(reader: threading.Thread, stream: IO[bytes]) -> None:
+    """Let the reader reach end of stream, bounded, then close the pipe."""
+    reader.join(timeout=_REAP_BOUND_S)
+    stream.close()
+    reader.join(timeout=_REAP_BOUND_S)
 
 
 def substitute(argv: Sequence[str], python: str, uv: str | None) -> list[str] | None:
