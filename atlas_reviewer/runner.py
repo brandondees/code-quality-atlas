@@ -747,9 +747,9 @@ class _Run:
     create_gate: threading.Semaphore | None = None
     # Whether this run owns its name: `unique_names` minted the current
     # attempt's nonce, so a sibling review is unlikely to hold the name
-    # (`_next_nonce` gives the odds) and a create whose verdict was lost may delete it, verify it absent, and retry
-    # under a fresh one. False keeps the caller's exact name and the
-    # #934-only delete-verify.
+    # (`_next_nonce` gives the odds) and a create whose verdict was lost
+    # may delete it, verify it absent, and retry under a fresh one. False
+    # keeps the caller's exact name and the #934-only delete-verify.
     owned_names: bool = False
     setup: SetupSpec | None = None
     # The baked toolchain archive (issue #819, D95): present and matching,
@@ -2296,10 +2296,10 @@ def _create_attempts(run: _Run) -> None:
             # completes instead of stalling -- and an owned run may also
             # recover a stall whose status refused or said nothing, the
             # nonce making the name its own short of a collision
-            # (`_next_nonce`). A stall whose status line is
-            # a 4xx refusal delivered its verdict; retrying would only
-            # replay it -- which is `_is_verdict_loss`'s own answer for a
-            # stalled status.
+            # (`_next_nonce`). A stall whose status line is a 4xx refusal
+            # delivered its verdict; retrying would only replay it --
+            # which is `_is_verdict_loss`'s own answer for a stalled
+            # status.
             recoverable = _answered_success(exc) or (
                 run.owned_names and _is_verdict_loss(exc)
             )
@@ -2363,11 +2363,12 @@ def _delete_unsettled_create(run: _Run) -> bool:
     2026-12-01 probe leaked exactly that, `cqa-rev-*` sitting until a
     `sweep --force-live`) or the per-attempt nonce, which makes a
     sibling review holding the name unlikely but not impossible: the
-    delete checks no ownership (`_next_nonce`). The delete is sent whatever the
-    name's current state -- a 404 is the answer where nothing was made
-    -- and the existence check after it is the verdict: True, and the
-    create's outcome `cleaned`, only when the name is verified absent, so
-    a retry starts from an empty name and a give-up leaves nothing behind.
+    delete checks no ownership (`_next_nonce`). The delete is sent
+    whatever the name's current state -- a 404 is the answer where
+    nothing was made -- and the existence check after it is the verdict:
+    True, and the create's outcome `cleaned`, only when the name is
+    verified absent, so a retry starts from an empty name and a give-up
+    leaves nothing behind.
     False leaves the outcome `unknown`, and the caller stops: retrying a
     create over a name nothing verified can only end in the refusal that
     reads like another review's Sprite, and the ledger entry stays for the

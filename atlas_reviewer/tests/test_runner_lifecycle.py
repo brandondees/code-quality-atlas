@@ -1645,6 +1645,28 @@ def test_an_owned_name_over_the_dns_label_is_refused_before_any_create():
     assert ledger.pending() == ()
 
 
+def test_a_callers_exact_name_over_the_dns_label_is_refused_too():
+    """The length check does not depend on the nonce: a run without
+    `unique_names` keeps the caller's exact name, and a 64-character one
+    is refused the same way, with no API call and an empty ledger. A
+    check that only held owned runs (`run.owned_names and len(...)`)
+    would let the fake create this name and the run complete."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api,
+        ledger,
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name="cqa-" + "x" * 60,
+        deadline_s=60.0,
+        clock=FakeClock(),
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "64 characters, over the 63-character DNS label" in outcome.report.note
+    assert api.calls == []
+    assert ledger.pending() == ()
+
+
 def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch):
     clock = FakeClock()
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(60))
