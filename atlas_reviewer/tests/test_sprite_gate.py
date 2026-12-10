@@ -891,6 +891,38 @@ def test_concurrent_first_touch_fires_one_probe_and_one_event():
     assert all(same is results[0] for same in results)
 
 
+def test_another_orgs_first_touch_is_not_blocked_by_a_slow_probe():
+    """One org's cap probe in flight does not hold up a different org's
+    first touch: a mutant that holds the registry lock across the probe
+    leaves org B waiting until org A's probe returns."""
+    in_probe = threading.Event()
+    release = threading.Event()
+
+    def slow_probe():
+        in_probe.set()
+        release.wait(10)
+        return 6
+
+    slow = threading.Thread(
+        target=limiter_for, args=("sprites-org-slow",), kwargs={"running_limit": slow_probe}
+    )  # fmt: skip
+    slow.start()
+    try:
+        assert in_probe.wait(10)
+        done: list[object] = []
+        other = threading.Thread(
+            target=lambda: done.append(
+                limiter_for("sprites-org-other", running_limit=lambda: 4)
+            )
+        )
+        other.start()
+        other.join(2)
+        assert done, "org B's first touch waited on org A's probe"
+    finally:
+        release.set()
+        slow.join(10)
+
+
 def test_a_waiter_whose_time_runs_out_leaves_the_line():
     """A queued lens whose remaining time is gone leaves the queue and
     reports it, so its own NOT RUN handling owns the wait's end instead
@@ -1232,6 +1264,64 @@ def test_the_bases_create_rides_the_gate_too(tmp_path, monkeypatch):
     assert len(waits) == 1, [
         (event.phase, event.step, dict(event.fields)) for event in telemetry.events
     ]
+
+
+def test_a_gated_fleet_review_runs_checkpoint_fork_and_keep_awake_through_the_gate(
+    tmp_path,
+):
+    """A fleet review of a gated org api drives the fork flow's three
+    operations end to end: the base is checkpointed and leased awake, the
+    lens's runner is forked from that checkpoint naming the base, and the
+    fork is leased awake -- in that order -- and the api the fleet holds is the review's
+    gate, not the raw client. Kills the wiring revert that drops the
+    `fleet.api = sprites` hand-off: the operations would still run, but
+    on the ungated client, and the fleet's api would not be the gate."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    base_name = lens_runner_name(EVENT, "fleet-base")
+    ops: list[tuple[str, ...]] = []
+
+    class Recording(OrgSprites):
+        def checkpoint(self, name, checkpoint_id, timeout_s):
+            ops.append(("checkpoint", name, checkpoint_id))
+            return super().checkpoint(name, checkpoint_id, timeout_s)
+
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            ops.append(("fork", name, checkpoint_id))
+            return super().fork(name, checkpoint_id, new_name, timeout_s)
+
+        def keep_awake(self, name, duration_ms):
+            ops.append(("keep_awake", name))
+            super().keep_awake(name, duration_ms)
+
+    sprites = Recording()
+    sprite_gate._limiters[OrgSprites.org_key] = SpriteSlotLimiter(10)
+    fleet = ReviewFleet(sprites, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    try:
+        _lenses(
+            tmp_path, [LENS], ScriptedLensModel([READ_ALL, _acknowledge]),
+            diff=SWEEP_DIFF,
+            the_trees=SourceTrees(
+                source_tarball(SWEEP_BASE_FILES, TOP),
+                source_tarball(SWEEP_HEAD_FILES, TOP),
+                OLD,
+                HEAD,
+            ),
+            library=StubLibrary({LENS: BODY}), sprites=sprites, fleet=fleet,
+        )  # fmt: skip
+        assert isinstance(fleet.api, ReviewGate)
+    finally:
+        fleet.dispose()
+    # The base is checkpointed and leased awake, then the lens's fork is
+    # taken from that checkpoint and leased awake in turn.
+    assert [op[0] for op in ops] == [
+        "checkpoint", "keep_awake", "fork", "keep_awake",
+    ], ops  # fmt: skip
+    checkpoint, base_lease, fork, fork_lease = ops
+    assert checkpoint[1].startswith(base_name)
+    assert base_lease[1] == checkpoint[1]
+    assert fork_lease[1] != checkpoint[1], "the fork is leased, not the base again"
+    assert fork[1:] == checkpoint[1:], ops
 
 
 def test_the_sweeps_create_rides_the_gate_while_the_lenses_queue(tmp_path, monkeypatch):

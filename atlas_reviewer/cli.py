@@ -4899,7 +4899,10 @@ def main(
     try:
         code = handler(args, run)
     except tuple(e for e, _ in _ERRORS) as exc:
-        run.err.write(f"atlas_reviewer: {run.credentials.scrub(str(exc))}\n")
+        # `str(exc)` leaves out an exception's notes; `probe_concurrently`
+        # carries its sibling failures there, so they are written with it.
+        text = "\n".join([str(exc), *getattr(exc, "__notes__", [])])
+        run.err.write(f"atlas_reviewer: {run.credentials.scrub(text)}\n")
         if run.telemetry is not None:
             run.err.write(_telemetry_line(run, run.telemetry))
         code = next(mapped for kind, mapped in _ERRORS if isinstance(exc, kind))

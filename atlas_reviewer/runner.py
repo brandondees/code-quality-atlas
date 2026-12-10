@@ -776,6 +776,9 @@ class _Run:
     # provisioning and never asks the guest socket. Set once at framing
     # from the api the run carries.
     wakefulness: str = WAKEFULNESS_TASKS
+    # Whether the run's last keep-awake lease attempt failed, so the
+    # setup and toolchain phases know to try the lease once more.
+    lease_failed: list[bool] = field(default_factory=lambda: [False])
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -1278,6 +1281,18 @@ def _watchdog_for(
     return watchdog
 
 
+def _unarmed_report(run: _Run, destroyer: _Destroyer, exc: Exception) -> RunnerReport:
+    """A watchdog that could not start leaves the run without its
+    deadline wall, so nothing of the review runs on it: the final
+    destroy runs (it is idempotent, clears the ledger entry `_frame`
+    wrote, and finds no runner yet created) and the report is a failure
+    naming the launch error, the way `fleet.start` settles a thread that will not start."""
+    with held():
+        cleanup = destroyer.destroy("final")
+    note = run.telemetry.scrub(f"the deadline watchdog could not start: {exc}")
+    return RunnerReport(RunnerStatus.FAILED, cleanup, run.name, note)
+
+
 def _disposable(
     api: SpritesApi,
     ledger: RunnerLedger,
@@ -1310,7 +1325,10 @@ def _disposable(
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    try:
+        watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
+        return _unarmed_report(run, destroyer, exc)
     try:
         status, note = _guarded(run, body, fork_from=fork_from)
     finally:
@@ -1327,7 +1345,9 @@ class PreparedSprite:
     (the watchdog cancelled, the destroy run under the hold) and answers
     the final report with the destroy's own cleanup status; the deadline's
     watchdog destroys it too, and the destroyer is idempotent, so a base
-    the review lost track of still dies at the wall."""
+    the review lost track of still dies at the wall. A watchdog that could
+    not start leaves `None` here: the base was already destroyed and the
+    handle's status is FAILED."""
 
     def __init__(
         self,
@@ -1335,7 +1355,7 @@ class PreparedSprite:
         status: RunnerStatus,
         note: str,
         destroyer: _Destroyer,
-        watchdog: threading.Timer,
+        watchdog: threading.Timer | None,
     ) -> None:
         self.name = name
         self.status = status
@@ -1346,7 +1366,8 @@ class PreparedSprite:
     def dispose(self) -> RunnerReport:
         """End the prepared base: the watchdog cancelled, the destroy run
         under the hold, the report carrying the destroy's own verdict."""
-        self._watchdog.cancel()
+        if self._watchdog is not None:
+            self._watchdog.cancel()
         with held():
             cleanup = self._destroyer.destroy("final")
         return RunnerReport(self.status, cleanup, self.name, self.note)
@@ -1388,7 +1409,11 @@ def prepare_sprite(
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    try:
+        watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
+        report = _unarmed_report(run, destroyer, exc)
+        return PreparedSprite(run.name, report.status, report.note, destroyer, None)
     try:
         status, note = _guarded(run, body)
     except BaseException:
@@ -1670,10 +1695,12 @@ def probe_concurrently(
     probed, destroyed in its own thread -- and every thread is joined
     before this returns, so no Sprite outlives the probe whatever any
     sibling did; a thread that ended without an outcome is the failure
-    it is, raised after the joins. The telemetry is one shared sink: the
-    runners' events interleave in it, in the order they happened."""
+    it is, raised after the joins -- the lowest-index runner's error,
+    with a note naming the siblings that also failed. The telemetry is
+    one shared sink: the runners' events interleave in it, in the order
+    they happened."""
     outcomes: list[ProbeOutcome | None] = [None] * len(names)
-    failures: list[BaseException] = []
+    failures: list[tuple[int, BaseException]] = []
 
     def probe_one(index: int, name: str) -> None:
         try:
@@ -1682,7 +1709,7 @@ def probe_concurrently(
                 clock=clock, telemetry=telemetry, first_frame_s=first_frame_s,
             )  # fmt: skip
         except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
-            failures.append(exc)
+            failures.append((index, exc))
 
     threads = [
         threading.Thread(
@@ -1705,7 +1732,21 @@ def probe_concurrently(
     for thread in threads:
         thread.join()
     if failures:
-        raise failures[0]
+        # Thread-completion order is arbitrary, so the one error raised is
+        # the lowest-index runner's, and a note names the siblings that
+        # also failed and how many runners passed, rather than dropping them.
+        failures.sort(key=lambda pair: pair[0])
+        first = failures[0][1]
+        others = ", ".join(
+            f"{names[i]} ({type(e).__name__}: {e})" for i, e in failures[1:]
+        )
+        first.add_note(
+            f"{len(failures)} of {len(names)} concurrent probe runners failed"
+            f" (raised here: {names[failures[0][0]]})"
+            + (f"; also failed: {others}" if others else "")
+            + f"; {len(names) - len(failures)} passed"
+        )
+        raise first
     if any(outcome is None for outcome in outcomes):
         raise BoundaryError("a concurrent probe thread ended without an outcome")
     return tuple(outcome for outcome in outcomes if outcome is not None)
@@ -2435,8 +2476,10 @@ def _provision(run: _Run) -> None:
         # exec is not activity, and the setup or toolchain phase this
         # provisioning may run next can hold the runner silent for
         # minutes. A lease that still cannot be had is recorded, never
-        # fatal -- the execs' long polls are the activity fallback --
-        # and the failure's evidence rides the record.
+        # fatal -- the execs' long polls are the activity fallback, and
+        # the toolchain and setup phases ask for the lease once more
+        # (`_relase_for_phase`) -- and the failure's evidence rides the
+        # record.
         _lease_awake(run, "lease the runner", "lease failed; long polls stand in")
     spec = run.setup if run.setup is not None and run.setup.commands else None
     if run.toolchain is not None:
@@ -2553,7 +2596,11 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
     _lease_awake(
-        run, "lease the run", "lease failed; the controller's task hold takes over"
+        run,
+        "lease the run",
+        "lease failed; long polls stand in"
+        if run.wakefulness == WAKEFULNESS_LEASE
+        else "lease failed; the controller's task hold takes over",
     )
 
 
@@ -2564,10 +2611,14 @@ def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
     recorded with its failure evidence, never fatal. What the failure
     means is the caller's: a tasks-wakefulness fork reads the report and
     holds the runner with the guest task hold (round-8 review of #1071);
-    a lease-wakefulness runner's fallback is the execs' long polls, so
-    the lease is latency insurance either way, not correctness."""
+    a lease-wakefulness runner takes no task hold at all (the
+    coordinator's `_lens_hold`), so its fallback is the execs' long
+    polls, and a failed lease is tried once more at the start of the
+    toolchain or setup phase (`_relase_for_phase`). The lease is
+    latency insurance either way, not correctness."""
     api, t = run.api, run.telemetry
     lease = _lease_ms(run)
+    run.lease_failed[0] = False
     try:
         t.span(
             "keep-awake", step,
@@ -2584,6 +2635,22 @@ def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
             status=ERROR, error=str(exc),
         )  # fmt: skip
         LEASE_LOST.set(True)
+        run.lease_failed[0] = True
+
+
+def _relase_for_phase(run: _Run) -> None:
+    """One more try at the lease where the long quiet stretch begins: on a
+    lease-wakefulness run whose provisioning lease failed, the toolchain
+    extract and the setup execs have no activity signal of their own (the
+    long polls cover detached execs only), so the lease is asked for
+    again before they run. A run whose lease landed, or a backend that is
+    not lease-wakefulness, takes no second lease. `LEASE_LOST` stays set
+    for the run once the first lease has failed, even if this one lands;
+    its one reader, `_lens_hold`, takes no hold on a lease backend."""
+    if run.wakefulness == WAKEFULNESS_LEASE and run.lease_failed[0]:
+        _lease_awake(
+            run, "re-lease the runner", "lease failed again; long polls stand in"
+        )
 
 
 def _lease_ms(run: _Run) -> int:
@@ -2716,6 +2783,7 @@ def _toolchain_phase(run: _Run) -> None:
     runner before anything of the review could execute."""
     toolchain = run.toolchain
     assert toolchain is not None
+    _relase_for_phase(run)
     refused = refused_toolchain_archive(toolchain.data)
     if refused is not None:
         raise BoundaryError(refused)
@@ -2860,6 +2928,7 @@ def _setup_phase(run: _Run) -> None:
     right after; nothing of the review runs before it."""
     spec = run.setup
     assert spec is not None and spec.commands
+    _relase_for_phase(run)
     python = run.telemetry.span(
         "interpreter",
         "resolve trusted python",
