@@ -86,7 +86,11 @@ from atlas_reviewer.installation_store import (
     TenantCredentials,
     retention_days,
 )
-from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.ledger import (
+    RUNNER_LEDGER,
+    carry_runner_ledger,
+    make_private_dirs,
+)
 from atlas_reviewer.model_tier import (
     tier_models,
     tier_wall_factors,
@@ -2924,6 +2928,29 @@ class Worker:
         path = run_dir(self._state_root, job.event)
         if not path.is_dir():
             return
+        try:
+            left = carry_runner_ledger(
+                path / "state" / RUNNER_LEDGER, self._state_root / RUNNER_LEDGER
+            )
+        except OSError as exc:
+            # The run's ledger is the only record of a runner its review
+            # could not verify gone; a directory whose ledger could not be
+            # carried is kept, so the name still has a sweepable record.
+            self._telemetry.record(
+                "service",
+                "runner ledger not carried",
+                _fields(job.event),
+                status=ERROR,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        if left:
+            self._telemetry.record(
+                "service",
+                "runners left",
+                {**_fields(job.event), "runners": " ".join(left)},
+                status=ERROR,
+            )
         try:
             shutil.rmtree(path)
         except OSError as exc:

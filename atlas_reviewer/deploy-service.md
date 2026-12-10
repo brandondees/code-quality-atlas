@@ -596,10 +596,19 @@ the same stop again. Sweep only after a stop that includes
 `--wait-timeout` exits 0.
 
 A plain `python -m atlas_reviewer sweep` reads `runners.ledger` in its
-state directory. The service does not write `/data/runners.ledger`. Each
-review writes its ledger under `/data/runs/<repo>-<pr>-<sha>/state/`, and
-that directory is removed when the job ends, so the plain sweep finds
-nothing. The per-PR round log (D74) lives at
+state directory. Each review writes its ledger under
+`/data/runs/<repo>-<pr>-<sha>/state/`, and that directory is removed
+when the job ends. Before removing it, the service appends any record
+still in that ledger -- a runner the review could not verify gone -- to
+`/data/runners.ledger`, backend annotation included, and logs a
+`runners left` line in `/data/service.jsonl` naming them. Every name
+there belongs to a job that has ended, so once the webhook is off and the
+queue has drained, and before the stop below, destroy them on the Machine:
+`fly ssh console --app "$APP" -C "python -m atlas_reviewer --state-dir /data sweep --force-live"`.
+Run it again if a job settled while it ran: a record carried during the
+sweep's rewrite of the file can be dropped from it. A run directory whose ledger could not
+be carried is kept, with a `runner ledger not carried` line, and its
+own `state/` holds the record. The per-PR round log (D74) lives at
 `/data/rounds/<repo>-<pr>.jsonl`, outside the run directory, and stays
 when the job ends.
 
