@@ -35,9 +35,10 @@ def carry_runner_ledger(source: Path, target: Path) -> tuple[str, ...]:
     service removes each review's run directory, its state directory and
     ledger included, when the job ends. A record still there names a
     runner the review could not verify gone; dropped with the directory,
-    the Sprite is left with no record any sweep reads. A missing `source`
-    carries nothing; any OSError propagates, and the caller keeps the
-    directory."""
+    the Sprite is left with no record any sweep reads. A record `target`
+    already holds verbatim is not appended again. A missing `source`
+    carries nothing; an OSError, or a ValueError from a file that is not
+    UTF-8, propagates, and the caller keeps the directory."""
     if not source.exists():
         return ()
     lines = list(
@@ -47,6 +48,9 @@ def carry_runner_ledger(source: Path, target: Path) -> tuple[str, ...]:
             if line.strip()
         )
     )
+    if target.exists():
+        held = set(target.read_text(encoding="utf-8").splitlines())
+        lines = [line for line in lines if line not in held]
     if not lines:
         return ()
     make_dirs_synced(target.parent)

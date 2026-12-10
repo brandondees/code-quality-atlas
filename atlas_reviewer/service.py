@@ -2932,7 +2932,7 @@ class Worker:
             left = carry_runner_ledger(
                 path / "state" / RUNNER_LEDGER, self._state_root / RUNNER_LEDGER
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             # The run's ledger is the only record of a runner its review
             # could not verify gone; a directory whose ledger could not be
             # carried is kept, so the name still has a sweepable record.

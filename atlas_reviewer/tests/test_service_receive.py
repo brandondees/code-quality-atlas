@@ -24,7 +24,7 @@ from cryptography.fernet import Fernet
 from atlas_reviewer.budget import DailySpend, no_installation_cap, spend_file
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
-from atlas_reviewer.ledger import FileLedger
+from atlas_reviewer.ledger import FileLedger, carry_runner_ledger
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import event_runner_name
@@ -680,6 +680,42 @@ def test_a_finished_review_carries_its_leftover_runners_to_the_service_ledger(
     left = [json.loads(line) for line in lines if '"runners left"' in line]
     assert len(left) == 1
     assert left[0]["runners"] == "cqa-rev-pr7-left-a cqa-rev-pr7-left-b"
+
+
+def test_a_record_the_service_ledger_already_holds_is_not_appended_again(
+    tmp_path,
+):
+    source = tmp_path / "run" / "runners.ledger"
+    source.parent.mkdir()
+    source.write_text("cqa-rev-pr7-a sprites2\ncqa-rev-pr7-b\n", encoding="utf-8")
+    target = tmp_path / "runners.ledger"
+    target.write_text("cqa-rev-pr7-a sprites2\n", encoding="utf-8")
+    assert carry_runner_ledger(source, target) == ("cqa-rev-pr7-b",)
+    assert carry_runner_ledger(source, target) == ()
+    assert target.read_text(encoding="utf-8") == (
+        "cqa-rev-pr7-a sprites2\ncqa-rev-pr7-b\n"
+    )
+
+
+def test_a_run_whose_ledger_is_not_utf8_keeps_its_directory(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    (directory / "state").mkdir(parents=True)
+    (directory / "state" / "runners.ledger").write_bytes(b"cqa-rev-pr7-\xff\n")
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(False, error="no"),
+            Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    assert (directory / "state" / "runners.ledger").is_file()
+    assert "runner ledger not carried" in (tmp_path / "service.jsonl").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_a_finished_review_with_a_clean_ledger_carries_nothing(tmp_path):
