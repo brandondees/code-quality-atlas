@@ -25,6 +25,7 @@ from atlas_reviewer.interpreter import (
     SYSTEM_PYTHON,
     TrustedPython,
     choose_python,
+    reported_candidates,
     resolve_script,
     shim_script,
     summarize,
@@ -427,3 +428,18 @@ def test_the_shim_script_reads_the_shim_as_text_without_running_it(tmp_path):
     assert summarize(sh(shim_script(str(tmp_path / "gone")))) == (
         f"absent={tmp_path / 'gone'}"
     )
+
+
+def test_reported_candidates_lists_what_the_resolve_step_answered_for():
+    text = (
+        "atlas-python:/.sprite/languages/python/pyenv/versions/3.13.17/bin/python3:3.13.17\n"
+        "atlas-python:/usr/bin/python3:3.14.4\n"
+    )
+    assert reported_candidates(text) == (
+        "/.sprite/languages/python/pyenv/versions/3.13.17/bin/python3:3.13.17, "
+        "/usr/bin/python3:3.14.4"
+    )
+    assert reported_candidates("atlas-python:/usr/bin/python3:3.14.4\n") == (
+        "/usr/bin/python3:3.14.4"
+    )
+    assert reported_candidates("") == "no candidate answered"

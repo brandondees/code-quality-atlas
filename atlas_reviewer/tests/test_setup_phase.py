@@ -22,7 +22,7 @@ from atlas_reviewer.cli import (
     _setup_commands,
 )
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
-from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.fakes import PYENV_PYTHON, ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import parse_setup_commands, read_repo_config
@@ -309,6 +309,9 @@ def test_a_failing_setup_command_fails_the_run_and_still_destroys():
     # The note names the interpreter the placeholder resolved to, so a
     # failure like "No module named pip" says which python it came from.
     assert "with the resolved interpreter /" in report.note
+    # ...and what the resolve step answered for, so a system-python pick
+    # says whether pyenv answered at all.
+    assert f"answered for: {PYENV_PYTHON}:3.13.7)" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 

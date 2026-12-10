@@ -124,6 +124,7 @@ from atlas_reviewer.interpreter import (
     choose_python,
     diagnostics_after_unpack,
     diagnostics_before_unpack,
+    reported_candidates,
     resolve_script,
     summarize,
     with_python,
@@ -2929,11 +2930,11 @@ def _setup_phase(run: _Run) -> None:
     spec = run.setup
     assert spec is not None and spec.commands
     _relase_for_phase(run)
-    python = run.telemetry.span(
+    python, answered = run.telemetry.span(
         "interpreter",
         "resolve trusted python",
-        lambda: _resolve_python(run),
-        after=_python_fields,
+        lambda: _resolve_python_text(run),
+        after=lambda resolved: _python_fields(resolved[0]),
     )
     if isinstance(python, ExecFailed):
         # The resolution exec itself failed -- a machinery failure this
@@ -2994,7 +2995,8 @@ def _setup_phase(run: _Run) -> None:
         if code != 0:
             raise BoundaryError(
                 f"setup command {n} failed (exit {code}) with the resolved "
-                f"interpreter {python.path} ({python.version}): "
+                f"interpreter {python.path} ({python.version}; the resolve "
+                f"step answered for: {reported_candidates(answered)}): "
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
 
@@ -3623,6 +3625,12 @@ def _python_for(run: _Run, job: RunnerJob) -> Resolved:
 
 
 def _resolve_python(run: _Run) -> Resolved:
+    return _resolve_python_text(run)[0]
+
+
+def _resolve_python_text(run: _Run) -> tuple[Resolved, str]:
+    """The trusted interpreter and the resolve exec's own answer, so a caller
+    that needs to say what was found (the setup phase's failure note) can."""
     code, text = _exec(
         run,
         _Exec(
@@ -3637,10 +3645,13 @@ def _resolve_python(run: _Run) -> Resolved:
         ),
     )
     if code != 0:
-        return ExecFailed(
-            "interpreter resolution", code, guest_text(text, GUEST_TAIL_CHARS)
+        return (
+            ExecFailed(
+                "interpreter resolution", code, guest_text(text, GUEST_TAIL_CHARS)
+            ),
+            text,
         )
-    return choose_python(text, run.python_candidates or ())
+    return choose_python(text, run.python_candidates or ()), text
 
 
 def _python_fields(python: Resolved) -> Fields:
