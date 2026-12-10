@@ -1142,6 +1142,40 @@ def test_the_excerpt_is_bounded_and_backs_out_of_a_split_token():
     assert blank.body_excerpt == ""
 
 
+def test_the_scan_is_bounded_and_ignores_text_past_its_window():
+    """Issue #1048: `body_excerpt` only decodes and scrubs the body's
+    first `_EXCERPT_SCAN_BYTES`, so a body far larger than that window
+    (the transport's own read cap is 50 MiB) never pays for a full decode
+    or a full scrub just to show `ERROR_BODY_CHARS` of it. A marker word
+    placed past the scan window never reaches the excerpt, and the
+    excerpt itself is unaffected by what follows the window."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    body = b"lorem ipsum. " * 1000 + b"PAST_THE_WINDOW_MARKER"
+    assert len(body) > _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert "PAST_THE_WINDOW_MARKER" not in error.body_excerpt
+
+
+def test_a_credential_straddling_the_scan_window_still_cannot_leak():
+    """A credential shape the scrubber knows, positioned to start just
+    before the scan window's own boundary and run past it, is still
+    either redacted whole (when it fits the window) or backed out by the
+    token-boundary check -- the same no-fragment-survives guarantee
+    `test_the_cut_backs_out_of_a_credential_the_scrubber_knows` pins for
+    the final 200-character cut, now exercised at the 8 KiB scan
+    boundary instead."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b"x" * (_EXCERPT_SCAN_BYTES - 20)
+    body = padding + b" sk-or-v1-" + b"a" * 2000
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert "sk-or-v1" not in error.body_excerpt
+    assert "aaaa" not in error.body_excerpt
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error

@@ -87,6 +87,17 @@ ERROR_BODY_CHARS = 200
 """The bound on an error response's body excerpt: enough to name the
 failure, never a transcript."""
 
+_EXCERPT_SCAN_BYTES = 8 * 1024
+"""The body prefix `body_excerpt` decodes and scrubs, in bytes (issue
+#1048): the longest shape the scrubber's patterns know end-to-end is a
+PEM private-key block, which runs to a few KiB even for a 4096-bit RSA
+key; 8 KiB is generous headroom over that. The transport's own read cap
+(`DEFAULT_MAX_BYTES`, `http.py`) is 50 MiB, so without this bound a large
+error body pays for a full UTF-8 decode and several regex passes --
+including the unbounded-lookahead `_LOOSE_VALUE`/`_ASSIGNMENT` patterns --
+just to show `ERROR_BODY_CHARS` of it. Bounding the scan, not just the
+final cut, keeps that cost proportional to the excerpt actually shown."""
+
 _TOKEN_TAIL = re.compile(r"[A-Za-z0-9._~+/=-]+$")
 """A token-like run at a cut's end: the union of the credential character
 classes the shape scrubber's patterns know -- the bearer token's
@@ -106,17 +117,24 @@ several failures' texts around one consolidated excerpt."""
 def body_excerpt(body: bytes | None) -> str:
     """The error response's first characters, whitespace-flattened and
     bounded, for the trace span and the internal failure details (issue
-    #926). Empty when the failure carried no body. The flattened body is
-    scrubbed of its known credential shapes before the cut (issue #1047):
-    a secret the shape scrubber knows is redacted whole, so no cut can
-    split it, and the rest stays raw for the surfaces to scrub again. The
-    bound then backs out of any token-like run it would split -- unless
-    the cut already ends on a boundary, where nothing is split and the
-    final word stands -- or, when the whole cut is one run, the excerpt is
-    dropped rather than shipped split."""
+    #926). Empty when the failure carried no body. Only the first
+    `_EXCERPT_SCAN_BYTES` of the body are decoded and scrubbed (issue
+    #1048): that window holds any shape the scrubber's patterns know in
+    full, so the redaction guarantee below is unchanged, but the work
+    stays bounded instead of scaling with a body the transport let
+    through at up to 50 MiB. The flattened body is scrubbed of its known
+    credential shapes before the cut (issue #1047): a secret the shape
+    scrubber knows is redacted whole, so no cut can split it, and the
+    rest stays raw for the surfaces to scrub again. The bound then backs
+    out of any token-like run it would split -- unless the cut already
+    ends on a boundary, where nothing is split and the final word stands
+    -- or, when the whole cut is one run, the excerpt is dropped rather
+    than shipped split."""
     if not body:
         return ""
-    text = " ".join(body.decode("utf-8", errors="replace").split())
+    text = " ".join(
+        body[:_EXCERPT_SCAN_BYTES].decode("utf-8", errors="replace").split()
+    )
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
