@@ -2179,9 +2179,19 @@ def _run_round(
     both runs found 1 of the 5 Minors and Nits in the key. Run together, the
     round takes its slowest continuation's time, and the wall, when it
     comes, stops every lens's continuation at the same point rather than
-    the last few lenses' whole continuations. The indices are the ones the one-at-a-time loop assigned, so
-    the draft's ordering and mint ids do not move; progress is recorded
-    as each continuation settles, as the first wave's is."""
+    the last few lenses' whole continuations. The indices are the ones
+    the one-at-a-time loop assigned, so the draft's ordering and mint ids
+    do not move; progress is recorded as each continuation settles, as
+    the first wave's is.
+
+    One trade is accepted: the fleet's fallback breaker
+    (`_continuation_blocked`) is read once for the whole round, before
+    any of its continuations starts. One after another, a continuation
+    that failed on the shared fallback and tripped the breaker could
+    keep a later lens in the same round from a fresh Sprite; side by
+    side, those lenses have already started. The pool and the org gate
+    bound that round's cost, and the next round reads the tripped
+    breaker."""
     if not batch:
         return runs
     first = len(runs) + 1
