@@ -2681,8 +2681,9 @@ class Bridge:
         tree into a false verdict. That next exec can be this chunk's
         retry or a later chunk's first attempt, which is why the suffix
         is per exec and not per attempt. The chunk script's capture
-        files carry the same suffix, so the two execs share no file in
-        the bridge root. The residue is named in D114:
+        files carry the same suffix, so the two execs write no file in
+        common in the bridge root; both still read the one staged
+        repository there. The residue is named in D114:
         the hung exec keeps consuming the guest until its own
         `timeout -k` bounds end it; no guest-side kill is added here."""
         failures: list[str] = []
