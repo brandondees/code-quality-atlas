@@ -83,7 +83,7 @@ class Job:
     # that the head was never requested.
     requested_reviewer: str = ""
     # The send's final-read mark (#1052): set, in memory only, by the
-    # board when the worker takes the identity it will remove, so an
+    # board when the worker takes its final read of the identity, so an
     # attach landing after that read is refused into the remover instead
     # of promising a cleanup nothing will do. Not persisted: a restart
     # forgets it, and the already-posted retry re-decides, which is what
@@ -104,6 +104,7 @@ class Job:
             "retry_at": self.retry_at,
             "delta_from": self.event.delta_from,
             "requested_reviewer": self.requested_reviewer,
+            "rerun": self.event.rerun,
         }
 
 
@@ -159,12 +160,17 @@ class Board:
         # (sha, updated_at)`. It is queued for review when that review
         # settles, so it never holds an active slot while it waits.
         self._pending: dict[tuple[str, int], tuple[str, datetime | None]] = {}
+        # The newest `/atlas review` comment honoured per pull request
+        # (#1112): `(repo, pr) -> comment id`. Comment ids only grow, so
+        # a redelivery of a comment this queue already acted on cannot
+        # start a second review of a reviewed head.
+        self._reruns: dict[tuple[str, int], int] = {}
         self._max_remembered = max_remembered
         self._max_seen = max_seen
         self._saves_ok = True
         self._save_retry_at = 0.0
         if path.exists():
-            self._jobs, seen, self._heads, self._pending = _load(path)
+            self._jobs, seen, self._heads, self._pending, self._reruns = _load(path)
             for key in seen:
                 self._remember(key)
 
@@ -176,6 +182,7 @@ class Board:
         superseded: list[Job] | None = None,
         delta_from: str = "",
         requested_reviewer: str = "",
+        request_id: int = 0,
     ) -> Enqueue:
         """``at`` is the pull request's ``updated_at`` on this delivery.
         A different head cancels the current review only when ``at`` is
@@ -187,9 +194,23 @@ class Board:
         queued job of the same pull request that this enqueue supersedes
         passes its own ``delta_from`` on when the caller names none, so a
         push that lands while a follow-up review is queued does not
-        detach the follow-up from the head it builds on."""
+        detach the follow-up from the head it builds on.
+
+        ``request_id`` is the id of the `/atlas review` comment behind
+        this call, 0 for every other delivery (#1112). A comment is an
+        explicit request, so one on the pull request's current head
+        whose review already finished queues that head again as a
+        re-review -- the job's event carries the id as ``rerun``. A head
+        with a review still queued, running or posting stays a
+        duplicate, and so does a comment no newer than the last one this
+        pull request's queue acted on."""
         with self._cv:
             key = (event.repo, event.pr_number, event.head_sha)
+            head_key = (event.repo, event.pr_number)
+            if request_id and request_id <= self._reruns.get(head_key, 0):
+                return Enqueue.DUPLICATE
+            if request_id and self._reviewed(key):
+                return self._enqueue_again(event, at, request_id, superseded)
             if key in self._seen:
                 return Enqueue.DUPLICATE
             if (
@@ -232,13 +253,80 @@ class Board:
             if active >= self._max_remembered and not replaces:
                 return Enqueue.FULL
             inherited = delta_from or self._queued_delta_from(event)
-            settled = self._install(
-                event, at, failed_job, inherited, requested_reviewer
-            )
+            asked = self._reruns.get(head_key)
+            if request_id:
+                self._reruns[head_key] = request_id
+            try:
+                settled = self._install(
+                    event, at, failed_job, inherited, requested_reviewer
+                )
+            except Exception:
+                self._restore_rerun(head_key, asked)
+                raise
             if superseded is not None:
                 superseded.extend(settled)
             self._cv.notify()
             return Enqueue.QUEUED
+
+    def _reviewed(self, key: tuple[str, int, str]) -> bool:
+        """Whether this head is the pull request's current head and its
+        review finished -- remembered as seen, or held by a done job --
+        with no job of it still active, failed or superseded. Only such
+        a head can be reviewed again on request (#1112): a failed head
+        already retries through the ordinary path, a superseded one is
+        stale, and an older head is not the pull request's review."""
+        current = self._heads.get((key[0], key[1]))
+        if current is None or current[0] != key[2]:
+            return False
+        mine = [job for job in self._jobs if job.key() == key]
+        if any(job.state is not JobState.DONE or job.superseded for job in mine):
+            return False
+        return bool(mine) or key in self._seen
+
+    def _enqueue_again(
+        self,
+        event: PrEvent,
+        at: datetime | None,
+        request_id: int,
+        superseded: list[Job] | None,
+    ) -> Enqueue:
+        """Queue a reviewed head again (#1112). The done job, when the
+        queue still holds it, leaves for the key's place in the seen
+        set, so the head has one job; the new job's event carries the
+        comment's id as ``rerun``, which gives its post, its status
+        entry and its check run their own identity. It reviews the whole
+        pull request, not a delta: ``delta_from`` stays empty. A failed
+        save puts the done job and the last honoured comment back."""
+        active = sum(1 for job in self._jobs if job.state in _ACTIVE)
+        if active >= self._max_remembered:
+            return Enqueue.FULL
+        key = (event.repo, event.pr_number, event.head_sha)
+        head_key = (event.repo, event.pr_number)
+        done = [(i, job) for i, job in enumerate(self._jobs) if job.key() == key]
+        for _index, job in done:
+            self._jobs.remove(job)
+        self._remember(key)
+        asked = self._reruns.get(head_key)
+        self._reruns[head_key] = request_id
+        try:
+            settled = self._install(
+                replace(event, delta_from="", rerun=request_id), at, None
+            )
+        except Exception:
+            for index, job in done:
+                self._jobs.insert(index, job)
+            self._restore_rerun(head_key, asked)
+            raise
+        if superseded is not None:
+            superseded.extend(settled)
+        self._cv.notify()
+        return Enqueue.QUEUED
+
+    def _restore_rerun(self, head_key: tuple[str, int], asked: int | None) -> None:
+        if asked is None:
+            self._reruns.pop(head_key, None)
+        else:
+            self._reruns[head_key] = asked
 
     def _queued_delta_from(self, event: PrEvent) -> str:
         """The ``delta_from`` of the first active queued or pending job of
@@ -470,9 +558,12 @@ class Board:
         with the send's own final read (`begin_cleanup`): before that
         read, the attach lands and the in-flight send removes the pin;
         after it, the decision is closed and the attach is refused into
-        the remover, whose ledger gate -- the head was just posted --
-        removes the pin the refused request left. Either way the pin
-        does not outlive the review that served it. A re-request of the
+        the remover. After a served review the remover's ledger gate
+        -- the head was just posted -- removes the pin the refused
+        request left, so the pin does not outlive the review that
+        served it. After a refused send (#1087) the ledger does not
+        carry the head, and the remover records the pin as kept. A
+        re-request of the
         identity the job already carries attaches cleanly: it is the
         same request delivered twice."""
         with self._cv:
@@ -501,12 +592,16 @@ class Board:
             return "none", ""
 
     def begin_cleanup(self, job: Job) -> str:
-        """The send's final read of the pending-review identity it will
-        remove (#1052), taken under the queue lock together with the
-        decision that the read is final: an attach landing before this
-        call is honored by the send, an attach landing after it is
-        refused into the remover, whose ledger gate -- the head was just
-        posted -- removes the pin the refused request left. The mark is
+        """The send's final read of the pending-review identity (#1052),
+        taken under the queue lock together with the decision that the
+        read is final: an attach landing before this call is honored by
+        the send, an attach landing after it is refused into the
+        remover. A served review's send removes the identity it read,
+        and the remover's ledger gate -- the head was just posted --
+        removes the pin a refused request left. A refused send (#1087)
+        takes the same read and removes nothing: it records the pin as
+        kept, and so does the remover, whose ledger does not carry the
+        head. The mark is
         in-memory only: a restart forgets it, and the already-posted
         retry re-decides, which is what heals a crash between the read
         and the removal."""
@@ -958,6 +1053,10 @@ class Board:
                     _head_record(key, sha, at)
                     for key, (sha, at) in self._pending.items()
                 ],
+                [
+                    {"repo": repo, "pr": pr, "comment": comment}
+                    for (repo, pr), comment in self._reruns.items()
+                ],
             )
         except Exception:
             self._saves_ok = False
@@ -1010,13 +1109,21 @@ def _store(
     seen: list[str],
     heads: list[dict[str, object]],
     pending: list[dict[str, object]],
+    reruns: list[dict[str, object]],
 ) -> None:
     make_private_dirs(path.parent)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(
-            {"jobs": jobs, "seen": seen, "heads": heads, "pending": pending}, handle
+            {
+                "jobs": jobs,
+                "seen": seen,
+                "heads": heads,
+                "pending": pending,
+                "reruns": reruns,
+            },
+            handle,
         )
         handle.flush()
         os.fsync(handle.fileno())
@@ -1035,6 +1142,7 @@ def _load(
     list[tuple[str, int, str]],
     dict[tuple[str, int], tuple[str, datetime | None]],
     dict[tuple[str, int], tuple[str, datetime | None]],
+    dict[tuple[str, int], int],
 ]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1056,7 +1164,33 @@ def _load(
     heads = _heads(raw.get("heads") if isinstance(raw, dict) else None, loaded, path)
     pending_raw = raw.get("pending") if isinstance(raw, dict) else None
     pending = {} if pending_raw is None else _heads(pending_raw, loaded, path)
-    return loaded, seen, heads, pending
+    reruns = _reruns(raw.get("reruns") if isinstance(raw, dict) else None, path)
+    return loaded, seen, heads, pending, reruns
+
+
+def _reruns(raw: object, path: Path) -> dict[tuple[str, int], int]:
+    """The last honoured `/atlas review` comment per pull request (#1112).
+    A queue file written before this record existed has none."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, list):
+        raise QueueError(f"review queue {path} holds a reruns list that is not a list")
+    reruns: dict[tuple[str, int], int] = {}
+    for item in raw:
+        repo = item.get("repo") if isinstance(item, dict) else None
+        pr = item.get("pr") if isinstance(item, dict) else None
+        comment = item.get("comment") if isinstance(item, dict) else None
+        if (
+            not isinstance(repo, str)
+            or isinstance(pr, bool)
+            or not isinstance(pr, int)
+            or isinstance(comment, bool)
+            or not isinstance(comment, int)
+            or comment < 1
+        ):
+            raise QueueError(f"review queue {path} holds a rerun that cannot be read")
+        reruns[(repo, pr)] = comment
+    return reruns
 
 
 def _job(item: object, path: Path) -> Job:
@@ -1078,7 +1212,13 @@ def _job(item: object, path: Path) -> Job:
         raise QueueError(f"review queue {path} holds a job that cannot be loaded")
     try:
         state = JobState(state_raw)
-        event = PrEvent(repo, pr, sha, delta_from=item.get("delta_from", "") or "")
+        event = PrEvent(
+            repo,
+            pr,
+            sha,
+            delta_from=item.get("delta_from", "") or "",
+            rerun=item.get("rerun", 0),
+        )
     except (InvalidEventError, ValueError) as exc:
         raise QueueError(
             f"review queue {path} holds a job that cannot be loaded"

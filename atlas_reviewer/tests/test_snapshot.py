@@ -24,7 +24,9 @@ from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import cli, snapshot
+from atlas_reviewer.conversation import guidelines_block
+from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_fixture import FixtureGitHub
 from atlas_reviewer.history_source import fixture_history
 from atlas_reviewer.snapshot import (
@@ -32,8 +34,11 @@ from atlas_reviewer.snapshot import (
     GhApiReader,
     SnapshotFetchError,
     SnapshotSpec,
+    SnapshotTimeoutError,
+    _default_branch_file,
     _logs,
     _reconstructed_body,
+    fetch_snapshot,
     git_bundle,
     git_cutoff,
     resolve_commits,
@@ -374,10 +379,13 @@ def test_write_snapshot_writes_the_documented_fixture_shape(tmp_path):
     """The files the loader reads, each in the loader's own shape: the
     event, the anchor-headed pull, the diff, the filtered listings, the
     CI records, the setup files, the trees, the bundle, and the
-    manifest."""
+    manifest. The spec's body override leads with a provenance comment,
+    so the written `pull.json` also pins that `write_snapshot` strips
+    it: writing `spec.body` as given would put the comment, and the
+    finding id it names, in the file."""
     spec = SnapshotSpec(
         "o/r", 7, "a" * 40, "b" * 40, "branch", "2026-01-01T00:00:00Z",
-        body="anchor body",
+        body="<!-- provenance: names 661-m1 -->\nanchor body",
     )  # fmt: skip
     report = _write(tmp_path / "fx", spec)
     names = report.files
@@ -395,6 +403,7 @@ def test_write_snapshot_writes_the_documented_fixture_shape(tmp_path):
     assert pull["head"]["sha"] == spec.head_sha
     assert pull["head"]["ref"] == "branch"
     assert pull["body"] == "anchor body"
+    assert "661-m1" not in (tmp_path / "fx" / "pull.json").read_text()
     assert pull["changed_files"] == 1
     assert json.loads((tmp_path / "fx" / "event.json").read_text()) == {
         "repo": "o/r",
@@ -521,9 +530,11 @@ def test_the_640_fixture_serves_the_anchor_through_the_loader():
     assert reviews.items
     compare = gh.get_compare(repo, "main", HEAD_640)
     assert compare["merge_base_commit"]["sha"] == BASE_640
-    assert gh.get_tarball(repo, HEAD_640) == (PR640 / "source.tar.gz").read_bytes()
     assert (
-        gh.get_tarball(repo, BASE_640)
+        gh.get_tarball(repo, HEAD_640, 2**30) == (PR640 / "source.tar.gz").read_bytes()
+    )
+    assert (
+        gh.get_tarball(repo, BASE_640, 2**30)
         == (PR640 / f"source-{BASE_640[:7]}.tar.gz").read_bytes()
     )
 
@@ -640,6 +651,317 @@ def test_the_snapshot_build_command_writes_the_fixture_offline(tmp_path, monkeyp
     assert f"{head} refs/heads/atlas-history" in bundle_heads
     assert (out / "source.tar.gz").read_bytes() == b"head tarball bytes"
     assert (out / f"source-{base[:7]}.tar.gz").read_bytes() == b"base tarball bytes"
+
+
+def _snapshot_build_argv(
+    spec_repo: str, head: str, base: str, out: Path, seed: Path
+) -> list[str]:
+    """The `snapshot-build` argv the guidance tests share: one command,
+    one repo, one anchor."""
+    return [
+        "snapshot-build",
+        "--repo",
+        spec_repo,
+        "--pr",
+        "9",
+        "--head-sha",
+        head,
+        "--base-sha",
+        base,
+        "--branch",
+        "branch",
+        "--cutoff",
+        "2026-01-01T00:00:00Z",
+        "--out",
+        str(out),
+        "--repo-root",
+        str(seed),
+    ]
+
+
+class _MissingGuidanceReader(_FakeRouteReader):
+    """The shipped reader's 404 shape: a guidance file's read fails with
+    the HTTP status the shipped reader attaches, so the fixture's build
+    sees the file being absent, not a broken read."""
+
+    def raw(self, path: str, *, accept: str | None = None) -> bytes:
+        # GitHub answers a missing file with its own 404 before the fake
+        # router's prefix matching could serve anything else.
+        if "REVIEW.md" in path or "AGENTS.md" in path:
+            raise SnapshotFetchError(f"gh api {path}: Not Found (HTTP 404)", 404)
+        return super().raw(path, accept=accept)
+
+
+def _guidance_routes(spec_repo: str, base: str, head: str) -> dict[str, object]:
+    return {
+        f"repos/{spec_repo}/pulls/9": {
+            "number": 9,
+            "title": "t",
+            "body": "github body",
+            "user": {"login": "u"},
+            "head": {"sha": "f" * 40, "ref": "branch"},
+            "base": {"ref": "main"},
+            "changed_files": 99,
+            "draft": False,
+        },
+        f"repos/{spec_repo}/pulls/9/commits": [],
+        f"repos/{spec_repo}/pulls/9/reviews": [],
+        f"repos/{spec_repo}/pulls/9/comments": [],
+        f"repos/{spec_repo}/issues/9/comments": [],
+        f"repos/{spec_repo}": {"default_branch": "main"},
+        f"repos/{spec_repo}/commits/": {"check_runs": []},
+        f"repos/{spec_repo}/actions/runs": {"workflow_runs": []},
+        f"repos/{spec_repo}/tarball/{head}": b"head tarball bytes",
+        f"repos/{spec_repo}/tarball/{base}": b"base tarball bytes",
+    }
+
+
+def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
+    tmp_path, monkeypatch
+):
+    """A repo with no REVIEW.md or AGENTS.md is a legitimate state for a
+    snapshot (a third-party benchmark repo): a 404 for each file reads
+    as absent, the fixture builds without them, and the manifest records
+    which were absent -- while the replayed review reads its absence
+    through the fixture's own 404 and takes the ordinary unconfigured
+    repo: default settings, no review_setup_files. Fails on the reverted
+    builder, which aborted the whole build on the 404s."""
+    base, _first, head = _seed_repo(tmp_path / "seed")
+    spec_repo = "o/r"
+    monkeypatch.setattr(
+        cli,
+        "GhApiReader",
+        lambda: _MissingGuidanceReader(_guidance_routes(spec_repo, base, head)),
+    )
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _snapshot_build_argv(spec_repo, head, base, out, tmp_path / "seed"),
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_OK, out_err.getvalue()
+    assert not (out / "REVIEW.md").exists()
+    assert not (out / "agents-md.txt").exists()
+    manifest = json.loads((out / "snapshot.json").read_text())
+    assert manifest["absent"] == ["REVIEW.md", "AGENTS.md"]
+    # The replayed review reads its absence through the fixture's own
+    # 404 and takes the ordinary unconfigured repo: default settings, no
+    # review_setup_files, no proposals, no guidelines block.
+    replay = FixtureGitHub(out)
+    proposals, notes = cli._run_proposals(replay, PrEvent(spec_repo, 9, head))
+    assert (proposals, notes) == ((), ())
+    spec, spec_notes = cli._setup_commands(replay, PrEvent(spec_repo, 9, head))
+    assert spec is None and spec_notes == ()
+    block, block_notes = guidelines_block(
+        spec_repo, replay, scrub=lambda s: s, room=None
+    )
+    assert block is None and block_notes == ()
+
+
+def test_snapshot_build_still_aborts_when_the_guidance_read_fails_otherwise(
+    tmp_path, monkeypatch
+):
+    """Only a 404 reads as absent. A non-404 failure (auth, 5xx) still
+    aborts the build with its named error, and so does a guidance read
+    that fails without any status at all -- the guard that keeps the
+    absent handling from swallowing a broken read."""
+    base, _first, head = _seed_repo(tmp_path / "seed")
+    spec_repo = "o/r"
+    routes = _guidance_routes(spec_repo, base, head)
+    routes[f"repos/{spec_repo}/contents/REVIEW.md?ref=main"] = b"setup"
+
+    class _Denied(_FakeRouteReader):
+        def raw(self, path: str, *, accept: str | None = None) -> bytes:
+            if "AGENTS.md" in path:
+                raise SnapshotFetchError(f"gh api {path}: Forbidden (HTTP 403)", 403)
+            return super().raw(path, accept=accept)
+
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _Denied(routes))
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _snapshot_build_argv(spec_repo, head, base, out, tmp_path / "seed"),
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
+    assert "the snapshot build failed" in out_err.getvalue()
+    assert not (out / "REVIEW.md").exists()
+
+    # A guidance read that fails with no status at all -- a fake or a
+    # transport that cannot name an HTTP status -- stays the abort it
+    # is, never read as the file being absent.
+    class _Unnamed(_FakeRouteReader):
+        def raw(self, path: str, *, accept: str | None = None) -> bytes:
+            if "AGENTS.md" in path:
+                raise SnapshotFetchError(f"gh api {path}: not served")
+            return super().raw(path, accept=accept)
+
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _Unnamed(routes))
+    out2 = tmp_path / "fixture-2"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _snapshot_build_argv(spec_repo, head, base, out2, tmp_path / "seed"),
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
+    assert not (out2 / "REVIEW.md").exists()
+
+
+def test_snapshot_build_refuses_cleanly_when_the_head_commit_cannot_be_fetched(
+    tmp_path, monkeypatch
+):
+    """A head commit absent from the checkout whose `git fetch origin
+    <sha>` fails (the seed repo has no origin, so git exits non-zero as
+    it does for a fork commit the origin no longer serves) is a boundary
+    refusal naming the commit, not an uncaught CalledProcessError. Fails
+    if the fetch step is moved back outside the snapshot build's error
+    conversion, or if `git_ensure_commit` lets the CalledProcessError
+    escape (the traceback this test would then see instead of an exit
+    code)."""
+    base, _first, _head = _seed_repo(tmp_path / "seed")
+    missing = "0" * 40
+    monkeypatch.setattr(cli, "GhApiReader", lambda: _FakeRouteReader({}))
+    out = tmp_path / "fixture"
+    out_io, out_err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        _snapshot_build_argv("o/r", missing, base, out, tmp_path / "seed"),
+        env={},
+        out=out_io,
+        err=out_err,
+    )
+    assert code == cli.EXIT_BOUNDARY, out_err.getvalue()
+    assert "the snapshot build failed" in out_err.getvalue()
+    assert f"commit {missing} is not in the checkout" in out_err.getvalue()
+    assert not out.exists()
+
+
+def test_the_reader_parses_the_trailing_status_not_the_first_mention():
+    """gh's stderr carries the code in its trailing ``(HTTP <code>)``; a
+    failure whose text merely mentions another status earlier -- a docs
+    link, a related issue -- keeps the trailing one. Fails on the
+    first-match reading, which would take the mentioned 404 and read the
+    file as absent."""
+    import subprocess
+
+    from atlas_reviewer.snapshot import _raise_fetch_error
+
+    reader = GhApiReader()
+    reader._run = lambda argv: subprocess.CompletedProcess(
+        argv, 1, b"", b"gh api p: the status page mentions HTTP 404 (HTTP 502)"
+    )
+    with pytest.raises(SnapshotFetchError) as raised:
+        reader.raw("repos/o/r/contents/REVIEW.md?ref=main")
+    assert raised.value.status == 502
+
+    with pytest.raises(SnapshotFetchError) as raised:
+        _raise_fetch_error("p", b"gh api p: mentions HTTP 404 (HTTP 502)")
+    assert raised.value.status == 502
+
+    with pytest.raises(SnapshotFetchError) as raised:
+        _raise_fetch_error("p", b"gh api p: Forbidden (HTTP 403)")
+    assert raised.value.status == 403
+
+    with pytest.raises(SnapshotFetchError) as raised:
+        _raise_fetch_error("p", b"gh api p: no status named here")
+    assert raised.value.status is None
+
+
+def test_the_gh_reader_bounds_its_subprocess_and_names_a_timeout(monkeypatch):
+    """The shipped reader's `gh api` call carries `GH_API_TIMEOUT_S`, and
+    a call that runs past it is the named `SnapshotTimeoutError` with no
+    status -- so no caller reads the hang as a 404. Fails on revert:
+    without the `timeout=` the recorded bound is missing, and without
+    the conversion the raw `TimeoutExpired` escapes."""
+    seen: list[dict[str, object]] = []
+
+    def hung(argv, **kwargs):
+        seen.append(kwargs)
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0))
+
+    monkeypatch.setattr(snapshot.subprocess, "run", hung)
+    with pytest.raises(SnapshotTimeoutError, match="gh api repos/o/r") as raised:
+        GhApiReader().get("repos/o/r")
+    assert raised.value.status is None
+    assert [kwargs.get("timeout") for kwargs in seen] == [snapshot.GH_API_TIMEOUT_S]
+
+
+class _TimingOut(_FakeRouteReader):
+    """A reader whose reads of the paths containing `needle` hang."""
+
+    def __init__(self, routes: dict[str, object], needle: str):
+        super().__init__(routes)
+        self.needle = needle
+
+    def raw(self, path: str, *, accept: str | None = None) -> bytes:
+        if self.needle in path:
+            raise SnapshotTimeoutError(f"gh api {path}: no answer")
+        return super().raw(path, accept=accept)
+
+
+def test_a_timed_out_job_log_read_fails_the_build_instead_of_thinning_it():
+    """A job log that fails to read is tolerated (an expired log is
+    simply absent), but one that timed out is not: the hang says nothing
+    about the log, so it is raised. Fails on revert, where the log loop
+    swallowed the timeout like any other failed read and returned the
+    fixture without that log."""
+    head = "h" * 40
+    spec = SnapshotSpec("o/r", 1, head, "b" * 40, "br", "c")
+    jobs = {5: [{"id": 1, "head_sha": head, "conclusion": "failure"}]}
+    with pytest.raises(SnapshotTimeoutError):
+        _logs(spec, _TimingOut({}, "/logs"), jobs, head, 2, 1_000)
+    # The tolerated case next to it: a plain failed read is an absent log.
+    assert _logs(spec, _FakeRouteReader({}), jobs, head, 2, 1_000) == {}
+
+
+def test_a_timed_out_setup_file_read_fails_the_build_instead_of_thinning_it():
+    """A declared setup file the default branch cannot serve is left out
+    of the fixture, but a read of one that timed out is raised. Fails on
+    revert, where the setup-file loop swallowed the timeout and the
+    fixture was built without the file."""
+    head, base = "h" * 40, "b" * 40
+    spec = SnapshotSpec("o/r", 9, head, base, "br", "c")
+    routes = _guidance_routes("o/r", base, head)
+    routes["repos/o/r/contents/REVIEW.md?ref=main"] = (
+        b"review_setup_files: requirements-dev.txt\n"
+    )
+    routes["repos/o/r/contents/AGENTS.md?ref=main"] = b"guidance"
+    with pytest.raises(SnapshotTimeoutError):
+        fetch_snapshot(spec, _TimingOut(routes, "requirements-dev.txt"))
+
+    # The tolerated case next to it: the default branch has no such
+    # file, and the fixture simply lacks it.
+    class _Unserved(_FakeRouteReader):
+        def raw(self, path: str, *, accept: str | None = None) -> bytes:
+            if "requirements-dev.txt" in path:
+                raise SnapshotFetchError(f"gh api {path}: Not Found (HTTP 404)", 404)
+            return super().raw(path, accept=accept)
+
+    assert fetch_snapshot(spec, _Unserved(routes)).setup_files == {}
+
+
+def test_a_directory_named_like_a_guidance_file_is_refused():
+    """The contents API answers a directory with a JSON array, the raw
+    accept ignored: a `REVIEW.md` or `AGENTS.md` body that parses as a
+    JSON list is refused with the name and the branch, and a markdown
+    file that merely opens with a `[` (a badge link) is returned as is.
+    Fails on revert, where the listing's bytes were returned as the
+    file's and written into the fixture."""
+    listing = json.dumps([{"name": "notes.md", "type": "file"}]).encode()
+    badge = b"[![build](https://example.invalid/b.svg)](https://example.invalid)\n"
+    path = "repos/o/r/contents/AGENTS.md?ref=main"
+    reader = _FakeRouteReader({path: listing})
+    with pytest.raises(
+        SnapshotFetchError, match="AGENTS.md on main is a directory, not a file"
+    ):
+        _default_branch_file(reader, "o/r", "main", "AGENTS.md")
+    reader = _FakeRouteReader({path: badge})
+    assert _default_branch_file(reader, "o/r", "main", "AGENTS.md") == badge
 
 
 # --- the stage-0 runs: the real driver over the committed anchors ---

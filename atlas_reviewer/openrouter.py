@@ -86,19 +86,25 @@
   back, and the tool loop replays them unmodified and in order on that
   turn's assistant message in the next request (the same document's
   "Preserving Reasoning"); the blocks stay in memory only and reach no
-  file, draft, trace or log, and a response without them produces the
-  message the service always sent. `cache_control` is sent on every
+  file, draft, trace or log, and a response without a non-empty array
+  of reasoning-detail objects (none, an empty one, a non-array, or one
+  carrying a non-object entry) produces the message the service always
+  sent. `cache_control` is sent on every
   Anthropic-family route (`anthropic/...`) even when no row lists it:
   OpenRouter does not advertise the parameter, and a ZDR Bedrock
   endpoint still honors it (D57, amending D51). Other models keep the
   intersection. `max_tokens` is always sent, at the configured output
   cap. `require_parameters` stays true.
 - `preflight()` must pass before any inference: it reads the key's own
-  status (`GET /api/v1/key`) and refuses unless the key has a hard credit
-  limit of at most the configured ceiling (default `KEY_LIMIT_MAX_USD`),
-  with credit left. A key whose `include_byok_in_limit` is false or
-  absent is accepted. Raise the ceiling with `--key-ceiling-usd` or
-  `ATLAS_KEY_CEILING_USD` when the key's own limit is higher.
+  status (`GET /api/v1/key`) and refuses unless the key has credit
+  left -- and, when a key ceiling is configured (`--key-ceiling-usd`
+  or `ATLAS_KEY_CEILING_USD`), a hard credit limit of at most it. With
+  no ceiling configured the key's own limit is not checked: a
+  high-limit or unlimited key is accepted, and the per-review budgets
+  (calls and dollars) remain the spend control. A key whose
+  `include_byok_in_limit` is false or
+  absent is accepted. A key ceiling is set only by `--key-ceiling-usd`
+  or `ATLAS_KEY_CEILING_USD`: unset, there is none.
 - The public catalog entry is fetched once per provider for the review
   and reused, without the key. Every limit is checked in code before a
   request is sent;
@@ -223,7 +229,6 @@ PINNED_PROVIDERS = (
 ANTHROPIC_PINNED_PROVIDERS = ("google-vertex/global",)
 _MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._+-]*/[a-z0-9][a-z0-9._+-]*$")
 _PROVIDER_SLUG = re.compile(r"^[a-z0-9][a-z0-9._+-]*(?:/[a-z0-9][a-z0-9._+-]*)*$")
-KEY_LIMIT_MAX_USD = Decimal("5.00")
 RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
 # The statuses that refuse the key itself (D92, as its fix round 3
 # settles the mapping): credit exhausted and the authentication refusal.
@@ -900,7 +905,7 @@ class OpenRouterProvider:
         providers: Sequence[str] | None = None,
         model_id: str = MODEL_ID,
         allow_safety_retention: bool = False,
-        key_ceiling: Decimal = KEY_LIMIT_MAX_USD,
+        key_ceiling: Decimal | None = None,
     ) -> None:
         self._transport = transport
         self._key = api_key
@@ -933,6 +938,23 @@ class OpenRouterProvider:
         self.name = f"openrouter:{route.model_id}"
         self._loaded = None
 
+    def install_limits(self, limits: CallLimits) -> None:
+        """Replace this provider's budget with one carrying `limits`,
+        before the provider's first completion.
+
+        The bench probe sizes the judge's and the verify step's own
+        budgets from the calls their inputs need -- which the review's
+        output determines for the judge -- and installs them here after
+        the front preflight, which reads the key and the catalog and
+        reserves nothing. A budget that has already recorded a call or a
+        refusal is not replaced: re-capping a step mid-run is a
+        programming error, refused fail closed."""
+        if self.budget.calls or self.budget.refusals:
+            raise BoundaryError(
+                "the budget already carries calls or refusals; it is not replaced"
+            )
+        self.budget = ReviewBudget(limits)
+
     @property
     def model_id(self) -> str:
         return self._route.model_id
@@ -942,14 +964,26 @@ class OpenRouterProvider:
         return self._route.providers
 
     def preflight(self) -> KeyStatus:
-        status = parse_key_status(self._get_json("/key", authed=True))
-        if status.limit > self.key_ceiling:
-            raise PricingUnknownError(
-                f"the OpenRouter key's credit limit ${status.limit} is over the "
-                f"${self.key_ceiling} pilot ceiling configured by "
-                "--key-ceiling-usd or ATLAS_KEY_CEILING_USD"
-            )
-        if status.limit_remaining <= 0:
+        status = parse_key_status(
+            self._get_json("/key", authed=True), allow_unlimited=True
+        )
+        if self.key_ceiling is not None:
+            # The ceiling is opt-in (--key-ceiling-usd or the env): unset,
+            # the key's own limit is not checked and the per-review
+            # budgets remain the spend control.
+            if status.limit is None:
+                raise PricingUnknownError(
+                    "the OpenRouter key has no credit limit (unlimited), "
+                    f"over the ${self.key_ceiling} key ceiling configured "
+                    "by --key-ceiling-usd or ATLAS_KEY_CEILING_USD"
+                )
+            if status.limit > self.key_ceiling:
+                raise PricingUnknownError(
+                    f"the OpenRouter key's credit limit ${status.limit} is over the "
+                    f"${self.key_ceiling} key ceiling configured by "
+                    "--key-ceiling-usd or ATLAS_KEY_CEILING_USD"
+                )
+        if status.limit_remaining is not None and status.limit_remaining <= 0:
             raise PricingUnknownError("the OpenRouter key has no credit remaining")
         self._key_status = status
         return status
@@ -1095,10 +1129,26 @@ class OpenRouterProvider:
         raise exc
 
     def _attempts(self, body: bytes, terms: ModelTerms, worst: Decimal) -> str:
-        remaining = self._key_status.limit_remaining if self._key_status else Decimal(0)
+        if self._key_status is None:
+            remaining: Decimal | None = Decimal(0)
+        else:
+            # None is an unlimited key: no key-side cap, the budget's own
+            # ceiling governs.
+            remaining = self._key_status.limit_remaining
         last: BoundaryError | None = None
         retry_after: str | None = None
-        for attempt in range(self.budget.limits.max_calls):
+        # A step budget bounds each completion's attempts at one planned
+        # call plus its retry allowance, so one call's burst of retryable
+        # failures cannot spend a later planned call's slots; a review's
+        # limits keep the whole call cap as the bound, retries drawing
+        # from it as they always have.
+        per_call = self.budget.limits.attempts_per_call
+        attempts = (
+            self.budget.limits.max_calls
+            if per_call is None
+            else min(self.budget.limits.max_calls, per_call)
+        )
+        for attempt in range(attempts):
             if attempt:
                 self._sleep(_retry_wait(retry_after, attempt))
             try:

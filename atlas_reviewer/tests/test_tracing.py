@@ -6,13 +6,17 @@ from decimal import Decimal
 
 import pytest
 from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import StatusCode
 
+from atlas_reviewer.attestation import Cause
 from atlas_reviewer.bridge import BridgeResult, Status
 from atlas_reviewer.call_facts import (
     CallFacts,
+    note_cache_wait,
     note_call,
     note_nudge,
     note_page_mask,
+    reset_events,
     take_call,
 )
 from atlas_reviewer.fakes import ScriptedLensModel
@@ -25,10 +29,11 @@ from atlas_reviewer.lens_loop import (
     UserText,
 )
 from atlas_reviewer.limit_stop import LimitRefused
-from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.ports import BoundaryError, context_target
 from atlas_reviewer.pricing import ModelTerms
 from atlas_reviewer.prompt import RepoText
 from atlas_reviewer.redact import Redactor, redact
+from atlas_reviewer.telemetry import Event
 from atlas_reviewer.tool_model import _turn
 from atlas_reviewer.tracing import (
     export_plan,
@@ -143,6 +148,8 @@ def test_spans_nest_under_the_review_and_omit_bodies_and_secrets():
     assert model_attrs["atlas.latency_s"] > 0
     assert "input.value" not in model_attrs
     assert "output.value" not in model_attrs
+    assert "input.mime_type" not in model_attrs
+    assert "output.mime_type" not in model_attrs
     assert tool_attrs["tool.name"] == "read_file"
     assert tool_attrs["atlas.tool.result_bytes"] == 20
     assert tool_attrs["atlas.tool.status"] == "ok"
@@ -173,6 +180,8 @@ def test_bodies_are_exported_only_when_asked_and_still_scrubbed():
     assert SECRET not in attrs["input.value"]
     assert SECRET not in attrs["output.value"]
     assert "[REDACTED:" in attrs["input.value"]
+    assert attrs["input.mime_type"] == "text/plain"
+    assert attrs["output.mime_type"] == "text/plain"
 
 
 def test_the_exporter_timeout_is_the_export_setting_not_the_flush_wait(monkeypatch):
@@ -410,6 +419,168 @@ def test_the_flush_wait_is_bounded_not_the_sdk_ignored_timeout():
         trace.shutdown()
 
 
+class _Flusher:
+    """A span processor whose forced flush does what the test says."""
+
+    def __init__(self, act):
+        self._act = act
+
+    def force_flush(self, timeout_millis=None):
+        return self._act()
+
+
+def _flush_stderr(act, capsys) -> str:
+    trace, _exporter = memory_trace(scrub)
+    trace._processor = _Flusher(act)
+    try:
+        trace.flush()
+    finally:
+        trace._processor = None
+        trace.shutdown()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    return captured.err
+
+
+def test_a_flush_that_returns_false_writes_one_stderr_line(capsys):
+    """Issue #670: `flush` no longer drops a `False` from `force_flush`.
+
+    A `flush` that discarded the result, as it did before, would write
+    nothing here. One that warned on every falsy result, or on every
+    flush, would write a line for the `None` and `True` cases."""
+    assert _flush_stderr(lambda: False, capsys) == (
+        "atlas_reviewer: trace flush returned False\n"
+    )
+    assert _flush_stderr(lambda: True, capsys) == ""
+    assert _flush_stderr(lambda: None, capsys) == ""
+
+
+def test_a_flush_that_raises_names_the_type_and_not_the_message(capsys):
+    """The line carries the exception's type name only.
+
+    A line built from `str(exc)` or `repr(exc)` would print the header
+    value below. An uncaught raise on the flush thread would reach the
+    interpreter's thread hook, which prints the traceback, message
+    included, so the whole of stderr is compared."""
+
+    def act():
+        raise ConnectionError("Authorization: Bearer sk-live-0123456789abcdef")
+
+    assert _flush_stderr(act, capsys) == (
+        "atlas_reviewer: trace flush raised ConnectionError\n"
+    )
+
+
+def test_a_flush_still_running_when_the_wait_ends_writes_one_stderr_line(capsys):
+    """A flush that outlives the `_FLUSH_MS` join is reported, once.
+
+    A `flush` that only looked at the returned value would write nothing
+    here: the stuck call has returned nothing when the wait ends."""
+    import threading
+
+    released = threading.Event()
+    try:
+        err = _flush_stderr(lambda: released.wait(5), capsys)
+    finally:
+        released.set()
+    assert err == "atlas_reviewer: trace flush did not finish in 1 s\n"
+
+
+class _StuckBatch:
+    """A batch processor whose shutdown returns in time while its export
+    worker is still running, or does not return in time at all."""
+
+    def __init__(self, worker, wait):
+        self._worker_thread = worker
+        self._wait = wait
+
+    def shutdown(self, timeout_millis=None):
+        self._wait()
+
+
+class _BatchHolder:
+    def __init__(self, batch):
+        self._batch_processor = batch
+
+
+def _shutdown_stderr(batch, capsys) -> str:
+    trace, _exporter = memory_trace(scrub)
+    trace.shutdown()
+    capsys.readouterr()
+    trace._processor = _BatchHolder(batch)
+    trace.shutdown()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    return captured.err
+
+
+def test_a_shutdown_whose_export_is_stuck_writes_one_stderr_line(capsys):
+    """The ordinary exit path, `ReviewTrace.shutdown`, reports a last
+    export that did not finish (issue #670).
+
+    A `shutdown` that still used `_bounded` would write nothing in
+    either case. One that only timed the outer join would write nothing
+    in the first: the batch shutdown returns at once there, with its
+    worker still exporting."""
+    import threading
+
+    released = threading.Event()
+    worker = threading.Thread(target=lambda: released.wait(5), daemon=True)
+    worker.start()
+    try:
+        returned = _shutdown_stderr(_StuckBatch(worker, lambda: None), capsys)
+        hung = _shutdown_stderr(_StuckBatch(None, lambda: released.wait(5)), capsys)
+    finally:
+        released.set()
+        worker.join()
+    assert returned == "atlas_reviewer: trace flush did not finish in 1 s\n"
+    assert hung == "atlas_reviewer: trace flush did not finish in 1 s\n"
+
+
+def test_a_shutdown_that_finishes_writes_nothing(capsys):
+    """A `shutdown` that warned whenever it ran, or whenever the batch
+    processor had a worker thread at all, would write a line here."""
+    import threading
+
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join()
+    assert _shutdown_stderr(_StuckBatch(worker, lambda: None), capsys) == ""
+    trace, _exporter = memory_trace(scrub)
+    trace.shutdown()
+    assert capsys.readouterr().err == ""
+
+
+def test_a_failed_flush_does_not_raise_when_stderr_cannot_be_written(monkeypatch):
+    """The warning is dropped, not raised, on a missing, closed or broken
+    stderr.
+
+    A `_warn_flush` that did not catch the failed write would raise it
+    out of `flush`, starting with the `AttributeError` from the missing
+    stream."""
+    import io
+    import sys
+
+    class Broken:
+        def write(self, text):
+            raise BrokenPipeError("stderr is gone")
+
+        def flush(self):
+            raise BrokenPipeError("stderr is gone")
+
+    closed = io.StringIO()
+    closed.close()
+    for stream in (None, closed, Broken()):
+        monkeypatch.setattr(sys, "stderr", stream)
+        trace, _exporter = memory_trace(scrub)
+        trace._processor = _Flusher(lambda: False)
+        try:
+            trace.flush()
+        finally:
+            trace._processor = None
+            trace.shutdown()
+
+
 def test_a_completion_without_a_nudge_records_no_nudge_attribute():
     trace, exporter = memory_trace(scrub)
     try:
@@ -424,6 +595,33 @@ def test_a_completion_without_a_nudge_records_no_nudge_attribute():
     )
     assert "atlas.nudge" not in attrs
     assert "atlas.input_bound" not in attrs
+
+
+def test_reset_events_clears_call_facts_no_span_consumed():
+    """Issue #872: a call's facts that no span took must not finish the
+    next span. Facts are noted and left unconsumed, `reset_events` runs,
+    and the next traced completion -- a final reply from a model that
+    notes no facts of its own -- reports the `stop` a facts-less final
+    reply gets, with no token count. Without `_FACTS.set(None)` in
+    `reset_events` that span reads the stale facts: their `length`
+    finish reason, their model name and their prompt-token count."""
+    note_call(CallFacts("stale/model", 11, 4, None, "length", None))
+    reset_events()
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            trace.wrap_model(_Model(FinalReply("done", Decimal("0.01")))).turn(
+                TurnRequest("system", (), ())
+            )
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert attrs["llm.finish_reason"] == "stop"
+    assert attrs["llm.model_name"] == "scripted"
+    assert "llm.token_count.prompt" not in attrs
+    assert take_call() is None
 
 
 def test_a_length_stop_is_named_on_the_model_span():
@@ -512,6 +710,31 @@ def test_tool_calls_are_the_completion_body_when_bodies_are_on():
     assert attrs["llm.finish_reason"] == "tool_calls"
     assert "diff_file" in attrs["output.value"]
     assert "sys" in attrs["input.value"] and "u" in attrs["input.value"]
+    assert attrs["input.mime_type"] == "text/plain"
+    assert json.loads(attrs["output.value"])
+    assert attrs["output.mime_type"] == "application/json"
+
+
+def test_tool_calls_a_scrub_left_unparsable_are_labelled_plain_text():
+    """The completion body's label is read off the scrubbed text. A
+    redaction that cuts to the end of the string -- what an unterminated
+    key block in a tool argument gets -- leaves text that is not JSON,
+    and the span says ``text/plain``. Labelling a ToolCalls reply
+    ``application/json`` without the check fails here."""
+    trace, exporter = memory_trace(lambda text: text.split("CUT")[0], bodies=True)
+    reply = ToolCalls((ToolRequest("diff_file", {"path": "a CUT b"}),), Decimal("0.01"))
+    try:
+        with trace.lens(LENS):
+            trace.wrap_model(_Model(reply)).turn(
+                TurnRequest("sys", (UserText("u"),), ())
+            )
+    finally:
+        trace.shutdown()
+    attrs = _attrs(
+        next(s for s in exporter.get_finished_spans() if s.name == "completion")
+    )
+    assert "CUT" not in attrs["output.value"]
+    assert attrs["output.mime_type"] == "text/plain"
 
 
 def test_export_is_off_by_default_and_headers_stay_out_of_repr():
@@ -691,6 +914,23 @@ def test_limit_label_names_a_cap_and_an_output_limit():
         "output-token limit"
     )
     assert limit_label(["a finding's quote was not found at the head SHA"], "") == ""
+
+
+def test_limit_label_reads_its_limits_from_the_cause_values():
+    """Each of the five limit causes is its own label.
+
+    A ``_LIMITS`` that held a string no ``Cause`` member carries any
+    more (a renamed value) would return "" for that member.
+    """
+    for cause in (
+        Cause.TURN_CAP,
+        Cause.CALL_CAP,
+        Cause.BUDGET,
+        Cause.LENS_CLOCK,
+        Cause.REVIEW_CLOCK,
+    ):
+        assert limit_label([cause.value], "") == cause.value, cause
+    assert limit_label([Cause.TOOL_GAP.value], "") == ""
 
 
 def test_a_length_response_notes_tokens_before_the_stop():
@@ -874,6 +1114,67 @@ def test_the_picker_runs_inside_the_cli_review_span_and_the_hold_is_released(
     assert tracing._HOLDERS == 0
     reviews = [s for s in exporter.get_finished_spans() if s.name == "review"]
     assert len(reviews) == 1
+    # The picker's call is counted as a model call of the review, so the
+    # trace holds a completion span for it, under the review span.
+    picks = [
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "completion" and _attrs(s).get("atlas.call") == "lens picker"
+    ]
+    assert len(picks) == 1
+    assert picks[0].parent.span_id == reviews[0].context.span_id
+    attrs = _attrs(picks[0])
+    assert attrs["openinference.span.kind"] == "LLM"
+    assert attrs["llm.model_name"] == "picks"
+    assert "llm.cost.total" not in attrs
+
+
+def test_the_picker_span_carries_the_calls_cost_and_a_failure(monkeypatch):
+    """The span's cost is what the call added to the picker's committed
+    spend; a call that raises still closes its span, with the error on it
+    and whatever it had committed."""
+    from decimal import Decimal
+
+    from atlas_reviewer import cli
+    from atlas_reviewer.budget import CallRecord, ReviewBudget
+
+    trace, exporter = _memory_shared(monkeypatch)
+
+    class Billed:
+        name = "openrouter:some/model"
+
+        def __init__(self, fail=False):
+            self.budget = ReviewBudget()
+            self.fail = fail
+
+        def complete(self, prompt):
+            self.budget.calls.append(CallRecord(Decimal("0.5"), Decimal("0.002")))
+            if self.fail:
+                raise RuntimeError("the picker call failed")
+            return "reply"
+
+    class Harness:
+        def __init__(self, provider):
+            self.provider = provider
+
+        def pick(self, request):
+            return self.provider.complete(request)
+
+    try:
+        ok = Billed()
+        assert cli._traced_pick(Harness(ok), object(), ok, scrub) == "reply"
+        bad = Billed(fail=True)
+        with pytest.raises(RuntimeError):
+            cli._traced_pick(Harness(bad), object(), bad, scrub)
+    finally:
+        trace.shutdown()
+    spans = [s for s in exporter.get_finished_spans() if s.name == "completion"]
+    first, second = [_attrs(s) for s in spans]
+    assert first["atlas.call"] == second["atlas.call"] == "lens picker"
+    assert first["llm.model_name"] == "openrouter:some/model"
+    assert first["atlas.cost_usd"] == second["atlas.cost_usd"] == "0.002"
+    assert first["llm.cost.total"] == 0.002
+    assert "the picker call failed" in spans[1].status.description
 
 
 def test_a_continuation_is_a_lens_span_under_the_same_review_span(tmp_path):
@@ -1357,6 +1658,27 @@ def test_unreported_cache_counts_stay_absent_from_the_totals():
     assert "atlas.cache_write_tokens" not in attrs
 
 
+def test_the_warm_wait_rides_the_completion_span_that_followed_it():
+    """Speed item 4: the seconds a first call waited for the review's
+    cache write to land are on the completion span that call produced --
+    the measurement the decision record reads -- and only on it."""
+    trace, exporter = memory_trace(scrub)
+    try:
+        with trace.lens(LENS):
+            note_cache_wait(1.5)
+            trace.wrap_model(_Model(FinalReply("a", Decimal("0.01")))).turn(
+                TurnRequest("p", (), ())
+            )
+            trace.wrap_model(_Model(FinalReply("b", Decimal("0.01")))).turn(
+                TurnRequest("p", (), ())
+            )
+    finally:
+        trace.shutdown()
+    spans = [s for s in exporter.get_finished_spans() if s.name == "completion"]
+    assert _attrs(spans[0])["atlas.cache_warm_wait_s"] == 1.5
+    assert "atlas.cache_warm_wait_s" not in _attrs(spans[1])
+
+
 def test_the_serving_host_is_scrubbed_and_capped():
     secret = fake_token("zq", 24)
     host = secret + ("x" * 200)
@@ -1792,6 +2114,49 @@ def test_shutdown_shared_leaves_a_held_provider_and_drops_a_stopped_one(monkeypa
         tracing._RETIRED[:] = saved[3]
 
 
+def test_shutdown_shared_flushes_a_retired_provider_a_review_still_holds():
+    """With a holder, the retired provider is flushed and stays retired.
+
+    A ``shutdown_shared`` that flushed only ``_SHARED`` would leave
+    ``old`` unflushed. One that shut the retired provider down, or
+    cleared ``_RETIRED``, would stop export under the review that holds
+    it, or leave ``release_shared`` nothing to shut down.
+    """
+    from atlas_reviewer import tracing
+
+    saved = (
+        tracing._SHARED,
+        tracing._SHARED_ENDPOINT,
+        tracing._HOLDERS,
+        list(tracing._RETIRED),
+    )
+    calls: list[str] = []
+
+    def stub(name: str) -> tracing.ReviewTrace:
+        trace, _exporter = memory_trace(scrub)
+        trace.flush = lambda: calls.append(f"{name} flush")  # type: ignore[method-assign]
+        trace.shutdown = lambda: calls.append(f"{name} shutdown")  # type: ignore[method-assign]
+        return trace
+
+    old, new = stub("old"), stub("new")
+    tracing._SHARED = new
+    tracing._SHARED_ENDPOINT = "https://phoenix.internal"
+    tracing._HOLDERS = 0
+    tracing._RETIRED[:] = [old]
+    try:
+        tracing.acquire_shared()
+        tracing.shutdown_shared()
+        assert sorted(calls) == ["new flush", "old flush"]
+        assert tracing._SHARED is new
+        assert tracing._RETIRED == [old]
+        tracing.release_shared()
+        assert calls[2:] == ["old shutdown"]
+        assert tracing._RETIRED == []
+    finally:
+        tracing._SHARED, tracing._SHARED_ENDPOINT, tracing._HOLDERS = saved[:3]
+        tracing._RETIRED[:] = saved[3]
+
+
 def test_a_later_caller_gets_its_own_bodies_setting(monkeypatch):
     from atlas_reviewer import tracing
 
@@ -1885,7 +2250,17 @@ def test_a_dead_collector_does_not_hold_process_exit():
             capture_output=True,
         )
     finally:
+        # The join comes before any close: the accept loop times out every
+        # 0.2s, so it observes `stop` within that bound -- closing the
+        # listening socket while the thread sat inside `accept()` would
+        # instead raise `OSError: [Errno 9] Bad file descriptor` in the
+        # thread and surface as a PytestUnhandledThreadExceptionWarning,
+        # which the pytest config turns into an error. If the thread ever
+        # fails to stop within the bound, the closes below still run and
+        # the error filter -- not this test's assertions -- is what turns
+        # the hang into a visible failure.
         stop.set()
+        thread.join(timeout=10)
         sock.close()
         for conn in held:
             conn.close()
@@ -1943,3 +2318,363 @@ def test_two_callers_share_one_provider_and_a_hold_blocks_shutdown(monkeypatch):
     finally:
         tracing._SHARED, tracing._SHARED_ENDPOINT, tracing._HOLDERS = saved[:3]
         tracing._RETIRED[:] = saved[3]
+
+
+# ------------------------------------------------- Sprite setup spans
+
+
+def _setup_event(
+    phase: str,
+    step: str,
+    *,
+    duration: float = 1.0,
+    fields: dict[str, object] | None = None,
+    status: str = "ok",
+    error: str = "",
+):
+    return Event(1, phase, step, status, 0.0, duration, fields or {}, error)
+
+
+def _setup_sink(trace):
+    from atlas_reviewer.tracing import TelemetrySpanSink
+
+    return TelemetrySpanSink(trace.tracer, scrub)
+
+
+def test_setup_events_become_spans_with_their_timings_and_fields():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("create", "create sprite", fields={"attempt": 1}))
+    sink.emit(_setup_event("egress", "set deny-all", fields={"rules": 1}))
+    sink.emit(_setup_event("exec", "toolchain extract", fields={"stage": "toolchain"}))
+    sink.emit(_setup_event("unpack", "tar -xzf", duration=2.0))
+    trace.shutdown()
+    by_name = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(by_name) == {
+        "create sprite",
+        "set deny-all",
+        "toolchain extract",
+        "tar -xzf",
+    }
+    create = by_name["create sprite"]
+    attrs = _attrs(create)
+    assert attrs["openinference.span.kind"] == "CHAIN"
+    assert attrs["atlas.phase"] == "create"
+    assert attrs["atlas.attempt"] == 1
+    assert by_name["tar -xzf"].end_time - by_name["tar -xzf"].start_time == 2 * 10**9
+
+
+def test_setup_exec_stages_bridge_staging_and_probe_become_spans():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event("exec", "collection probe", fields={"stage": "bridge staging"})
+    )
+    sink.emit(_setup_event("exec", "stdin round-trip", fields={"stage": "probe"}))
+    trace.shutdown()
+    names = {span.name for span in exporter.get_finished_spans()}
+    assert names == {"collection probe", "stdin round-trip"}
+
+
+def test_events_beyond_setup_mirror_too():
+    """The pre-model phases a lens span otherwise hides are not only the
+    runner's setup: the body's execs and tools and the teardown mirror
+    too, so nothing on the critical path is unnamed."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("model", "diff part 1 of 1"))
+    sink.emit(_setup_event("tool", "python-compileall"))
+    sink.emit(_setup_event("exec", "tool run", fields={"stage": "bridge"}))
+    sink.emit(_setup_event("exec", "poll", fields={"stage": "session"}))
+    sink.emit(_setup_event("lens", "not run"))
+    sink.emit(_setup_event("destroy", "outcome"))
+    trace.shutdown()
+    names = {span.name for span in exporter.get_finished_spans()}
+    assert names == {
+        "diff part 1 of 1",
+        "python-compileall",
+        "tool run",
+        "poll",
+        "not run",
+        "outcome",
+    }
+
+
+def test_a_failed_setup_event_makes_an_errored_span():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "create",
+            "create sprite",
+            status="error",
+            error="create / create sprite failed: Sprites HTTP 500",
+        )
+    )
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == (
+        "create / create sprite failed: Sprites HTTP 500"
+    )
+
+
+def test_a_span_mirrored_under_a_lens_span_carries_the_lens_name():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    try:
+        with trace.review("example-org/example-app", 7, "abc"), trace.lens(LENS):
+            sink.emit(_setup_event("create", "create sprite"))
+    finally:
+        trace.shutdown()
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert spans["create sprite"].parent.span_id == spans["lens"].context.span_id
+    assert spans["lens"].parent.span_id == spans["review"].context.span_id
+    assert _attrs(spans["create sprite"])["atlas.lens"] == LENS
+
+
+def test_a_setup_span_secret_shaped_field_value_is_scrubbed():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("create", "create sprite", fields={"note": SECRET}))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "[REDACTED:" in _attrs(span)["atlas.note"]
+
+
+def test_a_thread_started_from_a_context_target_shares_the_reviews_trace():
+    """A thread inherits no span context, so an event recorded on one used
+    to land in an orphan one-span trace. A target built through
+    `context_target` runs under the context the creating thread held --
+    the probe threads' shape."""
+    import threading
+
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    seen: list[str] = []
+
+    def record() -> None:
+        sink.emit(_setup_event("destroy", "outcome"))
+        seen.append("done")
+
+    try:
+        with trace.review("example-org/example-app", 7, "abc") as review:
+            review_id = review.trace_id()
+            thread = threading.Thread(target=context_target(record))
+            thread.start()
+            thread.join(5)
+    finally:
+        trace.shutdown()
+    assert seen == ["done"]
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "outcome"]
+    assert format(span.context.trace_id, "032x") == review_id
+
+
+def test_a_field_named_phase_or_lens_cannot_overwrite_the_phase_or_lens():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    try:
+        with trace.review("example-org/example-app", 7, "abc"), trace.lens(LENS):
+            sink.emit(
+                _setup_event("create", "create sprite", fields={"phase": "spoof", "lens": "spoof"})
+            )  # fmt: skip
+    finally:
+        trace.shutdown()
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "create sprite"]
+    attrs = _attrs(span)
+    assert attrs["atlas.phase"] == "create"
+    assert attrs["atlas.lens"] == LENS
+
+
+def test_an_endpoint_field_value_drops_its_userinfo():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "create",
+            "create sprite",
+            fields={"endpoint": "https://user:secret@host.example/v1/sprites"},
+        )
+    )
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert _attrs(span)["atlas.endpoint"] == "https://host.example/v1/sprites"
+
+
+def test_a_tool_phase_event_is_a_tool_span():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("tool", "python-compileall"))
+    sink.emit(_setup_event("exec", "toolchain extract", fields={"stage": "toolchain"}))
+    trace.shutdown()
+    by_name = {span.name: span for span in exporter.get_finished_spans()}
+    assert _attrs(by_name["python-compileall"])["openinference.span.kind"] == "TOOL"
+    assert _attrs(by_name["toolchain extract"])["openinference.span.kind"] == "CHAIN"
+
+
+def test_a_review_level_lens_decision_event_names_its_lens():
+    """The review-level records -- the delta review's `lens decision`
+    events -- run under no lens span, so the event's own `lens` field is
+    what says which lens the span is about; without it, N identically
+    named spans would be indistinguishable on the trace. The reserved
+    `phase` name stays the event's own even there: a field of that name
+    cannot supply the attribute outside a lens span either."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "delta review",
+            "lens decision",
+            fields={"lens": LENS, "decision": "reuse", "cites_delta": True, "phase": "spoof"},
+        )
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    attrs = _attrs(span)
+    assert attrs["atlas.lens"] == LENS
+    assert attrs["atlas.decision"] == "reuse"
+    assert attrs["atlas.cites_delta"] is True
+    assert attrs["atlas.phase"] == "delta review"
+
+
+def test_a_secret_shaped_step_name_is_scrubbed_before_it_names_a_span():
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("setup", f"setup file {fake_token('ghp_')}.txt"))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "ghp_" not in span.name
+    assert "[REDACTED:" in span.name
+
+
+def test_an_error_status_without_text_still_makes_an_errored_span():
+    """`_history_note` records `status=ERROR` with no error text -- the
+    reason rides a field -- and its span must still be errored."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("history", "acquisition", status="error"))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert not span.status.description
+
+
+def test_error_text_under_an_ok_status_is_not_an_errored_span():
+    """The upload fallback's fs/write-unavailable note carries error text
+    under the default OK status: informational, not a failure."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event(
+            "upload", "fs/write unavailable", fields={"http_status": 404},
+            error="Sprites HTTP 404 for PUT",
+        )
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code != StatusCode.ERROR
+    # The note is kept, as an attribute: dropping the `elif event.error`
+    # branch leaves the span with no trace of the text and fails here.
+    assert span.attributes["atlas.error_note"] == "Sprites HTTP 404 for PUT"
+
+
+def test_an_ok_event_s_error_note_is_scrubbed_and_cut_to_the_error_length():
+    """The note is event text like any other the span carries: a secret in
+    it is redacted before it is set, and it is cut to the status
+    description's length. Setting the raw `event.error` fails the first
+    two asserts; dropping the cut fails the last."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(
+        _setup_event("upload", "fs/write unavailable", error=f"PUT {SECRET} " + "x" * 400)
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    note = span.attributes["atlas.error_note"]
+    assert SECRET not in note
+    assert "[REDACTED:" in note
+    assert len(note) == 200
+
+
+def test_an_errored_event_carries_its_text_as_the_status_not_as_a_note():
+    """Under ERROR the text is the status description only. An
+    unconditional `atlas.error_note` would repeat it on every failed span
+    that has text and fails here."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("create", "create sprite", status="error", error="boom"))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "boom"
+    assert "atlas.error_note" not in span.attributes
+
+
+def test_an_event_field_cannot_stand_in_for_the_error_note():
+    """`error_note` is a reserved field name: an event with no error text
+    and a field of that name sets no `atlas.error_note`, so the attribute
+    is only ever the event's own error text. Removing the name from the
+    reserved set passes the field through and fails here."""
+    trace, exporter = memory_trace(scrub)
+    sink = _setup_sink(trace)
+    sink.emit(_setup_event("upload", "put", fields={"error_note": "from a field"}))
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "atlas.error_note" not in span.attributes
+
+
+def test_the_fleet_prepare_spans_land_in_the_review_trace():
+    """The base prepare runs on the fleet's own thread, which inherits no
+    span context: its spans were their own orphan trace, and the
+    review's trace held no record of the prepare -- which is where the
+    2026-12-09 live review's failing task hold sat, invisible in the
+    trace that was kept. The fleet captures the review's context at
+    `start`, so the prepare's events mirror into the review's own
+    trace."""
+    from atlas_reviewer.bridge_staging import SourceTrees
+    from atlas_reviewer.fakes import MemoryLedger
+    from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.source_archive import UnpackLimits
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import TelemetrySpanSink
+
+    from .agentic import TOP
+    from .helpers import FakeClock, LocalSprites, source_tarball
+
+    trace, exporter = memory_trace(lambda text: text)
+    sink = TelemetrySpanSink(trace.tracer, lambda text: text)
+    trees = SourceTrees(
+        source_tarball({"calc.py": b"def total():\n"}, TOP),
+        source_tarball({"calc.py": b"def total():\n"}, TOP),
+        "0" * 40,
+        "1" * 40,
+    )
+    fleet = ReviewFleet(
+        LocalSprites(),
+        MemoryLedger(),
+        clock=FakeClock(),
+        base_name="cqa-rev-20261209-010000-base",
+        telemetry=Telemetry(FakeClock(), None, scrub=lambda text: text, mirror=sink),
+    )
+    try:
+        with trace.review("example-org/example-app", 7, "abc") as review:
+            review_id = review.trace_id()
+            fleet.start(
+                trees=trees,
+                root="/tmp/atlas-fleet-trace-test",
+                unpack=UnpackLimits(max_archive_bytes=10),
+                deadline_s=600.0,
+            )
+            # `base()` waits on the prepare thread -- the spans that
+            # thread records must land in this trace, where a live
+            # prepare's progress and failure both have to be readable.
+            assert fleet.base() is not None
+    finally:
+        fleet.dispose()
+        trace.shutdown()
+    assert review_id
+    spans = exporter.get_finished_spans()
+    mirrored = {span.name for span in spans}
+    assert "create sprite" in mirrored, mirrored
+    (create,) = [s for s in spans if s.name == "create sprite"]
+    assert format(create.context.trace_id, "032x") == review_id

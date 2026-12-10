@@ -24,7 +24,7 @@ import pytest
 from atlas_reviewer import cli, eval_harness, harness, lens_loop, lenses, picker
 from atlas_reviewer.domain import CleanupStatus
 from atlas_reviewer.notes import CLEANUP_SENTENCE
-from atlas_reviewer.tests.helpers import entrypoint_with_bare_id
+from atlas_reviewer.tests.helpers import entrypoint_with_bare_id, write_stub_id
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -640,6 +640,19 @@ def test_no_dockerignore_rule_hides_a_runtime_read():
         assert not _dockerignore_hides(rules, rel), rel
 
 
+def test_no_dockerfile_specific_ignore_file_replaces_the_guarded_one():
+    """The guards here read the root `.dockerignore` only. BuildKit
+    prefers `<dockerfile>.dockerignore` beside the Dockerfile when one
+    exists, and both Fly configs build `Dockerfile`, so adding a
+    `Dockerfile.dockerignore` would leave those guards checking a file
+    the build no longer reads. A commit that adds it fails here."""
+    assert not (ROOT / "Dockerfile.dockerignore").exists(), (
+        "Dockerfile.dockerignore would replace .dockerignore for the image "
+        "build, and the ignore-file guards in this module read only "
+        ".dockerignore"
+    )
+
+
 def test_secret_files_stay_out_of_git_and_the_build_context():
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
@@ -727,9 +740,7 @@ def entrypoint(tmp_path):
         f'exec "{sys.executable}" "{stub}" "$@"\n'
     )
     wrapper.chmod(0o755)
-    fake_id = bin_dir / "id"
-    fake_id.write_text("#!/bin/sh\necho 1000\n")
-    fake_id.chmod(0o755)
+    write_stub_id(bin_dir)
     marker = tmp_path / "marker"
 
     def start(*args, **env):

@@ -53,6 +53,13 @@ class _NoSweepBridge:
         return GroundingPlan((), ())
 
 
+def test_the_default_reasoning_hint_rounds_half_an_odd_cap_down():
+    """Half of an odd output cap rounds down. A mutant that rounds up
+    returns 32,001 and 4."""
+    assert default_reasoning_tokens(64_001, "anthropic/x") == 32_000
+    assert default_reasoning_tokens(7, "anthropic/x") == 3
+
+
 def test_unset_limits_keep_the_defaults_and_derive_per_call_bounds():
     limits = load_agentic_limits({})
     resolved = limits.resolve()
@@ -318,7 +325,7 @@ def test_the_create_limits_are_configurable_and_bad_ones_are_refused():
     resolved = limits.resolve()
     assert (resolved.create_retries, resolved.create_concurrency) == (2, 8)
     defaults = load_agentic_limits({}).resolve()
-    assert (defaults.create_retries, defaults.create_concurrency) == (6, 4)
+    assert (defaults.create_retries, defaults.create_concurrency) == (6, 16)
     assert (
         load_agentic_limits({"ATLAS_CREATE_RETRIES": "0"}).resolve().create_retries == 0
     )

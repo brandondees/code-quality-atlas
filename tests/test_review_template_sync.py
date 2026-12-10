@@ -64,6 +64,13 @@ _SKIP_EVENTS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_skip_events:.*$", re.MULT
 _SKIP_EVENTS_EXAMPLE_BLOCK = re.compile(
     r"^```[^\n]*\n#[^\n]*review_skip_events:[^\n]*\n```$", re.MULTILINE
 )
+# The fifth allowed difference: the strong-paths line, live in the root
+# copy (this repo's own sensitive paths), commented out inside its own
+# fenced example in the template — the same shape as the skip line.
+_STRONG_PATHS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_strong_paths:.*$", re.MULTILINE)
+_STRONG_PATHS_EXAMPLE_BLOCK = re.compile(
+    r"^```[^\n]*\n#[^\n]*review_strong_paths:[^\n]*\n```$", re.MULTILINE
+)
 _NORMALIZED = "<configured line>"
 
 
@@ -76,6 +83,8 @@ def _normalized(text: str) -> str:
     text = _SETUP_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
     text = _SKIP_EVENTS_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
     text = _SKIP_EVENTS_LINE.sub(_NORMALIZED, text)
+    text = _STRONG_PATHS_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
+    text = _STRONG_PATHS_LINE.sub(_NORMALIZED, text)
     return _SETUP_LINES_RUN.sub(_NORMALIZED, text)
 
 
@@ -83,10 +92,10 @@ def test_review_md_matches_template():
     assert _normalized(_read("REVIEW.md")) == _normalized(
         _read("templates/REVIEW.md")
     ), (
-        "REVIEW.md has drifted from templates/REVIEW.md outside the four "
+        "REVIEW.md has drifted from templates/REVIEW.md outside the five "
         "allowed differences (the per-review ceiling line, the "
         "setup-commands line, the setup-files line and the "
-        "review-skip-events line: live in the root "
+        "review-skip-events line and the strong-paths line: live in the root "
         "copy, commented out in the template — round-1 review of #778, "
         "M1; issue #819, D95 and its setup-spec update; D105's skip "
         "line). "
@@ -125,3 +134,11 @@ def test_each_copy_carries_exactly_one_skip_events_line():
     the template's inert example both stay pinned."""
     for rel in ("REVIEW.md", "templates/REVIEW.md"):
         assert len(_SKIP_EVENTS_LINE.findall(_read(rel))) == 1, rel
+
+
+def test_each_copy_carries_exactly_one_strong_paths_line():
+    """The same pin for the strong-paths line: a dropped or duplicated
+    line in either copy fails here, so this repo's live sensitive paths
+    and the template's inert example both stay pinned."""
+    for rel in ("REVIEW.md", "templates/REVIEW.md"):
+        assert len(_STRONG_PATHS_LINE.findall(_read(rel))) == 1, rel

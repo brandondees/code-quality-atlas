@@ -81,7 +81,10 @@ One `issue_comment` delivery is more than acknowledged. A `created`
 comment on an open, non-draft pull request in an allowlisted repository,
 posted by the repository's owner, whose trimmed body is exactly
 `/atlas review`, queues the usual review of the pull request's **current
-head** (D105). Everything else on `issue_comment` is ignored with its
+head** (D105). A comment on a head whose review has already finished
+reviews that head again, in full, and posts a second review beside the
+first (issue #1112); a comment while a review of the head is still in
+progress adds nothing. Everything else on `issue_comment` is ignored with its
 fixed reason: another action, an issue that is not a pull request, a
 closed or draft pull request, a repository off the allowlist, a commenter
 who is not the owner, and any body that trims to something else.
@@ -177,10 +180,10 @@ consequence differs per event:
   retargets and merges with no further push is never reviewed on its new
   base;
 - skipping all four means the repository is never reviewed
-automatically — and, with the comment trigger above in place, that is
-not the same as never reviewed: an owner's `/atlas review` comment still
-queues the review of the current head, because the trigger is a request,
-not an event, and does not go through this narrowing.
+  automatically — and, with the comment trigger above in place, that is
+  not the same as never reviewed: an owner's `/atlas review` comment
+  still queues the review of the current head, because the trigger is a
+  request, not an event, and does not go through this narrowing.
 
 The owner decides; the service records every skip with its reason so the
 decision's effect is visible in the telemetry.
@@ -254,7 +257,9 @@ cannot together hold the handler past GitHub's response window.
 Only these three keys are read at admission. The repo's two post settings
 (`review_severity_floor:`, `review_post_verbosity:` — the next section)
 are read from the same default branch, at post time. The file's
-review-side settings (`review_ceiling_usd:`, `review_lens_include:`,
+review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
+`review_model_tier:`, `review_strong_paths:`, `review_fast_paths:`,
+`review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the
 merge-base
@@ -607,7 +612,8 @@ its Sprite, and the status layer (issue #910) names the deadline class on
 the pull request. A later push of the same head can queue it again. The child
 process receives only an allowlist: the OpenRouter key, because it calls
 the model, the Sprites token, because it creates and destroys the Sprite,
-a read-only installation token, `ATLAS_MODEL`, `ATLAS_PROVIDERS`,
+a read-only installation token, `ATLAS_MODEL`, `ATLAS_MODEL_FAST`,
+`ATLAS_MODEL_STRONG`, `ATLAS_PROVIDERS`,
 `ATLAS_ALLOW_SAFETY_RETENTION`, `ATLAS_REQUIRE_ZDR`,
 `ATLAS_KEY_CEILING_USD`, the agentic limit variables (D68's per-lens
 knobs and `ATLAS_REVIEW_CEILING_USD` included; the one-shot command
@@ -662,7 +668,8 @@ per installation:
   may raise or lower its per-review ceiling. A raise is clamped to the
   operator max — a repo-raised ceiling cannot pass it — and the clamp is
   named in the draft's ceiling note beside the ceiling itself, the way
-  D68 names the ceiling the review ran under. The operator's own
+  D68 names the ceiling the review ran under. The same figure is the
+  most a big diff may scale the default ceiling to (D1163). The operator's own
   configured ceiling (`ATLAS_REVIEW_CEILING_USD`) and the default are the
   operator's own choices and are never clamped by this variable.
 - **The per-repo daily budget** — `ATLAS_REPO_DAILY_BUDGET_USD`, default
@@ -983,6 +990,28 @@ order as above, a few seconds of pip time per lens, measured live. The
 design comes back when an image-bearing create parameter or a
 create-from-checkpoint path exists; the setup spec needs no change
 either way.
+
+**On Sprites 2 (beta) the design is back, in a stronger form.** The
+review prepares one base runner — created, the toolchain or setup phase
+with egress, the deny-all flip and its read-back, the review's trees
+staged once, checkpointed, leased awake — and every planned lens forks
+its own Sprite from that checkpoint, all at once: no per-lens create, no
+create gate on forks, no per-lens staging upload. A fork inherits the
+deny-all policy at fork time (the beta's documented inheritance), and
+the inherited policy is read back before anything of the review runs on
+the fork. Each fork takes a guest-local copy of the staged tree at its
+own bridge root — verified against the staged HEAD commit the base
+recorded — so every lens's tools work at exactly the layout a per-lens
+staged runner would have given them. The beta's keep-awake lease (not
+the Tasks hold) keeps these runners awake across the model turns; a
+fork whose lease cannot be had is not left wakefulness-less -- the
+controller's Tasks hold wraps that runner instead (D1071's fallback). The
+per-lens provisioning path stays as the bounded fallback: a base that
+fails to prepare, or a fork that fails, sends that lens — or, when the
+base never prepared, every lens — down the same path as above, with the
+one re-provision unchanged. The backend is selected by configuration
+(`ATLAS_SPRITES_BACKEND`, the env table above); Sprites 1 reviews run
+exactly as this section describes.
 
 **Install where `-I` can see it.** The setup commands run under the
 runner's minimal environment with `HOME=/tmp`, and the Sprite's
@@ -1340,7 +1369,10 @@ eval only through the conversation block — no `rounds.jsonl`, the
 owner's 2026-11-26 decision — and the fixture-root `REVIEW.md` and
 `agents-md.txt` are the default branch's files as they stand today (the
 setup spec is today's, not the anchor-time one); the anchor-time copies
-ride in the trees, where the merge-base config read takes them. Each
+ride in the trees, where the merge-base config read takes them. A repo
+whose default branch carries no REVIEW.md or AGENTS.md is a legitimate
+snapshot state: the 404s read as absent, the fixture builds without the
+files, and the manifest records which were absent. Each
 fixture's `FIXTURE.md` documents its own provenance — #661's
 reconstructed round-5 body and rebased-away lineage, #640's current-body
 caveat — and the command line that rebuilds it.
@@ -1448,6 +1480,32 @@ installation cap applies, and the page says plainly that S9's
 stricter-wins combination and the operator's max per review remain the
 outer bounds either way.
 
+**The review limits (D1169).** The installation admin sets or clears two
+defaults for every repository the installation covers: a dollar ceiling
+per review, in the daily cap's grammar and bounds, and a time limit per
+review, a whole number of seconds from 1 to 999999. One submit writes
+both, the form is refilled with the stored values, and a refused value
+changes neither. Each default applies only where the reviewed repo's own
+`REVIEW.md` does not set that value. The store keeps what the admin
+typed; the review clamps it to the operator's bounds when it runs and
+names the clamp in the draft. The write is audited as
+`set-review-limits`.
+
+**The model tier floor (D1173).** The installation admin picks the
+lowest model tier a review of any covered repository may run on:
+standard, strong, or no floor (D1175: fast is the lowest tier, so the
+page does not offer it as a floor). Unlike the two limits above, the floor
+binds: a repository's `REVIEW.md` may ask for a higher tier and cannot
+go below it. The store keeps the tier's name; which model serves it is
+the operator's setting, and a tier with no model runs on the standard
+model with a note in the draft. The write is audited as
+`set-tier-floor`. D1178: the page reads `ATLAS_MODEL_FAST` and
+`ATLAS_MODEL_STRONG` from its own environment, only to know which tiers
+have a model. It lists those tiers by name, never a model id, and warns
+when the current floor is strong and its configuration names no strong
+model. Set the two variables for the page as they are set for the
+service, or the page reports every tier as unserved.
+
 **Audit.** Each accepted write appends one JSONL line to
 `<state dir>/settings-audit.jsonl` — the action, the installation id,
 the GitHub user id, and the UTC time — and never a value: the
@@ -1539,7 +1597,10 @@ the lenses end to end through a scripted reviewer, and can exit 0, 4 or 5
   digest read-back, so a write that lands short fails in the probe and
   not in a paid run.
 
-Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`.
+Tests: `python -m pytest atlas_reviewer/tests -q --cov=atlas_reviewer`. CI
+runs this suite as parallel shards selected with `--shard=I/N` (a stable
+hash of each node id assigns every test to exactly one shard; the shard
+count and the coverage combine live in `.github/workflows/ci.yml`).
 
 ## The agentic dry run reaches and runs the lenses
 
@@ -1598,7 +1659,9 @@ live. `--lens-script` is refused without `--dry-run`: a canned reply can
 never stand in for a live model. Nothing is read from the environment;
 the run works with an empty one, and its test runs the shipped command as
 a subprocess with exactly that. A dry run can exit 0, 4 or 5 by the same
-table as a live review; the one-shot `review --dry-run` is unchanged and
+table as a live review, in the same order: a review with both a verified
+Blocker and incomplete coverage exits 4 while its draft's event stays
+REQUEST_CHANGES (D55's 2026-12-09 update); the one-shot `review --dry-run` is unchanged and
 still always exits 4, because its offline provider reviews no file.
 
 CI runs this path through `test_dry_run_end_to_end.py`, which drives the
@@ -1631,6 +1694,13 @@ and prints the gate. It does not call a model, GitHub, or Phoenix.
 python -m atlas_reviewer eval-parity --runs atlas_reviewer/fixtures/parity-offline
 ```
 
+Both gates are commands a person runs (issue #653). `eval` and
+`eval-parity` are the only commands in `cli.py` that compute a gate
+result, and the webhook service modules (`service*.py`) import neither
+`eval_harness` nor `parity_key`. No review or posting code runs the gate
+or reads its exit code, and the service's review post sends event
+COMMENT whatever the gate would say.
+
 `--fixtures` is a directory of JSON files. A file with `output` and no
 `candidate` is a reference row (the Phoenix dataset shape: `input`,
 `output`, `metadata`). A file with `candidate` is scored. `--gate` exits 1 unless the directory has a passing pair for every
@@ -1653,6 +1723,114 @@ PRs #602–#637 and has no candidates, so the gate fails closed. Exit 2
 is a fixture that does not parse, including one that is not UTF-8 or
 cannot be read.
 
+## Score against an external benchmark (issue #886)
+
+`eval-bench` scores a directory of recorded runs against an external
+benchmark's golden comments and prints an informational report: there is
+no gate field to pass or fail, and nothing downstream reads the report
+as one. The score is span-graded -- the parity gate's own rule
+(`parity_key.span_contains`): a finding counts against a golden comment
+only when it is verified, line-numbered, and its span sits inside the
+golden comment's span, never marker-word grepping. On a mixed set
+(correct and incorrect comments) it reads precision from the
+correct/incorrect attribution; on a positive-only set it reads recall.
+A finding the golden set cannot grade is named unattributed, never
+judged. Every row the scorer leaves out is named with the reason -- the
+scored slice's scope (Python first), a left-side span, no line span --
+and the per-review cost readout (dollars, tokens, wall time) comes from
+the run file's own recorded usage. Exit 2 is a run or row file that does
+not parse, or an empty `REVISION` file beside the rows (below); every
+report exits 0.
+
+`bench-fetch` fetches one dataset version into a scratch directory at a
+pinned revision, the dataset's license and card kept alongside. The
+dataset is never vendored. The fetch writes a `REVISION` file beside the
+rows, and `eval-bench` and `bench-probe` report its content as the
+report's `dataset_revision`; a rows directory with no `REVISION` file is
+reported as the checked-in fixture slice. A `REVISION` file that is empty
+or holds only whitespace is refused with exit 2 and the file named, by
+`bench-probe` before the review runs. `snapshot-build --cut-before-first-remark`
+builds a benchmark pull request's fixture cut before the first review
+remark -- the graded comments are the answers, and the reviewed model
+must never read them. The flag is recorded in the fixture's manifest,
+and `bench-probe` refuses a fixture that does not carry it, fail closed.
+Two channels the flag does not filter: the PR's own body and the
+commits' messages -- check those by hand when the conversation could
+carry the answers. An explicit `--cutoff` still applies as a floor: the
+build takes the earlier of the two instants, and refuses when no dated
+review remark was fetched, because the flag's guarantee cannot be
+established on such a fixture.
+
+`bench-probe` runs one benchmark pull request end to end -- the review
+(the product's own `eval-run` over the fixture), the span-graded score,
+the benchmark's own published metric, and the verify step -- and writes
+one report. A live probe spends real money and starts Sprite runners:
+it needs `ATLAS_SPRITES_TOKEN` alongside the model key, and the review
+and the verify step run inside the deny-all Sprite runners the same
+live review uses. It refuses a fixture whose manifest does not record the
+leak cut, and unlinks a stale run file before the review so a failed
+review cannot leave an old run standing to be scored as this one's.
+The published metric (file-level semantic coverage:
+grouping by path, one judge call per generated comment, greedy
+deduplication, the three rates) is computed with the benchmark's own
+judge prompt behind a judge port: a scripted judge offline, the live
+judge from the operator's machine with its own key, never recomputed
+with a different judge. Both model-backed sections name the model that
+ran -- the vendor section its judge model, the verification section its
+verify model -- and both are always present, carrying a `not_run`
+reason when nothing ran, so an uncomputed number is never read as a
+zero. The verification section also carries `cost_usd`, the dollars the
+live verify step's own budget committed (a call with no reported cost
+counts at its reservation); it is `null` when no live verify model
+exists, and it is dollars only, with no token count. The vendor section
+carries `cost_usd` too: the dollars the live judge's budget committed
+for that dataset version's metric, a failed run's included, `null` when
+no live judge ran. The verify step feeds the golden comments
+through the quote check and the merge/verify call as if lenses had
+reported them, and scores what survives against the labels; a refused
+verify reply fails closed and is named in the report. A left-side golden
+whose span mixes removed lines with lines the diff does not remove is not
+grounded on its removed run: it is dropped before the verify call like
+any other ungrounded golden, and a section built from the staged rows
+names it as its own class, by row id under `mixed_left_spans` and with
+its own `drop_reason`.
+`--judge-script` and `--judge-model` are two judges, and
+`--verify-script` and `--verify-model` two verify models: each pair is
+mutually exclusive.
+
+The report is written once, at the end, after the review, the judge and
+the verify step. A probe that stops before then writes no report: a
+review that writes no run file, a run file the loader refuses, a judge
+and verify plan refused over the probe ceiling, or an interrupted run.
+A report an earlier probe left at the same `--report` path is not
+removed, so check the file's time before reading it as this run's.
+When the review wrote a run file the loader accepts, that file is the
+artifact to keep: put it in a directory of runs and score it with
+`eval-bench`, which reads it with the same loader.
+A failed judge or verify model call is the exception: it does not stop
+the probe, and the report names it in that section as `not_run`.
+
+```sh
+python -m atlas_reviewer bench-fetch --version v1 --dest /tmp/aacr-scratch
+python -m atlas_reviewer snapshot-build --repo OWNER/NAME --pr N \
+  --head-sha SHA --base-sha SHA --branch BRANCH \
+  --cut-before-first-remark --out /tmp/aacr-fixture
+python -m atlas_reviewer eval-bench --runs /tmp/runs --rows /tmp/aacr-scratch
+python -m atlas_reviewer bench-probe --rows /tmp/aacr-scratch --pr N \
+  --fixture /tmp/aacr-fixture --out draft.md --run-file run.json \
+  --report report.json --judge-script judge.json --verify-script verify.json
+```
+
+The offline rehearsal drives the scripted judge (`--judge-script`, a
+JSON object mapping a generated comment's text to the reference numbers
+it covers) and the scripted verify (`--verify-script`, a JSON object
+`{"drop": {row_id: reason}}`). The live run is the operator's:
+`--allow-live-inference --judge-model MODEL` runs the vendor's judge and
+the verify step's merge call against the operator's own key, spending
+real money. The checked-in fixture slice under `fixtures/aacr/` carries
+its own license and attribution notes; the repository snapshots dataset
+is licensed separately and is never checked in.
+
 ## OpenTelemetry
 
 Agentic reviews emit OpenInference spans when `ATLAS_OTEL_ENDPOINT` is
@@ -1666,14 +1844,13 @@ comma-separated `name=value` pairs (an `Authorization` header belongs
 here). The service parent passes all three settings through to the
 review child's environment allowlist, so an agentic review exports its
 spans when the operator sets them on the deployment (D105's stack).
-Those values are scrubbed
-like the other controller credentials — the parent's scrubber holds
-what the child holds before the child starts: the whole headers line,
-each pair's value, and the scheme-stripped token a `Bearer`, `Basic`,
-or `token` value carries. A `Bearer`, `Basic`, or `token`
-scheme is split off, and the credential is scrubbed on its own.
-`ATLAS_OTEL_EXPORT_BODIES` exports
-scrubbed prompt and completion text only when the value is exactly `1`.
+Those values are scrubbed like the other controller credentials — the
+parent's scrubber holds what the child holds before the child starts:
+the whole headers line, each pair's value, and the scheme-stripped token
+a `Bearer`, `Basic`, or `token` value carries. A `Bearer`, `Basic`, or
+`token` scheme is split off, and the credential is scrubbed on its own.
+`ATLAS_OTEL_EXPORT_BODIES` exports scrubbed prompt and completion text
+only when the value is exactly `1`.
 An LLM span records cache-read and cache-write prompt tokens when the
 reply reports them (`llm.token_count.prompt_details.cache_read` and
 `cache_write`), and omits each one that was not reported. It records
@@ -1701,7 +1878,21 @@ exception. The scrubbed message is the span status, including when the
 review or lens span itself raises. One exporter serves the process. The SDK's own exit hook is off. At
 process exit the controller flushes that exporter and waits at most one
 second, so a review that exits immediately still exports its spans and
-a dead collector does not hold the process open. A lens does
+a dead collector does not hold the process open. Export is best-effort
+(issue #653): a finished span goes onto an in-memory queue and a
+background thread sends the batches. Each batch has 30 seconds in all,
+which covers the exporter's own retries of a connection error or a
+retryable status. Spans in a batch the collector has not accepted by
+then, because it is down or slow, are lost, and so are spans still
+queued when the one-second exit wait ends and spans pushed out of the
+bounded queue while an export is stuck. Ending a span does not wait for its export, and the review
+does not read an export's result. One case is reported (issue #670):
+an exit flush or exporter shutdown that raises, or is still running
+when its one-second wait ends, writes one line to stderr, starting
+`atlas_reviewer: trace flush`. The line names the exception's type and
+never its message, and a flush that finishes writes nothing. The line
+does not report a batch the collector refused or an exporter error:
+the SDK logs those itself and the flush still counts as finished. A lens does
 not shut it down, and a provider a review still holds is not replaced
 out from under it. A caller that has already opened the review span gets
 a lens span under it. A lens that runs on a worker thread has to be
@@ -1714,6 +1905,20 @@ lens span with `atlas.lens.state` `NOT RUN` and `atlas.lens.reason`.
 The draft status line carries `trace_id` when a span was
 recorded. `validate_export` runs at startup, so a bad endpoint or header
 stops the process before a review. The JSONL `--events` file is unchanged.
+
+The Sprite runner's telemetry events are mirrored into spans as they are
+recorded, when export is on: one span per event, named the event's step,
+under the span that was current on the thread the step ran on, with
+`atlas.phase`, the event's own fields as `atlas.<field>` attributes, and
+`atlas.lens` when the event was recorded under a lens span. Every
+pre-model phase a lens span otherwise hides is there -- the create gate's
+wait, the Sprite create and its retries, the policies, the toolchain and
+setup phases, the uploads and the unpack, the staging, the pre-passes'
+command runs, the CI-evidence fetches -- as are the review body's execs
+and tools and the teardown, so one Phoenix query can break a lens's
+critical path down. A failed event is an errored span. An event that is
+not failed but carries error text keeps that text, scrubbed and cut
+to 200 characters, on its span as `atlas.error_note`. The JSONL file holds the same events either way.
 
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` are
 removed from the process environment while the exporter is built, so
@@ -1733,6 +1938,7 @@ python -m atlas_reviewer review --event event.json   # GitHub App + Sprites, off
 python -m atlas_reviewer review --event event.json \
   --provider openrouter --allow-live-inference       # plus one capped OpenRouter review
 python -m atlas_reviewer probe-runner                # Sprites protocol, tool and stdin check, nothing from a PR
+python -m atlas_reviewer probe-runner --concurrency 3   # Sprites probed at once: default 3, 1 to 16
 python -m atlas_reviewer probe-runner --sequence review --tarball checkout.tar.gz
                                                      # the review's exact exec sequence on a real checkout, no model
 python -m atlas_reviewer probe-runner --sequence setup-timing
@@ -1780,19 +1986,28 @@ fetched with the GitHub App (`--event`, needing the three `ATLAS_GITHUB_*`
 variables). On Fly the image has no checkout tarball, so
 `--sequence review` there uses `--event` and `ATLAS_EVENT_JSON` instead
 of `--tarball`. Those commands are in
-[`deploy-fly.md`](deploy-fly.md). Both sources are held to the review's caps: 9 MiB compressed, and
-256 MiB or 50,000 members unpacked, counted from the tar headers across
-every gzip member before any runner exists (`source_archive.py`); an
-archive past them, or not a gzip tar, is refused. The header walk fails
+[`deploy-fly.md`](deploy-fly.md). Both sources are held to the review's caps:
+128 MiB compressed by default, and 1 GiB or 200,000 members unpacked,
+counted from the tar headers across every gzip member before any runner
+exists (`source_archive.py`); an archive past them, or not a gzip tar, is
+refused, with the cap named. The compressed cap and the two unpack caps are
+settings: `ATLAS_MAX_ARCHIVE_BYTES`, `ATLAS_MAX_UNPACKED_BYTES` and
+`ATLAS_MAX_MEMBERS` raise or lower them for the deployment (`source_limits`),
+and every check of a run — the pre-runner refusal, the runner's own, the
+quote checker, the bridge staging — reads the same configured object. The
+header walk fails
 closed: it reads the blocks itself and accepts only what `git archive`
 writes, in a form GNU tar reads the same way. That means plain-octal
 header numbers; member types `git archive` writes; a pax global `comment`
 and per-member `path`, `linkpath` and `mtime`, each at most once; metadata
-entries of at most 1 MiB and 16 MiB in all; paths of plain segments, within
-4,096 bytes, 64 deep and 1,000,000 segments in all, each member's parent
+entries of at most 1 MiB and 64 MiB in all; paths of plain segments, within
+4,096 bytes, 64 deep and 4,000,000 segments in all, each member's parent
 directory listed as an entry before it (so unpacking creates no directory
 the walk did not count); and zero padding after the end block. Every other
-header is refused (D39).
+header is refused (D39, raised by D1111).
+The two archive-wide totals above are the defaults: `ATLAS_MAX_MEMBERS` set
+above 200,000 raises both with the member count (the variable table below
+gives the rates).
 
 `probe-runner --sequence setup-timing` times the repo's declared setup
 (D1014, slice 3 of the post-#966 plan): the spec is parsed from the local
@@ -1816,6 +2031,14 @@ a stalled detached wait, a runner that never completed -- exits 3. Run it
 against the checkout a deploy will review from, before the deploy: a setup
 stall shows up here without spending a review on it, and one runner is the
 default because those failures all show on one.
+
+The protocol probe (`probe-runner` with no `--sequence`) probes 3 fresh
+runners at once by default. `--concurrency` sets the count, from 1 to 16
+(a value outside that range is the usage error, exit 2); `--sequence
+setup-timing` takes the same option with a default of 1. With more than
+one runner the report carries one section per runner, headed
+`== probe N of M: <runner name> ==`, and the protocol probe exits 3 when
+any one runner's outcome fails the checks below.
 
 `probe-runner` exits 3 when the runner did not complete or, for the
 protocol probe, the stdin round-trip did not come back `ok`, the upload
@@ -1872,17 +2095,19 @@ Environment variables (names only; never commit values):
 | `ATLAS_GITHUB_APP_PRIVATE_KEY` | controller → token minter | The App's PEM private key. Literal `\n` sequences are accepted for single-line env stores |
 | `ATLAS_GITHUB_INSTALLATION_ID` | controller → token minter | Installation ID of the App on the target repo's account, numeric |
 | `ATLAS_SPRITES_TOKEN` | controller → Sprites adapter | Sprites org token for the outside control-plane API |
-| `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key must carry a hard credit limit of at most the configured ceiling |
+| `ATLAS_OPENROUTER_API_KEY` | controller → OpenRouter adapter | Read only with `--provider openrouter --allow-live-inference`. The key's own credit limit is not checked unless a key ceiling is configured |
 | `ATLAS_REVIEWER_STATE_DIR` | controller | Runner ledger and single-review lock (default `.atlas-reviewer-state/`, gitignored) |
 | `ATLAS_RESERVATION_USD` | agentic lens entry | Dollar reservation for one agentic review (default 5). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count, clamped to the ceiling (D68); a set value wins |
 | `ATLAS_MAX_CALLS` | agentic lens entry | Model calls across every lens attempt (default 50). On `agentic-review`, unset derives it from the per-lens budget and the planned lens count plus the picker's calls (D68); a set value wins |
 | `ATLAS_MAX_TURNS` | agentic lens entry | Turns of one lens attempt (default 50). A turn that brings a new page of a file's diff past the file's first is not counted, nor its call against `ATLAS_MAX_CALLS` (D1091) |
 | `ATLAS_LENS_WALL_S` | agentic lens entry | Seconds for one lens attempt (default 1200) |
-| `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68); a set value wins |
+| `ATLAS_REVIEW_WALL_S` | agentic lens entry | Seconds for the whole review (default 3600). On `agentic-review`, unset raises it to the lens wall times the planned waves when that is higher (D68), and for a diff over 1 MiB multiplies the resulting wall by the diff's size in MiB, up to `ATLAS_REVIEW_WALL_MAX_S` (D1163); a set value wins, and the reviewed repo's `review_wall_seconds:` line replaces either (D1165) |
+| `ATLAS_REVIEW_WALL_MAX_S` | `agentic-review` | The longest wall a diff's size may raise the derived review wall to (D1163; default 10800). It is counted from the command's start, so the time the fetches and the picker took comes off it. It bounds the size's raise and a repo's `review_wall_seconds:` raise (D1165): the wall the lens count alone derives is never lowered by it. The webhook service refuses to start when this is set less than 90 seconds below its own deadline, so a review stopped at the wall has time to write its draft before the deadline ends it. When it is unset and the service's deadline leaves less than 90 seconds above 10800, the service hands the review its deadline less 90 seconds as this cap |
+| `ATLAS_INSTALLATION_REVIEW_CEILING_USD`, `ATLAS_INSTALLATION_REVIEW_WALL_S` | `agentic-review` | The installation's review-limit defaults (D1169): the per-review ceiling and the review wall that apply where the reviewed repo's `REVIEW.md` sets none. The service sets them for the review child from the installation store and does not pass through a value from its own environment; a local run may set them by hand. Each is clamped as a repo's own value is. An unusable value is a usage error. |
 | `ATLAS_PER_LENS_CALLS` | `agentic-review` | Per-lens model-call budget the review-wide call cap derives from (D68; default 50) |
 | `ATLAS_PER_LENS_USD` | `agentic-review` | Per-lens dollar budget the review-wide reservation derives from (D68; default 5) |
-| `ATLAS_REVIEW_CEILING_USD` | `agentic-review` | The absolute per-review dollar ceiling the derived reservation clamps to (D68; default 10). The reviewed repo's merge-base `REVIEW.md` may override it with a `review_ceiling_usd:` line |
-| `ATLAS_REPO_CEILING_MAX_USD` | `agentic-review` | The operator max per review (config slice S9, D81; default 25): the most a repo's own `review_ceiling_usd:` line may raise the ceiling to. A raise past it is clamped to this value and the clamp is named in the draft's ceiling note. The operator's own configured ceiling and the default are never clamped by it |
+| `ATLAS_REVIEW_CEILING_USD` | `agentic-review` | The absolute per-review dollar ceiling the derived reservation clamps to (D68; default 10). The reviewed repo's merge-base `REVIEW.md` may override it with a `review_ceiling_usd:` line. Unset, with no repo line, the default is multiplied by the diff's size in MiB for a diff over 1 MiB, up to `ATLAS_REPO_CEILING_MAX_USD` (D1163); a set value or a repo line is never scaled |
+| `ATLAS_REPO_CEILING_MAX_USD` | `agentic-review` | The operator max per review (config slice S9, D81; default 25): the most a repo's own `review_ceiling_usd:` line may raise the ceiling to. A raise past it is clamped to this value and the clamp is named in the draft's ceiling note. It is also the most a big diff may scale the default ceiling to (D1163). The operator's own configured ceiling and the unscaled default are never clamped by it |
 | `ATLAS_NO_PROGRESS_TURNS` | agentic lens entry | Consecutive turns that bring a lens nothing new -- no successful tool call the attempt has not made before, no new verified finding -- before one finalize nudge is injected, on the paged and the shared-prefix path alike (D58, D66; default 6) |
 | `ATLAS_DUPLICATE_CALLS` | agentic lens entry | Identical tool calls that inject the same finalize nudge at any coverage (D58; default 3) |
 | `ATLAS_QUOTE_REPAIRS` | agentic lens entry | Quote-repair turns a failed quote earns per lens attempt, 0 to 3 (D64; default 1) |
@@ -1891,19 +2116,28 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise. It may be set higher, up to that completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
-| `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 4 on that command. `review_lens` still defaults to 1 |
+| `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
-| `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 4) |
+| `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
+| `ATLAS_SPRITES_RUNNING_LIMIT` | Sprites gate | The org's running-Sprite limit the gate caps the lens Sprites one process holds at once. Unset, the gate reads `running_limit` off `GET /v1/sprites`; a read it cannot trust leaves the default of 10. The setting wins over the API read |
+| `ATLAS_SPRITES_HEADROOM` | Sprites gate | Running slots one process leaves unborrowed for the reviews other processes run, subtracted from the org's running limit (default 2; the share never falls below 1). The headroom is also what keeps the background sweep's runner -- which shares the gated create but takes no slot -- alongside its review inside the org's limits; 0 leaves the sweep competing directly with the lens queue for freed slots under saturation |
+| `ATLAS_SPRITES_BACKEND` | every Sprites call | Which adapter family the command runs on: `sprites1` (the default organization) or `sprites2` (the Sprites 2 beta organization). Switching needs no code deploy. On `sprites2` the review prepares one base Sprite and forks every lens's runner from it (the fork-based flow, D1074); on `sprites1` the review still provisions a fresh Sprite per lens |
+| `ATLAS_SPRITES2_TOKEN` | Sprites 2 calls | The beta organization's own token (required when the backend is `sprites2`; the Sprites 1 token is never sent to it) |
 | `ATLAS_DIFF_PREFIX_SHARE` | `agentic-review` | Largest share of the model's resolved per-call input cap the shared diff prefix may take (D65). Unset is 0.5; 0 turns the shared prefix off, so every review pages through `diff_file` as before it existed. `--diff-prefix-share` wins |
 | `ATLAS_PAGE_MASK_SHARE` | `agentic-review` | Share of the model's resolved per-call input cap at which read diff pages are replaced by a controller note on the paged path (D1085). Unset is 0.5; 0 never masks, so the conversation only grows as before. `--page-mask-share` wins |
 | `ATLAS_MODEL` | OpenRouter adapter | Model id. Unset is `anthropic/claude-haiku-5.5`. `--model` wins. A response from any other model is rejected |
+| `ATLAS_MODEL_FAST`, `ATLAS_MODEL_STRONG` | `agentic-review` | The models for the fast and strong tiers (D1172); `ATLAS_MODEL` is the standard tier. Unset, a tier has no model of its own. The reviewed repo's merge-base `REVIEW.md` asks for a tier with a `review_model_tier:` line (`fast`, `standard` or `strong`), and a changed path matching its `review_strong_paths:` patterns asks for strong. One model serves the whole review. A tier with no model runs on the standard model and the draft says so. The installation's tier floor (D1173, `ATLAS_INSTALLATION_MODEL_TIER_FLOOR`, set by the service from the installation store) is applied last and only raises the tier. `--model` and a tenant endpoint keep their own model. The provider pin (`ATLAS_PROVIDERS`, `--providers`, a funding source's providers) is shared by every tier, so set tier models those providers serve. The service checks this at boot (D1178): it reads OpenRouter's endpoint lists, without a key and without a completion, for each tier model on each route a review may take, and refuses to start when a route has no eligible endpoint. A list it cannot read is logged and does not stop the boot. With `ATLAS_FUNDING_SOURCES` set, the service refuses to boot when a source that serves the standard model does not allow a tier's model. |
+| `ATLAS_MODEL_FAST_WALL_FACTOR`, `ATLAS_MODEL_STRONG_WALL_FACTOR` | `agentic-review` | How far a review on that tier's model may raise its derived wall (D1177): a number from 1 to 10, default 1. The result stays under `ATLAS_REVIEW_WALL_MAX_S`, and a wall the operator, the repo or the installation set is not scaled. The dollar side needs no setting: when a review switches to a tier's model, the per-lens dollar budget and the default ceiling are multiplied by that model's price over the standard model's (the higher of the input and completion ratios, never below 1), up to `ATLAS_REPO_CEILING_MAX_USD`. A ceiling someone set is not scaled. When either model's price cannot be read, the dollars are left as they were and the draft says so. The service refuses to boot on a value outside the range. |
 | `ATLAS_PROVIDERS` | OpenRouter adapter | Comma-separated `provider.only` slugs. Unset is one endpoint, `google-vertex/global`, for an Anthropic-family model (`anthropic/...`), and `amazon-bedrock,google-vertex/europe,google-vertex/global,google-vertex/us` for any other model (#695, D63). One slug pins that provider. `--providers` wins |
 | `ATLAS_ALLOW_SAFETY_RETENTION` | OpenRouter adapter | `true` allows Safety Retention endpoints. Unset or `false` keeps the request on pure zero-data-retention endpoints. `--allow-safety-retention` also turns it on |
 | `ATLAS_REQUIRE_ZDR` | OpenRouter adapter | Unset or `true` sends `zdr: true` and selects only the ZDR list. `false` or `--no-require-zdr` drops that requirement and still refuses a tag the ZDR list marks Safety Retention unless the opt-in is on. Caching does not depend on it. `data_collection: deny` stays on either way. The flag wins over the variable |
 | `ATLAS_CALL_RETRIES` | agentic lens entry | Times a failed model call is sent again within a turn, 0 to 3. Unset is 1 |
 | `ATLAS_TEST_TIMEOUT_S` | `agentic-review` | One test process's wall clock for `run_tests` and `mutate` (D80's 2026-11-26 environment update), 30 to 600 seconds. Unset is 180 — the repo's own full suite takes about 74 seconds on the box, so a whole-suite baseline under `mutate` (two processes, one call) cannot fit under the old 60-second cap; the review's wall clocks still bound everything above this. A value that is not an integer in those bounds fails the lens's run with the variable named |
+| `ATLAS_MAX_ARCHIVE_BYTES` | every entry | The compressed source archive's cap in bytes (D1111; default 128 MiB, 1 MiB to 1 GiB). The cap the pre-runner check, the runner's own check, the quote checker, the repo-config read, the bridge staging and the tarball fetch's read bound all hold. Unset keeps the default; a value that is not a plain integer in those bounds is refused with the variable named |
+| `ATLAS_MAX_UNPACKED_BYTES` | every entry | The unpacked source tree's cap in bytes (default 1 GiB, 1 MiB to 4 GiB), the same limits object's field; the unpack time budget scales from it at the measured rate |
+| `ATLAS_MAX_MEMBERS` | every entry | The source tree's member cap (default 200,000, 1,000 to 2,000,000). A value above the default scales the archive-wide metadata total with the count (384 bytes a member) and the path-segment total with it (20 segments a member), so the ceiling can bind; a value at or below the default keeps both default totals |
 | `ATLAS_MIN_OUTPUT_TOKENS` | agentic lens entry | Smallest output cap a call is fitted to when the reservation cannot cover its full cap. Unset is 16,000 |
-| `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | The most the OpenRouter key's own credit limit may be. Unset is $5. A higher key is refused before inference, and the refusal names this variable |
+| `ATLAS_KEY_CEILING_USD` | `review` and `agentic-review` | Opt-in: the most the OpenRouter key's own credit limit may be. Unset, the key's limit is not checked and the per-review budgets cap the spend; set, a higher key -- or an unlimited one -- is refused before inference, and the refusal names this variable |
 | `ATLAS_HEAD_CHANGE_POLICY` | webhook service | The keep-or-cancel policy for a push that lands mid-review (#702, D79): `keep` (the default) decides per push and queues a kept head as the settled review's follow-up; `cancel` restores the blanket supersede. An unknown value refuses to start |
 | `ATLAS_HEAD_CHANGE_CANCEL_FRACTION` | webhook service | The "early" threshold the cancel branch compares the lenses-settled and budget-spent fractions against, 0.0 to 1.0 (default 0.5). A code push under it on both measures cancels the running review |
 | `ATLAS_REPO_DAILY_BUDGET_USD` | webhook service | The per-repo daily budget (config slice S9, D81; default $100 per repo per UTC day). Once a repo's day has spent this much committed model spend, further reviews are refused at admission and re-checked at preflight, and the record says plainly "skipped: daily budget reached" -- never a clean-looking review. The total is one append-only `<state dir>/spend/<owner>-<repo>-<UTC date>.jsonl` file per repo per day; see the spend-bounds section below |
@@ -1922,7 +2156,11 @@ accept the matching flags and does not read the variables. `ATLAS_MODEL`,
 `ATLAS_REQUIRE_ZDR` are not credentials either. The live OpenRouter
 path reads them; a dry run does not. The webhook review child receives
 those route variables, `ATLAS_KEY_CEILING_USD`,
-`ATLAS_REPO_CEILING_MAX_USD` (the per-tenant clamp, config slice S9), and
+`ATLAS_REPO_CEILING_MAX_USD` (the per-tenant clamp, config slice S9),
+`ATLAS_REVIEW_WALL_MAX_S` (the size-scaled wall's cap, D1163), the
+installation's review-limit defaults the parent read from the
+installation store (D1169; set by the parent, never passed through
+from its own environment), and
 the agentic limit
 variables (the one-shot command ignores those). On a tenant-path run it
 instead receives the tenant trio -- `ATLAS_TENANT_MODEL_KEY`,
@@ -2028,8 +2266,8 @@ endpoints). The old four-slug default refused Haiku outright against
 that list, so the single-endpoint default is also what makes a
 default-config Haiku route runnable. Any other model keeps the slugs
 the 2026-11-07 read of the public provider list named:
-`amazon-bedrock`, `google-vertex/global`, `google-vertex/us`, and
-`google-vertex/europe`. `ATLAS_PROVIDERS` or `--providers` replaces
+`amazon-bedrock`, `google-vertex/europe`, `google-vertex/global`, and
+`google-vertex/us`. `ATLAS_PROVIDERS` or `--providers` replaces
 either default, and one slug is a valid pin. Before a completion the adapter
 reads `GET /api/v1/endpoints/zdr` without the key when ZDR is required,
 and both that list and `GET /api/v1/models/{author}/{slug}/endpoints`
@@ -2054,11 +2292,13 @@ no `exclude`, so the response carries the turn's `reasoning_details`
 back, and the tool loop replays them unmodified and in order on that
 turn's assistant message in the next request (the same document's
 "Preserving Reasoning" instruction) -- the reasoning stays in memory
-only, reaching no file, draft, trace or log, and a response without
-`reasoning_details` produces the assistant message the service always
-sent. `cache_control` is sent on every Anthropic-family
-route (`anthropic/...`) even when no row lists it. OpenRouter does not
-advertise the parameter, and a ZDR Bedrock endpoint still honors it.
+only, reaching no file, draft, trace or log, and a response without a
+non-empty `reasoning_details` array of objects (none, an empty one, a
+non-array, or one carrying a non-object entry) produces the assistant
+message the service always sent. `cache_control` is sent on every
+Anthropic-family route (`anthropic/...`) even when no row lists it.
+OpenRouter does not advertise the parameter, and a ZDR Bedrock endpoint
+still honors it.
 Other models keep the intersection. Turning ZDR off does not change
 that. `max_tokens` is always the configured output
 cap. `require_parameters` stays true. On the agentic path the unset
@@ -2078,8 +2318,11 @@ completion limit, and the `max_price` rates.
 The usage line and the completion span record whether ZDR was required
 and whether `cache_control` was sent. Before any
 inference, `preflight()` reads
-`GET /api/v1/key` and refuses unless the key has a hard limit of at most
-$5 with credit left. A key whose `include_byok_in_limit` is not true is
+`GET /api/v1/key` and refuses unless the key has credit left -- and,
+when a key ceiling is configured (`--key-ceiling-usd` or
+`ATLAS_KEY_CEILING_USD`), a hard limit of at most it; with no ceiling
+configured the key's own limit is not checked, and the per-review
+budgets remain the spend control. A key whose `include_byok_in_limit` is not true is
 accepted, and that run is in no-BYOK mode: a model response is used only
 when `usage.is_byok` is false. Any other value, including a missing
 field, or an HTTP 200 whose body cannot be parsed, stops the review
@@ -2591,7 +2834,9 @@ idempotent execs (the probes, the interpreter resolution, the tool version
 checks, the upload's digest read-back) retry the same losses. The upload
 itself is one `fs/write` request verified by a `sha256sum` read-back
 against the digest of the bytes sent: a lost write, a short reported
-size, or a digest that comes back different is retried as a whole-file
+size, a digest that comes back different, or a digest read-back that
+cannot produce a digest (no file, an unreadable answer, a transport loss
+the read's own retries could not recover) is retried as a whole-file
 rewrite, bounded, before the upload fails closed. Only an API without
 the write endpoint (a 404 or 405) falls back to the chunked exec-stdin
 upload, whose chunk retries re-sync the file to the last confirmed byte
@@ -2704,13 +2949,17 @@ a `Bridge` to the caller.
 - **Staging** (`bridge_staging.py`, D31 Option B). git is found at
   `/usr/bin/git` or `/bin/git` before anything is uploaded. The merge-base
   and head tarballs, plus an optional default-branch tarball, are each at
-  most 9 MiB compressed and 256 MiB or 50,000 members unpacked
-  (`source_archive.py`, counted from the tar headers in memory across every
-  gzip member, refusing any header it cannot fully read), and any
+  most 128 MiB compressed (the configured cap, `ATLAS_MAX_ARCHIVE_BYTES`)
+  and 1 GiB or 200,000 members unpacked (`ATLAS_MAX_UNPACKED_BYTES` and
+  `ATLAS_MAX_MEMBERS` set them; directory members carry their own budget,
+  100,000 by default) (`source_archive.py`, counted from
+  the tar headers in memory across every gzip member, refusing any header
+  it cannot fully read), and any
   other is refused before a runner exists. The one-shot reviewer's source
   upload and `probe-runner` are checked the same way, so they now also
-  refuse a non-gzip archive, a repository of over 50,000 members
-  (files, directories and links), which can fit well under 9 MiB, and one
+  refuse a non-gzip archive, a repository of over the configured member
+  cap (files, directories and links), which can fit well under the
+  compressed cap, and one
   with a member whose parent directory is not an earlier entry. Each is
   uploaded through the source-upload exec shape, then all are committed in
   one exec into a bare repository with a fixed identity and date. That
@@ -2740,8 +2989,10 @@ a `Bridge` to the caller.
   S7, an optional `command` naming one of the run's pre-approved
   allow-list proposals, which takes no selector and runs the proposal's
   own bridge-built argv) and `mutate`
-  (`path`, `line`, `operator` — `negate-condition` or `remove-guard` —
-  and an optional `tests` selector its two runs share). `rev` is BASE,
+  (`path`, `line`, `operator` — `negate-condition`, `remove-guard`,
+  `drop-operand`, `break-continue` or `flip-compare` — an `operand`
+  index that `drop-operand` requires and no other operator takes, and an
+  optional `tests` selector its two runs share). `rev` is BASE,
   HEAD, a staged DEFAULT, or MUTANT once a `mutate` call has committed
   one. Anything else is rejected before an exec, with a fixed
   code and a controller-written reason that echoes neither the tool name
@@ -2923,16 +3174,31 @@ D41 records the 2026-11-12 probe that did.
   call reserves its own worst case (D49). Composed with the one timeout
   retry (D58), one logical turn's request can be sent up to
   2 × (`call_retries` + 1) times per attempt — 4 at the default. `pool_size` is 1 to 16. It defaults to
-  1, and `agentic-review` uses 4 when neither `--pool-size` nor
-  `ATLAS_POOL_SIZE` is set. `create_retries` is how many times a 429'd
+  1, and `agentic-review` uses 16 when neither `--pool-size` nor
+  `ATLAS_POOL_SIZE` is set, so every planned lens up to that ceiling
+  starts together (the all-at-once decision); a wider plan still queues
+  behind the pool. `create_retries` is how many times a 429'd
   Sprite create waits and retries before giving up (D62): 0 to 24,
   default 6, the waits doubling from 2s capped at 60s, so the default
   spends about two minutes where #636's three waits spent 7. A Retry-After
   header the 429 carries is honored up to a 120s per-wait cap, and the
   runner's deadline bounds the whole loop sooner. `create_concurrency` is
   how many Sprite creates one review may have in flight at once (1 to 64,
-  default 4); a pooled review passes a gate of that size to every lens
+  default 16, the pool ceiling it serves); a pooled review passes a gate
+  of that size to every lens
   run, and a lens that waits for a slot has the wait in its telemetry.
+  Below all of it sits the org's Sprite gate: a live Sprites client is
+  gated by the org it names, so a review never holds more running lens
+  Sprites than its share of the org allows, and a create the org
+  refuses with a concurrent-capacity 429 waits for a slot on the same
+  bounded schedule instead of failing its lens; a creation-rate 429
+  waits the seconds the 429's body names. A lens the queue ran past the
+  time the review can still fund is NOT RUN with the queue named, and
+  every wait is a telemetry event. The background sweep's runner shares
+  the gated create -- its 429s are waited out the same way -- but takes
+  no slot from the lens cap, because it is not a lens Sprite; the
+  headroom is what keeps a sweep alongside its review inside the org's
+  limits.
   The per-call
   input cap is the pinned model's catalog context minus the output
   reserve, and the output cap is the model's completion limit. An
@@ -2966,15 +3232,38 @@ D41 records the 2026-11-12 probe that did.
   reservation is the per-lens dollar budget times the planned lenses
   plus the picker's committed dollars clamped to the ceiling, and the
   review wall is the configured wall raised to the lens wall times the
-  planned waves. An explicitly set `--max-calls`, `--reservation-usd` or
-  `--review-wall-seconds` still wins for that one limit, and the ceiling
-  clamps the reservation even then; a limit stop names the derived
+  planned waves. D1163: for a diff over 1 MiB the derived call cap, the
+  derived reservation and that derived wall are multiplied by the diff's
+  size in MiB, the wall's raise capped at `ATLAS_REVIEW_WALL_MAX_S`
+  (default 10800 s), and the default ceiling is multiplied the same way
+  up to the operator max per review. A continuation runs for up to 12
+  rounds, a backstop: the dollars and the wall are what bound the
+  rounds. An explicitly set `--max-calls`, `--reservation-usd` or
+  `--review-wall-seconds` still wins over the derivation for that one
+  limit (the repo's `review_wall_seconds:` line, below, replaces the
+  wall either way), and the ceiling clamps the reservation even then; a limit stop names the derived
   values, the ceiling, the observed value and the knob. The reviewed
   repo's `REVIEW.md` may set the ceiling with a `review_ceiling_usd:`
   line, read from the merge-base tree the review already fetches — the
   tree the PR branched from, not the base-ref tip — so a PR cannot move
   its own ceiling, and a ceiling changed on the base tip takes effect
-  for pull requests branched after it. The clamp has one edge the
+  for pull requests branched after it. D1165: the same file may set the
+  review's wall time with a `review_wall_seconds:` line, a whole number
+  of seconds read from the same tree. It replaces the derived wall and
+  an operator's `ATLAS_REVIEW_WALL_S`, is not scaled by the diff's size,
+  and is held between the lens wall and the higher of
+  `ATLAS_REVIEW_WALL_MAX_S` and the wall the review would have had
+  without it; the draft names a value that was moved or a line that
+  could not be used. D1169: an installation's admin may set a default
+  ceiling and a default wall on the settings page. The service reads
+  them from the installation store when it starts a review and hands
+  them to the review as `ATLAS_INSTALLATION_REVIEW_CEILING_USD` and
+  `ATLAS_INSTALLATION_REVIEW_WALL_S`. Each stands in where the repo's
+  `REVIEW.md` sets no value of its own, and is then treated exactly as
+  the repo's value is: it replaces the operator's configured figure, is
+  not scaled by the diff's size, and is clamped to the same operator
+  bounds, with the draft naming the installation as the source of a
+  value that was moved. The clamp has one edge the
   backpressure closes (round-1 review of #717, M-1): a pool of
   concurrent first turns projects several worst-case reservations at
   once, so a clamped reservation can be smaller than one wave's
@@ -3108,8 +3397,15 @@ D41 records the 2026-11-12 probe that did.
   0 through every truncated page (D42) — or, on the shared-prefix path,
   the prefix itself, which held the whole diff of the files the lens was
   given from turn 1 (D65). A HEAD `read_file` does not
-  replace that. A changed file left unread makes the lens partial, names
-  the file in the draft, and is not retried. On the shared-prefix path
+  replace that. A changed file left unread makes the lens partial and
+  names the file in the draft. After the first pass the coordinator hands
+  the files a lens has not read in full back to that same lens as a
+  continuation, for at most 4 rounds (`coordinator.MAX_CONTINUATIONS`).
+  A round starts only while the review is not halted, a model call
+  remains under the call cap and the review clock has not passed, and
+  the rounds end early after one that neither finishes a file nor reads
+  further into one. A continuation is its own lens entry in the draft,
+  and partial coverage still cannot approve. On the shared-prefix path
   the unread list never occurs — coverage is attested from what the
   prefix held — so the unread-list nudge and the `diff_file` page
   bookkeeping are retired there; the paged path keeps both, and its
@@ -3140,7 +3436,13 @@ D41 records the 2026-11-12 probe that did.
   file's first is not counted against `max_turns`, nor its call
   against `max_calls`; the dollars, the clocks and the bridge budget
   still bound the read. A single file
-  larger than the window still stops on the input cap (Q26). No
+  larger than the window is read by masking its older pages as a last
+  resort (D1092). An input-cap stop keeps what the lens found (D1100):
+  when the next request is bounded past the input room, the oldest
+  tool results the lens was already shown are replaced by a controller
+  note, as few as make room, and one finalize turn is asked for. The
+  lens is partial, the stop names `max_input_tokens`, and the unread
+  list is not sent back. No
   path-exclusion option exists. When three refusals have accumulated in the attempt,
   the turn's results go back and one finalize turn asks the model to
   finalize with what it has (#693): the tools stay on the request,
@@ -3235,6 +3537,12 @@ D41 records the 2026-11-12 probe that did.
   is not retried, keeping the turns and tool calls completed before it and
   the committed secrets those calls found. The runner fails, so its note
   is quoted, and the next review of the same head does not call again.
+  That refusal also halts the review's spend, and so does a refused key
+  or a lens run that raises anything other than a `CreateRefusedError`.
+  A lens that has not started by then is not started: it is NOT RUN with
+  the reason `not started: an earlier call in this review stopped it
+  (BYOK, a refused key, or a failed lens)` (`coordinator.HALTED_REASON`),
+  and no continuation round starts on a halted review.
 - **The keepalive** (`keepalive.py`). For the length of a lens,
   `review_lens` holds the Sprite with a Tasks API task on
   `/.sprite/api.sock`: a 5-minute expiry, refreshed every 60 seconds, and
@@ -3252,7 +3560,12 @@ D41 records the 2026-11-12 probe that did.
   built; there is no public fork API (Fly support, 2026-11-06).
 - **The draft** (`coordinator.render_draft`).
   - **Status line.** The first line is a status line: `"mode": "agentic"`,
-    `coverage_complete`, `changed_files`, `unreviewed_files`,
+    `review_event` and `proposed_event` (the event the verdict maps to
+    is `proposed_event`; `review_event` is that event, except that an
+    APPROVE on incomplete coverage is COMMENT), `coverage_complete`,
+    `verified_findings` and `unverified_findings` (the counts of the
+    review's findings that are marked verified and that are not),
+    `changed_files`, `unreviewed_files`,
     `test_runs` and `mutants_survived` (D80: the summed counts over the
     lenses' outcomes -- the `run_tests` calls that came back with a run,
     and the mutants whose verdict was survived; zero on an attempt that
@@ -3268,11 +3581,21 @@ D41 records the 2026-11-12 probe that did.
     how many prior findings a re-assessment annotated -- a D73
     withdrawal or revision -- which removes nothing, so it is an
     annotation count (round-1 review of #731, M2). `round_log_note` is
-    empty, or the error class and its strerror when the log could not be
-    written. `limit_stop` is the first limit that stopped a lens -- a
+    empty, or, when the log could not be written, the text
+    `the round log was not written:` followed by a space, the error
+    class and its strerror (the class and the error's non-integer
+    arguments when it has no strerror). `limit_stop` is the first limit that stopped a lens -- a
     lens's own run, or its latest re-assessment's refused reservation or
     spent-out call cap (round-1 review of #731, N4) -- or null. Paths
-    stay out of the line. A delta review adds four counts -- `carried`
+    stay out of the line. `lens_summary` (D1105) is one record per
+    lens entry in the draft (a continuation or recovery run of a lens
+    is its own entry with its own `index`; a lens a delta review reused
+    has none): `lens`, `index`, `state`, `attempts`, and, for a lens
+    with a recorded attempt, `attestation`, `turns`, `tool_calls`,
+    `findings`, `dropped`, `unread_files`, `causes` and `nudges` (each a
+    comma-joined list of controller labels), `limit` (the limit that
+    stopped it, or empty), `diff_prefix` and `page_masks`. It carries
+    counts and controller text only: no detail, reason or path. A delta review adds four counts -- `carried`
     (re-anchored, verified carried findings), `carried_unverified`
     (carried without a verified quote, raw unparsed lines included, so
     an all-clear on `carried` cannot hide them), `resolved`, and
@@ -3293,10 +3616,19 @@ D41 records the 2026-11-12 probe that did.
     touched, which only a lens that ran this round can have read, so an
     uncovered one is unreviewed and the review cannot approve (round-1
     review of #760, Major A).
-    Otherwise a REVIEW INCOMPLETE
+    A non-empty `context_omissions` list also makes coverage incomplete
+    (the gap `coordinator._lens_gap` names "partial context"), so the
+    review cannot approve.
+    When coverage is not complete, a REVIEW INCOMPLETE
     warning follows, and the
     review never approves. A failed runner's note is quoted in the draft.
     A settled outcome with no changed-file count shows no coverage.
+  - **Lens selection.** When the review carries a selection note or a
+    picked name that did not run, a `## Lens selection` section holds
+    the selection note when there is one, scrubbed, and one `NOT RUN`
+    line per picked name that did not run, with the name quoted as data
+    and its reason. The error report a refused key
+    renders when no lens ran before the stop leaves the section out.
   - **Findings.** Verified findings carry minted `L<lens>-F<n>` IDs and are
     ranked by severity. Findings from different lenses that name the same
     defect — the same target and the same claim — are one finding whose
@@ -3365,7 +3697,7 @@ D41 records the 2026-11-12 probe that did.
 | `reassess.py` | the reused settled lens's D73 re-assessment: the evidence-snapshot digest (`snapshot_digest`), the one bounded no-tools call's prompts and reply shape (`reassess_system`, `reassess_turn`, `parse_reassess_reply`, `judge`), and the effective result composed from the settled outcome plus the recorded re-assessments (`effective_outcome`) | no |
 | `synthesis.py` | the per-review merge/verify call (the plan's step 7, issues #822 and #823): one bounded, tool-less call over the deduped findings, the review's context and the prior rounds; the reply's clusters and downgrade/drop dispositions validated (`parse_merge_reply`) and reconciled against the findings the controller holds (`reconcile`) — a cluster's strongest finding represents it with every lens attribution, and a downgrade or drop stays an annotation the verdict is never lowered by; a reply that does not reconcile, and a call the review's limits refuse, fail the review closed (REVIEW INCOMPLETE) with the cause named | no |
 | `attestation.py` | lens-body delivery and acknowledgement checks, attempt outcomes and lens states, the append-only attempt ledger (`AttemptLedger`), the retry-once policy (`next_step`) and the verified-findings merge a settle carries (#691, reused by D64's in-session quote repair) | writes the ledger file |
-| `lens_loop.py` | the agentic limits (the $5 reservation is D43; the other four are Brandon's provisional defaults, 2026-11-11; per-call bounds from the model; the quote-repair bound and window are D64; the shared diff prefix's share of the input room is D65; D68 adds the per-lens derivation knobs and the ceiling, and the `Derivation` record a derived limit stop reads), the `LensModel` port and its messages, tool schemas built from `bridge_args.TOOLS`, the paged lens system prompt and the shared-prefix builders (`lens_skill`, `shared_system`, `diff_prefix_for`), the spend tracker, one lens attempt (`run_attempt`) with its follow-up turns (D44's contract repair, D58's unread and no-progress nudges, D64's quote repair, and the zero-call nudge a call-less final reply earns once, D1028) | via `Bridge`, `LensModel` |
+| `lens_loop.py` | the agentic limits (the $5 reservation is D43; the other four are Brandon's provisional defaults, 2026-11-11; per-call bounds from the model; the quote-repair bound and window are D64; the shared diff prefix's share of the input room is D65; D68 adds the per-lens derivation knobs and the ceiling, and the `Derivation` record a derived limit stop reads), the `LensModel` port and its messages, tool schemas built from `bridge_args.TOOLS`, the paged lens system prompt and the shared-prefix builders (`lens_skill`, `shared_system`, `diff_prefix_for`), the spend tracker, one lens attempt (`run_attempt`) with its follow-up turns (D44's contract repair, D58's unread and no-progress nudges (the unread nudge names each file's next unread byte offset, and a continuation's chain starts where the lens stopped, D1130), D64's quote repair, and the zero-call nudge a call-less final reply earns once, D1028) | via `Bridge`, `LensModel` |
 | `repo_config.py` | the reviewed repo's merge-base `REVIEW.md` config parse (D81's S1): the D68 ceiling line, the D69 lens-preference lines and the S5 path-ranking lines (`review_path_include:`, `review_path_exclude:`, `review_generated_files:`), read bounded (`MAX_CHECKED_BYTES`, 64 KiB, not parsed cut over the bound) and fail-open with named notes; unknown `review_`-namespaced keys parse as unsupported with a named note that names the key, the condition and the default that stands and never echoes the rejected value; the file name is one constant (`REVIEW_MD`), not a design commitment; the whole-file parse is `read_repo_config`, the per-line reads its windows; the schema also carries the service's two post-window keys (`review_severity_floor:`, `review_post_verbosity:`, S3) parsed by `parse_post_config` from the default-branch text the service fetches at post time, never from the merge-base, and the S7 execution-tool allow-list proposals (`review_test_commands:`) parsed by `parse_run_proposals` from the same default-branch window | no |
 | `approval.py` | the #734 execution-tool allow-list's operator-approval gate (config slice S7, D88): `CommandProposal` (a parsed, validated declared test command), the `ApprovalChannel` port — the seam the decided shape backs with pre-approval (installation admins pre-approve on the S10 settings page, part B; no live approval during a review) — with `NeverApproved` as the production default until it lands, and `RunApprovals` -- the run-scoped gate that turns a blocked command into one approval request, denies every outcome but an explicit approval (a denial, a no-answer, an error, the run's wall or dollar limit reached while waiting), keeps denials sticky, and dies with the lens run | no |
 | `review_wide.py` | D68's review-wide derivation for a multi-lens review: the call cap, reservation and review wall derived from the per-lens budgets and the planned lens count, clamped to the absolute per-review dollar ceiling; the ceiling's resolution order (repo `REVIEW.md`, configured, default) is the seam a later per-run policy plugs into. The `REVIEW.md` reads behind it live in `repo_config.py` (S1) | no |
@@ -3474,7 +3806,8 @@ offline only. Before another live review:
 
 1. **Sprites protocol check.** With only `ATLAS_SPRITES_TOKEN` set, run
    `python -m atlas_reviewer probe-runner` from a trusted machine. It
-   creates one runner, sets and reads back deny-all, probes the default
+   creates three runners by default (`--concurrency`) and, on each, sets
+   and reads back deny-all, probes the default
    tools, runs `echo atlas-framing-check` and prints the raw response bytes,
    then sends 3 MiB over exec stdin through the same `head -c` mechanism
    (the chunked fallback's transport, still the exec channel's own
@@ -3489,9 +3822,10 @@ offline only. Before another live review:
    anywhere in this repo. Find it on the App's installation settings page
    (the number in the URL) for the account that owns the test PR. The App
    must already be granted at least the read permissions listed above.
-3. **OpenRouter.** Create a key with a hard credit limit of at most $5 (or at
-   most `--key-ceiling-usd` or `ATLAS_KEY_CEILING_USD`, when raised) and
-   set `ATLAS_OPENROUTER_API_KEY`.
+3. **OpenRouter.** Set `ATLAS_OPENROUTER_API_KEY`. The key's own credit
+   limit is not checked unless `--key-ceiling-usd` or
+   `ATLAS_KEY_CEILING_USD` sets a ceiling; the per-review budgets (calls
+   and dollars) are the spend control.
 4. **A test PR.** Write an event file (`repo`, `pr_number`, `head_sha`)
    for a PR that has finished CI at that head SHA.
 

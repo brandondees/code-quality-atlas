@@ -72,15 +72,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
+import tarfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import AbstractContextManager, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, Self, cast
 
 from atlas_reviewer.agentic_config import load_agentic_limits
 from atlas_reviewer.approval import (
@@ -105,7 +109,16 @@ from atlas_reviewer.attestation import (
     body_digest,
     next_step,
 )
-from atlas_reviewer.bridge import Bridge, BridgeSecret, run_bridge, session_for_diff
+from atlas_reviewer.bridge import (
+    SWEEP_BUDGET_S,
+    SWEEP_CAP,
+    Bridge,
+    BridgeSecret,
+    run_bridge,
+    session_for_diff,
+    sweep_specs,
+    tree_files,
+)
 from atlas_reviewer.bridge_staging import BRIDGE_ROOT, SourceTrees
 from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.cache_stats import CacheSession, by_label, session_lines
@@ -141,12 +154,14 @@ from atlas_reviewer.diffs import (
 )
 from atlas_reviewer.domain import (
     CleanupStatus,
+    Conclusion,
     Omission,
     PrEvent,
     RunnerReport,
     RunnerStatus,
 )
 from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.fleet import ReviewFleet
 from atlas_reviewer.funding import noted_funding_source
 from atlas_reviewer.grounding import (
     GroundingOutcome,
@@ -170,7 +185,7 @@ from atlas_reviewer.head_change import (
     cap_reading,
 )
 from atlas_reviewer.history_source import HistoryBundle
-from atlas_reviewer.keepalive import SOCKET_PATH, lens_hold
+from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
 from atlas_reviewer.lens_contract import ContractError, Finding, Severity
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -181,6 +196,7 @@ from atlas_reviewer.lens_loop import (
     Limits,
     ModelTurn,
     PickerSpend,
+    SharedCacheWrite,
     SharedGrounding,
     SharedSweep,
     Spend,
@@ -193,19 +209,23 @@ from atlas_reviewer.lens_loop import (
     retry_reasons,
     run_attempt,
     spend_for_picker,
+    sweep_lenses,
 )
 from atlas_reviewer.lenses import LensLibrary
 from atlas_reviewer.limit_stop import LimitHit
+from atlas_reviewer.model_tier import TierScale
 from atlas_reviewer.notes import quote_untrusted, recovered_note
 from atlas_reviewer.openrouter import OpenRouterProvider
 from atlas_reviewer.ports import (
     KEY_OUT_OF_CREDIT,
+    WAKEFULNESS_LEASE,
     BoundaryError,
     ByokRefusedError,
     Clock,
     KeyRefusedError,
     RunnerLedger,
     SpritesApi,
+    StreamTimeoutError,
     TransportError,
     controller_detail,
     readable_detail,
@@ -223,8 +243,14 @@ from atlas_reviewer.reassess import (
     reassess_turn,
 )
 from atlas_reviewer.redact import Redactor
-from atlas_reviewer.repo_config import review_md_ceiling
-from atlas_reviewer.review_wide import clamp_repo_ceiling, derive_review_wide
+from atlas_reviewer.repo_config import read_repo_config
+from atlas_reviewer.review_wide import (
+    InstallationLimits,
+    clamp_repo_ceiling,
+    derive_review_wide,
+    pick_ceiling,
+    pick_wall,
+)
 from atlas_reviewer.rounds import (
     PRIOR_ROUND_CHARS,
     RECORD_CHARS,
@@ -238,11 +264,19 @@ from atlas_reviewer.rounds import (
 )
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
+    LEASE_LOST,
     TOOLCHAIN_ROOT,
     CreateRefusedError,
+    Session,
     SetupSpec,
     event_runner_name,
     lens_runner_name,
+    wakefulness_of,
+)
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
+from atlas_reviewer.sprite_gate import (
+    SpriteQueueExhausted,
+    review_gate,
 )
 from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
@@ -255,7 +289,7 @@ from atlas_reviewer.synthesis import (
     proposals_on,
     reconcile,
 )
-from atlas_reviewer.telemetry import ERROR, Telemetry
+from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
 from atlas_reviewer.tool_model import OpenRouterLensModel
 from atlas_reviewer.toolchain import ToolchainArchive
 from atlas_reviewer.tracing import (
@@ -278,7 +312,11 @@ NONCE_BYTES = 8
 # to it, with the truncation marker (#702, D83).
 # Continuation rounds per review. Each round re-runs the lenses that still
 # have unread files; a round that does not shrink the gap ends it earlier.
-MAX_CONTINUATIONS = 4
+# The count is a backstop, not the working limit (D1163): the review's
+# dollars and wall clock are what bound the rounds, and both scale with
+# the diff. At 4 the count itself stopped a 2 MB diff's review with
+# lenses still moving (Q26's third live run started all four rounds).
+MAX_CONTINUATIONS = 12
 HALTED_REASON = (
     "not started: an earlier call in this review stopped it "
     "(BYOK, a refused key, or a failed lens)"
@@ -290,6 +328,23 @@ SANDBOX_REFUSED_REASON = "not started: the sandbox could not be created"
 refusal's own text -- exception message and Sprites API URL -- is debug
 detail, kept on the trace and the telemetry; the draft and the post
 render this."""
+SPRITE_QUEUE_REASON = (
+    "not started: no Sprite slot freed before the review's deadline "
+    "reserved for the lens's own work"
+)
+"""The fixed reason a lens whose create waited out the org's capacity
+429s and ran out of queue time renders: the wait's own record -- the
+codes, the attempts, the seconds -- is on the trace and the telemetry,
+and the draft and the post render this."""
+SPRITE_QUEUE_REPROVISION_REASON = (
+    "not run: its re-provision found no Sprite slot before the review's "
+    "deadline reserved for the lens's own work"
+)
+"""The fixed reason a lens whose first runner already ran and failed,
+whose re-provision's create then waited out the org's capacity 429s and
+ran out of queue time, renders: "not started" would be false for a lens
+whose first runner ran, so this reason says the re-provision, and the
+note naming that runner is what the draft keeps beside it."""
 NO_ATTEMPT_REASON = "no attempt was recorded"
 """The fixed reason a lens whose runner left no attempt renders (issue
 #926): the runner's own note -- its error text -- stays on the Runner
@@ -800,6 +855,28 @@ def _re_provision_note(
     return "the create was refused" if report is None else scrub(report.note)
 
 
+# The fallback breaker's failure signature: a runner report's note with
+# the runner's own name replaced (every lens's runner name differs, and
+# the name is not what the signature is about) and the timing label the
+# runner's span wrapper prefixes its boundary errors with removed (the
+# label names the attempt's own seconds). What remains is the failure's
+# step and its own text, which is what repeating looks like.
+_LABELLED_AT_RE = re.compile(
+    r"^[^:]*?failed after \d+(?:\.\d+)?s \(\d+(?:\.\d+)?s into the run\): "
+)
+_RUNNER_TOKEN_RE = re.compile(r"cqa-rev-[a-z0-9-]+")
+_FALLBACK_SIGNATURE_CHARS = 200
+
+
+def _fallback_signature(note: str) -> str:
+    """The comparable shape of one pre-model runner failure: the timing
+    label and the runner's name out, the rest flattened and capped, so
+    two attempts' notes of the same failure sign the same."""
+    flat = _LABELLED_AT_RE.sub("", note)
+    flat = _RUNNER_TOKEN_RE.sub("<runner>", flat)
+    return " ".join(flat.split())[:_FALLBACK_SIGNATURE_CHARS]
+
+
 @dataclass
 class _Session:
     """What the runner session leaves behind for synthesis."""
@@ -863,6 +940,8 @@ def review_lens(
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     """Review `event` with one lens. The limits are resolved before any
     model, runner or ledger work. Brandon's provisional defaults are
@@ -924,6 +1003,8 @@ def review_lens(
             history=history,
             pr_body=pr_body,
             tool_log=tool_log,
+            ci_backing=ci_backing,
+            unpack=unpack,
         )
         single = synthesize(
             [ran.result],
@@ -948,6 +1029,15 @@ def review_lens(
         return _record_round(round_log, event, single, redactor, evidence_digest)
 
     return _traced_review(event, trace, redactor, one)
+
+
+def _limits_note(derivation: Derivation) -> str:
+    """The draft's controller text about the review's limits: the
+    ceiling's note (D68) and the repo wall's (D1165), which names a wall
+    the operator's bounds moved."""
+    return " ".join(
+        note for note in (derivation.ceiling_note, derivation.wall_note) if note
+    )
 
 
 def review_lenses(
@@ -980,6 +1070,9 @@ def review_lenses(
     delta: DeltaScope | None = None,
     path_ranks: PathRanks | None = None,
     operator_ceiling_max: Decimal | None = None,
+    operator_wall_max: float | Callable[[], float] | None = None,
+    installation: InstallationLimits | None = None,
+    tier_scale: TierScale | None = None,
     run_proposals: tuple[CommandProposal, ...] = (),
     approval_channel: ApprovalChannel | None = None,
     setup: SetupSpec | None = None,
@@ -990,6 +1083,9 @@ def review_lenses(
     history_source: Callable[[PrEvent], HistoryBundle | None] | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
+    fleet: ReviewFleet | None = None,
 ) -> AgenticReview:
     """Run every named lens, up to `pool_size` at once, then one combined
     verdict. Each lens gets its own runner name. A changed file a lens
@@ -1042,6 +1138,18 @@ def review_lenses(
     to the operator's max per review, and the clamp is named through
     D68's ceiling note.
 
+    D1163: the diff's size scales the derived review-wide limits past
+    `review_wide.SIZE_BASE_BYTES`. `operator_ceiling_max` also caps the
+    size-scaled default ceiling, and `operator_wall_max` caps the
+    size-scaled wall. Given as a callable it is read again after the
+    history acquisition, the last slow step before the review clock
+    starts.
+
+    D1169: `installation` carries the installation's settings-page
+    defaults for the ceiling and the wall. Each applies only when the
+    reviewed repo's `REVIEW.md` does not set that value, and is clamped
+    and noted the way the repo's own value is.
+
     D73: `evidence_digest` is the digest of the evidence snapshot this
     review gathered (the CI block's and the conversation's gathered data,
     `reassess.snapshot_digest`). It is stored with every attempt this
@@ -1085,18 +1193,48 @@ def review_lenses(
     limits refuse, or a reply that does not reconcile, fails the review
     closed with the findings standing unmerged."""
     funding = noted_funding_source()
-    read = review_md_ceiling(trees.base)
-    effective, clamp_note = clamp_repo_ceiling(read.value, operator_ceiling_max)
-    derived, derivation = derive_review_wide(
-        limits,
-        len(lenses),
-        picker_spend[0],
-        picker_spend[1],
-        repo_ceiling=effective,
-        repo_ceiling_note=(
-            f"{read.note} {clamp_note}".strip() if clamp_note else read.note
-        ),
+    # The ceiling read holds the run's configured limits: a big
+    # merge-base tarball the run accepted is not re-refused at a default
+    # here, which would silently stand the default ceiling up for
+    # exactly the big repositories the raise exists for.
+    config = read_repo_config(trees.base, unpack)
+    read = config.ceiling
+    ceiling_set, ceiling_source = pick_ceiling(read.value, installation)
+    effective, clamp_note = clamp_repo_ceiling(
+        ceiling_set, operator_ceiling_max, ceiling_source
     )
+    wall_set, wall_source = pick_wall(config.wall.value, installation)
+
+    def derive() -> tuple[Limits, Derivation]:
+        return derive_review_wide(
+            limits,
+            len(lenses),
+            picker_spend[0],
+            picker_spend[1],
+            repo_ceiling=effective,
+            repo_ceiling_note=" ".join(
+                note for note in (read.note, clamp_note, config.wall.note) if note
+            ),
+            # D1165: the repo's own wall, from the same merge-base read;
+            # D1169: else the installation's default.
+            repo_wall_s=wall_set,
+            repo_wall_source=wall_source,
+            # D1163: a diff past the base size scales the derived limits,
+            # up to the operator's max per review and longest wall. A
+            # callable cap is read at each derivation: it is what is left
+            # of a cap counted from the command's start.
+            diff_bytes=len(diff.encode("utf-8")),
+            ceiling_max=operator_ceiling_max,
+            wall_max_s=(
+                operator_wall_max()
+                if callable(operator_wall_max)
+                else operator_wall_max
+            ),
+            # D1177: the model tier's price and wall factors.
+            tier_scale=tier_scale,
+        )
+
+    derived, derivation = derive()
     refusal = _credit_refusal(model, derivation.per_lens_usd)
     if refusal:
         # The key's remaining credit cannot fund the review's smallest
@@ -1115,7 +1253,7 @@ def review_lenses(
         error = synthesize(
             stopped,
             spend=spend,
-            ceiling_note=derivation.ceiling_note,
+            ceiling_note=_limits_note(derivation),
             endpoint_class=endpoint_class(model),
             funding_source=funding,
         )
@@ -1150,6 +1288,7 @@ def review_lenses(
                     contract or finding_contract(),
                     active,
                     redactor,
+                    unpack=unpack,
                 )
             return error
 
@@ -1166,55 +1305,249 @@ def review_lenses(
     # silently dropped the fixture's bundle on the eval path).
     if history_source is not None:
         history = history_source(event)
-    return _traced_review(
-        event,
-        trace,
-        redactor,
-        lambda active: _review_lenses(
-            active,
+        if callable(operator_wall_max):
+            # The acquisition can take minutes and the review clock has
+            # not started: derive again so the time it took comes off
+            # what is left of the wall's cap (D1163, review round 3).
+            derived, derivation = derive()
+    try:
+        return _traced_review(
             event,
-            lenses,
-            diff,
-            trees,
-            library=library,
-            model=model,
-            limits=limits,
-            ledger=ledger,
-            sprites=sprites,
-            runner_ledger=runner_ledger,
-            redactor=redactor,
-            clock=clock,
-            context=context,
-            context_omissions=context_omissions,
-            round_log=round_log,
-            prior_chars=prior_chars,
-            telemetry=telemetry,
-            nonce=nonce,
-            bridge_root=bridge_root,
-            contract=contract,
-            task_socket=task_socket,
-            model_for=model_for,
-            resolved=derived,
-            derivation=derivation,
-            picker_spend=picker_spend,
-            evidence_digest=evidence_digest,
-            delta=delta,
-            path_ranks=path_ranks,
-            run_proposals=run_proposals,
-            approval_channel=approval_channel,
-            setup=setup,
-            python_candidates=python_candidates,
-            toolchain=toolchain,
-            toolchain_root=toolchain_root,
-            history=history,
-            pr_body=pr_body,
-            # The eval run's diagnostic sink reaches the lenses only
-            # through this pass-through; dropping it here made every
-            # --tool-log file empty while the lenses made their calls
-            # (the validation run's blocker 3).
-            tool_log=tool_log,
-        ),
+            trace,
+            redactor,
+            lambda active: _review_lenses(
+                active,
+                event,
+                lenses,
+                diff,
+                trees,
+                library=library,
+                model=model,
+                limits=limits,
+                ledger=ledger,
+                sprites=sprites,
+                runner_ledger=runner_ledger,
+                redactor=redactor,
+                clock=clock,
+                context=context,
+                context_omissions=context_omissions,
+                round_log=round_log,
+                prior_chars=prior_chars,
+                telemetry=telemetry,
+                nonce=nonce,
+                bridge_root=bridge_root,
+                contract=contract,
+                task_socket=task_socket,
+                model_for=model_for,
+                resolved=derived,
+                derivation=derivation,
+                picker_spend=picker_spend,
+                evidence_digest=evidence_digest,
+                delta=delta,
+                path_ranks=path_ranks,
+                run_proposals=run_proposals,
+                approval_channel=approval_channel,
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                history=history,
+                pr_body=pr_body,
+                # The eval run's diagnostic sink reaches the lenses only
+                # through this pass-through; dropping it here made every
+                # --tool-log file empty while the lenses made their calls
+                # (the validation run's blocker 3).
+                tool_log=tool_log,
+                ci_backing=ci_backing,
+                fleet=fleet,
+                unpack=unpack,
+            ),
+        )
+    finally:
+        if fleet is not None:
+            fleet.dispose()
+
+
+def _start_background_sweep(
+    event: PrEvent,
+    diff: str,
+    trees: SourceTrees,
+    names: Sequence[str],
+    shared_sweep: SharedSweep,
+    *,
+    sprites: SpritesApi,
+    runner_ledger: RunnerLedger,
+    redactor: Redactor,
+    clock: Clock,
+    telemetry: Telemetry | None,
+    deadline: float,
+    gate: threading.Semaphore | None,
+    create_retries: int,
+    bridge_root: str,
+    setup: SetupSpec | None,
+    python_candidates: Sequence[str] | None,
+    toolchain: ToolchainArchive | None,
+    toolchain_root: str,
+    spend: Spend,
+    changed: frozenset[str],
+    unpack: UnpackLimits = DEFAULT_UNPACK,
+) -> None:
+    """The review's mutant sweep, off the lenses' critical path (speed
+    item 1, 2026-12-07): a dedicated runner created through the same
+    create gate as the lenses', and the sweep started in a background
+    thread the moment that Sprite is ready -- concurrent with the
+    grounding pass and the first wave's model work, where the old path
+    ran the sweep on the first sweep lens's own runner, after the
+    grounding pass, before that lens's first model call. The sweep lenses
+    read the background's verdicts through the shared memo (bounded by
+    the review's remaining wall); no lens ever runs a second sweep behind
+    the claim.
+
+    Nothing starts when no selected lens reads sweep evidence or the diff
+    carries no changed condition to sweep: the memo stays unclaimed and
+    the lenses keep the owner path -- which, with no specs, dispatches
+    nothing. The runner is destroyed by `run_bridge`'s own lifecycle; a
+    sweep the review outlives ends at the review's wall (the thread is a
+    daemon and the runner's watchdog destroys it at the deadline).
+
+    The specs are computed here, from the controller's own copy of the
+    head tree, and reserved on the memo before any lens starts -- the
+    lenses compute the same specs from the same bytes, so the memo's key
+    matches. A refused create leaves the memo finished with no verdicts:
+    the sweep lenses get no evidence, the way a failed shared sweep
+    already degrades, and so does a review the decision calls off
+    (`spend.halted`: the halt happened before the sweep had a reader)."""
+    # A review the decision calls off -- `spend.halted` -- starts no
+    # sweep either: the halt happened before the sweep had a reader.
+    if spend.halted:
+        return
+    selected = sweep_lenses(os.environ) & set(names)
+    note = current_review()
+    if not selected:
+        return
+    try:
+        files = tree_files(trees.head)
+    except (tarfile.TarError, OSError, EOFError):
+        return
+    specs = sweep_specs(diff, files, SWEEP_CAP)
+    if not specs:
+        return
+    if not shared_sweep.claim_background():
+        return
+    if note is not None:
+        note.set("atlas.sweep.background", "; ".join(spec.path for spec in specs))
+    if telemetry is not None:
+        telemetry.record("mutant sweep", "background start", {"specs": len(specs)})
+    deadline_s = max(deadline - clock.monotonic(), 0.0)
+
+    def body(bridge: Bridge) -> str:
+        try:
+            verdicts = bridge.sweep(
+                specs,
+                clock=clock,
+                budget_s=min(SWEEP_BUDGET_S, max(deadline - clock.monotonic(), 0.0)),
+            )
+        except (BoundaryError, StreamTimeoutError):
+            verdicts = None
+        shared_sweep.complete(specs, verdicts)
+        if telemetry is not None:
+            telemetry.record(
+                "mutant sweep",
+                "background done",
+                {"verdicts": "none" if verdicts is None else len(verdicts)},
+            )
+        return "the mutant sweep finished"
+
+    def run() -> None:
+        try:
+            report = run_bridge(
+                sprites,
+                runner_ledger,
+                trees,
+                body,
+                redactor=redactor,
+                changed=changed,
+                name=lens_runner_name(event, "mutant-sweep"),
+                deadline_s=deadline_s,
+                clock=clock,
+                telemetry=telemetry,
+                root=f"{bridge_root}-sweep",
+                create_gate=gate,
+                create_retries=create_retries,
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                unpack=unpack,
+            )
+            if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
+                # A report without the body having run -- the tool-limits
+                # refusal, the upload cap, a deadline already spent --
+                # would otherwise end the thread silently with the waiters
+                # still parked on it; the degraded outcome is named in the
+                # telemetry, absent from the block.
+                telemetry.record(
+                    "mutant sweep",
+                    "background failed",
+                    {"status": report.status.value},
+                    status=ERROR,
+                )
+        except BaseException as exc:  # noqa: BLE001 - the thread is never joined
+            # A refused create, a lost api, anything else: the waiting
+            # lenses stop waiting and read no evidence, exactly the way a
+            # failed shared sweep degrades. The thread is never joined, so
+            # the failure is recorded here, never raised into nothing.
+            shared_sweep.finish_background()
+            if telemetry is not None:
+                telemetry.record(
+                    "mutant sweep", "background failed", {"error": str(exc)}
+                )
+            return
+        finally:
+            # The release cannot depend on the body having run:
+            # `run_bridge` can return a failed report before the body --
+            # the tool-limits refusal, the upload cap, a deadline already
+            # spent -- and the body is what completes the memo. Idempotent
+            # after `complete`: the event is already set.
+            shared_sweep.finish_background()
+
+    _start_sweep_thread(run, shared_sweep, telemetry, spend)
+
+
+def _start_sweep_thread(
+    run: Callable[[], None],
+    shared_sweep: SharedSweep,
+    telemetry: Telemetry | None,
+    spend: Spend,
+) -> None:
+    """The background sweep's thread launch: a daemon thread running the
+    sweep under the review's own span context, a halt that landed between
+    the review's own off-decision and this launch -- a concurrent lens's
+    refusal can land that fast -- starting no sweep at all, because a
+    stopped review provisions no Sprite for its optional pre-pass, and a
+    start that raised -- thread exhaustion, an interpreter already
+    shutting down -- releasing the waiters itself, because a sweep nobody
+    will run must not park them; the outcome is named in the telemetry."""
+    if spend.halted:
+        shared_sweep.finish_background()
+        if telemetry is not None:
+            telemetry.record("mutant sweep", "background skipped", {"why": "halted"})
+        return
+    context = copy_context()
+    thread = threading.Thread(
+        target=context.run, args=(run,), daemon=True, name="atlas-mutant-sweep"
     )
+    try:
+        thread.start()
+    except BaseException as exc:  # noqa: BLE001 - the thread never started
+        shared_sweep.finish_background()
+        if telemetry is not None:
+            telemetry.record(
+                "mutant sweep",
+                "background failed",
+                {"error": str(exc)},
+                status=ERROR,
+            )
 
 
 def _review_lenses(
@@ -1257,6 +1590,9 @@ def _review_lenses(
     history: HistoryBundle | None = None,
     pr_body: str = "",
     tool_log: Callable[[str], None] | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
+    fleet: ReviewFleet | None = None,
 ) -> AgenticReview:
     funding = noted_funding_source()
     files = split_files(diff)
@@ -1302,6 +1638,43 @@ def _review_lenses(
         names = planned
 
     gate = threading.BoundedSemaphore(resolved.create_concurrency)
+    # The org's Sprite gate, when the api is a live Sprites client: the
+    # lens workers queue for its slots in fair order, and every create
+    # this review sends waits the org's capacity 429s out under the
+    # review's own deadline instead of failing lenses over a busy org.
+    # A client that names no org -- a fake, the local runner -- is gated
+    # by nothing, and keeps the behavior it tests.
+    org_gate = review_gate(
+        sprites,
+        clock=clock,
+        deadline=deadline,
+        reserve_s=resolved.lens_wall_s,
+        telemetry=telemetry,
+    )
+    if org_gate is not None:
+        sprites = org_gate
+    if fleet is not None and names:
+        # The base's prepare starts after the delta prelude names the
+        # lenses that will actually run: a review whose every lens is
+        # reused creates, stages and checkpoints nothing. It runs in the
+        # fleet's own thread while the pool spins up and the lenses make
+        # their first model calls, and the lenses wait on it only as long
+        # as it is still running (fleet.base()). The fleet takes the
+        # gated api, so the base's create waits the org's capacity 429s
+        # out under the review's deadline exactly as every lens's does.
+        fleet.api = sprites
+        fleet.start(
+            trees=trees,
+            root=f"{bridge_root}-base",
+            unpack=unpack,
+            setup=setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            history_bundle=history.bundle if history is not None else None,
+            history_base=history.base_sha if history is not None else "",
+            deadline_s=max(deadline - clock.monotonic(), 0.0),
+        )  # fmt: skip
     runner_setup = setup
     # The controller's pre-passes run once per review, not once per lens:
     # the first lens to reach each runs it on its own runner and the
@@ -1310,34 +1683,67 @@ def _review_lenses(
     # pool's lenses and their continuations.
     shared_sweep = SharedSweep()
     shared_grounding = SharedGrounding(lenses=frozenset(names))
+    # The prompt-cache write barrier (speed item 4): the review's one
+    # barrier, so the lenses' identical first calls converge on one write.
+    shared_cache_write = SharedCacheWrite()
+    _start_background_sweep(
+        event,
+        diff,
+        trees,
+        names,
+        shared_sweep,
+        sprites=sprites,
+        runner_ledger=runner_ledger,
+        redactor=redactor,
+        clock=clock,
+        telemetry=telemetry,
+        deadline=deadline,
+        gate=gate,
+        create_retries=resolved.create_retries,
+        bridge_root=bridge_root,
+        setup=runner_setup,
+        python_candidates=python_candidates,
+        toolchain=toolchain,
+        toolchain_root=toolchain_root,
+        spend=spend,
+        changed=changed,
+        unpack=unpack,
+    )
+    first_provisions = _FirstProvisions()
 
-    def run(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
+    def run(
+        lens: str,
+        assigned: frozenset[str],
+        index: int,
+        resume: tuple[tuple[str, int], ...] = (),
+    ) -> _LensRun:
         if spend.halted:
             return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
         if clock.monotonic() >= deadline:
             return _not_run(trace, lens, index, assigned, LATE_REASON, spend)
+        slot = org_gate.acquire_slot(lens) if org_gate is not None else None
+        if org_gate is not None and slot is None:
+            return _queued_out_lens_run(trace, lens, index, assigned, spend, telemetry)
         try:
-            return _run_lens(lens, assigned, index)
-        except CreateRefusedError as exc:
-            # A capacity refusal on one lens's runner is that lens's
-            # problem (#690): the review keeps every other lens's result,
-            # and this one is NOT RUN with why, so the draft cannot approve.
-            # A refusal of the re-provision's own create carries the
-            # re-provision note, so the draft still names it. The refusal's
-            # own text is debug detail (issue #926): the fixed reason is
-            # what the draft and the post render, and the trace and the
-            # telemetry keep the refusal itself.
-            return _not_run(
-                trace, lens, index, assigned, SANDBOX_REFUSED_REASON, spend,
-                reprovision_note=getattr(exc, "reprovision_note", ""),
-                telemetry=telemetry,
-                recorded=str(exc),
-            )  # fmt: skip
-        except BaseException:
-            spend.halt()
-            raise
+            return _granted_lens_run(
+                trace,
+                lens,
+                index,
+                assigned,
+                spend,
+                telemetry,
+                lambda: _run_lens(lens, assigned, index, resume),
+            )
+        finally:
+            if slot is not None:
+                slot.release()
 
-    def _run_lens(lens: str, assigned: frozenset[str], index: int) -> _LensRun:
+    def _run_lens(
+        lens: str,
+        assigned: frozenset[str],
+        index: int,
+        resume: tuple[tuple[str, int], ...],
+    ) -> _LensRun:
         return _traced_lens(
             trace,
             event,
@@ -1380,6 +1786,12 @@ def _review_lenses(
             tool_log=tool_log,
             shared_sweep=shared_sweep,
             shared_grounding=shared_grounding,
+            shared_cache_write=shared_cache_write,
+            ci_backing=ci_backing,
+            resume=resume,
+            unpack=unpack,
+            fleet=fleet,
+            first_provisions=first_provisions,
         )
 
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
@@ -1395,8 +1807,7 @@ def _review_lenses(
         # the draft's ordering, mint ids and clean-run supersession are
         # exactly what they were.
         completed: dict[int, _LensRun] = {}
-        for future in as_completed(futures):
-            ran = future.result()
+        for ran in _each_settled(futures):
             completed[ran.result.index] = ran
             runs = [completed[index] for index in sorted(completed)]
             _record_progress(
@@ -1405,6 +1816,7 @@ def _review_lenses(
     runs = _continuation_rounds(
         runs, run, changed, library, spend, resolved, clock, deadline,
         telemetry, names, funding,
+        fleet=fleet,
     )  # fmt: skip
     _record_progress(
         telemetry,
@@ -1441,7 +1853,7 @@ def _review_lenses(
         flagged,
         context_omissions=omissions,
         other_pull_requests=other_pull_requests,
-        ceiling_note=derivation.ceiling_note,
+        ceiling_note=_limits_note(derivation),
         rerank_note=_rerank_note(files, path_ranks, redactor),
         grounding=grounding,
         endpoint_class=endpoint_class(model),
@@ -1483,6 +1895,7 @@ def _review_lenses(
             trace,
             redactor,
             pr_body,
+            unpack=unpack,
         )
         # The reused lenses' D73 re-assessment (round-1 review of #760,
         # Major B) composes after the carry-forward: its priors are the
@@ -1511,6 +1924,7 @@ def _review_lenses(
             trace,
             redactor,
             pr_body,
+            unpack=unpack,
         )
     _record_decisions(telemetry, decisions, decision_failure)
     return _record_round(
@@ -1555,7 +1969,7 @@ def _prior_digest(records: Sequence[RoundRecord]) -> str:
 
 def _continuation_rounds(
     runs: list[_LensRun],
-    run: Callable[[str, frozenset[str], int], _LensRun],
+    run: Callable[..., _LensRun],
     changed: frozenset[str],
     library: LensLibrary,
     spend: Spend,
@@ -1565,11 +1979,28 @@ def _continuation_rounds(
     telemetry: Telemetry | None,
     names: Sequence[str],
     funding_source: str = "",
+    fleet: ReviewFleet | None = None,
 ) -> list[_LensRun]:
     """The continuation rounds (D44): each round hands every lens with
     unread files its own continuation, for up to `MAX_CONTINUATIONS`
     rounds while a call and the review clock remain; a round that does
-    not shrink the gap ends it earlier."""
+    not shrink the gap ends it earlier. A continuation is handed where the
+    lens's earlier entries stopped in each file (D1130), so it reads on
+    from there; a round that finishes no file but moves a file's chain
+    forward has shrunk the gap.
+
+    A round runs when any lens moved, so a lens whose own last
+    continuation moved nothing would be handed the same files at the
+    same offsets again. That hand-off is the ledger entry it has already
+    settled: it would be reused without a model call and listed as a new
+    entry that repeats the last one's counts. Such a lens is left out of
+    the round; its files stay unread on the entry that did run.
+
+    A lens whose runner failed on the review's shared fallback failure
+    is left out too, once the fleet's breaker has tripped: its runner
+    never read anything, and handing it a fresh Sprite repeats the step
+    the whole review's fallback path just proved broken."""
+    handed: dict[str, tuple[frozenset[str], tuple[tuple[str, int], ...]]] = {}
     for _ in range(MAX_CONTINUATIONS):
         if spend.halted:
             break
@@ -1585,22 +2016,68 @@ def _continuation_rounds(
             or clock.monotonic() >= deadline
         ):
             break
-        before = _pending_pairs(pending)
+        resume = _resume_by_lens(results)
+        before = _pending_pairs(pending, resume)
         for lens, paths in pending.items():
-            runs.append(run(lens, paths, len(runs) + 1))
+            at = tuple(
+                (path, offset)
+                for path, offset in sorted(resume.get(lens, {}).items())
+                if path in paths
+            )
+            if handed.get(lens) == (paths, at):
+                continue
+            if _continuation_blocked(runs, lens, fleet, telemetry):
+                continue
+            handed[lens] = (paths, at)
+            runs.append(run(lens, paths, len(runs) + 1, at))
             _record_progress(
                 telemetry, names, runs, spend, changed, funding_source=funding_source
             )
+        ended = tuple(ran.result for ran in runs)
         after = {
             lens: paths
-            for lens, paths in _pending_by_lens(
-                tuple(ran.result for ran in runs), changed
-            ).items()
+            for lens, paths in _pending_by_lens(ended, changed).items()
             if library.body(lens) is not None
         }
-        if not before - _pending_pairs(after):
+        if not before - _pending_pairs(after, _resume_by_lens(ended)):
             break
     return runs
+
+
+def _continuation_blocked(
+    runs: Sequence[_LensRun],
+    lens: str,
+    fleet: ReviewFleet | None,
+    telemetry: Telemetry | None,
+) -> bool:
+    """Whether the fleet's fallback breaker stops this lens's
+    continuation: the prepared base never prepared, the breaker tripped
+    on a shared failure, and this lens's own standing report is a
+    fallback runner that failed like the recorded ones -- a fresh runner
+    would repeat the review's broken step, not read its files. The skip
+    is its own event, so the events file shows the round was bounded on
+    purpose."""
+    if fleet is None or not fleet.tripped():
+        return False
+    ran = _latest_run(runs, lens)
+    report = ran.report if ran is not None else None
+    if report is None or report.status is not RunnerStatus.FAILED:
+        return False
+    if not fleet.fallback_failed_like(_fallback_signature(report.note)):
+        return False
+    if telemetry is not None:
+        telemetry.record("fleet", "continuation skipped", {"lens": lens})
+    return True
+
+
+def _latest_run(runs: Sequence[_LensRun], lens: str) -> _LensRun | None:
+    """The lens's most recent run, or None when it has none: the
+    standing report the continuation gate reads."""
+    found: _LensRun | None = None
+    for ran in runs:
+        if ran.result.lens == lens:
+            found = ran
+    return found
 
 
 def _traced_review(
@@ -1721,6 +2198,105 @@ class _ReprovisionedRefusal(CreateRefusedError):
         self.reprovision_note = reprovision_note
 
 
+class SpriteReprovisionQueueExhausted(SpriteQueueExhausted):
+    """The slot queue ran out on the re-provision's own create: the
+    lens's first runner already ran and failed, so the lens did not go
+    unstarted, and the note naming that runner is what the draft keeps
+    beside the queue's own reason."""
+
+    def __init__(self, message: str, reprovision_note: str = "") -> None:
+        super().__init__(message)
+        self.reprovision_note = reprovision_note
+
+
+def _queue_reason(exc: CreateRefusedError) -> str:
+    """The queue exhaustion's fixed reason: a queue that ran out before
+    the lens's first create says not started; one that ran out on the
+    re-provision's own create says the re-provision, because that lens's
+    first runner already ran."""
+    if isinstance(exc, SpriteReprovisionQueueExhausted):
+        return SPRITE_QUEUE_REPROVISION_REASON
+    return SPRITE_QUEUE_REASON
+
+
+def _queued_out_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    spend: Spend,
+    telemetry: Telemetry | None,
+) -> _LensRun:
+    """The queue ran past the reserve: no slot, no attempt. Running on
+    would put this lens's Sprite outside the cap the queue exists to
+    keep, inside the wall the reserve protects -- the exhaustion is
+    already in the telemetry, and the queue's own reason is what the
+    draft renders."""
+    return _not_run(
+        trace, lens, index, assigned, SPRITE_QUEUE_REASON, spend,
+        telemetry=telemetry,
+    )  # fmt: skip
+
+
+def _granted_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    spend: Spend,
+    telemetry: Telemetry | None,
+    run: Callable[[], _LensRun],
+) -> _LensRun:
+    """One granted lens's attempt. A halt that landed while the lens
+    queued for its org slot is observed here, at the grant -- the review
+    that stopped provisions no Sprite -- and a create refusal is that
+    lens's NOT RUN, mapped by `_refused_lens_run`; any other failure
+    halts the spend and propagates."""
+    if spend.halted:
+        return _not_run(trace, lens, index, assigned, HALTED_REASON, spend)
+    try:
+        return run()
+    except CreateRefusedError as exc:
+        return _refused_lens_run(trace, lens, index, assigned, exc, spend, telemetry)
+    except BaseException:
+        spend.halt()
+        raise
+
+
+def _refused_lens_run(
+    trace: ReviewTrace,
+    lens: str,
+    index: int,
+    assigned: frozenset[str],
+    exc: CreateRefusedError,
+    spend: Spend,
+    telemetry: Telemetry | None,
+) -> _LensRun:
+    """A create refused on one lens's runner is that lens's problem
+    (#690): the review keeps every other lens's result, and this one is
+    NOT RUN with why, so the draft cannot approve. A refusal of the
+    re-provision's own create carries the re-provision note, so the
+    draft still names it. A queue that ran past the reserve is its own
+    reason: the org never gave this lens a slot in time, and the reason
+    says that, not the sandbox -- and a queue that ran out on the
+    re-provision's own create says the lens's first runner, because that
+    lens did start. The refusal's own text is debug detail (issue #926):
+    the fixed reason is what the draft and the post render, and the
+    trace and the telemetry keep the refusal itself."""
+    if isinstance(exc, SpriteQueueExhausted):
+        return _not_run(
+            trace, lens, index, assigned, _queue_reason(exc), spend,
+            reprovision_note=getattr(exc, "reprovision_note", ""),
+            telemetry=telemetry, recorded=str(exc),
+        )  # fmt: skip
+    return _not_run(
+        trace, lens, index, assigned, SANDBOX_REFUSED_REASON, spend,
+        reprovision_note=getattr(exc, "reprovision_note", ""),
+        telemetry=telemetry,
+        recorded=str(exc),
+    )  # fmt: skip
+
+
 @dataclass
 class _LensRun:
     result: LensResult
@@ -1732,6 +2308,39 @@ class _LensRun:
     """This lens's earlier runners' reports, when the lens was
     re-provisioned: every runner's report is kept, so an unverified
     delete of any of them is named in the draft."""
+
+
+def _each_settled(futures: Sequence[Future[_LensRun]]) -> Iterator[_LensRun]:
+    """Each lens future's run, as the futures complete, and then the
+    first unexpected exception (#668).
+
+    Every future is collected before an exception is raised: raising at
+    the first one left the lenses that settled after it with no progress
+    record, and dropped any later exception unseen. The exception
+    raised is still the first one ``as_completed`` yields (completion
+    order for the futures still running when collection starts), once
+    every future has completed, with the type names of the later ones
+    as a note on it. A BaseException that is not an Exception is not
+    held back: it is raised when its future completes, and it carries
+    the type names of any exceptions held before it as a note."""
+    raised: list[Exception] = []
+    for future in as_completed(futures):
+        exc = future.exception()
+        if exc is None:
+            yield future.result()
+        elif isinstance(exc, Exception):
+            raised.append(exc)
+        else:
+            if raised:
+                kinds = ", ".join(type(held).__name__ for held in raised)
+                exc.add_note(f"{len(raised)} lens future(s) raised before it: {kinds}")
+            raise exc
+    if raised:
+        first, later = raised[0], raised[1:]
+        if later:
+            kinds = ", ".join(type(exc).__name__ for exc in later)
+            first.add_note(f"{len(later)} more lens future(s) raised: {kinds}")
+        raise first
 
 
 def _record_progress(
@@ -1887,6 +2496,12 @@ def _review_one(
     tool_log: Callable[[str], None] | None = None,
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
+    shared_cache_write: SharedCacheWrite | None = None,
+    fleet: ReviewFleet | None = None,
+    first_provisions: _FirstProvisions | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
+    resume: tuple[tuple[str, int], ...] = (),
+    unpack: UnpackLimits = DEFAULT_UNPACK,
     trace: ReviewTrace,
 ) -> _LensRun:
     # The per-call bounds only; the cross-limit relations were checked by
@@ -1945,7 +2560,7 @@ def _review_one(
         # A continuation is its own ledger entry. The lens's own attempt
         # stays settled when it left files unread (D42); this entry is the
         # coordinator assigning those files, not a retry of that attempt.
-        ledger_lens = f"{lens}#{_scope_digest(scope)}"
+        ledger_lens = f"{lens}#{_scope_digest(scope, resume)}"
     else:
         # The run's scope is part of the entry's identity (round-5
         # review of #748): the ledger is deployment-wide, and a delta
@@ -1997,6 +2612,7 @@ def _review_one(
             trace,
             deadline,
             pr_body,
+            unpack=unpack,
         )
     session = _Session()
     scrubber = Redactor(
@@ -2017,7 +2633,7 @@ def _review_one(
     # The join is `first_turn`'s own, so the paged path's text is what it
     # always was.
     shared_context = context_turn(event, context, fence_nonce)
-    files_listing = files_turn(diff, scope, ranks, fence_nonce)
+    files_listing = files_turn(diff, scope, ranks, fence_nonce, resume)
     job = LensJob(
         lens,
         body,
@@ -2025,7 +2641,7 @@ def _review_one(
         contract,
         first_turn_from(shared_context, files_listing),
         scope,
-        read_sources(trees.head, diff, scope),
+        read_sources(trees.head, diff, scope, unpack),
         fence_nonce,
         trees.head,
         diff,
@@ -2033,6 +2649,8 @@ def _review_one(
         files_listing=files_listing,
         pr_body=pr_body,
         tool_log=tool_log,
+        resume=resume,
+        unpack=unpack,
     )
     name = runner_name or event_runner_name(event)
     # D1084: the attempt's bridge budget follows the diff this lens is
@@ -2046,12 +2664,21 @@ def _review_one(
     def in_session(bridge: Bridge) -> str:
         session.bridges.append(bridge)
         digest = name.rsplit("-", 1)[-1]
-        with lens_hold(bridge.session, digest, task_socket):
+        hold = _lens_hold(
+            hold_now[0] or LEASE_LOST.get(),
+            sprites,
+            bridge.session,
+            digest,
+            task_socket,
+            lens,
+            telemetry,
+        )
+        with hold:
             return _attempts(
                 lens_trace.wrap_bridge(bridge), job, traced_model,
                 spend, clock, ledger, key, resolved,
                 deadline, started, session, scrub, evidence_digest,
-                shared_sweep, shared_grounding,
+                shared_sweep, shared_grounding, shared_cache_write, ci_backing,
             )  # fmt: skip
 
     def run_bridge_call(**overrides: Any) -> RunnerReport:
@@ -2065,20 +2692,67 @@ def _review_one(
             create_retries=create_retries,
             approvals=approvals,
             session_limits=session_limits,
+            unpack=unpack,
             **overrides,
         )  # fmt: skip
 
+    hold_now = [True]
+
     def provision() -> RunnerReport:
         """One provisioning of this lens's runner and staging of the
-        trees: a fresh, nonce-owned Sprite each time it is called."""
+        trees: a fresh, nonce-owned Sprite each time it is called. The
+        lens's first provisioning this review takes the review's fork
+        from the prepared base when the review runs one; every later one
+        -- the re-provision behind a failed runner, a continuation --
+        provisions this lens's own Sprite the way the review has always
+        done, which is the bounded fallback. The hold follows the
+        provisioning: a forked runner runs hold-less under its keep-awake
+        lease, and a lens's own runner takes the exec-based task hold as
+        today."""
+        if fleet is None or first_provisions is None or first_provisions.taken(lens):
+            hold_now[0] = True
+            return run_bridge_call(
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                history_bundle=history.bundle if history is not None else None,
+                history_base=history.base_sha if history is not None else "",
+                unique_names=True,
+            )
+        prepared = fleet.base()
+        if prepared is None:
+            # The base never prepared: arm the review's fallback breaker
+            # with the base failure's own signature, so the fallback
+            # runners failing the same step are counted against it.
+            fleet.base_lost(_fallback_signature(fleet.failure_note()))
+            _record_fleet_fallback(
+                telemetry, scrub, lens, "the prepared base is unavailable"
+            )
+            hold_now[0] = True
+            return run_bridge_call(
+                setup=setup,
+                python_candidates=python_candidates,
+                toolchain=toolchain,
+                toolchain_root=toolchain_root,
+                history_bundle=history.bundle if history is not None else None,
+                history_base=history.base_sha if history is not None else "",
+                unique_names=True,
+            )
+        hold_now[0] = False
+        if telemetry is not None:
+            # The fork-versus-fallback decision's other half, per lens:
+            # which lens forked, from which base.
+            telemetry.record(
+                "fleet",
+                "forked from the base",
+                {"lens": lens, "base": prepared.name},
+            )
         return run_bridge_call(
-            setup=setup,
-            python_candidates=python_candidates,
-            toolchain=toolchain,
-            toolchain_root=toolchain_root,
+            fork_from=(prepared.name, prepared.checkpoint_id),
+            prepared_staged=prepared.staged,
             history_bundle=history.bundle if history is not None else None,
             history_base=history.base_sha if history is not None else "",
-            unique_names=True,
         )
 
     report, reprovision_note, earlier_reports = _provisioned_report(
@@ -2089,6 +2763,8 @@ def _review_one(
         scrub=scrub,
         telemetry=telemetry,
         lens=lens,
+        spend=spend,
+        fleet=fleet,
     )
     result = replace(
         _result(key, ledger.attempts(key), resolved, index),
@@ -2103,6 +2779,121 @@ def _review_one(
     return _LensRun(
         result, secrets, report, spend, flagged, earlier_reports=earlier_reports
     )
+
+
+@dataclass
+class _FirstProvisions:
+    """The lenses that have provisioned once this review. The fork-based
+    flow's stickiness is per lens across the whole review, not per
+    `review_lens` call: a continuation round is a fresh call, and without
+    the review-scoped holder it would fork from the base again -- up to a
+    fork per continuation against the beta's per-minute fork budget,
+    where the record says a continuation provisions the lens's own
+    Sprite. Workers share it; `taken` marks and answers under the lock."""
+
+    _lenses: set[str] = field(default_factory=set)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def taken(self, lens: str) -> bool:
+        """Mark the lens's first provisioning taken, and answer whether it
+        already was."""
+        with self._lock:
+            was = lens in self._lenses
+            self._lenses.add(lens)
+            return was
+
+
+def _record_fleet_fallback(
+    telemetry: Telemetry | None,
+    scrub: Callable[[str], str],
+    lens: str,
+    why: str,
+) -> None:
+    """One event per lens the fork-based flow sent down the per-lens
+    provisioning path instead (the prepared base unavailable): the reason
+    is controller text, the event is what makes a fleet-less review
+    diagnosable from the events file alone."""
+    if telemetry is None:
+        return
+    telemetry.record("fleet", "provisioning this lens's own runner",
+                     {"lens": lens, "why": scrub(why)})  # fmt: skip
+
+
+class _HeldLens:
+    """The controller-held task hold for one lens's own runner, with the
+    wakefulness decision it makes recorded: taken, and failed with the
+    hold's own evidence. A failed create raises out of `__enter__`, a
+    failed refresh out of `__exit__` -- both recorded here, the body's
+    own exceptions passed through untouched, never renamed into hold
+    failures. The hold's text goes to the events and the trace; a post
+    never carries it."""
+
+    def __init__(self, hold: LensHold, telemetry: Telemetry | None, lens: str) -> None:
+        self._hold = hold
+        self._telemetry = telemetry
+        self._lens = lens
+
+    def __enter__(self) -> Self:
+        try:
+            self._hold.__enter__()
+        except BoundaryError as exc:
+            self._failed(exc)
+            raise
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> bool:
+        if exc_type is not None:
+            return self._hold.__exit__(exc_type, exc, tb)
+        try:
+            return self._hold.__exit__(exc_type, exc, tb)
+        except BoundaryError as hold_exc:
+            self._failed(hold_exc)
+            raise
+
+    def _failed(self, exc: BoundaryError) -> None:
+        if self._telemetry is None:
+            return
+        self._telemetry.record(
+            "keepalive",
+            "lens task hold failed",
+            {"lens": self._lens, **failure_evidence(exc)},
+            status=ERROR,
+            error=str(exc),
+        )
+
+
+def _lens_hold(
+    wanted: bool,
+    sprites: SpritesApi,
+    session: Session,
+    digest: str,
+    task_socket: str,
+    lens: str,
+    telemetry: Telemetry | None,
+) -> AbstractContextManager[Any]:
+    """The wakefulness hold one lens's own runner runs under, decided
+    once here: a tasks-wakefulness backend takes the controller-held
+    guest task hold (`_HeldLens`, its own decision recorded); a
+    lease-wakefulness backend never does -- the control-plane lease its
+    provisioning took, and the execs' long polls when that lease was
+    lost, are the wakefulness -- and the decision is recorded, so the
+    events file tells a skipped hold from a forgotten one."""
+    if not wanted:
+        return nullcontext()
+    if wakefulness_of(sprites) == WAKEFULNESS_LEASE:
+        if telemetry is not None:
+            telemetry.record(
+                "keepalive",
+                "lens wakefulness decided",
+                {"lens": lens, "path": "control-plane lease; no guest task hold"},
+            )
+        return nullcontext()
+    return _HeldLens(lens_hold(session, digest, task_socket), telemetry, lens)
 
 
 def _record_lens_failure(
@@ -2150,25 +2941,48 @@ def _provisioned_report(
     scrub: Callable[[str], str],
     telemetry: Telemetry | None,
     lens: str,
+    spend: Spend | None,
+    fleet: ReviewFleet | None = None,
 ) -> tuple[RunnerReport, str, tuple[RunnerReport, ...]]:
     """One provisioning of the lens's runner, with the one re-provision
     behind it: a runner that failed -- or whose create was refused --
     before the lens's first model call is provisioned once more on a
-    fresh Sprite, bounded by what the review's wall has left. Returns the
+    fresh Sprite, bounded by what the review's wall has left -- and not
+    spent at all when the review has halted in the meantime, because a
+    stopped review provisions no Sprite. Returns the
     standing report, the re-provision note (empty when there was none),
     and the earlier runners' reports -- every runner's report is kept, so
     an unverified delete of the first reaches the draft. A refusal the
     wall cannot answer propagates: the caller's NOT RUN handling is what
-    a refused lens has always earned, never an assert."""
+    a refused lens has always earned, never an assert.
+
+    When the review's prepared base never prepared and a fallback runner
+    has already failed this failure's signature, the re-provision is
+    skipped: the failure is the review's shared environment repeating,
+    and a fresh Sprite would only repeat it -- the fleet's breaker is
+    what keeps a base-plus-fallback outage at one round of Sprites."""
     note = ""
     earlier: tuple[RunnerReport, ...] = ()
     try:
         first = provision()
-    except CreateRefusedError:
+    except CreateRefusedError as exc:
+        # A queue that ran past the reserve is not a refused create: the
+        # org had no slot to give and the wall no longer funds an
+        # attempt, so a re-provision can only repeat the wait against a
+        # smaller reserve -- the lens's NOT RUN handling owns it.
+        if isinstance(exc, SpriteQueueExhausted):
+            raise
         # A refused create can land after the wall -- the create loop's
         # give-up carries no trailing deadline check -- and with no time
         # left there is nothing to re-provision across.
-        if clock.monotonic() >= deadline or len(turns):
+        if (
+            clock.monotonic() >= deadline
+            or len(turns)
+            or (spend is not None and spend.halted)
+        ):
+            # A halt that landed before the re-provision is the same
+            # answer as a spent wall: the refusal propagates, and the
+            # stopped review creates no fresh Sprite.
             raise
         if telemetry is not None:
             telemetry.record(
@@ -2184,10 +2998,44 @@ def _provisioned_report(
         try:
             return provision(), note, earlier
         except CreateRefusedError as later:
+            if isinstance(later, SpriteQueueExhausted):
+                # The queue ran out on the re-provision's own create: the
+                # note naming the refused first create is what the draft
+                # keeps beside the queue's reason.
+                raise SpriteReprovisionQueueExhausted(str(later), note) from later
             raise _ReprovisionedRefusal(str(later), note) from later
     first_failure = _re_provision_note(first, len(turns), deadline, clock, scrub)
     if first_failure is None:
         return first, note, earlier
+    if spend is not None and spend.halted:
+        # The review stopped while this lens's first runner ran: the
+        # re-provision would create a Sprite the halted review will
+        # never use, so the failed first report stands and the note
+        # names the halt instead of a fresh Sprite.
+        return first, "the review halted before its re-provision", (first,)
+    if fleet is not None:
+        earlier_failure = fleet.fallback_failure(
+            lens, _fallback_signature(first_failure)
+        )
+        if earlier_failure:
+            # The breaker's own answer: this failure was already recorded
+            # -- by the failed base, or by another lens's fallback runner
+            # -- so the re-provision is skipped and named. The note is
+            # fixed controller text: the failure's own text stays on the
+            # trace and the telemetry, never in the draft.
+            if telemetry is not None:
+                telemetry.record(
+                    "fleet",
+                    "re-provision skipped",
+                    {"lens": lens, "like": earlier_failure},
+                )
+            skipped = (
+                "the first runner failed before the lens's first model call, "
+                "and the re-provision was skipped: the same failure already "
+                f"ended {earlier_failure}'s runner this review, so the "
+                "review stopped repeating it"
+            )
+            return (first, skipped, (first,))
     if telemetry is not None:
         telemetry.record(
             "runner", "re-provisioned", {"lens": lens, "why": first_failure}
@@ -2200,6 +3048,12 @@ def _provisioned_report(
     try:
         return provision(), note, (first,)
     except CreateRefusedError as exc:
+        if isinstance(exc, SpriteQueueExhausted):
+            # The queue ran out on the re-provision's own create: the
+            # lens's first runner already ran and failed, so "not
+            # started" would be false -- the re-provision's own reason
+            # says that, and the note naming the first runner is kept.
+            raise SpriteReprovisionQueueExhausted(str(exc), note) from exc
         raise _ReprovisionedRefusal(str(exc), note) from exc
 
 
@@ -2265,6 +3119,7 @@ def _reused_with_reassessment(
     trace: ReviewTrace,
     deadline: float,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> _LensRun:
     """The reuse path with D73's re-assessment wired: compose the reused
     result's effective findings from the settled outcome and every
@@ -2338,6 +3193,7 @@ def _reused_with_reassessment(
             clock,
             deadline,
             pr_body=pr_body,
+            unpack=unpack,
         )
     except Exception as exc:  # noqa: BLE001 - a supplementary call's failure must not fail the review
         # The last guard: whatever the call or its judging raised beyond
@@ -2382,6 +3238,7 @@ def _reassess_call(
     clock: Clock,
     deadline: float,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AttemptOutcome:
     """One bounded re-assessment call (D73): the prior findings and the
     review's context blocks in, one final reply out, quote-checked like an
@@ -2399,7 +3256,7 @@ def _reassess_call(
     spend the way one in the loop does. The settled call is reported to
     the eval run's usage sink under `reassess`, like the other
     controller calls, so the run's log carries it beside the lenses'."""
-    sources = read_sources(trees.head, diff, scope)
+    sources = read_sources(trees.head, diff, scope, unpack)
     request = TurnRequest(
         reassess_system(lens, body, contract, fence_nonce),
         (
@@ -2503,6 +3360,7 @@ def _reassess_call(
             trees.head,
             resolved.quote_tolerance,
             pr_body=pr_body,
+            unpack=unpack,
         )
     except ContractError as exc:
         return AttemptOutcome(
@@ -2937,6 +3795,7 @@ def _with_carryforward(
     trace: ReviewTrace,
     redactor: Redactor,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     """The delta review's carry-forward step (#702, D79): the earlier
     review's findings -- the round log's records at `delta_from`, read
@@ -3016,6 +3875,7 @@ def _with_carryforward(
             fence_nonce,
             contract,
             lens_trace.wrap_model(model),
+            unpack=unpack,
         )
     except Exception as exc:  # noqa: BLE001 -- a failed carry-forward keeps every prior finding
         result = CarryResult(
@@ -3191,6 +4051,7 @@ def _carry_call(
     fence_nonce: str,
     contract: str,
     traced_model: LensModel,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> CarryResult:
     """One bounded carry-forward call (#702): the prior findings and the
     incremental diff in, one final reply out, quote-checked through the
@@ -3212,7 +4073,7 @@ def _carry_call(
     # the payload: a re-statement quoting the payload's added lines
     # verifies against the head tree (they are head content), and its
     # removed runs are the range's deletions.
-    sources = read_sources(trees.head, payload, changed)
+    sources = read_sources(trees.head, payload, changed, unpack)
     checked_prior = [
         CheckedFinding(finding, QuoteSource.HEAD) for _id, finding in prior
     ]
@@ -3548,6 +4409,7 @@ def _reassess_reused_lens(
     scrub: Callable[[str], str],
     order: int,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> tuple[LensDecision, list[tuple[int, MintedFinding]], list[MintedFinding]]:
     """One reused lens's D73 re-assessment (round-1 review of #760,
     Major B): the trigger check against the digests, the bounded call on
@@ -3611,6 +4473,7 @@ def _reassess_reused_lens(
                 clock,
                 deadline,
                 pr_body=pr_body,
+                unpack=unpack,
             )
         except Exception as exc:  # noqa: BLE001 -- a supplementary call's failure must not fail the review
             outcome = AttemptOutcome(
@@ -3716,6 +4579,7 @@ def _with_reused_reassessment(
     trace: ReviewTrace,
     redactor: Redactor,
     pr_body: str = "",
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> tuple[AgenticReview, tuple[LensDecision, ...]]:
     """The reused lenses' D73 re-assessment (round-1 review of #760,
     Major B). Brandon's D73 is binding on the delta-reuse path exactly as
@@ -3797,6 +4661,7 @@ def _with_reused_reassessment(
             scrub,
             reassessed_count,
             pr_body,
+            unpack=unpack,
         )
         new_decision, lens_swaps, lens_additions = outcome
         swaps.extend(lens_swaps)
@@ -3839,10 +4704,18 @@ def _merge_note(seeded: str, note: str) -> str:
     return f"{seeded}; {note}" if note else seeded
 
 
-def _scope_digest(scope: frozenset[str]) -> str:
+def _scope_digest(scope: frozenset[str], resume: Sequence[tuple[str, int]] = ()) -> str:
     """The scope's short digest, the suffix that makes a lens ledger
-    entry scope-specific (round-5 review of #748)."""
-    return hashlib.sha256("\n".join(sorted(scope)).encode()).hexdigest()[:12]
+    entry scope-specific (round-5 review of #748). A continuation that
+    reads on from recorded offsets (D1130) is a different entry from
+    one over the same files from their start, so the offsets join the
+    digest; with none, the digest is what it was."""
+    text = "\n".join(sorted(scope))
+    if resume:
+        text += "\n\0" + "\n".join(
+            f"{offset}:{path}" for path, offset in sorted(resume)
+        )
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _attempts(
@@ -3861,6 +4734,8 @@ def _attempts(
     evidence_digest: str | None = None,
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
+    shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     step = next_step(ledger.attempts(key), limits.retries)
     while isinstance(step, RunAttempt):
@@ -3881,6 +4756,8 @@ def _attempts(
                 secrets=secrets_seen,
                 shared_sweep=shared_sweep,
                 shared_grounding=shared_grounding,
+                shared_cache_write=shared_cache_write,
+                ci_backing=ci_backing,
             )  # fmt: skip
         except ByokRefusedError as exc:
             # The refusal still leaves the loop, so the runner fails and
@@ -4245,11 +5122,16 @@ def files_turn(
     only: frozenset[str] | None,
     ranks: PathRanks | None,
     nonce: str,
+    resume: Sequence[tuple[str, int]] = (),
 ) -> str:
     """The first turn's per-lens half: the changed-files listing, fenced.
     `only` narrows the list to a continuation's files, so a continuation's
     half differs from the initial attempt's -- it stays outside the shared
-    prefix, in the first message after the lens skill."""
+    prefix, in the first message after the lens skill. `resume` is where
+    the lens's earlier entries stopped in a file's diff (D1130): such a
+    file's line says its pages before that byte offset are read and names
+    the offset to go on from."""
+    at = {path: offset for path, offset in resume if offset > 0}
     files = list(by_risk(split_files(diff)))
     order = "highest risk first"
     if ranks is not None and ranks.applies:
@@ -4261,16 +5143,38 @@ def files_turn(
         files = [f for f in files if f.path in only]
     listing = "\n".join(
         f"[{f.tier.label}] {f.path} (+{added} -{removed})"
+        + _resume_note(at.get(f.path, 0))
         for f in files
         for added, removed in (_counts(f.text),)
     )
-    return fence(
+    listed = fence(
         UntrustedBlock(
             "changed-files",
             RepoText(f"{len(files)} changed file(s), {order}:\n{listing}"),
         ),
         nonce,
     )
+    if not any(f.path in at for f in files):
+        return listed
+    return f"{_RESUME_LEAD}\n{listed}"
+
+
+def _resume_note(offset: int) -> str:
+    """A listed file's resume note: controller text and a controller
+    number, empty for a file to read from its start."""
+    if offset <= 0:
+        return ""
+    return f" -- read on from offset {offset}"
+
+
+# Controller text ahead of a continuation's listing (D1130), outside the
+# fence: the offsets in the listing are the controller's own numbers.
+_RESUME_LEAD = (
+    "An earlier run of this lens read some of these files' diffs part-way "
+    'and reported on what it read. A line that ends "read on from offset '
+    'N" names such a file: call diff_file for it with offset N and follow '
+    "every later page from there. Its pages before N are already reviewed."
+)
 
 
 def _counts(text: str) -> tuple[int, int]:
@@ -4311,6 +5215,7 @@ def status_line(review: AgenticReview) -> str:
         "withdrawn": _withdrawn_count(review),
         "round_log_note": _status_log_note(review.round_log_note),
         "limit_stop": _limit_stop(review),
+        "lens_summary": lens_summary(review),
     }
     if review.review_error:
         # The refused-key cause (D92), fixed controller text: the service
@@ -4353,12 +5258,7 @@ def _log_write_cause(exc: OSError) -> str:
     name = type(exc).__name__
     detail = exc.strerror or ""
     if not detail:
-        filename = "" if exc.filename is None else str(exc.filename)
-        parts = [
-            str(arg)
-            for arg in exc.args
-            if not isinstance(arg, int) and str(arg) != filename
-        ]
+        parts = [str(arg) for arg in exc.args if not isinstance(arg, int)]
         detail = "; ".join(parts)
     return f"{name}: {detail}" if detail else name
 
@@ -4378,6 +5278,44 @@ def _first_limit_stop(review: AgenticReview) -> LimitHit | None:
         if found is not None:
             return found
     return None
+
+
+def lens_summary(review: AgenticReview) -> list[dict[str, str | int]]:
+    """One record per lens entry for the status line (D1105): what the
+    ledger holds about that run's last attempt, as counts and controller
+    labels only. A lens with a continuation or a recovery run has an
+    entry, and so a record, for each run, told apart by `index`; a lens
+    a delta review reused has no entry and no record. No model text, reason or detail is carried, so nothing a pull
+    request wrote can reach a count a pipeline or the service log reads."""
+    return [_lens_record(r) for r in review.lenses]
+
+
+def _lens_record(r: LensResult) -> dict[str, str | int]:
+    record: dict[str, str | int] = {
+        "lens": r.lens,
+        "index": r.index,
+        "state": r.state.name.lower(),
+        "attempts": r.attempts,
+    }
+    o = r.outcome
+    if o is None:
+        return record
+    record.update(
+        {
+            "attestation": o.attestation.value,
+            "turns": o.turns,
+            "tool_calls": len(o.tools),
+            "findings": len(o.findings),
+            "dropped": len(o.dropped),
+            "unread_files": len(o.unread),
+            "causes": ",".join(sorted(c.name.lower() for c in o.causes)),
+            "nudges": ",".join(o.nudges),
+            "limit": o.limit_hit.limit if o.limit_hit is not None else "",
+            "diff_prefix": o.diff_prefix,
+            "page_masks": o.page_masks,
+        }
+    )
+    return record
 
 
 def _limit_stop(review: AgenticReview) -> dict[str, str] | None:
@@ -4749,8 +5687,38 @@ def _pending_by_lens(
     return pending
 
 
-def _pending_pairs(pending: dict[str, frozenset[str]]) -> set[tuple[str, str]]:
-    return {(lens, path) for lens, paths in pending.items() for path in paths}
+def _pending_pairs(
+    pending: dict[str, frozenset[str]],
+    resume: Mapping[str, Mapping[str, int]] | None = None,
+) -> set[tuple[str, str, int]]:
+    """Each lens's unread files with where its chain in each stands, so a
+    round is seen to move when a file is finished or read further."""
+    at = resume or {}
+    return {
+        (lens, path, at.get(lens, {}).get(path, 0))
+        for lens, paths in pending.items()
+        for path in paths
+    }
+
+
+def _resume_by_lens(lenses: Sequence[LensResult]) -> dict[str, dict[str, int]]:
+    """For each lens, where its entries' diff chains stopped in the files
+    they left unread (D1130): the furthest offset any of its entries
+    recorded for the path. A continuation's chain starts where the entry
+    before it stopped, so the furthest offset is the end of one unbroken
+    run of pages from the file's start. Only an entry whose final reply
+    was accepted counts: an attempt cut by a limit, or one whose reply was
+    not accepted, reported nothing on the pages it read, so the lens's
+    next entry reads them again."""
+    resume: dict[str, dict[str, int]] = {}
+    for result in lenses:
+        outcome = result.outcome
+        if outcome is None or outcome.attestation is not Attestation.ATTESTED:
+            continue
+        at = resume.setdefault(result.lens, {})
+        for path, offset in outcome.resume:
+            at[path] = max(offset, at.get(path, 0))
+    return resume
 
 
 def _still_unread(

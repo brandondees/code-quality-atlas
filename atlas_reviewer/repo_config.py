@@ -61,6 +61,14 @@ Today's keys:
   are read from) through `parse_post_config`, whose read this module
   shares; the merge-base reads below neither honor nor name these two.
 
+- `review_model_tier:` / `review_strong_paths:` (D1172) /
+  `review_fast_paths:` (D1175) -- the model
+  tier the repo's reviews run on, one of the three names `model_tier`
+  defines, the path patterns whose changes run on the strong tier, and
+  the low-risk patterns a change must match in full to run on the fast
+  tier.
+  A tier name, never a model id. Read from the merge-base tree.
+
 - `review_path_include:` / `review_path_exclude:` /
   `review_generated_files:` (config slice S5, D81 Q6) -- the path
   re-ranking the diff's files are ordered by. **Ordering and depth only,
@@ -148,8 +156,10 @@ from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.bridge_args import MAX_COMMAND_CHARS, path_problem
 from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.lens_contract import Severity
+from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.picker import LENS_NAME, LensPreferences
 from atlas_reviewer.quotes import refused_archive
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 # The file the reviewed repo sets its configuration in (D81 Q1). One
 # constant, deliberately: extending this file is the decided shape, and
@@ -163,6 +173,18 @@ REVIEW_MD = "REVIEW.md"
 # parses, round-2 review of #717, m-7), and a bare `review_ceiling_usd:`
 # with no value matches too -- a line present with nothing usable in it.
 CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# The `REVIEW.md` line the reviewed repo sets its review's wall time
+# with (D1165): whole seconds, the ceiling line's value grammar.
+WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+_WALL_VALUE = re.compile(r"[0-9]{1,6}")
+# The `REVIEW.md` lines the reviewed repo names its review's model tier
+# with (D1172): one of the three tier names, and a comma-separated list
+# of path patterns whose changes run on the strong tier.
+MODEL_TIER_LINE = re.compile(r"^review_model_tier:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+STRONG_PATHS_LINE = re.compile(
+    r"^review_strong_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
@@ -193,6 +215,12 @@ _UNUSABLE_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_ceiling_usd: line that is not a positive dollar amount; it is "
     "ignored and the configured ceiling (default $10) stands"
+)
+# What a seen-but-unusable wall line says (D1165): fail-open, named.
+_UNUSABLE_WALL_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} carries a "
+    "review_wall_seconds: line that is not a whole number of seconds from 1 "
+    "to 999999; it is ignored and the derived review wall stands"
 )
 # What a seen-but-unusable lens preference line says (D69): the
 # guideline stands, and the note says the lines were seen and ignored.
@@ -714,6 +742,17 @@ class CeilingRead:
 
 
 @dataclass(frozen=True)
+class WallRead:
+    """What the reviewed repo's merge-base `REVIEW.md` said about the
+    review's wall time (D1165): `value` is the repo's wall in seconds,
+    None when there is none; `note` is controller text, non-empty only
+    when a wall line was seen and ignored."""
+
+    value: float | None
+    note: str
+
+
+@dataclass(frozen=True)
 class LensPreferencesRead:
     """What the reviewed repo's merge-base `REVIEW.md` said about lens
     selection (D69): `preferences` is the override of the picker's
@@ -734,13 +773,18 @@ class _OverBound:
 _REVIEW_MD_OVER_BOUND = _OverBound()
 
 
-def _review_md_text(base_tarball: bytes) -> str | _OverBound | None:
+def _review_md_text(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> str | _OverBound | None:
     """The text of the reviewed repo's **merge-base** `REVIEW.md`, or None
     when there is no readable one (no tarball, an archive the fail-closed
     check refuses, a read error, no such file), or `_OverBound` when the
     file exists but is over the read bound. Shared by every setting this
-    file carries, so the walk exists once."""
-    if not base_tarball or refused_archive(base_tarball) is not None:
+    file carries, so the walk exists once. The archive check runs at the
+    run's configured limits (`unpack`), the same object the upload and
+    the staging were held to, so a big repository's config read is not
+    refused at a private default the run's cap had already raised."""
+    if not base_tarball or refused_archive(base_tarball, unpack) is not None:
         return None
     try:
         with tarfile.open(fileobj=io.BytesIO(base_tarball), mode="r:gz") as archive:
@@ -787,6 +831,115 @@ def _ceiling_value(text: str) -> CeilingRead:
             return CeilingRead(None, _UNUSABLE_NOTE)
         return CeilingRead(None, "")
     return CeilingRead(found, "")
+
+
+def _wall_value(text: str) -> WallRead:
+    """The `review_wall_seconds:` line's value (D1165). One line, one
+    value; no line reads as absent (empty note); a line that is present
+    but not a whole number of seconds in range -- or more than one line
+    -- reads as unusable, with the note that says so. Fence-blind, as
+    the ceiling line is."""
+    found: float | None = None
+    for line in text.splitlines():
+        match = WALL_LINE.match(line)
+        if match is None:
+            continue
+        raw = (match.group(1) or "").strip()
+        if found is not None or not _WALL_VALUE.fullmatch(raw) or int(raw) < 1:
+            return WallRead(None, _UNUSABLE_WALL_NOTE)
+        found = float(int(raw))
+    return WallRead(found, "")
+
+
+_UNUSABLE_TIER_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_model_tier: "
+    "line that is not one of fast, standard or strong, or has more than "
+    "one; it was ignored and the standard model tier stands"
+)
+_UNUSABLE_STRONG_PATHS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_strong_paths: "
+    "line that is not a comma-separated list of path patterns, or has more "
+    "than one; it was ignored, so no path raises the model tier"
+)
+_UNUSABLE_FAST_PATHS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_fast_paths: "
+    "line that is not a comma-separated list of path patterns, or has more "
+    "than one; it was ignored, so no path lowers the model tier"
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelTierRead:
+    """The repo's model-tier lines (D1172, D1175): the tier its reviews
+    run on, None when it set none, the path patterns whose changes run
+    on the strong tier, and the low-risk patterns a change must match in
+    full to run on the fast tier. `note` names a line that was present
+    and unusable, without echoing its value."""
+
+    tier: str | None = None
+    strong_paths: tuple[str, ...] = ()
+    note: str = ""
+    fast_paths: tuple[str, ...] = ()
+
+
+class _PathList:
+    """One path-list key's read: at most one usable line."""
+
+    def __init__(self) -> None:
+        self.paths: tuple[str, ...] = ()
+        self.bad = False
+        self._seen = False
+
+    def read(self, raw: str | None) -> None:
+        parsed = _path_patterns(raw)
+        if self._seen or parsed is None:
+            self.bad = True
+            self.paths = ()
+        else:
+            self.paths = tuple(parsed)
+        self._seen = True
+
+
+def _model_tier(text: str) -> ModelTierRead:
+    """The `review_model_tier:`, `review_strong_paths:` and
+    `review_fast_paths:` lines' values (D1172, D1175). One line per key.
+    Each key is read on its own: an unusable tier line does not drop a
+    usable strong list, because that list only ever raises the tier."""
+    tier: str | None = None
+    tier_bad = False
+    strong = _PathList()
+    fast = _PathList()
+    for line in text.splitlines():
+        match = MODEL_TIER_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if tier is not None or tier_bad or raw not in TIERS:
+                tier_bad = True
+            else:
+                tier = raw
+            continue
+        match = STRONG_PATHS_LINE.match(line)
+        if match is not None:
+            strong.read(match.group(1))
+            continue
+        match = FAST_PATHS_LINE.match(line)
+        if match is not None:
+            fast.read(match.group(1))
+    notes = [
+        note
+        for bad, note in (
+            (tier_bad, _UNUSABLE_TIER_NOTE),
+            (strong.bad, _UNUSABLE_STRONG_PATHS_NOTE),
+            (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
+        )
+        if bad
+    ]
+    return ModelTierRead(
+        tier=None if tier_bad else tier,
+        strong_paths=strong.paths,
+        fast_paths=fast.paths,
+        note=" ".join(notes),
+    )
 
 
 def _lens_preferences(text: str) -> LensPreferencesRead:
@@ -979,6 +1132,10 @@ _UNSUPPORTED_KEY_LINE = re.compile(r"^review_([a-z0-9_]{1,80}):")
 _KNOWN_KEYS = frozenset(
     {
         "review_ceiling_usd",
+        "review_wall_seconds",
+        "review_model_tier",
+        "review_strong_paths",
+        "review_fast_paths",
         "review_lens_include",
         "review_lens_exclude",
         "review_path_include",
@@ -1101,16 +1258,22 @@ class RepoConfig:
     lenses: LensPreferencesRead
     ranks: PathRanksRead = PathRanksRead(None, "")
     unsupported_notes: tuple[str, ...] = ()
+    wall: WallRead = WallRead(None, "")
+    model_tier: ModelTierRead = ModelTierRead()
 
 
-def read_repo_config(base_tarball: bytes) -> RepoConfig:
+def read_repo_config(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> RepoConfig:
     """The reviewed repo's merge-base `REVIEW.md`, parsed once against the
     closed schema: the D68/D69 lines, the S5 path-ranking lines, and the
-    unsupported keys' named notes. A tarball that fails the fail-closed
+    unsupported keys' named notes. `unpack` is the run's configured
+    source-archive limits (`source_limits`), the same object every other
+    archive check of the run reads. A tarball that fails the fail-closed
     archive check or no file at all reads as an empty config, silently; a
     file over the read bound is not parsed cut and names the bound on
     every read."""
-    text = _review_md_text(base_tarball)
+    text = _review_md_text(base_tarball, unpack)
     if isinstance(text, _OverBound):
         bound = (
             f"the reviewed repo's merge-base {REVIEW_MD} is over the "
@@ -1133,6 +1296,16 @@ def read_repo_config(base_tarball: bytes) -> RepoConfig:
                 "review_generated_files: lines, if any, were not read; the "
                 "risk order stands",
             ),
+            wall=WallRead(
+                None,
+                bound + "review_wall_seconds: line, if any, was not read; the "
+                "derived review wall stands",
+            ),
+            model_tier=ModelTierRead(
+                note=bound + "review_model_tier:, review_strong_paths: and "
+                "review_fast_paths: lines, if any, were not read; the standard "
+                "model tier stands",
+            ),
         )
     if text is None:
         return RepoConfig(
@@ -1145,10 +1318,14 @@ def read_repo_config(base_tarball: bytes) -> RepoConfig:
         _lens_preferences(text),
         _path_ranks(text),
         _unsupported_notes(text),
+        _wall_value(text),
+        _model_tier(text),
     )
 
 
-def review_md_ceiling(base_tarball: bytes) -> CeilingRead:
+def review_md_ceiling(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> CeilingRead:
     """The reviewed repo's `review_ceiling_usd:` line in its **merge-base**
     `REVIEW.md` (D68) -- the base tarball the review already fetches, the
     tree the PR branched from, not the base-ref tip; a ceiling the repo
@@ -1160,10 +1337,12 @@ def review_md_ceiling(base_tarball: bytes) -> CeilingRead:
     not a positive dollar amount, more than one, or a file over the read
     bound read as `CeilingRead(None, note)`: the default still stands,
     fail-open, and the note says the line was seen and ignored."""
-    return read_repo_config(base_tarball).ceiling
+    return read_repo_config(base_tarball, unpack).ceiling
 
 
-def review_md_lens_preferences(base_tarball: bytes) -> LensPreferencesRead:
+def review_md_lens_preferences(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> LensPreferencesRead:
     """The reviewed repo's `review_lens_include:` and
     `review_lens_exclude:` lines in its **merge-base** `REVIEW.md` (D69) --
     the same tree the ceiling is read from, so a PR cannot move its own
@@ -1176,10 +1355,12 @@ def review_md_lens_preferences(base_tarball: bytes) -> LensPreferencesRead:
     that is lens-shaped but matches no bundle lens is kept: an include
     shows up as its own NOT RUN line and an exclude as the recorded
     override, never silently guessed or dropped."""
-    return read_repo_config(base_tarball).lenses
+    return read_repo_config(base_tarball, unpack).lenses
 
 
-def review_md_path_ranks(base_tarball: bytes) -> PathRanksRead:
+def review_md_path_ranks(
+    base_tarball: bytes, unpack: UnpackLimits = DEFAULT_UNPACK
+) -> PathRanksRead:
     """The reviewed repo's path-ranking lines in its **merge-base**
     `REVIEW.md` (config slice S5, D81 Q6) -- the same tree the ceiling and
     the lens preference are read from, so a PR cannot move its own
@@ -1191,4 +1372,4 @@ def review_md_path_ranks(base_tarball: bytes) -> PathRanksRead:
     default -- never the rejected value. Ordering only, never exclusion:
     whatever the parsed `PathRanks` carries, `diffs.rank_files` only
     re-orders, and no file ever leaves the review (Q25 untouched)."""
-    return read_repo_config(base_tarball).ranks
+    return read_repo_config(base_tarball, unpack).ranks

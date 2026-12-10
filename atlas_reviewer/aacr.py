@@ -95,10 +95,21 @@ def skip_reason(row: BenchRow) -> str | None:
     The Python slice first (Brandon, 2026-12-07); a left-side span names
     lines the pull request removes, which the head-side rule cannot see;
     a row without a line span has nothing to sit inside."""
+    if row.side == LEFT and row.language in SLICE_LANGUAGES:
+        return "the golden span sits on the diff's left side"
+    return verify_skip_reason(row)
+
+
+def verify_skip_reason(row: BenchRow) -> str | None:
+    """Why the verification-only mode leaves this row out, or None.
+
+    The quote check grades a comment's evidence wherever the diff puts
+    it -- head lines on the right side, removed lines on the left -- so
+    a left-side span is scorable here and is not the gap it is for the
+    head-side span rule. The slice and the missing line span are the
+    same gaps both modes name."""
     if row.language not in SLICE_LANGUAGES:
         return f"language {row.language} is outside the scored slice"
-    if row.side == LEFT:
-        return "the golden span sits on the diff's left side"
     if row.line_start is None:
         return "the golden carries no line span"
     return None
@@ -126,11 +137,28 @@ def _label(value: object, where: str) -> str:
 def _span(start: object, end: object, where: str) -> tuple[int | None, int | None]:
     if start is None and end is None:
         return None, None
-    if isinstance(start, bool) or not isinstance(start, int) or start < 1:
-        raise EvalFormatError(f"{where} from_line must be a positive integer")
-    if isinstance(end, bool) or not isinstance(end, int) or end < start:
-        raise EvalFormatError(f"{where} to_line must be at or after from_line")
-    return start, end
+    # The vendor's evaluation guide: "One supplied line endpoint fills
+    # the other; reversed endpoints are reordered." The live v1 data
+    # carries both shapes -- the FreeCAD rows carry to_line < from_line
+    # -- so the span is completed and normalized instead of refusing the
+    # row. A row with neither endpoint stays spanless: the vendor's
+    # sentence names neither shape, and the scorer skips it.
+    # Each supplied endpoint is checked under its own field name before
+    # the fill, so a malformed to_line is not reported as from_line.
+    if start is None:
+        first = last = _line(end, where, "to_line")
+    elif end is None:
+        first = last = _line(start, where, "from_line")
+    else:
+        first = _line(start, where, "from_line")
+        last = _line(end, where, "to_line")
+    return min(first, last), max(first, last)
+
+
+def _line(value: object, where: str, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise EvalFormatError(f"{where} {field} must be a positive integer")
+    return value
 
 
 def _text(value: object, where: str, field: str) -> str:

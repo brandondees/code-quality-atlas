@@ -60,6 +60,11 @@ ATLAS_GITHUB_APP_SLUG=
 ATLAS_GITHUB_WEBHOOK_SECRET=
 ATLAS_SPRITES_TOKEN=
 ATLAS_OPENROUTER_API_KEY=
+# Sprites 2 beta (optional): setting the backend selects the beta
+# organization's adapter; its token is that organization's own, never the
+# Sprites 1 one above.
+ATLAS_SPRITES_BACKEND=
+ATLAS_SPRITES2_TOKEN=
 ATLAS_ALLOW_LIVE_INFERENCE=1
 ATLAS_SERVICE_PROVIDER=openrouter
 ATLAS_HEAD_CHANGE_POLICY=keep
@@ -103,7 +108,9 @@ standing in for it is what people request or assign. Unset, the native
 trigger is off and the comment trigger is the only way to ask. A
 repository adds team identities with the `review_request_teams:` line
 of its default-branch `REVIEW.md` (`<org>/<slug>` entries, matched
-against the payload's `requested_team` alone), and may restrict which
+from the payload alone, with no membership lookup: the `requested_team`
+slug against an entry's slug, and the repository's own owner against
+its org), and may restrict which
 of the two native actions apply with `review_request_actions:`
 (`review_requested`, `assigned`; both by default). The native trigger
 runs the same requester gate the comment trigger does -- the
@@ -399,8 +406,21 @@ round record is never posted as a review with no prior findings.
 Setting the policy to `cancel` restores the
 blanket supersede. The decision and the review costs are telemetry
 events in `/data/service.jsonl` (`head change`, `review cost`,
-`follow-up queued`). A review
-that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
+`follow-up queued`). A finished review also writes one
+`lens summary` event per lens run (D1105): its state, attempts,
+turns, tool calls, nudges, causes, the limit that stopped it and its
+masking record, tagged with the pull request, the head and the trace
+id. A lens that ran again as a continuation has one event per run,
+told apart by `index`, and each event describes that run's last
+attempt only. A lens a delta review reused has no event. The run
+directory is removed when a job ends, so these lines are the per-lens
+record that remains; read them with
+`grep -h '"lens summary"' /data/service.jsonl.1 /data/service.jsonl 2>/dev/null`
+(the first file exists once the log has rotated). The service's
+stderr line for the event prints the same record as `key=value` pairs
+after the job id (`attempts` once, empty values left out, and
+`trace_id`), so `fly logs` shows it without a shell on the Machine.
+A review that exits 0, 4, or 5 is posted as one COMMENT review. Any other exit
 posts no review, names the refusal or failure on the pull request through
 the status layer (the section below), and writes a telemetry event under
 the Machine's state directory.
@@ -424,7 +444,14 @@ repository, from a requester the repository's requester policy admits
 `ATLAS_REVIEW_COMMAND_LOGIN` names), whose trimmed body is exactly
 `/atlas review`, queues the usual review of the pull request's current
 head — the queue's dedupe and the head-change policy decide from there
-exactly as a `pull_request` delivery's would. A comment whose requester
+as a `pull_request` delivery's would, with one difference (issue #1112):
+a comment on a current head whose review has already finished queues
+that head again. The second review is a whole review, not a delta. It
+posts its own review beside the first, opens its own `atlas-reviewer`
+check run, and its telemetry events carry `rerun=<comment id>`. A
+comment that arrives while a review of the head is queued, running or
+posting is a duplicate, and so is a redelivery of a comment the queue
+already acted on. A comment whose requester
 is the service's own bot login is dropped before any policy check, even
 when the policy names that login. The comment payload names
 the issue but not the head, so the service reads the current head with
@@ -546,8 +573,14 @@ PR, and SHA>`. The same name is the `runner` field on the `runner named`
 line in `/data/service.jsonl`, which the ssh tail earlier in this runbook
 shows while the Machine is up. A name that is still running can also be
 read in the Sprites console by the `cqa-rev-` prefix. Sweep each leftover
-with `--runner` and that name, from a machine that holds
-`ATLAS_SPRITES_TOKEN`. The run directory is removed when the job ends, so
+with `--runner` and that name, from a machine that holds the token of
+the organization the review ran on: `ATLAS_SPRITES_TOKEN` for the
+default backend, or `ATLAS_SPRITES_BACKEND=sprites2` and
+`ATLAS_SPRITES2_TOKEN` for a beta review -- a sweep talks to one
+organization, and its 404 clears a ledger record only for runners that
+backend could have created, so sweeping a beta leftover against the
+default organization reports verified absent while the beta Sprite is
+still billable. The run directory is removed when the job ends, so
 this teardown does not copy an event file and does not use `--event`. The
 sweep prints `verified absent` for each name. `NOT verified` means that
 Sprite is still billable. Run that name again. Destroy the app only after

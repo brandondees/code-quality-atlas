@@ -21,43 +21,81 @@ class ReviewInProgressError(RuntimeError):
 
 
 class FileLedger:
-    """One runner name per line. `record` is fsynced, file and directory,
-    before the caller creates anything remotely, so a crash leaves a
-    sweepable trail; `clear` syncs its replacement the same way, so a
-    crash mid-clear cannot leave an empty ledger. `clear` rewrites the
-    file from what it read, so `record` and `clear` share one lock: lenses
-    run in parallel threads, and an append landing between that read and
-    the replace would drop a live runner from the record."""
+    """One runner name per line, optionally annotated with the sandbox
+    backend whose organization the name lives in (`name sprites2`), so a
+    sweep against one backend never takes a 404 from that organization
+    as absence of a runner another organization still hosts. `record` is
+    fsynced, file and directory, before the caller creates anything
+    remotely, so a crash leaves a sweepable trail; `clear` syncs its
+    replacement the same way, so a crash mid-clear cannot leave an empty
+    ledger. `clear` rewrites the file from what it read, so `record` and
+    `clear` share one lock: lenses run in parallel threads, and an append
+    landing between that read and the replace would drop a live runner
+    from the record."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, backend: str | None = None) -> None:
         self._path = path
+        self.backend = backend
         self._lock = threading.Lock()
 
     def record(self, name: str) -> None:
+        line = name if self.backend is None else f"{name} {self.backend}"
         with self._lock:
             _make_dirs_synced(self._path.parent)
-            _write_synced(self._path, "a", name + "\n")
+            _write_synced(self._path, "a", line + "\n")
             _sync_dir(self._path.parent)
+
+    def backends(self) -> dict[str, str | None]:
+        """Each pending name's backend annotation: None for a record
+        written before annotations existed -- every such record predates
+        the second organization, so only the default backend's sweep may
+        take its 404 as absence."""
+        return {name: backend for name, backend in self._entries()}
 
     def clear(self, name: str) -> None:
         with self._lock:
-            remaining = [n for n in self.pending() if n != name]
+            # The rewrite goes through the entries, not `pending()`: the
+            # annotation is the record's backend, and a clear that
+            # stripped it would leave the surviving records unannotated
+            # -- the next crash's sweep would then take a 404 from the
+            # default organization as absence of a runner the beta
+            # organization may still host.
+            seen: set[str] = set()
+            remaining = []
+            for n, b in self._entries():
+                if n == name or n in seen:
+                    continue
+                seen.add(n)
+                remaining.append(f"{n} {b}" if b else n)
             tmp = self._path.with_name(self._path.name + ".clearing")
             _write_synced(tmp, "w", "".join(n + "\n" for n in remaining))
             tmp.replace(self._path)
             _sync_dir(self._path.parent)
 
     def pending(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(name for name, _ in self._entries()))
+
+    def _entries(self) -> Iterator[tuple[str, str | None]]:
         if not self._path.exists():
-            return ()
-        lines = self._path.read_text(encoding="utf-8").splitlines()
-        return tuple(dict.fromkeys(n.strip() for n in lines if n.strip()))
+            return
+        for line in self._path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split(" ", 1)
+            if parts[0]:
+                yield parts[0], (parts[1] if len(parts) == 2 else None)
 
 
 def _write_synced(path: Path, mode: str, text: str) -> None:
     """Write `text` and fsync it. The file is mode 0600 on every write,
-    including when it already existed with a wider mode."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else os.O_TRUNC)
+    including when it already existed with a wider mode. A symlink at
+    `path` itself is not followed: the open fails with an OSError and
+    the link's target is neither written nor re-moded (issue #673). A
+    symlink in a parent directory is still followed."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_NOFOLLOW
+        | (os.O_APPEND if mode == "a" else os.O_TRUNC)
+    )
     fd = os.open(path, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)

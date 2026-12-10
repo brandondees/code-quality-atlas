@@ -441,6 +441,28 @@ def test_a_write_waits_for_a_held_file_lock_and_then_lands(tmp_path):
         os.close(held)
 
 
+def test_a_lock_the_kernel_refuses_is_the_named_store_error(tmp_path, monkeypatch):
+    """`flock` itself can fail after the lock file opened (ENOLCK, a
+    filesystem without flock). The write answers the named store error
+    that the open failure answers, with the exception's type name and
+    nothing else from it. Without the wrap the raw OSError escapes and
+    `pytest.raises(InstallationStoreError)` fails."""
+    import errno
+    import fcntl
+
+    store = _store(tmp_path)
+
+    def refuse(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", refuse)
+    with pytest.raises(InstallationStoreError) as exc:
+        _credentials_record(store)
+    assert str(exc.value) == (
+        "the installation state directory cannot be locked: OSError"
+    )
+
+
 # ------------------------------------------------------- credential checks
 
 
@@ -714,3 +736,148 @@ def test_credentials_without_consent_are_refused_at_commit(tmp_path):
         )
     assert store.load("12345") is None
     assert not (store_root(tmp_path) / "12345.json").exists()
+
+
+def test_the_review_limits_are_set_without_credentials_and_survive_other_writes(
+    tmp_path,
+):
+    """D1169: the two defaults are installation state in their own
+    right, and no other write drops them."""
+    store = _store(tmp_path)
+    record = store.set_review_limits("12345", Decimal("15.00"), 5400)
+    assert (record.review_ceiling_usd, record.review_wall_s) == (Decimal("15.00"), 5400)
+    assert not record.has_credentials
+    store.set_cap("12345", Decimal(5))
+    _credentials_record(store)
+    store.revoke_credentials("12345")
+    loaded = store.load("12345")
+    assert loaded is not None
+    assert loaded.review_ceiling_usd == Decimal("15.00")
+    assert loaded.review_wall_s == 5400
+    assert loaded.daily_cap_usd == Decimal(5)
+
+
+def test_setting_the_review_limits_keeps_the_cap_and_clears_with_none(tmp_path):
+    store = _store(tmp_path)
+    store.set_cap("12345", Decimal("7.50"))
+    store.set_review_limits("12345", Decimal(12), None)
+    cleared = store.set_review_limits("12345", None, None)
+    assert cleared.daily_cap_usd == Decimal("7.50")
+    assert cleared.review_ceiling_usd is None
+    assert cleared.review_wall_s is None
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "wall"),
+    [
+        (Decimal(0), None),
+        (Decimal(-1), None),
+        (Decimal("NaN"), None),
+        (5, None),
+        (None, 0),
+        (None, -5),
+        (None, 1_000_000),
+        (None, 60.0),
+        (None, True),
+    ],
+)
+def test_an_unusable_review_limit_is_refused_and_nothing_is_written(
+    tmp_path, ceiling, wall
+):
+    store = _store(tmp_path)
+    with pytest.raises(InstallationStoreError):
+        store.set_review_limits("12345", ceiling, wall)
+    assert store.load("12345") is None
+
+
+def test_a_record_written_before_the_review_limits_existed_still_reads(tmp_path):
+    """The limits joined the record after records were on disk: the old
+    six-field document reads as "none set" instead of failing closed as
+    corrupt, which would refuse every review of that installation."""
+    _seed_raw(
+        tmp_path,
+        "12345",
+        {
+            "base_url": "",
+            "key": "",
+            "model": "",
+            "daily_cap_usd": "5",
+            "consent_acknowledged_at": None,
+            "updated_at": NOW.isoformat(),
+        },
+    )
+    record = _store(tmp_path).load("12345")
+    assert record is not None
+    assert record.daily_cap_usd == Decimal(5)
+    assert record.review_ceiling_usd is None
+    assert record.review_wall_s is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"review_ceiling_usd": "0"},
+        {"review_ceiling_usd": 12},
+        {"review_wall_s": "600"},
+        {"review_wall_s": 0},
+        {"review_wall_s": True},
+        {"surprise": 1},
+    ],
+)
+def test_a_record_with_an_unusable_review_limit_fails_closed(tmp_path, extra):
+    _seed_raw(
+        tmp_path,
+        "12345",
+        {
+            "base_url": "",
+            "key": "",
+            "model": "",
+            "daily_cap_usd": None,
+            "consent_acknowledged_at": None,
+            "updated_at": NOW.isoformat(),
+            **extra,
+        },
+    )
+    with pytest.raises(InstallationStoreError, match="corrupt"):
+        _store(tmp_path).load("12345")
+
+
+def test_the_tier_floor_is_set_cleared_and_survives_other_writes(tmp_path):
+    """D1173."""
+    store = _store(tmp_path)
+    assert store.set_tier_floor("12345", "strong").model_tier_floor == "strong"
+    store.set_review_limits("12345", Decimal(15), None)
+    store.set_cap("12345", Decimal(5))
+    loaded = store.load("12345")
+    assert loaded is not None
+    assert loaded.model_tier_floor == "strong"
+    assert loaded.review_ceiling_usd == Decimal(15)
+    assert store.set_tier_floor("12345", None).model_tier_floor is None
+    assert store.load("12345").review_ceiling_usd == Decimal(15)
+
+
+@pytest.mark.parametrize("floor", ["opus", "", "STRONG", 2, "vendor/large-1"])
+def test_an_unknown_tier_floor_is_refused_and_nothing_is_written(tmp_path, floor):
+    store = _store(tmp_path)
+    with pytest.raises(InstallationStoreError, match="model-tier floor"):
+        store.set_tier_floor("12345", floor)
+    assert store.load("12345") is None
+
+
+@pytest.mark.parametrize("raw", ["opus", 3, ""])
+def test_a_record_with_an_unknown_tier_floor_fails_closed(tmp_path, raw):
+    _seed_raw(
+        tmp_path,
+        "12345",
+        {
+            "base_url": "",
+            "key": "",
+            "model": "",
+            "daily_cap_usd": None,
+            "consent_acknowledged_at": None,
+            "updated_at": NOW.isoformat(),
+            "model_tier_floor": raw,
+        },
+    )
+    with pytest.raises(InstallationStoreError, match="corrupt"):
+        _store(tmp_path).load("12345")

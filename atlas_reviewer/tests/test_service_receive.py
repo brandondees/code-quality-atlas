@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Webhook admission: signature, allowlist, duplicate delivery, and a moved head."""
 
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -190,6 +191,51 @@ def test_a_bad_signature_is_refused(tmp_path):
     assert handle_delivery("GET", "/nope", {}, b"", config, board).status == 404
 
 
+def test_the_signature_compare_is_constant_time_behind_a_length_gate(monkeypatch):
+    """`signature_matches` called directly. A 64-character digest goes
+    through `hmac.compare_digest` once, with the presented and computed
+    digests; a 63- or 65-character one is refused before any compare. A
+    plain `==` in place of the compare makes no call, and a deleted
+    length gate makes one for the short and long headers."""
+    from atlas_reviewer import service_admit
+
+    calls: list[tuple[str, str]] = []
+    real = hmac.compare_digest
+
+    def recording(a, b):
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(service_admit.hmac, "compare_digest", recording)
+    body = _body()
+    digest = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    assert signature_matches(body, "sha256=" + digest, SECRET) is True
+    assert calls == [(digest, digest)]
+    wrong = "0" * 64
+    assert signature_matches(body, "sha256=" + wrong, SECRET) is False
+    assert calls == [(digest, digest), (wrong, digest)]
+    calls.clear()
+    assert signature_matches(body, "sha256=" + digest[:-1], SECRET) is False
+    assert signature_matches(body, "sha256=" + digest + "0", SECRET) is False
+    assert calls == []
+
+
+def test_a_non_ascii_signature_of_the_right_length_is_refused(tmp_path):
+    """`hmac.compare_digest` raises TypeError on a non-ASCII `str`, and
+    nothing between it and the socket catches that. 64 non-ASCII
+    characters pass the length gate, so without the ASCII check
+    `signature_matches` raises instead of returning False, and the
+    delivery raises instead of answering 401."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    body = _body()
+    header = "sha256=" + "\u00e9" * 64
+    assert signature_matches(body, header, SECRET) is False
+    refused = _deliver(config, board, body, signature=header)
+    assert refused.status == 401
+    assert board.states() == ()
+
+
 def test_a_non_allowlisted_repo_is_ignored(tmp_path):
     config = _config(tmp_path)
     board = Board(tmp_path / "queue.json")
@@ -256,6 +302,7 @@ def test_a_moved_head_supersedes_the_old_review(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -297,6 +344,7 @@ def test_an_older_redelivery_does_not_cancel_the_newer_head(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -344,7 +392,7 @@ def test_a_failed_review_is_recorded_and_not_published(tmp_path):
     worker = _worker(
         board,
         runner,
-        lambda event, report: published.append(event.head_sha),
+        lambda event, report: published.append(event.head_sha) or False,
         tmp_path,
         telemetry=telemetry,
     )
@@ -763,6 +811,10 @@ def test_active_jobs_stop_at_the_cap(tmp_path):
     board = Board(tmp_path / "queue.json", max_remembered=1)
     assert board.enqueue(PrEvent(REPO, 7, SHA_A)) is Enqueue.QUEUED
     assert board.enqueue(PrEvent(REPO, 8, SHA_B)) is Enqueue.FULL
+    # The same pull request number in another repository holds no slot
+    # here. An ``enqueue`` whose slot check compared the number alone
+    # would take this head as a replacement and queue it.
+    assert board.enqueue(PrEvent(OTHER, 7, SHA_B)) is Enqueue.FULL
     refused = _deliver(config, board, _body(number=9, sha="9" * 40))
     assert refused.status == 503
     assert refused.body == b"full\n"
@@ -1192,6 +1244,7 @@ def test_a_publisher_that_ignores_the_recheck_is_not_called_once_superseded(tmp_
 
     def publish(event, report):
         called.append(event.head_sha)
+        return False
 
     worker = _worker(
         board, lambda event, cancel: ReviewRun(True, REPORT), publish, tmp_path
@@ -1348,6 +1401,9 @@ def test_a_supersede_during_a_deferred_post_is_not_logged_as_a_retry(tmp_path):
     board.enqueue(PrEvent(REPO, 7, SHA_A))
     job = board.claim()
     assert job is not None
+    directory = run_dir(tmp_path, job.event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("unpublished\n", encoding="utf-8")
     real = board.settle
 
     def settle(current, state, **kw):
@@ -1357,6 +1413,10 @@ def test_a_supersede_during_a_deferred_post_is_not_logged_as_a_retry(tmp_path):
     board.settle = settle
     worker._defer_post(job, "github down")
     assert board.states() == ((SHA_A, JobState.SUPERSEDED),)
+    # The settle asked for POST_PENDING, which keeps the draft, and the
+    # Board stored SUPERSEDED. A cleanup keyed on the requested state
+    # would leave the directory behind.
+    assert not directory.exists()
     steps = [event.step for event in worker._telemetry.events]
     assert "review post failed" not in steps
     assert "review superseded" in steps
@@ -1819,7 +1879,7 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
 
         class _Poster:
             def post(self, event, report):
-                return None
+                return False
 
             def credential_secrets(self):
                 return ("minted-app-credential",)
@@ -2010,7 +2070,7 @@ def test_a_bad_status_line_removes_the_run_directory(tmp_path):
     worker = _worker(
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
-        publisher=lambda event, report: None,
+        publisher=lambda event, report: False,
         root=tmp_path,
     )
     worker._retry_post()
@@ -2197,7 +2257,7 @@ def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
 
         class _Poster:
             def post(self, event, report):
-                return None
+                return False
 
             def credential_secrets(self):
                 return ()
@@ -3127,6 +3187,82 @@ def test_a_progress_record_lets_a_late_code_push_keep_the_review(tmp_path):
     # zero-progress default instead of reading the review's real state.
     assert decisions[0].fields["decision"] == "keep"
     assert decisions[0].fields["lens_fraction"] == "0.75"
+
+
+def test_a_finished_review_logs_one_summary_line_per_lens(tmp_path):
+    """Each lens's record is logged when the review settles (D1105), with
+    the pull request's own fields and the trace id, so the per-lens detail
+    outlives the run directory."""
+    board = Board(tmp_path / "queue.json")
+    telemetry = Telemetry(SystemClock())
+    report = dataclasses.replace(
+        REPORT_COST,
+        trace_id="c" * 32,
+        lens_summaries=(
+            {"lens": "tracing", "state": "partial", "turns": 7, "nudges": "input-room"},
+            {"lens": "security", "state": "clean", "turns": 3},
+        ),
+    )
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, report),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    lines = [e for e in telemetry.events if e.step == "lens summary"]
+    assert [e.fields["lens"] for e in lines] == ["tracing", "security"]
+    assert lines[0].fields["turns"] == 7
+    assert lines[0].fields["nudges"] == "input-room"
+    assert lines[0].fields["pr"] == 7
+    assert lines[0].fields["trace_id"] == "c" * 32
+
+
+def test_a_failing_summary_write_still_publishes_the_review(tmp_path):
+    """The summary line is a log, not a gate: a sink that raises on it
+    costs the line, and the finished review is published as before."""
+
+    class _SummaryFails(Telemetry):
+        def record(self, phase, step, fields=None, **kw):
+            if step == "lens summary":
+                raise OSError("disk full")
+            return super().record(phase, step, fields, **kw)
+
+    board = Board(tmp_path / "queue.json")
+    telemetry = _SummaryFails(SystemClock())
+    report = dataclasses.replace(
+        REPORT_COST, lens_summaries=({"lens": "tracing", "turns": 7},)
+    )
+    published = []
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, report),
+        publisher=lambda event, got: published.append(got) or False,
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    # Mutant: the bare telemetry call restored, which fails the job closed
+    # before the publish.
+    assert published == [report]
+    assert [e for e in telemetry.events if e.step == "lens summary"] == []
+
+
+def test_a_report_with_no_lens_records_logs_no_summary_line(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    telemetry = Telemetry(SystemClock())
+    worker = _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, REPORT_COST),
+        root=tmp_path,
+        telemetry=telemetry,
+    )
+    _deliver(_config(tmp_path), board, _body())
+    assert worker.run_one() is True
+    assert [e for e in telemetry.events if e.step == "lens summary"] == []
+    assert [e for e in telemetry.events if e.step == "review cost"] != []
 
 
 def test_a_finished_review_logs_its_cost(tmp_path):
@@ -4233,6 +4369,88 @@ def test_the_operator_log_line_carries_a_skip_reason():
     assert "reason=repo-skip-event" in lines[0]
 
 
+def _summary_line(fields):
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import Event, NullSink
+
+    lines: list[str] = []
+    _LoggingSink(NullSink(), lines.append).emit(
+        Event(
+            seq=1,
+            phase="service",
+            step="lens summary",
+            status="ok",
+            start_s=0.0,
+            duration_s=0.0,
+            fields={"pr": 7, "sha12": "aaaaaaaaaaaa", **fields},
+        )
+    )
+    assert len(lines) == 1
+    return lines[0]
+
+
+def test_the_operator_log_line_carries_the_lens_summary_record():
+    """The platform's log is where a live run is read from, and the line
+    there held only `attempts=` (the third and fourth #1093 runs could
+    not read deferral or the mask tier from it). The record's own keys
+    reach the line, a value with spaces as one quoted field. Mutant: the
+    record left off the line, as before."""
+    line = _summary_line(
+        {
+            "lens": "tracing",
+            "index": 3,
+            "state": "partial",
+            "attempts": 1,
+            "turns": 7,
+            "unread_files": 8,
+            "causes": "files_unread",
+            "limit": "",
+            "page_masks": "2 pass(es) masked 9 page(s)",
+            "trace_id": "c" * 32,
+        }
+    )
+    assert line.startswith(
+        "atlas-reviewer: lens summary status=ok pr=7 sha=aaaaaaaaaaaa attempts=1"
+    )
+    assert " lens=tracing index=3 state=partial turns=7 unread_files=8" in line
+    assert " causes=files_unread" in line
+    assert ' page_masks="2 pass(es) masked 9 page(s)"' in line
+    assert line.endswith(" trace_id=" + "c" * 32)
+    # An empty value prints nothing, and attempts prints once.
+    assert "limit=" not in line
+    assert line.count("attempts=") == 1
+
+
+def test_the_lens_summary_line_prints_only_the_records_own_keys():
+    """The line is built from the record's fixed key list, so a field the
+    event carries that is not one of them stays off it. Mutant: every
+    field of the event printed."""
+    line = _summary_line({"lens": "tracing", "detail": "model text", "turns": 0})
+    assert "detail" not in line and "model text" not in line
+    assert " lens=tracing turns=0" in line
+
+
+def test_another_step_does_not_print_lens_summary_keys():
+    """Only the `lens summary` step prints the record: another event that
+    happens to carry one of its keys keeps its line as it was."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.telemetry import Event, NullSink
+
+    lines: list[str] = []
+    _LoggingSink(NullSink(), lines.append).emit(
+        Event(
+            seq=1,
+            phase="service",
+            step="review cost",
+            status="ok",
+            start_s=0.0,
+            duration_s=0.0,
+            fields={"pr": 7, "sha12": "aaaaaaaaaaaa", "state": "x", "turns": 3},
+        )
+    )
+    assert lines == ["atlas-reviewer: review cost status=ok pr=7 sha=aaaaaaaaaaaa"]
+
+
 def test_the_admission_read_shares_the_handlers_read_budget(tmp_path, monkeypatch):
     """Minor 2 (round-1 review of #756): the admission read and the
     head-change classification share one handler read budget, so the two
@@ -4475,6 +4693,7 @@ def test_a_retarget_to_an_excluded_base_leaves_a_running_review_alone(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -4524,6 +4743,7 @@ def test_a_retarget_while_a_review_runs_dedupes_against_it(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -4627,6 +4847,7 @@ def test_a_settled_review_is_not_re_run_by_a_retarget(tmp_path):
 
     def publish(event, report):
         posted.append(event.head_sha)
+        return False
 
     worker = _worker(board, runner, publish, tmp_path)
     worker.start()
@@ -4814,6 +5035,7 @@ def test_the_wrapped_publisher_resolves_the_config_and_hands_the_source():
 
     def publisher(event, report, source, stale_report=None):
         seen.append((event, report, source, stale_report))
+        return False
 
     def fetcher(repo: str) -> bytes | None:
         return b"review_severity_floor: minor\n"
@@ -4973,6 +5195,7 @@ def test_the_wrapped_publisher_hands_the_poster_a_post_config_read():
 
     def publisher(event, report, source, stale_report=None):
         seen.append(source())
+        return False
 
     def fetcher(repo: str) -> bytes | None:
         return b"review_post_verbosity: brief\n"
@@ -7626,3 +7849,53 @@ def test_a_set_app_slug_leaves_no_guard_gap_at_boot(tmp_path, monkeypatch):
     )
     assert serve(config, {}, runner=lambda event, cancel: None, log=lines.append) == 0
     assert not any("self-loop guard is off" in line for line in lines)
+
+
+def test_the_limits_resolver_answers_the_stored_review_limits(tmp_path):
+    """D1169: the stored defaults, with or without credentials; nothing
+    for an installation with no record, an unconfigured store, or a
+    deployment with no installation id."""
+    from atlas_reviewer.installation_store import InstallationStore
+    from atlas_reviewer.review_wide import InstallationLimits
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    env = {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    assert _installation_limits_source(store, env)() == InstallationLimits()
+    store.set_review_limits(str(_INSTALLATION), Decimal("15.00"), 5400)
+    assert _installation_limits_source(store, env)() == InstallationLimits(
+        Decimal("15.00"), 5400.0
+    )
+    assert _installation_limits_source(store, {})() == InstallationLimits()
+    unconfigured = InstallationStore.open(tmp_path / "empty", {})
+    assert _installation_limits_source(unconfigured, env)() == InstallationLimits()
+
+
+def test_the_limits_resolver_raises_on_a_broken_store(tmp_path):
+    from atlas_reviewer.installation_store import (
+        InstallationStore,
+        InstallationStoreError,
+    )
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    store.set_review_limits(str(_INSTALLATION), Decimal("15.00"), None)
+    keyless = InstallationStore.open(tmp_path, {})
+    assert keyless.broken_reason
+    source = _installation_limits_source(
+        keyless, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    )
+    with pytest.raises(InstallationStoreError):
+        source()
+
+
+def test_the_limits_resolver_answers_the_stored_tier_floor(tmp_path):
+    """D1173."""
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    store.set_tier_floor(str(_INSTALLATION), "strong")
+    source = _installation_limits_source(
+        store, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    )
+    assert source().tier_floor == "strong"

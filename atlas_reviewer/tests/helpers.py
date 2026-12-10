@@ -193,3 +193,14 @@ def entrypoint_with_bare_id(text: str) -> str:
         "rewrite would silently do nothing"
     )
     return text.replace(anchor, "id -u")
+
+
+def write_stub_id(bin_dir: Path) -> Path:
+    """An executable `id` in `bin_dir` that prints 1000 whatever its
+    arguments: the non-root-reporting stub the entrypoint tests put
+    first on PATH beside `entrypoint_with_bare_id`'s rewrite (#994).
+    Returns the stub's path."""
+    stub = bin_dir / "id"
+    stub.write_text("#!/bin/sh\necho 1000\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub

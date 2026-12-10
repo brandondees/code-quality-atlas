@@ -238,6 +238,16 @@ def ledger_path(path):
     return AttemptLedger(path, FakeClock())
 
 
+def test_two_ledgers_on_one_path_and_clock_compare_equal(tmp_path):
+    """The lock is not a field a caller compares: two ledgers on the same
+    path and clock are equal. A mutant that drops `compare=False` from
+    the lock compares the two lock objects, which are never equal."""
+    path = tmp_path / "state" / "attestations.jsonl"
+    clock = FakeClock()
+    assert AttemptLedger(path, clock) == AttemptLedger(path, clock)
+    assert AttemptLedger(path, clock) != AttemptLedger(path.with_name("other"), clock)
+
+
 def test_a_finished_attempt_reads_back_exactly(tmp_path):
     book = ledger(tmp_path)
     book.start(KEY, 1)
@@ -920,3 +930,46 @@ def test_a_malformed_reassessment_reference_refuses_the_line(tmp_path):
     book.path.write_text("\n".join(lines) + "\n")
     (attempt,) = ledger(tmp_path).attempts(KEY)
     assert attempt.outcome.causes == {Cause.ABANDONED}
+
+
+def test_where_a_diff_chain_stopped_survives_the_ledger(tmp_path):
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(
+        KEY, 1, outcome(unread=("calc.py",), resume=(("calc.py", 160),)), scrub=str
+    )
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt.outcome.resume == (("calc.py", 160),)
+
+
+def test_a_ledger_line_from_before_the_resume_offsets_has_none(tmp_path):
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(KEY, 1, outcome(), scrub=str)
+    lines = book.path.read_text().splitlines()
+    finished = json.loads(lines[-1])
+    del finished["outcome"]["resume"]
+    lines[-1] = json.dumps(finished)
+    book.path.write_text("\n".join(lines) + "\n")
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt.outcome.resume == ()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["calc.py", [["calc.py"]], [["calc.py", "160"]], [["calc.py", 0]], [[1, 160]],
+     [["calc.py", True]]],
+)  # fmt: skip
+def test_a_ledger_line_with_bad_resume_offsets_is_abandoned(tmp_path, bad):
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(KEY, 1, outcome(), scrub=str)
+    lines = book.path.read_text().splitlines()
+    finished = json.loads(lines[-1])
+    finished["outcome"]["resume"] = bad
+    lines[-1] = json.dumps(finished)
+    book.path.write_text("\n".join(lines) + "\n")
+    again = ledger(tmp_path)
+    (attempt,) = again.attempts(KEY)
+    assert attempt.outcome is ABANDONED
+    assert again.damaged == 1

@@ -1093,3 +1093,58 @@ def test_with_lens_coverage_hook_leaves_no_settings_json_when_script_install_fai
     # The critical assertion: no settings.json was ever written -- the
     # operator must never be told the gate is installed when it is absent.
     assert not (target / ".claude" / "settings.json").exists()
+
+
+def test_collect_skill_names_sorts_under_the_c_locale(tmp_path):
+    """`collect_skill_names` is sourced and called directly, against a
+    temp skills/ tree and a `sort` shim first on PATH that records the
+    LC_ALL it was run with and then runs the real sort. The names come
+    back in byte order (`-l` before `i`), and the sort ran with
+    LC_ALL=C, which is what keeps the order the same on a machine whose
+    own locale collates differently (issue #829). Where the glob already
+    expands in C order the order assertion alone cannot fail: dropping
+    `LC_ALL=C` from the sort fails the recorded-locale assertion, and
+    dropping the sort leaves the shim's record unwritten."""
+    import shutil
+
+    real_sort = shutil.which("sort")
+    assert real_sort is not None
+    for name in ("reviewing-agentic-safety", "reviewing-agent-legibility", "b", "a"):
+        (tmp_path / "skills" / name).mkdir(parents=True)
+        (tmp_path / "skills" / name / "SKILL.md").write_text("x\n")
+    (tmp_path / "skills" / "no-skill-file").mkdir()
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    record = tmp_path / "sort-locale"
+    shim = shim_dir / "sort"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'printf \'%s\' "${{LC_ALL-unset}}" > "{record}"\n'
+        f'exec "{real_sort}" "$@"\n'
+    )
+    shim.chmod(0o755)
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f'PATH="{shim_dir}:$PATH"; SKILLS_SUBDIR=skills; '
+                f'source "{ROOT}/tooling/lib/skills-common.sh"; '
+                'collect_skill_names && printf "%s\\n" "${SKILL_NAMES[@]}"'
+            ),
+        ],
+        cwd=str(tmp_path),
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "en_US.UTF-8"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "a",
+        "b",
+        "reviewing-agent-legibility",
+        "reviewing-agentic-safety",
+    ]
+    assert record.read_text() == "C"

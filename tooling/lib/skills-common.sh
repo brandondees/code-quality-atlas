@@ -57,14 +57,24 @@ repo_root() {
 
 # A skill directory is any immediate child of $SKILLS_SUBDIR that holds a
 # SKILL.md. Sets the global SKILL_NAMES array (bash 3.2: no mapfile).
+#
+# The names go through `LC_ALL=C sort` because a glob expands in the
+# caller's collation order: under en_US.UTF-8 `reviewing-agentic-safety`
+# comes before `reviewing-agent-legibility`, under C after it, so the
+# marker's name list would differ by the machine that vendored (issue
+# #829). The pin is on the sort, not a function-local LC_ALL: bash 3.2
+# may not restore a local LC_ALL when the function returns.
 collect_skill_names() {
   SKILL_NAMES=()
   local md name
-  for md in "$SKILLS_SUBDIR"/*/SKILL.md; do
-    [ -e "$md" ] || continue
-    name=$(basename "$(dirname "$md")")
+  while IFS= read -r name; do
     SKILL_NAMES+=("$name")
-  done
+  done < <(
+    for md in "$SKILLS_SUBDIR"/*/SKILL.md; do
+      [ -e "$md" ] || continue
+      basename "$(dirname "$md")"
+    done | LC_ALL=C sort
+  )
   if [ "${#SKILL_NAMES[@]}" -eq 0 ]; then
     printf 'Error: no %s/*/SKILL.md found under %s\n' "$SKILLS_SUBDIR" "$(pwd)" >&2
     return 1

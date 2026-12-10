@@ -12,9 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from atlas_settings.config import settings_config
 from atlas_settings.github import (
-    GitHubClient,
     GitHubRefused,
     GitHubUser,
     code_challenge,
@@ -24,36 +22,11 @@ from atlas_settings.github import (
 from .harness import (
     ADMIN_ID,
     ADMIN_LOGIN,
-    BASE_ENV,
-    FAKE_JWT,
     FAKE_USER_TOKEN,
     ORG_ACCOUNT_LOGIN,
-    FakeClock,
     FakeGitHub,
 )
-
-
-def _client(tmp_path: Path) -> tuple[GitHubClient, FakeGitHub]:
-    """The GitHub boundary under test, constructed directly: this layer
-    runs before the settings application exists, so the client is built
-    by hand against the same fakes the app's own harness assembles."""
-    env = dict(BASE_ENV)
-    env["ATLAS_REVIEWER_STATE_DIR"] = str(tmp_path / "state")
-    config = settings_config(env)
-    fake = FakeGitHub()
-    return (
-        GitHubClient(
-            fake,
-            FakeClock(),  # type: ignore[arg-type]
-            app_id=config.app_id,
-            app_private_key=config.app_private_key,
-            installation_id=config.installation_id,
-            client_id=config.client_id,
-            client_secret=config.client_secret,
-            encode=lambda claims, key: FAKE_JWT,
-        ),
-        fake,
-    )
+from .harness import github_client as _client
 
 
 def test_the_authorize_url_carries_state_pkce_and_the_redirect(tmp_path: Path) -> None:
@@ -94,9 +67,11 @@ def test_the_exchange_sends_the_verifier_and_reads_one_user(tmp_path: Path) -> N
     assert "code=the-code" in body
     assert f"code_verifier={challenge.verifier}" in body
     assert "client_secret=" in body
-    # The identity read used the exchanged token as its bearer.
+    # The identity read used the exchanged token as its bearer: the App
+    # JWT, an installation token, or no Authorization header fails here.
     identity = next(r for r in fake.requests if r.url.endswith("/user"))
     assert identity.method == "GET"
+    assert identity.headers["Authorization"] == f"Bearer {FAKE_USER_TOKEN}"
 
 
 def test_the_exchanged_token_is_not_logged_by_the_client(tmp_path: Path) -> None:

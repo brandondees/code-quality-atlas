@@ -417,7 +417,11 @@ def _inline_batch(
 
 
 def post_key(event: PrEvent) -> str:
-    return f"{event.repo}#{event.pr_number}#{event.head_sha}"
+    """The post's idempotency key. A review the requester asked for again
+    on an already-reviewed head (#1112) has its own key, named by the
+    comment that asked, so the head's first post does not answer for it."""
+    key = f"{event.repo}#{event.pr_number}#{event.head_sha}"
+    return f"{key}#rerun-{event.rerun}" if event.rerun else key
 
 
 def marker_for(key: str) -> str:
@@ -1410,7 +1414,10 @@ def _raise_for_status(response: HttpResponse, what: str) -> None:
     if response.status == 422:
         raise PostRejected(f"{what} HTTP 422")
     wait = _retry_wait(response)
-    if _secondary_limit(response):
+    # GitHub answers a secondary rate limit with 403 or 429. The phrase in
+    # the body of another status does not make it one: a 401 is a bad
+    # credential and must not be retried as a rate limit (issue #675).
+    if response.status in {403, 429} and _secondary_limit(response):
         wait = min(max(wait or 0.0, _SECONDARY_FLOOR_S), _MAX_RETRY_AFTER_S)
         raise RateLimited(f"{what} HTTP {response.status}", wait)
     if response.status == 429 or (response.status == 403 and wait is not None):
@@ -1528,7 +1535,11 @@ def publisher_from_env(
         raise ValueError("ATLAS_GITHUB_APP_SLUG must be an App slug")
     secret = env.get("ATLAS_GITHUB_WEBHOOK_SECRET", "")
     known = [secret, private_key]
-    for name in ("ATLAS_SPRITES_TOKEN", "ATLAS_OPENROUTER_API_KEY"):
+    for name in (
+        "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
+        "ATLAS_OPENROUTER_API_KEY",
+    ):
         value = env.get(name, "")
         if value:
             known.append(value)

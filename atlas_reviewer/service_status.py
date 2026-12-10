@@ -72,7 +72,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from typing import Protocol
+from typing import NamedTuple, Protocol
 from urllib.parse import quote
 
 from atlas_reviewer.domain import PrEvent
@@ -110,10 +110,22 @@ CHECK_TITLE = "Atlas review"
 
 STARTED = "started"
 COMPLETED = "completed"
+# A completed check run for a review that posted but did not fully run:
+# `incomplete` -- some lenses ran and the coverage flag says files were
+# left unread; `no-lens` -- no lens of the review ran at all, so nothing
+# in the posted review judges the code.
+INCOMPLETE = "incomplete"
+NO_LENS = "no-lens"
 REFUSED = "refused"
 FAILED = "failed"
 SUPERSEDED = "superseded"
-_PHASES = frozenset({STARTED, COMPLETED, REFUSED, FAILED, SUPERSEDED})
+_PHASES = frozenset(
+    {STARTED, COMPLETED, INCOMPLETE, NO_LENS, REFUSED, FAILED, SUPERSEDED}
+)
+# The completions a posted review closes: the full one and the two
+# partial ones. They behave alike on the comment path -- an in-place
+# update of the status review that exists, never a second one.
+_COMPLETIONS = frozenset({COMPLETED, INCOMPLETE, NO_LENS})
 
 # The reason classes. Each maps to one fixed sentence below; nothing a
 # child or a webhook wrote ever reaches the posted text.
@@ -168,9 +180,19 @@ _MAX_STATUS_PAGES = 10
 _CAPABILITY_REFUSALS = frozenset({401, 403, 404})
 
 
+class _CheckRun(NamedTuple):
+    """The App's check run at a head: its id, and whether GitHub lists it
+    as completed."""
+
+    id: int
+    completed: bool
+
+
 def status_key(event: PrEvent) -> str:
-    """The status idempotency key, the poster's own ``repo#pr#sha`` shape."""
-    return f"{event.repo}#{event.pr_number}#{event.head_sha}"
+    """The status idempotency key, the poster's own ``repo#pr#sha`` shape,
+    with the poster's own suffix for a review asked for again (#1112)."""
+    key = f"{event.repo}#{event.pr_number}#{event.head_sha}"
+    return f"{key}#rerun-{event.rerun}" if event.rerun else key
 
 
 def status_marker_for(key: str) -> str:
@@ -227,18 +249,21 @@ def phase_for_error(error: str) -> tuple[str, str]:
 def conclusion_for(phase: str) -> str:
     """The completed check run's conclusion for one phase.
 
-    ``failure`` is deliberate for the failed phase, and it is the
-    service's own failure -- a deadline, a comment that never landed, or
-    an internal error -- never a judgment of the pull request, which the
-    summary says in the same breath. The refusal phases conclude
-    ``neutral`` for exactly that reason: the code was not judged. A
-    repository that marks this check required would turn the service's
-    own failures into merge blockers; the check is an advisory status,
-    and the review's verdict lives in the COMMENT review the status
-    announces."""
+    The convention this mapping keeps: ``neutral`` means the code was not
+    judged -- a refusal phase (the review never ran), a superseded head,
+    or an ``incomplete`` review that posted with lenses left unrun, so
+    the pull request was only partially judged; ``failure`` means the
+    service's own failure -- a deadline, a comment that never landed, an
+    internal error, or a ``no-lens`` review whose every lens failed to
+    run -- never a judgment of the pull request, which the summary says
+    in the same breath. ``success`` is a completed review that ran and
+    covered the pull request. A repository that marks this check
+    required would turn the service's own failures into merge blockers;
+    the check is an advisory status, and the review's verdict lives in
+    the COMMENT review the status announces."""
     if phase == COMPLETED:
         return "success"
-    if phase == FAILED:
+    if phase in {FAILED, NO_LENS}:
         return "failure"
     return "neutral"
 
@@ -262,6 +287,16 @@ _SUPERSEDED_SENTENCE = (
 _COMPLETED_SENTENCE = (
     "The review of head `{sha12}` finished and its advisory COMMENT review "
     "is posted on this pull request."
+)
+_INCOMPLETE_SENTENCE = (
+    "The review of head `{sha12}` finished incomplete: some lenses ran "
+    "and their findings are posted as the advisory COMMENT review, but "
+    "the pull request was not fully covered -- the review names the "
+    "lenses that did not run."
+)
+_NO_LENS_SENTENCE = (
+    "The review of head `{sha12}` ran no lens: the review posted, but "
+    "nothing in it judges this pull request."
 )
 
 # One fixed sentence per refusal and failure class. Each says what the
@@ -332,6 +367,10 @@ def check_summary(event: PrEvent, phase: str, reason: str = "") -> str:
         return _SUPERSEDED_SENTENCE.format(sha12=sha12)
     if phase == COMPLETED:
         return _COMPLETED_SENTENCE.format(sha12=sha12)
+    if phase == INCOMPLETE:
+        return _INCOMPLETE_SENTENCE.format(sha12=sha12)
+    if phase == NO_LENS:
+        return _NO_LENS_SENTENCE.format(sha12=sha12)
     return _REASON_SENTENCES[reason].format(sha12=sha12)
 
 
@@ -457,9 +496,12 @@ class StatusPublisher:
         # update sends every phase to the comment path, the
         # acknowledgement included: an ack that exists nowhere is the
         # visibility the issue asks for, and a terminal update heals the
-        # gap a transient STARTED failure left.
+        # gap a transient STARTED failure left. A completion -- the full
+        # one and the partial ones alike -- updates the head's status
+        # review in place, the posted review beneath it being the
+        # completion's content.
         review_needed = not covered_by_post and (
-            not self._checks or not check_done or phase == COMPLETED
+            not self._checks or not check_done or phase in _COMPLETIONS
         )
         if review_needed:
             error = self._publish_review(event, phase, reason)
@@ -546,8 +588,19 @@ class StatusPublisher:
                 "output": output,
             }
         try:
-            check_id = self._find_check(base, event.head_sha, token)
-            if check_id is None:
+            found = self._find_check(base, event.head_sha, token)
+            # A review asked for again on a reviewed head (#1112) starts
+            # its own check run: the head's finished run stays as the
+            # first review's result, and the Checks list shows the second
+            # round. Its later updates find that new run -- GitHub lists
+            # the latest run of a name -- and patch it like any other.
+            again = (
+                found is not None
+                and found.completed
+                and phase == STARTED
+                and bool(event.rerun)
+            )
+            if found is None or again:
                 self._request(
                     "POST",
                     f"{base}/check-runs",
@@ -555,7 +608,7 @@ class StatusPublisher:
                     {"name": CHECK_NAME, "head_sha": event.head_sha, **payload},
                 )
             else:
-                self._request("PATCH", f"{base}/check-runs/{check_id}", token, payload)
+                self._request("PATCH", f"{base}/check-runs/{found.id}", token, payload)
         except _StatusHttpError as exc:
             # A 403 is a capability refusal only when it is not the
             # rate-limited shape -- content-creating writes are exactly
@@ -572,18 +625,21 @@ class StatusPublisher:
             return f"the check-run write failed ({exc})"
         return ""
 
-    def _find_check(self, base: str, sha: str, token: str) -> int | None:
+    def _find_check(self, base: str, sha: str, token: str) -> _CheckRun | None:
         """The App's own check run at this head, by its fixed name, or
         None when there is none: a retry or a redelivered webhook updates
         the run that is already there instead of creating a second. The
         list is walked to its page cap, the way the status review's list
         is: a head with more check runs than one page holds must not make
         every update create a duplicate run, and a walk cut off at the
-        cap is an error, never a second create."""
+        cap is an error, never a second create. A head reviewed again
+        (#1112) holds more than one run of the name; the newest -- the
+        highest id -- is the one returned, whichever the list holds."""
         page_url: str | None = (
             f"{base}/commits/{quote(sha, safe='')}/check-runs?per_page=100"
         )
         app_id = int(self._app_id) if self._app_id.isdigit() else None
+        newest: _CheckRun | None = None
         pages = 0
         while page_url is not None and pages < _MAX_STATUS_PAGES:
             # The check-run list's response is bounded by construction --
@@ -610,14 +666,15 @@ class StatusPublisher:
                 check_id = run.get("id")
                 if isinstance(check_id, bool) or not isinstance(check_id, int):
                     raise BoundaryError("the check-run list holds an unusable id")
-                return check_id
+                if newest is None or check_id > newest.id:
+                    newest = _CheckRun(check_id, run.get("status") == "completed")
             pages += 1
             page_url = _next_page(self._api_url, page_url, response)
         if page_url is not None:
             raise BoundaryError(
                 "the check-run list was cut off before the search finished"
             )
-        return None
+        return newest
 
     # -- the comment tier --
 
@@ -640,12 +697,12 @@ class StatusPublisher:
         except BoundaryError as exc:
             return f"the status review list failed ({exc})"
         if existing is None:
-            if phase in {SUPERSEDED, COMPLETED}:
+            if phase in _COMPLETIONS | {SUPERSEDED}:
                 return ""
             return self._create_review(url, event, status_body(event, phase, reason))
         body = status_body(event, phase, reason)
         error = self._update_review(base, event, existing, body)
-        if error == "" or phase in {STARTED, COMPLETED}:
+        if error == "" or phase == STARTED or phase in _COMPLETIONS:
             # A completion never piles a second review when its in-place
             # update is refused: the posted review beneath the entry is
             # the completion's content either way.
@@ -777,7 +834,9 @@ def _rate_limited(response: HttpResponse) -> bool:
     `service_post._raise_for_status` reads through its ``_retry_wait`` and
     ``_secondary_limit``; the two classifiers are written to the same
     shape rather than shared because `service_post` imports `service`,
-    and `service` imports this module. A rate-limited 403 is GitHub
+    and `service` imports this module. They are not identical:
+    `_raise_for_status` reads the body phrase only on a 403 or 429,
+    and this one reads it on any status. A rate-limited 403 is GitHub
     having a moment, not the permission's absence, so it must never
     degrade the check-run tier."""
     if response.header("Retry-After") is not None:

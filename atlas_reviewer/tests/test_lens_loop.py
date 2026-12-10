@@ -35,6 +35,7 @@ from atlas_reviewer.lens_loop import (
     CALL_RETRY_BACKOFF_S,
     CONTRACT_HEADING,
     DIFF_PREFIX_LABEL,
+    GROUNDING_WAIT_EXPIRED,
     HALTED_CALL,
     INSTRUCTIONS,
     PREFIX_INSTRUCTIONS,
@@ -46,12 +47,15 @@ from atlas_reviewer.lens_loop import (
     LensJob,
     LimitsUnsetError,
     ModelTurn,
+    SharedCacheWrite,
     SharedGrounding,
+    SharedPrefix,
     SharedSweep,
     Spend,
     ToolResults,
     TurnRequest,
     UserText,
+    _cache_write_claim,
     _DiffPages,
     _grounding_evidence,
     _Progress,
@@ -574,6 +578,19 @@ def test_the_working_defaults_are_one_retry_and_one_worker():
     assert (resolved.retries, resolved.pool_size) == (1, 1)
 
 
+def test_the_default_create_gate_covers_the_pool():
+    """The all-at-once decision: the create gate's default rises to the
+    pool ceiling it serves. A review that starts every planned lens at
+    once would otherwise re-queue the lenses' creates behind a gate of a
+    wave, and a rate-limited create holds its gate slot through the
+    backoff waits (the gate is held across the create's own retry loop),
+    so the smaller gate could become the wave-maker it was built to
+    replace. The 429 backoff stays the guard; the gate stays the finite
+    cap an operator lowers when a deployment wants the burst spread."""
+    resolved = LIMITS.resolve()
+    assert resolved.create_concurrency == 16
+
+
 def test_a_pool_from_one_to_sixteen_is_accepted():
     assert replace(LIMITS, pool_size=4).resolve().pool_size == 4
     assert replace(LIMITS, pool_size=16).resolve().pool_size == 16
@@ -795,7 +812,9 @@ def test_a_repair_message_names_every_alias_from_the_table():
     built from `lens_contract._SEVERITY_ALIASES`, so the text and the
     table cannot drift; this test derives each "aliases are severity"
     pair from the table and asserts it appears in the message a repair
-    turn sends."""
+    turn sends. A group of several aliases reads "a, b and c are x" (issue
+    #684); the literal phrases pin that wording against the table as
+    it stands, so a join that went back to commas only fails here."""
     from atlas_reviewer.lens_contract import _SEVERITY_ALIASES
 
     p = _Progress()
@@ -805,8 +824,15 @@ def test_a_repair_message_names_every_alias_from_the_table():
     for alias, severity in _SEVERITY_ALIASES.items():
         by_severity.setdefault(severity.value, []).append(alias)
     for severity, aliases in by_severity.items():
-        verb = "are" if len(aliases) > 1 else "is"
-        assert f"{', '.join(aliases)} {verb} {severity}" in message
+        if len(aliases) > 1:
+            named = f"{', '.join(aliases[:-1])} and {aliases[-1]} are"
+        else:
+            named = f"{aliases[0]} is"
+        assert f"{named} {severity}" in message
+    assert "critical, crit and blocking are blocker" in message
+    assert "high is major" in message
+    assert "medium and moderate are minor" in message
+    assert "low and trivial are nit" in message
 
 
 def test_an_unread_final_reply_is_nudged_once_and_the_next_reply_counts(tmp_path):
@@ -2176,10 +2202,13 @@ def test_the_lens_clock_counts_from_the_attempt_when_the_review_is_older(tmp_pat
 
 
 def test_a_clamped_lens_deadline_counts_from_the_attempt():
-    """The lens deadline is the review deadline, not one lens wall after
-    the attempt started. At 460s, an attempt that started at 400s has run
-    60s. Rebuilding the start as that deadline minus the 300s lens wall
-    reports 310s."""
+    """Calls `_time_up` directly to pin the lens-elapsed formula, `now -
+    attempt_start`, with a lens deadline (450) below both the review
+    deadline (10,000) and the attempt start plus the lens wall (700).
+    `run_attempt` sets the lens deadline to the smaller of those two, so
+    it does not produce this combination. At 460s, an attempt that started
+    at 400s has run 60s. Rebuilding the start as that deadline minus the
+    300s lens wall reports 310s."""
     clock = FakeClock(460)
     outcome = _time_up(
         _Progress(), clock, LIMITS.resolve(),
@@ -2222,7 +2251,13 @@ def test_the_review_wall_clock_ends_the_lens_partial(tmp_path):
     assert outcome.limit_hit is not None
     assert outcome.limit_hit.limit == "review_wall_s"
     assert outcome.limit_hit.observed == "61.000s"
-    assert outcome.limit_hit.setting == "--review-wall-seconds or ATLAS_REVIEW_WALL_S"
+    assert outcome.limit_hit.setting == (
+        "--review-wall-seconds or ATLAS_REVIEW_WALL_S; on agentic-review the "
+        "reviewed repo's review_wall_seconds: line, or else the installation's "
+        "settings-page default, replaces both when it is set "
+        "(ATLAS_REVIEW_WALL_MAX_S caps the wall a big diff derives or a repo "
+        "or installation sets)"
+    )
 
 
 def test_a_runner_deadline_inside_a_tool_call_ends_the_lens_partial(tmp_path):
@@ -3065,6 +3100,381 @@ def test_a_job_without_the_split_fields_keeps_the_whole_first_turn(tmp_path):
     assert outcome.state is LensState.CLEAN
 
 
+# ------------------------------------------------------- the write barrier
+
+
+@dataclass
+class _LandedEvent:
+    """An event stand-in that is already set: the fast path a landed
+    barrier hands every later arrival."""
+
+    def wait(self, wait_s: float) -> bool:
+        return True
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return True
+
+
+@dataclass
+class _SlowEvent:
+    """An event stand-in whose wait consumes fake-clock time, the way a
+    real blocking wait consumes wall time, and then reports the land."""
+
+    clock: FakeClock
+
+    def wait(self, wait_s: float) -> bool:
+        self.clock.advance(2.5)
+        return True
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return False
+
+
+@dataclass
+class _ExpiringEvent:
+    """An event stand-in whose wait consumes fake-clock time past a
+    bound and then reports the expiry: the waiter's bound ran out with
+    the write still unlanded."""
+
+    clock: FakeClock
+    overshoot: float
+
+    def wait(self, wait_s: float) -> bool:
+        self.clock.advance(self.overshoot)
+        return False
+
+    def set(self) -> None:
+        pass
+
+    def is_set(self) -> bool:
+        return False
+
+
+@dataclass
+class _EntrySignalingEvent:
+    """An event stand-in that signals, on its own event, the moment a
+    waiter has actually entered `wait` -- the readiness a fixed delay
+    cannot establish: a waiter thread the scheduler has not run yet is
+    still outside the wait, and a land that beats it to the wait sends
+    the waiter down the landed fast path."""
+
+    entered: threading.Event
+    landed: threading.Event
+
+    def wait(self, wait_s: float) -> bool:
+        self.entered.set()
+        return self.landed.wait(wait_s)
+
+    def set(self) -> None:
+        self.landed.set()
+
+    def is_set(self) -> bool:
+        return self.landed.is_set()
+
+
+def test_the_first_arriver_claims_the_write_and_the_waiter_waits_for_its_land():
+    """Speed item 4: the first attempt to reach its first model call is
+    the writer; the attempts that arrive while it is in flight wait for
+    the claim to land, so their identical prefix reads the writer's cache
+    instead of writing its own."""
+    barrier = SharedCacheWrite(
+        _landed=_EntrySignalingEvent(threading.Event(), threading.Event())
+    )
+    assert barrier.claim("digest", 5.0) == (True, False)
+    done = threading.Event()
+    entered = barrier._landed.entered
+    waited = {}
+
+    def waiter() -> None:
+        waited["result"] = barrier.claim("digest", 30.0)
+        done.set()
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    # The entry signal, not a fixed delay, establishes readiness: the
+    # land happens at or after the waiter's entry into the wait -- in the
+    # entry window it pre-sets the event the waiter's wait reads, at or
+    # after it, it wakes the waiter inside the wait; the same outcome
+    # either way.
+    assert entered.wait(5.0), "the waiter never entered the wait"
+    barrier.land()
+    assert done.wait(5.0)
+    thread.join()
+    assert waited["result"] == (False, True)
+
+
+def test_a_waiter_whose_wait_expires_proceeds():
+    """The barrier costs a wait, never a stuck review: a waiter whose
+    bound expires proceeds, the behavior the barrier replaces."""
+    barrier = SharedCacheWrite()
+    assert barrier.claim("digest", 5.0) == (True, False)
+    assert barrier.claim("digest", 0.0) == (False, True)
+
+
+def test_after_the_land_every_arrival_is_instant():
+    """Once the write has landed, no later attempt waits: the review's
+    retries and continuations pass through the barrier for nothing."""
+    barrier = SharedCacheWrite()
+    barrier.land()
+    assert barrier.claim("digest", 5.0) == (False, False)
+    assert barrier.claim("digest", 5.0) == (False, False)
+
+
+def test_the_barrier_keys_the_write_on_the_prefixs_digest():
+    """The invariant the barrier's wait relies on, pinned in code: a
+    claim is keyed on the shared block's digest, so an attempt whose
+    prefix bytes differ from the writer's proceeds instead of waiting --
+    a different block cannot read the writer's cache. A same-key waiter
+    waits; a different-key one does not, even while the write is in
+    flight."""
+    barrier = SharedCacheWrite()
+    assert barrier.claim("digest-a", 5.0) == (True, False)
+    assert barrier.claim("digest-a", 0.0) == (False, True)
+    assert barrier.claim("digest-b", 0.0) == (False, False)
+
+
+def test_equal_prefixes_carry_one_digest():
+    """The digest the barrier keys on is the shared block's own bytes:
+    two byte-identical prefixes hash equal, so one write serves both;
+    a different shared context hashes differently. The byte-identity
+    tests pin the bytes; this pins the key they map to."""
+    first = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    second = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    assert first is not None and second is not None
+    assert first.digest == second.digest
+    other = diff_prefix_for(
+        replace(
+            prefixed_job(),
+            shared_context="a different context",
+            files_listing='<untrusted-data id="f00dfeedf00dfeed" label="changed-files">'
+            "listing</untrusted-data>",
+        ),
+        LIMITS.resolve(),
+        RoomModel([]),
+    )[0]
+    assert other is not None
+    assert other.digest != first.digest
+
+
+def test_the_first_call_claims_before_it_is_placed_and_lands_after_it_resolves(
+    tmp_path,
+):
+    """Speed item 4: the attempt's first model call sits between its own
+    claim and the claim's land, so the waiters' wait covers exactly the
+    writer's first call -- and only the first call claims: a later turn
+    or a timeout retry claims nothing."""
+    events: list[str] = []
+
+    class Ordering(RoomModel):
+        def turn(self, request):
+            events.append("call")
+            return super().turn(request)
+
+    class Recording(SharedCacheWrite):
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            events.append("claim")
+            return super().claim(key, wait_s)
+
+        def land(self) -> None:
+            events.append("land")
+            super().land()
+
+    barrier = Recording()
+    first = Ordering([final(), final()])
+    attempt(tmp_path, [], the_job=prefixed_job(), model=first,
+            shared_cache_write=barrier)  # fmt: skip
+    second = Ordering([final(), final()])
+    attempt(tmp_path, [], the_job=prefixed_job(), model=second,
+            shared_cache_write=barrier)  # fmt: skip
+    # Each attempt's first call claims around itself; the same attempt's
+    # later turns claim nothing, the second attempt's claim passes
+    # instantly over the landed barrier, and the land happens once.
+    assert events == [
+        "claim", "call", "land", "call",
+        "claim", "call", "call",
+    ]  # fmt: skip
+
+
+def test_a_paged_attempt_claims_nothing(tmp_path):
+    """The barrier warms the shared prefix's cache; an attempt on the
+    paged path shares no byte-identical block, so it neither claims the
+    write nor waits for one."""
+    claims: list[tuple[str, float]] = []
+
+    class Recording(SharedCacheWrite):
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            claims.append((key, wait_s))
+            return super().claim(key, wait_s)
+
+    limits = replace(LIMITS, diff_prefix_share=0)
+    attempt(
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()]),
+        limits=limits, shared_cache_write=Recording(),
+    )  # fmt: skip
+    assert claims == []
+
+
+def test_an_attempt_without_a_barrier_runs_unchanged(tmp_path):
+    """A review that runs no barrier -- the single-lens path -- behaves
+    exactly as before: the attempt runs to its own judgment with no
+    claim and no wait. What the single-lens review builds (nothing) is
+    pinned at the review level."""
+    outcome, _model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=RoomModel([final(), final()])
+    )
+    assert outcome.state is LensState.CLEAN
+
+
+def test_a_timeout_retry_claims_nothing(tmp_path):
+    """The claim is the first call's alone, and the timeout retry is not
+    a first call: a first call that times out lands the writer's claim
+    when it resolves -- a timed-out request may still have been billed
+    and the provider may still have written -- and the retry it earns is
+    placed with no claim of its own."""
+    events: list[str] = []
+
+    def timed_out(request):
+        raise TransportTimeoutError("the request timed out")
+
+    class Ordering(RoomModel):
+        def turn(self, request):
+            events.append("call")
+            return super().turn(request)
+
+    class Recording(SharedCacheWrite):
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            events.append("claim")
+            return super().claim(key, wait_s)
+
+        def land(self) -> None:
+            events.append("land")
+            super().land()
+
+    barrier = Recording()
+    model = Ordering([timed_out, final(), final()])
+    outcome, _model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        shared_cache_write=barrier,
+    )  # fmt: skip
+    # The timeout retry and the zero-call nudge turn (D1028) it earns are
+    # both placed with no claim of their own: only the first call claims.
+    assert events == ["claim", "call", "land", "call", "call"]
+    assert outcome.state is LensState.CLEAN
+
+
+def test_a_fast_path_pass_notes_no_wait():
+    """An attempt that passes over the landed barrier waits for nothing,
+    and its microsecond pass notes nothing: the "zero waits are never
+    noted" contract holds at the fast path, not only at the writer's.
+    The clock ticks on every read, the way a real monotonic clock advances
+    between two reads however close together -- a clock that only moves on
+    advance reads the same value on both sides of the claim, and the r1
+    bug's elapsed-time measurement would come out as exactly 0.0 and pass
+    this test unfixed."""
+    from atlas_reviewer.call_facts import take_cache_wait
+
+    class Ticking:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def monotonic(self) -> float:
+            self.t += 0.25
+            return self.t
+
+    barrier = SharedCacheWrite(_landed=_LandedEvent())
+    clock = Ticking()
+    prefix = SharedPrefix("system", "diff", "context")
+    with _cache_write_claim(
+        prefix, barrier, clock, clock.monotonic() + 600.0, True
+    ):  # fmt: skip
+        pass
+    assert take_cache_wait() == 0.0
+
+
+def test_a_real_wait_notes_its_seconds():
+    """A wait that actually blocked notes the seconds it consumed, for
+    the completion span that follows it -- the measurement the decision
+    record reads."""
+    from atlas_reviewer.call_facts import take_cache_wait
+
+    clock = FakeClock()
+    barrier = SharedCacheWrite(_landed=_SlowEvent(clock))
+    prefix = SharedPrefix("system", "diff", "context")
+    assert barrier.claim(prefix.digest, 5.0) == (True, False)
+    with _cache_write_claim(
+        prefix, barrier, clock, clock.monotonic() + 600.0, True
+    ):  # fmt: skip
+        pass
+    assert take_cache_wait() == 2.5
+
+
+def test_a_waiter_past_its_deadline_in_the_barrier_places_no_call(tmp_path):
+    """A waiter whose review clock runs out inside the barrier stops at
+    the clock, before the call is placed: the barrier's wait can consume
+    the wall the loop's top-of-loop check left, and the stop is taken
+    where the deadline passed -- never after a billable call goes out."""
+    clock = FakeClock()
+    barrier = SharedCacheWrite(_landed=_ExpiringEvent(clock, overshoot=700.0))
+    # The writer in flight holds the block this attempt will present: the
+    # same job, so the same prefix digest.
+    writers_prefix = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    assert writers_prefix is not None
+    assert barrier.claim(writers_prefix.digest, 5.0) == (True, False)
+    model = RoomModel([final(), final()])
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        clock=clock, shared_cache_write=barrier, deadline=600.0,
+    )  # fmt: skip
+    assert model.requests == []
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "review_wall_s"
+
+
+def test_a_waiter_whose_wait_expires_with_time_left_still_places_the_call(tmp_path):
+    """Only the wait cap's expiry is the fallback: a waiter whose bound
+    expired while the clocks still have room proceeds to its call, the
+    behavior the barrier replaces."""
+    clock = FakeClock()
+    barrier = SharedCacheWrite(_landed=_ExpiringEvent(clock, overshoot=0.5))
+    writers_prefix = diff_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([]))[0]
+    assert writers_prefix is not None
+    assert barrier.claim(writers_prefix.digest, 5.0) == (True, False)
+    model = RoomModel([final(), final()])
+    outcome, model, _spend = attempt(
+        tmp_path, [], the_job=prefixed_job(), model=model,
+        clock=clock, shared_cache_write=barrier, deadline=600.0,
+    )  # fmt: skip
+    assert len(model.requests) >= 1
+    assert outcome.limit_hit is None
+
+
+def test_the_claim_passes_the_prefixs_digest_to_the_barrier():
+    """The wiring half of the keying invariant: the barrier's claim
+    receives the attempt's own prefix digest as its key, so the
+    same-prefix check runs on the bytes the attempt will actually
+    send."""
+    claims: list[str] = []
+
+    class Recording(SharedCacheWrite):
+        def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+            claims.append(key)
+            return super().claim(key, wait_s)
+
+    barrier = Recording()
+    prefix = SharedPrefix("system", "diff", "context")
+    with _cache_write_claim(
+        prefix, barrier, FakeClock(), 600.0, True
+    ):  # fmt: skip
+        pass
+    assert claims == [prefix.digest]
+
+
 def test_the_prefix_system_presents_the_tools_as_reaching_the_repository(
     tmp_path,
 ):
@@ -3308,6 +3718,13 @@ def test_the_prefix_instructions_and_the_paged_ones_agree_where_they_share():
     assert "Mutate each changed condition" not in flat(PREFIX_INSTRUCTIONS)
     assert "exercise each changed guard" not in flat(INSTRUCTIONS)
     assert "exercise each changed guard" not in flat(PREFIX_INSTRUCTIONS)
+    # The cut gap-finding class (issue #981): both of the cut draft's
+    # wordings named an "unexercised construct", and the later one opened
+    # "A gap finding's class is fixed".
+    assert "unexercised construct" not in flat(INSTRUCTIONS)
+    assert "unexercised construct" not in flat(PREFIX_INSTRUCTIONS)
+    assert "A gap finding's class is fixed" not in flat(INSTRUCTIONS)
+    assert "A gap finding's class is fixed" not in flat(PREFIX_INSTRUCTIONS)
 
     # Outside the reading paragraphs the two texts are identical: the
     # sentences both layouts carry are composed from one source each.
@@ -4651,7 +5068,7 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
         def head_files(self):
             from atlas_reviewer.tests.agentic import CHANGED
 
-            return {path: b"" for path in CHANGED}
+            return dict.fromkeys(CHANGED, b"")
 
         def grounding(self, commands, *, clock, budget_s=None):
             clock.advance(100.0)
@@ -4666,6 +5083,10 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
     class RecordingSweepShare:
         def __init__(self):
             self.waits: list[float] = []
+
+        @property
+        def background_claimed(self) -> bool:
+            return False
 
         def verdicts(self, specs, run, wait_s):
             self.waits.append(wait_s)
@@ -4719,6 +5140,54 @@ def test_a_shared_grounding_failure_reaches_the_waiters():
     assert first == second
 
 
+def test_a_grounding_waiter_whose_wait_expires_runs_no_pass_of_its_own():
+    """Issue #874: a waiter the bounded wait expires on reads a failed
+    outcome that names the expiry -- no tool evidence, and no second pass
+    on its own runner -- while the owner's outcome stays the one the memo
+    stores. A waiter that fell back to running its own pass would record
+    a run on the waiter's bridge and render the lint hit; one that stored
+    its expiry would replace the owner's outcome in `stored()`."""
+    owner_runs: list[int] = []
+    waiter_runs: list[int] = []
+    started = threading.Event()
+    release = threading.Event()
+    share = SharedGrounding()
+
+    class SlowBridge(_grounding_bridge(owner_runs).__class__):
+        def grounding(self, commands, *, clock, budget_s=None):
+            started.set()
+            release.wait(10)
+            return super().grounding(commands, clock=clock, budget_s=budget_s)
+
+    owner_text: list[str] = []
+    owner = threading.Thread(
+        target=lambda: owner_text.append(
+            _grounding_evidence(SlowBridge(), job(), FakeClock(), share, 60)
+        ),
+        daemon=True,
+    )
+    owner.start()
+    try:
+        assert started.wait(10)
+        waited = _grounding_evidence(
+            _grounding_bridge(waiter_runs), job(), FakeClock(), share, 0.05
+        )
+    finally:
+        release.set()
+        owner.join(10)
+    assert waiter_runs == []
+    assert f"The pass itself failed: {GROUNDING_WAIT_EXPIRED}" in waited
+    # A failed pass has no plan to speak of: the block must not say the
+    # repo declares no command, which is false here.
+    assert "declare no lint, type or test command" not in waited
+    assert "F401 unused" not in waited
+    assert len(owner_runs) == 1
+    assert "F401 unused" in owner_text[0]
+    stored = share.stored()
+    assert stored is not None
+    assert stored.failure == ""
+
+
 def test_the_shared_memos_selection_routes_an_orphan_familys_tail():
     """The coordinator hands the shared grounding memo the review's selected
     lens names, and the per-lens block reads them: a failing family the
@@ -4739,3 +5208,699 @@ def test_the_shared_memos_selection_routes_an_orphan_familys_tail():
     )
     assert "F401 unused" not in not_nearest
     assert "has no owning lens in this review's selection" not in not_nearest
+
+
+def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
+    """Speed item 1 (2026-12-07): when the pull request's own CI already
+    ran a declared command at the reviewed head and its job passed, the
+    pre-pass does not run that command again in the Sprite -- the CI
+    result stands in its place in the block, and only the commands CI has
+    no result for are executed here. The fallback is named on the review
+    span, not only in the block."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    share = SharedGrounding()
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), job(), FakeClock(), share, 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [["ruff check --force-exclude -- calc.py"]]
+    assert (
+        "- python3 -m pytest tests/ -q --cov=tooling -- the CI job passed "
+        "(clean, ran over the tree; in CI: ci / test)" in text
+    )
+    assert "ruff check --force-exclude -- calc.py -- exit 1" in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert "ruff check --force-exclude" in attributes["atlas.grounding.rerun"]
+    assert "python3 -m pytest" in attributes["atlas.grounding.ci_backed"]
+
+
+def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
+    """The attempt threads the review's CI backing into its grounding
+    pre-pass: a command CI's green job at the head already ran is not run
+    again in the runner, and its result reaches the first turn."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+
+    class Bridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "lint",
+                        "ruff check .",
+                        "ruff",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / lint gate",
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, "some-other-lens")
+        run_attempt(
+            job(), Bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+            ci_backing={
+                (".github/workflows/ci.yml", "ci / lint gate"): Conclusion.SUCCESS
+            },
+        )  # fmt: skip
+    assert runs == []
+    assert (
+        "- ruff check . -- the CI job passed "
+        "(clean, ran over the tree; in CI: ci / lint gate)"
+        in model.requests[0].messages[0].text
+    )
+
+
+def test_an_edited_workflow_fails_the_ci_backing_closed():
+    """The plan parses the merge-base tree's workflows, and the backing
+    comes from the head's own runs: a pull request that edits its
+    workflows -- a dropped step, a `continue-on-error`, an `if:` skip, a
+    `|| true` -- can make a declared command look green at the head when
+    nobody ran it there. While a workflow file is in the diff, CI backs
+    nothing: every declared command runs in the runner, the block names
+    no CI stand-in, and the touched paths are named on the review span."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(
+                GroundingResult(command, exit=1, tail="F401 unused")
+                for command in commands
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    workflow_diff = DIFF + (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,3 @@\n"
+        " name: ci\n"
+        "+jobs:\n"
+    )
+    the_job = replace(
+        job(),
+        changed=frozenset({"calc.py", ".github/workflows/ci.yml"}),
+        diff=workflow_diff,
+    )
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [
+        ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
+    ]  # fmt: skip
+    assert "in CI:" not in text
+    # Both runner results reach the evidence block, each with its own
+    # exit line.
+    assert "- python3 -m pytest tests/ -q --cov=tooling -- exit 1" in text
+    assert "- ruff check --force-exclude -- calc.py -- exit 1" in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]
+
+
+def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
+    """The gate reads the review's whole diff, not the attempt's own
+    changed set: a continuation round's `changed` is the lens's assigned
+    subset -- here narrowed to non-workflow files -- and a narrowed scope
+    must not reopen a gate the review's own diff holds shut. Verified to
+    fail when the gate reads the job's `changed` again."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class GroundingBridge:
+        def __init__(self, runs: list[list[str]]):
+            self.runs = runs
+
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(
+                GroundingResult(command, exit=1, tail="F401 unused")
+                for command in commands
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    runs: list[list[str]] = []
+    workflow_diff = DIFF + (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1,2 +1,3 @@\n"
+        " name: ci\n"
+        "+jobs:\n"
+    )
+    # The continuation's narrowed assigned subset: no workflow file in it.
+    the_job = replace(job(), changed=frozenset({"calc.py"}), diff=workflow_diff)
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            text = _grounding_evidence(
+                GroundingBridge(runs), the_job, FakeClock(), SharedGrounding(), 60,
+                {(".github/workflows/ci.yml", "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    assert runs == [
+        ["python3 -m pytest tests/ -q --cov=tooling", "ruff check --force-exclude -- calc.py"]
+    ]  # fmt: skip
+    assert "in CI:" not in text
+    # Both runner results reach the evidence block, each with its own
+    # exit line.
+    assert "- python3 -m pytest tests/ -q --cov=tooling -- exit 1" in text
+    assert "- ruff check --force-exclude -- calc.py -- exit 1" in text
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert ".github/workflows/ci.yml" in attributes["atlas.grounding.workflows_edited"]
+
+
+def test_the_rerun_span_list_carries_only_commands_that_ran():
+    """The rerun span list is the record of commands the pass executed in
+    the runner: a result with no exit -- the budget's, the bound's -- is
+    the evidence block's Not-run line to state, and never a rerun. The
+    not-run command's absence from the list is the pin: reverting the
+    filter puts it back and fails here."""
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    class MixedBridge:
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test",
+                        "python3 -m pytest tests/ -q --cov=tooling",
+                        "pytest",
+                        ".github/workflows/ci.yml",
+                        ci_job="ci / test",
+                    ),
+                    GroundingCommand(
+                        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+                    ),
+                )
+            )
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            # The test command ran (a red exit, its tail captured); the
+            # lint command never started -- the pass's wall was spent.
+            return (
+                GroundingResult(commands[0], exit=1, tail="F401 unused"),
+                GroundingResult(
+                    commands[1], note="the pass's remaining wall could not fit it"
+                ),
+            )
+
+        def sweep_plan(self, diff):
+            return ()
+
+    the_job = replace(job(), changed=frozenset({"calc.py"}))
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            _grounding_evidence(MixedBridge(), the_job, FakeClock())
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    rerun = attributes["atlas.grounding.rerun"]
+    assert "python3 -m pytest tests/ -q --cov=tooling" in rerun
+    # The lint command's rewritten form -- the changed-file scoping -- is
+    # what a rerun entry would carry; the not-run result must not be
+    # listed in either form.
+    assert "ruff check --force-exclude" not in rerun
+
+
+def test_the_span_names_step_gated_and_swallowed_commands_in_separate_lists():
+    """A command whose step carries an `if:` (or a non-bash `shell:`) and a
+    command whose failure is swallowed both back nothing, for different
+    reasons, and the review span names each in its own list. Dropping the
+    `atlas.grounding.step_gated` write is a KeyError here; filtering it
+    on `failure_swallowed`, or the swallowed list on `step_skipped`, puts
+    a command in the wrong list and fails the equalities; and the plain
+    command is in neither."""
+    from atlas_reviewer.domain import Conclusion
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.tracing import memory_trace
+
+    workflow = ".github/workflows/ci.yml"
+    gated = "python3 -m pytest tests_gated/ -q"
+    swallowed = "python3 -m pytest tests_swallowed/ -q || true"
+    plain = "python3 -m pytest tests_plain/ -q"
+
+    class GatedBridge:
+        def grounding_plan(self):
+            return GroundingPlan(
+                (
+                    GroundingCommand(
+                        "test", gated, "pytest", workflow,
+                        ci_job="ci / test", step_skipped=True,
+                    ),
+                    GroundingCommand(
+                        "test", swallowed, "pytest", workflow,
+                        ci_job="ci / test", failure_swallowed=True,
+                    ),
+                    GroundingCommand(
+                        "test", plain, "pytest", workflow, ci_job="ci / test"
+                    ),
+                )
+            )  # fmt: skip
+
+        def head_files(self):
+            return {"calc.py": b"def total(xs):\n    return sum(xs)\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            return tuple(GroundingResult(command, exit=0) for command in commands)
+
+        def sweep_plan(self, diff):
+            return ()
+
+    the_job = replace(job(), changed=frozenset({"calc.py"}))
+    trace, exporter = memory_trace(str)
+    try:
+        with trace.review("example-org/example-app", 7, HEAD) as span:
+            _grounding_evidence(
+                GatedBridge(), the_job, FakeClock(),
+                ci_backing={(workflow, "ci / test"): Conclusion.SUCCESS},
+            )  # fmt: skip
+            span.set("atlas.probe", "sentinel")
+    finally:
+        trace.shutdown()
+    review_spans = [s for s in exporter.get_finished_spans() if s.name == "review"]
+    assert review_spans
+    attributes = dict(review_spans[0].attributes or {})
+    assert attributes["atlas.grounding.step_gated"] == gated
+    assert attributes["atlas.grounding.swallowed"] == swallowed
+    # The green job backs only the plain command; the other two rerun.
+    assert attributes["atlas.grounding.ci_backed"] == plain
+    assert attributes["atlas.grounding.rerun"] == f"{gated}; {swallowed}"
+
+
+def test_the_sweep_evidence_intro_names_the_bounded_slice():
+    """The intro sentence is what tells the lens its verdicts were read
+    against a bounded slice of the importing tests and that the cut is
+    named -- the decision record pins this sentence, so a test pins it
+    too."""
+    runs: list[int] = []
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, LENS)
+        run_attempt(
+            job(), _sweep_bridge(runs), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+        )  # fmt: skip
+    flat = " ".join(model.requests[0].messages[0].text.split())
+    assert "bounded slice of the tests that import its module" in flat
+    assert "the test files the pull request changed among them run first" in flat
+    assert "the verdict's note names it" in flat
+
+
+def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
+    """The block's cap spends its room on whole verdict lines and names
+    the cut with the block's own marker -- a cut note never loses its
+    tail mid-line, because the intro promises the note and a truncated
+    note is the one thing a survivor must not be read without."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    note = (
+        "the group's runs used a bounded slice of the importing test "
+        "files (the first 12 of 40); the survivor's own circumstance is "
+        "that its guard is unpinned by the slice"
+    )
+
+    class LongSweepBridge:
+        def sweep_plan(self, diff):
+            return tuple(
+                SweepSpec("calc.py", line, "negate-condition") for line in range(2, 42)
+            )
+
+        def grounding_plan(self):
+            return GroundingPlan((), ())
+
+        def sweep(self, specs, *, clock, budget_s=None):
+            return tuple(SweepVerdict(spec, "survived", note=note) for spec in specs)
+
+    model = ScriptedLensModel([final()])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(SWEEP_LENSES_ENV, LENS)
+        run_attempt(
+            job(), LongSweepBridge(), model, Spend(LIMITS.resolve()), FakeClock(),
+            review_deadline=600, review_started=0,
+        )  # fmt: skip
+    text = model.requests[0].messages[0].text
+    rendered = [line for line in text.split("\n") if line.startswith("- calc.py:")]
+    assert len(rendered) < 40
+    assert all(line.endswith(f"survived ({note})") for line in rendered)
+    assert "[... truncated by atlas_reviewer ...]" in text
+
+
+def test_a_background_sweep_serves_the_sweep_lens_bounded():
+    """Speed item 1 (2026-12-07): the review's sweep runs on its own
+    background runner from the moment a Sprite is ready, and the sweep
+    lens's pre-pass waits on that result -- bounded -- instead of running
+    the mutants on its own runner."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    verdicts = (SweepVerdict(specs[0], "survived"),)
+    own_runs: list[int] = []
+
+    def own() -> tuple[SweepVerdict, ...]:
+        own_runs.append(1)
+        return verdicts
+
+    share = SharedSweep()
+    assert share.claim_background()
+
+    def background() -> None:
+        time.sleep(0.05)
+        share.complete(specs, verdicts)
+        share.finish_background()
+
+    threading.Thread(target=background, daemon=True).start()
+    got = share.background_result(specs, own, wait_s=10)
+    assert got == verdicts
+    assert own_runs == []
+
+
+def test_a_background_sweep_wait_that_expires_runs_nothing():
+    """The bounded wait expiring is no evidence, not a second sweep: the
+    lens's own runner never runs the mutants behind a background claim."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    own_runs: list[int] = []
+
+    def own() -> tuple[SweepVerdict, ...]:
+        own_runs.append(1)
+        return (SweepVerdict(specs[0], "survived"),)
+
+    share = SharedSweep()
+    assert share.claim_background()
+    assert share.background_result(specs, own, wait_s=0.05) is None
+    assert own_runs == []
+
+
+def test_an_unclaimed_memo_keeps_the_owner_path():
+    """A memo no background claimed -- a single-lens review, or a review
+    whose sweep stayed with the lenses -- behaves exactly as before: the
+    first caller owns the run and the others read its verdicts."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    verdicts = (SweepVerdict(specs[0], "survived"),)
+    runs: list[int] = []
+
+    def run() -> tuple[SweepVerdict, ...]:
+        runs.append(1)
+        return verdicts
+
+    share = SharedSweep()
+    assert not share.background_claimed
+    first = share.verdicts(specs, run, 10.0)
+    second = share.verdicts(specs, run, 10.0)
+    assert first == second == verdicts
+    assert runs == [1]
+    assert share.background_claimed is False
+
+
+def test_the_sweep_evidence_reads_a_background_sweep_not_its_own_runner():
+    """With a background claim on the review's memo, the sweep lens's
+    first turn carries the background's verdicts and its own bridge never
+    runs a chunk; before the background finishes inside the bound, the
+    block is absent rather than late."""
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+
+    specs = (SweepSpec("calc.py", 2, "negate-condition"),)
+    share = SharedSweep()
+    share.claim_background()
+    runs: list[int] = []
+    bridge = _sweep_bridge(runs)
+    empty = _sweep_evidence(bridge, job(), FakeClock(), share, 0.05)
+    assert empty == ""
+    assert runs == []
+    share.complete(specs, (SweepVerdict(specs[0], "survived"),))
+    share.finish_background()
+    text = _sweep_evidence(bridge, job(), FakeClock(), share, 10.0)
+    assert "calc.py:2 negate-condition: survived" in text
+    assert runs == []
+
+
+# ------------------------------------------- where a diff chain stopped (D1130)
+
+
+def _small_pages():
+    from atlas_reviewer.bridge import DEFAULT_LIMITS, ToolLimits
+
+    return {**DEFAULT_LIMITS, "diff_file": ToolLimits(80, 10)}
+
+
+def _follow_pages(start):
+    """A scripted model that opens with `start`, then follows every page a
+    truncated result names, then finalizes."""
+    import re
+
+    def page(request):
+        results = getattr(request.messages[-1], "results", ())
+        pending = []
+        for result in results:
+            match = re.search(r'"path": "([^"]+)".*next page at offset (\d+)', result)
+            if match:
+                pending.append((match.group(1), int(match.group(2))))
+        if pending:
+            return tools(*(("diff_file", {"path": p, "offset": o}) for p, o in pending))
+        if len(request.messages) == 1:
+            return start
+        return final()
+
+    return page
+
+
+def test_a_part_read_file_records_where_its_chain_stopped(tmp_path):
+    """One page of a cut diff leaves the file unread, and the outcome names
+    the offset its next page starts at; the unread nudge carries it."""
+    outcome, model, _ = attempt(
+        tmp_path, [READ_ALL, final(), final()], tool_limits=_small_pages()
+    )
+    at = dict(outcome.resume)
+    assert "calc.py" in outcome.unread
+    assert at["calc.py"] > 0
+    assert set(at) <= set(outcome.unread)
+    nudge = model.requests[2].messages[-1]
+    assert isinstance(nudge, UserText)
+    assert f"offset {at['calc.py']}: calc.py" in nudge.text
+    assert "from that offset" in nudge.text
+
+
+def test_a_file_not_started_is_nudged_from_offset_zero(tmp_path):
+    outcome, model, _ = attempt(tmp_path, [READ_DIFF, final(), final()])
+    assert outcome.resume == ()
+    nudge = model.requests[2].messages[-1]
+    assert "offset 0: config/keys.py" in nudge.text
+
+
+def test_a_job_that_resumes_reads_on_and_the_file_counts_as_read(tmp_path):
+    """A continuation handed the recorded offsets starts each chain there:
+    reading on to the end reads the file, with no page read twice."""
+    first, _, _ = attempt(
+        tmp_path / "a", [READ_ALL, final(), final()], tool_limits=_small_pages()
+    )
+    assert first.resume
+    at = dict(first.resume)
+    start = tools(
+        *(
+            ("diff_file", {"path": path, "offset": at.get(path, 0)})
+            for path in first.unread
+        )
+    )
+    outcome, _, _ = attempt(
+        tmp_path / "b",
+        [_follow_pages(start)] * 14,
+        tool_limits=_small_pages(),
+        the_job=replace(job(), changed=frozenset(first.unread), resume=first.resume),
+    )
+    assert outcome.unread == ()
+    assert outcome.resume == ()
+    assert outcome.state is LensState.CLEAN
+    reread = [
+        t for t in outcome.tools if t.tool == "diff_file" and '"offset": 0' in t.args
+    ]
+    assert [t for t in reread if '"calc.py"' in t.args] == []
+
+
+def test_a_resumed_chain_is_not_moved_by_reading_the_first_page_again():
+    """The seeded chain needs its recorded offset: the file's first page
+    again is not a page of it, and the offset to resume from stands."""
+    first = BridgeResult(
+        "diff_file", '{"offset": 0, "path": "calc.py"}', Status.OK, RepoText(""),
+        None, 80, 500, 10, True, 0.0, next_offset=80,
+    )  # fmt: skip
+    pages = _DiffPages(need={"calc.py": 160})
+    pages.note(first, CHANGED)
+    assert pages.resume(CHANGED) == (("calc.py", 160),)
+    assert "calc.py" in pages.unread(CHANGED)
+
+
+def test_a_held_reply_keeps_its_own_offsets_when_the_follow_up_read_further():
+    """The held reply reported on the pages read before it. A follow-up
+    turn that read further and was not accepted moves the chain in the
+    progress, not in what the lens hands on; a file the follow-up
+    finished drops out with the unread list."""
+    from atlas_reviewer.lens_loop import _held_with
+
+    held = AttemptOutcome(
+        Attestation.ATTESTED,
+        unread=("calc.py", "config/keys.py"),
+        resume=(("calc.py", 80), ("config/keys.py", 80)),
+    )
+    p = _Progress(changed=CHANGED)
+    p.pages.need.update({"calc.py": 160, "config/keys.py": None})
+    kept = _held_with(held, p)
+    assert kept.unread == ("calc.py",)
+    assert kept.resume == (("calc.py", 80),)

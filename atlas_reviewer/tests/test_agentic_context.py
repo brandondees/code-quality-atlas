@@ -26,13 +26,13 @@ from typing import ClassVar
 import pytest
 
 from atlas_reviewer import cli
+from atlas_reviewer.ci_block import _UNUSABLE_DETAIL, ci_block
 from atlas_reviewer.ci_block import (
     LABEL as CI_LABEL,
 )
 from atlas_reviewer.ci_block import (
     SOURCE as CI_SOURCE,
 )
-from atlas_reviewer.ci_block import ci_block
 from atlas_reviewer.ci_citations import HEADING as HEADING_989
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.conversation import (
@@ -42,7 +42,7 @@ from atlas_reviewer.conversation import (
 from atlas_reviewer.conversation import (
     SOURCE as CONVERSATION_SOURCE,
 )
-from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.domain import Missing, PrEvent, SourceKey, SourceKind
 from atlas_reviewer.evidence import parse_pull
 from atlas_reviewer.gather import Collected, IngestConfig
 from atlas_reviewer.github_fixture import FixtureGitHub
@@ -55,6 +55,8 @@ from atlas_reviewer.rounds import (
     RoundRecord,
     UnreadableLine,
 )
+from atlas_reviewer.service_post import post_key, render_comment
+from atlas_reviewer.service_run import MODE_AGENTIC, summarize_draft
 from atlas_reviewer.tests.helpers import FIXTURE
 
 EVENT = str(FIXTURE / "event.json")
@@ -906,6 +908,45 @@ def test_a_ci_fetch_failure_is_an_omission_and_holds_the_review_at_comment(
         assert "could not fetch" in fenced.group(1)
 
 
+def test_a_ci_fetch_failure_detail_never_reaches_the_posted_comment(tmp_path):
+    """Issue #1049: #1042's detail rule, followed past the draft. The
+    failing listing's own reason (its URL and error text) stays on the
+    evidence's Missing item; this follows the draft through
+    `summarize_draft` and `render_comment` and pins that the posted comment
+    names the CI evidence omission by its fixed detail and carries none of
+    the failure's text. A mutant that lets `_omission_detail` return the
+    failure's own reason fails the comment-side assertions here, and so
+    does a post-side rendering that re-read the reason from elsewhere."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "check-runs.json").unlink()
+    code, draft, err = _run(
+        tmp_path,
+        "--depth", "review",
+        "--fixtures", str(fixtures),
+        "--lens-script", str(FIXTURE / "scenarios" / "approve.json"),
+    )  # fmt: skip
+    assert code == cli.EXIT_INCOMPLETE, err
+    # The failure's own text exists in the run (the fenced evidence), so
+    # the absence below is the posting path's doing, not an empty fixture.
+    fenced = _ci_fence(Recording.first_turns[0])
+    assert fenced is not None
+    assert "could not fetch" in fenced.group(1)
+    report = summarize_draft(draft, expect=MODE_AGENTIC)
+    body = render_comment(
+        report,
+        post_key(PrEvent("example-org/example-app", 7, HEAD_SHA)),
+        lambda item: item,
+    )
+    assert "CI evidence" in body
+    assert "fetch failed" in body
+    assert _UNUSABLE_DETAIL in body
+    assert "https://" not in body
+    assert "http://" not in body
+    assert "could not fetch" not in body
+    assert "Traceback" not in body
+
+
 def test_skipped_jobs_hold_nothing_back_and_the_review_stays_complete(tmp_path):
     """A green PR whose CI skipped jobs reviews complete: a skipped job
     never ran, so GitHub stores no log for it and the fetch could only
@@ -1104,6 +1145,42 @@ def test_the_body_citations_reach_the_first_turns_fenced_block(tmp_path):
             "the evidence." in section
         )
         assert base_sha[:8] not in section
+
+
+def test_an_omission_detail_fails_closed_on_a_reason_it_does_not_know():
+    """The omission detail the post renders is controller text by
+    allow-list (issue #1050): a cap or page cut's "not read: ..." reason
+    stays, and every other reason -- a fetch failure's, and a prefix no
+    one has named yet -- maps to the fixed detail, so a reason added
+    later cannot carry its text into the post (the mutant that maps only
+    the known fetch and parse prefixes posts the new reason raw and
+    fails here)."""
+    key = SourceKey(SourceKind.LISTING, "check runs")
+    out = Collected()
+    out.failures.extend(
+        [
+            Missing(key, "not read: page limit of 3"),
+            Missing(key, "could not fetch: HTTP 502 for https://api.example/x"),
+            Missing(key, "timed out reading: https://api.example/y"),
+        ]
+    )
+    _, omissions = ci_block(
+        EVENT_OBJ,
+        "fix/discount-rounding",
+        FixtureGitHub(FIXTURE),
+        Redactor(),
+        SystemClock(),
+        None,
+        IngestConfig(),
+        out,
+    )
+    fixed = (
+        "the response could not be used; what it would have held is UNKNOWN "
+        "in the evidence above"
+    )
+    details = [o.detail for o in omissions if o.limit == "fetch failed"]
+    assert details[:3] == ["not read: page limit of 3", fixed, fixed]
+    assert not any("api.example" in o.detail for o in omissions)
 
 
 def _ci_block_at(fixtures: Path, fit: int | None):

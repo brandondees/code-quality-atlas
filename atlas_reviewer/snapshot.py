@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -48,6 +49,10 @@ DEFAULT_MAX_LOGS = 20
 DEFAULT_LOG_BYTES = 5 * 1024 * 1024
 _PAGE = 100
 _RAW_ACCEPT = "application/vnd.github.raw"
+# The bound on one `gh api` subprocess. Whole source tarballs and job
+# logs come through the same call, so it is not tight: it exists so a
+# hung `gh` fails the build instead of holding it open.
+GH_API_TIMEOUT_S = 300.0
 
 
 class SnapshotFetchError(RuntimeError):
@@ -55,7 +60,21 @@ class SnapshotFetchError(RuntimeError):
     read is the one the build tolerates (an expired log is simply
     absent); every other read fails the build, because a fixture that
     silently lacks its PR or its listings would review as something it
-    is not."""
+    is not. ``status`` carries the HTTP status when the transport names
+    one: the default-branch guidance files treat a 404 as the file being
+    absent, and every other status as the failure it is."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class SnapshotTimeoutError(SnapshotFetchError):
+    """One `gh api` call ran past `GH_API_TIMEOUT_S`. It carries no
+    status, so it is never read as a 404, and the two reads that
+    tolerate a `SnapshotFetchError` (a declared setup file, a job log)
+    re-raise it: a hang says nothing about whether the file or the log
+    exists, so it fails the build instead of thinning the fixture."""
 
 
 @dataclass(frozen=True)
@@ -207,13 +226,14 @@ def write_snapshot(
     artifacts: dict[int, list[Json]],
     logs: dict[int, bytes],
     default_branch: str,
-    review_md: bytes,
-    agents_md: bytes,
+    review_md: bytes | None,
+    agents_md: bytes | None,
     setup_files: dict[str, bytes],
     diff_paths: int,
     commits_source: str,
     trees: dict[str, bytes],
     bundle: bytes,
+    cut_before_first_remark: bool = False,
 ) -> SnapshotReport:
     """Assemble and write the fixture directory. `trees` maps the
     recorded tarball file names to the exact bytes GitHub serves for
@@ -283,8 +303,23 @@ def write_snapshot(
         (out / f"job-log-{job_id}.txt").write_bytes(text)
     _write_json(out / "repository.json", {"default_branch": default_branch})
     _write_json(out / "compare.json", {"merge_base_commit": {"sha": spec.base_sha}})
-    (out / "REVIEW.md").write_bytes(review_md)
-    (out / "agents-md.txt").write_bytes(agents_md)
+    # The default-branch guidance files are optional: a repo without
+    # REVIEW.md or AGENTS.md is a legitimate state for a benchmark repo,
+    # and the manifest records which were absent -- None is the absent
+    # state, never an empty-bytes sentinel a reader could mistake for a
+    # real empty file. The replayed review reads its absence through the
+    # fixture's own 404 (FixtureGitHub.get_file's NotFoundError) and
+    # treats it as the ordinary unconfigured repo: default settings, no
+    # review_setup_files.
+    absent: list[str] = []
+    if review_md is None:
+        absent.append("REVIEW.md")
+    else:
+        (out / "REVIEW.md").write_bytes(review_md)
+    if agents_md is None:
+        absent.append("AGENTS.md")
+    else:
+        (out / "agents-md.txt").write_bytes(agents_md)
     # The default-branch files the setup spec's `review_setup_files:`
     # line declares (D98): the replayed setup phase fetches each from
     # the fixture root exactly as a live review fetches it from the
@@ -310,6 +345,14 @@ def write_snapshot(
             "base_sha": spec.base_sha,
             "branch": spec.branch,
             "cutoff": spec.cutoff,
+            # The leak guard's own record (issue #886): a benchmark
+            # fixture cut at or before the first review remark records
+            # it, and bench-probe refuses a fixture that does not carry
+            # this -- fail closed, because a fixture built at the anchor
+            # push holds the graded comments the reviewed model must
+            # never read.
+            "cut_before_first_remark": cut_before_first_remark,
+            "absent": absent,
             "commits_source": commits_source,
             "counts": {
                 "commits": len(commits),
@@ -369,8 +412,10 @@ class FetchedSnapshot:
     reviews: list[Json]
     review_comments: list[Json]
     default_branch: str
-    review_md: bytes
-    agents_md: bytes
+    # None: the repo's default branch carries no such file -- the
+    # legitimate unconfigured state -- not an empty file.
+    review_md: bytes | None
+    agents_md: bytes | None
     setup_files: dict[str, bytes]
     head_tree: bytes
     base_tree: bytes
@@ -410,17 +455,17 @@ def fetch_snapshot(spec: SnapshotSpec, reader: SnapshotReader) -> FetchedSnapsho
     repository = reader.get(f"repos/{spec.repo}")
     branch = repository.get("default_branch")
     default_branch = branch if isinstance(branch, str) and branch else "main"
-    review_md = reader.raw(
-        f"repos/{spec.repo}/contents/REVIEW.md?ref={default_branch}",
-        accept=_RAW_ACCEPT,
-    )
+    review_md = _default_branch_file(reader, spec.repo, default_branch, "REVIEW.md")
+    agents_md = _default_branch_file(reader, spec.repo, default_branch, "AGENTS.md")
     setup_files: dict[str, bytes] = {}
-    for name in _declared_setup_files(review_md):
+    for name in _declared_setup_files(review_md or b""):
         try:
             setup_files[name] = reader.raw(
                 f"repos/{spec.repo}/contents/{name}?ref={default_branch}",
                 accept=_RAW_ACCEPT,
             )
+        except SnapshotTimeoutError:
+            raise
         except SnapshotFetchError:
             # A declared file the default branch cannot serve is the gap
             # the review itself names at replay time; the fixture simply
@@ -435,13 +480,47 @@ def fetch_snapshot(spec: SnapshotSpec, reader: SnapshotReader) -> FetchedSnapsho
         default_branch=default_branch,
         review_md=review_md,
         setup_files=setup_files,
-        agents_md=reader.raw(
-            f"repos/{spec.repo}/contents/AGENTS.md?ref={default_branch}",
-            accept=_RAW_ACCEPT,
-        ),
+        agents_md=agents_md,
         head_tree=reader.raw(f"repos/{spec.repo}/tarball/{spec.head_sha}"),
         base_tree=reader.raw(f"repos/{spec.repo}/tarball/{spec.base_sha}"),
     )
+
+
+def _default_branch_file(
+    reader: SnapshotReader, repo: str, default_branch: str, name: str
+) -> bytes | None:
+    """One default-branch guidance file -- the repo's `REVIEW.md` or
+    `AGENTS.md` -- as bytes, or None when the repo has none: a 404 is
+    the file being absent, a legitimate state for a benchmark repo, and
+    every other failure (auth, 5xx, a malformed response) stays the
+    abort it is. The absent file carries through as None -- no
+    empty-bytes sentinel a reader could mistake for a real empty file --
+    and the manifest records it. A directory of that name is refused:
+    the build aborts instead of recording the listing as the file."""
+    try:
+        raw = reader.raw(
+            f"repos/{repo}/contents/{name}?ref={default_branch}",
+            accept=_RAW_ACCEPT,
+        )
+    except SnapshotFetchError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if raw.lstrip()[:1] == b"[":
+        # The same check the live read makes (`conversation.py`): the
+        # contents API answers a directory with a JSON array of entries,
+        # the raw accept ignored there, so a body that parses as one is
+        # a directory listing. A markdown file that merely opens with a
+        # `[` (a badge link) fails the parse and is returned.
+        try:
+            listing = json.loads(raw)
+        except ValueError:
+            listing = None
+        if isinstance(listing, list):
+            raise SnapshotFetchError(
+                f"{name} on {default_branch} is a directory, not a file"
+            )
+    return raw
 
 
 def collect_ci(
@@ -534,6 +613,8 @@ def _logs(
     for job_id in wanted:
         try:
             raw = reader.raw(f"repos/{spec.repo}/actions/jobs/{job_id}/logs")
+        except SnapshotTimeoutError:
+            raise
         except SnapshotFetchError:
             continue
         logs[job_id] = raw[:log_bytes]
@@ -591,13 +672,21 @@ def git_ensure_commit(repo_root: Path, sha: str) -> None:
     )
     if probe.returncode == 0 and probe.stdout.strip() == "commit":
         return
-    subprocess.run(
+    fetched = subprocess.run(
         ["git", "-C", str(repo_root), "fetch", "origin", sha],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         env=_git_env(),
     )
+    if fetched.returncode != 0:
+        # A fork's head commit the origin no longer serves exits 128
+        # here; refuse it by name rather than crash.
+        detail = fetched.stderr.strip() or f"exit {fetched.returncode}"
+        raise SnapshotFetchError(
+            f"commit {sha} is not in the checkout and `git fetch origin "
+            f"{sha}` failed: {detail}"
+        )
 
 
 def git_ancestors(repo_root: Path, head_sha: str) -> frozenset[str]:
@@ -672,14 +761,19 @@ class GhApiReader:
     `SnapshotFetchError` for the caller to name or tolerate."""
 
     def _run(self, argv: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run(argv, capture_output=True, check=False)
+        try:
+            return subprocess.run(
+                argv, capture_output=True, check=False, timeout=GH_API_TIMEOUT_S
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SnapshotTimeoutError(
+                f"{' '.join(argv)}: no answer within {GH_API_TIMEOUT_S:g} seconds"
+            ) from exc
 
     def get(self, path: str) -> Json:
         result = self._run(["gh", "api", path])
         if result.returncode != 0:
-            raise SnapshotFetchError(
-                f"gh api {path}: {result.stderr.decode(errors='replace').strip()}"
-            )
+            _raise_fetch_error(path, result.stderr)
         return json.loads(result.stdout.decode())
 
     def items(self, path: str, key: str | None = None) -> list[Json]:
@@ -695,9 +789,7 @@ class GhApiReader:
                 ["gh", "api", f"{path}{separator}per_page={_PAGE}&page={page}"]
             )
             if result.returncode != 0:
-                raise SnapshotFetchError(
-                    f"gh api {path}: {result.stderr.decode(errors='replace').strip()}"
-                )
+                _raise_fetch_error(path, result.stderr)
             payload = json.loads(result.stdout.decode())
             entries = payload if key is None else _array_field(payload, key, path)
             if not isinstance(entries, list):
@@ -717,10 +809,24 @@ class GhApiReader:
         )
         result = self._run(argv)
         if result.returncode != 0:
-            raise SnapshotFetchError(
-                f"gh api {path}: {result.stderr.decode(errors='replace').strip()}"
-            )
+            _raise_fetch_error(path, result.stderr)
         return result.stdout
+
+
+_HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)\s*$")
+
+
+def _raise_fetch_error(path: str, stderr: bytes) -> None:
+    """The shipped reader's named failure, carrying the HTTP status gh's
+    stderr names in its trailing ``(HTTP <code>)`` -- the default-branch
+    guidance reads need that status to tell a file's 404 -- the file
+    being absent -- from every other failure, which stays the abort it
+    is. Anchored to the trailing code, so a failure whose message merely
+    mentions another status in its body keeps the failure it is."""
+    stderr_text = stderr.decode(errors="replace").strip()
+    matched = _HTTP_STATUS.search(stderr_text)
+    status = int(matched.group(1)) if matched is not None else None
+    raise SnapshotFetchError(f"gh api {path}: {stderr_text}", status)
 
 
 def _array_field(payload: object, key: str, path: str) -> object:

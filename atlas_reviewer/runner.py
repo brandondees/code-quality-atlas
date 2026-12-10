@@ -98,6 +98,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
@@ -105,7 +106,11 @@ from typing import Literal
 
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerReport, RunnerStatus
-from atlas_reviewer.guest_unpack import unpack_refusal, unpack_script
+from atlas_reviewer.guest_unpack import (
+    unpack_exec_s,
+    unpack_refusal,
+    unpack_script,
+)
 from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
@@ -122,6 +127,10 @@ from atlas_reviewer.interpreter import (
     with_python,
 )
 from atlas_reviewer.ports import (
+    BACKEND_SPRITES1,
+    WAKEFULNESS_LEASE,
+    WAKEFULNESS_TASKS,
+    WAKEFULNESSES,
     BoundaryError,
     Clock,
     Json,
@@ -132,15 +141,19 @@ from atlas_reviewer.ports import (
     SpritesApi,
     StreamTimeoutError,
     TransportTimeoutError,
+    context_target,
 )
-from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits, measure
+from atlas_reviewer.source_archive import (
+    DEFAULT_UNPACK,
+    UnpackLimits,
+    measure,
+)
 from atlas_reviewer.sprite_hold import (
     REFRESH_S,
     SOCKET_PATH,
     ExecTaskClient,
     exec_task_name,
 )
-from atlas_reviewer.sprites_api import EXEC_STDIN_MAX_BYTES
 from atlas_reviewer.stops import held
 from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
 from atlas_reviewer.toolchain import (
@@ -151,14 +164,36 @@ from atlas_reviewer.toolchain import (
 
 DENY_ALL: tuple[Json, ...] = ({"action": "deny", "domain": "*"},)
 MEMORY_LIMIT_MB = 1024
-# A review's tarball cap, refused before a runner is created. The upload
-# itself no longer needs one exec to carry the whole archive: it is
-# chunked (`UPLOAD_CHUNK_BYTES` per exec), because a live exec truncated
-# single bodies of about 67,000 to 400,000 bytes to about 68,200 (the
-# 2026-11-30 Stage 1 parity run's setup upload), while bodies under that
-# window and far above it arrived whole.
-MAX_TARBALL_BYTES = 9 * 1024 * 1024
+# A review's source archive is capped by the limits object it travels
+# with (`UnpackLimits.max_archive_bytes`, `source_limits`): the cap is an
+# explicit setting now, not the transport's -- the source upload rides
+# one `PUT fs/write` request (issue #1033's digest gate), whose size the
+# exec request's 10 MiB stdin limit never bounded, and the chunked
+# exec-stdin fallback (`UPLOAD_CHUNK_BYTES` per exec) exists because a
+# live exec truncated single bodies of about 67,000 to 400,000 bytes to
+# about 68,200 (the 2026-11-30 Stage 1 parity run's setup upload), while
+# bodies under that window and far above it arrived whole. The default
+# covers the benchmark repositories' scale -- ragflow's compressed head
+# tarball is about 47 MB, refused under the old 9 MiB cap -- and the
+# operator raises or lowers it with `ATLAS_MAX_ARCHIVE_BYTES`.
+# 64,000 sits about 3,000 bytes under the roughly 67,000-byte floor of
+# that measured truncation window. The fallback's chunk count is not
+# fixed by a constant: `_upload_chunked` computes it as
+# ceil(size / UPLOAD_CHUNK_BYTES), at least 1, and refuses the upload when
+# that many `UPLOAD_CHUNK_FLOOR_S` exchanges exceed the time it has left.
+# The chunk count is the floor on execs, not their number: the digest
+# read-back adds one, and a chunk can be retried up to
+# `UPLOAD_CHUNK_RETRIES` times.
 UPLOAD_CHUNK_BYTES = 64_000
+# The floor cost one chunk exec costs the run even when every byte moves:
+# one HTTP exchange's overhead. The measured points are a 3 MiB stdin
+# probe at about 2 s (D27's pilot) and a 3 MiB fs/write at 0.25 s (D28's),
+# so an exchange is never free; half a second per 64 KB chunk is the
+# conservative floor the fallback's feasibility check refuses under. The
+# check keeps an API without the write endpoint from spending its whole
+# deadline on hundreds of doomed exchanges for an archive the fallback
+# cannot finish in time; the write route is what carries those.
+UPLOAD_CHUNK_FLOOR_S = 0.5
 # Bounded re-appends a short or unreadable chunk count earns (issue #913)
 # before the whole upload is declared failed: the first send plus these.
 UPLOAD_CHUNK_RETRIES = 3
@@ -195,6 +230,27 @@ def toolchain_archive_path(runner_name: str) -> str:
 
 
 EXIT_MARKER = "__ATLAS_EXIT__="
+# Whether this run's keep-awake lease could not be had: the coordinator
+# reads it so the forked runner that lost its lease keeps the
+# controller-held task hold instead of running with no wakefulness
+# mechanism at all (round-8 review of #1071). A lease-wakefulness
+# backend never reads it as a reason to take the guest Tasks hold: its
+# wakefulness fallback is the long polls, never the socket.
+LEASE_LOST: ContextVar[bool] = ContextVar("atlas-lease-lost", default=False)
+
+
+def wakefulness_of(api: SpritesApi) -> str:
+    """The wakefulness mechanism the backend behind one api uses: the
+    adapter's own marker (`SpritesApi`-shaped wrappers -- the review's
+    org gate -- name the adapter they wrap). An api that names none, or
+    names something this service does not know, reads as `tasks`, the
+    behavior every fakes and every existing consumer was built with, so
+    an unknown backend fails toward the mechanism that already works
+    rather than toward a guess."""
+    found = getattr(api, "wakefulness", WAKEFULNESS_TASKS)
+    return found if found in WAKEFULNESSES else WAKEFULNESS_TASKS
+
+
 START_MARKER = "__ATLAS_START__"
 EXIT_NOT_FOUND = 127
 PROBE_TAG = "atlas-probe"
@@ -262,6 +318,20 @@ SETUP_BUDGET_S = SETUP_BOUND_S + 30.0
 # final one: no control-plane call starts after it, so cleanup ends
 # within this plus one call window (`SpritesClient` timeout_s, 30s).
 CLEANUP_BUDGET_S = 60.0
+# The read-after-delete lag some backends show: a delete the control
+# plane confirmed can still be followed by an existence check that
+# briefly reports the Sprite present (the 2026-12-09 sweep on the beta:
+# every runner's delete answered, every check said present, and the org
+# listed zero Sprites minutes later). A backend that names
+# `delete_settle_rechecks` earns this many re-checks, on waits that
+# double from the base and cap here, before NOT verified is declared;
+# each wait is bounded by the cleanup budget that is left. A backend
+# that names none checks once, exactly as before.
+DELETE_SETTLE_BASE_S = 2.0
+DELETE_SETTLE_MAX_S = 8.0
+# The cap on a backend's own re-check count, so a misconfigured adapter
+# cannot spend the whole cleanup budget re-asking.
+DELETE_SETTLE_RECHECK_CAP = 6
 DIAGNOSTIC_BOUND_S = 15
 PYTHON_BINARY = "python3"
 MINIMAL_ENV = ("PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8")
@@ -304,11 +374,15 @@ CONTROL_RETRY_MAX_S = 8.0
 VERDICT_RETRIES = 6
 VERDICT_BACKOFF_BASE_S = 1.0
 VERDICT_BACKOFF_CAP_S = 15.0
-# How many creates one review may have in flight at once. The 2026-11-14
-# trials saw about 12 Sprites starting together draw 429s the short backoff
-# could not wait out; the coordinator passes a gate of this size
-# (`ATLAS_CREATE_CONCURRENCY`), so the burst is spread instead.
-DEFAULT_CREATE_CONCURRENCY = 4
+# How many creates one review may have in flight at once, and how many
+# lenses the `agentic-review` command runs at once (the pool ceiling the
+# validation accepts): a review starts every planned lens together, so
+# the gate's remaining job is to keep the create burst finite while the
+# 429 backoff (D62) waits a refused create out -- a rate-limited create
+# holds its gate slot through those waits, so a gate smaller than the
+# pool re-queues the review's own lenses and becomes the wave-maker the
+# all-at-once fan-out removed (`ATLAS_CREATE_CONCURRENCY` lowers it).
+DEFAULT_CREATE_CONCURRENCY = 16
 # The Sprites gateway answered a long exec's POST with a 502 at about 120
 # seconds (2026-12-02: a tool run and a setup-phase exec each lost at
 # about that mark, and an earlier probe saw the same shape on a tree
@@ -493,13 +567,12 @@ class RunnerJob:
 
 def refused_archive(data: bytes, limits: UnpackLimits = DEFAULT_UNPACK) -> str | None:
     """Why a source archive may not go to a runner, or None: over the
-    upload cap (the chunked fallback's exec-stdin bound, which the fs/write
-    path shares so one limit holds either way), unreadable, or past an
+    archive cap (`limits.max_archive_bytes`), unreadable, or past an
     unpack cap (`source_archive.measure`)."""
-    if len(data) > EXEC_STDIN_MAX_BYTES:
+    if len(data) > limits.max_archive_bytes:
         return (
-            f"source archive is {len(data)} bytes, over the {EXEC_STDIN_MAX_BYTES}-byte "
-            "upload limit"
+            f"source archive is {len(data)} bytes, over the "
+            f"{limits.max_archive_bytes}-byte upload limit"
         )
     try:
         measure(data, limits)
@@ -627,18 +700,24 @@ class _Create:
 
 
 def _next_nonce() -> str:
-    """A fresh per-attempt name suffix: four hex digits over the caller's
-    base, so two runs deriving the same base collide only against 65,536
-    -- and a collision is a 409 refusal, never a touched Sprite."""
-    return secrets.token_hex(2)
+    """A fresh per-attempt name suffix: ten hex digits (40 bits) over the
+    caller's base, so two attempts deriving the same base draw the same
+    name with probability 1 in 2**40. A create the API refuses with a
+    4xx (the 409 for a name that exists) deletes nothing. The width is
+    for the other case (issue #1037): an owned create whose verdict was
+    lost deletes its name (`_clean_the_name`) with no ownership check,
+    so a sibling that created the same name would lose its Sprite. The
+    width makes that unlikely; it is not a proof of ownership."""
+    return secrets.token_hex(5)
 
 
 @dataclass
 class _Attempt:
     """The runner name one create attempt owns. A run with `owned_names`
     starts every attempt -- the first included -- on its own nonce over
-    the caller's base name, so no sibling review can hold the name it is
-    about to create, and rotates to a fresh nonce after a create whose
+    the caller's base name, so a sibling review is unlikely to hold the
+    name it is about to create (the odds are `_next_nonce`'s; it is not a
+    proof of ownership), and rotates to a fresh nonce after a create whose
     verdict was lost was deleted and verified absent. Without it the name
     is exactly the caller's, deterministic and shared by construction."""
 
@@ -667,10 +746,10 @@ class _Run:
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
     # Whether this run owns its name: `unique_names` minted the current
-    # attempt's nonce, so no sibling review can hold the name and a create
-    # whose verdict was lost may delete it, verify it absent, and retry
-    # under a fresh one. False keeps the caller's exact name and the
-    # #934-only delete-verify.
+    # attempt's nonce, so a sibling review is unlikely to hold the name
+    # (`_next_nonce` gives the odds) and a create whose verdict was lost
+    # may delete it, verify it absent, and retry under a fresh one. False
+    # keeps the caller's exact name and the #934-only delete-verify.
     owned_names: bool = False
     setup: SetupSpec | None = None
     # The baked toolchain archive (issue #819, D95): present and matching,
@@ -691,10 +770,18 @@ class _Run:
     # the local runner's host, whose `/tmp` outlives it -- left behind.
     detached_seq: Iterator[int] = field(default_factory=itertools.count)
     detached_nonce: str = field(default_factory=lambda: os.urandom(4).hex())
+    # The wakefulness mechanism this run's backend uses (`ports`' two
+    # values): `tasks` probes the guest's Tasks socket and holds with
+    # tasks; `lease` takes the control-plane keep-awake lease at
+    # provisioning and never asks the guest socket. Set once at framing
+    # from the api the run carries.
+    wakefulness: str = WAKEFULNESS_TASKS
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
-    # under a run. Empty until the first detached exec asks.
+    # under a run. Empty until the first detached exec asks -- or, on a
+    # lease-wakefulness run, until this dict records that the decision
+    # was made without asking ("lease").
     exec_hold_socket: dict[str, bool] = field(default_factory=dict)
     # The run's own neutral directory. A live Sprite's filesystem is its
     # own, so the shared default is private there; the local runner's
@@ -731,6 +818,12 @@ class _Exec:
     quiet: bool = False
 
 
+# The DNS label limit (RFC 1035) a runner's whole name -- base plus the
+# per-attempt nonce -- is held to on the create path: `_provision`
+# refuses a longer one. The fork phase does not check.
+MAX_RUNNER_NAME_CHARS = 63
+
+
 def runner_name(
     clock: Clock, token_hex: Callable[[int], str] = secrets.token_hex
 ) -> str:
@@ -751,11 +844,13 @@ def lens_runner_name(event: PrEvent, lens: str) -> str:
     on `event_runner_name` alone, and one lens's cleanup deletes by name,
     so the suffix is 12 hex digits: a collision would delete a sibling's
     Sprite. This is the name's *base*: a live review's per-attempt nonce
-    (S2, `_Attempt`) appends `-` plus four more hex digits, so the whole
-    name stays under the 63-character DNS label while the pull request's
-    number is at most 13 digits -- `cqa-rev-pr` plus the number, the
-    commit's 12, the repo digest's 8, the lens digest's 12 and the
-    nonce's 4, with their separators."""
+    (S2, `_Attempt`) appends `-` plus ten more hex digits, so the whole
+    name is 56 characters plus the pull request number's digits --
+    `cqa-rev-pr` plus the number, the commit's 12, the repo digest's 8,
+    the lens digest's 12 and the nonce's 10, with their four separators
+    -- and fits the 63-character DNS label (`MAX_RUNNER_NAME_CHARS`)
+    while the number is at most 7 digits. This function does not check
+    the length: `_provision` refuses to create a longer name."""
     extra = hashlib.sha256(lens.encode()).hexdigest()[:12]
     return f"{event_runner_name(event)}-{extra}"
 
@@ -1023,17 +1118,66 @@ class _Destroyer:
         return "deleted"
 
     def _verified_absent(self, telemetry: Telemetry, trigger: Trigger) -> bool:
-        try:
-            present = telemetry.span(
-                "verify",
-                "existence check",
-                lambda: self._api.exists(self._name),
-                {"trigger": trigger},
-                lambda found: {"present": found},
+        """The existence check that decides verified, with the delete
+        settle re-checks a backend that names them earns: a delete the
+        control plane confirmed can still be followed by a check that
+        briefly reports the Sprite present (the read-after-delete lag the
+        2026-12-09 sweep measured on the beta), so the verdict waits that
+        lag out on a bounded schedule -- each attempt its own recorded
+        span -- before NOT verified is declared. A backend that names no
+        re-checks checks once, exactly as before. A Sprite still present
+        at the end is the verdict's answer either way: the ledger record
+        stays for the sweep."""
+        rechecks = _delete_settle_rechecks(self._api)
+        attempt = 0
+        while True:
+            step = (
+                "existence check" if attempt == 0 else f"existence re-check {attempt}"
             )
-        except BoundaryError:
-            return False
-        return not present
+            try:
+                present = telemetry.span(
+                    "verify",
+                    step,
+                    lambda: self._api.exists(self._name),
+                    {"trigger": trigger},
+                    lambda found: {"present": found},
+                )
+            except BoundaryError:
+                return False
+            if not present:
+                return True
+            if attempt >= rechecks:
+                return False
+            wait = min(
+                DELETE_SETTLE_BASE_S * 2**attempt,
+                DELETE_SETTLE_MAX_S,
+                max(self._budget_left(), 0.0),
+            )
+            if wait <= 0.0:
+                return False
+            attempt += 1
+            telemetry.record(
+                "verify",
+                "delete settle wait",
+                {
+                    "trigger": trigger,
+                    "attempt": attempt,
+                    "wait_s": round(wait, 1),
+                    "present": True,
+                },
+            )
+            _sleep(wait)
+
+
+def _delete_settle_rechecks(api: SpritesApi) -> int:
+    """The delete settle re-checks the backend behind one api earns: the
+    adapter's own count, capped, and zero for an api that names none --
+    the fakes, the Sprites 1 client and every existing consumer keep the
+    single check they were built with."""
+    value = getattr(api, "delete_settle_rechecks", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return min(value, DELETE_SETTLE_RECHECK_CAP)
 
 
 def destroy_runner(
@@ -1049,10 +1193,15 @@ def destroy_runner(
 
 @dataclass(frozen=True)
 class Swept:
-    """`deleted` is False when the runner was already absent."""
+    """`deleted` is False when the runner was already absent. `kept` is
+    set when the record was left alone because it belongs to another
+    sandbox backend's organization: a 404 from this backend's
+    organization is not evidence about that one, so this sweep neither
+    destroys nor clears it."""
 
     cleanup: CleanupStatus
     deleted: bool
+    kept: str | None = None
 
 
 def _sweep_one(
@@ -1069,6 +1218,64 @@ def _quiet() -> Telemetry:
 
 
 Body = Callable[[_Run], str]
+
+
+def _frame(
+    api: SpritesApi,
+    ledger: RunnerLedger,
+    *,
+    name: str,
+    deadline_s: float,
+    clock: Clock,
+    telemetry: Telemetry,
+    first_frame_s: float,
+    create_retries: int = DEFAULT_CREATE_RETRIES,
+    create_gate: threading.Semaphore | None = None,
+    setup: SetupSpec | None = None,
+    python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
+    unique_names: bool = False,
+) -> tuple[_Run, _Destroyer]:
+    """One run's frame, shared by the disposable lifecycle and the
+    prepared base's: the deadline, the per-attempt name, the create state
+    and the destroyer, the ledger entry written before anything is
+    created. The watchdog is the caller's to arm, because the two
+    lifecycles end differently."""
+    deadline = Deadline(clock, deadline_s)
+    attempt = _Attempt(name, _next_nonce() if unique_names else "")
+    create = _Create()
+    destroyer = _Destroyer(api, ledger, attempt.name, telemetry, create, clock)
+    run = _Run(
+        api, attempt, deadline, telemetry, ledger, destroyer,
+        first_frame_s=first_frame_s,
+        create=create, owned_names=unique_names,
+        create_retries=create_retries, create_gate=create_gate,
+        setup=setup, python_candidates=python_candidates,
+        toolchain=toolchain, toolchain_root=toolchain_root,
+        wakefulness=wakefulness_of(api),
+        neutral_dir=f"{NEUTRAL_DIR}-{name}",
+    )  # fmt: skip
+    ledger.record(run.name)
+    telemetry.record("ledger", "record runner name", {"runner": run.name})
+    return run, destroyer
+
+
+def _watchdog_for(
+    deadline_s: float, deadline: Deadline, destroyer: _Destroyer
+) -> threading.Timer:
+    """The deadline's own destroy: armed for the run's whole life, so a
+    runner the caller never ends -- a prepared base the review lost track
+    of included -- still dies at the wall."""
+
+    def on_deadline() -> None:
+        deadline.expired.set()
+        destroyer.destroy("watchdog")
+
+    watchdog = threading.Timer(max(deadline_s, 0.0), context_target(on_deadline))
+    watchdog.daemon = True
+    watchdog.start()
+    return watchdog
 
 
 def _disposable(
@@ -1088,46 +1295,129 @@ def _disposable(
     toolchain: ToolchainArchive | None = None,
     toolchain_root: str = TOOLCHAIN_ROOT,
     unique_names: bool = False,
+    fork_from: tuple[str, str] | None = None,
 ) -> RunnerReport:
-    """Run `body` on a fresh, policy-verified Sprite; always destroy it."""
-    deadline = Deadline(clock, deadline_s)
-    attempt = _Attempt(name, _next_nonce() if unique_names else "")
-    create = _Create()
-    destroyer = _Destroyer(api, ledger, attempt.name, telemetry, create, clock)
-    run = _Run(
-        api, attempt, deadline, telemetry, ledger, destroyer,
-        first_frame_s=first_frame_s,
-        create=create, owned_names=unique_names,
-        create_retries=create_retries, create_gate=create_gate,
-        setup=setup, python_candidates=python_candidates,
-        toolchain=toolchain, toolchain_root=toolchain_root,
-        neutral_dir=f"{NEUTRAL_DIR}-{name}",
+    """Run `body` on a fresh, policy-verified Sprite; always destroy it.
+    `fork_from`, when given, names the prepared base and its checkpoint:
+    the runner is forked from that checkpoint instead of created and
+    provisioned -- the staging and the deny-all flip are the base's own
+    work -- and the fork's inherited policy is verified before anything
+    of the review runs."""
+    run, destroyer = _frame(
+        api, ledger, name=name, deadline_s=deadline_s, clock=clock,
+        telemetry=telemetry, first_frame_s=first_frame_s,
+        create_retries=create_retries, create_gate=create_gate, setup=setup,
+        python_candidates=python_candidates, toolchain=toolchain,
+        toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    ledger.record(run.name)
-    telemetry.record("ledger", "record runner name", {"runner": run.name})
-
-    def on_deadline() -> None:
-        deadline.expired.set()
-        destroyer.destroy("watchdog")
-
-    watchdog = threading.Timer(max(deadline_s, 0.0), on_deadline)
-    watchdog.daemon = True
-    watchdog.start()
+    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
     try:
-        status, note = _guarded(run, body)
+        status, note = _guarded(run, body, fork_from=fork_from)
     finally:
         watchdog.cancel()
         with held():
             cleanup = destroyer.destroy("final")
-    return RunnerReport(status, cleanup, name, note)
+    return RunnerReport(status, cleanup, run.name, note)
 
 
-def _guarded(run: _Run, body: Body) -> tuple[RunnerStatus, str]:
+class PreparedSprite:
+    """The review's one prepared base Sprite: provisioned and staged once,
+    then kept alive for the fork fan-out -- this is the one runner whose
+    lifecycle does not destroy itself on the way out. `dispose` ends it
+    (the watchdog cancelled, the destroy run under the hold) and answers
+    the final report with the destroy's own cleanup status; the deadline's
+    watchdog destroys it too, and the destroyer is idempotent, so a base
+    the review lost track of still dies at the wall."""
+
+    def __init__(
+        self,
+        name: str,
+        status: RunnerStatus,
+        note: str,
+        destroyer: _Destroyer,
+        watchdog: threading.Timer,
+    ) -> None:
+        self.name = name
+        self.status = status
+        self.note = note
+        self._destroyer = destroyer
+        self._watchdog = watchdog
+
+    def dispose(self) -> RunnerReport:
+        """End the prepared base: the watchdog cancelled, the destroy run
+        under the hold, the report carrying the destroy's own verdict."""
+        self._watchdog.cancel()
+        with held():
+            cleanup = self._destroyer.destroy("final")
+        return RunnerReport(self.status, cleanup, self.name, self.note)
+
+
+def prepare_sprite(
+    api: SpritesApi,
+    ledger: RunnerLedger,
+    body: Body,
+    *,
+    name: str,
+    deadline_s: float,
+    clock: Clock,
+    telemetry: Telemetry | None = None,
+    first_frame_s: float = FIRST_FRAME_BUDGET_S,
+    create_retries: int = DEFAULT_CREATE_RETRIES,
+    create_gate: threading.Semaphore | None = None,
+    setup: SetupSpec | None = None,
+    python_candidates: Sequence[str] | None = None,
+    toolchain: ToolchainArchive | None = None,
+    toolchain_root: str = TOOLCHAIN_ROOT,
+    unique_names: bool = True,
+) -> PreparedSprite:
+    """The prepared base a fork-based review forks every lens from: the
+    same provision path a lens runner takes -- create through the gate,
+    the setup or toolchain phase with egress, the deny-all flip and its
+    read-back, the memory limit -- then `body`, which stages the review's
+    trees and takes the checkpoint. Unlike the disposable lifecycle the
+    Sprite is NOT destroyed on the way out: the whole point is that the
+    forks come from it afterwards. A prepare that fails destroys before
+    returning -- a failed base leaves nothing outstanding for the sweep
+    beyond what its ledger entry already names -- and the report carries
+    what happened; the deadline's watchdog bounds the kept base either
+    way."""
+    run, destroyer = _frame(
+        api, ledger, name=name, deadline_s=deadline_s, clock=clock,
+        telemetry=telemetry or Telemetry(clock), first_frame_s=first_frame_s,
+        create_retries=create_retries, create_gate=create_gate, setup=setup,
+        python_candidates=python_candidates, toolchain=toolchain,
+        toolchain_root=toolchain_root, unique_names=unique_names,
+    )  # fmt: skip
+    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    try:
+        status, note = _guarded(run, body)
+    except BaseException:
+        watchdog.cancel()
+        with held():
+            destroyer.destroy("final")
+        raise
+    if status is not RunnerStatus.COMPLETED:
+        watchdog.cancel()
+        with held():
+            destroyer.destroy("final")
+    # The handle names the Sprite the attempt actually made: the per-
+    # attempt nonce is part of the run's name, and the forks fork from
+    # the Sprite that exists, not the base they were aimed at.
+    return PreparedSprite(run.name, status, note, destroyer, watchdog)
+
+
+def _guarded(
+    run: _Run, body: Body, fork_from: tuple[str, str] | None = None
+) -> tuple[RunnerStatus, str]:
     """Steps that are never fatal (diagnostics, the stdin check) swallow
     their own errors, so a body can return normally after the deadline
-    passed; that run is not complete either."""
+    passed; that run is not complete either. A `fork_from` runner's
+    provisioning is the fork phase, not a create."""
     try:
-        _provision(run)
+        if fork_from is None:
+            _provision(run)
+        else:
+            _fork_phase(run, *fork_from)
         note = body(run)
     except DeadlineExceededError as exc:
         return _deadline_reached(run, str(exc))
@@ -1194,6 +1484,7 @@ def run_session(
     toolchain: ToolchainArchive | None = None,
     toolchain_root: str = TOOLCHAIN_ROOT,
     unique_names: bool = False,
+    fork_from: tuple[str, str] | None = None,
 ) -> RunnerReport:
     """`body` on a fresh disposable runner with the same lifecycle as a
     review: recorded in the ledger, provisioned deny-all and verified,
@@ -1211,7 +1502,10 @@ def run_session(
     deny-all. A `toolchain` archive, when given instead, replaces that
     phase: the baked toolchain is uploaded and extracted on the fresh
     runner, which never needs egress at all, and the flip follows the
-    extract."""
+    extract. `fork_from`, when given, names the prepared base and its
+    checkpoint instead: the runner is forked from that checkpoint -- no
+    create call of its own, no create gate -- and the fork phase verifies
+    the inherited deny-all before anything of the review runs."""
     return _disposable(
         api, ledger, lambda run: body(Session(run)), name=name,
         deadline_s=deadline_s, clock=clock,
@@ -1219,7 +1513,7 @@ def run_session(
         create_retries=create_retries, create_gate=create_gate,
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
-        unique_names=unique_names,
+        unique_names=unique_names, fork_from=fork_from,
     )  # fmt: skip
 
 
@@ -1247,7 +1541,7 @@ def run_disposable(
     if refused is not None:
         note = f"{refused}; no runner was created"
         telemetry.record(
-            "upload", "size check", {"bytes": size, "limit": EXEC_STDIN_MAX_BYTES},
+            "upload", "size check", {"bytes": size, "limit": job.unpack.max_archive_bytes},
             status=ERROR, error=note,
         )  # fmt: skip
         return RunnerOutcome(
@@ -1392,7 +1686,7 @@ def probe_concurrently(
 
     threads = [
         threading.Thread(
-            target=probe_one, args=(index, name), name=f"atlas-probe-{name}"
+            target=context_target(probe_one, index, name), name=f"atlas-probe-{name}"
         )
         for index, name in enumerate(names)
     ]
@@ -1792,6 +2086,9 @@ def _is_exec_verdict_loss(exc: BoundaryError) -> bool:
     return _is_plain_boundary_error(exc)
 
 
+control_retries = _control_retries
+
+
 def _is_verdict_loss(exc: BoundaryError) -> bool:
     """Whether this failure lost the call's answer rather than delivering
     one: a streamed response that stopped arriving, a socket timeout, or
@@ -1825,6 +2122,7 @@ def _create_with_backoff(run: _Run) -> None:
         return
     left = run.deadline.check("create")
     queued_at = run.deadline.clock.monotonic()
+    queued_s = run.telemetry.elapsed()
     if not gate.acquire(timeout=max(left, 0.0)):
         raise DeadlineExceededError(
             f"deadline of {run.deadline.seconds:g}s reached waiting for a create slot"
@@ -1832,8 +2130,14 @@ def _create_with_backoff(run: _Run) -> None:
     try:
         waited = run.deadline.clock.monotonic() - queued_at
         if waited >= _QUEUED_NOTE_S:
+            # The wait is the event's own span: `start_s` puts its start at
+            # the moment the runner queued, so the mirrored span is timed
+            # for the wait the field records.
             run.telemetry.record(
-                "create", "waited for a create slot", {"waited_s": round(waited, 1)}
+                "create",
+                "waited for a create slot",
+                {"waited_s": round(waited, 1)},
+                start_s=queued_s,
             )
         _create_attempts(run)
     finally:
@@ -1855,18 +2159,20 @@ def _rotate_runner_name(run: _Run) -> None:
     run.telemetry.record("ledger", "record runner name", {"runner": run.name})
 
 
-def _create_gave_up(t: Telemetry, exc: BoundaryError, attempts: int) -> None:
+def _create_gave_up(
+    t: Telemetry, exc: BoundaryError, attempts: int, stage: str = "create"
+) -> None:
     t.record(
-        "create", "gave up",
+        stage, "gave up",
         {"attempts": attempts + 1, **failure_evidence(exc)},
         status=ERROR, error=str(exc),
     )  # fmt: skip
 
 
-def _wait_out_create(run: _Run, delay: float) -> None:
-    run.deadline.check("create retry")
+def _wait_out_create(run: _Run, delay: float, stage: str = "create") -> None:
+    run.deadline.check(f"{stage} retry")
     _sleep(min(delay, max(run.deadline.remaining(), 0.0)))
-    run.deadline.check("create retry")
+    run.deadline.check(f"{stage} retry")
 
 
 def _clean_the_name(run: _Run) -> str | None:
@@ -1945,7 +2251,14 @@ def _create_attempts(run: _Run) -> None:
     while True:
         try:
             run.create.outcome = "unknown"
-            t.span("create", "create sprite", lambda: api.create(run.name))
+            # The flag is start-time fields, not an `after` callback: a
+            # failed or held-then-timed-out create records it too.
+            t.span(
+                "create",
+                "create sprite",
+                lambda: api.create(run.name),
+                {"wait_for_capacity": True},
+            )
             return
         except RateLimitedError as exc:
             # A 429 is definitive: the server did not act, so nothing
@@ -1982,10 +2295,11 @@ def _create_attempts(run: _Run) -> None:
             # review of the commit holds is refused with a 4xx, which
             # completes instead of stalling -- and an owned run may also
             # recover a stall whose status refused or said nothing, the
-            # nonce making the name its own. A stall whose status line is
-            # a 4xx refusal delivered its verdict; retrying would only
-            # replay it -- which is `_is_verdict_loss`'s own answer for a
-            # stalled status.
+            # nonce making the name its own short of a collision
+            # (`_next_nonce`). A stall whose status line is a 4xx refusal
+            # delivered its verdict; retrying would only replay it --
+            # which is `_is_verdict_loss`'s own answer for a stalled
+            # status.
             recoverable = _answered_success(exc) or (
                 run.owned_names and _is_verdict_loss(exc)
             )
@@ -2004,7 +2318,17 @@ def _create_attempts(run: _Run) -> None:
             # outcome unknown and stops, the delete staying with the
             # sweep (#934 fix round 1). A body whose own `retryable` is
             # false is the server's word that no retry would succeed,
-            # whatever the status.
+            # whatever the status. A create refusal -- every
+            # `CreateRefusedError` subclass, the org gate's exhausted
+            # queue among them -- is definitive in the direction D62
+            # gives a 429-derived ending: the server did not act, so
+            # nothing of this create exists, and the outcome returns to
+            # `not started` before the raise, so the destroyer reports
+            # NOT_CREATED and the ledger entry clears instead of a
+            # phantom may-exist name and a `sweep --force-live` target
+            # for a Sprite that never was.
+            if isinstance(exc, CreateRefusedError):
+                run.create.outcome = "not started"
             if (
                 not run.owned_names
                 or not _is_verdict_loss(exc)
@@ -2037,12 +2361,14 @@ def _delete_unsettled_create(run: _Run) -> bool:
     whose name this run owns: either the success answer the server sent
     (the status line is this run's own, so the Sprite was made -- the
     2026-12-01 probe leaked exactly that, `cqa-rev-*` sitting until a
-    `sweep --force-live`) or the per-attempt nonce that puts the name
-    beyond any sibling review's reach. The delete is sent whatever the
-    name's current state -- a 404 is the answer where nothing was made
-    -- and the existence check after it is the verdict: True, and the
-    create's outcome `cleaned`, only when the name is verified absent, so
-    a retry starts from an empty name and a give-up leaves nothing behind.
+    `sweep --force-live`) or the per-attempt nonce, which makes a
+    sibling review holding the name unlikely but not impossible: the
+    delete checks no ownership (`_next_nonce`). The delete is sent
+    whatever the name's current state -- a 404 is the answer where
+    nothing was made -- and the existence check after it is the verdict:
+    True, and the create's outcome `cleaned`, only when the name is
+    verified absent, so a retry starts from an empty name and a give-up
+    leaves nothing behind.
     False leaves the outcome `unknown`, and the caller stops: retrying a
     create over a name nothing verified can only end in the refusal that
     reads like another review's Sprite, and the ledger entry stays for the
@@ -2084,6 +2410,16 @@ def _delete_tolerating_absent(api: SpritesApi, name: str) -> str:
 def _provision(run: _Run) -> None:
     api, t = run.api, run.telemetry
     run.deadline.check("create")
+    if len(run.name) > MAX_RUNNER_NAME_CHARS:
+        # Refused before the create, never shortened: a truncated name
+        # would drop the nonce or the digests that keep runners apart.
+        # A rotation keeps the length, so this one check covers every
+        # attempt of the run.
+        raise BoundaryError(
+            f"refusing to create runner {run.name}: its name is "
+            f"{len(run.name)} characters, over the {MAX_RUNNER_NAME_CHARS}-"
+            "character DNS label a runner name is held to"
+        )
     try:
         _create_with_backoff(run)
     except (RefusedError, NotFoundError) as exc:
@@ -2094,6 +2430,14 @@ def _provision(run: _Run) -> None:
             "another review of this commit may be using it."
         ) from exc
     run.create.outcome = "settled"
+    if run.wakefulness == WAKEFULNESS_LEASE:
+        # The lease goes before the first long-running command: a quiet
+        # exec is not activity, and the setup or toolchain phase this
+        # provisioning may run next can hold the runner silent for
+        # minutes. A lease that still cannot be had is recorded, never
+        # fatal -- the execs' long polls are the activity fallback --
+        # and the failure's evidence rides the record.
+        _lease_awake(run, "lease the runner", "lease failed; long polls stand in")
     spec = run.setup if run.setup is not None and run.setup.commands else None
     if run.toolchain is not None:
         # The baked toolchain (issue #819, D95's archive stand-in) is
@@ -2151,6 +2495,165 @@ def toolchain_python(root: str = TOOLCHAIN_ROOT) -> str:
     staging probe asks about this path as a literal candidate, so the
     toolchain's pytest is the one the execution tools find."""
     return f"{root}/bin/python3"
+
+
+FORK_CALL_BUDGET_S = 60.0
+# The keep-awake lease a forked runner takes for its own run, capped at
+# the documented maximum (an hour); a longer review refreshes nothing --
+# the fork's execs keep it awake, and the lease is latency insurance for
+# the model turns between them, not correctness.
+KEEP_AWAKE_MAX_MS = 3_600_000
+
+
+def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
+    """A forked runner's provisioning, in place of the create path: the
+    fork is taken from the prepared base's checkpoint (its staging, its
+    toolchain or setup work, its deny-all flip are the work this runner
+    reuses -- that is the whole point), the inherited network policy is
+    read back before anything of the review runs, the behavioral egress
+    proof runs on this runner as it does on every runner, and the
+    keep-awake lease holds the fork across the model turns between its
+    execs. A 429'd fork waits the create schedule -- the beta caps
+    checkpoint-and-fork operations per minute -- and every other fork
+    failure is the fork's own answer: the run fails closed, and the
+    review's bounded fallback owns the recovery."""
+    api, t = run.api, run.telemetry
+    LEASE_LOST.set(False)
+    run.deadline.check("fork")
+    try:
+        _fork_with_backoff(run, base_name, checkpoint_id)
+    except (RefusedError, NotFoundError) as exc:
+        run.create.outcome = "refused"
+        raise CreateRefusedError(
+            f"Sprites refused to fork runner {run.name} from {base_name}'s "
+            f"checkpoint ({exc}); the base Sprite is untouched and this "
+            "runner deletes nothing of it. If a Sprite by that name exists, "
+            "another review of this commit may be using it."
+        ) from exc
+    run.create.outcome = "settled"
+    run.deadline.check("network policy")
+    t.span(
+        "egress", "read back the inherited policy",
+        lambda: _require_deny_all(
+            _control_retries(
+                run, "egress", "read back",
+                lambda: api.get_network_policy(run.name),
+            )
+        ),
+        after=lambda _: {"deny_all": True, "inherited": True},
+    )  # fmt: skip
+    _egress_proof(run)
+    run.deadline.check("resource policy")
+    t.span(
+        "resources", "memory limit read-back",
+        lambda: _control_retries(
+            run, "resources", "read back",
+            lambda: api.set_memory_limit(run.name, MEMORY_LIMIT_MB),
+        ),
+        {"memory_mb": MEMORY_LIMIT_MB},
+    )  # fmt: skip
+    _lease_awake(
+        run, "lease the run", "lease failed; the controller's task hold takes over"
+    )
+
+
+def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
+    """The keep-awake lease one wakefulness decision takes, on the verdict
+    schedule like every control-plane call: the span is the decision's own
+    record -- taken, with its length -- and a lease that still fails is
+    recorded with its failure evidence, never fatal. What the failure
+    means is the caller's: a tasks-wakefulness fork reads the report and
+    holds the runner with the guest task hold (round-8 review of #1071);
+    a lease-wakefulness runner's fallback is the execs' long polls, so
+    the lease is latency insurance either way, not correctness."""
+    api, t = run.api, run.telemetry
+    lease = _lease_ms(run)
+    try:
+        t.span(
+            "keep-awake", step,
+            lambda: _control_retries(
+                run, "keep-awake", "lease",
+                lambda: api.keep_awake(run.name, lease),
+            ),
+            {"duration_ms": lease},
+        )  # fmt: skip
+    except BoundaryError as exc:
+        t.record(
+            "keep-awake", on_fail,
+            {"duration_ms": lease, **failure_evidence(exc)},
+            status=ERROR, error=str(exc),
+        )  # fmt: skip
+        LEASE_LOST.set(True)
+
+
+def _lease_ms(run: _Run) -> int:
+    """The keep-awake lease's length: the run's remaining deadline, capped
+    at the documented hour, floored at one second so a lease is always a
+    lease."""
+    return int(min(max(run.deadline.remaining(), 1.0), KEEP_AWAKE_MAX_MS / 1000) * 1000)
+
+
+def _fork_with_backoff(run: _Run, base_name: str, checkpoint_id: str) -> None:
+    """The fork call itself, on the create schedule's waits: a 429 is
+    waited out with the same bounded doubling, its Retry-After honored
+    over the schedule, jittered so a fan-out's forks do not retry in
+    step, and only while the deadline has time left. A rate-limited body
+    that says even a retry would not succeed is final, as for a create."""
+    api, t = run.api, run.telemetry
+    waits = replace(CREATE_BACKOFF, retries=run.create_retries).waits()
+    done = 0
+    while True:
+        # The wall is checked before every send: a fork whose wait ate the
+        # review's remaining time sends with what is left, not a fresh
+        # budget the watchdog cannot interrupt.
+        run.deadline.check("fork")
+        try:
+            # The fork's verdict travels its own stream, so until the call
+            # answers the outcome is exactly a create's: unknown -- the
+            # server may have made the fork before the stream died, and
+            # the ledger entry and the destroy's own verification are what
+            # stand between that and a leaked Sprite.
+            run.create.outcome = "unknown"
+            # The request's own window is the smaller of the fork budget
+            # and the wall the run has left: the watchdog cannot interrupt
+            # an in-flight send, and while the fork's outcome is unknown
+            # the destination cannot be deleted -- a send that outlives
+            # the review parks its cleanup on a call nobody awaits.
+            budget_s = min(run.deadline.remaining(), FORK_CALL_BUDGET_S)
+
+            def fork_call(budget_s=budget_s) -> None:
+                api.fork(base_name, checkpoint_id, run.name, budget_s)
+                # Ownership is recorded the moment the call answers: the
+                # success telemetry's own write failing must not leave a
+                # confirmed fork recorded as unknown, for cleanup to
+                # abandon a Sprite the server did make.
+                run.create.outcome = "settled"
+
+            t.span(
+                "fork", "fork sprite from the checkpoint",
+                fork_call,
+                {"base": base_name, "checkpoint": checkpoint_id},
+            )  # fmt: skip
+            return
+        except RateLimitedError as exc:
+            # A 429 is definitive: the server did not act, so nothing
+            # exists to clean up however long the wait runs.
+            run.create.outcome = "not started"
+            if done >= len(waits) or exc.retryable is False:
+                _create_gave_up(t, exc, done, stage="fork")
+                raise
+            delay = CREATE_BACKOFF.wait(done, exc.retry_after)
+            t.record(
+                "fork", "rate limited",
+                {
+                    "attempt": done + 1,
+                    "wait_s": round(delay, 1),
+                    "runner": run.name,
+                    **failure_evidence(exc),
+                },
+            )  # fmt: skip
+            _wait_out_create(run, delay, stage="fork")
+            done += 1
 
 
 def toolchain_extract_script(
@@ -2727,7 +3230,15 @@ class _ExecHold:
     (`_detached_poll_script`'s `long_wait`) -- the request itself is the
     activity. A socket seen present whose create then fails is never
     absorbed into that fallback: the fallback is for a socket the image
-    does not have, not for one that refused."""
+    does not have, not for one that refused.
+
+    On a lease-wakefulness run the socket is never asked at all: the
+    backend's wakefulness is the control-plane keep-awake lease
+    provisioning took before the first long-running command, and the
+    polls are long polls -- the request itself the activity -- whether
+    that lease landed or not. A guest Tasks socket this backend carries
+    is never this run's dependency, so a beta whose guest Tasks POST
+    fails cannot fail an exec here."""
 
     def __init__(self, run: _Run, name: str) -> None:
         self._run = run
@@ -2739,11 +3250,26 @@ class _ExecHold:
     @property
     def long_poll(self) -> bool:
         """Whether this exec's polls are long polls: True when no hold
-        could be made because the guest carries no Tasks socket."""
+        could be made because the guest carries no Tasks socket, or
+        because the run's wakefulness is the control-plane lease."""
         return self._client is None
 
     def start(self) -> None:
         run = self._run
+        if run.wakefulness == WAKEFULNESS_LEASE:
+            # One decision per run, the probe's own cadence: the lease
+            # provisioning took is this run's wakefulness, the guest
+            # Tasks socket is never asked, and the polls are long polls
+            # -- the poll request itself the activity -- whether the
+            # lease landed or not.
+            if "lease" not in run.exec_hold_socket:
+                run.exec_hold_socket["lease"] = True
+                run.telemetry.record(
+                    "keepalive",
+                    "wakefulness decided",
+                    {"path": "control-plane lease; exec polls are long polls"},
+                )
+            return
         if not run.exec_hold_socket:
             _code, text = _exec(
                 run,
@@ -2758,8 +3284,17 @@ class _ExecHold:
             run.exec_hold_socket["present"] = HOLD_SOCKET_TAG + "present" in text
         if not run.exec_hold_socket["present"]:
             return
-        self._client = ExecTaskClient(Session(run))
-        self._client.create(self._name)
+        client = ExecTaskClient(Session(run))
+        # The create is its own quiet span: a hold the guest refuses is
+        # this exec's failure, and the span is where its guest exit text
+        # and HTTP status land -- not only in the runner note the draft
+        # would carry. A hold that lands records nothing (span_quiet):
+        # the exec hold's cadence is not an event, exactly as its polls
+        # are not.
+        run.telemetry.span_quiet(
+            "keepalive", "task hold create", lambda: client.create(self._name)
+        )
+        self._client = client
         self._refreshed_at = run.deadline.clock.monotonic()
 
     def refresh_due(self) -> None:
@@ -2768,13 +3303,17 @@ class _ExecHold:
         the Tasks PUT is an upsert, so a post-release refresh would
         resurrect the hold the exec just released. A refresh that fails
         raises -- the exec fails closed, and `release` still runs
-        through the caller's `finally`."""
+        through the caller's `finally`; its own span carries the guest
+        exit text and status the failure had."""
         if self._client is None or self._released:
             return
         now = self._run.deadline.clock.monotonic()
         if now - self._refreshed_at < REFRESH_S:
             return
-        self._client.refresh(self._name)
+        client = self._client
+        self._run.telemetry.span_quiet(
+            "keepalive", "task hold refresh", lambda: client.refresh(self._name)
+        )
         self._refreshed_at = self._run.deadline.clock.monotonic()
 
     def release(self) -> None:
@@ -2793,7 +3332,7 @@ class _ExecHold:
             self._run.telemetry.record(
                 "keepalive",
                 "exec hold delete failed",
-                {},
+                failure_evidence(exc) if isinstance(exc, BoundaryError) else {},
                 status=ERROR,
                 error=str(exc),
             )
@@ -3367,19 +3906,36 @@ def _upload_chunked(
     last chunk's confirmed total is the final file's size, and -- as on
     the write path -- the bytes the guest holds are verified by a
     `sha256sum` read-back against the digest of the bytes sent, so a
-    count-correct but content-wrong file fails closed too."""
+    count-correct but content-wrong file fails closed too.
+
+    The chunks are streamed off the archive in place -- one 64 KB slice
+    per exec, never a second whole-archive list -- so the controller
+    holds the archive once, whatever the configured cap raises the
+    upload to. An archive whose chunk count cannot fit the run's
+    remaining deadline at the floor per-exec cost is refused before any
+    chunk is sent: hundreds of dead exchanges the deadline would
+    eventually stop anyway is not a transfer, and the refusal names the
+    size, the chunk count and the bound instead."""
     size = len(data)
+    chunk_count = max(1, -(-size // UPLOAD_CHUNK_BYTES))
+    floor_s = chunk_count * UPLOAD_CHUNK_FLOOR_S
+    if floor_s > run.deadline.remaining():
+        raise BoundaryError(
+            f"{purpose}: the exec-stdin fallback would need {chunk_count} "
+            f"chunk execs for this {size}-byte archive, past the floor "
+            f"cost ({UPLOAD_CHUNK_FLOOR_S:g}s per exec) of the "
+            f"{run.deadline.remaining():.0f}s the run has left -- the "
+            "write endpoint is what carries an archive this size, and "
+            "this API has none"
+        )
     expected = hashlib.sha256(data).hexdigest()
-    chunks = [
-        data[i : i + UPLOAD_CHUNK_BYTES] for i in range(0, size, UPLOAD_CHUNK_BYTES)
-    ]
-    if not chunks:
-        chunks = [b""]
     mkdir = f"mkdir -p {shlex.quote(parents)} && " if parents is not None else ""
 
     def carry_and_verify() -> int:
         written = 0
-        for n, chunk in enumerate(chunks):
+        for n in range(chunk_count):
+            start = n * UPLOAD_CHUNK_BYTES
+            chunk = data[start : start + UPLOAD_CHUNK_BYTES]
             written = _carry_chunk(
                 run,
                 chunk,
@@ -3387,7 +3943,7 @@ def _upload_chunked(
                 purpose,
                 written,
                 n,
-                len(chunks),
+                chunk_count,
                 mkdir if n == 0 else "",
             )
         digest = _guest_digest(run, path, purpose)
@@ -3645,7 +4201,11 @@ def _unpack(run: _Run, limits: UnpackLimits) -> None:
                     "unpack",
                     "source unpack",
                     source_unpack_script(limits),
-                    budget_s=UNPACK_BUDGET_S,
+                    # The three tar passes' scaled clocks over the floor:
+                    # a raised unpack cap scales the budget with the
+                    # bytes it admits, at the measured rate the pass
+                    # clocks assume.
+                    budget_s=unpack_exec_s(limits, UNPACK_BUDGET_S),
                     idempotent=True,
                 ),
             ),
@@ -3752,14 +4312,40 @@ def _first_line(text: str) -> str:
 
 
 def sweep(
-    api: SpritesApi, ledger: RunnerLedger, telemetry: Telemetry | None = None
+    api: SpritesApi,
+    ledger: RunnerLedger,
+    telemetry: Telemetry | None = None,
+    backend: str | None = None,
 ) -> dict[str, Swept]:
-    """Destroy every runner a previous (possibly crashed) review left behind.
+    """Destroy every runner a previous (possibly crashed) review left
+    behind -- this backend's runners only.
 
     Precondition: no review is running against this ledger. It records
     names only, not an owner or a deadline, so a sweep cannot tell a
     crashed review's runner from a live one and would destroy a live
     one. The caller holds `ledger.single_review_lock` for the sweep, as
-    for a review; that lock, not this function, keeps the two apart."""
+    for a review; that lock, not this function, keeps the two apart.
+
+    The backend argument is the organization this sweep's API talks to.
+    A record annotated with another backend is left exactly as it is --
+    a 404 from this organization proves nothing about a runner another
+    organization may still host, and clearing it on that 404 is how a
+    backend switch leaks billed runners with a clean teardown report.
+    An unannotated record predates the second organization, so only the
+    default backend's sweep may take its 404 as absence; `backend=None`
+    behaves as that default."""
     t = telemetry or _quiet()
-    return {name: _sweep_one(api, ledger, name, t) for name in ledger.pending()}
+    effective = backend or BACKEND_SPRITES1
+    results: dict[str, Swept] = {}
+    for name, recorded in ledger.backends().items():
+        if recorded is not None and recorded != effective:
+            results[name] = Swept(
+                CleanupStatus.NOT_CREATED, False, f"recorded under {recorded}"
+            )
+        elif recorded is None and effective != BACKEND_SPRITES1:
+            results[name] = Swept(
+                CleanupStatus.NOT_CREATED, False, "recorded before backends"
+            )
+        else:
+            results[name] = _sweep_one(api, ledger, name, t)
+    return results

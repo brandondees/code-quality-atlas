@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Operator entry point: `python -m atlas_reviewer {review,agentic-review,sweep,eval,eval-parity,probe-runner}`.
+"""Operator entry point: `python -m atlas_reviewer
+{review,agentic-review,sweep,eval,eval-parity,eval-bench,bench-fetch,bench-probe,probe-runner}`.
 
 `review --dry-run` needs no credentials and no network: GitHub is a fixture
 directory, the runner is the in-memory fake, the provider is offline.
@@ -38,11 +39,46 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Any, TextIO, cast
 
+from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.attestation import AttemptLedger
+from atlas_reviewer.bench_fetch import (
+    VERSIONS as AACR_VERSIONS,
+)
+from atlas_reviewer.bench_fetch import (
+    fetch_dataset as bench_fetch_dataset,
+)
+from atlas_reviewer.bench_fetch import (
+    supplied_revision as bench_supplied_revision,
+)
+from atlas_reviewer.bench_judge import (
+    OpenRouterJudge,
+    ScriptedJudge,
+    planned_judge_prompts,
+)
+from atlas_reviewer.bench_judge import (
+    vendor_metric as bench_vendor_metric,
+)
+from atlas_reviewer.bench_key import (
+    BenchRow,
+    before_first_remark,
+)
+from atlas_reviewer.bench_key import (
+    load_rows as bench_load_rows,
+)
+from atlas_reviewer.bench_score import GATE_POLICY
+from atlas_reviewer.bench_score import report as bench_report
+from atlas_reviewer.bench_score import run_from_parity as bench_run_from_parity
+from atlas_reviewer.bench_score import score_run as bench_score_run
+from atlas_reviewer.bench_verify import (
+    planned_verify_prompt,
+)
+from atlas_reviewer.bench_verify import (
+    verify_rows as bench_verify_rows,
+)
 from atlas_reviewer.bridge_staging import (
     BRIDGE_ROOT,
     SourceTrees,
@@ -54,6 +90,8 @@ from atlas_reviewer.budget import (
     CallLimits,
     DailySpend,
     ReviewBudget,
+    input_token_bound,
+    worst_case_usd,
 )
 from atlas_reviewer.cache_stats import CacheSession
 from atlas_reviewer.call_facts import (
@@ -67,7 +105,6 @@ from atlas_reviewer.committed_secrets import scan_diff
 from atlas_reviewer.controller import (
     DEFAULT_DIFF_CHARS_PER_CALL,
     MAX_MODEL_CALLS,
-    MAX_TARBALL_BYTES,
     Deps,
     ReviewConfig,
     run_review,
@@ -103,7 +140,7 @@ from atlas_reviewer.delta import (
     delta_block,
     delta_scope,
 )
-from atlas_reviewer.diffs import PathRanks, diff_paths
+from atlas_reviewer.diffs import PathRanks, diff_file_paths, diff_paths
 from atlas_reviewer.domain import (
     _REPO,
     CleanupStatus,
@@ -120,6 +157,7 @@ from atlas_reviewer.egress import TenantEndpointTransport
 from atlas_reviewer.eval_harness import EvalFormatError, load_directory
 from atlas_reviewer.evidence import PullInfo, Remark, parse_pull
 from atlas_reviewer.fakes import FakeSprites, MemoryLedger
+from atlas_reviewer.fleet import ReviewFleet
 from atlas_reviewer.funding import funding_byok, noted_funding_source
 from atlas_reviewer.gather import Collected, pr_commits
 from atlas_reviewer.github_api import GitHubClient
@@ -129,6 +167,7 @@ from atlas_reviewer.github_auth import (
     normalize_pem_key,
 )
 from atlas_reviewer.github_fixture import FixtureGitHub
+from atlas_reviewer.grounding import grounding_backing, listing_completeness
 from atlas_reviewer.harness import SkillBundleHarness, load_bundle
 from atlas_reviewer.history_source import (
     HISTORY_PHASE,
@@ -175,13 +214,29 @@ from atlas_reviewer.lenses import (
     plan_agentic_lenses,
 )
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
+from atlas_reviewer.model_tier import (
+    TIER_WALL_ENV,
+    ChangedFile,
+    TierChoice,
+    TierScale,
+    choose_tier,
+    price_factor,
+    tier_wall_factors,
+)
 from atlas_reviewer.openrouter import (
     ENV_KEY_CEILING_USD,
-    KEY_LIMIT_MAX_USD,
+    MODEL_ID,
     OpenRouterProvider,
     model_route,
 )
-from atlas_reviewer.parity_key import KEY_DIR, load_key, load_runs, score_parity
+from atlas_reviewer.parity_key import (
+    KEY_DIR,
+    ParityRun,
+    load_key,
+    load_run,
+    load_runs,
+    score_parity,
+)
 from atlas_reviewer.picker import (
     Depth,
     LensPreferences,
@@ -191,6 +246,8 @@ from atlas_reviewer.picker import (
     shape_facts,
 )
 from atlas_reviewer.ports import (
+    BACKEND_SPRITES1,
+    BACKEND_SPRITES2,
     BoundaryError,
     Clock,
     GitHubReader,
@@ -200,9 +257,11 @@ from atlas_reviewer.ports import (
     PickRequest,
     ResponseTooLargeError,
     SpritesApi,
+    context_target,
 )
-from atlas_reviewer.prompt import RepoText, UntrustedBlock
+from atlas_reviewer.prompt import Prompt, RepoText, UntrustedBlock
 from atlas_reviewer.providers import OfflineProvider
+from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.reassess import REASSESS_TARGET_PREFIX, snapshot_digest
 from atlas_reviewer.redact import TRUNCATION_MARKER, Redactor
 from atlas_reviewer.repo_config import (
@@ -214,13 +273,19 @@ from atlas_reviewer.repo_config import (
     read_repo_config,
 )
 from atlas_reviewer.review_wide import (
+    InstallationLimits,
     derive_review_wide,
+    installation_limits,
     operator_repo_ceiling_max,
+    operator_review_wall_max,
+    pick_ceiling,
+    pick_wall,
 )
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
     FIRST_FRAME_BUDGET_S,
+    MEMORY_LIMIT_MB,
     SETUP_FILE_MAX_BYTES,
     TOOLCHAIN_ROOT,
     TRIVIAL_TOOL,
@@ -235,6 +300,7 @@ from atlas_reviewer.runner import (
     event_runner_name,
     probe_concurrently,
     probe_runner,
+    refused_archive,
     run_disposable,
     run_session,
     runner_name,
@@ -254,11 +320,22 @@ from atlas_reviewer.snapshot import (
     git_ensure_commit,
     resolve_commits,
     select_before,
+    utc_z,
     write_snapshot,
 )
+from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.source_limits import source_limits
+from atlas_reviewer.sprites2 import Sprites2Client
 from atlas_reviewer.sprites_api import RUNNER_PREFIX, SpritesClient
 from atlas_reviewer.stops import raise_if_stopped
-from atlas_reviewer.telemetry import ERROR, OK, Event, JsonlSink, Telemetry
+from atlas_reviewer.telemetry import (
+    ERROR,
+    OK,
+    Event,
+    EventSink,
+    JsonlSink,
+    Telemetry,
+)
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
     ENV_TENANT_MODEL,
@@ -276,7 +353,9 @@ from atlas_reviewer.toolchain import (
     decide_toolchain,
 )
 from atlas_reviewer.tracing import (
+    TelemetrySpanSink,
     acquire_shared,
+    export_plan,
     header_values,
     opening_trace,
     release_shared,
@@ -293,6 +372,13 @@ ENV_INSTALLATION_ID = "ATLAS_GITHUB_INSTALLATION_ID"
 # set, the review does not read the App private key.
 ENV_INSTALLATION_TOKEN = "ATLAS_GITHUB_INSTALLATION_TOKEN"
 ENV_SPRITES_TOKEN = "ATLAS_SPRITES_TOKEN"
+ENV_SPRITES2_TOKEN = "ATLAS_SPRITES2_TOKEN"
+ENV_SPRITES_BACKEND = "ATLAS_SPRITES_BACKEND"
+# The adapter families behind the one `SpritesApi` port. The default is
+# the Sprites 1 organization the service has always run on; `sprites2`
+# selects the beta organization's adapter (the fork-based review flow
+# selects on the same variable), so switching back is configuration,
+# not a code deploy.
 ENV_OPENROUTER_KEY = "ATLAS_OPENROUTER_API_KEY"
 ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 # The baked toolchain archive's path on the controller host (issue #819,
@@ -301,9 +387,31 @@ ENV_STATE_DIR = "ATLAS_REVIEWER_STATE_DIR"
 ENV_TOOLCHAIN_ARCHIVE = "ATLAS_TOOLCHAIN_ARCHIVE"
 DEFAULT_STATE_DIR = Path(".atlas-reviewer-state")
 PROVIDER_CHOICES = ("offline", "openrouter", "tenant")
+# The probe's own dollar ceiling on the judge's and the verify step's
+# spend: --probe-ceiling-usd over the env over the decided default. The
+# planned calls' worst case is priced against it before the first one is
+# sent, and it is enforced across the two steps as they run: the judge's
+# own budget caps at it, and the verify step's budget caps at what the
+# ceiling has left after the judge's calls settle -- a ceiling the
+# judge's calls spent past the verify step's plan reports the verify step
+# as not run, the judge's paid results staying in the report. The default
+# is the figure the agentic review itself is bounded at: the plan's
+# dollars are reservation dollars -- each planned call priced at the
+# whole output cap, the way every reservation here is priced -- not a
+# forecast of the actual bill, so the default covers one pull request's
+# judge and verify reservations with room while the actual spend sits far
+# below it.
+ENV_PROBE_CEILING_USD = "ATLAS_PROBE_CEILING_USD"
+DEFAULT_PROBE_CEILING_USD = Decimal("10.00")
+# One retry allowance per planned call: the step budget's call cap is the
+# planned count times one plus this, and each completion's attempts are
+# bounded at one plus this, so one call's burst of retryable failures
+# cannot spend a later planned call's slots.
+RETRY_ALLOWANCE_PER_CALL = 1
 SECRET_ENV = (
     ENV_APP_KEY,
     ENV_SPRITES_TOKEN,
+    ENV_SPRITES2_TOKEN,
     ENV_OPENROUTER_KEY,
     ENV_TENANT_MODEL_KEY,
 )
@@ -509,6 +617,10 @@ class _Run:
     # wants it and handed to the review here; None for every other
     # command, and for an eval run that asked for no log.
     usage_log: Callable[[ServedCall], None] | None = None
+    # The run's own token totals, accumulated by the sink every eval run
+    # registers (the cost readout's token half); None when the command
+    # is not an eval run.
+    call_tokens: TokenTotals | None = None
     # The off-route calls that sink's guard caught, one message each,
     # named after the run has written what it has.
     off_route: list[str] = field(default_factory=list)
@@ -523,6 +635,24 @@ def _review_lock(
     except OSError as exc:
         raise UsageError(f"--state-dir {state_dir}: cannot be created ({exc})") from exc
     return single_review_lock(state_dir / "review.lock")
+
+
+def _telemetry_mirror(run: _Run) -> EventSink | None:
+    """Every recorded event, mirrored into the trace as a span of its own:
+    the pre-model phases a lens span otherwise hides -- the create gate's
+    wait, the Sprite create and its retries, the policies, the toolchain
+    and setup phases, the uploads and the unpack, the staging and the
+    pre-passes -- become children of the lens span, each carrying
+    `atlas.phase` and, under a lens, the lens's own name. None when export
+    is off; the JSONL telemetry is unchanged either way. The sink's scrub
+    is the trace view's -- the layer that also redacts the collector's own
+    `ATLAS_OTEL_HEADERS` values and their bearer/basic/token shapes -- not
+    the bare credentials scrub."""
+    if export_plan(run.env) is None:
+        return None
+    trace = shared_trace(run.env, run.credentials.scrub)
+    tracer = trace.tracer
+    return None if tracer is None else TelemetrySpanSink(tracer, trace.scrub)
 
 
 def _telemetry(
@@ -541,15 +671,16 @@ def _telemetry(
     stamp = f"{clock.now():%Y%m%dT%H%M%S.%fZ}-{secrets.token_hex(4)}"
     default = _state_dir(args, run.env) / "telemetry" / f"{command}-{stamp}.jsonl"
     path = Path(args.events) if args.events else (default if default_file else None)
+    mirror = _telemetry_mirror(run)
     if path is None:
-        return Telemetry(clock, None, scrub=run.credentials.scrub)
+        return Telemetry(clock, None, scrub=run.credentials.scrub, mirror=mirror)
     if args.events:
         claims.enter_context(_claimed(path))
     try:
         sink = claims.enter_context(JsonlSink(path))
     except OSError as exc:
         raise UsageError(f"telemetry file {path}: {exc}") from exc
-    return Telemetry(clock, sink, scrub=run.credentials.scrub)
+    return Telemetry(clock, sink, scrub=run.credentials.scrub, mirror=mirror)
 
 
 @contextmanager
@@ -728,9 +859,14 @@ def _live_wiring(
     runner: str,
     credentials: _Credentials,
 ) -> _Wiring:
-    _require_env(env, ENV_SPRITES_TOKEN)
+    _require_sprites_token(env)
     clock = SystemClock()
-    transport = UrllibTransport()
+    # The transport's response ceiling is the configured archive cap: the
+    # tarball read passes the same bound explicitly, and no GitHub reply
+    # a review reads needs more.
+    transport = UrllibTransport(
+        max_bytes=_configured_source_limits(env).max_archive_bytes
+    )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     redactor = credentials.redactor
@@ -739,7 +875,10 @@ def _live_wiring(
     deps = Deps(
         github=GitHubClient(transport, tokens),
         sprites=sprites,
-        ledger=FileLedger(_state_dir(args, env) / "runners.ledger"),
+        ledger=FileLedger(
+            _state_dir(args, env) / "runners.ledger",
+            backend=_sprites_backend(env),
+        ),
         harness=SkillBundleHarness(provider, load_bundle(), redactor),
         clock=clock,
         redactor=redactor,
@@ -766,7 +905,20 @@ def _permissions(include_issues: bool) -> dict[str, str]:
     return {**base, "issues": "read"} if include_issues else base
 
 
-def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
+def _configured_source_limits(env: Mapping[str, str]) -> UnpackLimits:
+    """The environment's source limits, refused as a usage error when the
+    parse cannot accept them: the one wrap every command's read takes,
+    so a mistyped cap variable is a boundary refusal with the variable
+    named, never a mid-run failure."""
+    try:
+        return source_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _review_config(
+    args: argparse.Namespace, env: Mapping[str, str], mode: str
+) -> ReviewConfig:
     try:
         return ReviewConfig(
             expected=parse_expected(args.expect),
@@ -777,6 +929,10 @@ def _review_config(args: argparse.Namespace, mode: str) -> ReviewConfig:
             diff_chars_per_call=args.diff_chars_per_call,
             first_frame_s=args.first_frame_seconds,
             depth=Depth(args.depth),
+            # The source archive's limits are the environment's, the same
+            # parse every other command reads, so a deployment's cap is
+            # one setting everywhere and not a per-command constant.
+            unpack=source_limits(env),
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
@@ -791,7 +947,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
     # lens entry point is what applies the variables.
     event_path = Path(args.event)
     event = load_event(event_path)
-    _review_config(args, "check")
+    _review_config(args, env, "check")
     _check_out_path(args.out)
     with _review_lock(args, env), ExitStack() as claims:
         telemetry = _telemetry(
@@ -813,7 +969,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             wiring = _live_wiring(
                 args, env, event, provider, telemetry, runner, run.credentials
             )
-        outcome = run_review(event, wiring.deps, _review_config(args, wiring.mode))
+        outcome = run_review(event, wiring.deps, _review_config(args, env, wiring.mode))
     written = _emit(outcome.draft, args.out, out, err)
     verdict = outcome.verdict
     # Stdout carries the draft unless it went to a file; the summary must
@@ -827,7 +983,11 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
     return review_exit(verdict)
 
 
-AGENTIC_POOL = 4
+# The review starts every planned lens at once (the all-at-once
+# decision): the pool default is the validated ceiling, so a flagless
+# review's planned lenses all provision and run together. `--pool-size`
+# / `ATLAS_POOL_SIZE` caps it for a deployment that wants waves.
+AGENTIC_POOL = 16
 _BODY_MARKER = re.compile(r"=== lens body begins: (\S+) \(sha256 ([0-9a-f]{64})\) ===")
 
 
@@ -1016,6 +1176,30 @@ def _conversation_block(
     return block, (*collected.omissions, *omissions)
 
 
+def _traced_pick(
+    harness: SkillBundleHarness,
+    request: PickRequest,
+    picker_provider: ModelProvider,
+    scrub: Callable[[str], str],
+) -> str:
+    """The picker's call inside a completion span of its own. The call is
+    in the review's model-call count, and the provider makes it directly,
+    not through the wrapped model the lens, merge and carry-forward calls
+    get their spans from. The span's cost is what the call added to the
+    picker's committed spend, when it added any."""
+    before = _picker_spend(picker_provider)[1]
+    with opening_trace(None, scrub).controller_completion(
+        "lens picker", picker_provider.name
+    ) as note:
+        try:
+            return harness.pick(request)
+        finally:
+            cost = _picker_spend(picker_provider)[1] - before
+            if cost > 0:
+                note.set("llm.cost.total", float(cost))
+                note.set("atlas.cost_usd", format(cost, "f"))
+
+
 def _picker_spend(picker_provider: ModelProvider) -> PickerSpend:
     """The picker's finished calls as (count, committed, held) (D68, D93).
 
@@ -1072,6 +1256,8 @@ def _history_wiring(
     (module constants, never error text: round 1 of #860 -- a permanently
     broken acquisition, a bad credential or an auth scheme the remote
     rejects, must be distinguishable from an ordinary no-history run).
+    The one exception is a fixture whose `history-base.txt` is
+    malformed: that is a `UsageError`, not a noted no-history run.
 
     An eval run -- `--fixture` is that command's own required option,
     whatever the model mode -- reads the fixture's own history bundle
@@ -1082,7 +1268,12 @@ def _history_wiring(
     review, which carries no `--fixture`, still fetches."""
     if getattr(args, "dry_run", False) or getattr(args, "fixture", None):
         fixture_dir = Path(args.fixtures) if args.fixtures else Path(args.event).parent
-        return fixture_history(fixture_dir), None
+        try:
+            return fixture_history(fixture_dir), None
+        except ValueError as exc:
+            # A malformed `history-base.txt` is the caller's fixture to
+            # fix, not a crash.
+            raise UsageError(str(exc)) from exc
     workdir = Path(
         claims.enter_context(tempfile.TemporaryDirectory(prefix="atlas-history-"))
     )
@@ -1139,6 +1330,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
     tool_log_sink = _tool_log_sink(args)
     limits = _agentic_limits(args, env)
     ceiling_max = _ceiling_max(env)
+    wall_max = _wall_max(env)
+    installation = _installation_limits(env)
+    launched = time.monotonic()
     if not args.event:
         raise UsageError("--event is required")
     event = load_event(Path(args.event))
@@ -1159,6 +1353,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # prompt-cache section covers each lens's own (#695). Dry-run and
         # scripted models record none.
         live_models: list[OpenRouterLensModel | TenantLensModel] = []
+        # The live OpenRouter provider, kept so the model tier (D1172)
+        # can switch its model once the merge-base REVIEW.md is read.
+        tier_provider: OpenRouterProvider | None = None
         if args.dry_run:
             fixtures = Path(args.fixtures) if args.fixtures else Path(args.event).parent
             if not fixtures.is_dir():
@@ -1194,6 +1391,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             sprites = args.sprites_factory(env)
             redactor = run.credentials.redactor
             picker_provider = provider
+            tier_provider = (
+                provider if isinstance(provider, OpenRouterProvider) else None
+            )
 
             def live_model() -> LensModel:
                 adapter = _live_lens_model(provider, limits)
@@ -1216,7 +1416,14 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         ref = base.get("ref") if isinstance(base, dict) else None
         if not isinstance(ref, str) or not ref:
             raise UsageError("the pull request has no base ref")
-        trees = fetch_sources(github, event.repo, ref, event.head_sha)
+        # The source archive's limits, read once here and threaded through
+        # every check of the run (the source fetch, the repo-config read,
+        # and the runners, the quote checker and the staging through
+        # `review_lenses`' `unpack`), the same parse the other commands do.
+        _source_limits = _configured_source_limits(env)
+        trees = fetch_sources(
+            github, event.repo, ref, event.head_sha, unpack=_source_limits
+        )
         # The pull request's real history (D80's wiring): the eval's own
         # bundle comes from the fixture; a live review's from one
         # controller-side fetch of the PR head, with the tools' range
@@ -1227,8 +1434,22 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         diff, delta = _delta_input(event, github, diff)
         # S1: the merge-base REVIEW.md is parsed once, against the closed
         # schema -- the ceiling, the lens preference, the path ranking,
-        # and the unsupported keys' named notes.
-        config = read_repo_config(trees.base)
+        # and the unsupported keys' named notes. The read holds the run's
+        # configured archive limits, so a big repository's config read is
+        # not refused at a default the run's cap had raised.
+        config = read_repo_config(trees.base, unpack=_source_limits)
+        # D1172: the model tier, chosen once from the merge-base config
+        # and the changed paths, before the picker or any lens calls the
+        # model. The route's other parts are the ones the review started
+        # with; only the model moves.
+        tier, tier_scale = _model_tier(
+            args,
+            env,
+            config,
+            diff_file_paths(diff),
+            tier_provider,
+            installation.tier_floor,
+        )
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -1261,7 +1482,16 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # verdict -- the coordinator applies the clamp where the review
         # actually derives its limits.
         try:
-            derive_review_wide(limits, 1, repo_ceiling=config.ceiling.value)
+            derive_review_wide(
+                limits,
+                1,
+                # D1169: the installation's default stands in where the
+                # repo set none, as it will in the review.
+                repo_ceiling=pick_ceiling(config.ceiling.value, installation)[0],
+                # D1165: the repo's wall replaces the configured one, so
+                # the validation reads the wall the review will run on.
+                repo_wall_s=pick_wall(config.wall.value, installation)[0],
+            )
         except ValueError as exc:
             raise UsageError(str(exc)) from exc
         # D69: the reviewed repo's lens-selection preference, read from the
@@ -1314,18 +1544,17 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 if pull_info is not None
                 else UntrustedBlock("pull-request", redactor(str(pull.get("title") or "")))
             )  # fmt: skip
-            return harness.pick(
-                PickRequest(
-                    event.repo,
-                    event.pr_number,
-                    event.head_sha,
-                    picker_instructions(depth, lens_preferences.preferences, shapes),
-                    (
-                        pull_view,
-                        UntrustedBlock("changed-paths", RepoText(shown)),
-                    ),
-                )
+            request = PickRequest(
+                event.repo,
+                event.pr_number,
+                event.head_sha,
+                picker_instructions(depth, lens_preferences.preferences, shapes),
+                (
+                    pull_view,
+                    UntrustedBlock("changed-paths", RepoText(shown)),
+                ),
             )
+            return _traced_pick(harness, request, picker_provider, scrub)
 
         acquire_shared()
         names: tuple[str, ...] = ()
@@ -1338,7 +1567,15 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     lens_preferences.preferences, shapes, event, auto_includes,
                 )  # fmt: skip
                 selection = _with_preference_note(
-                    selection, config, (*proposal_notes, *setup_notes, toolchain_note)
+                    selection,
+                    config,
+                    (
+                        config.model_tier.note,
+                        tier.note,
+                        *proposal_notes,
+                        *setup_notes,
+                        toolchain_note,
+                    ),
                 )
                 names = tuple(loaded.name for loaded in plan.loaded)
                 picker_spend = _picker_spend(picker_provider)
@@ -1384,6 +1621,17 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     body=None if pull_info is None else pull_info.body,
                     base_sha="" if pull_info is None else pull_info.base_sha,
                 )
+                # Speed item 1 (2026-12-07): the grounding pre-pass reads
+                # the head-SHA job conclusions this gather already holds
+                # instead of rerunning a command CI's job already ran and
+                # passed; only the commands CI has no result for run in
+                # the runner, and the split is named on the review span.
+                ci_grounding = grounding_backing(
+                    ci_collected.items,
+                    event.head_sha,
+                    listing_complete=listing_completeness(ci_collected.failures),
+                    block_present=ci is not None,
+                )
                 ci_bytes = len(ci.content.text.encode("utf-8")) if ci else 0
                 # The delta highlight block (D83) takes the room the
                 # conversation and CI blocks left, sized like the CI
@@ -1424,6 +1672,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 else:
                     used = sum(len(b.content.text.encode("utf-8")) for b in context)
                     prior = min(PRIOR_ROUND_CHARS, max(1, fit - used))
+                runner_ledger = _runner_ledger(args, env)
                 review = review_lenses(
                     event,
                     names,
@@ -1434,7 +1683,15 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     limits=limits,
                     ledger=ledger,
                     sprites=sprites,
-                    runner_ledger=FileLedger(_state_dir(args, env) / "runners.ledger"),
+                    runner_ledger=runner_ledger,
+                    fleet=_fleet_for(
+                        env,
+                        sprites,
+                        clock,
+                        event,
+                        telemetry,
+                        runner_ledger,
+                    ),
                     redactor=redactor,
                     clock=clock,
                     telemetry=telemetry,
@@ -1452,6 +1709,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     delta=delta,
                     path_ranks=path_ranks,
                     operator_ceiling_max=ceiling_max,
+                    operator_wall_max=lambda: _wall_left(wall_max, launched),
+                    installation=installation,
+                    tier_scale=tier_scale,
                     run_proposals=proposals,
                     setup=setup,
                     toolchain=toolchain,
@@ -1465,6 +1725,8 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     history_source=history_source,
                     pr_body=pr_text,
                     tool_log=tool_log_sink,
+                    ci_backing=ci_grounding,
+                    unpack=_source_limits,
                 )
                 review = replace(
                     review,
@@ -1516,7 +1778,10 @@ def _emit_agentic_draft(
 ) -> int:
     """The agentic draft's render and exit codes. The sessions arrive
     collected (`_cmd_agentic_review` reads each adapter once); the draft
-    orders them by lens name (round-2 review, Nit 4)."""
+    orders them by lens name (round-2 review, Nit 4). The exit follows
+    `review_exit`'s order: 4 when coverage is incomplete, whatever the
+    event; with complete coverage, 5 when the event requests changes,
+    else 0 (D55's 2026-12-09 update, issue #685)."""
     written = _emit(render_draft(review, redactor, cache=cache), args.out, out, err)
     (out if written else err).write(
         f"{_telemetry_line(run, telemetry)}"
@@ -1527,7 +1792,7 @@ def _emit_agentic_draft(
     )
     if not review.coverage_complete:
         return EXIT_INCOMPLETE
-    if review.proposed_event is ReviewEvent.REQUEST_CHANGES:
+    if review.event is ReviewEvent.REQUEST_CHANGES:
         return EXIT_CHANGES_REQUESTED
     return EXIT_OK
 
@@ -1832,10 +2097,146 @@ def _live_github(
     event: PrEvent,
     credentials: _Credentials,
 ) -> GitHubClient:
-    transport = UrllibTransport()
+    # The transport's response ceiling is the configured archive cap: the
+    # tarball read passes the same bound explicitly, and no GitHub reply
+    # a review reads needs more.
+    transport = UrllibTransport(
+        max_bytes=_configured_source_limits(env).max_archive_bytes
+    )
     tokens = _review_tokens(env, event, args.include_issues, transport)
     credentials.register(tokens.secrets)
     return GitHubClient(transport, tokens)
+
+
+def _wall_max(env: Mapping[str, str]) -> float:
+    """The operator's longest size-scaled review wall (D1163), validated
+    with the other limits so an unusable setting is a clean usage error
+    before anything runs."""
+    try:
+        return operator_review_wall_max(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _wall_left(wall_max: float, launched: float) -> float:
+    """What is left of the longest size-scaled wall (D1163). The cap is
+    counted from the command's start, not from the review clock's: the
+    fetches, the picker and the history acquisition run first, and the
+    service's deadline, which the cap is set under, has been running
+    since launch. The coordinator reads this again after the history
+    acquisition. The result only bounds the size's raise, so a figure at
+    or below zero leaves the count-derived wall as it is."""
+    return wall_max - (time.monotonic() - launched)
+
+
+def _model_tier(
+    args: argparse.Namespace,
+    env: Mapping[str, str],
+    config: RepoConfig,
+    paths: Sequence[ChangedFile],
+    provider: OpenRouterProvider | None,
+    floor: str | None = None,
+) -> tuple[TierChoice, TierScale]:
+    """The review's model tier (D1172), applied to the live OpenRouter
+    provider when the tier has a model of its own. Only the route's
+    model moves; its providers and data policy are read as they were
+    when the review started. An operator tier variable that is not a
+    model id is a usage error, raised only when a review asks for a
+    tier: the service validates both at boot. A dry run has no provider
+    and records the choice alone.
+
+    D1177: also how far the tier raises the review's limits. The dollar
+    factor is the tier model's price over the standard model's, read
+    from the provider's endpoint prices on both sides of the switch. The
+    wall factor is the operator's. Neither applies unless the review
+    switched to the tier's model."""
+    try:
+        tier = choose_tier(
+            config.model_tier.tier,
+            config.model_tier.strong_paths,
+            paths,
+            env,
+            model_flag=args.model is not None,
+            tenant=args.provider == "tenant",
+            floor=floor,
+            fast_paths=config.model_tier.fast_paths,
+        )
+        if tier.model is None:
+            return tier, TierScale()
+        # Read only once the review switches to a tier's model, like the
+        # tier models themselves (round-1 review of #1177).
+        walls = tier_wall_factors(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    usd, price_note = Decimal(1), ""
+    if provider is not None:
+        standard = _price_pair(provider)
+        provider.configure(
+            model_route(
+                env,
+                model=tier.model,
+                providers=args.providers,
+                allow_safety_retention=args.allow_safety_retention,
+                require_zdr=False if args.no_require_zdr else None,
+            )
+        )
+        usd, price_note = _tier_price_factor(standard, _price_pair(provider))
+    scale = TierScale(tier.tier, usd, walls.get(tier.tier, 1.0))
+    notes = [tier.note, price_note]
+    if scale.usd > 1:
+        notes.append(
+            f"the per-lens dollar budget and the default ceiling were multiplied "
+            f"by {scale.usd}, the {tier.tier} model's price over the standard "
+            "model's"
+        )
+    if scale.wall > 1:
+        notes.append(
+            f"the derived review wall was multiplied by {scale.wall:g} "
+            f"({TIER_WALL_ENV[tier.tier]})"
+        )
+    return replace(tier, note="; ".join(note for note in notes if note)), scale
+
+
+def _price_pair(provider: OpenRouterProvider) -> tuple[Decimal, Decimal] | None:
+    """The provider's current route's input and completion rates, or
+    None when its endpoint prices cannot be read. A tier's limits are
+    not worth failing a review over: the caller leaves them unscaled and
+    says so, and the review's own endpoint check still refuses a route
+    it cannot price."""
+    try:
+        terms, _ = provider.load_terms()
+    except BoundaryError:
+        return None
+    return terms.input_rate, terms.completion_rate
+
+
+def _tier_price_factor(
+    standard: tuple[Decimal, Decimal] | None, tier: tuple[Decimal, Decimal] | None
+) -> tuple[Decimal, str]:
+    """The tier's dollar factor and a note for the draft when it could
+    not be worked out."""
+    unread = (
+        "the model tier's price could not be compared with the standard "
+        "model's, so the dollar limits were not scaled for it"
+    )
+    if standard is None or tier is None:
+        return Decimal(1), unread
+    try:
+        return price_factor(standard, tier), ""
+    except (ValueError, ArithmeticError):
+        # ArithmeticError: a ratio too large to round (round-1 review of
+        # #1177) is as unusable as an unreadable price.
+        return Decimal(1), unread
+
+
+def _installation_limits(env: Mapping[str, str]) -> InstallationLimits:
+    """The installation's review-limit defaults (D1169), validated with
+    the other limits so an unusable value is a clean usage error before
+    anything runs."""
+    try:
+        return installation_limits(env)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
 
 
 def _ceiling_max(env: Mapping[str, str]) -> Decimal:
@@ -1866,17 +2267,20 @@ def _agentic_limits(args: argparse.Namespace, env: Mapping[str, str]) -> Agentic
     return limits
 
 
-def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
+def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal | None:
+    """The opt-in key ceiling: ``--key-ceiling-usd`` over the env, and
+    ``None`` -- no ceiling, the key's own limit is not checked -- when
+    neither is set. The per-review budgets remain the spend control."""
     raw = getattr(args, "key_ceiling_usd", None)
     if raw == "":
         raise UsageError(
             "--key-ceiling-usd was given an empty value; set a positive number "
-            "of dollars, or omit it to keep the $5.00 pilot ceiling"
+            "of dollars, or omit it to leave the key's own credit limit unchecked"
         )
     if raw is None:
         raw = env.get(ENV_KEY_CEILING_USD)
     if raw is None or raw == "":
-        return KEY_LIMIT_MAX_USD
+        return None
     try:
         value = Decimal(raw)
     except InvalidOperation:
@@ -1889,6 +2293,37 @@ def _key_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
         raise UsageError(
             "the key ceiling must be a positive number of dollars "
             f"(--key-ceiling-usd or ATLAS_KEY_CEILING_USD), not {raw!r}"
+        )
+    return value
+
+
+def _probe_ceiling(args: argparse.Namespace, env: Mapping[str, str]) -> Decimal:
+    """The probe's dollar ceiling on the judge's and the verify step's
+    spend: ``--probe-ceiling-usd`` over ``ATLAS_PROBE_CEILING_USD`` over
+    the decided default. Unlike the key ceiling, this one is never
+    unset: it is the spend control on the probe's own model calls, so an
+    unusable value is a usage error and an unset one takes the default."""
+    raw = getattr(args, "probe_ceiling_usd", None)
+    if raw == "":
+        raise UsageError(
+            "--probe-ceiling-usd was given an empty value; set a positive "
+            "number of dollars, or omit it to take the default ceiling"
+        )
+    if raw is None:
+        raw = env.get(ENV_PROBE_CEILING_USD)
+    if raw is None or raw == "":
+        return DEFAULT_PROBE_CEILING_USD
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        raise UsageError(
+            "the probe ceiling must be a positive number of dollars "
+            f"(--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}), not {raw!r}"
+        ) from None
+    if not value.is_finite() or value <= 0:
+        raise UsageError(
+            "the probe ceiling must be a positive number of dollars "
+            f"(--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}), not {raw!r}"
         )
     return value
 
@@ -1941,9 +2376,79 @@ def _emit(draft: str, out_path: str | None, out: TextIO, err: TextIO) -> bool:
     return True
 
 
+def _require_sprites_token(env: Mapping[str, str]) -> str:
+    """The selected backend's own token: `sprites2` runs on the beta Fly
+    organization and takes `ATLAS_SPRITES2_TOKEN`; the Sprites 1 default
+    takes `ATLAS_SPRITES_TOKEN`. A v2-only deployment holds no Sprites 1
+    secret, so the requirement follows the selection, not the other way
+    round."""
+    if _sprites_backend(env) == BACKEND_SPRITES2:
+        return _require_env(env, ENV_SPRITES2_TOKEN)
+    return _require_env(env, ENV_SPRITES_TOKEN)
+
+
+def _sprites_backend(env: Mapping[str, str]) -> str:
+    """The configured backend's value, validated: only the two adapter
+    families this deployment ships are accepted, so a misspelling stops
+    the command instead of silently selecting whichever backend the typo
+    falls nearest."""
+    # A present-but-empty value selects the default, like every other
+    # optional setting here: a template line imported blank (Fly stores
+    # the empty secret) is the operator declining to choose, not a
+    # misspelling, and must not stop every review on the default org.
+    value = env.get(ENV_SPRITES_BACKEND, BACKEND_SPRITES1) or BACKEND_SPRITES1
+    if value not in (BACKEND_SPRITES1, BACKEND_SPRITES2):
+        raise UsageError(
+            f"{ENV_SPRITES_BACKEND} must be {BACKEND_SPRITES1} or "
+            f"{BACKEND_SPRITES2}, not {value!r}"
+        )
+    return value
+
+
 def _live_sprites(env: Mapping[str, str]) -> SpritesApi:
-    return SpritesClient(
-        UrllibStreamingTransport(), _require_env(env, ENV_SPRITES_TOKEN)
+    """The Sprites adapter the command runs on, selected by
+    configuration (`ATLAS_SPRITES_BACKEND`) so a deployment moves between
+    the Sprites 1 organization and the Sprites 2 beta without a code
+    deploy. Each backend requires its own organization's token."""
+    if _sprites_backend(env) == BACKEND_SPRITES2:
+        return Sprites2Client(
+            UrllibStreamingTransport(),
+            _require_sprites_token(env),
+            ram_gb=MEMORY_LIMIT_MB / 1024,
+        )
+    return SpritesClient(UrllibStreamingTransport(), _require_sprites_token(env))
+
+
+def _runner_ledger(args: argparse.Namespace, env: Mapping[str, str]) -> FileLedger:
+    """The review's runner ledger, built once per command: the fleet and
+    the review must share ONE instance, because the ledger's lock is per
+    instance and two instances writing one file can drop an entry
+    between one instance's read and its replace."""
+    return FileLedger(
+        _state_dir(args, env) / "runners.ledger", backend=_sprites_backend(env)
+    )
+
+
+def _fleet_for(
+    env: Mapping[str, str],
+    sprites: SpritesApi,
+    clock: SystemClock,
+    event: PrEvent,
+    telemetry: Telemetry,
+    runner_ledger: FileLedger,
+) -> ReviewFleet | None:
+    """The review's fork fleet, when the selected backend is the one the
+    fork flow runs on: `sprites2` prepares one base Sprite per review and
+    forks every lens from it; any other selection runs the per-lens
+    provisioning path, unchanged."""
+    if _sprites_backend(env) != BACKEND_SPRITES2:
+        return None
+    return ReviewFleet(
+        sprites,
+        runner_ledger,
+        clock=clock,
+        base_name=f"{event_runner_name(event)}-base",
+        telemetry=telemetry,
     )
 
 
@@ -1954,20 +2459,24 @@ def _cmd_sweep(args: argparse.Namespace, run: _Run) -> int:
     # The ledger lists a live review's runner too; sweeping during a review
     # would destroy it mid-run, so sweep waits its turn like review does.
     with _review_lock(args, env):
-        ledger = FileLedger(_state_dir(args, env) / "runners.ledger")
+        backend = _sprites_backend(env)
+        ledger = FileLedger(_state_dir(args, env) / "runners.ledger", backend=backend)
         _require_force_live(args, ledger.pending())
         for name in named:
             ledger.record(name)
-        results = sweep(api, ledger)
+        results = sweep(api, ledger, backend=backend)
     out.writelines(f"{name}: {_swept_line(r)}\n" for name, r in results.items())
     out.write(f"{len(results)} runner(s) in the ledger\n")
     verified = all(
-        r.cleanup is CleanupStatus.DESTROYED_VERIFIED for r in results.values()
+        r.kept is None and r.cleanup is CleanupStatus.DESTROYED_VERIFIED
+        for r in results.values()
     )
     return EXIT_OK if verified else EXIT_BOUNDARY
 
 
 def _swept_line(result: Swept) -> str:
+    if result.kept is not None:
+        return f"kept in the ledger: {result.kept} -- sweep that backend"
     if result.cleanup is CleanupStatus.DESTROYED_VERIFIED and not result.deleted:
         return "already absent, nothing deleted (verified absent)"
     return result.cleanup.value
@@ -2091,7 +2600,9 @@ def _probe_protocol(
 ) -> bool:
     env = run.env
     clock: Clock = SystemClock()
-    ledger = FileLedger(_state_dir(args, env) / "runners.ledger")
+    ledger = FileLedger(
+        _state_dir(args, env) / "runners.ledger", backend=_sprites_backend(env)
+    )
     concurrency = _probe_concurrency(args)
     names = [runner_name(clock) for _ in range(concurrency)]
     if len(set(names)) != len(names):
@@ -2133,14 +2644,20 @@ def _probe_review_sequence(
     on a real checkout, with no model call and no evidence gathering."""
     env, credentials = run.env, run.credentials
     tarball = _probe_source(args, env, telemetry, credentials)
-    if len(tarball) > MAX_TARBALL_BYTES:
-        raise UsageError(f"tarball is {len(tarball)} bytes, over {MAX_TARBALL_BYTES}")
+    limits = _configured_source_limits(env)
+    if len(tarball) > limits.max_archive_bytes:
+        raise UsageError(
+            f"tarball is {len(tarball)} bytes, over {limits.max_archive_bytes}"
+        )
     clock: Clock = SystemClock()
     tools = DEFAULT_TOOLS if args.tools == "review" else (TRIVIAL_TOOL,)
     outcome = run_disposable(
         args.sprites_factory(env),
-        FileLedger(_state_dir(args, env) / "runners.ledger"),
-        RunnerJob(tarball, tools, diagnose=True),
+        FileLedger(
+            _state_dir(args, env) / "runners.ledger",
+            backend=_sprites_backend(env),
+        ),
+        RunnerJob(tarball, tools, diagnose=True, unpack=limits),
         name=runner_name(clock),
         deadline_s=args.deadline_seconds,
         clock=clock,
@@ -2180,11 +2697,15 @@ def _probe_source(
     if not args.event:
         raise UsageError("--sequence review needs --tarball FILE or --event FILE")
     event = load_event(Path(args.event))
-    transport = UrllibTransport()
+    # The read bound is the configured archive cap, here and on the
+    # transport: a tarball the review would accept is not refused at the
+    # transport's smaller default before the named cap check runs.
+    limits = _configured_source_limits(env)
+    transport = UrllibTransport(max_bytes=limits.max_archive_bytes)
     tokens = _review_tokens(env, event, False, transport)
     credentials.register(tokens.secrets)
     github = InstrumentedGitHub(GitHubClient(transport, tokens), telemetry)
-    return github.get_tarball(event.repo, event.head_sha)
+    return github.get_tarball(event.repo, event.head_sha, limits.max_archive_bytes)
 
 
 def _read_tarball(path: Path) -> bytes:
@@ -2205,10 +2726,12 @@ SETUP_TIMING_NOTE = "setup timed; the review body did not run"
 class _SetupWait:
     """One setup command's detached-wait record, read back from the
     runner's telemetry: the wait the launch-to-exit-marker poll loop
-    measured, the polls it took, and the command's exit status."""
+    measured, the polls it took, and the command's exit status. A wait
+    the record did not carry as a number is None, never zero: an
+    unmeasured wait cannot sit under the ceiling."""
 
     command: int
-    waited_s: float
+    waited_s: float | None
     polls: int
     exit_status: int | None
 
@@ -2235,7 +2758,9 @@ def _setup_waits(events: Sequence[Event]) -> tuple[_SetupWait, ...]:
         waits.append(
             _SetupWait(
                 int(match[1]),
-                float(waited) if isinstance(waited, (int, float)) else 0.0,
+                float(waited)
+                if isinstance(waited, (int, float)) and not isinstance(waited, bool)
+                else None,
                 polls if isinstance(polls, int) and not isinstance(polls, bool) else 0,
                 exit_status
                 if isinstance(exit_status, int) and not isinstance(exit_status, bool)
@@ -2289,7 +2814,10 @@ def _probe_setup_timing(
     under."""
     spec = _local_setup_spec(args)
     clock: Clock = SystemClock()
-    ledger = FileLedger(_state_dir(args, run.env) / "runners.ledger")
+    ledger = FileLedger(
+        _state_dir(args, run.env) / "runners.ledger",
+        backend=_sprites_backend(run.env),
+    )
     names = [runner_name(clock) for _ in range(_probe_concurrency(args))]
     if len(set(names)) != len(names):
         raise UsageError("the concurrent probes' runner names collided; rerun")
@@ -2314,18 +2842,22 @@ def _probe_setup_timing(
         ok = _setup_timing_usable(
             report, waits, len(spec.commands), args.setup_ceiling_seconds
         )
+        measured = [w.waited_s for w in waits if w.waited_s is not None]
+        fields: dict[str, str | int | float] = {
+            "runner": name,
+            "status": report.status.value,
+            "commands_timed": len(waits),
+            "waits_unmeasured": len(waits) - len(measured),
+            "polls": sum(w.polls for w in waits),
+        }
+        if measured or not waits:
+            # The longest measured wait. With waits recorded and none of
+            # them measured the field is absent, not zero: a zero here
+            # would read as a zero-second wait.
+            fields["waited_s"] = max(measured, default=0.0)
         telemetry.record(
-            "setup-timing",
-            f"runner {name}",
-            {
-                "runner": name,
-                "status": report.status.value,
-                "commands_timed": len(waits),
-                "waited_s": max((w.waited_s for w in waits), default=0.0),
-                "polls": sum(w.polls for w in waits),
-            },
-            status=OK if ok else ERROR,
-        )  # fmt: skip
+            "setup-timing", f"runner {name}", fields, status=OK if ok else ERROR
+        )
         usable = ok and usable
     return usable
 
@@ -2344,7 +2876,9 @@ def _setup_timing_runner(
     telemetry carries the extraction -- it writes to the probe's shared
     sink, the runners' events interleaving in the order they happened,
     as the protocol probe's shared telemetry does."""
-    child = Telemetry(clock, telemetry.sink, scrub=telemetry.scrub)
+    child = Telemetry(
+        clock, telemetry.sink, scrub=telemetry.scrub, mirror=telemetry.mirror
+    )
     report = run_session(
         args.sprites_factory(run.env),
         ledger,
@@ -2386,7 +2920,9 @@ def _setup_timing_concurrently(
             failures.append(exc)
 
     threads = [
-        threading.Thread(target=one, args=(index, name), name=f"atlas-probe-{name}")
+        threading.Thread(
+            target=context_target(one, index, name), name=f"atlas-probe-{name}"
+        )
         for index, name in enumerate(names)
     ]
     started: list[threading.Thread] = []
@@ -2422,10 +2958,16 @@ def _write_setup_timing(
         out.write(f"== {header} ==\n")
     _write_report(report, out)
     for wait in waits:
-        over = f" -- over the {ceiling:g}s ceiling" if wait.waited_s > ceiling else ""
+        if wait.waited_s is None:
+            waited, over = "wait not measured", " -- no usable wait was recorded"
+        else:
+            waited = f"waited {wait.waited_s:.1f}s"
+            over = (
+                f" -- over the {ceiling:g}s ceiling" if wait.waited_s > ceiling else ""
+            )
         out.write(
             f"setup command {wait.command}: exit {wait.exit_status}, "
-            f"waited {wait.waited_s:.1f}s over {wait.polls} "
+            f"{waited} over {wait.polls} "
             f"poll{'s' if wait.polls != 1 else ''}{over}\n"
         )
 
@@ -2439,7 +2981,12 @@ def _setup_timing_usable(
     return (
         report.status is RunnerStatus.COMPLETED
         and len(waits) == commands
-        and all(wait.exit_status == 0 and wait.waited_s <= ceiling for wait in waits)
+        and all(
+            wait.exit_status == 0
+            and wait.waited_s is not None
+            and wait.waited_s <= ceiling
+            for wait in waits
+        )
     )
 
 
@@ -2734,6 +3281,137 @@ def build_parser() -> argparse.ArgumentParser:
         help="parity key directory (default: the checked-in key)",
     )
     parity.set_defaults(handler=_cmd_eval_parity)
+    bench = sub.add_parser(
+        "eval-bench",
+        help="score recorded runs against a benchmark's golden rows "
+        "(offline, informational -- never a gate)",
+    )
+    bench.add_argument(
+        "--runs",
+        required=True,
+        help="directory of recorded run JSON files, the eval-run run file's shape",
+    )
+    bench.add_argument(
+        "--rows",
+        required=True,
+        help="directory of benchmark row JSON files, one file per dataset "
+        "version (the checked-in fixture slice, or a fetched dataset)",
+    )
+    bench.add_argument(
+        "--version",
+        help="score one dataset version only (default: every version the rows carry)",
+    )
+    bench.set_defaults(handler=_cmd_eval_bench)
+    fetch = sub.add_parser(
+        "bench-fetch",
+        help="fetch one AACR-Bench version into a scratch directory, "
+        "license and card kept alongside (the command's one network use)",
+    )
+    fetch.add_argument(
+        "--version",
+        required=True,
+        help="the dataset version to fetch (v1 mixed, v2 positive-only)",
+    )
+    fetch.add_argument(
+        "--dest",
+        required=True,
+        help="the scratch directory to fetch into; it must not already "
+        "hold the version's file",
+    )
+    fetch.set_defaults(handler=_cmd_bench_fetch)
+    probe = sub.add_parser(
+        "bench-probe",
+        help="one benchmark pull request end to end -- the review, the "
+        "span-graded score, the vendor's judge, the verify step -- one "
+        "informational report",
+    )
+    probe.add_argument(
+        "--rows", required=True, help="the fetched dataset's row directory"
+    )
+    probe.add_argument(
+        "--pr",
+        type=int,
+        required=True,
+        help="the benchmark pull request to probe (its rows must be in --rows)",
+    )
+    probe.add_argument(
+        "--fixture",
+        required=True,
+        help="the PR's snapshot fixture, built by snapshot-build with "
+        "--cut-before-first-remark so the golden comments never reach the review",
+    )
+    probe.add_argument("--out", required=True, help="the draft's path")
+    probe.add_argument("--run-file", required=True, help="the review's run file")
+    probe.add_argument("--report", required=True, help="the probe's report JSON")
+    probe.add_argument("--state-dir", help="pass-through to the review run")
+    probe.add_argument("--lenses", help="pass-through: the review's lens selection")
+    probe.add_argument("--depth", help="pass-through: the review's depth mode")
+    probe.add_argument(
+        "--pool-size",
+        dest="pool_size",
+        help="pass-through: the review's lens pool size",
+    )
+    probe.add_argument(
+        "--lens-script",
+        help="pass-through: the scripted lens replies that drive the offline review",
+    )
+    probe.add_argument("--model", help="pass-through: the review's model")
+    _key_ceiling_arg(probe)
+    probe.add_argument(
+        "--probe-ceiling-usd",
+        default=None,
+        help=(
+            "the probe's dollar ceiling on the live judge's and the live "
+            f"verify step's spend (env {ENV_PROBE_CEILING_USD}); the "
+            "planned calls' worst case is priced against it before the "
+            "first one is sent, the judge's own budget caps at it, and "
+            "the verify step's budget caps at what it has left after the "
+            "judge's calls settle"
+        ),
+    )
+    probe.add_argument(
+        "--provider",
+        choices=PROVIDER_CHOICES,
+        default=None,
+        help=(
+            "pass-through: the review's provider; a live probe defaults "
+            "to openrouter (the offline rehearsal needs none)"
+        ),
+    )
+    probe.add_argument(
+        "--repetition",
+        type=int,
+        default=1,
+        help="the run file's repetition field",
+    )
+    probe.add_argument(
+        "--allow-live-inference",
+        action="store_true",
+        help="the operator's live run: the review, the judge and the verify "
+        "step spend real money against the operator's own key",
+    )
+    probe.add_argument(
+        "--judge-script",
+        help="the scripted judge's script for the offline rehearsal: a JSON "
+        "object mapping a generated comment's text to the reference numbers "
+        "it covers",
+    )
+    probe.add_argument(
+        "--judge-model",
+        help="the live judge's model, run with the benchmark's own judge "
+        "prompt; needs --allow-live-inference",
+    )
+    probe.add_argument(
+        "--verify-script",
+        help="the scripted verify replies for the offline rehearsal: a JSON "
+        'object {"drop": {row_id: reason}}',
+    )
+    probe.add_argument(
+        "--verify-model",
+        help="the live verify step's model (default: ATLAS_MODEL or the "
+        "review's default); needs --allow-live-inference",
+    )
+    probe.set_defaults(handler=_cmd_bench_probe)
     probe = sub.add_parser(
         "probe-runner",
         help=(
@@ -2838,6 +3516,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--cutoff",
         help="keep remarks posted strictly before this ISO-8601 instant "
         "(default: the anchor commit's committer date)",
+    )
+    snap.add_argument(
+        "--cut-before-first-remark",
+        action="store_true",
+        help="cut the fixture at or before the first review remark instead of "
+        "the anchor push -- a benchmark pull request's graded comments are the "
+        "answers, and the reviewed model must never read them; the flag is "
+        "recorded in the fixture's manifest and bench-probe refuses a fixture "
+        "without it. Not covered by the flag: the PR's own body and the "
+        "commits' messages -- check those when the conversation could carry "
+        "the answers",
     )
     snap.add_argument(
         "--body-file",
@@ -2972,8 +3661,9 @@ def _key_ceiling_arg(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "most the OpenRouter key's own credit limit may be "
-            f"(default ${KEY_LIMIT_MAX_USD}; env ATLAS_KEY_CEILING_USD). "
-            "A preflight that finds a higher limit names this setting."
+            "(env ATLAS_KEY_CEILING_USD); unset, the key's own limit is "
+            "not checked and the per-review budgets cap the spend. A "
+            "preflight that finds a higher limit names this setting."
         ),
     )
 
@@ -3105,6 +3795,843 @@ def _cmd_eval_parity(args: argparse.Namespace, run: _Run) -> int:
     return EXIT_OK if report["gate_pass"] else 1
 
 
+def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
+    """Score recorded runs against a benchmark's golden rows.
+
+    Offline: the runs are recorded files and the rows are checked in or
+    fetched beforehand. Informational only -- the report names no gate
+    and the command exits 0 on every report, however the scores read.
+    The rows' dataset versions each get their own report; a recorded run
+    a version has no rows for is named as skipped, with the reason."""
+    if args.version is not None and args.version not in AACR_VERSIONS:
+        raise UsageError(f"--version must be one of {list(AACR_VERSIONS)}")
+    try:
+        rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+        recorded = load_runs(Path(args.runs))
+        # The revision of the rows that were actually supplied -- a
+        # fetched scratch directory names its own fetch's pin; a
+        # directory with no marker is the checked-in fixture slice,
+        # whose README carries the pin; an empty marker is refused here
+        # with the file named.
+        revision = bench_supplied_revision(Path(args.rows))
+    except EvalFormatError as exc:
+        raise UsageError(str(exc)) from exc
+    versions = (args.version,) if args.version else _row_versions(rows)
+    benchmarks = []
+    for version in versions:
+        version_rows = [row for row in rows if row.version == version]
+        scored = []
+        skipped_runs = []
+        for recorded_run in recorded:
+            pr_rows = [row for row in version_rows if row.pr == recorded_run.pr]
+            if not pr_rows:
+                skipped_runs.append(
+                    {
+                        "run": recorded_run.name,
+                        "pr": recorded_run.pr,
+                        "reason": f"the {version} rows carry no rows for "
+                        "this pull request",
+                    }
+                )
+                continue
+            scored.append(
+                bench_score_run(bench_run_from_parity(recorded_run), pr_rows, version)
+            )
+        benchmarks.append(
+            bench_report(
+                scored,
+                dataset_version=version,
+                dataset_revision=revision,
+                runs_skipped=skipped_runs,
+            )
+        )
+    payload = {"benchmarks": benchmarks}
+    run.out.write(json.dumps(payload, indent=2) + "\n")
+    return EXIT_OK
+
+
+def _row_versions(rows: Sequence[BenchRow]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for row in rows:
+        if row.version not in seen:
+            seen.append(row.version)
+    return tuple(seen)
+
+
+def _cmd_bench_fetch(args: argparse.Namespace, run: _Run) -> int:
+    """Fetch one dataset version into a scratch directory: the annotation
+    file, the license and the card kept alongside, the download parsed
+    once. The command's one network use; the reviewer's tests and the
+    scoring runs stay offline afterward. The scratch directory is the
+    report's provenance -- the pinned revision is what was fetched."""
+    try:
+        path = bench_fetch_dataset(args.version, Path(args.dest))
+    except EvalFormatError as exc:
+        raise UsageError(str(exc)) from exc
+    run.out.write(f"fetched {args.version} to {path}\n")
+    return EXIT_OK
+
+
+def _cmd_bench_probe(args: argparse.Namespace, run: _Run) -> int:
+    """One benchmark pull request end to end, one informational report.
+
+    The review runs over the PR's snapshot fixture (the product's own
+    `eval-run`, offline scripted or live with --allow-live-inference and
+    the operator's key), the span-graded score reads the review's run
+    file, the vendor's published metric runs through its own judge --
+    the scripted one offline, the live one from the operator's machine
+    with its own key -- and the verify step feeds the golden comments
+    through the quote check and the merge call. The fixture must be one
+    the leak guard recorded: a fixture whose manifest does not carry
+    `cut_before_first_remark` is refused, fail closed, because a fixture
+    built at the anchor push holds the graded comments -- the answers.
+    External benchmark results never gate a merge, so the command exits
+    with the review's own code, never with a score."""
+    if args.judge_script and args.judge_model:
+        raise UsageError("--judge-script and --judge-model are two judges: name one")
+    if args.verify_script and args.verify_model:
+        raise UsageError(
+            "--verify-script and --verify-model are two verify models: name one"
+        )
+    if args.judge_model and not args.allow_live_inference:
+        raise UsageError(
+            "--judge-model needs --allow-live-inference: the judge "
+            "spends real money, and that is the operator's call"
+        )
+    if args.verify_model and not args.allow_live_inference:
+        raise UsageError("--verify-model needs --allow-live-inference")
+    if args.allow_live_inference and args.lens_script:
+        raise UsageError(
+            "--lens-script is a dry-run fixture: it cannot drive a live "
+            "probe -- drop it or drop --allow-live-inference"
+        )
+    if args.provider is None and args.allow_live_inference:
+        # A live review needs a live provider: eval-run defaults to
+        # offline, which its own live branch refuses only after the
+        # probe's front pass, so the probe resolves the default the
+        # operator's live run means and forwards it.
+        args.provider = "openrouter"
+    try:
+        rows = bench_load_rows(Path(args.rows), aacr_parse_row)
+        # The rows' revision is read here, at the front pass, not where
+        # the report is built: an empty revision marker refuses before
+        # the review, the judge or the verify step spends anything.
+        revision = bench_supplied_revision(Path(args.rows))
+    except EvalFormatError as exc:
+        raise UsageError(f"--rows {args.rows}: {exc}") from exc
+    pr_rows = [row for row in rows if row.pr == args.pr]
+    if not pr_rows:
+        raise UsageError(f"the rows carry no rows for pull request {args.pr}")
+    fixture = Path(args.fixture)
+    if not (fixture / "event.json").is_file():
+        raise UsageError(f"the fixture carries no event.json: {fixture}")
+    _probe_leak_guard(fixture)
+    # The grounding inputs are checked before any review or judge work:
+    # on a live probe the refusal must fire before anything spends, so
+    # the paid review and the paid judge never run on a fixture whose
+    # verify step cannot ground. The archive is opened and checked here
+    # too -- a corrupt tree is refused with the file named, before the
+    # review reads it.
+    # The source limits are parsed at the front pass too, the way the
+    # providers are: a mistyped cap variable refuses before anything
+    # spends, and the grounding check and the review's eval-run
+    # subprocess read the same caps.
+    limits = _configured_source_limits(run.env)
+    _probe_grounding_inputs(fixture, limits)
+    # The probe ceiling is resolved at the front too: an unusable value
+    # refuses before the preflights, the review or any planned-call
+    # pricing runs.
+    ceiling = _probe_ceiling(args, run.env)
+    # The live providers are built and preflighted here as well: a
+    # missing key or env refuses before the review spends.
+    judge_provider = (
+        _bench_provider(
+            run,
+            args.judge_model,
+            args,
+            getattr(args, "openrouter_factory", None),
+        )
+        if args.judge_model
+        else None
+    )
+    verify_provider = (
+        _bench_provider(
+            run,
+            args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID,
+            args,
+            getattr(args, "openrouter_factory", None),
+        )
+        if args.allow_live_inference and args.verify_script is None
+        else None
+    )
+    # The operator's script files are parsed here too, at the same front
+    # pass: everything that can refuse refuses before any spend, so a
+    # malformed script never costs the review or the judge.
+    judge_script = (
+        _script_mapping(args.judge_script) if args.judge_script is not None else None
+    )
+    verify_drops = (
+        _verify_drops(args.verify_script) if args.verify_script is not None else None
+    )
+    run_file = Path(args.run_file)
+    run_file.parent.mkdir(parents=True, exist_ok=True)
+    # A run file a previous probe left behind is unlinked before the
+    # review, so a review that fails before writing its own cannot leave
+    # the stale one standing to be scored as this run's.
+    run_file.unlink(missing_ok=True)
+    code = _probe_review(args, run, fixture)
+    if not run_file.is_file():
+        run.err.write("atlas_reviewer: the review wrote no run file; no report\n")
+        return code
+    try:
+        recorded = load_run(run_file)
+    except EvalFormatError as exc:
+        raise UsageError(f"--run-file {run_file}: {exc}") from exc
+    # The probe steps' own budgets are sized here, after the review but
+    # before either step's first call: the judge's workload is the
+    # review's output, so the plan is computable only now, and the
+    # ceiling's plan refusal must fire before the first judge or verify
+    # call spends. The verify step's cap is set later, at what the
+    # ceiling has left after the judge's calls settle.
+    verify_plan: tuple[CallLimits, Decimal, str | None] | None = None
+    if judge_provider is not None or verify_provider is not None:
+        verify_plan = _size_probe_steps(
+            ceiling, judge_provider, verify_provider, pr_rows, fixture, recorded, limits
+        )
+    benchmarks = []
+    for version in _row_versions(pr_rows):
+        version_rows = [row for row in pr_rows if row.version == version]
+        scored = bench_score_run(bench_run_from_parity(recorded), version_rows, version)
+        vendor = _probe_vendor(
+            args, run, recorded, version_rows, judge_script, judge_provider
+        )
+        benchmarks.append(
+            bench_report(
+                [scored],
+                dataset_version=version,
+                dataset_revision=revision,
+                vendor=vendor,
+            )
+        )
+    # The verify step's own budget is capped at what the ceiling has left
+    # after the judge's calls settled, so the two steps' committed spend
+    # cannot pass the ceiling together. A ceiling the judge's calls spent
+    # past the verify step's plan degrades the verify step to not_run
+    # with that named -- the judge's results are already paid for, so
+    # they stay in the report.
+    verification = _probe_verify_section(
+        args,
+        run,
+        pr_rows,
+        fixture,
+        verify_drops,
+        verify_provider,
+        verify_plan,
+        ceiling,
+        judge_provider,
+        limits,
+    )
+    payload = {
+        "informational": True,
+        "gate_policy": GATE_POLICY,
+        "pr": args.pr,
+        "run_file": str(run_file),
+        "benchmarks": benchmarks,
+        "verification": verification,
+    }
+    Path(args.report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    run.out.write(f"probe report written to {args.report}\n")
+    return code
+
+
+def _probe_verify_section(
+    args: argparse.Namespace,
+    run: _Run,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    verify_drops: Mapping[str, str] | None,
+    verify_provider: OpenRouterProvider | None,
+    verify_plan: tuple[CallLimits, Decimal, str | None] | None,
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    limits: UnpackLimits,
+) -> Mapping[str, Any]:
+    """The report's verify section: the verify step run under its own
+    budget, or the named reason it did not run.
+
+    The verify step's budget is capped at what the ceiling has left after
+    the judge's calls settled, so the two steps' committed spend cannot
+    pass the ceiling together. A ceiling the judge's calls spent past the
+    verify step's plan degrades the verify step to `not_run` with that
+    named -- the judge's results are already paid for, so they stay in
+    the report -- rather than refusing and losing the paid work.
+
+    `limits` is the source caps the probe's front pass parsed: the verify
+    step reads the head tree under the same object the grounding check
+    used, not a second parse of the environment."""
+    if verify_provider is None:
+        return _probe_verification(
+            args, run, pr_rows, fixture, verify_drops, None, limits
+        )
+    assert verify_plan is not None, "the sizing pass sized the verify step's budget"
+    verify_limits, verify_planned, nonce = verify_plan
+    not_run_reason = _install_verify_budget(
+        ceiling, judge_provider, verify_provider, verify_limits, verify_planned
+    )
+    if not_run_reason is not None:
+        return {
+            "not_run": not_run_reason,
+            "model": None,
+            "cost_usd": _verify_cost_usd(verify_provider),
+        }
+    return _probe_verification(
+        args, run, pr_rows, fixture, verify_drops, verify_provider, limits, nonce
+    )
+
+
+def _verify_cost_usd(verify_provider: OpenRouterProvider | None) -> float | None:
+    """The verify section's `cost_usd`: the dollars the live verify
+    provider's own budget has committed -- each call at its settled
+    actual when one was reported, at its reservation otherwise, a held
+    reservation included -- or None when no live verify provider exists
+    (the scripted verify model, or no verify model at all), so an
+    unmeasured spend is never read as a zero. Dollars only: the budget
+    keeps no token totals."""
+    if verify_provider is None:
+        return None
+    return float(verify_provider.budget.committed_usd())
+
+
+def _probe_review(args: argparse.Namespace, run: _Run, fixture: Path) -> int:
+    """The probe's review, as the product's own `eval-run` runs it: the
+    same command, the same flags, so the probe's review is not a
+    parallel review path."""
+    argv = [
+        # --state-dir is a top-level option: it goes before the
+        # subcommand's name, as the usage line reads.
+        "--state-dir",
+        args.state_dir or str(Path(args.run_file).parent / "state"),
+        "eval-run",
+        "--fixture",
+        str(fixture),
+        "--out",
+        args.out,
+        "--run-file",
+        args.run_file,
+        "--repetition",
+        str(args.repetition),
+    ]
+    for flag, value in (
+        ("--lenses", args.lenses),
+        ("--depth", args.depth),
+        ("--pool-size", args.pool_size),
+        ("--lens-script", args.lens_script),
+        ("--model", args.model),
+        ("--key-ceiling-usd", args.key_ceiling_usd),
+        ("--provider", args.provider),
+    ):
+        if value:
+            argv.extend((flag, value))
+    if args.allow_live_inference:
+        argv.append("--allow-live-inference")
+    # The probe's own provider seam threads through: a test's injected
+    # factory builds the review's provider too, so the front preflight
+    # and the review exercise the same provider.
+    return main(
+        argv,
+        env=run.env,
+        out=run.out,
+        err=run.err,
+        openrouter_factory=getattr(args, "openrouter_factory", None),
+    )
+
+
+def _probe_leak_guard(fixture: Path) -> None:
+    """The fixture must be one the leak guard recorded. A manifest
+    without the flag, or a fixture without a manifest, is refused fail
+    closed: the flag's record is what says the graded comments -- the
+    answers -- were cut out of the fixture the review reads."""
+    manifest_path = fixture / "snapshot.json"
+    if not manifest_path.is_file():
+        raise UsageError(
+            f"the fixture carries no snapshot manifest: {fixture}; build it "
+            "with snapshot-build --cut-before-first-remark"
+        )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{manifest_path} is not readable JSON: {exc}") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("cut_before_first_remark") is not True
+    ):
+        raise UsageError(
+            "the fixture was not cut before the first review remark "
+            f"({fixture}): its manifest does not record "
+            "cut_before_first_remark, and a fixture built at the anchor "
+            "push carries the graded comments the reviewed model must "
+            "never read -- rebuild it with snapshot-build "
+            "--cut-before-first-remark"
+        )
+
+
+def _probe_vendor(
+    args: argparse.Namespace,
+    run: _Run,
+    recorded: ParityRun,
+    version_rows: Sequence[BenchRow],
+    judge_script: Mapping[str, tuple[int, ...]] | None,
+    judge_provider: OpenRouterProvider | None,
+) -> Mapping[str, Any]:
+    """The vendor metric's section. The section is always present: when
+    no judge is configured it carries `not_run` naming what to pass,
+    because an absent section reads as a zero, not as an uncomputed
+    number. The judge model rides in the metric's own section -- the
+    metric records it off the judge object -- so this wrapper only
+    chooses the judge. ``judge_script`` is the script the probe's front
+    pass already parsed and validated. A live judge call that fails --
+    a refused status, a retry burst its own attempt bound ends, or a
+    reservation its budget refuses -- is a boundary, and the section
+    names it as the metric it did not run rather than escaping: the
+    judge's calls are already paid for, and the report keeps the
+    span-graded score it priced alongside.
+
+    Every branch carries `cost_usd`: the dollars the live judge's own
+    budget committed during this dataset version's metric (a delta, as
+    one judge provider serves every version), a failed run's included,
+    and None when no live judge ran, so an unmeasured spend is never
+    read as a zero. Dollars only: the budget keeps no token totals."""
+    if judge_script is not None:
+        judge = ScriptedJudge(judge_script)
+        return {
+            **bench_vendor_metric(version_rows, recorded.findings, judge),
+            "cost_usd": None,
+        }
+    if args.judge_model:
+        assert judge_provider is not None, (
+            "the front pass preflighted the judge provider"
+        )
+        before = judge_provider.budget.committed_usd()
+        try:
+            metric = bench_vendor_metric(
+                version_rows,
+                recorded.findings,
+                OpenRouterJudge(args.judge_model, judge_provider),
+            )
+        except BoundaryError as exc:
+            return {
+                "not_run": (f"the judge's model calls failed: {exc}"),
+                "cost_usd": float(judge_provider.budget.committed_usd() - before),
+            }
+        return {
+            **metric,
+            "cost_usd": float(judge_provider.budget.committed_usd() - before),
+        }
+    return {
+        "not_run": "no judge configured: pass --judge-script for the offline "
+        "rehearsal, or --allow-live-inference with --judge-model for the "
+        "live judge",
+        "cost_usd": None,
+    }
+
+
+def _script_mapping(path_text: str) -> dict[str, tuple[int, ...]]:
+    """The scripted judge's script file: a JSON object mapping a
+    generated comment's text to the reference numbers it covers. A file
+    that is not JSON, or not that object, is a usage error naming the
+    file, not a raw parser error."""
+    try:
+        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
+    if not isinstance(script, dict) or any(
+        not isinstance(value, list) for value in script.values()
+    ):
+        raise UsageError(
+            f"{path_text} must be a JSON object mapping a generated "
+            "comment's text to a list of reference numbers"
+        )
+    return {
+        note: tuple(_reference_number(number, path_text) for number in matched)
+        for note, matched in script.items()
+    }
+
+
+def _reference_number(value: object, path_text: str) -> int:
+    """One reference number in the scripted judge's script: an int, in
+    the shape the vendor's judge replies with. A quoted number -- `"3"`
+    -- is refused, not silently dropped: a silently dropped number would
+    make the scripted judge miss a match the real judge would make, and
+    the report would read as the metric's own verdict."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise UsageError(
+        f"{path_text} carries a reference number that is not an integer: {value!r}"
+    )
+
+
+def _probe_grounding_inputs(fixture: Path, unpack: UnpackLimits) -> None:
+    """The verify step's grounding inputs, checked before any review or
+    judge work: a missing one is refused with the file named, never
+    silently read as empty -- an empty tree or diff would name every
+    golden span ungrounded and every drop the verify call's own. The
+    tree's own bytes are checked too -- a corrupt or over-cap archive is
+    refused here, with the file named, before the review reads it, at
+    the run's configured caps (`unpack`). The check
+    runs at the probe's front so a live probe's paid review and paid
+    judge never run on a fixture whose verify step cannot ground; a
+    missing ``pull.diff`` would also be named by the review itself, but
+    only after the review's own work."""
+    head_tree = fixture / "source.tar.gz"
+    pull_diff = fixture / "pull.diff"
+    if not head_tree.is_file():
+        raise UsageError(
+            f"the fixture carries no head tree ({head_tree}): the verify "
+            "step's quote check grounds the golden spans on it -- build the "
+            "fixture with snapshot-build"
+        )
+    data = head_tree.read_bytes()
+    refused = refused_archive(data, unpack)
+    if refused is not None:
+        if len(data) > unpack.max_archive_bytes:
+            # The tree was built with snapshot-build: the cap is the
+            # review's own configured `unpack.max_archive_bytes` (D1111),
+            # and rebuilding cannot shrink the target repo's tree.
+            hint = (
+                "the target repo's tree is over the review's archive "
+                "limit and snapshot-build cannot shrink it"
+            )
+        else:
+            hint = "build the fixture with snapshot-build"
+        raise UsageError(
+            f"the fixture's head tree is refused ({head_tree}): {refused} -- {hint}"
+        )
+    if not pull_diff.is_file():
+        raise UsageError(
+            f"the fixture carries no pull.diff ({pull_diff}): the verify "
+            "step grounds a left-side golden's span on the diff's removed "
+            "lines -- build the fixture with snapshot-build"
+        )
+
+
+def _probe_verification(
+    args: argparse.Namespace,
+    run: _Run,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    verify_drops: Mapping[str, str] | None,
+    verify_provider: OpenRouterProvider | None,
+    limits: UnpackLimits,
+    nonce: str | None = None,
+) -> Mapping[str, Any]:
+    """The verify step over the golden comments, or the named reason it
+    did not run: offline without a --verify-script, there is no merge
+    call to make, and the report says so rather than scoring one. The
+    section records which verify model ran -- the scripted marker, or
+    the live model's id. The grounding inputs and the live providers
+    were checked and preflighted at the probe's front; here they are
+    used and read, and `limits` is the source caps that front pass
+    parsed. The section's `cost_usd` is the live verify provider's
+    committed dollars, None when no live provider exists.
+
+    A live model call that fails -- a timeout, or a reservation the
+    step's own budget refuses -- is a boundary, and the report names it
+    as the verify step it did not run rather than escaping: the judge's
+    results are already paid for, and the failed attempt's reservation
+    stays as the budget holds it, the ceiling unchanged."""
+    if verify_drops is None and not args.allow_live_inference:
+        return {
+            "not_run": "no verify model: pass --verify-script for the offline "
+            "rehearsal, or --allow-live-inference for the live merge call",
+            "model": None,
+            "cost_usd": None,
+        }
+    head_tree = fixture / "source.tar.gz"
+    pull_diff = fixture / "pull.diff"
+    if verify_drops is not None:
+        model: ModelProvider = ScriptedVerifyModel(verify_drops)
+        model_name: str | None = ScriptedVerifyModel.name
+    else:
+        assert verify_provider is not None, (
+            "the front pass preflighted the verify provider"
+        )
+        model = verify_provider
+        model_name = args.verify_model or run.env.get("ATLAS_MODEL") or MODEL_ID
+    event = load_event(fixture / "event.json")
+    diff = pull_diff.read_text(encoding="utf-8")
+    sources = read_sources(
+        head_tree.read_bytes(),
+        diff,
+        sorted({row.path for row in pr_rows}),
+        limits,
+    )
+    if nonce is None:
+        nonce = secrets.token_hex(NONCE_BYTES)
+    try:
+        report = bench_verify_rows(pr_rows, event, sources, model, nonce, diff=diff)
+    except BoundaryError as exc:
+        return {
+            "not_run": f"the verify step's model call failed: {exc}",
+            "model": model_name,
+            "cost_usd": _verify_cost_usd(verify_provider),
+        }
+    return {
+        **report,
+        "model": model_name,
+        "cost_usd": _verify_cost_usd(verify_provider),
+    }
+
+
+class ScriptedVerifyModel:
+    """The probe's offline verify model: drops exactly the ids its
+    script names, whatever the merge turn asks. Nothing in
+    `bench_verify` constructs it -- it is the `bench-probe` offline
+    mode's own model, wired here; no network, no key."""
+
+    name = "scripted-verify"
+
+    def __init__(self, drops: Mapping[str, str]) -> None:
+        self.drops = dict(drops)
+        self.prompts: list[Prompt] = []
+
+    def complete(self, prompt: Prompt) -> str:
+        self.prompts.append(prompt)
+        dispositions = [
+            {"id": row_id, "action": "drop", "reason": reason}
+            for row_id, reason in self.drops.items()
+        ]
+        return json.dumps({"dispositions": dispositions})
+
+    def usage_lines(self) -> tuple[str, ...]:
+        return (
+            f"scripted verify: {len(self.prompts)} prompt(s) seen, no model calls, $0.00",
+        )
+
+
+def _verify_drops(path_text: str) -> dict[str, str]:
+    """The scripted verify's drops file: a JSON object `{"drop":
+    {row_id: reason}}`. A file that is not JSON, or not that shape, is a
+    usage error naming the file."""
+    try:
+        script = json.loads(Path(path_text).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UsageError(f"{path_text} is not readable JSON: {exc}") from exc
+    drops = script.get("drop", {}) if isinstance(script, dict) else None
+    if not isinstance(drops, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in drops.items()
+    ):
+        raise UsageError(
+            f"{path_text} must be a JSON object of the shape "
+            '{"drop": {row_id: reason}}'
+        )
+    return drops
+
+
+def _bench_provider(
+    run: _Run,
+    model_id: str,
+    args: argparse.Namespace,
+    openrouter_factory: Callable[[str, CallLimits], OpenRouterProvider] | None = None,
+) -> OpenRouterProvider:
+    """One live provider for the probe's own model calls (the judge's or
+    the verify step's), built on the operator's machine with the
+    operator's key, preflighted before any call. An injected
+    ``openrouter_factory`` builds the provider instead -- the tests'
+    seam, so a test can preflight a fake without a network. Never
+    constructed by a test otherwise: the tests drive the scripted judge
+    and the scripted verify. The key ceiling resolves once here, the
+    same ``--key-ceiling-usd``/``ATLAS_KEY_CEILING_USD`` resolution the
+    review's own provider takes -- a probe's side calls must not buy
+    more key headroom than the review they serve. The default limits it
+    carries out of the preflight are the review's own, a fail-safe that
+    caps any call made before its step's own sized budget is installed;
+    the sizing pass installs that budget before the step's first call."""
+    key = _require_env(run.env, ENV_OPENROUTER_KEY)
+    if openrouter_factory is not None:
+        provider = openrouter_factory(key, CallLimits())
+        # The production factory builds the provider without a model (the
+        # review configures its own route right after); the probe's model
+        # is the one the operator named, so the route is configured here,
+        # mirroring the review's factory -> configure -> preflight order.
+        # A route the environment's settings cannot build -- a malformed
+        # provider allowlist, say -- is the operator's input, refused as
+        # a usage error like every other front-pass refusal, not as a
+        # boundary failure.
+        try:
+            route = model_route(
+                run.env,
+                model=model_id,
+                allow_safety_retention=False,
+                require_zdr=None,
+            )
+        except BoundaryError as exc:
+            raise UsageError(f"the probe model's route is unusable: {exc}") from exc
+        provider.configure(route)
+    else:
+        provider = OpenRouterProvider(
+            UrllibTransport(), key, limits=CallLimits(), model_id=model_id
+        )
+    provider.key_ceiling = _key_ceiling(args, run.env)
+    try:
+        provider.preflight()
+    except BoundaryError as exc:
+        raise UsageError(f"the probe model's preflight failed: {exc}") from exc
+    return provider
+
+
+def _probe_step_limits(planned_calls: int, ceiling: Decimal) -> CallLimits:
+    """One probe step's own call limits, built from the calls its inputs
+    need: the planned count plus one retry allowance per planned call --
+    the retry shape the provider's attempt loop gives a budget, where a
+    retried attempt reserves again -- one retry allowance per planned
+    call -- never below the one call the machinery requires, and never a
+    fixed larger figure. Each completion's attempts are bounded at one
+    planned call plus the allowance, so one call's burst of retryable
+    failures cannot spend a later planned call's slots. These are not a
+    review's limits: D25's per-review ceilings do not govern them. The
+    probe ceiling governs their dollars: the judge's budget caps at it,
+    and the verify step's budget caps at what the ceiling has left after
+    the judge's calls settle."""
+    return CallLimits(
+        max_calls=max(1, planned_calls * (1 + RETRY_ALLOWANCE_PER_CALL)),
+        attempts_per_call=1 + RETRY_ALLOWANCE_PER_CALL,
+        budget_usd=ceiling,
+        per_review=False,
+    )
+
+
+def _size_probe_steps(
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    verify_provider: OpenRouterProvider | None,
+    pr_rows: Sequence[BenchRow],
+    fixture: Path,
+    recorded: ParityRun,
+    limits: UnpackLimits,
+) -> tuple[CallLimits, Decimal, str | None]:
+    """The probe steps' own budgets, sized before either step's first
+    call: the judge's is installed here, the verify step's is returned
+    for the cap it takes once the judge's calls have settled, with the
+    nonce the verify call will run under.
+
+    The judge and the verify step are not reviews: D25's per-review cap
+    governs the review, and each step gets its own limits, sized to the
+    calls its own inputs need -- the judge one call per generated
+    comment each dataset version with rows for the PR grades, the verify
+    step its one merge call when a golden survives the quote check. The
+    planned calls' worst case is priced from the prompts themselves and
+    the catalog the front preflight already read; a plan over the probe
+    ceiling is refused here, before any paid call, naming the setting.
+    The ceiling is then enforced across the two steps as they run
+    (`_install_verify_budget`): the judge's budget caps at the ceiling,
+    and the verify step's cap is the ceiling minus what the judge's
+    calls committed, so the reservations the two steps make cannot pass
+    the ceiling together."""
+    judge_prompts: list[str] = []
+    if judge_provider is not None:
+        for version in _row_versions(pr_rows):
+            version_rows = [row for row in pr_rows if row.version == version]
+            judge_prompts.extend(planned_judge_prompts(version_rows, recorded.findings))
+    nonce: str | None = None
+    verify_prompts: list[str] = []
+    if verify_provider is not None:
+        event = load_event(fixture / "event.json")
+        diff = (fixture / "pull.diff").read_text(encoding="utf-8")
+        sources = read_sources(
+            (fixture / "source.tar.gz").read_bytes(),
+            diff,
+            sorted({row.path for row in pr_rows}),
+            limits,
+        )
+        # The plan is priced with the run's own nonce, which the verify
+        # call below will use too: the fence hides nonce occurrences from
+        # the block content, so a placeholder nonce could measure a
+        # prompt shorter than the one the call sends whenever a golden
+        # note happens to contain it.
+        nonce = secrets.token_hex(NONCE_BYTES)
+        prompt = planned_verify_prompt(pr_rows, event, sources, diff, nonce)
+        if prompt is not None:
+            verify_prompts.append(prompt)
+    judge_limits = _probe_step_limits(len(judge_prompts), ceiling)
+    verify_limits = _probe_step_limits(len(verify_prompts), ceiling)
+    judge_planned = Decimal(0)
+    if judge_provider is not None and judge_prompts:
+        terms, _selected = judge_provider.load_terms()
+        judge_planned = sum(
+            (
+                worst_case_usd(input_token_bound(prompt), terms, judge_limits)
+                for prompt in judge_prompts
+            ),
+            Decimal(0),
+        )
+    verify_planned = Decimal(0)
+    if verify_provider is not None and verify_prompts:
+        terms, _selected = verify_provider.load_terms()
+        verify_planned = sum(
+            (
+                worst_case_usd(input_token_bound(prompt), terms, verify_limits)
+                for prompt in verify_prompts
+            ),
+            Decimal(0),
+        )
+    if judge_planned + verify_planned > ceiling:
+        raise UsageError(
+            f"the probe's planned judge and verify calls would reserve up to "
+            f"${judge_planned + verify_planned:.4f}, over the ${ceiling} probe "
+            f"ceiling set by --probe-ceiling-usd or {ENV_PROBE_CEILING_USD}; "
+            "raise the ceiling to run this probe"
+        )
+    if judge_provider is not None:
+        judge_provider.install_limits(judge_limits)
+    return verify_limits, verify_planned, nonce
+
+
+def _install_verify_budget(
+    ceiling: Decimal,
+    judge_provider: OpenRouterProvider | None,
+    verify_provider: OpenRouterProvider,
+    verify_limits: CallLimits,
+    verify_planned: Decimal,
+) -> str | None:
+    """The verify step's own budget, capped at what the ceiling has left
+    after the judge's calls settled.
+
+    The judge runs first, so its settled spend is final when the verify
+    step's cap is set: the ceiling minus what the judge committed is the
+    cap the verify step's reservations are refused past, and the
+    reservations the two steps make cannot pass the probe ceiling
+    together -- retries included, a reservation the plan did not price
+    eating room the verify step no longer has. A settled actual above
+    its reservation is the one way past it: the budget records that cost
+    rather than clamping it, so committed spend can pass the ceiling by
+    exactly that much.
+
+    Returns the verify step's `not_run` reason when the ceiling cannot
+    cover it -- the judge's calls, paid and settled, having eaten the
+    room -- and None when the budget was installed and the verify step
+    runs. The probe degrades rather than refusing: the judge's results
+    are already paid for, so the report still carries its benchmarks and
+    names the verify step it did not run, the way an unconfigured verify
+    step is named, rather than losing the paid work to a refusal."""
+    spent = (
+        judge_provider.budget.committed_usd()
+        if judge_provider is not None
+        else Decimal(0)
+    )
+    remaining = ceiling - spent
+    if remaining <= 0 or verify_planned > remaining:
+        return (
+            f"the probe ceiling cannot cover the verify step: the judge's calls "
+            f"committed ${spent:.4f} of the ${ceiling} ceiling set by "
+            f"--probe-ceiling-usd or {ENV_PROBE_CEILING_USD}, and the verify "
+            f"step's planned calls would reserve up to ${verify_planned:.4f}; "
+            "raise the ceiling to verify on this probe"
+        )
+    verify_provider.install_limits(replace(verify_limits, budget_usd=remaining))
+    return None
+
+
 def _cmd_funding_spend(args: argparse.Namespace, run: _Run) -> int:
     """Print settled spend grouped by funding source. Reads the ledger
     and writes nothing. Exit 2 when the ledger cannot be read."""
@@ -3136,10 +4663,10 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
     as something it is not."""
     repo_root = Path(args.repo_root)
     body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else None
-    for sha in (args.head_sha, args.base_sha):
-        git_ensure_commit(repo_root, sha)
     reader = GhApiReader()
     try:
+        for sha in (args.head_sha, args.base_sha):
+            git_ensure_commit(repo_root, sha)
         # The default cutoff needs the anchor commit locally, which the
         # ensure-commit fetch above may have brought in -- derive it
         # here, inside the boundary conversion, never before the fetch.
@@ -3154,6 +4681,40 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
             body=body,
         )
         data = fetch_snapshot(spec, reader)
+        cut_before_first_remark = False
+        if args.cut_before_first_remark:
+            # A benchmark pull request's graded comments are the answers:
+            # the fixture is cut at or before the first review remark, so
+            # the reviewed model never reads what it is being scored
+            # against. The value comes from the fetched listings through
+            # `bench_key.before_first_remark`; the filtering itself stays
+            # the builder's own `select_before`. An explicit `--cutoff`
+            # still applies, as a floor: the build takes the earlier of
+            # the two instants. The flag's guarantee is only recorded
+            # when the remark scan could establish it; the pull request's
+            # own body and the commits' messages are not filtered by
+            # this flag, and a fixture for a conversation that could
+            # carry the answers needs them checked.
+            remark_cutoff = before_first_remark(data.reviews, data.review_comments)
+            if remark_cutoff is None:
+                raise SnapshotFetchError(
+                    "no dated review remark was fetched, so the "
+                    "before-first-remark guarantee cannot be established on "
+                    "this fixture, and nothing was written"
+                    + (
+                        "; re-run without --cut-before-first-remark to build "
+                        f"at the --cutoff you passed ({cutoff})"
+                        if args.cutoff
+                        else "; pass --cutoff explicitly"
+                    )
+                )
+            cut_before_first_remark = True
+            if args.cutoff:
+                explicit = utc_z(args.cutoff)
+                cutoff = min(remark_cutoff, explicit)
+            else:
+                cutoff = remark_cutoff
+            spec = replace(spec, cutoff=cutoff)
         commits, commits_source = resolve_commits(
             repo_root, spec, data.commits_all, git_ancestors(repo_root, spec.head_sha)
         )
@@ -3188,6 +4749,7 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
                 f"source-{spec.base_sha[:7]}.tar.gz": data.base_tree,
             },
             bundle=_history_bundle(repo_root, spec.head_sha),
+            cut_before_first_remark=cut_before_first_remark,
         )
     except (subprocess.CalledProcessError, SnapshotFetchError) as exc:
         raise BoundaryError(f"the snapshot build failed: {exc}") from exc
@@ -3526,6 +5088,26 @@ def _eval_lenses(args: argparse.Namespace, event: PrEvent) -> tuple[str, ...] | 
     return tuple(name.strip() for name in raw.split(",") if name.strip())
 
 
+@dataclass
+class TokenTotals:
+    """One eval run's accumulated token usage, summed over the settled
+    calls the usage sink reports. A call whose served facts carry no
+    token counts contributes nothing; a run whose calls all lack them
+    keeps None -- nothing reported is not a reported zero."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def add(self, call: ServedCall) -> None:
+        facts = call.facts
+        if facts is None:
+            return
+        if facts.prompt_tokens is not None:
+            self.input_tokens = (self.input_tokens or 0) + facts.prompt_tokens
+        if facts.completion_tokens is not None:
+            self.output_tokens = (self.output_tokens or 0) + facts.completion_tokens
+
+
 def _run_file_from(
     review: AgenticReview,
     event: PrEvent,
@@ -3533,12 +5115,15 @@ def _run_file_from(
     repetition: int,
     wall_seconds: float,
     cache: Sequence[CacheSession],
+    tokens: TokenTotals | None = None,
 ) -> dict[str, object]:
     """The eval-parity run file (the loader's schema) built from the
     completed review: the lenses' states in the loader's own run/not-run
     reading, and the verified findings with the locations the grader
     matches. The cost and the wall are this run's own settled usage (the
-    spend the review committed, the wall the command took); the
+    spend the review committed, the wall the command took), and the
+    token totals are the settled calls' own reported usage, the cost
+    readout's token half; the
     comparison fields come from the same review and its cache sessions,
     so the validation report builds its per-run table from the file
     alone: `lenses_planned` counts the lens plan's loaded names,
@@ -3621,7 +5206,28 @@ def _run_file_from(
         "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write,
         "previous_turn_misses": misses,
+        "input_tokens": None if tokens is None else tokens.input_tokens,
+        "output_tokens": None if tokens is None else tokens.output_tokens,
     }
+
+
+def _register_usage_sinks(
+    args: argparse.Namespace, run: _Run, providers: Sequence[OpenRouterProvider]
+) -> None:
+    """Every eval run registers a sink, so the run file's token totals
+    accumulate whether or not a usage log was asked for; the log's own
+    per-call guard runs inside the same registration when it exists."""
+    run.call_tokens = TokenTotals()
+    usage_log = _usage_log_sink(args, run, providers)
+
+    def recorded(call: ServedCall) -> None:
+        assert run.call_tokens is not None
+        run.call_tokens.add(call)
+        if usage_log is not None:
+            usage_log(call)
+
+    run.usage_log = recorded
+    note_usage_sink(recorded)
 
 
 def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
@@ -3710,9 +5316,7 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
             return made
 
         args.openrouter_factory = tracked
-    run.usage_log = _usage_log_sink(args, run, providers)
-    if run.usage_log is not None:
-        note_usage_sink(run.usage_log)
+    _register_usage_sinks(args, run, providers)
     started = time.perf_counter()
     try:
         code = _cmd_agentic_review(args, run)
@@ -3764,6 +5368,7 @@ def _write_eval_run_file(
         args.repetition,
         wall_seconds,
         run.cache_sessions,
+        run.call_tokens,
     )
     run_path = Path(args.run_file)
     run_path.parent.mkdir(parents=True, exist_ok=True)

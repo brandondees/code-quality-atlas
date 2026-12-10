@@ -80,6 +80,12 @@ MERGE_TARGET_PREFIX = "Merge target (from the controller):"
 message, so no PR-written text can open with it; the scripted models
 key their answer on it."""
 
+DROP_PROPOSAL_PREFIX = "merge proposal: drop"
+"""How a drop disposition renders on the merge result. Exported because
+a reader of the result classifies a proposal by it -- the benchmark's
+verify harness counts drops this way -- and a wording change here must
+move the classifier with it, not silently turn drops into kepts."""
+
 MERGE_REASON_CHARS = 600
 """A merge reason's cap, matched to the draft's quoting default: a
 reason the model cannot state in one sentence is not one sentence, and
@@ -504,7 +510,7 @@ def reconcile(
             )
         else:
             drops += 1
-            text = f"merge proposal: drop -- {disposition.reason}"
+            text = f"{DROP_PROPOSAL_PREFIX} -- {disposition.reason}"
         named[disposition.id] = "a disposition"
         proposals.append((disposition.id, text))
     kept = tuple(held[f.id] for f in findings if f.id not in away)

@@ -119,13 +119,14 @@ def signature_matches(body: bytes, header: str | None, secret: str) -> bool:
 
     GitHub sends ``sha256=<hex>`` in ``X-Hub-Signature-256``. A missing
     header, a non-sha256 scheme, or a wrong digest is False. The compare
-    is constant-time for a well-formed header; a header of any other
-    length is rejected before that compare.
+    is constant-time for a digest of the right length in ASCII; a digest
+    of any other length, or one with a non-ASCII character (which
+    ``hmac.compare_digest`` raises on), is rejected before that compare.
     """
     if not secret or not header or not header.startswith(_SHA256_PREFIX):
         return False
     presented = header[len(_SHA256_PREFIX) :]
-    if len(presented) != _DIGEST_CHARS:
+    if len(presented) != _DIGEST_CHARS or not presented.isascii():
         return False
     digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(presented, digest)
@@ -331,12 +332,15 @@ class CommentTrigger:
     builds the ``PrEvent`` from it. ``requester`` is the comment's
     ``user.login``, the identity the requester policy decides on.
     ``updated_at`` is the comment's own ``created_at``, the time the
-    request was made."""
+    request was made. ``comment_id`` is the comment's own id, 0 when the
+    payload carries none: it names the request when the head it asks
+    about was already reviewed (#1112)."""
 
     repo: str
     pr_number: int
     requester: str = ""
     updated_at: datetime | None = None
+    comment_id: int = 0
 
 
 def admit_comment(
@@ -395,8 +399,15 @@ def admit_comment(
     number = issue.get("number")
     if isinstance(number, bool) or not isinstance(number, int) or number < 1:
         return Ignored("event")
+    comment_id = comment.get("id")
+    if isinstance(comment_id, bool) or not isinstance(comment_id, int):
+        comment_id = 0
     return CommentTrigger(
-        repo, number, requester, _updated_at(comment.get("created_at"))
+        repo,
+        number,
+        requester,
+        _updated_at(comment.get("created_at")),
+        max(comment_id, 0),
     )
 
 
@@ -553,7 +564,9 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
     code block is a repo documenting a key, not configuring one: lines
     inside a fence are skipped, the way the review-side parse skips
     them, so a fenced ``review_requesters:`` example cannot widen who
-    may ask for a paid review."""
+    may ask for a paid review. A fence still open at the end of the
+    text has skipped every line after its opener; ``notes`` names that
+    (issue #1082), whether or not a skipped line carried a key."""
     if text is None:
         return NO_NARROWING
     values: dict[str, tuple[str, ...]] = {}
@@ -590,6 +603,8 @@ def parse_repo_admission(text: str | None) -> RepoAdmission:
             notes.append(_unusable_note(key))
             continue
         values[key] = entries
+    if fence is not None:
+        notes.append(_UNCLOSED_FENCE_NOTE)
     return RepoAdmission(
         base_include=values.get("review_base_include", ()),
         base_exclude=values.get("review_base_exclude", ()),
@@ -623,6 +638,13 @@ def _matching_key(line: str) -> tuple[str, str | None] | None:
         if match is not None:
             return key, match.group(1)
     return None
+
+
+_UNCLOSED_FENCE_NOTE = (
+    f"the reviewed repo's default-branch {REVIEW_MD} opens a code fence that "
+    "never closes; every line after it is read as fenced, and no admission "
+    "line there applies"
+)
 
 
 def _unusable_note(key: str) -> str:

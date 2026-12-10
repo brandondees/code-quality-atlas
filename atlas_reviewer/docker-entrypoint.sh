@@ -57,7 +57,13 @@ fi
 while :; do
   if wait "$child"; then status=0; else status=$?; fi
   # A trapped signal ends `wait` early, above 128, while the CLI still runs.
-  if [ "$status" -le 128 ] || ! kill -0 "$child" 2>/dev/null; then
+  if [ "$status" -le 128 ]; then
+    break
+  fi
+  # That early status is the shell's 128 + signal, not the CLI's. When the
+  # CLI is already gone, collect its own status before leaving the loop.
+  if ! kill -0 "$child" 2>/dev/null; then
+    if wait "$child"; then status=0; else status=$?; fi
     break
   fi
 done

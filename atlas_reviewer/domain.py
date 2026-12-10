@@ -39,6 +39,12 @@ class PrEvent:
     commits between that head and `head_sha`. The service queue records
     it on a job whose push landed while an earlier review was kept
     running; the review child reads it from the event file."""
+    rerun: int = 0
+    """The id of the `/atlas review` comment that asked for a head the
+    service had already reviewed to be reviewed again (#1112): 0 for a
+    head's first review. Only the service reads it -- it gives the second
+    review its own post, status and check identity -- and the review
+    child's event file does not carry it."""
 
     def __post_init__(self) -> None:
         if not isinstance(self.repo, str) or not _REPO.fullmatch(self.repo):
@@ -55,6 +61,10 @@ class PrEvent:
             raise InvalidEventError(
                 "delta_from must be empty or a full 40-hex commit SHA"
             )
+        if isinstance(self.rerun, bool) or not isinstance(self.rerun, int):
+            raise InvalidEventError("rerun must be an integer")
+        if self.rerun < 0:
+            raise InvalidEventError("rerun must not be negative")
 
 
 class SourceKind(Enum):

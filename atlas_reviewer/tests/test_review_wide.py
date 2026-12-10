@@ -27,13 +27,27 @@ from atlas_reviewer.lens_loop import (
     TurnRequest,
     _reserve_call,
 )
+from atlas_reviewer.model_tier import STRONG, TierScale
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.review_wide import (
     DEFAULT_REPO_CEILING_MAX_USD,
+    DEFAULT_REVIEW_WALL_MAX_S,
+    ENV_INSTALLATION_CEILING_USD,
+    ENV_INSTALLATION_WALL_S,
+    ENV_REVIEW_WALL_MAX_S,
+    INSTALLATION_SOURCE,
+    REPO_SOURCE,
+    SIZE_BASE_BYTES,
+    InstallationLimits,
     clamp_repo_ceiling,
     derive_review_wide,
+    installation_limits,
     operator_repo_ceiling_max,
+    operator_review_wall_max,
+    pick_ceiling,
+    pick_wall,
     resolve_ceiling,
+    size_factor,
 )
 from atlas_reviewer.verdict import parse_status
 
@@ -63,6 +77,9 @@ def run(
     picker_spend=(0, Decimal(0)),
     trees_=None,
     operator_ceiling_max=None,
+    operator_wall_max=None,
+    diff=None,
+    history_source=None,
 ):
     """A multi-lens review over the real bridge through `LocalSprites`,
     one scripted model per lens. No model, Sprite or GitHub call is made."""
@@ -84,7 +101,7 @@ def run(
         return review_lenses(
             EVENT,
             tuple(names),
-            DIFF,
+            DIFF if diff is None else diff,
             trees() if trees_ is None else trees_,
             library=StubLibrary(dict.fromkeys(names, BODY)),
             model=models[0],
@@ -102,6 +119,8 @@ def run(
             model_for=model_for,
             picker_spend=picker_spend,
             operator_ceiling_max=operator_ceiling_max,
+            operator_wall_max=operator_wall_max,
+            history_source=history_source,
         )
     finally:
         tasks.close()
@@ -402,7 +421,8 @@ def test_a_reservation_stop_names_the_derivation_the_ceiling_and_the_knobs(tmp_p
     assert hit.setting == (
         "--per-lens-usd or ATLAS_PER_LENS_USD (D68 derives the review total "
         "from the planned lens count); the ceiling: --review-ceiling-usd or "
-        "ATLAS_REVIEW_CEILING_USD, or the reviewed repo's REVIEW.md"
+        "ATLAS_REVIEW_CEILING_USD, or the reviewed repo's REVIEW.md, or the "
+        "installation's settings-page default"
     )
     parsed = parse_status(status_line(result))
     assert parsed is not None
@@ -973,3 +993,451 @@ def test_a_repo_ceiling_under_the_operator_max_leaves_the_draft_silent(tmp_path)
     draft = render_draft(result, Redactor())
     assert "clamped" not in draft
     assert result.coverage_complete
+
+
+# ------------------------------------------------ the diff's size (D1163)
+
+MIB = SIZE_BASE_BYTES
+POOLED = replace(AgenticLimits(), pool_size=4)
+
+
+def test_the_size_factor_is_one_up_to_the_base_size_then_the_ratio_rounded_up():
+    assert MIB == 1024 * 1024
+    assert size_factor(0) == size_factor(MIB) == Decimal(1)
+    assert size_factor(MIB + 1) == Decimal("1.01")
+    assert size_factor(2 * MIB) == Decimal("2.00")
+    # Q26's third live run: a 2,080,275-byte diff.
+    assert size_factor(2_080_275) == Decimal("1.99")
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="diff_bytes"):
+            size_factor(bad)
+
+
+def test_a_diff_at_the_base_size_derives_what_the_lens_count_alone_does():
+    plain, record = derive_review_wide(POOLED, 12, 1)
+    at_base, sized = derive_review_wide(POOLED, 12, 1, diff_bytes=MIB)
+    assert at_base == plain
+    assert replace(sized, diff_bytes=0) == record
+    assert record.size_factor == Decimal(1)
+    assert not record.ceiling_scaled
+
+
+def test_a_big_diff_scales_the_calls_the_reservation_the_ceiling_and_the_wall():
+    derived, record = derive_review_wide(POOLED, 12, 1, diff_bytes=2 * MIB)
+    assert derived.max_calls == 50 * 12 * 2 + 1
+    # The default $10 ceiling doubles; the derived $120 reservation is
+    # clamped to it.
+    assert record.ceiling == Decimal("20.00")
+    assert record.ceiling_scaled
+    assert derived.reservation_usd == Decimal("20.00")
+    assert record.clamped
+    # Three waves of a 1,200 s lens wall, doubled.
+    assert derived.review_wall_s == 1200 * 3 * 2
+    assert (record.diff_bytes, record.size_factor) == (2 * MIB, Decimal("2.00"))
+
+
+def test_the_scaled_ceiling_stops_at_the_operators_max_per_review():
+    _, record = derive_review_wide(POOLED, 12, diff_bytes=4 * MIB)
+    assert record.ceiling == DEFAULT_REPO_CEILING_MAX_USD == Decimal("25.00")
+    _, record = derive_review_wide(
+        POOLED, 12, diff_bytes=4 * MIB, ceiling_max=Decimal("15.00")
+    )
+    assert record.ceiling == Decimal("15.00")
+    # An operator max under the default ceiling scales nothing, and does
+    # not lower the default: it bounds the raise only.
+    _, record = derive_review_wide(
+        POOLED, 12, diff_bytes=4 * MIB, ceiling_max=Decimal("8.00")
+    )
+    assert record.ceiling == Decimal("10.00")
+    assert not record.ceiling_scaled
+
+
+def test_a_ceiling_the_operator_or_the_repo_set_is_not_scaled():
+    configured = replace(POOLED, review_ceiling_usd=Decimal("10.00"))
+    _, record = derive_review_wide(configured, 12, diff_bytes=4 * MIB)
+    assert record.ceiling == Decimal("10.00")
+    assert not record.ceiling_scaled
+    _, record = derive_review_wide(
+        POOLED, 12, diff_bytes=4 * MIB, repo_ceiling=Decimal("6.00")
+    )
+    assert record.ceiling == Decimal("6.00")
+    assert not record.ceiling_scaled
+
+
+def test_a_one_wave_review_of_a_big_diff_gets_a_longer_wall():
+    """The service's shape: every lens starts together, so the lens count
+    derives the standing 3,600 s. Scaling only lens_wall_s x waves would
+    leave that wall where it was for the diff that ran out of it."""
+    together = replace(AgenticLimits(), pool_size=16)
+    plain, record = derive_review_wide(together, 11, diff_bytes=MIB)
+    assert (record.waves, plain.review_wall_s) == (1, 3600)
+    big, _ = derive_review_wide(together, 11, diff_bytes=2 * MIB)
+    assert big.review_wall_s == 7200
+
+
+def test_the_scaled_wall_stops_at_the_operators_longest_wall():
+    derived, _ = derive_review_wide(POOLED, 12, diff_bytes=4 * MIB)
+    assert derived.review_wall_s == DEFAULT_REVIEW_WALL_MAX_S == 10800
+    derived, _ = derive_review_wide(POOLED, 12, diff_bytes=4 * MIB, wall_max_s=5000.0)
+    assert derived.review_wall_s == 5000
+
+
+def test_the_wall_cap_never_lowers_what_the_lens_count_derives():
+    """Twelve lenses at pool 1 already derive 14,400 s. The cap bounds
+    the size's raise, so a big diff leaves that wall where it was."""
+    plain, _ = derive_review_wide(AgenticLimits(), 12)
+    big, _ = derive_review_wide(AgenticLimits(), 12, diff_bytes=4 * MIB)
+    assert plain.review_wall_s == big.review_wall_s == 1200 * 12
+    low, _ = derive_review_wide(POOLED, 12, diff_bytes=4 * MIB, wall_max_s=600.0)
+    assert low.review_wall_s == 3600
+
+
+def test_an_explicit_review_wide_value_is_not_scaled_by_size():
+    explicit = replace(
+        POOLED,
+        max_calls=70,
+        review_wall_s=4000.0,
+        explicit=frozenset({"max_calls", "review_wall_s"}),
+    )
+    derived, _ = derive_review_wide(explicit, 12, diff_bytes=4 * MIB)
+    assert (derived.max_calls, derived.review_wall_s) == (70, 4000.0)
+
+
+def test_a_stop_names_the_size_term_and_the_scaled_ceiling():
+    _, record = derive_review_wide(POOLED, 2, 1, diff_bytes=2 * MIB)
+    assert record.calls_configured() == (
+        "201 (50 per lens x 2 planned lenses x 2.00 for a 2.00 MiB diff"
+        " + 1 picker call; the $20.00 per-review dollar ceiling bounds the spend)"
+    )
+    assert record.reservation_configured() == (
+        "$20.00 (derived $20.00 = $5.00 per lens x 2 planned lenses"
+        " x 2.00 for a 2.00 MiB diff, which is the $20.00 per-review ceiling"
+        " (the default ceiling scaled by the diff's size, up to the operator's"
+        " max per review, ATLAS_REPO_CEILING_MAX_USD))"
+    )
+
+
+def test_the_longest_wall_reads_the_operator_variable():
+    assert operator_review_wall_max({}) == DEFAULT_REVIEW_WALL_MAX_S
+    assert operator_review_wall_max({ENV_REVIEW_WALL_MAX_S: ""}) == 10800
+    assert operator_review_wall_max({ENV_REVIEW_WALL_MAX_S: "7200"}) == 7200.0
+    for raw in ("0", "-1", "abc", "nan", "inf"):
+        with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+            operator_review_wall_max({ENV_REVIEW_WALL_MAX_S: raw})
+
+
+def test_the_review_derives_its_limits_from_the_diff_it_reviews(tmp_path, monkeypatch):
+    """The coordinator hands the derivation the reviewed diff's size and
+    both operator caps."""
+    from atlas_reviewer import coordinator
+
+    seen = {}
+    real = coordinator.derive_review_wide
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "derive_review_wide", spy)
+    run(
+        tmp_path,
+        ["lens-1"],
+        [ScriptedLensModel([READ_ALL, final()])],
+        operator_ceiling_max=Decimal("15.00"),
+        operator_wall_max=5000.0,
+    )
+    assert seen["diff_bytes"] == len(DIFF.encode())
+    assert seen["ceiling_max"] == Decimal("15.00")
+    assert seen["wall_max_s"] == 5000.0
+
+
+def test_a_slow_history_acquisition_comes_off_the_walls_cap(tmp_path, monkeypatch):
+    """Review round 3: the history acquisition runs after the first
+    derivation and before the review clock starts, and may take minutes.
+    A cap counted from the command's start is read again after it, so the
+    review runs on the wall that is still left."""
+    from atlas_reviewer import coordinator
+
+    caps = iter([1000.0, 800.0])
+    walls = []
+    real = coordinator.derive_review_wide
+    real_lenses = coordinator._review_lenses
+
+    def spy(*args, **kwargs):
+        walls.append(kwargs["wall_max_s"])
+        return real(*args, **kwargs)
+
+    ran = {}
+
+    def lenses_spy(*args, **kwargs):
+        ran["wall"] = kwargs["resolved"].review_wall_s
+        return real_lenses(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "derive_review_wide", spy)
+    monkeypatch.setattr(coordinator, "_review_lenses", lenses_spy)
+    run(
+        tmp_path,
+        ["lens-1"],
+        [ScriptedLensModel([READ_ALL, final()])],
+        operator_wall_max=lambda: next(caps),
+        history_source=lambda event: None,
+        diff=DIFF + "+" + "x" * (2 * MIB) + "\n",
+    )
+    assert walls == [1000.0, 800.0]
+    assert ran["wall"] == 800.0
+
+
+# ------------------------------------------------ the repo's wall (D1165)
+
+
+def test_a_repo_wall_replaces_the_derived_wall_and_is_not_size_scaled():
+    """One wave of the default limits derives 3,600 s, and 7,200 s for a
+    2 MiB diff. The repo's own wall stands in for both, either way."""
+    together = replace(AgenticLimits(), pool_size=16)
+    for wall in (1800.0, 5400.0):
+        derived, record = derive_review_wide(
+            together, 11, diff_bytes=2 * MIB, repo_wall_s=wall
+        )
+        assert derived.review_wall_s == wall
+        assert record.wall_note == ""
+    plain, _ = derive_review_wide(together, 11, diff_bytes=2 * MIB)
+    assert plain.review_wall_s == 7200
+
+
+def test_a_repo_wall_replaces_the_operators_explicit_wall():
+    limits = replace(
+        AgenticLimits(), review_wall_s=4000.0, explicit=frozenset({"review_wall_s"})
+    )
+    derived, _ = derive_review_wide(limits, 2, repo_wall_s=2000.0)
+    assert derived.review_wall_s == 2000.0
+
+
+def test_a_repo_wall_below_one_lenss_wall_is_raised_and_named():
+    derived, record = derive_review_wide(AgenticLimits(), 3, repo_wall_s=300.0)
+    assert derived.review_wall_s == 1200
+    assert "300 s" in record.wall_note
+    assert "raised to 1200 s" in record.wall_note
+
+
+def test_a_repo_wall_is_clamped_to_the_operators_longest_wall():
+    together = replace(AgenticLimits(), pool_size=16)
+    derived, record = derive_review_wide(together, 11, repo_wall_s=50000.0)
+    assert derived.review_wall_s == DEFAULT_REVIEW_WALL_MAX_S
+    assert "clamped to 10800 s" in record.wall_note
+    assert ENV_REVIEW_WALL_MAX_S in record.wall_note
+    derived, _ = derive_review_wide(
+        together, 11, repo_wall_s=50000.0, wall_max_s=5000.0
+    )
+    assert derived.review_wall_s == 5000.0
+
+
+def test_a_repo_wall_at_the_lens_wall_stands_under_a_short_explicit_wall():
+    """Review round 2: an explicit review wall and a cap both below the
+    lens wall. The repo's wall replaces the explicit one, so a value at
+    or just under the lens wall runs at the lens wall either way."""
+    limits = replace(
+        AgenticLimits(), review_wall_s=600.0, explicit=frozenset({"review_wall_s"})
+    )
+    for wall in (1199.0, 1200.0):
+        derived, _ = derive_review_wide(limits, 2, repo_wall_s=wall, wall_max_s=300.0)
+        assert derived.review_wall_s == 1200
+    with pytest.raises(ValueError, match="lens_wall_s must be no greater"):
+        derive_review_wide(limits, 2, wall_max_s=300.0)
+
+
+def test_a_repo_wall_may_reach_the_wall_the_review_would_have_had():
+    """The operator's cap bounds a raise. It never puts the repo below the
+    wall the lens count alone derives, which may itself be above the cap
+    (twelve waves of a 1,200 s lens wall) or all that is left of it."""
+    derived, record = derive_review_wide(
+        AgenticLimits(), 12, repo_wall_s=50000.0, wall_max_s=600.0
+    )
+    assert derived.review_wall_s == 1200 * 12
+    assert "clamped to 14400 s" in record.wall_note
+    kept, record = derive_review_wide(
+        AgenticLimits(), 12, repo_wall_s=9000.0, wall_max_s=-50.0
+    )
+    assert (kept.review_wall_s, record.wall_note) == (9000.0, "")
+
+
+def test_the_coordinator_reads_the_repos_wall_from_the_merge_base(
+    tmp_path, monkeypatch
+):
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        RepoConfig,
+        WallRead,
+    )
+
+    seen = {}
+    real = coordinator.derive_review_wide
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "derive_review_wide", spy)
+    monkeypatch.setattr(
+        coordinator,
+        "read_repo_config",
+        lambda base, unpack: RepoConfig(
+            CeilingRead(None, ""),
+            LensPreferencesRead(None, ""),
+            wall=WallRead(None, "the wall line was unusable"),
+        ),
+    )
+    review = run(tmp_path, ["lens-1"], [ScriptedLensModel([READ_ALL, final()])])
+    assert seen["repo_wall_s"] is None
+    assert review.ceiling_note == "the wall line was unusable"
+    monkeypatch.setattr(
+        coordinator,
+        "read_repo_config",
+        lambda base, unpack: RepoConfig(
+            CeilingRead(None, ""),
+            LensPreferencesRead(None, ""),
+            wall=WallRead(100.0, ""),
+        ),
+    )
+    review = run(tmp_path, ["lens-1"], [ScriptedLensModel([READ_ALL, final()])])
+    assert seen["repo_wall_s"] == 100.0
+    assert "raised to" in review.ceiling_note
+
+
+def test_the_installations_defaults_stand_in_where_the_repo_set_none():
+    """D1169: the repo's own value wins, then the installation's
+    default, and the source names who set it."""
+    org = InstallationLimits(Decimal(15), 5400.0)
+    assert pick_ceiling(Decimal(8), org) == (Decimal(8), REPO_SOURCE)
+    assert pick_ceiling(None, org) == (Decimal(15), INSTALLATION_SOURCE)
+    assert pick_ceiling(None, None) == (None, REPO_SOURCE)
+    assert pick_ceiling(None, InstallationLimits())[0] is None
+    assert pick_wall(900.0, org) == (900.0, REPO_SOURCE)
+    assert pick_wall(None, org) == (5400.0, INSTALLATION_SOURCE)
+    assert pick_wall(None, None) == (None, REPO_SOURCE)
+
+
+def test_an_installation_ceiling_is_clamped_like_a_repos_and_named_as_its_own():
+    value, note = clamp_repo_ceiling(Decimal(40), Decimal(25), INSTALLATION_SOURCE)
+    assert value == Decimal(25)
+    assert note.startswith(INSTALLATION_SOURCE)
+    assert "REVIEW.md" not in note
+    assert clamp_repo_ceiling(Decimal(40), Decimal(25))[1].startswith(REPO_SOURCE)
+
+
+def test_an_installation_wall_is_clamped_like_a_repos_and_named_as_its_own():
+    together = replace(AgenticLimits(), pool_size=16)
+    derived, record = derive_review_wide(
+        together, 11, repo_wall_s=50000.0, repo_wall_source=INSTALLATION_SOURCE
+    )
+    assert derived.review_wall_s == DEFAULT_REVIEW_WALL_MAX_S
+    assert record.wall_note.startswith(INSTALLATION_SOURCE)
+    _, record = derive_review_wide(
+        AgenticLimits(), 3, repo_wall_s=300.0, repo_wall_source=INSTALLATION_SOURCE
+    )
+    assert record.wall_note.startswith(INSTALLATION_SOURCE)
+    assert "raised to 1200 s" in record.wall_note
+
+
+def test_the_installations_defaults_are_read_from_the_reviews_environment():
+    assert installation_limits({}) == InstallationLimits()
+    assert (
+        installation_limits(
+            {ENV_INSTALLATION_CEILING_USD: "", ENV_INSTALLATION_WALL_S: ""}
+        )
+        == InstallationLimits()
+    )
+    assert installation_limits(
+        {ENV_INSTALLATION_CEILING_USD: "15.00", ENV_INSTALLATION_WALL_S: "5400.000000"}
+    ) == InstallationLimits(Decimal("15.00"), 5400.0)
+
+
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [
+        (ENV_INSTALLATION_CEILING_USD, "abc"),
+        (ENV_INSTALLATION_CEILING_USD, "0"),
+        (ENV_INSTALLATION_CEILING_USD, "NaN"),
+        (ENV_INSTALLATION_WALL_S, "abc"),
+        (ENV_INSTALLATION_WALL_S, "-1"),
+        (ENV_INSTALLATION_WALL_S, "inf"),
+    ],
+)
+def test_an_unusable_installation_default_names_its_variable(name, raw):
+    with pytest.raises(ValueError, match=name):
+        installation_limits({name: raw})
+
+
+def test_the_installations_tier_floor_is_read_from_the_reviews_environment():
+    """D1173."""
+    from atlas_reviewer.review_wide import ENV_INSTALLATION_TIER_FLOOR
+
+    assert installation_limits({ENV_INSTALLATION_TIER_FLOOR: ""}).tier_floor is None
+    assert (
+        installation_limits({ENV_INSTALLATION_TIER_FLOOR: "strong"}).tier_floor
+        == "strong"
+    )
+    with pytest.raises(ValueError, match=ENV_INSTALLATION_TIER_FLOOR):
+        installation_limits({ENV_INSTALLATION_TIER_FLOOR: "opus"})
+
+
+def test_a_costlier_tier_scales_the_reservation_and_the_default_ceiling():
+    """D1177: the per-lens dollars and the default ceiling were set for
+    the standard model; the tier's price factor raises both, under the
+    operator's max per review. The call budget does not move."""
+    plain, _ = derive_review_wide(AgenticLimits(), 1)
+    scale = TierScale(STRONG, Decimal("2.00"))
+    derived, record = derive_review_wide(AgenticLimits(), 1, tier_scale=scale)
+    assert derived.max_calls == plain.max_calls
+    assert derived.reservation_usd == Decimal("10.00")
+    assert (record.ceiling, record.ceiling_scaled) == (Decimal("20.00"), True)
+    capped, record = derive_review_wide(
+        AgenticLimits(), 12, tier_scale=TierScale(STRONG, Decimal("5.00"))
+    )
+    assert capped.reservation_usd == record.ceiling == Decimal("25.00")
+    assert record.clamped
+
+
+def test_a_tier_does_not_scale_a_ceiling_someone_set():
+    scale = TierScale(STRONG, Decimal("3.00"))
+    _, by_repo = derive_review_wide(
+        AgenticLimits(), 2, repo_ceiling=Decimal("12.00"), tier_scale=scale
+    )
+    assert (by_repo.ceiling, by_repo.ceiling_scaled) == (Decimal("12.00"), False)
+    configured = replace(AgenticLimits(), review_ceiling_usd=Decimal("8.00"))
+    _, by_operator = derive_review_wide(configured, 2, tier_scale=scale)
+    assert by_operator.ceiling == Decimal("8.00")
+
+
+def test_the_tier_wall_factor_raises_the_derived_wall_under_the_cap():
+    plain, _ = derive_review_wide(POOLED, 4)
+    scale = TierScale(STRONG, wall=1.5)
+    raised, _ = derive_review_wide(POOLED, 4, tier_scale=scale)
+    assert raised.review_wall_s == plain.review_wall_s * 1.5
+    capped, _ = derive_review_wide(
+        POOLED, 4, tier_scale=TierScale(STRONG, wall=10.0), wall_max_s=5000.0
+    )
+    assert capped.review_wall_s == max(plain.review_wall_s, 5000.0)
+    explicit = replace(
+        POOLED, review_wall_s=4000.0, explicit=frozenset({"review_wall_s"})
+    )
+    kept, _ = derive_review_wide(explicit, 4, tier_scale=scale)
+    assert kept.review_wall_s == 4000.0
+    by_repo, _ = derive_review_wide(POOLED, 4, tier_scale=scale, repo_wall_s=2400.0)
+    assert by_repo.review_wall_s == 2400.0
+
+
+def test_a_stop_names_the_tier_term_beside_the_size_term():
+    scale = TierScale(STRONG, Decimal("1.50"))
+    _, record = derive_review_wide(POOLED, 1, tier_scale=scale)
+    assert record.reservation_configured() == (
+        "$7.50 (derived $7.50 = $5.00 per lens x 1 planned lens"
+        " x 1.50 for the strong model tier's price; the $15.00 per-review"
+        " ceiling is above it (the default ceiling scaled by the model tier's"
+        " price, up to the operator's max per review, ATLAS_REPO_CEILING_MAX_USD))"
+    )
+    _, both = derive_review_wide(POOLED, 1, diff_bytes=2 * MIB, tier_scale=scale)
+    assert "scaled by the diff's size and the model tier's price" in (
+        both.reservation_configured()
+    )

@@ -26,13 +26,16 @@ from atlas_reviewer.installation_store import (
     InstallationStore,
     InstallationStoreError,
 )
+from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.tenant_provider import PricingUnknownError
 from atlas_settings import checks, pages
 from atlas_settings.audit import AuditLog
 from atlas_settings.config import (
     CapRejectedError,
+    LimitsRejectedError,
     SettingsConfig,
     parse_daily_cap,
+    parse_review_limits,
 )
 from atlas_settings.github import (
     GitHubClient,
@@ -57,6 +60,7 @@ from atlas_settings.phrases import (
     RATE_LIMITED,
     SESSION_EXPIRED,
     STORE_REFUSED_PREFIX,
+    TIER_FLOOR_REFUSED,
 )
 from atlas_settings.ratelimit import RateLimiter
 from atlas_settings.sessions import (
@@ -202,6 +206,8 @@ class SettingsApp:
             "credentials": self._post_credentials,
             "revoke": self._post_revoke,
             "cap": self._post_cap,
+            "limits": self._post_limits,
+            "tier-floor": self._post_tier_floor,
             "delete": self._post_delete,
         }
         return builtins.get(action, self.write_actions.get(action))
@@ -331,6 +337,40 @@ class SettingsApp:
             session,
             "set-cap",
             lambda: self.store.set_cap(self.config.installation_id, cap),
+            covered,
+        )
+        return self._redirect("/settings")
+
+    def _post_limits(
+        self, session: Session, form: dict[str, str], covered: int
+    ) -> Response:
+        try:
+            ceiling, wall = parse_review_limits(
+                form.get("ceiling_usd", ""), form.get("wall_s", "")
+            )
+        except LimitsRejectedError as exc:
+            return self._settings_render(session, str(exc), 400, covered)
+        self._write(
+            session,
+            "set-review-limits",
+            lambda: self.store.set_review_limits(
+                self.config.installation_id, ceiling, wall
+            ),
+            covered,
+        )
+        return self._redirect("/settings")
+
+    def _post_tier_floor(
+        self, session: Session, form: dict[str, str], covered: int
+    ) -> Response:
+        raw = form.get("tier_floor", "").strip()
+        if raw not in ("", *TIERS):
+            return self._settings_render(session, TIER_FLOOR_REFUSED, 400, covered)
+        floor = raw or None
+        self._write(
+            session,
+            "set-tier-floor",
+            lambda: self.store.set_tier_floor(self.config.installation_id, floor),
             covered,
         )
         return self._redirect("/settings")
@@ -665,6 +705,14 @@ class SettingsApp:
                 else _cap_text(record.daily_cap_usd)
             ),
             csrf=csrf,
+            review_ceiling_usd=(
+                None
+                if record is None or record.review_ceiling_usd is None
+                else _cap_text(record.review_ceiling_usd)
+            ),
+            review_wall_s=None if record is None else record.review_wall_s,
+            model_tier_floor=None if record is None else record.model_tier_floor,
+            served_tiers=self.config.served_tiers,
             flash=flash,
             prefill_base_url=prefill_base_url,
             prefill_model=prefill_model,

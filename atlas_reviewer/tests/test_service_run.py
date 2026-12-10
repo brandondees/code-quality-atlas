@@ -10,11 +10,12 @@ import re
 import subprocess
 import sys
 import threading
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import cli, service_run
 from atlas_reviewer.attestation import (
     AttemptOutcome,
     Attestation,
@@ -34,6 +35,7 @@ from atlas_reviewer.lens_contract import (
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
 from atlas_reviewer.quotes import QuoteSource
 from atlas_reviewer.redact import Redactor
+from atlas_reviewer.review_wide import InstallationLimits, installation_limits
 from atlas_reviewer.service import ServiceError, config_from_env
 from atlas_reviewer.service_post import (
     comment_payload,
@@ -135,6 +137,23 @@ def test_the_child_receives_only_the_allowlist():
         "PATH": "/usr/bin",
         READ_TOKEN_ENV: "ghs_read",
     }
+
+
+def test_the_child_env_carries_the_backend_selection_and_the_beta_token():
+    """The Sprites 2 selection reaches the review child: the backend
+    variable and the beta organization's token are both on the allowlist,
+    so a deployment that selects `sprites2` on the service does not have
+    the child silently fall back to Sprites 1 and then fail demanding the
+    Sprites 1 token a v2-only deployment does not hold."""
+    env = child_env(
+        {
+            "ATLAS_SPRITES_BACKEND": "sprites2",
+            "ATLAS_SPRITES2_TOKEN": "org2-secret-value",
+            "PATH": "/usr/bin",
+        },
+    )
+    assert env["ATLAS_SPRITES_BACKEND"] == "sprites2"
+    assert env["ATLAS_SPRITES2_TOKEN"] == "org2-secret-value"
 
 
 def test_the_child_env_gains_the_openinference_export_settings():
@@ -597,6 +616,71 @@ def test_the_agentic_deadline_defaults_to_the_bound_ceiling():
     )
 
 
+def test_a_wall_cap_above_the_parents_deadline_refuses_at_boot():
+    """D1163: a configured size-scaled wall cap the parent's deadline
+    cannot cover would let a big diff's review be SIGTERMed with no post."""
+    from atlas_reviewer.review_wide import ENV_REVIEW_WALL_MAX_S
+
+    with pytest.raises(ValueError) as refused:
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "5000", ENV_REVIEW_WALL_MAX_S: "7200"},
+            mode=MODE_AGENTIC,
+        )
+    assert ENV_REVIEW_WALL_MAX_S in str(refused.value)
+    assert "5000" in str(refused.value)
+    with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+        service_deadline({ENV_REVIEW_WALL_MAX_S: "20000"}, mode=MODE_AGENTIC)
+    with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+        service_deadline({ENV_REVIEW_WALL_MAX_S: "abc"}, mode=MODE_AGENTIC)
+    # A cap equal to the deadline leaves the child no time to write its
+    # draft: the wall stop and the SIGTERM race. The headroom is required.
+    with pytest.raises(ValueError, match="90 s below"):
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7200"},
+            mode=MODE_AGENTIC,
+        )
+    with pytest.raises(ValueError, match=ENV_REVIEW_WALL_MAX_S):
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7111"},
+            mode=MODE_AGENTIC,
+        )
+    assert (
+        service_deadline(
+            {SERVICE_DEADLINE_ENV: "7200", ENV_REVIEW_WALL_MAX_S: "7110"},
+            mode=MODE_AGENTIC,
+        )
+        == 7200.0
+    )
+    # An unset cap is not a contradiction: `child_env` hands the child
+    # the deadline as its cap.
+    assert service_deadline({SERVICE_DEADLINE_ENV: "5000"}, mode=MODE_AGENTIC) == 5000
+
+
+def test_the_child_gets_the_parents_deadline_less_headroom_as_its_wall_cap():
+    from atlas_reviewer.review_wide import ENV_REVIEW_WALL_MAX_S
+    from atlas_reviewer.service_run import WALL_CAP_HEADROOM_S
+
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({})
+    capped = child_env({SERVICE_DEADLINE_ENV: "5000"})
+    # The deadline less the headroom: a wall equal to the deadline would
+    # race the parent's SIGTERM.
+    assert capped[ENV_REVIEW_WALL_MAX_S] == "4910"
+    assert WALL_CAP_HEADROOM_S == 90
+    # A deadline equal to the default cap is capped too; one that leaves
+    # the headroom above it is not.
+    assert child_env({SERVICE_DEADLINE_ENV: "10800"})[ENV_REVIEW_WALL_MAX_S] == "10710"
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "10890"})
+    # The smallest deadline still yields a positive cap.
+    assert child_env({SERVICE_DEADLINE_ENV: "60"})[ENV_REVIEW_WALL_MAX_S] == "1"
+    assert SERVICE_DEADLINE_ENV not in capped
+    # A deadline at or above the default cap leaves the default in force.
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "14400"})
+    assert ENV_REVIEW_WALL_MAX_S not in child_env({SERVICE_DEADLINE_ENV: "abc"})
+    # The operator's own cap is passed as set.
+    own = child_env({SERVICE_DEADLINE_ENV: "5000", ENV_REVIEW_WALL_MAX_S: "4000"})
+    assert own[ENV_REVIEW_WALL_MAX_S] == "4000"
+
+
 def test_an_agentic_deadline_below_the_child_wall_refuses_at_boot():
     from atlas_reviewer.lens_loop import DEFAULT_REVIEW_WALL_S
 
@@ -872,6 +956,47 @@ def test_the_report_carries_the_drafts_trace_id():
     assert with_trace.trace_id == "c" * 32
     without = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
     assert without.trace_id == ""
+
+
+def test_the_report_carries_the_drafts_lens_summaries():
+    """The status line's per-lens records reach the report (D1105), so the
+    service can log what each lens did after the run directory is gone."""
+    outcome = AttemptOutcome(
+        Attestation.NOT_DELIVERED,
+        causes=frozenset({Cause.MODEL_ERROR}),
+        turns=3,
+        nudges=("turn-cap",),
+        page_masks="1 read page(s) masked",
+    )
+    report = summarize_draft(_failed_lens_draft(outcome), expect=MODE_AGENTIC)
+    (record,) = report.lens_summaries
+    assert record["lens"] == "tracing-correctness-and-invariants"
+    assert record["state"] == "failed"
+    assert record["attempts"] == 2
+    assert record["turns"] == 3
+    assert record["causes"] == "model_error"
+    assert record["nudges"] == "turn-cap"
+    assert record["page_masks"] == "1 read page(s) masked"
+
+
+def test_lens_summaries_keep_only_known_keys_of_the_promised_type():
+    """A status line the coordinator did not write cannot widen the log
+    line: unknown keys, wrong types and nameless records are dropped, and
+    a text value is cut to a fixed length."""
+    status = {
+        "lens_summary": [
+            {"lens": "a", "turns": 4, "extra": "x", "attempts": "many", "index": True},
+            {"turns": 9},
+            "not a record",
+            {"lens": "b", "page_masks": "m" * 900},
+        ]
+    }
+    first, second = service_run._lens_summaries(status)
+    assert first == {"lens": "a", "turns": 4}
+    assert second["lens"] == "b"
+    assert len(str(second["page_masks"])) == 400
+    assert service_run._lens_summaries({"lens_summary": {"lens": "a"}}) == ()
+    assert service_run._lens_summaries({}) == ()
 
 
 def test_a_trace_id_that_is_not_32_hex_carries_no_line():
@@ -1549,17 +1674,26 @@ def test_exits_0_4_and_5_are_postable_and_3_is_not(tmp_path):
 
 
 def test_the_child_is_stopped_at_the_deadline(tmp_path):
+    """The child never exits and nothing cancels it, so only the
+    deadline ends the wait. The sleeper counts the polls and fails the
+    test after 50: with the deadline check removed, the loop would
+    otherwise spin forever instead of failing."""
     clock = {"t": 0.0}
+    polls: list[float] = []
 
     def now():
         clock["t"] += 1000.0
         return clock["t"]
 
+    def sleeper(seconds):
+        polls.append(seconds)
+        assert len(polls) < 50, "the deadline never stopped the child"
+
     result = make_runner(
         RunConfig("offline", False, tmp_path),
         {},
         popen=lambda *args, **kwargs: _Proc(None),
-        sleeper=lambda _seconds: None,
+        sleeper=sleeper,
         deadline_s=1.0,
         clock=now,
     )(PrEvent(REPO, 7, SHA), threading.Event())
@@ -2266,3 +2400,107 @@ def test_a_line_that_is_not_a_finding_line_parses_to_none():
 
     assert parsed_finding("just a draft line") is None
     assert parsed_finding("- **L1-F1** [minor] no spans here (lens): text") is None
+
+
+def test_the_child_env_carries_the_installations_review_limits():
+    """D1169: the parent hands the stored defaults to the child, and a
+    value in the parent's own environment is not the installation's."""
+    parent = {
+        "PATH": "/usr/bin",
+        "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "999",
+        "ATLAS_INSTALLATION_REVIEW_WALL_S": "999",
+    }
+    bare = child_env(parent)
+    assert "ATLAS_INSTALLATION_REVIEW_CEILING_USD" not in bare
+    assert "ATLAS_INSTALLATION_REVIEW_WALL_S" not in bare
+    env = child_env(parent, installation=InstallationLimits(Decimal("15.00"), 5400.0))
+    assert env["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
+    assert installation_limits(env) == InstallationLimits(Decimal("15.00"), 5400.0)
+    only_wall = child_env(parent, installation=InstallationLimits(None, 600.0))
+    assert "ATLAS_INSTALLATION_REVIEW_CEILING_USD" not in only_wall
+    assert installation_limits(only_wall) == InstallationLimits(None, 600.0)
+    tenant = child_env(
+        parent,
+        tenant=_tenant_credentials(),
+        installation=InstallationLimits(Decimal("15.00"), None),
+    )
+    assert tenant["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
+
+
+def test_unreadable_review_limits_fail_the_run_named_and_never_start_a_child(
+    tmp_path,
+):
+    from atlas_reviewer.installation_store import InstallationStoreError
+
+    def popen(*_args, **_kwargs):  # pragma: no cover - must never run
+        raise AssertionError("the child must not start on a broken store")
+
+    runner = make_runner(
+        RunConfig("openrouter", True, tmp_path),
+        {},
+        popen=popen,
+        read_token=lambda _env, _event: ("", ""),
+        limits_source=lambda: (_ for _ in ()).throw(
+            InstallationStoreError("the installation record is corrupt")
+        ),
+    )
+    result = runner(PrEvent(REPO, 7, SHA), threading.Event())
+    assert result.ok is False
+    assert "review limits could not be read" in result.error
+    assert "corrupt" in result.error
+
+
+def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
+    seen: dict[str, str] = {}
+
+    class _Done:
+        pid = 1
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    def popen(_argv, **kwargs):
+        seen.update(kwargs["env"])
+        return _Done()
+
+    runner = make_runner(
+        RunConfig("openrouter", True, tmp_path),
+        {},
+        popen=popen,
+        read_token=lambda _env, _event: ("", ""),
+        limits_source=lambda: InstallationLimits(Decimal("15.00"), 5400.0),
+    )
+    runner(PrEvent(REPO, 7, SHA), threading.Event())
+    assert seen["ATLAS_INSTALLATION_REVIEW_CEILING_USD"] == "15.00"
+    assert float(seen["ATLAS_INSTALLATION_REVIEW_WALL_S"]) == 5400.0
+
+
+def test_the_child_env_carries_the_tier_models():
+    """D1172: the child picks the tier, so it needs the operator's models."""
+    env = child_env(
+        {
+            "PATH": "/usr/bin",
+            "ATLAS_MODEL_FAST": "vendor/small-1",
+            "ATLAS_MODEL_STRONG": "vendor/large-1",
+            "ATLAS_MODEL_FAST_WALL_FACTOR": "1",
+            "ATLAS_MODEL_STRONG_WALL_FACTOR": "2",
+        }
+    )
+    assert env["ATLAS_MODEL_FAST"] == "vendor/small-1"
+    assert env["ATLAS_MODEL_STRONG"] == "vendor/large-1"
+    # D1177: and the operator's wall factors for them.
+    assert env["ATLAS_MODEL_FAST_WALL_FACTOR"] == "1"
+    assert env["ATLAS_MODEL_STRONG_WALL_FACTOR"] == "2"
+
+
+def test_the_child_env_carries_the_installations_tier_floor():
+    """D1173: set by the parent from the store, never passed through."""
+    parent = {"PATH": "/usr/bin", "ATLAS_INSTALLATION_MODEL_TIER_FLOOR": "fast"}
+    assert "ATLAS_INSTALLATION_MODEL_TIER_FLOOR" not in child_env(parent)
+    env = child_env(parent, installation=InstallationLimits(tier_floor="strong"))
+    assert env["ATLAS_INSTALLATION_MODEL_TIER_FLOOR"] == "strong"
+    assert installation_limits(env).tier_floor == "strong"

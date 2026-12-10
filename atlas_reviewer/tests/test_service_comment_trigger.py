@@ -11,6 +11,7 @@ from pathlib import Path
 
 from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
+from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.service import (
     HEAD_READ_REASON,
     CommentHead,
@@ -20,10 +21,11 @@ from atlas_reviewer.service import (
     handle_delivery,
 )
 from atlas_reviewer.service_admit import REVIEW_COMMAND, admit_comment
-from atlas_reviewer.service_queue import Board, JobState
+from atlas_reviewer.service_queue import Board, JobState, QueueError
 from atlas_reviewer.telemetry import Telemetry
 
 SECRET = "webhook-secret-value"
+SHA_A = "a" * 40
 SHA_B = "b" * 40
 REPO = "brandondees/code-quality-atlas"
 OTHER = "other/repo"
@@ -46,6 +48,7 @@ def _comment_body(
     include_user=True,
     owner_login=OWNER,
     created_at="2026-12-02T20:00:00Z",
+    comment_id=None,
 ):
     comment = {
         "body": body,
@@ -53,6 +56,8 @@ def _comment_body(
         "author_association": association,
         "user": {"login": login} if include_user else None,
     }
+    if comment_id is not None:
+        comment["id"] = comment_id
     issue = {
         "number": number,
         "state": state,
@@ -448,6 +453,143 @@ def test_a_second_comment_on_the_same_head_is_a_duplicate(tmp_path):
     assert first.body == b"queued\n"
     second = _deliver(config, board, _comment_body(), head_reader=reader)
     assert second.body == b"duplicate\n"
+
+
+def _reviewed(board: Board, state: JobState = JobState.DONE) -> None:
+    job = board.claim()
+    assert job is not None
+    board.settle(job, state)
+
+
+def _jobs(board: Board) -> list[tuple[str, JobState, int]]:
+    return [(job.event.head_sha, job.state, job.event.rerun) for job in board._jobs]
+
+
+def test_a_comment_on_a_reviewed_head_queues_it_again(tmp_path):
+    """#1112: the comment is an explicit request, so the head whose
+    review already finished is reviewed again, as a whole review named
+    by the comment that asked."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    first = _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    assert first.body == b"queued\n"
+    _reviewed(board)
+    second = _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    assert second.body == b"queued\n"
+    assert _jobs(board) == [(SHA_B, JobState.QUEUED, 11)]
+    job = board.claim()
+    assert job is not None
+    assert job.event.delta_from == ""
+
+
+def test_a_reviewed_head_remembered_only_as_seen_is_queued_again(tmp_path):
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json", max_remembered=1)
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    other = _deliver(
+        config,
+        board,
+        _comment_body(number=8, comment_id=12),
+        head_reader=_reader(head_sha=SHA_A),
+    )
+    assert other.body == b"queued\n"
+    _reviewed(board)
+    assert [sha for sha, _state, _rerun in _jobs(board)] == [SHA_A]
+    again = _deliver(config, board, _comment_body(comment_id=13), head_reader=reader)
+    assert again.body == b"queued\n"
+    assert (SHA_B, JobState.QUEUED, 13) in _jobs(board)
+
+
+def test_a_redelivered_comment_does_not_review_the_head_again(tmp_path):
+    """The comment that queued the review, and the comment that queued
+    the re-review, are each acted on once."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    replay = _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    assert replay.body == b"duplicate\n"
+    _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    _reviewed(board)
+    replay = _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    assert replay.body == b"duplicate\n"
+    assert _jobs(board) == [(SHA_B, JobState.DONE, 11)]
+
+
+def test_a_comment_with_no_id_does_not_review_a_reviewed_head_again(tmp_path):
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(), head_reader=reader)
+    _reviewed(board)
+    second = _deliver(config, board, _comment_body(), head_reader=reader)
+    assert second.body == b"duplicate\n"
+
+
+def test_a_comment_while_the_re_review_runs_is_a_duplicate(tmp_path):
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    assert board.claim() is not None
+    third = _deliver(config, board, _comment_body(comment_id=12), head_reader=reader)
+    assert third.body == b"duplicate\n"
+    assert _jobs(board) == [(SHA_B, JobState.RUNNING, 11)]
+
+
+def test_the_re_review_survives_a_restart(tmp_path):
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    reloaded = Board(tmp_path / "queue.json")
+    assert _jobs(reloaded) == [(SHA_B, JobState.QUEUED, 11)]
+    replay = _deliver(
+        config, reloaded, _comment_body(comment_id=11), head_reader=reader
+    )
+    assert replay.body == b"duplicate\n"
+
+
+def test_a_failed_save_leaves_the_reviewed_head_as_it_was(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("atlas_reviewer.service_queue._store", refuse)
+    try:
+        board.enqueue(PrEvent(REPO, 7, SHA_B), request_id=11)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("the failed save did not surface")
+    monkeypatch.undo()
+    assert _jobs(board) == [(SHA_B, JobState.DONE, 0)]
+    again = _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    assert again.body == b"queued\n"
+
+
+def test_a_queue_file_with_an_unreadable_rerun_does_not_load(tmp_path):
+    path = tmp_path / "queue.json"
+    path.write_text(json.dumps({"jobs": [], "reruns": [{"repo": REPO, "pr": 7}]}))
+    try:
+        Board(path)
+    except QueueError as exc:
+        assert "rerun" in str(exc)
+    else:
+        raise AssertionError("the queue loaded an unreadable rerun")
 
 
 def test_admit_comment_names_the_request_time():

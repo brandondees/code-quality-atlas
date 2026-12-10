@@ -252,6 +252,36 @@ line, or carry none and take the deployment's default; the value in
 code-quality-atlas's own copy of this file is that repo's own setting, not
 a recommended default for copies.
 
+The review's wall time has the same kind of line: `review_wall_seconds:`
+followed by a whole number of seconds sets how long one review may run,
+in place of the wall the service derives from the lens count and the
+diff's size. It is read from the same merge base. The service holds the
+value between one lens's wall and an upper bound, and the review's draft
+says so when it moved the value. The upper bound is the higher of the
+operator's longest wall (`ATLAS_REVIEW_WALL_MAX_S`) and the wall the
+review would have had without the line.
+
+The model a review runs on is chosen by tier, and a repo names a tier,
+never a model. The operator sets up to three: fast, standard and strong.
+A line starting `review_model_tier:` followed by one of those three
+names sets the tier this repo's reviews run on. A line starting
+`review_strong_paths:` followed by comma-separated path patterns names
+the sensitive paths: a change that touches a matching path runs on the
+strong tier whatever the first line says. A line starting
+`review_fast_paths:` followed by comma-separated path patterns names
+the low-risk paths: a change whose every changed file matches one runs
+on the fast tier whatever the first line says, unless it also touches a
+sensitive path. A renamed or copied file is judged by both its old and
+its new path. All three are read from the same merge base, so a pull
+request cannot change these lines for its own review. An installation's
+tier floor, set on the settings page, still holds over a low-risk change.
+When the operator has set no model for the tier asked for, the review
+runs on the standard model and its draft says so.
+
+```text
+# review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
+```
+
 ```text
 # review_ceiling_usd: 25   # example — uncomment and set your repo's own value, or delete to take the deployment's default
 ```

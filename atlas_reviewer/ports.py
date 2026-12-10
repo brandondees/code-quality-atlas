@@ -8,16 +8,37 @@ Each port has one fake/offline implementation (used by tests and
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from typing import Any, Protocol
 
 from atlas_reviewer.prompt import LoadedLens, Prompt, UntrustedBlock
 from atlas_reviewer.redact import RedactedText, redact
 
 Json = Mapping[str, Any]
+
+
+def context_target(
+    fn: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Callable[[], Any]:
+    """A thread target that runs ``fn`` under the context this thread held
+    when the target was built.
+
+    A thread inherits no span context, so an event recorded on one -- the
+    runner's watchdog timer, a probe's concurrent runners -- would land in
+    an orphan one-span trace instead of under the span that was open when
+    the thread was created. The same capture
+    ``tracing.submit_with_review_context`` does for pool workers; this
+    lives in ``ports`` because the runner builds threads and must not
+    import the trace module (``tracing`` imports ``bridge``, which imports
+    ``runner``).
+    """
+    ctx = copy_context()
+    return partial(ctx.run, partial(fn, *args, **kwargs))
 
 
 class BoundaryError(RuntimeError):
@@ -232,12 +253,24 @@ class RefusedError(BoundaryError):
 class RateLimitedError(RefusedError):
     """The server answered HTTP 429: it refused for rate, not for the
     request itself, so the same request may succeed later. `retry_after`
-    is the seconds the response's Retry-After header asked for, when it
-    sent one the client could read."""
+    is the seconds the response asked for -- the Retry-After header, or
+    the body's own `retry_after_seconds` when the header is absent or
+    unreadable and the body names one -- and `error_code` is the body's
+    own `error` code when it carried one (the Sprites 429 bodies name
+    `concurrent_sprite_limit_exceeded` and
+    `sprite_creation_rate_limited`), so a caller can tell a full org
+    from a throttled creation rate instead of guessing from the
+    status alone."""
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after: float | None = None,
+        error_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.error_code = error_code
 
 
 class ResponseTooLargeError(BoundaryError):
@@ -335,7 +368,7 @@ class GitHubReader(Protocol):
         self, repo: str, artifact_id: int, max_bytes: int
     ) -> bytes: ...
 
-    def get_tarball(self, repo: str, sha: str) -> bytes: ...
+    def get_tarball(self, repo: str, sha: str, max_bytes: int) -> bytes: ...
 
     def get_issue(self, repo: str, number: int) -> Json: ...
 
@@ -352,6 +385,28 @@ class GitHubReader(Protocol):
     def get_file(self, repo: str, ref: str, path: str, max_bytes: int) -> bytes: ...
 
 
+# The adapter families behind the one `SpritesApi` port. The default is
+# the Sprites 1 organization the service has always run on; `sprites2`
+# selects the beta organization's adapter, so switching back is
+# configuration, not a code deploy.
+BACKEND_SPRITES1 = "sprites1"
+BACKEND_SPRITES2 = "sprites2"
+
+# How a backend keeps a runner awake across the controller's quiet
+# stretches (a model turn runs on the controller, and a Sprite pauses
+# after about 30 seconds without activity): `tasks` holds it with the
+# in-Sprite Tasks API (the Sprites 1 image's `/.sprite/api.sock`),
+# `lease` takes the control-plane `keep_awake` lease before the first
+# long-running command and never asks the guest Tasks API -- the beta
+# image carries the socket file but its Tasks POST fails (the 2026-12-09
+# live review). An api that names no wakefulness reads as `tasks`, so the
+# fakes and every existing consumer keep the behavior they were built
+# with.
+WAKEFULNESS_TASKS = "tasks"
+WAKEFULNESS_LEASE = "lease"
+WAKEFULNESSES = frozenset({WAKEFULNESS_TASKS, WAKEFULNESS_LEASE})
+
+
 class SpritesApi(Protocol):
     """The outside (control-plane) Sprites API. Only the controller holds
     it; nothing running inside a Sprite ever sees its credential."""
@@ -363,6 +418,26 @@ class SpritesApi(Protocol):
     def get_network_policy(self, name: str) -> Json: ...
 
     def set_memory_limit(self, name: str, limit_mb: int) -> None: ...
+
+    def checkpoint(self, name: str, checkpoint_id: str, timeout_s: float) -> str:
+        """The Sprites 2 beta's checkpoint of a prepared runner's disk
+        (the fork flow's source). A backend without the operation raises:
+        the fork-based flow is a backend's own capability, and a
+        deployment selects it by configuration."""
+        ...
+
+    def fork(
+        self, name: str, checkpoint_id: str, new_name: str, timeout_s: float
+    ) -> str:
+        """Fork `new_name` from `name`'s checkpoint; returns the new
+        Sprite's name. A backend without the operation raises."""
+        ...
+
+    def keep_awake(self, name: str, duration_ms: int) -> None:
+        """The lease that holds a runner awake across the model turns
+        between its execs, at most the documented hour. A backend without
+        the operation raises."""
+        ...
 
     def exec(
         self,
@@ -402,6 +477,12 @@ class RunnerLedger(Protocol):
     def clear(self, name: str) -> None: ...
 
     def pending(self) -> tuple[str, ...]: ...
+
+    def backends(self) -> dict[str, str | None]:
+        """Each pending name's sandbox-backend annotation, None for a
+        record written before annotations existed (the default backend's
+        era). The sweep reads it so a 404 from one organization never
+        clears another organization's record."""
 
 
 class ModelProvider(Protocol):

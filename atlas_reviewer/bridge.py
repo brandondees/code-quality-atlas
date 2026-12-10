@@ -39,7 +39,7 @@ import os
 import re
 import tarfile
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -92,7 +92,7 @@ from atlas_reviewer.grounding import (
     GroundingResult,
     grounding_plan,
 )
-from atlas_reviewer.guest_unpack import KILL_AFTER_S
+from atlas_reviewer.guest_unpack import KILL_AFTER_S, tar_timeout_s
 from atlas_reviewer.interpreter import TrustedPython
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.ports import (
@@ -176,7 +176,17 @@ MUTATE_EDIT_SLACK_S = 30.0
 MUTATE_STAGE_SLACK_S = 60.0
 # A re-stage (round 2) rebuilds the repository and trees from freshly
 # uploaded, digest-checked tarballs, and re-applies a recorded mutation.
-RESTAGE_BUDGET_S = UNPACK_BUDGET_S + MUTATE_EDIT_TIMEOUT_S + EXEC_SLACK_S
+# The unpack part of the budget scales with the configured unpacked cap
+# (`restage_budget_s`), so a raised cap's restage is not stopped by the
+# floor's clock; the edit and slack parts are the mutation step's own.
+
+
+def restage_budget_s(unpack: UnpackLimits) -> float:
+    return max(UNPACK_BUDGET_S, 6 * tar_timeout_s(unpack)) + (
+        MUTATE_EDIT_TIMEOUT_S + EXEC_SLACK_S
+    )
+
+
 _TIMED_OUT = 124
 _KILLED = 137
 _FILE_TOO_LARGE = 153
@@ -888,7 +898,9 @@ def _status(tool: str, code: int) -> Status:
 # The one refusal MUTATION_SCRIPT can produce for a machinery failure
 # rather than a mis-aim: the temporary write's OSError. The caller maps
 # aim refusals to REJECTED (the model re-aims) and this one to the
-# inconclusive path, where the executed work is charged.
+# inconclusive path, where the executed work is charged. The script's
+# own refusal text is this constant, substituted into the script below,
+# so the caller's comparison and the script cannot drift apart.
 _WRITE_REFUSAL = "the copy could not be written"
 
 MUTATION_SCRIPT = """\
@@ -1031,12 +1043,12 @@ try:
         handle.write(mutated)
     os.replace(temporary, path)
 except OSError:
-    refuse("the copy could not be written")
+    refuse(__WRITE_REFUSAL__)
 print(
     "ok " + base64.b64encode(before.encode()).decode()
     + " " + base64.b64encode(replacement.encode()).decode()
 )
-"""
+""".replace("__WRITE_REFUSAL__", repr(_WRITE_REFUSAL))
 
 
 def _pytest_argv(staged: Staged, selector: str) -> str:
@@ -1060,7 +1072,7 @@ def _selector(selector: str) -> str:
 # ------------------------------------------------- controller-side contents
 
 
-def _tree_files(tarball: bytes) -> dict[str, bytes]:
+def tree_files(tarball: bytes) -> dict[str, bytes]:
     """The controller's own copy of one staged tree, extracted in memory
     from the tarball it already holds (`D80` round 2): the same
     `--strip-components=1` shape the runner's extraction uses, keeping
@@ -1583,9 +1595,12 @@ def mutate_script(staged: Staged, call: Call, limits: ToolLimits) -> str:
     the mutated run. Each staging step's exit is its own STAGE block: a
     copy that could not be built ends the exec after the last block it
     could make, and the controller reports it as a staging failure, never
-    a test result. A mutation that did not apply, or a tree that could
-    not be committed, ends after the baseline -- inconclusive, never a
-    survived mutant."""
+    a test result. A mis-aimed mutation is refused by the caller's aim
+    check before this exec is built; one the fixed script itself refuses
+    ends after the baseline, and the caller reports that call as
+    REJECTED. A mutation step that exited nonzero, a copy the script
+    could not write, or a tree that could not be committed, ends after
+    the baseline too -- inconclusive, never a survived mutant."""
     scratch = quote(staged.scratch)
     root = quote(staged.root)
     assert staged.pytest is not None  # the caller refuses the call before this
@@ -2304,6 +2319,12 @@ def _secrets(scan: SecretScan, places: Sequence[_Where]) -> tuple[BridgeSecret, 
 
 
 SWEEP_CAP = 24
+# The selector bound per sweep group (speed item 1, 2026-12-07): the
+# group's run executes the importing test files -- the pull request's own
+# changed test files among them first -- up to this many. Provisional
+# default pending the owner (D39's standing rule); the cut is named on
+# the group's verdicts, never silent.
+SWEEP_SELECTOR_CAP = 12
 # One scoped run's wall clock, matched to the execution tools' own
 # per-process budget (#843): a whole-suite baseline took about 74 seconds
 # on the box, and a slow suite timed out into INCONCLUSIVE under the old
@@ -2401,6 +2422,15 @@ class Bridge:
     _sweep_cache: dict[tuple[SweepSpec, ...], tuple[SweepVerdict, ...]] = field(
         default_factory=dict, repr=False
     )
+    # Numbers every sweep chunk exec this bridge launches (issue #1001):
+    # each exec's scratch root, index and capture files are suffixed
+    # with its number, so no two of this bridge's sweep execs share
+    # them. It lives on
+    # the bridge, not in one `sweep` call, so a chunk a first call left
+    # hung in the guest cannot meet a later call's first chunk either.
+    _sweep_execs: Iterator[int] = field(
+        default_factory=lambda: itertools.count(1), repr=False
+    )
     # The mutation a `mutate` call applied and committed, if one did: a
     # re-stage re-applies it deterministically, so the recorded mutant id
     # and the tree it names survive the rebuild.
@@ -2437,7 +2467,7 @@ class Bridge:
             self.commits = self.staged.commits
         for rev, data in self.trees.staged():
             if rev in self.staged.commits:
-                self._contents[rev] = _tree_files(data)
+                self._contents[rev] = tree_files(data)
 
     def _mutant_contents(self) -> dict[str, bytes]:
         """MUTANT's controller-side map: the head tree with the recorded
@@ -2479,10 +2509,14 @@ class Bridge:
         runs -- without spending the attempt's own call or mutant budget,
         because this is the controller's evidence gathering, not the
         model's. Memoized on the bridge: a retry attempt reads the cached
-        verdicts instead of re-running the mutants. Specs no test file
-        imports report inconclusive with that reason -- the sweep could
-        not aim a run at them, and a lens must not read their absence as
-        "swept clean". Groups whose baseline does not pass report
+        verdicts instead of re-running the mutants. A group's selector run
+        orders this bridge's own changed test paths -- the diff's test
+        files that import the mutated module -- first among the importing
+        test files, under the selector cap whose cut, and the changed
+        tests' share of it, is named on the group's verdicts. Specs no
+        test file imports report inconclusive with that reason -- the
+        sweep could not aim a run at them, and a lens must not read their
+        absence as "swept clean". Groups whose baseline does not pass report
         inconclusive (the named broken-environment shape), the wall
         budget bounds the whole pass, and the pass runs one exec per
         chunk -- the group's baseline, then one per mutant -- each
@@ -2515,7 +2549,8 @@ class Bridge:
                 for spec in specs
             )
         contents = self._contents.get(Rev.HEAD, {})
-        groups = sweep_groups(specs, contents)
+        changed_tests = frozenset(path for path in self.changed if _is_test_path(path))
+        groups = sweep_groups(specs, contents, changed_tests)
         grouped: set[SweepSpec] = {spec for group in groups for spec in group.specs}
         out: list[SweepVerdict] = [
             SweepVerdict(
@@ -2532,6 +2567,7 @@ class Bridge:
         budget_s = SWEEP_BUDGET_S if budget_s is None else budget_s
         started = clock.monotonic()
         limits = ToolLimits(16 * 1024, SWEEP_RUN_BOUND_S)
+        groups_by_spec = {spec: group for group in groups for spec in group.specs}
         for group in groups:
             remaining = budget_s - (clock.monotonic() - started)
             if remaining <= 0:
@@ -2608,7 +2644,12 @@ class Bridge:
                 out.append(
                     self._sweep_spec(group, spec, limits, budget_s, started, clock)
                 )
-        verdicts = tuple(out)
+        verdicts = tuple(
+            _with_cut_note(verdict, groups_by_spec[verdict.spec])
+            if verdict.spec in groups_by_spec
+            else verdict
+            for verdict in out
+        )
         self._sweep_cache[key] = verdicts
         return verdicts
 
@@ -2631,28 +2672,35 @@ class Bridge:
         None. The caller then reports the group inconclusive and runs no
         mutant against an unknown baseline. The caller has already fitted
         the first attempt's budget; the retry re-checks the wall before
-        it starts. Each attempt builds its copy under its own
-        attempt-suffixed scratch root and index (`slot`), because the
-        first attempt's detached command can still be running in the
-        guest when the retry starts -- the budget's expiry raises to the
-        controller, it does not stop the command -- and two attempts
-        staging one shared copy can race a half-written tree into a
-        false verdict. The residue is named in D114: the hung attempt
-        keeps consuming the guest until its own `timeout -k` bounds end
-        it; no guest-side kill is added here."""
+        it starts. Each exec builds its copy under its own scratch root
+        and index, suffixed with the bridge's sweep exec number (`slot`,
+        issue #1001), because an exec's detached command can still be
+        running in the guest when the next exec starts -- the budget's
+        expiry raises to the controller, it does not stop the command --
+        and two execs staging one shared copy can race a half-written
+        tree into a false verdict. That next exec can be this chunk's
+        retry or a later chunk's first attempt, which is why the suffix
+        is per exec and not per attempt. The chunk script's capture
+        files carry the same suffix, so the two execs write no file in
+        common in the bridge root; both still read the one staged
+        repository there. The residue is named in D114:
+        the hung exec keeps consuming the guest until its own
+        `timeout -k` bounds end it; no guest-side kill is added here."""
         failures: list[str] = []
         for attempt in (1, 2):
             if attempt > 1:
                 remaining = budget_s - (clock.monotonic() - started)
                 if remaining < SWEEP_BASELINE_CHUNK_BUDGET_S:
                     note = "the sweep's remaining wall could not fit this baseline chunk's retry"
-                    if failures:
+                    if failures and failures[-1]:
                         note = f"{note}: {failures[-1]}"
                     return None, note
             try:
                 _code, text = self.session.exec(
                     "mutant sweep baseline",
-                    sweep_baseline_script(self.staged, group, limits, f"-a{attempt}"),
+                    sweep_baseline_script(
+                        self.staged, group, limits, f"-e{next(self._sweep_execs)}"
+                    ),
                     stage="bridge",
                     budget_s=SWEEP_BASELINE_CHUNK_BUDGET_S,
                 )
@@ -2666,14 +2714,17 @@ class Bridge:
             # The exec answered and named no tag: not a failure to retry
             # on blindly -- but the retry is cheap and the answer may have
             # been a one-off framing loss, so the second attempt runs.
-            if not failures:
-                failures.append("")
+            # Each attempt leaves one entry -- its error, or "" for an
+            # answer with no tag -- so "failed twice" is said only of two
+            # execs that raised.
+            failures.append("")
         note = "the sweep's baseline chunk gave no verdict, so no mutant could be read against it"
-        if any(failures):
-            if all(failures):
-                note = f"the sweep's baseline chunk's exec failed twice: {failures[-1]}"
+        raised = [failure for failure in failures if failure]
+        if raised:
+            if len(raised) == len(failures):
+                note = f"the sweep's baseline chunk's exec failed twice: {raised[-1]}"
             else:
-                note = f"{note} (an attempt also failed: {failures[-1]})"
+                note = f"{note} (an attempt also failed: {raised[-1]})"
         return None, note
 
     def _sweep_spec(
@@ -2696,15 +2747,19 @@ class Bridge:
         (the convention the grounding pass's own failure note uses), a
         reply that named no tag says so, and a retry the wall could not
         fit says that. The caller has already fitted the first attempt's
-        budget; the retry re-checks the wall before it starts. Each
-        attempt builds its copy under its own attempt-suffixed scratch
-        root and index (`slot`), because the first attempt's detached
-        command can still be running in the guest when the retry starts
-        -- the budget's expiry raises to the controller, it does not stop
-        the command -- and two attempts staging one shared copy can race
-        a half-written tree into a false verdict. The residue is named in
-        D114: the hung attempt keeps consuming the guest until its own
-        `timeout -k` bounds end it; no guest-side kill is added here."""
+        budget; the retry re-checks the wall before it starts. Each exec
+        builds its copy under its own scratch root and index, suffixed
+        with the bridge's sweep exec number (`slot`, issue #1001), for
+        the reason the baseline chunk's docstring gives: an exec's
+        detached command can still be running in the guest when the next
+        exec starts -- this mutant's retry, or a later chunk's first
+        attempt -- and two execs staging one shared copy can race a
+        half-written tree into a false verdict. The chunk script's
+        capture files carry the same suffix, so a mutant's chunk reads
+        its edit's result from a file no other exec writes.
+        The residue is named in D114: the hung exec keeps consuming the
+        guest until its own `timeout -k` bounds end it; no guest-side
+        kill is added here."""
         failures: list[str] = []
         for attempt in (1, 2):
             if attempt > 1:
@@ -2713,13 +2768,19 @@ class Bridge:
                     note = (
                         "the sweep's remaining wall could not fit this mutant's retry"
                     )
-                    if failures:
+                    if failures and failures[-1]:
                         note = f"{note}: {failures[-1]}"
                     return SweepVerdict(spec, "inconclusive", note=note)
             try:
                 _code, text = self.session.exec(
                     "mutant sweep",
-                    sweep_spec_script(self.staged, group, spec, limits, f"-a{attempt}"),
+                    sweep_spec_script(
+                        self.staged,
+                        group,
+                        spec,
+                        limits,
+                        f"-e{next(self._sweep_execs)}",
+                    ),
                     stage="bridge",
                     budget_s=SWEEP_SPEC_CHUNK_BUDGET_S,
                 )
@@ -2732,22 +2793,24 @@ class Bridge:
                 return verdict
             # The exec answered and named no tag: the retry is cheap and
             # the answer may have been a one-off framing loss, so the
-            # second attempt runs.
-            if not failures:
-                failures.append("")
-        if any(failures):
-            if all(failures):
+            # second attempt runs. Each attempt leaves one entry -- its
+            # error, or "" for an answer with no tag -- so "failed twice"
+            # is said only of two execs that raised.
+            failures.append("")
+        raised = [failure for failure in failures if failure]
+        if raised:
+            if len(raised) == len(failures):
                 return SweepVerdict(
                     spec,
                     "inconclusive",
-                    note=f"the sweep exec failed twice for this mutant: {failures[-1]}",
+                    note=f"the sweep exec failed twice for this mutant: {raised[-1]}",
                 )
             return SweepVerdict(
                 spec,
                 "inconclusive",
                 note=(
                     "the sweep exec gave no verdict for this mutant "
-                    f"(an attempt also failed: {failures[-1]})"
+                    f"(an attempt also failed: {raised[-1]})"
                 ),
             )
         return SweepVerdict(
@@ -3293,7 +3356,7 @@ class Bridge:
                 self.staged, self._mutation, self.unpack, digests, source=KEEPER_DIR
             ),
             stage="bridge staging",
-            budget_s=RESTAGE_BUDGET_S,
+            budget_s=restage_budget_s(self.unpack),
         )
         if restage_stale(text):
             for rev, data in self.trees.staged():
@@ -3308,7 +3371,7 @@ class Bridge:
                 "bridge restage",
                 restage_script(self.staged, self._mutation, self.unpack, digests),
                 stage="bridge staging",
-                budget_s=RESTAGE_BUDGET_S,
+                budget_s=restage_budget_s(self.unpack),
             )
         commits = parse_staged(code, text, tuple(self.staged.commits), self.unpack)
         if commits != dict(self.staged.commits):
@@ -3363,7 +3426,7 @@ class Bridge:
                 digest=hashlib.sha256(bundle).hexdigest(),
             ),
             stage="bridge staging",
-            budget_s=RESTAGE_BUDGET_S,
+            budget_s=restage_budget_s(self.unpack),
         )
         if history_fetch_stale(htext):
             upload_history_bundle(self.session, bundle, self.staged.root)
@@ -3376,7 +3439,7 @@ class Bridge:
                     self.staged.history_head,
                 ),
                 stage="bridge staging",
-                budget_s=RESTAGE_BUDGET_S,
+                budget_s=restage_budget_s(self.unpack),
             )
         parse_history(hcode, htext, self.staged.history_head)
 
@@ -3890,6 +3953,8 @@ def run_bridge(
     history_bundle: bytes | None = None,
     history_base: str = "",
     unique_names: bool = False,
+    fork_from: tuple[str, str] | None = None,
+    prepared_staged: Staged | None = None,
 ) -> RunnerReport:
     """Stage `trees` on a fresh disposable runner and hand `body` the
     bridge; the runner is always destroyed. Trees over the upload cap or
@@ -3932,27 +3997,43 @@ def run_bridge(
         )
         if toolchain is not None:
             probe_candidates = (*probe_candidates, toolchain_python(toolchain_root))
-        staged = stage(
-            session,
-            trees,
-            root,
-            unpack,
-            probe_candidates,
-            pytest_preferred=(
-                toolchain_python(toolchain_root) if toolchain is not None else None
-            ),
-            history_bundle=history_bundle,
-            history_base=history_base,
-        )
-        telemetry.record(
-            "bridge staging", "staged",
-            {
-                "revisions": len(staged.commits),
-                "git": staged.git,
-                "git_version": staged.git_version,
-                "pytest": staged.pytest.path if staged.pytest else "none",
-            },
-        )  # fmt: skip
+        if prepared_staged is not None:
+            # The fork inherited the prepared base's staged checkout: the
+            # trees upload, the unpack and the probes are the base's own
+            # work. The fork's disk already carries that tree, so the run
+            # takes its own writable copy of it at this runner's own bridge
+            # root -- a guest-local `cp -a`, no upload and no unpack -- and
+            # every lens's tools then work at their own root, exactly the
+            # layout a per-lens staged runner would have given them,
+            # whatever the backend's disks are or are not shared.
+            staged = _adopt_prepared(session, prepared_staged, root)
+            telemetry.record(
+                "bridge staging", "inherited from the prepared base",
+                {"root": root, "from": prepared_staged.root},
+            )  # fmt: skip
+        else:
+            staged = stage(
+                session,
+                trees,
+                root,
+                unpack,
+                probe_candidates,
+                pytest_preferred=(
+                    toolchain_python(toolchain_root)
+                    if toolchain is not None else None
+                ),
+                history_bundle=history_bundle,
+                history_base=history_base,
+            )  # fmt: skip
+            telemetry.record(
+                "bridge staging", "staged",
+                {
+                    "revisions": len(staged.commits),
+                    "git": staged.git,
+                    "git_version": staged.git_version,
+                    "pytest": staged.pytest.path if staged.pytest else "none",
+                },
+            )  # fmt: skip
         return body(
             Bridge(
                 session,
@@ -3982,8 +4063,53 @@ def run_bridge(
         create_retries=create_retries, create_gate=create_gate, setup=setup,
         python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
-        unique_names=unique_names,
+        unique_names=unique_names, fork_from=fork_from,
     )  # fmt: skip
+
+
+# The staged copy a fork adopts is taken with one guest-local copy, whose
+# verdict tag the controller requires; the copy is bounded like every exec.
+ADOPT_TAG = "atlas-adopt:"
+ADOPT_BUDGET_S = 120.0
+
+
+def adopt_script(source: str, target: str) -> str:
+    """The guest-local copy one forked runner takes of the prepared base's
+    staged checkout, at this runner's own bridge root: `cp -a` of the tree
+    the fork's disk already carries -- no upload, no unpack, no probe --
+    then the staged repository's HEAD commit read back from the copy, the
+    verdict the controller checks against the staging it recorded. The
+    copy is removed first, so a re-provisioned runner's adopt cannot race
+    a previous attempt's residue into the copy."""
+    src, dst = quote(source), quote(target)
+    return (
+        f"rm -rf {dst} && cp -a {src} {dst} && "
+        f"echo {ADOPT_TAG}$(git --git-dir={dst}/repo.git rev-parse HEAD)"
+    )
+
+
+def _adopt_prepared(session: Session, staged: Staged, root: str) -> Staged:
+    """The fork's own working copy of the inherited staged checkout, at
+    the run's own bridge root. The copy's read-back commit must be the
+    staged HEAD the base recorded -- a copy that does not carry it is not
+    the staged state the review proved, and fails this runner closed
+    (the lens's own bounded fallback owns the recovery)."""
+    if staged.root == root:
+        return staged
+    code, text = session.exec(
+        "adopt the prepared staging",
+        adopt_script(staged.root, root),
+        stage="bridge staging",
+        budget_s=ADOPT_BUDGET_S,
+    )
+    found = re.findall(rf"^{re.escape(ADOPT_TAG)}([0-9a-f]{{40}})$", text, re.MULTILINE)
+    if code != 0 or not found or found[-1] != staged.commits[Rev.HEAD]:
+        raise BoundaryError(
+            "the forked runner's copy of the prepared staging did not read "
+            "back the staged HEAD commit; the inherited state is not the "
+            "state the review staged"
+        )
+    return replace(staged, root=root)
 
 
 # ------------------------------------------------- the controller sweep
@@ -4019,12 +4145,23 @@ class SweepVerdict:
 @dataclass(frozen=True)
 class SweepGroup:
     """The mutants one sweep exec serves: the module they mutate and the
-    test files that import it -- the scoped selector each run executes,
-    in place of the whole suite."""
+    test files the run executes -- the scoped selector, in place of the
+    whole suite: the test files that import the module, with the pull
+    request's own changed test files among them running first, bounded to
+    the selector cap. `cut` is the importing test files the bound left
+    out, and `changed_cut` how many of those were the pull request's own
+    changed test files -- both named on the group's verdicts, so a
+    survivor is never read as swept against the whole set."""
 
     module: str
     selectors: tuple[str, ...]
     specs: tuple[SweepSpec, ...]
+    cut: int = 0
+    # How many of the cut test files were the pull request's own changed
+    # test files -- named beside the slice's bounds, because a survivor
+    # against a slice missing changed tests reads differently than one
+    # against a slice missing only other importers.
+    changed_cut: int = 0
 
 
 def added_lines(diff_text: str) -> frozenset[int]:
@@ -4323,22 +4460,35 @@ def _round_robin(
 
 
 def sweep_groups(
-    specs: Sequence[SweepSpec], contents: Mapping[str, bytes]
+    specs: Sequence[SweepSpec],
+    contents: Mapping[str, bytes],
+    changed_tests: frozenset[str] = frozenset(),
 ) -> tuple[SweepGroup, ...]:
-    """Groups the specs by the module they mutate, with the test files
-    that import it as each group's scoped selector, in the plan's own
-    rank order: a group's place is its best spec's place in the plan, so
-    the sweep's shared wall budget spends on the most relevant module's
-    runs before a lower-ranked one, and an alphabetical module prefix
-    cannot starve the top-ranked spec's group into inconclusive (the
-    #846 defect, moved from plan time back to run time, dies here for
-    every plan whose files do not share a risk tier). Within one tier
-    the plan's own round-robin interleaves the files, so the best ranks
-    ascend in path order and the execution order is the plan's own
-    file order; the wall budget names whatever did not run, never
-    silently. A module no test file imports forms no group: its mutants
-    would run nothing, and the report says so instead of running exit-5
-    suites."""
+    """Groups the specs by the module they mutate, with each group's
+    scoped selector: the test files that import the module, ordered so
+    the pull request's own changed test files among them run first
+    (speed item 1, 2026-12-07 -- the review's own evidence targets),
+    bounded to the selector cap in path order. The selector set stays
+    the importer set -- a changed test file that does not import the
+    module is not the sweep's evidence for its mutants, and the
+    preference only reorders the importers -- so the cap cannot grow a
+    group's run, only bound it. The bound keeps a widely imported
+    module's group -- an importer set that is most of a suite -- from
+    spending the sweep's whole wall on its first chunks' runs; the cut
+    is carried on the group, with the changed tests' share of it, and
+    named on its verdicts, never silent. In the
+    plan's own rank order: a group's place is its best spec's place in
+    the plan, so the sweep's shared wall budget spends on the most
+    relevant module's runs before a lower-ranked one, and an alphabetical
+    module prefix cannot starve the top-ranked spec's group into
+    inconclusive (the #846 defect, moved from plan time back to run time,
+    dies here for every plan whose files do not share a risk tier).
+    Within one tier the plan's own round-robin interleaves the files, so
+    the best ranks ascend in path order and the execution order is the
+    plan's own file order; the wall budget names whatever did not run,
+    never silently. A module no test file imports forms no group: its
+    mutants would run nothing, and the report says so instead of running
+    exit-5 suites."""
     by_module: dict[str, list[SweepSpec]] = {}
     for spec in specs:
         by_module.setdefault(spec.path, []).append(spec)
@@ -4352,11 +4502,58 @@ def sweep_groups(
             if _imports_module(contents[path].decode("utf-8", errors="replace"), dotted)
         ]
         if importers:
-            group = SweepGroup(module, tuple(importers), tuple(by_module[module]))
+            selectors = _sweep_selectors(importers, changed_tests)
+            changed_cut = sum(1 for path in importers if path in changed_tests) - sum(
+                1 for path in selectors if path in changed_tests
+            )
+            group = SweepGroup(
+                module,
+                selectors,
+                tuple(by_module[module]),
+                cut=len(importers) - len(selectors),
+                changed_cut=changed_cut,
+            )
             best = min(specs.index(spec) for spec in group.specs)
             built.append((best, group))
     built.sort(key=lambda pair: pair[0])
     return tuple(group for _best, group in built)
+
+
+def _sweep_selectors(
+    importers: Sequence[str], changed_tests: frozenset[str]
+) -> tuple[str, ...]:
+    """One group's scoped selector in run order, still the importer set:
+    the importing test files that are also the pull request's own changed
+    test files first, then the rest of the importers in path order,
+    bounded to the selector cap. A changed test file that does not import
+    the module is not this group's evidence and runs nowhere in the
+    sweep."""
+    ordered = sorted(importers, key=lambda path: (path not in changed_tests, path))
+    return tuple(ordered[:SWEEP_SELECTOR_CAP])
+
+
+def _with_cut_note(verdict: SweepVerdict, group: SweepGroup) -> SweepVerdict:
+    """A cut group's verdicts name the bounded slice the group's runs
+    used, so a survivor is never read as swept against the whole importer
+    set -- the clause is the group's, never a fact about this mutant's
+    own run -- and, when the cap reached the pull request's own changed
+    test files, says how many of them it cut."""
+    if group.cut <= 0:
+        return verdict
+    clause = (
+        "the group's runs used a bounded slice of the importing test "
+        f"files (the first {len(group.selectors)} of "
+        f"{len(group.selectors) + group.cut}"
+    )
+    if group.changed_cut:
+        clause += (
+            f"; {group.changed_cut} of the cut were the pull request's own "
+            "changed test files"
+        )
+    clause += ")"
+    return replace(
+        verdict, note=f"{verdict.note}; {clause}" if verdict.note else clause
+    )
 
 
 def _sweep_run_line(
@@ -4364,7 +4561,8 @@ def _sweep_run_line(
     group: SweepGroup,
     scratch_work: str,
     run_limit: ToolLimits,
-    name: str,
+    out: str,
+    err: str,
 ) -> str:
     """The guarded scoped run one sweep chunk executes: the group's
     importing test files, under the no-root guard, the copy's own file
@@ -4372,8 +4570,11 @@ def _sweep_run_line(
     shared by the baseline and a mutant's chunk, which build the same
     run around different copies. The callers refuse a staged runner
     without both interpreters before they build a chunk, and name the
-    copy's own work path (slotted for a retry), which is both the run's
-    working directory and the safe-directory value the copy declares."""
+    copy's own work path (slotted per exec by the bridge's sweep), which
+    is both the run's working directory and the safe-directory value the
+    copy declares, and the two capture files the run's output and error
+    streams are redirected to (`out`, `err`), already shell-quoted and
+    carrying the same slot."""
     assert staged.pytest is not None
     assert staged.shim_python is not None
     scratch = quote(scratch_work)
@@ -4386,7 +4587,7 @@ def _sweep_run_line(
         f"{guarded_env_exports(scratch_work)}"
         "export PYTHONDONTWRITEBYTECODE=1; "
         f"exec timeout -k {KILL_AFTER_S} {run_limit.timeout_s} {guarded} ) "
-        f"> {name}_out 2> {name}_err"
+        f"> {out} 2> {err}"
     )
 
 
@@ -4406,12 +4607,20 @@ def sweep_baseline_script(
     #958 loss shape). The copy is built from the repository's objects and
     thrown away after its run, so nothing the tests write reaches the
     next chunk or any later call. `slot` suffixes the copy's scratch root
-    and index (`stage_copy_steps`): a retried chunk whose first attempt
-    still runs in the guest builds its copy under its own paths, so the
-    two attempts cannot race one staging against another and read a
-    half-written copy as a verdict; each attempt's answer is its own
-    exec's, read from that attempt's own detached directory."""
+    and index (`stage_copy_steps`), and the closing step removes both:
+    a caller that gives every exec its own slot (the bridge's sweep
+    does, issue #1001) lets an exec that starts while an earlier one
+    still runs in the guest build its copy under its own paths, so the
+    two cannot race one staging against another and read a half-written
+    copy as a verdict; each exec's answer is its own, read from that
+    exec's own detached directory. The capture files the run is
+    redirected to carry the slot too (`base_out<slot>`, `base_err<slot>`,
+    in the bridge root), and the closing step removes them: two baseline
+    chunks built with different slots name no capture file in common.
+    With the default empty slot the names are `base_out` and `base_err`,
+    as before."""
     root = quote(staged.root)
+    out, err = quote(f"base_out{slot}"), quote(f"base_err{slot}")
     scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
     assert staged.pytest is not None
     assert staged.shim_python is not None
@@ -4424,14 +4633,17 @@ def sweep_baseline_script(
             ),
             "stage=$?",
             'if [ "$stage" = 0 ]; then',
-            _sweep_run_line(staged, group, scratch_work, run_limit, "base"),
+            _sweep_run_line(staged, group, scratch_work, run_limit, out, err),
             (
                 f'  echo "{_BASELINE_TAG}:{group.module.replace("/", "%")}:$?:'
-                "$(cat base_out base_err 2>/dev/null "
+                f"$(cat {out} {err} 2>/dev/null "
                 '| tail -c 200 | base64 -w0)"'
             ),
             "fi",
-            f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} base_out base_err",
+            (
+                f"rm -rf {quote(f'{staged.root}/{SCRATCH_DIR}{slot}')} "
+                f"{quote(f'{staged.root}/index-stage{slot}')} {out} {err}"
+            ),
         )
     )
 
@@ -4454,9 +4666,18 @@ def sweep_spec_script(
     before it names the mutant inconclusive. Every copy is built from the
     repository's objects and thrown away after its run, so nothing a
     mutant's tests write reaches the next chunk or any later call.
-    `slot` suffixes the copy's scratch root and index, for the same
-    attempt-isolation the baseline chunk's docstring names."""
+    `slot` suffixes the copy's scratch root and index, and the closing
+    step removes both, for the same isolation between execs the baseline
+    chunk's docstring names. The capture files carry the slot too
+    (`mut_out<slot>`, `mut_err<slot>`, in the bridge root): the edit
+    writes them, the script reads the first line of its own
+    `mut_out<slot>` to decide whether the edit applied, the run then
+    writes them again, and the closing step removes them. Two mutant
+    chunks built with different slots name no capture file in common, so
+    one cannot read the other's edit result. With the default empty slot
+    the names are `mut_out` and `mut_err`, as before."""
     root = quote(staged.root)
+    out, err = quote(f"mut_out{slot}"), quote(f"mut_err{slot}")
     scratch_work = f"{staged.root}/{SCRATCH_DIR}{slot}/{SCRATCH_WORK}"
     scratch = quote(scratch_work)
     assert staged.pytest is not None
@@ -4467,7 +4688,7 @@ def sweep_spec_script(
         f"{MUTATE_EDIT_TIMEOUT_S} "
         f"{staged.pytest.quoted} -I -c {quote(MUTATION_SCRIPT)} "
         f"{quote(spec.path)} {spec.line} "
-        f"{quote(spec.operator)}{operand} ) > mut_out 2> mut_err"
+        f"{quote(spec.operator)}{operand} ) > {out} 2> {err}"
     )
     return "\n".join(
         (
@@ -4479,20 +4700,23 @@ def sweep_spec_script(
             "stage=$?",
             'if [ "$stage" = 0 ]; then',
             f"  {edit}",
-            "  case $(head -n 1 mut_out) in",
+            f"  case $(head -n 1 {out}) in",
             '  "no "*)',
-            f'    echo "{SWEEP_TAG}:0:R:-:$(tail -c 200 mut_out | base64 -w0)";;',
+            f'    echo "{SWEEP_TAG}:0:R:-:$(tail -c 200 {out} | base64 -w0)";;',
             "  esac",
-            '  if [ $(head -n 1 mut_out | cut -d" " -f1) = "ok" ]; then',
-            _sweep_run_line(staged, group, scratch_work, run_limit, "mut"),
+            f'  if [ $(head -n 1 {out} | cut -d" " -f1) = "ok" ]; then',
+            _sweep_run_line(staged, group, scratch_work, run_limit, out, err),
             (
                 f'  echo "{SWEEP_TAG}:0:$?:'
-                "$(cat mut_out mut_err 2>/dev/null "
+                f"$(cat {out} {err} 2>/dev/null "
                 '| tail -c 200 | base64 -w0)"'
             ),
             "  fi",
             "fi",
-            f"rm -rf {quote(f'{root}/{SCRATCH_DIR}{slot}')} mut_out mut_err",
+            (
+                f"rm -rf {quote(f'{staged.root}/{SCRATCH_DIR}{slot}')} "
+                f"{quote(f'{staged.root}/index-stage{slot}')} {out} {err}"
+            ),
         )
     )
 

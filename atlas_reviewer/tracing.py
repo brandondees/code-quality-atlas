@@ -22,13 +22,18 @@ Attribute names are the OpenInference semantic conventions
 ``llm.model_name``, ``llm.token_count.*``, ``llm.token_count.prompt_details.cache_read``,
 ``llm.token_count.prompt_details.cache_write``, ``llm.provider``,
 ``llm.cost.total``, ``llm.finish_reason``, ``input.value``, ``output.value``,
-``tool.name``, ``tool.parameters``. ``atlas.*`` attributes are this
+``input.mime_type``, ``output.mime_type``, ``tool.name``, ``tool.parameters``. ``atlas.*`` attributes are this
 service's own, including ``atlas.provider_endpoint``, ``atlas.cost_usd``,
 ``atlas.reservation_usd``, ``atlas.zdr_required``, and
 ``atlas.cache_control``. The lens span carries the lens's totals over its
 calls' reported cache counts -- ``atlas.cache_read_tokens`` and
 ``atlas.cache_write_tokens`` -- so a query reads one lens's prompt-cache
-behavior from its own span (speed item 4).
+behavior from its own span (speed item 4). ``TelemetrySpanSink`` mirrors
+the runner's telemetry events into spans of their own -- ``atlas.phase``
+names the lifecycle phase a step belongs to, ``atlas.lens`` the lens
+whose runner recorded it, and ``atlas.<field>`` carries the event's own
+fields -- so a Phoenix trace shows where the time before a lens's first
+model call goes.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import atexit
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -48,6 +54,7 @@ from functools import partial
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -55,10 +62,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import Status, StatusCode, Tracer
 
+from atlas_reviewer.attestation import Cause
 from atlas_reviewer.bridge import Bridge, BridgeResult
 from atlas_reviewer.bridge import Status as ToolStatus
 from atlas_reviewer.call_facts import (
     note_call,
+    take_cache_wait,
     take_call,
     take_call_retries,
     take_nudge,
@@ -75,6 +84,7 @@ from atlas_reviewer.lens_loop import (
 )
 from atlas_reviewer.ports import controller_detail
 from atlas_reviewer.redact import redact
+from atlas_reviewer.telemetry import ERROR, Event, FieldValue
 
 ENDPOINT = "ATLAS_OTEL_ENDPOINT"
 HEADERS = "ATLAS_OTEL_HEADERS"
@@ -95,11 +105,11 @@ _AMBIENT_HEADERS = (
 )
 _LIMITS = frozenset(
     {
-        "the per-lens turn cap was reached",
-        "the review's model-call cap was reached",
-        "the review's dollar reservation was reached",
-        "the per-lens wall clock ran out",
-        "the review wall clock ran out",
+        Cause.TURN_CAP.value,
+        Cause.CALL_CAP.value,
+        Cause.BUDGET.value,
+        Cause.LENS_CLOCK.value,
+        Cause.REVIEW_CLOCK.value,
     }
 )
 
@@ -251,6 +261,11 @@ class ReviewTrace:
     def enabled(self) -> bool:
         return self._tracer is not None
 
+    @property
+    def tracer(self) -> Tracer | None:
+        """The raw tracer, for a sink that turns finished events into spans."""
+        return self._tracer
+
     def __repr__(self) -> str:
         return f"ReviewTrace(enabled={self.enabled}, bodies={self._bodies})"
 
@@ -265,7 +280,16 @@ class ReviewTrace:
         if processor is not None and batch is None:
             raise RuntimeError("span processor has no bounded flush")
         if batch is not None:
-            _bounded(lambda: batch.shutdown(timeout_millis=_FLUSH_MS))
+            # The shutdown's own wait for its export worker is also
+            # ``_FLUSH_MS``, so it can return just inside the outer wait
+            # with the worker still exporting: a live worker is read as
+            # the same failure as a shutdown that outlasts the wait.
+            failure = _flush_failure(lambda: batch.shutdown(timeout_millis=_FLUSH_MS))
+            worker = getattr(batch, "_worker_thread", None)
+            if not failure and worker is not None and worker.is_alive():
+                failure = f"did not finish in {_FLUSH_MS / 1000:g} s"
+            if failure:
+                _warn_flush(failure)
         if provider is not None:
             provider.shutdown()
 
@@ -276,10 +300,22 @@ class ReviewTrace:
         wait is bounded here: the flush runs on its own thread and this
         call joins it for ``_FLUSH_MS``. An export still in flight against
         a slow collector keeps running in the background instead of
-        blocking the review's exit."""
+        blocking the review's exit.
+
+        A flush that returns ``False``, raises, or is still running when
+        the wait ends writes one line to stderr (issue #670). Nothing is
+        written when it returns anything else, and nothing is returned
+        to the caller either way. On SDK 1.45.2 the batch processor
+        returns ``False`` only when it is already shut down, and logs an
+        exporter's exception itself and returns ``True``, so this line
+        does not report a batch the collector refused. ``shutdown``
+        writes the same line when its last export raises or is still
+        running when the wait ends."""
         processor = self._processor
         if processor is not None and hasattr(processor, "force_flush"):
-            _bounded(processor.force_flush)
+            failure = _flush_failure(processor.force_flush)
+            if failure:
+                _warn_flush(failure)
 
     def with_scrub(self, scrub: Scrub, *, bodies: bool | None = None) -> ReviewTrace:
         """A view with this scrubber. It does not own the provider, so
@@ -327,6 +363,27 @@ class ReviewTrace:
                     note.set("atlas.cache_read_tokens", totals.reads)
                 if totals.writes is not None:
                     note.set("atlas.cache_write_tokens", totals.writes)
+
+    @contextmanager
+    def controller_completion(self, call: str, model_name: str) -> Iterator[_Note]:
+        """A `completion` span for a model call that does not go through
+        a wrapped `LensModel` -- the lens picker's, which the provider
+        makes directly. The review's count of model calls includes that
+        call, so without this span the trace held one LLM span fewer
+        than the review reported. `call` names which call it is. The
+        caller sets the cost; no token facts are recorded on this path."""
+        start = self._clock()
+        with self._span("completion", {}) as note:
+            note.set(_KIND, "LLM")
+            note.set("atlas.call", call)
+            note.set("llm.model_name", model_name)
+            try:
+                yield note
+            except Exception as exc:
+                _caught(note, exc)
+                raise
+            finally:
+                note.set("atlas.latency_s", self._clock() - start)
 
     def wrap_model(self, model: LensModel) -> LensModel:
         if self._tracer is None:
@@ -431,6 +488,116 @@ def memory_trace(
     return trace, exporter
 
 
+class TelemetrySpanSink:
+    """A telemetry mirror that turns every recorded event into an
+    OpenInference span, so a Phoenix trace shows where a review's time
+    goes -- per lens: the create gate's wait, the Sprite create and its
+    retries, the policies, the toolchain and setup phases, the uploads
+    and the unpack, the staging, the pre-passes' command runs, the CI
+    evidence the fetches recorded, the review body's execs and tools, and
+    the teardown. One span per event, named the event's step, timed for
+    the duration the event recorded, carrying ``atlas.phase``, the event's
+    own fields as ``atlas.<field>`` attributes, and ``atlas.lens`` naming
+    the lens the span is about: the lens span's own ``agent.name`` when
+    the event was recorded under one, else the event's own ``lens`` field
+    -- the review-level records, the delta review's ``lens decision``
+    events, run under no lens span. A failed event is an errored span. A
+    ``tool``-phase event is a TOOL span, every other a CHAIN, and an
+    ``endpoint`` field value's userinfo is dropped before it is set.
+
+    The events arrive already scrubbed -- ``Telemetry.record`` cleans every
+    field before any sink sees it -- and this sink scrubs again, because a
+    span value's redaction is the rule every surface the trace shows runs.
+    The span's timestamps are wall clock at emit minus the recorded
+    duration: the mirror is called as the step ends, so the span lands
+    where the step happened, under whatever span was current on the
+    emitting thread."""
+
+    def __init__(self, tracer: Tracer | None, scrub: Scrub) -> None:
+        self._tracer = tracer
+        self._scrub = scrub
+
+    def emit(self, event: Event) -> None:
+        if self._tracer is None:
+            return
+        end = time.time_ns()
+        # The step names a span in the trace, and a step label can quote a
+        # controller-shaped value -- the setup spec's own file names -- so
+        # it is scrubbed like every other string the span carries.
+        span = self._tracer.start_span(
+            self._scrub(event.step),
+            start_time=end - max(int(event.duration_s * 1e9), 0),
+        )
+        try:
+            span.set_attribute(_KIND, "TOOL" if event.phase == "tool" else "CHAIN")
+            for key, value in event.fields.items():
+                if value is None or key in _RESERVED_FIELDS:
+                    continue
+                span.set_attribute(f"atlas.{key}", self._field(key, value))
+            # The reserved names are reserved: the phase is the event's
+            # own, and the lens is the lens span's to give -- under a lens
+            # span the context name wins and the field is skipped, while
+            # outside one the event's own `lens` field names the span, no
+            # context being able to.
+            span.set_attribute("atlas.phase", self._scrub(event.phase))
+            lens = _current_lens()
+            if not lens:
+                found = event.fields.get("lens")
+                if isinstance(found, str):
+                    lens = self._scrub(found)
+            if lens:
+                span.set_attribute("atlas.lens", lens)
+            # The event's own `status` decides: a failed event is an
+            # errored span whether or not it carries text (`_history_note`'s
+            # acquisition record names its reason in a field), and error
+            # text under the default OK status -- the upload fallback's
+            # fs/write-unavailable note -- is informational, not a failure.
+            # Under ERROR the text is the status's description; under any
+            # other status it stays on the span as `atlas.error_note`,
+            # scrubbed and cut to the same length, so the note can be read
+            # in the trace without the span being errored (issue #1094).
+            if event.status == ERROR:
+                description = (
+                    self._scrub(event.error)[:_ERROR_CHARS] if event.error else ""
+                )
+                span.set_status(Status(StatusCode.ERROR, description))
+            elif event.error:
+                span.set_attribute(
+                    "atlas.error_note", self._scrub(event.error)[:_ERROR_CHARS]
+                )
+        finally:
+            span.end(end_time=end)
+
+    def _field(self, key: str, value: FieldValue) -> FieldValue:
+        """One event field as a span attribute. An ``endpoint`` value is a
+        URL the failure evidence built; its userinfo is dropped through the
+        last ``@`` before it is set, the same rule the provider endpoint's
+        attribute runs."""
+        if not isinstance(value, str):
+            return value
+        text = self._scrub(value)
+        return _strip_userinfo(text) if key == "endpoint" else text
+
+
+def _current_lens() -> str:
+    """The lens whose span was current when this event was recorded, read
+    off that span's own ``agent.name``; "" when the caller recorded under
+    no span, or under one that names no lens."""
+    span = otel_trace.get_current_span()
+    attributes = getattr(span, "attributes", None)
+    if not isinstance(attributes, Mapping):
+        return ""
+    name = attributes.get("agent.name")
+    return name if isinstance(name, str) else ""
+
+
+# Event field names the sink never passes through: they would collide
+# with the span's own ``atlas.phase`` and ``atlas.lens`` attributes, or
+# with ``atlas.error_note``, which only a non-error event's own error text
+# sets.
+_RESERVED_FIELDS = frozenset({"phase", "lens", "error_note"})
+
+
 class _TracedModel:
     def __init__(self, model: LensModel, owner: ReviewTrace) -> None:
         self._model = model
@@ -512,10 +679,12 @@ class _TracedModel:
                 self._reservation = None
                 self._bound_note = ""
                 facts = take_call()
+                cache_wait = take_cache_wait()
                 _model_attributes(
                     note, self._model, request, reply, facts,
                     self._owner._clock() - start, caught, self._owner._bodies,
                     reservation, bound_note, nudge, retries, call_retries,
+                    cache_wait,
                 )  # fmt: skip
                 _join_cache_totals(facts)
                 if usage_sink() is not None and facts is not None:
@@ -614,6 +783,7 @@ def _model_attributes(
     nudge: str = "",
     timeout_retries: int = 0,
     call_retries: int = 0,
+    cache_wait_s: float = 0.0,
 ) -> None:
     model_name = model.name
     if facts is not None and facts.model:
@@ -627,6 +797,11 @@ def _model_attributes(
         # estimate, or from bytes. A wrong estimate is visible here.
         note.set("atlas.input_bound", bound_note)
     _retry_attributes(note, nudge, timeout_retries, call_retries)
+    if cache_wait_s:
+        # The seconds this first call waited for the review's prompt-cache
+        # write to land (speed item 4): the measurement the decision
+        # record reads, on the span the waited-for call produced.
+        note.set("atlas.cache_warm_wait_s", cache_wait_s)
     if facts is not None:
         _tokens(note, facts)
         if facts.finish_reason:
@@ -652,10 +827,17 @@ def _model_attributes(
         message.text for message in request.messages if isinstance(message, UserText)
     )
     note.set("input.value", "\n".join(texts))
+    note.set("input.mime_type", "text/plain")
     if isinstance(reply, FinalReply):
         note.set("output.value", reply.text)
+        note.set("output.mime_type", "text/plain")
     elif isinstance(reply, ToolCalls):
-        note.set("output.value", _calls_json(reply))
+        # The label is read off the scrubbed text, the text the span
+        # carries: a redaction that runs to the end of the string (an
+        # unterminated key block in a tool argument) leaves no JSON.
+        calls = note._owner.scrub(_calls_json(reply))
+        note.set("output.value", calls)
+        note.set("output.mime_type", _json_or_text(calls))
 
 
 def _caught(note: _Note, caught: Exception | None) -> None:
@@ -689,6 +871,46 @@ def _bounded(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> No
     thread = threading.Thread(target=call, daemon=True)
     thread.start()
     thread.join(timeout_s)
+
+
+def _flush_failure(call: Callable[[], Any], timeout_s: float = _FLUSH_MS / 1000) -> str:
+    """Run a forced flush like ``_bounded`` and say how it failed, or "".
+
+    The answer is one of three fixed phrases plus, for a raise, the
+    exception's type name. The exception's message is not read: it can
+    quote a collector URL or header. The raise is caught on the flush
+    thread, so the interpreter's thread hook does not print its
+    traceback. A flush still running when the wait ends is reported as
+    timed out and left to finish on its daemon thread."""
+    outcome: list[str] = []
+
+    def run() -> None:
+        try:
+            result = call()
+        except BaseException as exc:  # noqa: BLE001 -- reported by type name; a daemon thread has no caller to re-raise to
+            outcome.append(f"raised {type(exc).__name__}")
+            return
+        outcome.append("returned False" if result is False else "")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if not outcome:
+        return f"did not finish in {timeout_s:g} s"
+    return outcome[0]
+
+
+def _warn_flush(failure: str) -> None:
+    """Write the one stderr line for a failed flush. Never raises.
+
+    The callers run under ``shutdown_shared``, which has no telemetry sink, so
+    stderr is the place. A missing, closed or broken stderr drops the
+    line: a failed write must not turn a clean exit into an error."""
+    try:
+        sys.stderr.write(f"atlas_reviewer: trace flush {failure}\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 -- any failed write drops the line (see above)
+        return
 
 
 def _openinference_provider(name: str) -> str | None:
@@ -777,6 +999,14 @@ def _host(note: _Note, key: str, value: str) -> str:
     if text:
         note.set(key, text)
     return text
+
+
+def _json_or_text(text: str) -> str:
+    try:
+        json.loads(text)
+    except ValueError:
+        return "text/plain"
+    return "application/json"
 
 
 def _calls_json(reply: ToolCalls) -> str:
@@ -883,6 +1113,14 @@ def shutdown_shared() -> None:
     """Flush the process-wide exporter. The wait is ``_FLUSH_MS``.
 
     A review that still holds the provider is flushed and left running.
+    So is each provider an endpoint change retired while a review held
+    it: that review may still write to it, so it is flushed too, stays
+    retired, and is shut down by ``release_shared``. Each flush waits up
+    to ``_FLUSH_MS``, one after another, and one that returns ``False``,
+    raises or outlasts its wait writes one line to stderr
+    (``ReviewTrace.flush``). The real shutdown below writes the same
+    line when it raises, outlasts its wait, or returns with its export
+    worker still running; the export itself is still abandoned.
     A real shutdown clears the provider so the next caller builds a new
     one. ``TracerProvider(shutdown_on_exit=False)`` does not do this, so
     a process that exits inside the batch delay would drop the review span.
@@ -893,6 +1131,7 @@ def shutdown_shared() -> None:
             current: ReviewTrace | None = _SHARED
             dying = None
             retired: list[ReviewTrace] = []
+            held = list(_RETIRED)
         else:
             current = None
             dying = _SHARED
@@ -900,9 +1139,11 @@ def shutdown_shared() -> None:
             _SHARED_ENDPOINT = None
             retired = list(_RETIRED)
             _RETIRED.clear()
+            held = []
     if current is not None:
         current.flush()
-        return
+    for old in held:
+        old.flush()
     if dying is not None:
         dying.shutdown()
     for old in retired:

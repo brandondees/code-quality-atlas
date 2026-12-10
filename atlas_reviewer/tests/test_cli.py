@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atlas_reviewer import cli
+from atlas_reviewer import aacr, cli
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.domain import PrEvent
@@ -37,6 +37,8 @@ from atlas_reviewer.runner import (
     EGRESS_TAG,
     event_runner_name,
 )
+from atlas_reviewer.sprites2 import Sprites2Client
+from atlas_reviewer.sprites_api import SpritesClient
 
 from .helpers import FIXTURE, HEAD, SOURCE_TARBALL, FakeClock, fake_token
 from .test_setup_phase import DENY_EGRESS
@@ -48,6 +50,16 @@ def run_cli(*argv, env=None):
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(list(argv), env=env or {}, out=out, err=err)
     return code, out.getvalue(), err.getvalue()
+
+
+def test_the_scaled_walls_cap_is_counted_from_the_commands_start(monkeypatch):
+    """D1163, review round 2: the service's deadline runs from launch, and
+    the review clock starts after the fetches and the picker. The cap the
+    derivation gets is what is left of it then."""
+    monkeypatch.setattr(cli.time, "monotonic", lambda: 1120.0)
+    assert cli._wall_left(4910.0, 1000.0) == 4790.0
+    # Nothing left: the derivation's max() keeps the count-derived wall.
+    assert cli._wall_left(100.0, 1000.0) == -20.0
 
 
 def test_funding_spend_prints_each_source_and_refuses_an_unreadable_ledger(
@@ -145,14 +157,27 @@ def test_funding_spend_prints_each_source_and_refuses_an_unreadable_ledger(
     assert "YYYY-MM-DD" in day_err
 
 
-def test_review_rejects_an_agentic_limit_flag(capsys):
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--reservation-usd",
+        "--max-calls",
+        "--max-turns",
+        "--lens-wall-seconds",
+        "--review-wall-seconds",
+        "--max-input-tokens",
+        "--max-output-tokens",
+        "--reasoning-max-tokens",
+    ],
+)
+def test_review_rejects_an_agentic_limit_flag(flag, capsys):
+    """The one-shot `review` parser takes none of the eight agentic limit
+    flags. A mutant that adds one of them to `review` parses it, and that
+    flag's case fails."""
     with pytest.raises(SystemExit) as raised:
-        cli.main(
-            ["review", "--event", EVENT, "--dry-run", "--reservation-usd", "0"],
-            env={},
-        )
+        cli.main(["review", "--event", EVENT, "--dry-run", flag, "1"], env={})
     assert raised.value.code == 2
-    assert "unrecognized arguments: --reservation-usd" in capsys.readouterr().err
+    assert f"unrecognized arguments: {flag} 1" in capsys.readouterr().err
 
 
 def test_agentic_settings_do_not_change_a_one_shot_review(tmp_path):
@@ -181,6 +206,24 @@ def test_agentic_settings_do_not_change_a_one_shot_review(tmp_path):
     assert bare == cli.EXIT_INCOMPLETE
     assert "max_calls" not in bare_err
     assert bare_out.startswith("<!-- atlas-review-status: {")
+
+
+def test_a_mistyped_archive_cap_refuses_the_review_at_the_boundary(tmp_path):
+    """`ATLAS_MAX_ARCHIVE_BYTES` is a setting the one-shot review reads
+    like every other command: a value that does not parse is refused
+    with the variable named, before anything of the review runs."""
+    code, out, err = run_cli(
+        "--state-dir",
+        str(tmp_path),
+        "review",
+        "--event",
+        EVENT,
+        "--dry-run",
+        env={"ATLAS_MAX_ARCHIVE_BYTES": "big"},
+    )
+    assert code == cli.EXIT_USAGE
+    assert "ATLAS_MAX_ARCHIVE_BYTES" in err
+    assert out == ""
 
 
 def test_a_dry_run_does_not_read_the_model_route(tmp_path):
@@ -339,6 +382,54 @@ def test_no_require_zdr_is_wired_from_the_flag(tmp_path):
         CallLimits(max_calls=3),
     )
     assert held["provider"]._route.require_zdr is False
+
+
+@pytest.mark.parametrize(
+    ("flag", "env", "ceiling"),
+    [
+        (["--key-ceiling-usd", "12.5"], {}, Decimal("12.5")),
+        ([], {cli.ENV_KEY_CEILING_USD: "20"}, Decimal(20)),
+    ],
+    ids=["flag", "env"],
+)
+def test_the_key_ceiling_is_wired_to_the_provider(tmp_path, flag, env, ceiling):
+    """`_select_provider`, called directly: the ceiling `_key_ceiling`
+    reads from the flag or the environment is set on the OpenRouter
+    provider it returns (issue #678). Without that assignment the provider
+    keeps `key_ceiling = None`, which is no ceiling at all."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+    from atlas_reviewer.telemetry import Telemetry
+
+    from .test_openrouter import KEY, OpenRouterFake
+
+    held = {}
+
+    def factory(key, limits):
+        provider = OpenRouterProvider(OpenRouterFake(), key, limits=limits)
+        held["provider"] = provider
+        return provider
+
+    args = cli.build_parser().parse_args(
+        [
+            "--state-dir",
+            str(tmp_path),
+            "review",
+            "--event",
+            EVENT,
+            "--provider",
+            "openrouter",
+            "--allow-live-inference",
+            *flag,
+        ]
+    )
+    cli._select_provider(
+        args,
+        {cli.ENV_OPENROUTER_KEY: KEY, **env},
+        factory,
+        Telemetry(FakeClock()),
+        CallLimits(max_calls=3),
+    )
+    assert held["provider"].key_ceiling == ceiling
 
 
 def test_agentic_review_accepts_no_require_zdr(tmp_path):
@@ -720,6 +811,26 @@ def test_live_eval_run_wiring_uses_the_fixture_history_without_the_network(
     assert bundle == HistoryBundle(bundle=b"bundle bytes", base_sha="a" * 40)
 
 
+@pytest.mark.parametrize(
+    "raw", [b"\xff\xfe", b"not-a-sha\n"], ids=["not-utf8", "not-hex"]
+)
+def test_the_history_wiring_turns_a_malformed_fixture_base_into_a_usage_error(
+    tmp_path, raw
+):
+    """`_history_wiring` raises `UsageError` naming `history-base.txt`
+    when the fixture's base file is malformed, on the dry-run path this
+    test drives (issue #909). Without the wiring's `except ValueError`
+    the loader's `ValueError` leaves the wiring as it is, which is not
+    one of the errors `main` maps to an exit code."""
+    (tmp_path / "history.bundle").write_bytes(b"bundle bytes")
+    (tmp_path / "history-base.txt").write_bytes(raw)
+    with pytest.raises(cli.UsageError, match="history-base.txt"):
+        cli._history_wiring(
+            _history_args(tmp_path, dry_run=True), {}, SourceTrees(b"", b"", "b" * 40, "c" * 40),
+            ExitStack(), lambda reason: None,
+        )  # fmt: skip
+
+
 def test_live_wiring_fetches_the_pr_head_and_notes_every_failure(tmp_path, monkeypatch):
     """The live source fetches the pull request's own head ref from the
     repo's HTTPS URL, with the trees' merge-base as the range's base --
@@ -1040,6 +1151,77 @@ def test_probe_runner_exits_nonzero_when_the_stdin_check_mismatches(tmp_path):
     assert "probe: FAILED" in out.getvalue()
 
 
+def test_probe_runner_fails_when_one_runner_among_several_is_unusable(
+    tmp_path, monkeypatch
+):
+    """One unusable runner among three fails the whole probe, and every
+    runner's section is still printed (issue #928). The unusable runner
+    is the first of the three by position, so a verdict that kept only
+    the last runner's result -- `usable = _probe_outcome_usable(outcome)`
+    without the `and usable` -- would exit 0 here."""
+    names = iter(["cqa-rev-probe-a", "cqa-rev-probe-b", "cqa-rev-probe-c"])
+    monkeypatch.setattr(cli, "runner_name", lambda clock: next(names))
+
+    class FirstRunnerShortStdin(FakeSprites):
+        current = threading.local()
+
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            self.current.name = name
+            return super().exec(name, argv, stdin, timeout_s, first_byte_s)
+
+        def _answer(self, script, stdin):
+            if "wc -c" in script and self.current.name == "cqa-rev-probe-a":
+                return "12", 0
+            return super()._answer(script, stdin)
+
+    api = FirstRunnerShortStdin()
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "3"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    text = out.getvalue()
+    assert code == cli.EXIT_BOUNDARY, text
+    assert text.count("== probe ") == 3
+    assert text.count("stdin round-trip: MISMATCH") == 1
+    assert text.count("stdin round-trip: ok:") == 2
+    first, second = text.index("== probe 1 of 3"), text.index("== probe 2 of 3")
+    assert first < text.index("stdin round-trip: MISMATCH") < second
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+
+
+def test_probe_runner_exits_nonzero_when_the_upload_round_trip_fails(
+    tmp_path, monkeypatch
+):
+    """A probe whose only failure is the upload round-trip exits
+    `EXIT_BOUNDARY` (issue #909): the write answers success but the fake
+    guest holds 60,000 bytes of each payload, so the upload check reports
+    FAILED while the runner completes, the stdin check passes and egress
+    stays closed. Without the `upload_check` line in
+    `_probe_outcome_usable` this probe would exit 0."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class TruncatingWrite(FakeSprites):
+        def write_file(self, name, path, data, timeout_s=None):
+            return super().write_file(name, path, data[:60_000])
+
+    api = TruncatingWrite()
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "1"],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    text = out.getvalue()
+    assert code == cli.EXIT_BOUNDARY, text
+    assert "upload round-trip: FAILED uploading 75200 bytes" in text
+    assert "status: completed" in text
+    assert "stdin round-trip: ok:" in text
+    assert "outbound connection: OPEN" not in text
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+
+
 def test_probe_runner_exits_nonzero_when_the_runner_fails(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
     tarball.write_bytes(b"x")
@@ -1226,6 +1408,54 @@ def test_probe_runner_setup_timing_exits_3_over_the_ceiling(tmp_path, monkeypatc
     ), text
     assert "probe: FAILED" in text
     assert api.live_names() == ()
+
+
+@pytest.mark.parametrize("recorded", [None, "12.0", True], ids=repr)
+def test_probe_runner_setup_timing_exits_3_on_an_unmeasured_wait(
+    tmp_path, monkeypatch, recorded
+):
+    """A setup-wait record whose `waited_s` is missing, not a number, or
+    a bool is a failed measurement, like its neighbors `polls` and
+    `exit_status`: the probe exits 3 instead of reading the wait as zero
+    seconds, which would sit under any ceiling (the mutant that coerces
+    such a wait to 0.0 passes the probe and fails here). The probe's own
+    telemetry record says the same: the wait is counted unmeasured and
+    carries no `waited_s`, never a zero."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    review_md = setup_spec_dir(tmp_path)
+    real = Telemetry.record
+
+    def record(self, phase, step, fields=None, **kwargs):
+        if fields is not None and "waited_s" in fields and "(detached)" in step:
+            fields = {k: v for k, v in fields.items() if k != "waited_s"}
+            if recorded is not None:
+                fields["waited_s"] = recorded
+        return real(self, phase, step, fields, **kwargs)
+
+    monkeypatch.setattr(Telemetry, "record", record)
+    api = FakeSprites(rules=(ExecRule("pip install", "", 0),))
+    events = tmp_path / "e.jsonl"
+    out = io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
+         "setup-timing", "--setup-review-md", str(review_md),
+         "--events", str(events)],
+        env={}, out=out, err=io.StringIO(), sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_BOUNDARY
+    text = out.getvalue()
+    assert "status: completed" in text
+    assert "setup command 1: exit 0, wait not measured over " in text
+    assert "probe: FAILED" in text
+    assert api.live_names() == ()
+    (timing,) = [
+        record
+        for record in map(json.loads, events.read_text().splitlines())
+        if record["phase"] == "setup-timing"
+    ]
+    assert timing["waits_unmeasured"] == 1
+    assert "waited_s" not in timing
 
 
 def test_probe_runner_setup_timing_scrubs_the_setup_output(tmp_path):
@@ -1748,7 +1978,7 @@ def test_a_plain_sweep_cannot_delete_a_runner_another_review_created_after_a_los
     code, out, err = _offline_live_review(tmp_path, monkeypatch, api)
     assert code == cli.EXIT_INCOMPLETE, err
     assert "destroy was NOT verified" in out
-    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name}\n"
+    assert (tmp_path / "runners.ledger").read_text() == f"{sprite_name} sprites1\n"
 
     FakeSprites.create(api, sprite_name)
     err = io.StringIO()
@@ -2179,7 +2409,7 @@ def test_a_preflight_refusal_is_labelled(tmp_path):
 
 def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     api = FakeSprites.from_script(
         {"exec": [{"match": "tar -xzf", "stdout": "", "exit_code": 0},
                   {"match": "echo posix-sh", "stdout": "posix-sh", "exit_code": 0},
@@ -2227,7 +2457,7 @@ def test_probe_runner_review_sequence_runs_the_real_exec_order_on_a_tarball(tmp_
 
 def test_probe_runner_redacts_its_report(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     credential = "sprites-token-value-0123456789"
     leak = f"3 {credential} AKIAIOSFODNN7EXAMPLE"
     api = FakeSprites.from_script(
@@ -2283,18 +2513,37 @@ def test_probe_runner_review_sequence_needs_a_readable_source(tmp_path, extra, m
 def test_probe_runner_review_sequence_refuses_an_oversized_tarball(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(cli, "MAX_TARBALL_BYTES", 3)
+    tarball = tmp_path / "big.tgz"
+    tarball.write_bytes(b"\0" * (1024 * 1024 + 1))
+    api = FakeSprites()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--sequence", "review",
+         "--tarball", str(tarball)],
+        env={"ATLAS_MAX_ARCHIVE_BYTES": str(1024 * 1024)}, out=io.StringIO(),
+        err=(err := io.StringIO()),
+        sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code == cli.EXIT_USAGE
+    assert f"over {1024 * 1024}" in err.getvalue()
+    assert api.calls == []
+
+
+def test_probe_runner_review_sequence_refuses_an_unreadable_cap(tmp_path):
+    """A mistyped cap is a refusal at the boundary with the variable
+    named, not a silently narrowed or unbounded one."""
     tarball = tmp_path / "big.tgz"
     tarball.write_bytes(b"0123456789")
     api = FakeSprites()
     code = cli.main(
         ["--state-dir", str(tmp_path), "probe-runner", "--sequence", "review",
          "--tarball", str(tarball)],
-        env={}, out=io.StringIO(), err=(err := io.StringIO()),
+        env={"ATLAS_MAX_ARCHIVE_BYTES": "huge"}, out=io.StringIO(),
+        err=(err := io.StringIO()),
         sprites_factory=lambda env: api,
     )  # fmt: skip
     assert code == cli.EXIT_USAGE
-    assert "over 3" in err.getvalue()
+    assert "ATLAS_MAX_ARCHIVE_BYTES" in err.getvalue()
+    assert "must be an integer" in err.getvalue()
     assert api.calls == []
 
 
@@ -2315,7 +2564,7 @@ def test_probe_runner_review_sequence_reports_a_missing_tool(tmp_path):
 
 def test_the_first_frame_window_flag_reaches_every_exec(tmp_path):
     tarball = tmp_path / "checkout.tar.gz"
-    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD))
+    tarball.write_bytes(FixtureGitHub(FIXTURE).get_tarball("o/r", HEAD, 2**30))
     api = FakeSprites.from_script(
         {"exec": [{"match": "tar -xzf", "stdout": "", "exit_code": 0},
                   {"match": "echo posix-sh", "stdout": "posix-sh", "exit_code": 0},
@@ -2795,7 +3044,7 @@ def test_the_sequence_probe_fetches_the_tarball_with_the_read_token(monkeypatch)
         def __init__(self, _transport, tokens):
             seen["tokens"] = tokens
 
-        def get_tarball(self, _repo, _sha):
+        def get_tarball(self, _repo, _sha, _max_bytes):
             return b"tar-bytes"
 
     monkeypatch.setattr(cli, "GitHubClient", Client)
@@ -3169,6 +3418,224 @@ def test_a_dry_run_clamps_a_repo_ceiling_to_the_operator_max(tmp_path):
     assert "$50.00" in out
 
 
+def test_a_dry_run_clamps_a_repo_wall_to_the_operators_longest_wall(tmp_path):
+    """D1165 end to end: a merge-base `review_wall_seconds:` above the
+    operator's longest wall runs under the longest wall, and the draft
+    names the clamp beside the ceiling's note."""
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_wall_seconds: 999999\n",
+        encoding="utf-8",
+    )
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+    )
+    assert code == cli.EXIT_OK, err
+    assert "review wall of 999999 s was clamped" in out
+    assert "ATLAS_REVIEW_WALL_MAX_S" in out
+
+
+def test_a_dry_run_applies_the_installations_defaults_where_the_repo_set_none(
+    tmp_path,
+):
+    """D1169 end to end: the installation's wall and ceiling defaults
+    reach the review through its environment, are clamped like a repo's
+    own values, and the draft names the installation as their source."""
+    fixtures = _fixture_copy(tmp_path)
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={
+            "ATLAS_INSTALLATION_REVIEW_WALL_S": "999999",
+            "ATLAS_INSTALLATION_REVIEW_CEILING_USD": "40",
+        },
+    )
+    assert code == cli.EXIT_OK, err
+    assert (
+        "the installation's settings-page default review wall of 999999 s "
+        "was clamped" in out
+    )
+    assert "the installation's settings-page default ceiling $40.00 was clamped" in out
+
+
+def test_a_repos_own_wall_wins_over_the_installations_default(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_wall_seconds: 888888\n",
+        encoding="utf-8",
+    )
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_INSTALLATION_REVIEW_WALL_S": "999999"},
+    )
+    assert code == cli.EXIT_OK, err
+    assert "REVIEW.md review wall of 888888 s was clamped" in out
+    assert "settings-page default" not in out
+
+
+def test_an_agentic_review_refuses_an_unusable_installation_default(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    code, _out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_INSTALLATION_REVIEW_WALL_S": "soon"},
+    )
+    assert code == cli.EXIT_USAGE, err
+    assert "ATLAS_INSTALLATION_REVIEW_WALL_S" in err
+
+
+def test_a_dry_run_names_the_model_tier_a_sensitive_path_asked_for(tmp_path):
+    """D1172 end to end: a merge-base `review_strong_paths:` pattern that
+    a changed path matches asks for the strong tier, and the draft says
+    which model served it, or that the operator set none."""
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_strong_paths: *\n", encoding="utf-8"
+    )
+    script = ("--lens-script", str(FIXTURE / "scenarios" / "approve.json"))
+    code, out, err = _agentic_on(
+        tmp_path, fixtures, *script, env={"ATLAS_MODEL_STRONG": "vendor/large-1"}
+    )
+    assert code == cli.EXIT_OK, err
+    assert "the review ran on the strong model tier, vendor/large-1" in out
+    assert "review_strong_paths:" in out
+    code, out, err = _agentic_on(tmp_path, fixtures, *script)
+    assert code == cli.EXIT_OK, err
+    assert "the operator has set no model for it (ATLAS_MODEL_STRONG)" in out
+
+
+def test_a_dry_run_without_tier_lines_names_no_tier(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_MODEL_STRONG": "vendor/large-1"},
+    )
+    assert code == cli.EXIT_OK, err
+    assert "model tier" not in out
+
+
+def test_an_unusable_tier_model_is_a_usage_error_when_a_tier_is_asked_for(tmp_path):
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: strong\n", encoding="utf-8"
+    )
+    code, _out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={"ATLAS_MODEL_STRONG": "large"},
+    )
+    assert code == cli.EXIT_USAGE, err
+    assert "ATLAS_MODEL_STRONG" in err
+
+
+def test_the_tier_switches_the_live_providers_model_and_nothing_else():
+    """The tier moves the route's model; the providers and the data
+    policy are read as the review's own flags and environment set them."""
+    import argparse
+
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        ModelTierRead,
+        RepoConfig,
+    )
+
+    routes = []
+
+    class _Provider:
+        """The standard model costs $1/$2 a token unit, the tier's $3/$4."""
+
+        def __init__(self, unreadable=False):
+            self.unreadable = unreadable
+
+        def configure(self, route):
+            routes.append(route)
+
+        def load_terms(self):
+            import types
+
+            if self.unreadable:
+                raise cli.BoundaryError("no endpoint list")
+            switched = bool(routes)
+            return (
+                types.SimpleNamespace(
+                    input_rate=Decimal(3 if switched else 1),
+                    completion_rate=Decimal(4 if switched else 2),
+                ),
+                None,
+            )
+
+    args = argparse.Namespace(
+        model=None,
+        provider="openrouter",
+        providers="amazon-bedrock",
+        allow_safety_retention=False,
+        no_require_zdr=False,
+    )
+    config = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(tier="strong"),
+    )
+    env = {"ATLAS_MODEL_STRONG": "vendor/large-1", "ATLAS_MODEL": "vendor/base-1"}
+    tier, scale = cli._model_tier(args, env, config, ("a.py",), _Provider())
+    assert tier.model == "vendor/large-1"
+    assert [route.model_id for route in routes] == ["vendor/large-1"]
+    assert routes[0].providers == ("amazon-bedrock",)
+    assert routes[0].require_zdr is True
+    # D1177: the dollar factor is the higher of the two price ratios,
+    # 3/1 over 4/2, and with no operator wall factor the wall stands.
+    assert (scale.tier, scale.usd, scale.wall) == ("strong", Decimal("3.00"), 1.0)
+    assert "multiplied by 3.00, the strong model's price" in tier.note
+    assert "review wall" not in tier.note
+    # No tier asked for: the provider is left as the review configured it.
+    plain = RepoConfig(CeilingRead(None, ""), LensPreferencesRead(None, ""))
+    _, unscaled = cli._model_tier(args, env, plain, ("a.py",), _Provider())
+    assert len(routes) == 1
+    assert (unscaled.usd, unscaled.wall) == (Decimal(1), 1.0)
+    # Prices that cannot be read leave the dollars unscaled and say so;
+    # the operator's wall factor still applies.
+    walled = {**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "1.5"}
+    tier, scale = cli._model_tier(args, walled, config, ("a.py",), _Provider(True))
+    assert (scale.usd, scale.wall) == (Decimal(1), 1.5)
+    assert "could not be compared" in tier.note
+    assert "multiplied by 1.5 (ATLAS_MODEL_STRONG_WALL_FACTOR)" in tier.note
+
+
+def test_a_dry_run_applies_the_installations_tier_floor(tmp_path):
+    """D1173 end to end: the floor reaches the review through its
+    environment and raises a repo that set no tier of its own."""
+    fixtures = _fixture_copy(tmp_path)
+    code, out, err = _agentic_on(
+        tmp_path,
+        fixtures,
+        "--lens-script",
+        str(FIXTURE / "scenarios" / "approve.json"),
+        env={
+            "ATLAS_INSTALLATION_MODEL_TIER_FLOOR": "strong",
+            "ATLAS_MODEL_STRONG": "vendor/large-1",
+        },
+    )
+    assert code == cli.EXIT_OK, err
+    assert "the review ran on the strong model tier, vendor/large-1" in out
+    assert "installation's settings-page tier floor is strong" in out
+
+
 def test_an_agentic_review_refuses_an_unusable_operator_max(tmp_path):
     """The operator's own setting is validated where the limits are: an
     unusable `ATLAS_REPO_CEILING_MAX_USD` is a clean usage error before
@@ -3285,6 +3752,15 @@ def test_a_key_ceiling_must_be_a_finite_positive_dollar_amount(raw):
     assert _key_ceiling(argparse.Namespace(key_ceiling_usd="12.5"), {}) == Decimal(
         "12.5"
     )
+
+
+def test_an_unset_key_ceiling_is_no_ceiling():
+    """D1106: the ceiling is opt-in. Unset -- no flag, no env -- there is
+    none, and the key's own credit limit is not checked. Fails on
+    revert, where unset meant the $5.00 default."""
+    from atlas_reviewer.cli import _key_ceiling
+
+    assert _key_ceiling(argparse.Namespace(key_ceiling_usd=None), {}) is None
 
 
 def _fixture_copy(tmp_path, **pull_changes):
@@ -3744,6 +4220,34 @@ def test_a_key_refused_mid_review_halts_and_posts_the_error(tmp_path, monkeypatc
     assert len(fake.chat_requests()) == 1
 
 
+def test_agentic_review_reads_the_source_limits_from_the_environment(tmp_path):
+    """The agentic review reads the source caps the way every other
+    command does: a mistyped variable is a usage error naming it, before
+    any of the review's work."""
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path),
+        "agentic-review",
+        "--dry-run",
+        "--event",
+        EVENT,
+        env={"ATLAS_MAX_ARCHIVE_BYTES": "huge"},
+    )
+    assert code == cli.EXIT_USAGE
+    assert "ATLAS_MAX_ARCHIVE_BYTES" in err
+    code, _out, err = run_cli(
+        "--state-dir",
+        str(tmp_path),
+        "agentic-review",
+        "--dry-run",
+        "--event",
+        EVENT,
+        env={"ATLAS_MAX_MEMBERS": "many"},
+    )
+    assert code == cli.EXIT_USAGE
+    assert "ATLAS_MAX_MEMBERS" in err
+
+
 def test_agentic_review_validates_the_diff_prefix_share_flag(tmp_path):
     """D65: the share is a limit flag like the others -- a value outside
     0 to 1 is a usage error, and 0 is accepted (it pages every review)."""
@@ -3788,17 +4292,90 @@ def test_agentic_review_validates_the_page_mask_share_flag(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
 
 
-def test_the_agentic_command_default_pool_stays_four():
-    """Minor 1 (review round 1 of #704): D65's first-wave cost is priced
-    at this default -- the command replaces an unset pool with 4, so a
-    flagless first wave starts its lenses together and each may write the
-    shared prefix. A change to this default must revisit that claim and
-    the decision's cost sentence. Round 2, N1: the replace itself is the
-    pin -- deleting it would leave an unset pool at the dataclass default
-    of 1, and the resolved limits below would say so."""
-    assert cli.AGENTIC_POOL == 4
+def test_the_backend_config_selects_the_adapters():
+    """`ATLAS_SPRITES_BACKEND` selects the adapter family behind the one
+    port: unset or `sprites1` builds the Sprites 1 client from
+    `ATLAS_SPRITES_TOKEN`; `sprites2` builds the Sprites 2 client from
+    `ATLAS_SPRITES2_TOKEN` -- the separate beta organization's own token,
+    never the Sprites 1 one -- so a deployment switches back and forth by
+    configuration alone, with no code deploy."""
+    one = cli._live_sprites({"ATLAS_SPRITES_TOKEN": "org/1/sprites-secret"})
+    assert isinstance(one, SpritesClient)
+    assert not isinstance(one, Sprites2Client)
+    two = cli._live_sprites(
+        {
+            "ATLAS_SPRITES_BACKEND": "sprites2",
+            "ATLAS_SPRITES2_TOKEN": "org2/secret",
+        }
+    )
+    assert isinstance(two, Sprites2Client)
+
+
+def test_a_sprites2_backend_without_its_own_token_is_refused():
+    """The selected backend's own token is the one required: a `sprites2`
+    selection without `ATLAS_SPRITES2_TOKEN` stops the command with the
+    variable named, so a misconfigured deployment fails fast instead of
+    silently reviewing on the other Fly organization."""
+    with pytest.raises(cli.UsageError) as exc:
+        cli._live_sprites(
+            {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES_TOKEN": "t"}
+        )
+    assert "ATLAS_SPRITES2_TOKEN" in str(exc.value)
+
+
+def test_a_blank_backend_value_selects_the_default():
+    """A present-but-empty `ATLAS_SPRITES_BACKEND` selects the default,
+    like every other optional setting: a deploy template imported with
+    the line left blank (Fly stores the empty secret) is the operator
+    declining to choose, not a misspelling, so the default
+    organization's reviews run instead of every call stopping."""
+    one = cli._live_sprites(
+        {"ATLAS_SPRITES_BACKEND": "", "ATLAS_SPRITES_TOKEN": "org/1/sprites-secret"}
+    )
+    assert isinstance(one, SpritesClient)
+    assert not isinstance(one, Sprites2Client)
+
+
+def test_an_unknown_backend_value_is_refused():
+    """A backend value the selector does not name is a configuration
+    error, not a fallback: an operator who misspells the value must see
+    that, not whichever backend the typo falls nearest."""
+    with pytest.raises(cli.UsageError) as exc:
+        cli._live_sprites(
+            {"ATLAS_SPRITES_BACKEND": "sprites3", "ATLAS_SPRITES_TOKEN": "t"}
+        )
+    assert "ATLAS_SPRITES_BACKEND" in str(exc.value)
+
+
+def test_the_selected_backend_requires_its_own_token():
+    """The token requirement one call serves both the wiring and the
+    factory: `sprites2` needs `ATLAS_SPRITES2_TOKEN`, the default needs
+    `ATLAS_SPRITES_TOKEN`, so a v2-only deployment holds no Sprites 1
+    secret and the wiring cannot demand one."""
+    with pytest.raises(cli.UsageError) as exc:
+        cli._require_sprites_token({"ATLAS_SPRITES_BACKEND": "sprites2"})
+    assert "ATLAS_SPRITES2_TOKEN" in str(exc.value)
+    with pytest.raises(cli.UsageError) as exc:
+        cli._require_sprites_token({})
+    assert "ATLAS_SPRITES_TOKEN" in str(exc.value)
+
+
+def test_the_agentic_command_default_pool_covers_the_plan():
+    """The review starts every planned lens at once (the all-at-once
+    decision): the command replaces an unset pool with the pool ceiling,
+    16, so a flagless review's planned lenses all provision and run
+    together instead of waiting for a wave slot -- each lens still
+    provisions its own Sprite, so nothing about what a lens reviews or
+    how a finding is judged moves. `--pool-size` / `ATLAS_POOL_SIZE` stay
+    the operator's cap for a deployment that wants waves. Round 2, N1
+    (review round 1 of #704): the replace itself is the pin -- deleting
+    it would leave an unset pool at the dataclass default of 1, and the
+    resolved limits below would say so. D65's first-wave cost sentence
+    was priced at the old default; the decision record names the
+    revisit."""
+    assert cli.AGENTIC_POOL == 16
     limits = cli._agentic_limits(argparse.Namespace(), {})
-    assert limits.pool_size == 4
+    assert limits.pool_size == 16
 
 
 # --------------------------------------------------- the delta review (#702)
@@ -4105,6 +4682,12 @@ def test_the_tenant_key_is_a_scrubbed_secret():
     assert "ATLAS_TENANT_MODEL_KEY" in cli.SECRET_ENV
 
 
+def test_the_sprites2_token_is_a_scrubbed_secret():
+    """The beta organization's token is a credential the command's own
+    output scrub covers, the way the Sprites 1 token is."""
+    assert "ATLAS_SPRITES2_TOKEN" in cli.SECRET_ENV
+
+
 def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     """`eval-run` runs the product's own review path over the fixture
     snapshot, writes the draft and an eval-parity run file (issue #713's
@@ -4166,6 +4749,189 @@ def test_eval_run_writes_a_draft_and_a_loadable_run_file(tmp_path):
     # recorded, not the null placeholders the loader's schema allows.
     assert record.cost_usd is not None and record.cost_usd > 0
     assert record.wall_seconds is not None and record.wall_seconds > 0
+    # The cost readout's token half: the scripted model reports no token
+    # facts, so the totals stay null rather than claim a zero.
+    assert record.input_tokens is None
+    assert record.output_tokens is None
+
+
+def test_token_totals_sum_the_served_calls_reported_facts():
+    """The run file's token totals come from the settled calls' own
+    reported usage: summed over the calls, each call contributing only
+    the side it reported, and a call with no facts contributing
+    nothing."""
+    from decimal import Decimal
+
+    from atlas_reviewer.call_facts import CallFacts, ServedCall
+
+    def call(
+        prompt: int | None, completion: int | None, *, facts: bool = True
+    ) -> ServedCall:
+        return ServedCall(
+            lens="tracing-correctness-and-invariants",
+            attempt=1,
+            seconds=1.0,
+            cost_usd=Decimal("0.01"),
+            held_usd=None,
+            facts=CallFacts(prompt_tokens=prompt, completion_tokens=completion)
+            if facts
+            else None,
+        )
+
+    totals = cli.TokenTotals()
+    totals.add(call(10_000, 400))
+    totals.add(call(2_000, 90))
+    assert totals.input_tokens == 12_000
+    assert totals.output_tokens == 490
+    # A call whose facts never arrived contributes nothing; a call that
+    # reported only one side moves only that side.
+    totals.add(call(None, None, facts=False))
+    totals.add(call(None, 10))
+    assert totals.input_tokens == 12_000
+    assert totals.output_tokens == 500
+    # All-quiet calls keep the totals None, not a claimed zero.
+    quiet = cli.TokenTotals()
+    quiet.add(call(None, None, facts=False))
+    assert quiet.input_tokens is None and quiet.output_tokens is None
+
+
+def test_eval_bench_scores_a_recorded_run_against_the_fixture_rows(tmp_path):
+    """`eval-bench` reads the eval-run run files and the benchmark rows
+    and writes the informational report: no gate field, every skipped
+    row's reason, the run's own cost readout. Offline throughout."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 7952,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "4936d01872b8719ede33f9a11dc8e898c33d39e4",
+                "coverage_complete": True,
+                "lenses_run": ["tracing-correctness-and-invariants"],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [
+                    {
+                        "severity": "minor",
+                        "path": "comfy_extras/nodes_string.py",
+                        "quote": "def normalize_path(path):",
+                        "verified": True,
+                        "line": 5,
+                        "end_line": 5,
+                        "lens": "tracing-correctness-and-invariants",
+                    }
+                ],
+                "cost_usd": 0.31,
+                "wall_seconds": 60.0,
+                "input_tokens": 41_000,
+                "output_tokens": 990,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+            "--version",
+            "v1",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    # One shape whatever --version says: the report is always the
+    # benchmarks list, one entry per version.
+    assert list(payload) == ["benchmarks"]
+    (report,) = payload["benchmarks"]
+    assert report["informational"] is True
+    assert "never gate" in report["gate_policy"]
+    assert report["dataset_version"] == "v1"
+    assert report["run_head_shas"] == ["4936d01872b8719ede33f9a11dc8e898c33d39e4"]
+    (result,) = report["results"]
+    assert result["own_score"]["hits_on_correct"] == 1
+    assert result["own_score"]["recall_on_correct"] is not None
+    assert result["cost_per_review"]["cost_usd"] == 0.31
+    assert result["cost_per_review"]["input_tokens"] == 41_000
+    reasons = {row["reason"] for row in result["rows_skipped"]}
+    # The run's pull request carries two right-side Python rows, so
+    # nothing about them is skipped.
+    assert reasons == set()
+
+
+def test_eval_bench_names_a_run_the_rows_do_not_cover(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "sample-1.json").write_text(
+        json.dumps(
+            {
+                "pr": 12,
+                "model": "anthropic/claude-haiku-5.5",
+                "repetition": 1,
+                "head_sha": "0" * 40,
+                "coverage_complete": True,
+                "lenses_run": [],
+                "lenses_not_run": [],
+                "lenses_failed": [],
+                "limit_stops": [],
+                "findings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(runs),
+            "--rows",
+            str(aacr.FIXTURE_DIR),
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_OK, err.getvalue()
+    payload = json.loads(out.getvalue())
+    # Both checked-in versions report, and both name the run as skipped
+    # for having no rows at this pull request.
+    versions = {report["dataset_version"] for report in payload["benchmarks"]}
+    assert versions == {"v1", "v2"}
+    for report in payload["benchmarks"]:
+        assert report["runs"] == 0
+        (skipped,) = report["runs_skipped"]
+        assert skipped["pr"] == 12
+        assert "no rows" in skipped["reason"]
+
+
+def test_eval_bench_refuses_an_unknown_version(tmp_path):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "eval-bench",
+            "--runs",
+            str(tmp_path),
+            "--rows",
+            str(tmp_path),
+            "--version",
+            "v9",
+        ],
+        env={},
+        out=out,
+        err=err,
+    )
+    assert code == cli.EXIT_USAGE
+    assert "--version must be one of" in err.getvalue()
 
 
 def test_eval_run_logs_the_tool_results_it_served(tmp_path):
@@ -5212,3 +5978,192 @@ def test_the_tool_log_appends_parseable_jsonl_lines(tmp_path):
     lines = tool_log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert [json.loads(line)["tool"] for line in lines] == ["read_file", "grep"]
+
+
+def _mirror_run(env):
+    return cli._Run(env, io.StringIO(), io.StringIO(), cli._Credentials(env))
+
+
+def test_the_telemetry_mirror_is_off_without_an_export_endpoint():
+    assert cli._telemetry_mirror(_mirror_run({})) is None
+
+
+def test_the_telemetry_mirror_serves_the_shared_traces_tracer(monkeypatch):
+    from atlas_reviewer.telemetry import Event
+    from atlas_reviewer.tracing import TelemetrySpanSink, memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    monkeypatch.setattr(cli, "shared_trace", lambda env, scrub: trace)
+    mirror = cli._telemetry_mirror(
+        _mirror_run({"ATLAS_OTEL_ENDPOINT": "https://phoenix.internal:6006"})
+    )
+    assert isinstance(mirror, TelemetrySpanSink)
+    mirror.emit(Event(1, "create", "create sprite", "ok", 0.0, 1.0, {}, ""))
+    trace.shutdown()
+    assert [span.name for span in exporter.get_finished_spans()] == ["create sprite"]
+
+
+def test_the_review_telemetry_carries_the_mirror_when_export_is_on(
+    monkeypatch, tmp_path
+):
+    from atlas_reviewer.tracing import memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    monkeypatch.setattr(cli, "shared_trace", lambda env, scrub: trace)
+    run = _mirror_run({"ATLAS_OTEL_ENDPOINT": "https://phoenix.internal:6006"})
+    telemetry = cli._telemetry(
+        SimpleNamespace(events=None, state_dir=str(tmp_path)),
+        run,
+        "agentic-review",
+        ExitStack(),
+        default_file=False,
+    )  # fmt: skip
+    telemetry.record("create", "create sprite")
+    telemetry.record("model", "diff part 1 of 1")
+    trace.shutdown()
+    assert [span.name for span in exporter.get_finished_spans()] == [
+        "create sprite",
+        "diff part 1 of 1",
+    ]
+
+
+def test_the_mirror_uses_the_trace_views_scrub_not_the_bare_credentials(monkeypatch):
+    """The sink's scrub is the trace view's -- the layer that also redacts
+    the collector's own header values and their bearer/basic/token
+    shapes -- so a value only the header layer knows cannot reach a span
+    attribute because the run's credential scrub looked past it."""
+    from atlas_reviewer.redact import redact
+    from atlas_reviewer.telemetry import Event
+    from atlas_reviewer.tracing import memory_trace
+
+    collector_secret = fake_token("sk-or-v1-")
+    trace, exporter = memory_trace(lambda text: redact(text, (collector_secret,)).text)
+    monkeypatch.setattr(cli, "shared_trace", lambda env, scrub: trace)
+    run = cli._Run(
+        {"ATLAS_OTEL_ENDPOINT": "https://phoenix.internal:6006"},
+        io.StringIO(),
+        io.StringIO(),
+        SimpleNamespace(scrub=lambda text: text),
+    )
+    mirror = cli._telemetry_mirror(run)
+    mirror.emit(
+        Event(
+            1, "create", "create sprite", "ok", 0.0, 1.0,
+            {"note": f"saw {collector_secret}"}, "",
+        )
+    )  # fmt: skip
+    trace.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert "[REDACTED:" in span.attributes["atlas.note"]
+
+
+def test_the_fleet_shares_the_runners_ledger_instance():
+    """The fleet records its base in the review's own runner-ledger
+    instance, not a second one on the same file: the ledger's lock is per
+    instance, and two instances writing one runners.ledger can drop an
+    entry between one read and the next."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class _Clock:
+        def monotonic(self):
+            return 0.0
+
+    class _Ledger:
+        pass
+
+    env2 = {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES2_TOKEN": "t2"}
+    ledger = _Ledger()
+    fleet = cli._fleet_for(
+        env2,
+        cli._live_sprites(env2),
+        _Clock(),
+        PrEvent("o/r", 1, "a" * 40),
+        None,
+        ledger,  # type: ignore[arg-type]
+    )
+    assert isinstance(fleet, ReviewFleet)
+    assert fleet.ledger is ledger
+
+
+def test_the_fleet_is_built_only_for_the_backend_that_forks():
+    """The fork-based review runs on the backend that has the operation:
+    a `sprites2` selection builds the fleet over that adapter, and any
+    other selection builds none -- the per-lens provisioning path, byte
+    for byte the review that always ran."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    class _Clock:
+        def monotonic(self):
+            return 0.0
+
+    env2 = {"ATLAS_SPRITES_BACKEND": "sprites2", "ATLAS_SPRITES2_TOKEN": "t2"}
+    sprites2 = cli._live_sprites(env2)
+    fleet = cli._fleet_for(
+        env2,
+        sprites2,
+        _Clock(),
+        PrEvent("o/r", 1, "a" * 40),
+        None,
+        None,  # type: ignore[arg-type]
+    )
+    assert isinstance(fleet, ReviewFleet)
+    assert fleet.base_name == f"{event_runner_name(PrEvent('o/r', 1, 'a' * 40))}-base"
+    assert (
+        cli._fleet_for(
+            {},
+            SpritesClient(_NoTransport(), "t1"),
+            _Clock(),
+            PrEvent("o/r", 1, "a" * 40),
+            None,
+            None,  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+
+class _NoTransport:
+    def stream(self, *a, **k):  # pragma: no cover - never called
+        raise AssertionError("no request is made here")
+
+
+def test_a_dry_run_routes_a_wholly_low_risk_change_to_the_fast_tier(tmp_path):
+    """D1175 end to end: every changed path matches the merge-base
+    `review_fast_paths:`, so the review asks for the fast tier."""
+    fixtures = _fixture_copy(tmp_path)
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: strong\nreview_fast_paths: *\n", encoding="utf-8"
+    )
+    script = ("--lens-script", str(FIXTURE / "scenarios" / "approve.json"))
+    code, out, err = _agentic_on(
+        tmp_path, fixtures, *script, env={"ATLAS_MODEL_FAST": "vendor/small-1"}
+    )
+    assert code == cli.EXIT_OK, err
+    assert "the review ran on the fast model tier, vendor/small-1" in out
+    assert "review_fast_paths:" in out
+
+
+def test_an_unusable_tier_wall_factor_is_a_usage_error_when_a_tier_is_used(tmp_path):
+    """D1177: the operator's wall factor is read where the review
+    switches to a tier's model; a review on the standard model does not
+    read it, and the service validates it at boot."""
+    fixtures = _fixture_copy(tmp_path)
+    script = ("--lens-script", str(FIXTURE / "scenarios" / "approve.json"))
+    bad = {"ATLAS_MODEL_STRONG_WALL_FACTOR": "0.5"}
+    code, _, err = _agentic_on(tmp_path, fixtures, *script, env=bad)
+    assert code == cli.EXIT_OK, err
+    (fixtures / "source-1a2b3c4" / "REVIEW.md").write_text(
+        "review_model_tier: strong\n", encoding="utf-8"
+    )
+    code, _, err = _agentic_on(
+        tmp_path, fixtures, *script, env={**bad, "ATLAS_MODEL_STRONG": "vendor/large-1"}
+    )
+    assert code == cli.EXIT_USAGE, err
+    assert "ATLAS_MODEL_STRONG_WALL_FACTOR" in err
+
+
+def test_a_price_ratio_too_large_to_round_leaves_the_dollars_unscaled():
+    factor, note = cli._tier_price_factor(
+        (Decimal("1e-30"), Decimal("1e-30")), (Decimal(1), Decimal(1))
+    )
+    assert factor == Decimal(1)
+    assert "could not be compared" in note

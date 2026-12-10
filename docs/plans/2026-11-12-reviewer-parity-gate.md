@@ -200,6 +200,25 @@ A reference finding with no line matches any finding on that path.
 Each candidate finding is used once.
 Unmatched candidate findings are `extras`.
 
+Added 2026-12-09 (issue #671). A round with zero parsed findings is a
+parse gap unless it says there are none
+(`eval_harness.findings_expected`): a part of its title is a
+none phrase such as `no findings` or `no new findings`, with at most an
+`at or above ...` floor after it (the parts are
+the text between dashes, spaced hyphens, semicolons and colons, so a
+title that only contains the phrase inside a part does not count), or a
+sentence in the first paragraph after the heading opens with
+`No findings at or above`, `No new findings at or above`, or
+`Nothing new at or above`.
+`reference_row` stores the result as `metadata.parse_gap`. A stored
+parse gap is a gate failure in `load_directory`: the flag on the
+checked-in reference row a pair matches, or the file's own flag when it
+has no candidate, or is the pair for `--head` and matches no checked-in
+row. The reference set
+fails closed: when `fixtures/eval-references/` is missing, holds no
+`pr-*.json`, or holds a malformed row, `load_reference_set` raises
+`EvalFormatError` and `load_directory` scores nothing.
+
 **Gap.** No candidate review of those PRs is stored, so nothing is scored
 and `--gate` exits 1. The scorer itself is covered by the hand-built
 fixture under `atlas_reviewer/fixtures/eval-score/`.

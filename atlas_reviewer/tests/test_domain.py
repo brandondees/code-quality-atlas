@@ -129,3 +129,14 @@ def test_every_kind_of_evidence_has_a_key():
     assert evidence_key(Matched(item(), HEAD)) == key
     assert evidence_key(Stale(item(sha=OLD), HEAD)) == key
     assert evidence_key(Missing(key, "absent")) == key
+
+
+def test_a_pr_event_rerun_is_a_non_negative_integer():
+    assert PrEvent("o/r", 1, "a" * 40).rerun == 0
+    assert PrEvent("o/r", 1, "a" * 40, rerun=7).rerun == 7
+    with pytest.raises(InvalidEventError, match="rerun must be an integer"):
+        PrEvent("o/r", 1, "a" * 40, rerun="7")  # type: ignore[arg-type]
+    with pytest.raises(InvalidEventError, match="rerun must be an integer"):
+        PrEvent("o/r", 1, "a" * 40, rerun=True)
+    with pytest.raises(InvalidEventError, match="rerun must not be negative"):
+        PrEvent("o/r", 1, "a" * 40, rerun=-1)

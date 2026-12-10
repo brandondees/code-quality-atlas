@@ -108,10 +108,10 @@ class InstrumentedGitHub:
             _size,
         )
 
-    def get_tarball(self, repo: str, sha: str) -> bytes:
+    def get_tarball(self, repo: str, sha: str, max_bytes: int) -> bytes:
         return self._read(
             f"tarball of {sha[:12]}",
-            lambda: self._inner.get_tarball(repo, sha),
+            lambda: self._inner.get_tarball(repo, sha, max_bytes),
             _size,
             SOURCE,
         )

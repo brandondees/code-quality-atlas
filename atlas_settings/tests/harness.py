@@ -91,6 +91,7 @@ class Recorded:
     method: str
     url: str
     body: bytes | None
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 class FakeGitHub:
@@ -129,8 +130,8 @@ class FakeGitHub:
         timeout_s: float,
         max_bytes: int | None = None,
     ) -> HttpResponse:
-        del headers, timeout_s, max_bytes
-        self.requests.append(Recorded(method, url, body))
+        del timeout_s, max_bytes
+        self.requests.append(Recorded(method, url, body, dict(headers)))
         if self.exchange_error is not None and "access_token" in url:
             exc, self.exchange_error = self.exchange_error, None
             raise exc
@@ -221,6 +222,29 @@ class World:
     def bump_time(self, seconds: float) -> None:
         self.clock.advance(seconds)
         self.monotonic[0] += seconds
+
+
+def github_client(tmp_path: Path) -> tuple[GitHubClient, FakeGitHub]:
+    """The GitHub boundary under test, constructed directly: this layer
+    runs before the settings application exists, so the client is built
+    by hand against the same fakes the app's own harness assembles."""
+    env = dict(BASE_ENV)
+    env["ATLAS_REVIEWER_STATE_DIR"] = str(tmp_path / "state")
+    config = settings_config(env)
+    fake = FakeGitHub()
+    return (
+        GitHubClient(
+            fake,
+            FakeClock(),  # type: ignore[arg-type]
+            app_id=config.app_id,
+            app_private_key=config.app_private_key,
+            installation_id=config.installation_id,
+            client_id=config.client_id,
+            client_secret=config.client_secret,
+            encode=lambda claims, key: FAKE_JWT,
+        ),
+        fake,
+    )
 
 
 def build_world(

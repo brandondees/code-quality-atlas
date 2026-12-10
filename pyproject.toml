@@ -92,6 +92,13 @@ warn_unused_configs = true
 
 [tool.coverage.run]
 branch = true
+# Relative paths in the data files, so a combine of files produced by
+# different jobs (the `reviewer-coverage` job combines the sharded
+# `reviewer-tests` matrix's uploads) matches by repo-relative path instead
+# of depending on every runner checking the repo out to the same absolute
+# directory -- a runner-image or workdir change could otherwise combine to
+# zero matched files and silently measure nothing.
+relative_files = true
 # atlas_reviewer's suite runs as its own `--cov=atlas_reviewer` step; its
 # test modules would otherwise count toward their own coverage, and
 # atlas_reviewer's __main__.py is only exercised through a subprocess, which
@@ -108,3 +115,16 @@ omit = [
 # time this gate was added (94.6%, branch-inclusive) so it can only be raised
 # as coverage improves, never silently lowered (issue #395).
 fail_under = 94
+
+[tool.pytest.ini_options]
+# A thread left behind whose work raises (threading.excepthook ->
+# pytest.PytestUnhandledThreadExceptionWarning) used to surface only as a
+# summary warning after the test that spawned it had already passed -- the
+# dead-collector test in atlas_reviewer/tests/test_tracing.py closed its
+# listening socket out from under its accept thread exactly that way.
+# Erroring on the class makes any such thread fail the test that left it
+# behind, in every suite this repo's config governs, instead of scrolling
+# by.
+filterwarnings = [
+    "error::pytest.PytestUnhandledThreadExceptionWarning",
+]

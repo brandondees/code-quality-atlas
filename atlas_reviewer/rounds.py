@@ -45,6 +45,22 @@ RECORD_CHARS = 8_192
 SOURCE = "prior atlas reviews"
 
 
+def _ends_mid_line(path: Path) -> bool:
+    """True when `path` holds bytes and the last one is not a newline.
+
+    A missing file is not mid-line. Any other read failure raises
+    `OSError`, so the caller does not append after a check it could not
+    make."""
+    try:
+        with path.open("rb") as fh:
+            if fh.seek(0, os.SEEK_END) == 0:
+                return False
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) != b"\n"
+    except FileNotFoundError:
+        return False
+
+
 @dataclass(frozen=True)
 class RoundRecord:
     """One finished agentic review of one pull request."""
@@ -58,8 +74,9 @@ class RoundRecord:
     context_partial: bool
     findings_omitted: int = 0
     # The first limit stop the review's lenses hit, as its own message
-    # (issue #693): the text names the lens, the attempt and the cap, so
-    # the next round -- and the operator reading the log -- can tell a
+    # (issue #693): the text names the limit, its configured and observed
+    # values and the setting that changes it -- no lens and no attempt --
+    # so the next round -- and the operator reading the log -- can tell a
     # budget stop from a model failure. Empty when no limit stopped
     # anything.
     limit_stop: str = ""
@@ -139,6 +156,14 @@ class RoundLog:
     `<state dir>/rounds.jsonl` (D67), and the service builds the
     per-pull-request path on the volume (D74).
 
+    `append` starts its record on a new line when the file ends without
+    one (a write torn by a crash), so the fragment stays a line of its
+    own and the record after it still parses. The check and the write
+    are two steps, not one: the log has no lock, and where two
+    processes append to one path (the unflagged CLI's shared file), a
+    write another process tears between this one's check and its write
+    still glues the two lines, as every torn tail did before the check.
+
     `read` returns every current record. A line that names a repository
     and a pull request but is not a current record is listed on
     `unreadable` for that pull request only. A line that names neither,
@@ -162,7 +187,12 @@ class RoundLog:
     def append(self, record: RoundRecord) -> None:
         stored = replace(record, repo=record.repo.casefold())
         _make_dirs_synced(self.path.parent)
-        _write_synced(self.path, "a", json.dumps(_dump(stored), sort_keys=True) + "\n")
+        # A crash can leave the file ending mid-line. Without a newline
+        # first, this record would join that fragment on one line that
+        # does not parse, and `read` would drop the record with it.
+        lead = "\n" if _ends_mid_line(self.path) else ""
+        text = lead + json.dumps(_dump(stored), sort_keys=True) + "\n"
+        _write_synced(self.path, "a", text)
         _sync_dir(self.path.parent)
 
     def read(self) -> LogRead:
@@ -242,9 +272,12 @@ def fit_record(record: RoundRecord) -> RoundRecord:
     """Keep the finding lines only when the stored JSON fits.
 
     A record that does not fit stores no finding text and names how many
-    lines were left out. The next round is told that, and the omission
-    that carries it blocks approval. A fitting record is returned as it
-    is, including one that was already partial for another reason.
+    lines were left out. The next round is told that. The omission that
+    carries it, which blocks approval, is emitted by `prior_blocks` only
+    for a record it shows whose head is the head under review; a record
+    at a superseded head gets no such omission. A fitting record is
+    returned as it is, including one that was already partial for
+    another reason.
 
     The overflow's order is decisions first (round-1 review of #760,
     Minor F): the decisions are metadata -- the lens list, the draft, the

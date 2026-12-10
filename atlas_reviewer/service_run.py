@@ -12,7 +12,10 @@ the model key, the Sprites token, a read-only installation token,
 variables (``agentic_config.ENV``, D68's derived limits and the $10
 per-review ceiling included). The per-tenant bound the child clamps a
 repo-raised ceiling with, ``ATLAS_REPO_CEILING_MAX_USD`` (config slice
-S9), rides along too; the daily budget is the parent's own admission
+S9), rides along too, and so does the cap on a big diff's scaled review
+wall, ``ATLAS_REVIEW_WALL_MAX_S`` (D1163), which ``child_env`` sets from
+an explicit parent deadline, less headroom, when the operator set none
+and the default cap would not fit under it; the daily budget is the parent's own admission
 bound and is not passed. The tenant-supplied model credentials (config
 slice S10) ride as three variables -- the key ``ATLAS_TENANT_MODEL_KEY``
 (the one credential variable the allowlist gains), and the settings
@@ -75,6 +78,12 @@ from atlas_reviewer.installation_store import InstallationStoreError
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.lens_contract import Severity
 from atlas_reviewer.limit_stop import LimitHit
+from atlas_reviewer.model_tier import (
+    ENV_FAST_WALL_FACTOR,
+    ENV_MODEL_FAST,
+    ENV_MODEL_STRONG,
+    ENV_STRONG_WALL_FACTOR,
+)
 from atlas_reviewer.notes import RECOVERED_NOTE_PATTERN
 from atlas_reviewer.openrouter import (
     ENV_ALLOW_SAFETY_RETENTION,
@@ -85,7 +94,16 @@ from atlas_reviewer.openrouter import (
 )
 from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
-from atlas_reviewer.review_wide import ENV_REPO_CEILING_MAX_USD
+from atlas_reviewer.review_wide import (
+    DEFAULT_REVIEW_WALL_MAX_S,
+    ENV_INSTALLATION_CEILING_USD,
+    ENV_INSTALLATION_TIER_FLOOR,
+    ENV_INSTALLATION_WALL_S,
+    ENV_REPO_CEILING_MAX_USD,
+    ENV_REVIEW_WALL_MAX_S,
+    InstallationLimits,
+    operator_review_wall_max,
+)
 from atlas_reviewer.runner import CLEANUP_BUDGET_S
 from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
@@ -128,8 +146,21 @@ _CHILD_ALLOWED = frozenset(
         "CURL_CA_BUNDLE",
         MODEL_KEY_ENV,
         "ATLAS_SPRITES_TOKEN",
+        # The Sprites 2 beta selection (D1070): the backend is a setting,
+        # the beta organization's token its credential -- both must reach
+        # the child, or a sprites2 deployment's reviews fall back to
+        # Sprites 1 and fail demanding a token it does not hold.
+        "ATLAS_SPRITES_BACKEND",
+        "ATLAS_SPRITES2_TOKEN",
         READ_TOKEN_ENV,
         ENV_MODEL,
+        # The fast and strong tiers' models (D1172): settings, like the
+        # standard model above. The child picks the tier.
+        ENV_MODEL_FAST,
+        ENV_MODEL_STRONG,
+        # D1177: the operator's wall factors for those two tiers.
+        ENV_FAST_WALL_FACTOR,
+        ENV_STRONG_WALL_FACTOR,
         ENV_PROVIDERS,
         ENV_ALLOW_SAFETY_RETENTION,
         ENV_REQUIRE_ZDR,
@@ -137,6 +168,8 @@ _CHILD_ALLOWED = frozenset(
         # The per-tenant bound the child clamps a repo-raised ceiling with
         # (config slice S9): a setting, not a credential.
         ENV_REPO_CEILING_MAX_USD,
+        # The longest size-scaled review wall (D1163): a setting too.
+        ENV_REVIEW_WALL_MAX_S,
         # The tenant-supplied model credentials (config slice S10): the
         # key is the one credential variable the allowlist gains, the
         # way the operator key above is held; the endpoint base URL and
@@ -155,6 +188,12 @@ _CHILD_ALLOWED = frozenset(
         # environment update): a setting, not a credential; the child's
         # run_bridge applies it to `run_tests` and `mutate`.
         "ATLAS_TEST_TIMEOUT_S",
+        # The source tree's size limits (`source_limits`): the archive
+        # cap and the unpack caps, settings a deployment raises for
+        # larger repositories, not credentials.
+        "ATLAS_MAX_ARCHIVE_BYTES",
+        "ATLAS_MAX_UNPACKED_BYTES",
+        "ATLAS_MAX_MEMBERS",
         # Which lenses the controller's mutant pre-pass runs for (D80's
         # 2026-11-26 sweep): a setting, not a credential; empty disables.
         "ATLAS_SWEEP_LENSES",
@@ -203,6 +242,13 @@ POSTABLE_EXITS = frozenset({0, 4, 5})
 _SPRITE_CALL_S = 30.0
 CLEANUP_WAIT_S = CLEANUP_BUDGET_S + _SPRITE_CALL_S
 _KILL_WAIT_S = 5.0
+# What the parent's deadline must leave after a size-scaled review wall
+# (D1163): at the wall the child still has to end its lenses and write
+# its draft before it exits, and a wall equal to the deadline races the
+# SIGTERM. The figure is the cleanup wait, the one measured bound this
+# module has for a child winding down; how long a draft takes after a
+# wall stop was not measured.
+WALL_CAP_HEADROOM_S = CLEANUP_WAIT_S
 _QUOTED = re.compile(r"`(\"(?:\\.|[^\"\\])*\")`")
 
 Popen = Callable[..., Any]
@@ -335,11 +381,12 @@ def service_deadline(
                 f"{SERVICE_DEADLINE_ENV} value can cover a review this "
                 "child would run; lower ATLAS_REVIEW_WALL_S"
             )
-        if not raw:
-            return MAX_SERVICE_DEADLINE_S
-        value = _deadline_value(raw)
+        value = MAX_SERVICE_DEADLINE_S if not raw else _deadline_value(raw)
         if not math.isfinite(value):
             raise ValueError(_deadline_bounds_message(raw))
+        if not raw:
+            _wall_cap_within(env, value)
+            return value
         if value < wall:
             raise ValueError(
                 f"{SERVICE_DEADLINE_ENV} must be at least the agentic "
@@ -349,6 +396,7 @@ def service_deadline(
             )
         if value > MAX_SERVICE_DEADLINE_S:
             raise ValueError(_deadline_bounds_message(raw))
+        _wall_cap_within(env, value)
         return value
     if not raw:
         return REVIEW_DEADLINE_S
@@ -359,6 +407,26 @@ def service_deadline(
     ):
         raise ValueError(_deadline_bounds_message(raw))
     return value
+
+
+def _wall_cap_within(env: Mapping[str, str], deadline: float) -> None:
+    """Refuse a configured `ATLAS_REVIEW_WALL_MAX_S` that leaves less than
+    `WALL_CAP_HEADROOM_S` under the parent's deadline (D1163): a big
+    diff's scaled wall would then reach the SIGTERM with no time to write
+    a draft, and the review would post nothing. An unset cap is not
+    checked here: its default is well under the default deadline, and
+    under an explicit lower deadline `child_env` hands the child the
+    deadline less the headroom as the cap."""
+    if not env.get(ENV_REVIEW_WALL_MAX_S):
+        return
+    cap = operator_review_wall_max(env)
+    if cap + WALL_CAP_HEADROOM_S > deadline:
+        raise ValueError(
+            f"{ENV_REVIEW_WALL_MAX_S} ({cap:.0f} s) must be at least "
+            f"{WALL_CAP_HEADROOM_S:.0f} s below the parent's deadline "
+            f"({deadline:.0f} s, {SERVICE_DEADLINE_ENV}): a review that "
+            "scales its wall to the deadline is SIGTERMed and posts no review"
+        )
 
 
 def _deadline_value(raw: str) -> float:
@@ -454,6 +522,13 @@ class ReviewReport:
     """The run's trace id, from the draft status line, when the review ran
     traced (issue #926): the one handle a posted comment may carry to look
     the run up by, in place of the failure text it must not carry."""
+    lens_summaries: tuple[Mapping[str, str | int], ...] = ()
+    """One record per lens run, from the draft status line's
+    `lens_summary` (D1105): the state, the attempt, turn and tool-call
+    counts, the nudge and cause labels, the limit that stopped it and the
+    masking record. The service logs each as a `lens summary` line, so a
+    finished review keeps its per-lens record after its run directory is
+    removed. Empty on a draft from before the field existed."""
 
 
 @dataclass(frozen=True)
@@ -529,12 +604,35 @@ def review_argv(
     return argv
 
 
+def _deadline_wall_cap(env: Mapping[str, str]) -> str:
+    """The cap the child's size-scaled wall gets from the parent's own
+    deadline (D1163), or "" when none is needed. The operator set a
+    parent wall that does not leave `WALL_CAP_HEADROOM_S` above the
+    default cap and named no cap of their own: the cap is then the
+    deadline less the headroom, so a big diff cannot scale a review up to
+    the SIGTERM. The cap bounds only the size's raise, so a figure below
+    the configured wall lowers nothing. A deadline that is not a number
+    is the boot check's to refuse, not this function's."""
+    raw = env.get(SERVICE_DEADLINE_ENV, "")
+    if not raw or env.get(ENV_REVIEW_WALL_MAX_S):
+        return ""
+    try:
+        deadline = float(raw)
+    except ValueError:
+        return ""
+    cap = deadline - WALL_CAP_HEADROOM_S
+    if not math.isfinite(cap) or cap >= DEFAULT_REVIEW_WALL_MAX_S:
+        return ""
+    return f"{max(cap, 1.0):.0f}"
+
+
 def child_env(
     env: Mapping[str, str],
     *,
     token: str = "",
     tenant: TenantCredentials | None = None,
     funding: FundingChoice | None = None,
+    installation: InstallationLimits | None = None,
 ) -> dict[str, str]:
     """The review process gets only ``_CHILD_ALLOWED``. ``token`` is a
     read-only installation token, when the parent minted one. A
@@ -544,8 +642,22 @@ def child_env(
     environment. An operator funding choice (D94) overlays the one key
     and the route the child already reads, and names the source. A
     tenant run drops that name too: the installation's review never
-    sees which operator key the parent holds."""
+    sees which operator key the parent holds.
+
+    ``installation`` (D1169) is the installation's review-limit
+    defaults, read from the installation store for this run. They are
+    set here and are not in ``_CHILD_ALLOWED``: a value in the parent's
+    own environment is not the installation's and does not pass."""
     cleaned = {key: value for key, value in env.items() if key in _CHILD_ALLOWED}
+    capped = _deadline_wall_cap(env)
+    if capped:
+        cleaned[ENV_REVIEW_WALL_MAX_S] = capped
+    if installation is not None and installation.ceiling is not None:
+        cleaned[ENV_INSTALLATION_CEILING_USD] = format(installation.ceiling, "f")
+    if installation is not None and installation.wall_s is not None:
+        cleaned[ENV_INSTALLATION_WALL_S] = format(installation.wall_s, "f")
+    if installation is not None and installation.tier_floor is not None:
+        cleaned[ENV_INSTALLATION_TIER_FLOOR] = installation.tier_floor
     # The image starts as root, so HOME can still be /root after the
     # uid drop. The child must not inherit a home it cannot write.
     if cleaned.get("HOME") == "/root":
@@ -584,6 +696,7 @@ def make_runner(
     read_token: Callable[[Mapping[str, str], PrEvent], tuple[str, str]] | None = None,
     tenant_source: Callable[[], TenantCredentials | None] | None = None,
     tenant_secrets: RunSecrets | None = None,
+    limits_source: Callable[[], InstallationLimits] | None = None,
 ) -> Callable[[PrEvent, threading.Event], ReviewRun]:
     """``tenant_source`` (config slice S10) resolves the installation's
     own endpoint credentials at run time -- fresh, so a rotation between
@@ -592,7 +705,12 @@ def make_runner(
     consent that is not acknowledged: either way the review fails with
     the failure named and **never falls back to the operator key** --
     a store this parent cannot read might hold credentials, and the
-    routing rule does not guess."""
+    routing rule does not guess.
+
+    ``limits_source`` (D1169) resolves the installation's review-limit
+    defaults the same way, fresh at run time. A store it cannot read
+    fails the review with the failure named: an unreadable store is not
+    evidence that the installation set no limit."""
     mint = read_token or _read_token
 
     def run(event: PrEvent, cancel: threading.Event) -> ReviewRun:
@@ -603,6 +721,15 @@ def make_runner(
                 return ReviewRun(False, error=f"the tenant path refused: {exc}")
         else:
             tenant = None
+        installation: InstallationLimits | None = None
+        if limits_source is not None:
+            try:
+                installation = limits_source()
+            except InstallationStoreError as exc:
+                return ReviewRun(
+                    False,
+                    error=f"the installation's review limits could not be read: {exc}",
+                )
         if tenant is not None and tenant_secrets is not None:
             # Registered before the child starts, so the parent's
             # scrubber knows the key from the first byte the child
@@ -631,6 +758,7 @@ def make_runner(
                 token=token,
                 tenant=tenant,
                 funding=None if tenant is not None else active_choice.get(),
+                installation=installation,
             ),
             cancel,
             stderr_path,
@@ -866,6 +994,55 @@ _AGENTIC_NON_LIMITS = (
 )
 
 
+_LENS_SUMMARY_TYPES: Mapping[str, type] = {
+    "lens": str,
+    "index": int,
+    "state": str,
+    "attempts": int,
+    "attestation": str,
+    "turns": int,
+    "tool_calls": int,
+    "findings": int,
+    "dropped": int,
+    "unread_files": int,
+    "causes": str,
+    "nudges": str,
+    "limit": str,
+    "diff_prefix": str,
+    "page_masks": str,
+}
+_LENS_SUMMARY_CHARS = 400
+LENS_SUMMARY_KEYS: tuple[str, ...] = tuple(_LENS_SUMMARY_TYPES)
+"""The record's keys in the order the coordinator writes them: the fixed
+list the service's operator log line prints a `lens summary` event by."""
+
+
+def _lens_summaries(
+    status: Mapping[str, object],
+) -> tuple[Mapping[str, str | int], ...]:
+    """The status line's per-lens records (D1105), each key kept only when
+    it is one the coordinator writes and holds the type it promises, and
+    each text value cut to a fixed length. A record with no lens name is
+    dropped, and anything that is not a list of objects yields nothing."""
+    raw = status.get("lens_summary")
+    if not isinstance(raw, list):
+        return ()
+    records: list[Mapping[str, str | int]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        record: dict[str, str | int] = {}
+        for key, kind in _LENS_SUMMARY_TYPES.items():
+            value = item.get(key)
+            if kind is str and isinstance(value, str):
+                record[key] = value[:_LENS_SUMMARY_CHARS]
+            elif kind is int and isinstance(value, int) and not isinstance(value, bool):
+                record[key] = value
+        if record.get("lens"):
+            records.append(record)
+    return tuple(records)
+
+
 def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
     """The posted report from an agentic draft. A lens counts as run when
     its ledger line says it ran with its body (``clean`` or ``partial``);
@@ -929,6 +1106,7 @@ def _agentic_report(draft: str, status: Mapping[str, object]) -> ReviewReport:
         delta_note=_status_flag(status, "delta_note"),
         review_error=_review_error(status),
         trace_id=_trace_id(raw_trace),
+        lens_summaries=_lens_summaries(status),
     )
 
 

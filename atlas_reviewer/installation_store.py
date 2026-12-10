@@ -48,7 +48,7 @@ import json
 import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -57,6 +57,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 
 from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.model_tier import TIERS
 
 ENV_STORE_KEY = "ATLAS_INSTALLATION_STORE_KEY"
 ENV_RETENTION_DAYS = "ATLAS_INSTALLATION_RETENTION_DAYS"
@@ -79,6 +80,13 @@ _PAYLOAD_FIELDS = (
     "consent_acknowledged_at",
     "updated_at",
 )
+# The review-limit defaults (D1169) joined the record after records were
+# already on disk, so a document without them is still one this store
+# wrote: it reads as "none set".
+_OPTIONAL_PAYLOAD_FIELDS = ("review_ceiling_usd", "review_wall_s", "model_tier_floor")
+# The longest review wall an installation may store, in seconds: the six
+# digits a repo's own `review_wall_seconds:` line takes.
+MAX_REVIEW_WALL_S = 999_999
 
 
 class InstallationStoreError(RuntimeError):
@@ -181,6 +189,14 @@ class InstallationRecord:
     daily_cap_usd: Decimal | None
     consent_acknowledged_at: datetime | None
     updated_at: datetime
+    # The installation's review-limit defaults (D1169): the per-review
+    # dollar ceiling and the review wall its repos run under when their
+    # own `REVIEW.md` sets none. None means none set.
+    review_ceiling_usd: Decimal | None = None
+    review_wall_s: int | None = None
+    # The lowest model tier the installation's reviews may run on
+    # (D1173), one of `model_tier.TIERS`; None means no floor.
+    model_tier_floor: str | None = None
 
     @property
     def has_credentials(self) -> bool:
@@ -202,7 +218,10 @@ class InstallationRecord:
             f"model={self.model!r}, "
             f"daily_cap_usd={self.daily_cap_usd!r}, "
             f"consent_acknowledged_at={self.consent_acknowledged_at!r}, "
-            f"updated_at={self.updated_at!r})"
+            f"updated_at={self.updated_at!r}, "
+            f"review_ceiling_usd={self.review_ceiling_usd!r}, "
+            f"review_wall_s={self.review_wall_s!r}, "
+            f"model_tier_floor={self.model_tier_floor!r})"
         )
 
 
@@ -254,7 +273,17 @@ class InstallationStore:
                 f"{type(exc).__name__}"
             ) from exc
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                # A lock the kernel refuses (no locks left, a filesystem
+                # without flock) is the same unusable store as a lock
+                # file that cannot be opened. Only the acquire is
+                # wrapped: an error raised under the lock stays its own.
+                raise InstallationStoreError(
+                    "the installation state directory cannot be locked: "
+                    f"{type(exc).__name__}"
+                ) from exc
             try:
                 yield
             finally:
@@ -353,14 +382,12 @@ class InstallationStore:
         def compose(current: InstallationRecord | None) -> InstallationRecord:
             if current is None or current.consent_acknowledged_at is None:
                 raise InstallationStoreError(CONSENT_MISSING_AT_COMMIT)
-            return InstallationRecord(
-                ident,
-                checked,
-                key,
-                checked_model,
-                current.daily_cap_usd,
-                current.consent_acknowledged_at,
-                self.clock(),
+            return replace(
+                current,
+                base_url=checked,
+                key=key,
+                model=checked_model,
+                updated_at=self.clock(),
             )
 
         record = self._write_record(ident, compose)
@@ -378,14 +405,8 @@ class InstallationStore:
             lambda current: (
                 None
                 if current is None
-                else InstallationRecord(
-                    ident,
-                    "",
-                    "",
-                    "",
-                    current.daily_cap_usd,
-                    current.consent_acknowledged_at,
-                    self.clock(),
+                else replace(
+                    current, base_url="", key="", model="", updated_at=self.clock()
                 )
             ),
         )
@@ -408,18 +429,92 @@ class InstallationStore:
             )
         record = self._write_record(
             ident,
-            lambda current: InstallationRecord(
-                ident,
-                current.base_url if current is not None else "",
-                current.key if current is not None else "",
-                current.model if current is not None else "",
-                cap_usd,
-                (current.consent_acknowledged_at if current is not None else None),
-                self.clock(),
+            lambda current: replace(
+                self._or_blank(ident, current),
+                daily_cap_usd=cap_usd,
+                updated_at=self.clock(),
             ),
         )
         assert record is not None  # this compose never answers None
         return record
+
+    def set_review_limits(
+        self,
+        installation: str,
+        ceiling_usd: Decimal | None,
+        wall_s: int | None,
+    ) -> InstallationRecord:
+        """Set or clear the installation's review-limit defaults (D1169):
+        the per-review dollar ceiling and the review wall its repos run
+        under when their own `REVIEW.md` sets none. Each is a positive
+        value or nothing, and the two are written together, so the
+        settings form's one submit is one write. The store keeps what
+        the admin typed; the review clamps it to the operator's bounds
+        when it runs, because those bounds are the operator's to move."""
+        ident = installation_id(installation)
+        if ceiling_usd is not None and (
+            isinstance(ceiling_usd, bool)
+            or not isinstance(ceiling_usd, Decimal)
+            or not ceiling_usd.is_finite()
+            or ceiling_usd <= 0
+        ):
+            raise InstallationStoreError(
+                "the installation's per-review ceiling must be a positive "
+                "dollar amount or nothing"
+            )
+        if wall_s is not None and (
+            isinstance(wall_s, bool)
+            or not isinstance(wall_s, int)
+            or not 0 < wall_s <= MAX_REVIEW_WALL_S
+        ):
+            raise InstallationStoreError(
+                "the installation's review wall must be a whole number of "
+                f"seconds from 1 to {MAX_REVIEW_WALL_S}, or nothing"
+            )
+        record = self._write_record(
+            ident,
+            lambda current: replace(
+                self._or_blank(ident, current),
+                review_ceiling_usd=ceiling_usd,
+                review_wall_s=wall_s,
+                updated_at=self.clock(),
+            ),
+        )
+        assert record is not None  # this compose never answers None
+        return record
+
+    def set_tier_floor(
+        self, installation: str, floor: str | None
+    ) -> InstallationRecord:
+        """Set or clear the installation's model-tier floor (D1173): the
+        lowest tier its repos' reviews may run on, one of
+        `model_tier.TIERS`, or nothing. The store keeps the tier's name;
+        which model serves it is the operator's setting."""
+        ident = installation_id(installation)
+        if floor is not None and (not isinstance(floor, str) or floor not in TIERS):
+            raise InstallationStoreError(
+                "the installation's model-tier floor must be one of "
+                f"{', '.join(TIERS)}, or nothing"
+            )
+        record = self._write_record(
+            ident,
+            lambda current: replace(
+                self._or_blank(ident, current),
+                model_tier_floor=floor,
+                updated_at=self.clock(),
+            ),
+        )
+        assert record is not None  # this compose never answers None
+        return record
+
+    def _or_blank(
+        self, ident: str, current: InstallationRecord | None
+    ) -> InstallationRecord:
+        """The stored record, or the empty one a first write starts
+        from: no credentials, no cap, no consent, no review limits."""
+        if current is not None:
+            return current
+        return InstallationRecord(ident, "", "", "", None, None, self.clock())
 
     def record_consent(
         self, installation: str, at: datetime | None = None
@@ -430,14 +525,10 @@ class InstallationStore:
         moment = at if at is not None else self.clock()
         record = self._write_record(
             ident,
-            lambda current: InstallationRecord(
-                ident,
-                current.base_url if current is not None else "",
-                current.key if current is not None else "",
-                current.model if current is not None else "",
-                current.daily_cap_usd if current is not None else None,
-                moment,
-                self.clock(),
+            lambda current: replace(
+                self._or_blank(ident, current),
+                consent_acknowledged_at=moment,
+                updated_at=self.clock(),
             ),
         )
         assert record is not None  # this compose never answers None
@@ -616,6 +707,13 @@ class InstallationStore:
                 ),
                 "consent_acknowledged_at": _iso_or_none(record.consent_acknowledged_at),
                 "updated_at": record.updated_at.isoformat(),
+                "review_ceiling_usd": (
+                    None
+                    if record.review_ceiling_usd is None
+                    else str(record.review_ceiling_usd)
+                ),
+                "review_wall_s": record.review_wall_s,
+                "model_tier_floor": record.model_tier_floor,
             }
             envelope = json.dumps(
                 {
@@ -718,7 +816,11 @@ def _corrupt(ident: str) -> InstallationStoreError:
 def _decode(ident: str, payload: object) -> InstallationRecord:
     """The decrypted payload as a record, refusing a document whose
     shape the store does not write."""
-    if not isinstance(payload, dict) or set(payload) != set(_PAYLOAD_FIELDS):
+    if (
+        not isinstance(payload, dict)
+        or not set(_PAYLOAD_FIELDS) <= set(payload)
+        or not set(payload) <= set(_PAYLOAD_FIELDS) | set(_OPTIONAL_PAYLOAD_FIELDS)
+    ):
         raise InstallationStoreError(
             f"the installation record for {ident} is corrupt: not a "
             "document this store wrote"
@@ -744,6 +846,9 @@ def _decode(ident: str, payload: object) -> InstallationRecord:
         cap,
         consent,
         updated,
+        _decode_cap(payload.get("review_ceiling_usd")),
+        _decode_wall(payload.get("review_wall_s")),
+        _decode_tier(payload.get("model_tier_floor")),
     )
 
 
@@ -765,6 +870,30 @@ def _decode_cap(raw: object) -> Decimal | None:
             "the installation record is corrupt: not a document this store wrote"
         )
     return cap
+
+
+def _decode_tier(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in TIERS:
+        raise InstallationStoreError(
+            "the installation record is corrupt: not a document this store wrote"
+        )
+    return raw
+
+
+def _decode_wall(raw: object) -> int | None:
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or not 0 < raw <= MAX_REVIEW_WALL_S
+    ):
+        raise InstallationStoreError(
+            "the installation record is corrupt: not a document this store wrote"
+        )
+    return raw
 
 
 def _decode_time(raw: object, ident: str, what: str) -> datetime | None:

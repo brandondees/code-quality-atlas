@@ -15,6 +15,7 @@ from atlas_reviewer.diffs import (
     PathRanks,
     by_risk,
     describe_by_risk,
+    diff_file_paths,
     diff_paths,
     fit_diff,
     is_generated,
@@ -625,3 +626,18 @@ def test_the_rerank_note_is_true_when_exclude_took_the_includes_matches():
     assert "none of this diff's" not in note
     assert "review_path_include: ranked nothing ahead" in note
     assert "deprioritized by review_path_exclude" in note
+
+
+def test_diff_file_paths_names_both_sides_of_a_rename_and_a_copy():
+    diff = (
+        "diff --git a/src/auth.py b/docs/auth.md\n"
+        "similarity index 90%\nrename from src/auth.py\nrename to docs/auth.md\n"
+        "diff --git a/a.py b/b.py\n"
+        "similarity index 100%\ncopy from a.py\ncopy to b.py\n"
+        "diff --git a/c.py b/c.py\n--- a/c.py\n+++ b/c.py\n@@ -1 +1 @@\n-x\n+y\n"
+    )
+    assert diff_file_paths(diff) == (
+        ("docs/auth.md", "src/auth.py"),
+        ("b.py", "a.py"),
+        ("c.py",),
+    )

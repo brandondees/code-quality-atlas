@@ -47,10 +47,16 @@ _SEVERITIES = frozenset({"blocker", "major", "minor", "nit"})
 _ROUND = re.compile(r"^## Round\s+(\d+)\s+[—–-]\s+(.*)\s*$", re.MULTILINE)
 _MARKER = re.compile(r"<!--\s*atlas-review round:(\d+)\b")
 _HEADING = re.compile(r"^\*\*(Blocker|Major|Minor|Nit)\s*·\s*([^*\n]+?)\*\*\s*(.*)$")
-_NONE = re.compile(
-    r"no new findings|nothing new at or above|no findings\b|without findings"
-    r"|zero findings|\b0 findings\b",
-    re.IGNORECASE,
+# A round title is read in parts: an em or en dash, a spaced hyphen, a
+# semicolon or a colon ends one part and starts the next.
+# The pattern takes no whitespace itself (the caller strips each part),
+# so a long run of spaces is not rescanned from every position.
+_TITLE_PART = re.compile(r"[—–;:]|(?<=\s)-(?=\s)")
+# A part says there are none when it is a none phrase and nothing more,
+# or a none phrase and its floor (``at or above ...``).
+_NONE_PART = re.compile(
+    r"(?i)(?:(?:no new findings|no findings|without findings|zero findings"
+    r"|0 findings)(?:\s+at\s+or\s+above\b.*)?|nothing new at or above\b.*)"
 )
 # A sentence opens with the canonical lead. A sentence that only
 # contains the phrase does not.
@@ -403,10 +409,14 @@ def _first_paragraph(body: str) -> str:
 def _sentences(paragraph: str) -> tuple[str, ...]:
     """Sentences in one paragraph.
 
-    A bold close ``.**`` is the end of the sentence even when the next
-    sentence follows with no space.
+    A sentence ends at ``.``, ``!`` or ``?`` followed by whitespace, or
+    followed by one or more ``*`` (a bold or italic close such as
+    ``.**``). The whole run of stars stays with the sentence it closes,
+    whether the next sentence follows after a space or with none. A
+    close such as ``.)`` or ``."`` is not an end, with or without a
+    space after it.
     """
-    chunks = re.split(r"([.!?]\*+(?=\S)|[.!?]\s+)", paragraph)
+    chunks = re.split(r"([.!?]\*+\s*|[.!?]\s+)", paragraph)
     sentences: list[str] = []
     index = 0
     while index < len(chunks):
@@ -423,21 +433,46 @@ def _sentences(paragraph: str) -> tuple[str, ...]:
     return tuple(sentences)
 
 
+# The gate failure for a stored ``parse_gap``: ``review_has_parse_gap``
+# is true for any round with zero parsed findings and no none-assertion,
+# whatever its heading says.
+PARSE_GAP_FAILURE = "no findings were parsed and the round does not say there are none"
+
+
 def _opens_canonical(sentence: str) -> bool:
     return _CANONICAL_LEAD.match(sentence) is not None
+
+
+def _title_says_none(title: str) -> bool:
+    return any(
+        _NONE_PART.fullmatch(part.strip().rstrip(".!"))
+        for part in _TITLE_PART.split(title)
+    )
 
 
 def findings_expected(title: str, body: str = "") -> bool:
     """Zero parsed findings is a gap unless this round says there are none.
 
-    The none-assertion is the title, or a sentence in the first
-    paragraph after the round heading that opens with the canonical
-    lead: ``No findings at or above``, ``No new findings at or above``,
-    or ``Nothing new at or above``, optionally bold. HTML comments are
-    not part of that paragraph. A later paragraph does not clear the
-    gap, and neither does a sentence that only contains the phrase.
+    The none-assertion is a part of the title that is a none phrase
+    (``no findings``, ``no new findings``, ``nothing new at or above``,
+    ``without findings``, ``zero findings`` or ``0 findings``, in any
+    letter case) with nothing after it but an ``at or above ...`` floor
+    and a closing full stop or exclamation mark, or a sentence in the first paragraph after
+    the round heading that opens with the canonical lead: ``No
+    findings at or above``, ``No new findings at or above``, or
+    ``Nothing new at or above``, optionally bold. The title's parts are
+    the text between dashes, spaced hyphens, semicolons and colons, so
+    ``APPROVE — no findings`` clears the gap. A part that only
+    contains a none phrase, such as ``3 findings, last round had no
+    findings`` or ``notes: no findings rule discussion``, does not
+    (issue #671); a comma or a parenthesis does not end a part, so
+    ``APPROVE, no findings`` does not clear it either. The other parts
+    are not read: ``3 findings — no findings at or above Major`` still
+    clears the gap. HTML comments are
+    not part of the first paragraph. A later paragraph does not clear
+    the gap, and neither does a sentence that only contains the phrase.
     """
-    if _NONE.search(title) is not None:
+    if _title_says_none(title):
         return False
     return not any(
         _opens_canonical(sentence) for sentence in _sentences(_first_paragraph(body))
@@ -713,9 +748,7 @@ def load_directory(path: Path, *, head: str | None = None) -> dict[str, Any]:
         if "candidate" not in payload:
             failures.append(f"{file.name}: reference row has no candidate")
             if _flag(payload, "parse_gap"):
-                failures.append(
-                    f"{file.name}: heading announces findings that were not parsed"
-                )
+                failures.append(f"{file.name}: {PARSE_GAP_FAILURE}")
             continue
         results.append(_score_file(file.name, payload, trusted))
     failures.extend(_directory_failures(results, head))
@@ -757,7 +790,7 @@ def _score_file(
         scored = score(reference, candidate)
         failures = list(_head_pair_failures(name, candidate, run))
         if _flag(payload, "parse_gap"):
-            failures.append(f"{name}: heading announces findings that were not parsed")
+            failures.append(f"{name}: {PARSE_GAP_FAILURE}")
         comparison = [
             f"{name}: {item}"
             for item in gate_failures(reference, candidate, scored, run=run)
@@ -771,9 +804,7 @@ def _score_file(
             for item in gate_failures(reference, candidate, scored, run=run)
         ]
         if row.parse_gap:
-            comparison.append(
-                f"{name}: heading announces findings that were not parsed"
-            )
+            comparison.append(f"{name}: {PARSE_GAP_FAILURE}")
         failures = comparison
         calibration = True
     entered = payload.get("input")

@@ -931,3 +931,41 @@ def test_a_nested_setup_file_lands_through_the_write_endpoint():
         for c in api.calls
         if c[0] == "exec" and "mkdir" in c[2] and "requirements" in c[2]
     ]
+
+
+# ------------------------------------------------------- setup spans
+
+
+def test_the_setup_events_mirror_into_trace_spans():
+    """The Phoenix-trace view of the same run the JSONL events hold: the
+    create, the policies, the interpreter resolution, the setup commands
+    and the body's exec each become one span named their step."""
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import TelemetrySpanSink, memory_trace
+
+    trace, exporter = memory_trace(lambda text: text)
+    sink = TelemetrySpanSink(trace.tracer, lambda text: text)
+    clock = FakeClock()
+    report = run_session(
+        FakeSprites(rules=DENY_EGRESS),
+        MemoryLedger(),
+        lambda session: session.exec("body", "true") and "done",
+        name=NAME,
+        deadline_s=120.0,
+        clock=clock,
+        telemetry=Telemetry(clock, None, scrub=str, mirror=sink),
+        setup=SetupSpec((SETUP_ECHO,)),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    trace.shutdown()
+    names = {span.name for span in exporter.get_finished_spans()}
+    assert {
+        "create sprite",
+        "set deny-all",
+        "read back",
+        "memory limit",
+        "resolve trusted python",
+        "setup command 1",
+        "egress check",
+    } <= names
+    assert "body" in names

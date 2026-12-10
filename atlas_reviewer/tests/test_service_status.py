@@ -6,6 +6,7 @@ a review failure."""
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -35,8 +36,10 @@ from atlas_reviewer.service_status import (
     CHECK_NAME,
     COMPLETED,
     FAILED,
+    INCOMPLETE,
     INTERNAL_ERROR,
     KEY_REFUSED,
+    NO_LENS,
     POST_FAILED,
     REFUSED,
     SIZE_CAP,
@@ -66,7 +69,7 @@ BOT = "code-quality-atlas[bot]"
 APP_ID = "12345"
 EVENT = PrEvent(REPO, 7, SHA_A)
 REPORT = ReviewReport(
-    (),
+    ("hunting-silent-failures",),
     (),
     "Diff coverage after the model calls: COMPLETE.",
     (),
@@ -197,6 +200,13 @@ class GitHub:
                 return HttpResponse(override, {}, b"")
         return None
 
+    def _patch_check(self, url, body):
+        check_id = int(url.rsplit("/", 1)[1])
+        for run in self.check_runs:
+            if run["id"] == check_id:
+                run["status"] = json.loads(body).get("status", run.get("status"))
+        return HttpResponse(200, {}, json.dumps({"id": check_id}).encode())
+
     def request(self, method, url, headers, body, timeout_s, max_bytes=None):
         self.calls.append((method, url, body))
         self.limits.append((url, max_bytes))
@@ -225,18 +235,21 @@ class GitHub:
             )
         if method == "POST" and url.endswith("/check-runs"):
             payload = json.loads(body)
+            # The first run keeps the id the older tests name; a head
+            # reviewed again (#1112) gains a second, newer run.
+            check_id = 55 + len(self.check_runs)
             self.check_runs.append(
                 {
-                    "id": 55,
+                    "id": check_id,
                     "name": payload["name"],
                     "head_sha": payload["head_sha"],
                     "app": {"id": int(APP_ID)},
                     "status": payload.get("status", "queued"),
                 }
             )
-            return HttpResponse(201, {}, b'{"id": 55}')
+            return HttpResponse(201, {}, json.dumps({"id": check_id}).encode())
         if method == "PATCH" and "/check-runs/" in url:
-            return HttpResponse(200, {}, b'{"id": 55}')
+            return self._patch_check(url, body)
         if method == "GET" and _is_review_list(url):
             if self.review_list_status != 200:
                 return HttpResponse(self.review_list_status, {}, b"")
@@ -332,7 +345,7 @@ def _review_bodies(github: GitHub, method: str) -> list[dict[str, object]]:
 def test_reason_class_reads_only_the_fixed_labels():
     cap = (
         "review exited 3: \natlas-reviewer: source tree refused: "
-        "BASE is 9500 bytes, over the 9437184-byte upload cap"
+        "BASE is 134217729 bytes, over the 134217728-byte upload cap"
     )
     assert reason_class("superseded") == SUPERSEDED
     assert reason_class("review deadline") == "deadline"
@@ -361,15 +374,15 @@ def test_no_part_of_the_childs_stderr_reaches_a_status_body():
     """The mapping picks a class from the tail by pattern; the tail's own
     text -- where a secret or a path could sit -- is never returned."""
     tail = (
-        "review exited 3: source tree refused: BASE is 9500 bytes, over "
-        "the 9437184-byte upload cap; SECRET_TOKEN_VALUE was here"
+        "review exited 3: source tree refused: BASE is 134217729 bytes, over "
+        "the 134217728-byte upload cap; SECRET_TOKEN_VALUE was here"
     )
     reason = reason_class(tail)
     body = status_body(EVENT, REFUSED, reason)
     assert reason == SIZE_CAP
     assert "SECRET_TOKEN_VALUE" not in body
-    assert "BASE is 9500" not in body
-    assert "9437184" not in body
+    assert "BASE is 134217729" not in body
+    assert "134217728" not in body
 
 
 def test_phase_for_error_sorts_refusals_from_failures():
@@ -399,6 +412,24 @@ def test_the_conclusions_map_the_outcomes():
     assert conclusion_for(FAILED) == "failure"
     assert conclusion_for(REFUSED) == "neutral"
     assert conclusion_for(SUPERSEDED) == "neutral"
+
+
+def test_the_partial_reviews_map_to_the_honest_conclusions():
+    """The 2026-12-09 live review's honesty rule: a review that posted
+    with every lens unrun never concludes success, and one that posted
+    with some lenses run but files unread is neutral -- partially judged,
+    the same convention that makes a refusal neutral."""
+    assert conclusion_for(NO_LENS) == "failure"
+    assert conclusion_for(INCOMPLETE) == "neutral"
+
+
+def test_the_partial_reviews_have_their_own_fixed_sentences():
+    for phase in (INCOMPLETE, NO_LENS):
+        body = status_body(EVENT, phase)
+        assert EVENT.head_sha[:12] in body
+        assert status_marker_for(status_key(EVENT)) in body
+    assert "no lens" in check_summary(EVENT, NO_LENS).lower()
+    assert "incomplete" in check_summary(EVENT, INCOMPLETE).lower()
 
 
 def test_the_status_body_is_fixed_text_and_the_marker():
@@ -446,6 +477,60 @@ def test_the_ack_creates_one_in_progress_check_run(monkeypatch):
     assert _review_calls(github) == []
 
 
+def test_a_review_asked_for_again_starts_its_own_check_run(monkeypatch):
+    """#1112: the head's finished run stays as the first review's result;
+    the second review's ack creates a new run, and its own terminal
+    state updates that new run, not the first."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    again = replace(EVENT, rerun=31)
+    assert publisher.publish(again, STARTED) == ""
+    assert [run["id"] for run in github.check_runs] == [55, 56]
+    assert publisher.publish(again, COMPLETED) == ""
+    assert _check_calls(github).count(("POST", f"{_BASE}/check-runs")) == 2
+    patched = [
+        url.rsplit("/", 1)[1]
+        for method, url, _body in github.calls
+        if method == "PATCH" and "/check-runs/" in url
+    ]
+    assert patched == ["55", "56"]
+    assert [run["status"] for run in github.check_runs] == ["completed", "completed"]
+
+
+def test_a_retry_of_a_review_asked_for_again_keeps_its_run(monkeypatch):
+    """The second review's own retry finds its run still in progress and
+    updates it; only a completed run is left behind."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    again = replace(EVENT, rerun=31)
+    assert publisher.publish(again, STARTED) == ""
+    assert publisher.publish(again, STARTED) == ""
+    assert [run["id"] for run in github.check_runs] == [55, 56]
+
+
+def test_a_first_review_never_starts_a_second_check_run(monkeypatch):
+    """Without the re-review mark a completed run is updated in place, as
+    a redelivered or retried head always was."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="checks")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, COMPLETED) == ""
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert [run["id"] for run in github.check_runs] == [55]
+
+
+def test_a_review_asked_for_again_has_its_own_status_key():
+    again = replace(EVENT, rerun=31)
+    assert status_key(again) == f"{status_key(EVENT)}#rerun-31"
+    assert status_marker_for(status_key(EVENT)) not in status_marker_for(
+        status_key(again)
+    )
+
+
 def test_a_terminal_state_updates_the_same_check_run(monkeypatch):
     """A retry or a redelivered webhook finds the run the ack created and
     updates it -- never a second run at the same head."""
@@ -489,6 +574,28 @@ def test_a_posted_review_closes_the_check_run_as_success(monkeypatch):
     )
     assert created["conclusion"] == "success"
     assert created["status"] == "completed"
+
+
+def test_the_partial_completions_close_the_status_review(monkeypatch):
+    """A partial completion is a completion: on the comment path it
+    updates the head's status review in place with its own sentence --
+    never a second entry, and never a review where none exists."""
+    github = GitHub()
+    publisher = _publisher(github, monkeypatch, tier="comment")
+    assert publisher.publish(EVENT, STARTED) == ""
+    assert publisher.publish(EVENT, NO_LENS) == ""
+    assert publisher.publish(EVENT, INCOMPLETE) == ""
+    puts = [
+        json.loads(body)
+        for method, url, body in github.calls
+        if method == "PUT" and "/reviews/" in url
+    ]
+    assert [body["body"] for body in puts] == [
+        status_body(EVENT, NO_LENS),
+        status_body(EVENT, INCOMPLETE),
+    ]
+    # And no second status review was ever created.
+    assert _review_calls(github).count(("POST", _REVIEWS_URL)) == 1
 
 
 def test_a_refused_check_run_write_degrades_to_the_comment_path(monkeypatch):
@@ -1358,7 +1465,7 @@ def test_the_ack_precedes_the_child_so_a_staging_refusal_is_visible(tmp_path):
             False,
             error=(
                 "review exited 3: \natlas-reviewer: source tree refused: "
-                "BASE is 9500 bytes, over the 9437184-byte upload cap"
+                "BASE is 134217729 bytes, over the 134217728-byte upload cap"
             ),
         )
 
@@ -1393,6 +1500,71 @@ def test_a_posted_review_completes_the_status(tmp_path):
     _worker(
         board,
         lambda event, cancel: ReviewRun(True, REPORT),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, COMPLETED, "", False),
+    ]
+
+
+def test_a_review_that_ran_no_lens_closes_failure_not_success(tmp_path):
+    """The 2026-12-09 live review's honesty defect, through the worker's
+    observable output: a review whose every lens failed to run posted
+    through exit 4 (a postable exit) and its check run concluded
+    success. A posted draft that names no lens run closes the check run
+    `failure` -- the service ran nothing that judged the code."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    ran_none = replace(REPORT, lenses_run=(), coverage_complete=False)
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, ran_none),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, NO_LENS, "", False),
+    ]
+
+
+def test_an_incomplete_review_closes_neutral(tmp_path):
+    """Some lenses ran and the draft's coverage flag says files were
+    left unread: the check run is `neutral` -- partially judged -- the
+    convention the refusal phases already keep."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    partial = replace(REPORT, coverage_complete=False)
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, partial),
+        publisher=lambda event, report: False,
+        status=status,
+        root=tmp_path,
+    ).run_one()
+    assert status.updates == [
+        (SHA_A, STARTED, "", False),
+        (SHA_A, INCOMPLETE, "", False),
+    ]
+
+
+def test_a_draft_that_does_not_say_coverage_still_completes(tmp_path):
+    """A pre-#702 draft's status line names no coverage flag: the
+    completed review it always was, the report's unknown coverage not
+    turned into a verdict the draft never made."""
+    board = Board(tmp_path / "queue.json")
+    board.enqueue(EVENT)
+    status = RecordingStatus()
+    unsaid = replace(REPORT, coverage_complete=None)
+    _worker(
+        board,
+        lambda event, cancel: ReviewRun(True, unsaid),
         publisher=lambda event, report: False,
         status=status,
         root=tmp_path,

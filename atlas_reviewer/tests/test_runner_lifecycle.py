@@ -21,6 +21,7 @@ from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
 from atlas_reviewer.fakes import _UPLOAD_RE, ExecRule, FakeSprites, MemoryLedger
 from atlas_reviewer.interpreter import PYTHON_TAG
 from atlas_reviewer.ports import (
+    WAKEFULNESS_LEASE,
     BoundaryError,
     NotFoundError,
     RateLimitedError,
@@ -34,6 +35,8 @@ from atlas_reviewer.runner import (
     CONTROL_RETRIES,
     CONTROL_RETRY_MAX_S,
     DEFAULT_CREATE_RETRIES,
+    DELETE_SETTLE_RECHECK_CAP,
+    DENY_ALL,
     DETACHED_LONG_POLL_GAP_S,
     DETACHED_LONG_POLL_MARGIN_S,
     DETACHED_LONG_POLL_MIN_WAIT_S,
@@ -92,6 +95,7 @@ from atlas_reviewer.runner import (
     parse_exit,
     parse_paths,
     parse_probe,
+    prepare_sprite,
     probe_concurrently,
     probe_runner,
     probe_script,
@@ -101,8 +105,10 @@ from atlas_reviewer.runner import (
     strip_start,
     sweep,
 )
-from atlas_reviewer.source_archive import UnpackLimits
-from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, REFRESH_S
+from atlas_reviewer.source_archive import DEFAULT_ARCHIVE_BYTES, UnpackLimits
+from atlas_reviewer.sprite_hold import HOLD_BUDGET_S, HOLD_SCRIPT_TAG, REFRESH_S
+from atlas_reviewer.sprites2 import Sprites2Client
+from atlas_reviewer.sprites_api import SpritesClient
 from atlas_reviewer.telemetry import ERROR, Telemetry
 
 from .helpers import (
@@ -1055,11 +1061,13 @@ def test_a_rate_limited_exec_is_retried_on_the_short_schedule(monkeypatch):
 
 def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
     """A 429 whose Retry-After asks for more than the schedule's first wait
-    is waited out for exactly the asked-for seconds (clamped only at the
-    response cap) -- the honored value, not the schedule's, is what the
-    retry sleeps."""
+    is waited out for the asked-for seconds (clamped only at the response
+    cap) times the upward jitter -- the honored value, not the schedule's,
+    is what the retry sleeps. The jitter is pinned to the top of its range,
+    so a wait that lost the multiplier sleeps 30s and fails here."""
     slept: list[float] = []
     monkeypatch.setattr("atlas_reviewer.runner._sleep", slept.append)
+    monkeypatch.setattr("atlas_reviewer.runner.random.uniform", lambda low, high: high)
     api = _flaky(
         "exec",
         RateLimitedError("Sprites HTTP 429 for POST", retry_after=30.0),
@@ -1070,8 +1078,8 @@ def test_an_exec_429s_retry_after_is_honored_over_the_schedule(monkeypatch):
     assert ops(api).count("exec") == _exec_count() + 1
     assert len(slept) == 1
     # The honored Retry-After is jittered upward, never earlier than the
-    # header says: at least the asked-for 30s, at most a tenth more.
-    assert 30.0 <= slept[0] <= 33.0
+    # header says: the asked-for 30s, and here the whole tenth more.
+    assert slept[0] == pytest.approx(33.0)
 
 
 def test_a_stalled_refusal_on_an_exec_is_attempted_exactly_once(monkeypatch):
@@ -1520,6 +1528,9 @@ def test_a_create_gate_limits_how_many_creates_run_at_once():
         if e.phase == "create" and e.step == "waited for a create slot"
     ]
     assert len(queued) == 1 and queued[0].fields["waited_s"] >= 0.1
+    # The wait is the event's own span: its duration is the queued time
+    # the field records, so the mirrored trace span is timed for it.
+    assert queued[0].duration_s >= 0.1
 
 
 def test_a_create_slot_that_never_frees_degrades_before_any_create():
@@ -1582,15 +1593,78 @@ def test_a_lens_runner_name_has_a_twelve_digit_suffix_and_fits_a_dns_label():
     assert len(name) <= 63
 
 
-def test_the_whole_runner_name_with_its_nonce_fits_the_dns_label():
-    """The per-attempt nonce rides the base: a 13-digit pull request
-    number -- the largest the 63-character DNS label admits once the
-    nonce's `-` and four hex digits are appended -- keeps the whole name
-    a label."""
+def test_the_per_attempt_nonce_is_ten_hex_digits():
+    """Forty bits per attempt (issue #1037): a nonce cut back to
+    `token_hex(2)` -- the four digits it was -- fails the length, and the
+    budget the next two tests pin is counted against this width."""
+    from atlas_reviewer.runner import _next_nonce
+
+    nonce = _next_nonce()
+    assert len(nonce) == 10 and all(c in "0123456789abcdef" for c in nonce)
+
+
+def test_the_longest_in_budget_runner_name_is_exactly_the_dns_label():
+    """A 7-digit pull request number with a real nonce is 63 characters,
+    the whole label: a nonce or a digest one digit wider would pass 63,
+    and a limit moved off 63 would break the equality."""
+    from atlas_reviewer.runner import (
+        MAX_RUNNER_NAME_CHARS,
+        _Attempt,
+        _next_nonce,
+        lens_runner_name,
+    )
+
+    event = PrEvent("example-org/example-app", 9_999_999, "b" * 40)
+    name = _Attempt(lens_runner_name(event, "any-lens"), _next_nonce()).name
+    assert len(name) == MAX_RUNNER_NAME_CHARS == 63
+
+
+def test_an_owned_name_over_the_dns_label_is_refused_before_any_create():
+    """An 8-digit pull request number puts the nonce-bearing name at 64
+    characters. `run_disposable` creates nothing under it and does not
+    shorten it: the run fails with the length named, no API call is
+    made, and the ledger ends empty. Without the check in `_provision`
+    the fake would create the 64-character name and the run complete."""
     from atlas_reviewer.runner import lens_runner_name
 
-    event = PrEvent("example-org/example-app", 9_999_999_999_999, "b" * 40)
-    assert len(f"{lens_runner_name(event, 'any-lens')}-9f2e") <= 63
+    event = PrEvent("example-org/example-app", 10_000_000, "b" * 40)
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api,
+        ledger,
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=lens_runner_name(event, "any-lens"),
+        deadline_s=60.0,
+        clock=FakeClock(),
+        unique_names=True,
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "64 characters, over the 63-character DNS label" in outcome.report.note
+    assert api.calls == []
+    assert ledger.pending() == ()
+
+
+def test_a_callers_exact_name_over_the_dns_label_is_refused_too():
+    """The length check does not depend on the nonce: a run without
+    `unique_names` keeps the caller's exact name, and a 64-character one
+    is refused the same way, with no API call and an empty ledger. A
+    check that only held owned runs (`run.owned_names and len(...)`)
+    would let the fake create this name and the run complete."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api,
+        ledger,
+        RunnerJob(SOURCE_TARBALL, TOOLS),
+        name="cqa-" + "x" * 60,
+        deadline_s=60.0,
+        clock=FakeClock(),
+    )
+    assert outcome.report.status is RunnerStatus.FAILED
+    assert "64 characters, over the 63-character DNS label" in outcome.report.note
+    assert api.calls == []
+    assert ledger.pending() == ()
 
 
 def test_a_rate_limit_wait_that_passes_the_deadline_starts_no_create(monkeypatch):
@@ -2033,6 +2107,64 @@ def test_network_policy_sent_is_deny_all():
     api = FakeSprites(rules=OK_RULES)
     run(api)
     assert api.policies_sent == [(NAME, [{"action": "deny", "domain": "*"}])]
+
+
+def test_a_sweep_leaves_another_backends_record_alone(tmp_path):
+    """A 404 from one organization is not evidence about another: a
+    record annotated with a different backend stays in the ledger
+    untouched -- not checked, not cleared -- and the result says why,
+    so a backend switch cannot leak the other org's billed runners
+    behind a clean teardown report."""
+    from atlas_reviewer.ledger import FileLedger
+
+    path = tmp_path / "runners.ledger"
+    path.write_text(
+        "cqa-rev-20261207-220000-aaaaaa sprites1\ncqa-rev-20261207-220000-bbbbbb\n",
+        encoding="utf-8",
+    )
+    api = FakeSprites()
+    ledger = FileLedger(path, backend="sprites2")
+    ledger.record(NAME)  # this sweep's own backend
+    results = sweep(api, ledger, backend="sprites2")
+    assert results[NAME] == Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False)
+    assert results["cqa-rev-20261207-220000-aaaaaa"].kept == "recorded under sprites1"
+    assert results["cqa-rev-20261207-220000-bbbbbb"].kept == "recorded before backends"
+    assert set(ledger.pending()) == {
+        "cqa-rev-20261207-220000-aaaaaa",
+        "cqa-rev-20261207-220000-bbbbbb",
+    }
+
+
+def test_the_default_backends_sweep_still_clears_a_legacy_record(tmp_path):
+    """A record written before backends existed belongs to the default
+    organization's era, so the default backend's sweep treats its 404 as
+    absence exactly as it always did."""
+    from atlas_reviewer.ledger import FileLedger
+
+    path = tmp_path / "runners.ledger"
+    path.write_text("cqa-rev-20261207-220000-bbbbbb\n", encoding="utf-8")
+    api = FakeSprites()
+    results = sweep(api, FileLedger(path), backend="sprites1")
+    assert results == {
+        "cqa-rev-20261207-220000-bbbbbb": Swept(
+            CleanupStatus.DESTROYED_VERIFIED, deleted=False
+        )
+    }
+    assert FileLedger(path).pending() == ()
+
+
+def test_a_sweep_clears_a_record_annotated_for_its_own_backend(tmp_path):
+    """A record annotated with the sweeping backend is this sweep's
+    business: the 404 is absence in the organization the record names,
+    and the record clears."""
+    from atlas_reviewer.ledger import FileLedger
+
+    path = tmp_path / "runners.ledger"
+    path.write_text(f"{NAME} sprites2\n", encoding="utf-8")
+    api = FakeSprites()
+    results = sweep(api, FileLedger(path, backend="sprites2"), backend="sprites2")
+    assert results == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False)}
+    assert FileLedger(path, backend="sprites2").pending() == ()
 
 
 def test_destroy_is_idempotent_and_sweep_clears_leftovers():
@@ -2651,9 +2783,13 @@ def test_an_archive_that_would_unpack_past_a_cap_is_refused_before_any_sprite(
     assert (api.calls, ledger.pending()) == ([], ())
 
 
-def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exists():
+def test_an_archive_over_the_archive_cap_is_refused_before_any_sprite_exists():
+    """The cap is the limits object's own (`max_archive_bytes`), not the
+    exec request's stdin limit the old upload rode under: a default-capped
+    check refuses at 128 MiB, and the same check with a lowered limits
+    object refuses at that cap, naming it."""
     api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
-    too_big = b"x" * (10 * 1024 * 1024 + 1)
+    too_big = b"x" * (DEFAULT_ARCHIVE_BYTES + 1)
     telemetry = Telemetry(FakeClock())
     outcome = run_disposable(
         api, ledger, RunnerJob(too_big, TOOLS), name=NAME, deadline_s=60.0,
@@ -2662,7 +2798,8 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     assert outcome.report.status is RunnerStatus.FAILED
     assert outcome.report.cleanup is CleanupStatus.NOT_CREATED
     assert outcome.report.note == (
-        "source archive is 10485761 bytes, over the 10485760-byte "
+        f"source archive is {DEFAULT_ARCHIVE_BYTES + 1} bytes, over the "
+        f"{DEFAULT_ARCHIVE_BYTES}-byte "
         "upload limit; no runner was created"
     )
     assert outcome.results == ()
@@ -2672,11 +2809,95 @@ def test_an_archive_over_the_exec_stdin_limit_is_refused_before_any_sprite_exist
     assert events == [("upload", "size check", "error")]
 
 
+def test_an_archive_over_a_configured_cap_is_refused_at_that_cap():
+    """The operator's `ATLAS_MAX_ARCHIVE_BYTES` rides the limits object
+    (`source_limits`), so the runner's own check refuses at the
+    configured cap, not only at the default: the raise is real end to
+    end, and a lowered one narrows the same way."""
+    api, ledger = FakeSprites(rules=OK_RULES), MemoryLedger()
+    too_big = b"x" * 11
+    outcome = run_disposable(
+        api, ledger, RunnerJob(
+            too_big, TOOLS, unpack=UnpackLimits(max_archive_bytes=10)
+        ),
+        name=NAME, deadline_s=60.0, clock=FakeClock(),
+    )  # fmt: skip
+    assert outcome.report.note == (
+        "source archive is 11 bytes, over the 10-byte upload limit; "
+        "no runner was created"
+    )
+    assert api.calls == []
+
+
 def test_the_chunked_fallback_does_not_wait_for_a_stdin_eof():
     api = chunked_only(FakeSprites(rules=OK_RULES))
     run(api)
     (script,) = [s for s in exec_timeouts(api) if "cat > " in s]
     assert f"head -c {len(SOURCE_TARBALL)} | {{ cat > " in script
+
+
+def test_the_fallback_refuses_an_archive_its_deadline_cannot_chunk(monkeypatch):
+    """The fallback's feasibility gate: an archive whose chunk count
+    cannot fit the run's remaining deadline at the floor per-exec cost is
+    refused before any chunk is sent, naming the size, the chunk count
+    and the bound -- hundreds of doomed exchanges the deadline would
+    eventually stop anyway is not a transfer."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 4)
+
+    def body(session):
+        session.upload(payload, "/tmp/one-shot", "source upload")
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=1.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.FAILED
+    assert "chunk execs" in report.note
+    assert not [c for c in api.calls if c[0] == "exec" and "cat" in c[2]]
+
+
+def test_the_fallback_admits_an_archive_its_deadline_can_chunk(monkeypatch):
+    """The gate is the deadline's, not a fixed size: the same archive
+    refusal clears once the run has the time the chunk count's floor
+    cost needs."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 4)
+
+    def body(session):
+        session.upload(payload, "/tmp/one-shot", "source upload")
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED
+    chunk_execs = [c for c in api.calls if c[0] == "exec" and "cat" in c[2]]
+    assert len(chunk_execs) == 4
+
+
+def test_the_fallback_streams_its_chunks_off_the_archive():
+    """The chunks are sliced per exec, never materialized as a second
+    whole-archive list: the upload of an archive at the ceiling holds the
+    bytes once. Pinned on the slice arithmetic -- the chunk count is the
+    ceiling of the size over the chunk size, and the last chunk carries
+    the remainder -- which the old list build also satisfied but a
+    whole-archive copy does not need to exist for."""
+    api = chunked_only(FakeSprites(rules=OK_RULES))
+    payload = _pattern_bytes(UPLOAD_CHUNK_BYTES * 3 + 137)
+
+    def body(session):
+        session.upload(payload, "/tmp/one-shot", "source upload")
+        return "uploaded"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0, clock=FakeClock()
+    )
+    assert report.status is RunnerStatus.COMPLETED
+    sizes = [len(c) for c in api.stdin_seen if c]
+    assert sizes == [UPLOAD_CHUNK_BYTES] * 3 + [137]
 
 
 @dataclass
@@ -2909,6 +3130,12 @@ def test_an_unreadable_digest_exhausting_the_budget_fails_closed(monkeypatch):
         "the guest does not hold the bytes sent after 4 whole-file writes"
         in outcome.report.note
     )
+    # The exhaustion names the last read's own failure, so the note says
+    # why no write verified and not only that none did.
+    assert (
+        "; the last digest read: source upload: the digest read-back failed"
+        in outcome.report.note
+    )
     assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     reads = [e for e in telemetry.events if e.step == "digest read failed"]
     assert [e.fields["attempt"] for e in reads] == [1, 2, 3, 4]
@@ -2979,6 +3206,34 @@ def test_the_chunked_fallback_quotes_the_paths_it_builds(monkeypatch):
     assert span.fields["runner_received"] == len(payload)
     assert span.fields["digest"] == "verified"
     assert seen[path] == payload
+
+
+def test_the_fake_removes_a_quoted_path_from_its_file_model(monkeypatch):
+    """The fake's `rm -f` answer unquotes the path the way its read-backs
+    do: a file written under a path with a space is gone from the fake's
+    guest after the quoted `rm -f` exec. A handler that pops the quoted
+    token as the key leaves the file in place, and the model would then
+    answer a later read-back from a file the guest no longer holds."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: None)
+    api = FakeSprites(rules=OK_RULES)
+    path = "/tmp/atlas-upload dir with space.tar"
+
+    seen: list[bool] = []
+
+    def body(session):
+        session.upload(b"payload", path, "space-path upload")
+        seen.append(path in api._get(NAME).files)
+        code, _ = session.exec("removal", f"rm -f {shlex.quote(path)}")
+        assert code == 0
+        seen.append(path in api._get(NAME).files)
+        return "removed"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=600.0,
+        clock=FakeClock(), telemetry=Telemetry(FakeClock()),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert seen == [True, False]
 
 
 def test_a_404_from_the_digest_readback_is_not_a_fallback_trigger(monkeypatch):
@@ -3586,10 +3841,241 @@ def test_a_guest_without_the_tasks_socket_long_polls_instead(monkeypatch):
     assert waits and all(w <= DETACHED_LONG_POLL_GAP_S for w in waits)
 
 
-def test_a_detached_wait_does_not_hold_the_exec_lock():
+def test_a_lease_wakefulness_runner_leases_early_and_never_asks_the_socket(
+    monkeypatch,
+):
+    """The Sprites 2 wakefulness decision at the runner: the control-plane
+    lease is taken at provisioning, before the first long-running
+    command, and the guest Tasks socket is never probed and never held --
+    the beta image's socket file exists but its Tasks POST fails (the
+    2026-12-09 live review), so any hold attempt is the failure that
+    broke every runner there. The detached execs' polls are long polls,
+    the request itself the activity."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+    class Beta(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+    api = Beta(rules=OK_RULES, detached_polls=2)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    sequence = ops(api)
+    # The lease lands right after the create settles, before the first
+    # exec -- the first long-running command is whatever provisioning or
+    # staging runs next.
+    assert sequence[0] == "create"
+    assert sequence[1] == "keep_awake"
+    assert sequence.index("exec") > 1
+    scripts = _scripts(api)
+    assert not any("atlas-task-hold" in s for s in scripts)
+    assert not any(HOLD_SOCKET_TAG in s for s in scripts)
+    polls = [s for s in scripts if DETACHED_POLL_TAG in s]
+    assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+
+
+def test_a_lease_wakefulness_runner_whose_lease_fails_still_runs(monkeypatch):
+    """A lease the API keeps refusing is never fatal on a
+    lease-wakefulness runner: the failure is recorded with its evidence,
+    and the execs' long polls are the activity path the runner falls
+    back to -- the runner does not fail the way a refused guest hold
+    fails a tasks-wakefulness one."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    attempts: list[str] = []
+
+    class LeaseFails(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = LeaseFails(rules=OK_RULES, detached_polls=2)
+    telemetry = Telemetry(FakeClock())
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert attempts, "no lease was attempted"
+    failed = [
+        e for e in telemetry.events if e.step == "lease failed; long polls stand in"
+    ]
+    assert len(failed) == 1, [e.step for e in telemetry.events]
+    assert failed[0].status == "error"
+    assert failed[0].error.endswith("Sprites HTTP 403 for POST keep-awake")
+    scripts = _scripts(api)
+    polls = [s for s in scripts if DETACHED_POLL_TAG in s]
+    assert polls and all(DETACHED_LONG_POLL_TAG in s for s in polls)
+
+
+def test_a_tasks_wakefulness_runner_takes_no_provisioning_lease():
+    """Sprites 1 behavior, byte-identical: the create path takes no
+    keep-awake lease at all -- the guest Tasks socket is that backend's
+    wakefulness, exactly as before."""
+    api = FakeSprites(rules=OK_RULES)
+    outcome = run(api)
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert [c for c in api.calls if c[0] == "keep_awake"] == []
+
+
+def test_a_lagging_delete_settle_is_rechecked_and_verified(monkeypatch):
+    """The beta's read-after-delete lag (the 2026-12-09 sweep): a delete
+    the control plane confirmed was followed by an existence check that
+    still reported the Sprite present, and every runner read as destroy
+    NOT verified. A backend that names settle re-checks waits the lag
+    out on the bounded schedule -- each attempt its own recorded span --
+    and a check that clears verifies the destroy with the ledger
+    cleared."""
+    monkeypatch.setattr(
+        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
+    )
+    clock = FakeClock()
+
+    class LaggyDelete(FakeSprites):
+        delete_settle_rechecks = 3
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.checks = 0
+
+        def exists(self, name):
+            self.checks += 1
+            if self.checks == 1:
+                return True
+            return FakeSprites.exists(self, name)
+
+    api = LaggyDelete(rules=OK_RULES)
+    ledger = MemoryLedger()
+    telemetry = Telemetry(clock)
+    outcome = run_disposable(
+        api, ledger, RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=clock, telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.COMPLETED, outcome.report.note
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+    steps = [(e.phase, e.step) for e in telemetry.events]
+    assert ("verify", "existence re-check 1") in steps
+    assert ("verify", "delete settle wait") in steps
+    waits = [e for e in telemetry.events if e.step == "delete settle wait"]
+    assert waits[0].fields == {
+        "trigger": "final",
+        "attempt": 1,
+        "wait_s": 2.0,
+        "present": True,
+    }
+
+
+def test_a_destroy_still_present_after_the_rechecks_stays_unverified(
+    monkeypatch,
+):
+    """A Sprite the re-checks never see gone is the honest NOT verified:
+    the verdict stands, the ledger record stays for the sweep, and the
+    sweep clears it once the org lists the runner gone."""
+    monkeypatch.setattr(
+        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
+    )
+    clock = FakeClock()
+    gone = False
+
+    class StillPresent(FakeSprites):
+        delete_settle_rechecks = 2
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.checks = 0
+
+        def exists(self, name):
+            self.checks += 1
+            return not gone
+
+    api = StillPresent(rules=OK_RULES)
+    ledger = MemoryLedger()
+    outcome = run_disposable(
+        api, ledger, RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=clock,
+    )  # fmt: skip
+    assert outcome.report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+    # Three checks for two re-checks: the first, and one per re-check.
+    assert api.checks == 3, api.checks
+    gone = True
+    # The sweep clears the record once the org lists the runner gone.
+    assert sweep(api, ledger) == {
+        NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, deleted=False)
+    }
+    assert ledger.pending() == ()
+
+
+def test_a_tasks_wakefulness_destroy_makes_no_recheck():
+    """Sprites 1 behavior, byte-identical: no re-check count, one
+    existence check, no settle-wait events."""
+    telemetry = Telemetry(FakeClock())
+    outcome = run_disposable(
+        FakeSprites(rules=OK_RULES), MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS),
+        name=NAME, deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert [e.step for e in telemetry.events if e.phase == "verify"] == [
+        "existence check"
+    ]
+
+
+def test_the_delete_settle_recheck_count_is_capped_and_validated():
+    from atlas_reviewer.runner import _delete_settle_rechecks
+
+    assert _delete_settle_rechecks(FakeSprites()) == 0
+    assert _delete_settle_rechecks(SpritesClient(transport=object(), token="t")) == 0
+    assert _delete_settle_rechecks(Sprites2Client(transport=object(), token="t")) == 3
+
+    class OverConfident(FakeSprites):
+        delete_settle_rechecks = 99
+
+    assert _delete_settle_rechecks(OverConfident()) == DELETE_SETTLE_RECHECK_CAP
+
+    class Nonsense(FakeSprites):
+        delete_settle_rechecks = "many"
+
+    assert _delete_settle_rechecks(Nonsense()) == 0
+
+
+def test_a_failed_holds_guest_text_and_status_land_on_its_span():
+    """The hold failure's own evidence, on the span that failed: the
+    2026-12-09 trace kept no HTTP status and no guest error text for the
+    failing task hold, so the failure was undiagnosable from the trace
+    alone. The hold's create and refresh run under their own spans now:
+    the guest exit text (sanitized and capped) and the status its own
+    answer named are on the failure event and its mirrored span, never
+    in a post."""
+    telemetry = Telemetry(FakeClock())
+
+    class LoudHoldFailure(FakeSprites):
+        def exec(self, name, argv, stdin, timeout_s, first_byte_s=None):
+            if HOLD_SCRIPT_TAG in argv[-1]:
+                return (
+                    b"\x01sprite task socket POST returned HTTP 405\n__ATLAS_EXIT__=1\n"
+                )
+            return FakeSprites.exec(self, name, argv, stdin, timeout_s, first_byte_s)
+
+    api = LoudHoldFailure(rules=OK_RULES)
+    outcome = run_disposable(
+        api, MemoryLedger(), RunnerJob(SOURCE_TARBALL, TOOLS), name=NAME,
+        deadline_s=600.0, clock=FakeClock(), telemetry=telemetry,
+    )  # fmt: skip
+    assert outcome.report.status is RunnerStatus.FAILED
+    (event,) = [e for e in telemetry.events if e.step == "task hold create"]
+    assert event.status == "error"
+    assert "sprite task socket POST returned HTTP 405" in event.error
+    assert event.fields.get("http_status") == 405
+
+
+def test_a_detached_wait_does_not_hold_the_exec_lock(monkeypatch):
     """The keepalive refreshes from its own thread; a detached command's
     polls must not starve it: the lock is taken per request and released
-    between polls."""
+    between polls. The poll's sleep stays real here (the suite default
+    makes it a no-op): the refresh thread needs the gap between polls to
+    take the lock."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", time.sleep)
     api = FakeSprites(
         rules=(*OK_RULES, ExecRule("echo done", "done", 0)), detached_polls=3
     )
@@ -5020,3 +5506,507 @@ def test_the_final_destroy_stops_waiting_for_a_hung_watchdog_destroy():
     assert ledger.pending() == (NAME,)
     assert sweep(api, ledger) == {NAME: Swept(CleanupStatus.DESTROYED_VERIFIED, True)}
     assert api.live_names() == ()
+
+
+def test_the_watchdog_timer_captures_the_runners_span_context(monkeypatch):
+    """The watchdog fires on a threading.Timer, a thread that inherits no
+    span context; its teardown events are mirrored into the trace, so the
+    Timer's target must run under the context the runner thread held when
+    the timer was built, or every watchdog event is an orphan one-span
+    trace."""
+    from atlas_reviewer import runner as runner_module
+    from atlas_reviewer.telemetry import Telemetry
+    from atlas_reviewer.tracing import TelemetrySpanSink, memory_trace
+
+    class InlineTimer:
+        daemon = True
+
+        def __init__(self, interval, function, args=None, kwargs=None):
+            built["function"] = function
+
+        def start(self) -> None:
+            return None
+
+        def cancel(self) -> None:
+            return None
+
+    built: dict[str, object] = {}
+    monkeypatch.setattr(runner_module.threading, "Timer", InlineTimer)
+    trace, exporter = memory_trace(lambda text: text)
+    sink = TelemetrySpanSink(trace.tracer, lambda text: text)
+
+    def body(session: object) -> str:
+        # The timer's thread inherits no span context; the target it was
+        # built with carries the runner thread's own.
+        thread = threading.Thread(target=built["function"])
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive()
+        return "done"
+
+    try:
+        with trace.review("example-org/example-app", 7, "abc") as review:
+            review_id = review.trace_id()
+            report = run_session(
+                FakeSprites(rules=OK_RULES),
+                MemoryLedger(),
+                body,
+                name=NAME,
+                deadline_s=600.0,
+                clock=FakeClock(),
+                telemetry=Telemetry(FakeClock(), None, scrub=str, mirror=sink),
+            )  # fmt: skip
+        assert report.status is RunnerStatus.DEADLINE_EXCEEDED, report.note
+        assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    finally:
+        trace.shutdown()
+    # The watchdog's own record is step "fired"; the run's final destroy
+    # also records "outcome", so the watchdog's is the one to pin.
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "fired"]
+    assert format(span.context.trace_id, "032x") == review_id
+
+
+def test_the_create_span_carries_the_capacity_wait_flag():
+    """The create now waits for capacity server-side instead of failing at
+    once; the create span's duration is the create plus that wait, and the
+    flag is the attribute that says which it was."""
+    _, events = run_traced(FakeSprites(rules=OK_RULES))
+    (create,) = [e for e in events if (e.phase, e.step) == ("create", "create sprite")]
+    assert create.fields == {"wait_for_capacity": True}
+
+
+def test_a_failed_create_span_still_carries_the_capacity_wait_flag():
+    """The flag is the span's start-time fields, not a success-only `after`
+    callback: a refused create's span records it the same way a settled
+    one does, so a Phoenix query reads every create the same way."""
+    telemetry = Telemetry(FakeClock())
+    api = FakeSprites(
+        fail_on={"create": RefusedError("Sprites HTTP 409: sprite already exists")}
+    )
+    with pytest.raises(CreateRefusedError):
+        run_disposable(
+            api,
+            MemoryLedger(),
+            RunnerJob(SOURCE_TARBALL, TOOLS),
+            name=NAME,
+            deadline_s=600.0,
+            clock=FakeClock(),
+            telemetry=telemetry,
+        )  # fmt: skip
+    (create,) = [
+        e for e in telemetry.events if (e.phase, e.step) == ("create", "create sprite")
+    ]
+    assert create.status == "error"
+    assert create.fields == {"wait_for_capacity": True}
+
+
+# ------------------------------------------- the fork-based runner (Sprites 2)
+
+_BASE = "cqa-rev-20261207-base"
+_CHECKPOINT = "review"
+
+
+def _prepared_base(api):
+    """A base Sprite the fake holds, deny-all, with the review checkpoint
+    on it -- the state a prepare leaves before any fork is made."""
+    api.create(_BASE)
+    api.set_network_policy(_BASE, DENY_ALL)
+    api.checkpoint(_BASE, _CHECKPOINT, 60.0)
+
+
+def test_a_prepared_sprite_survives_prepare_and_dispose_destroys_it():
+    """The prepared base is not the disposable lifecycle: provisioning
+    and the body leave the Sprite alive, so the review can fork from it,
+    and the handle's own dispose is what ends it -- verified deleted, the
+    ledger entry cleared. Kills the mutant that destroys in a finally:
+    the base would be gone before any fork could be made."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+    prepared = prepare_sprite(
+        api, ledger, lambda session: "staged and checkpointed",
+        name=_BASE, deadline_s=60.0, clock=FakeClock(), unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.COMPLETED
+    assert prepared.note == "staged and checkpointed"
+    assert api.exists(_BASE)
+    assert _BASE in ledger.pending()
+    final = prepared.dispose()
+    assert final.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert not api.exists(_BASE)
+    assert ledger.pending() == ()
+
+
+def test_a_prepared_sprite_whose_body_fails_is_destroyed():
+    """A prepare that fails -- a staging refusal, a checkpoint that will
+    not read back -- is not a Sprite left behind: the report carries the
+    failure and the Sprite is destroyed, the ledger cleared, so the
+    review's fallback starts from nothing outstanding."""
+    api = FakeSprites(rules=OK_RULES)
+    ledger = MemoryLedger()
+
+    def body(session):
+        raise BoundaryError("the staging probe refused the copy")
+
+    prepared = prepare_sprite(
+        api, ledger, body, name=_BASE, deadline_s=60.0, clock=FakeClock(),
+        unique_names=False,
+    )  # fmt: skip
+    assert prepared.status is RunnerStatus.FAILED
+    assert not api.exists(_BASE)
+    assert ledger.pending() == ()
+    prepared.dispose()
+
+
+def test_a_forked_session_runs_without_a_create_of_its_own():
+    """The forked lens runner is born from the checkpoint: no create call
+    carries its name, the inherited deny-all is read back before the body
+    runs, a keep-awake lease covers the run, and every exec the body
+    makes runs under the verified deny-all -- the fork inherits the
+    policy at fork time, and the read-back is what proves it landed."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    seen: list[tuple[bool, str]] = []
+
+    def body(session):
+        seen.extend((denied, "exec") for denied in [api.policy_deny_at_exec[-1]])
+        session.exec("session call", "echo marker-fork-call", budget_s=30.0)
+        return "ran in the fork"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0, clock=FakeClock(),
+        fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    creates = [c for c in api.calls if c[0] == "create" and NAME in c[1]]
+    assert creates == []
+    assert [c for c in api.calls if c[0] == "fork"] != []
+    assert [c for c in api.calls if c[0] == "keep_awake"] != []
+    assert all(denied for denied, _ in seen)
+    assert api.policy_deny_at_exec[-1] is True
+
+
+def test_a_forked_run_records_the_ledger_before_the_fork_and_cleans_up():
+    """The fork's name is in the ledger before the fork call -- the
+    record-before-create discipline a crashed controller's sweep depends
+    on -- and the run's own destroy clears it verified."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    ledger = MemoryLedger()
+    pending_during = []
+
+    def body(session):
+        pending_during.extend(ledger.pending())
+        return "ran"
+
+    report = run_session(
+        api, ledger, body, name=NAME, deadline_s=60.0, clock=FakeClock(),
+        fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED
+    assert pending_during == [NAME]
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert ledger.pending() == ()
+    assert api.exists(_BASE)
+
+
+def test_a_refused_fork_is_the_typed_refusal_the_lens_falls_back_on():
+    """A fork the API refuses outright is final -- nothing was forked, so
+    nothing is deleted -- and it raises the same typed refusal a refused
+    create raises, the contract the lens's own bounded fallback already
+    speaks. The base is untouched: other lenses fork from it still."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+
+    def fork_refused(name, checkpoint_id, new_name, timeout_s):
+        raise RefusedError("Sprites HTTP 403 for POST fork")
+
+    api.fork = fork_refused
+    ledger = MemoryLedger()
+    with pytest.raises(CreateRefusedError, match="refused to fork runner"):
+        run_session(
+            api, ledger, lambda s: "nope", name=NAME, deadline_s=60.0,
+            clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+        )  # fmt: skip
+    assert ledger.pending() == ()
+    assert api.exists(_BASE)
+
+
+def test_a_rate_limited_fork_waits_and_retries(tmp_path, monkeypatch):
+    """The fork ops draw the same 30-per-minute rate limit the beta
+    limits every checkpoint-and-fork operation to, so a 429'd fork waits
+    the create schedule (the Retry-After honored over it) and tries
+    again, bounded by the run's deadline like a create is."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    attempts = []
+
+    def fork_sometimes_limited(name, checkpoint_id, new_name, timeout_s):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RateLimitedError("Sprites HTTP 429 for POST fork", retry_after=1.0)
+        return FakeSprites.fork(api, name, checkpoint_id, new_name, timeout_s)
+
+    api.fork = fork_sometimes_limited
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+
+
+def test_an_ambiguous_fork_failure_keeps_the_ledger_entry(tmp_path):
+    """A fork whose stream dies after the server may have acted is not a
+    refusal: the outcome is unknown, so the run cannot claim nothing was
+    made -- the ledger entry survives for the sweep, the cleanup reports
+    the destroy it could not verify, and the delete is attempted. Kills
+    the leak: with the outcome still `not started`, the destroyer cleared
+    the entry and reported NOT_CREATED while the forked Sprite may have
+    existed."""
+
+    class StreamDied(FakeSprites):
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            self._record("fork", name, checkpoint_id, new_name)
+            raise BoundaryError("the fork stream died mid-answer")
+
+    api = StreamDied(rules=OK_RULES)
+    _prepared_base(api)
+    ledger = MemoryLedger()
+
+    report = run_session(
+        api, ledger, lambda s: "nope", name=NAME,
+        deadline_s=60.0, clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.FAILED
+    assert report.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    assert ledger.pending() == (NAME,)
+    # No delete is attempted from an unknown outcome -- the create path's
+    # own rule, kept here -- so the ledger entry is what hands the fork
+    # to `sweep --force-live`.
+    assert [c for c in api.calls if c[0] == "delete"] == []
+
+
+def test_a_nonce_owned_fork_reports_the_name_the_ledger_holds():
+    """The fork's destination is the attempt's own name -- the one
+    `_frame` minted and `api.fork` targeted -- and the run's report names
+    exactly that, so a `sweep --runner` built from the report targets the
+    Sprite the ledger recorded; an exact-name session reports the same
+    name it was given."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT), unique_names=True,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert report.runner_name != NAME and report.runner_name.startswith(NAME + "-")
+    forks = [c for c in api.calls if c[0] == "fork"]
+    assert forks and forks[0][3] == report.runner_name, forks
+
+
+def test_a_fork_copies_the_checkpoint_time_files(tmp_path):
+    """The fake's documented fork contract: the fork's disk is the
+    source's state AT THE CHECKPOINT -- a file the base overwrites after
+    the checkpoint reaches the fork as the checkpoint-time contents, the
+    way the live API's checkpoint semantics behave."""
+    captured: dict[str, bytes] = {}
+
+    class CaptureOnDelete(FakeSprites):
+        def delete(self, name):
+            if name == "cqa-x":
+                captured.update(self._get(name).files)
+            return FakeSprites.delete(self, name)
+
+    api = CaptureOnDelete(rules=OK_RULES)
+    _prepared_base(api)
+    api.write_file(_BASE, "/staged/thing.txt", b"checkpoint-time")
+    api.checkpoint(_BASE, _CHECKPOINT, 60.0)
+    api.write_file(_BASE, "/staged/thing.txt", b"overwritten after")
+
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name="cqa-x", deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert captured.get("/staged/thing.txt") == b"checkpoint-time"
+
+
+def test_a_refused_lease_hands_the_runner_to_the_task_hold():
+    """A lease the API refuses outright -- a 4xx, final, never retried --
+    is recorded and reported: the run continues, and the report the
+    coordinator reads carries the lease-lost verdict, so the
+    controller-held task hold takes over for this runner instead of the
+    fork running with no wakefulness mechanism at all."""
+    from atlas_reviewer.runner import LEASE_LOST
+
+    class LeaseRefused(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            self._record("keep_awake", name, str(duration_ms))
+            raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = LeaseRefused(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert LEASE_LOST.get() is True
+
+
+def test_a_transient_lease_loss_is_retried_and_the_lease_lands(monkeypatch):
+    """The lease rides the verdict schedule like every control-plane
+    call: a 5xx on the first keep-awake is retried, the second lands,
+    and no lease-lost verdict is reported -- the fork keeps its own
+    wakefulness mechanism."""
+    from atlas_reviewer.runner import LEASE_LOST
+
+    attempts: list[str] = []
+
+    class LeaseTransient(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            if len(attempts) == 1:
+                raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
+            return FakeSprites.keep_awake(self, name, duration_ms)
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = LeaseTransient(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+    assert LEASE_LOST.get() is False
+
+
+def test_a_failed_keep_awake_lease_does_not_fail_the_fork(monkeypatch):
+    """A lease the API keeps refusing -- retryable 5xx, all six attempts
+    -- is exhausted on the verdict schedule without real backoff sleeps,
+    recorded and reported: the run continues, and the lease-lost verdict
+    the body reads is what sends the coordinator's task hold to this
+    runner."""
+
+    class LeaseFails(FakeSprites):
+        def keep_awake(self, name, duration_ms):
+            attempts.append(name)
+            raise BoundaryError("Sprites HTTP 500 for POST keep-awake")
+
+    from atlas_reviewer.runner import LEASE_LOST
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    attempts: list[str] = []
+    api = LeaseFails(rules=OK_RULES)
+    _prepared_base(api)
+    seen: dict[str, bool] = {}
+
+    def body(session):
+        seen["lease_lost"] = LEASE_LOST.get()
+        return "ran"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 7, attempts
+    assert seen["lease_lost"] is True
+
+
+def test_a_forked_runner_verifies_its_memory_cap():
+    """The fork inherits the base's memory cap, and the inherited value is
+    read back like the base's own is: the same verification call the
+    create path makes, against the fork's own record."""
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert [c for c in api.calls if c[0] == "set_memory_limit" and NAME in c] != []
+
+
+def test_a_transient_loss_on_the_forks_memory_read_back_is_retried(
+    tmp_path, monkeypatch
+):
+    """The fork's memory read-back is a control-plane call like the
+    create path's and the egress read-back's, so a stalled or 5xx answer
+    there is retried on the verdict schedule instead of failing the fork
+    on a loss -- the retry that keeps a transient transport fault from
+    becoming a lens's fallback."""
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    api = FakeSprites(rules=OK_RULES)
+    _prepared_base(api)
+    attempts = []
+
+    def memory_read_back_sometimes_lost(name, limit_mb):
+        attempts.append(1)
+        if len(attempts) == 1:
+            exc = BoundaryError("Sprites HTTP 500 for GET the runner")
+            exc.http_status = 500
+            raise exc
+        return FakeSprites.set_memory_limit(api, name, limit_mb)
+
+    api.set_memory_limit = memory_read_back_sometimes_lost
+    report = run_session(
+        api, MemoryLedger(), lambda s: "ran", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert len(attempts) == 2
+
+
+def test_an_inherited_policy_that_reads_back_open_fails_the_fork(tmp_path):
+    """The fork inherits the base's deny-all, and the read-back is what
+    proves it landed: a fork whose inherited policy reads back as
+    anything but deny-all raises `PolicyNotEnforcedError` at the fork
+    call site -- the enforcement evidence the whole review phase rests
+    on -- and nothing of the review runs on it."""
+    api = FakeSprites(rules=OK_RULES, policy_read_back={"rules": []})
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "nope", name=NAME, deadline_s=60.0,
+        clock=FakeClock(), fork_from=(_BASE, _CHECKPOINT),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.FAILED
+    assert "deny-all" in report.note or "policy" in report.note
+
+
+def test_a_fork_retry_stays_inside_the_run_deadline(tmp_path, monkeypatch):
+    """The fork's rate-limit waits run on the run's own deadline: a fork
+    the API rate-limits past the runner's wall stops at the deadline --
+    DEADLINE_EXCEEDED, never a hang -- with the waits bounded by what the
+    wall has left."""
+    clock = FakeClock()
+    monkeypatch.setattr(
+        "atlas_reviewer.runner._sleep", lambda seconds: clock.advance(seconds)
+    )
+
+    class AlwaysLimited(FakeSprites):
+        def fork(self, name, checkpoint_id, new_name, timeout_s):
+            self._record("fork", name, checkpoint_id, new_name)
+            raise RateLimitedError("Sprites HTTP 429 for POST fork", retry_after=30.0)
+
+    api = AlwaysLimited(rules=OK_RULES)
+    _prepared_base(api)
+    report = run_session(
+        api, MemoryLedger(), lambda s: "nope", name=NAME, deadline_s=5.0,
+        clock=clock, fork_from=(_BASE, _CHECKPOINT),
+        create_retries=6,
+    )  # fmt: skip
+    assert report.status is RunnerStatus.DEADLINE_EXCEEDED
+
+
+def test_the_suite_default_makes_the_runner_sleep_a_no_op() -> None:
+    """The autouse fixture in conftest.py keeps a retry loop that a test did
+    not patch from sleeping for real (issue #1038): a mutant that drops the
+    fixture leaves `_sleep` waiting out its argument."""
+    from atlas_reviewer import runner
+
+    started = time.monotonic()
+    runner._sleep(6.0)
+    assert time.monotonic() - started < 3.0

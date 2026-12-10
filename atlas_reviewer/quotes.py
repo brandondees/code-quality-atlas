@@ -55,6 +55,7 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
 )
 from atlas_reviewer.runner import refused_archive
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 MIN_FRAGMENT_CHARS = 8
 # A whole-line quote may sit this many lines off the citation: the
@@ -110,13 +111,19 @@ class SourceText:
     unreadable: str = ""
 
 
-def read_sources(head_tarball: bytes, diff: str, paths: Iterable[str]) -> SourceText:
+def read_sources(
+    head_tarball: bytes,
+    diff: str,
+    paths: Iterable[str],
+    limits: UnpackLimits = DEFAULT_UNPACK,
+) -> SourceText:
     """The head files at `paths` (repository-relative; the tarball's one
     top-level directory is dropped) and the diff's removed lines. The
     tarball is checked with the same fail-closed archive check as an
-    upload before any member is read."""
+    upload — at the run's configured caps (`limits`) — before any member
+    is read."""
     removed, diffed = _removed_runs(diff)
-    refused = refused_archive(head_tarball)
+    refused = refused_archive(head_tarball, limits)
     if refused is not None:
         return SourceText({}, removed, diffed, f"the head tree is refused: {refused}")
     try:
@@ -127,7 +134,10 @@ def read_sources(head_tarball: bytes, diff: str, paths: Iterable[str]) -> Source
 
 
 def with_head_files(
-    sources: SourceText, head_tarball: bytes, paths: Iterable[str]
+    sources: SourceText,
+    head_tarball: bytes,
+    paths: Iterable[str],
+    limits: UnpackLimits = DEFAULT_UNPACK,
 ) -> SourceText:
     """`sources` plus the head lines of `paths` it does not already hold:
     files the lens read at head that the pull request does not change.
@@ -135,7 +145,7 @@ def with_head_files(
     extra = frozenset(paths) - set(sources.head)
     if not extra or not head_tarball or sources.unreadable:
         return sources
-    if refused_archive(head_tarball) is not None:
+    if refused_archive(head_tarball, limits) is not None:
         return sources
     try:
         found = _head_lines(head_tarball, extra)
@@ -172,7 +182,7 @@ def _removed_runs(
     runs: dict[str, tuple[tuple[str, ...], ...]] = {}
     diffed: set[str] = set()
     for section in split_files(diff):
-        sides = _sides(section.path, section.text)
+        sides = sides_of(section.path, section.text)
         diffed.update(sides)
         found = _runs(section.text)
         for side in sides:
@@ -180,7 +190,12 @@ def _removed_runs(
     return runs, frozenset(diffed)
 
 
-def _sides(path: str, text: str) -> tuple[str, ...]:
+def sides_of(path: str, text: str) -> tuple[str, ...]:
+    """The paths one diff section is keyed under: the section's own path,
+    plus the rename's old side when the header names one, so a removed
+    run is findable under both names. Exported because a reader that
+    numbers a section's old side needs the same keying, and a second
+    copy of the header rule would drift from this one."""
     header = text.split("\n" + _HUNK_START, 1)[0].split("\n")
     old = next(
         (

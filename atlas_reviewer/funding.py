@@ -230,8 +230,9 @@ class FundingSelection:
     """What claim time decided.
 
     ``choice`` is the source the review runs on. ``error`` is why no
-    source was chosen: a probe that failed, a blank key, a key over
-    its ceiling, or every matching source already refused. The
+    source was chosen: no source matching the model, a probe that
+    failed, a blank key, a key over its ceiling, or every matching
+    source already refused. The
     selection is not itself a D92 post. The worker posts one when this
     head already advanced, and the cause is the one recorded for this
     head. When at least one source matches the model and every one of
@@ -464,6 +465,12 @@ class FundingSelector:
         except (BoundaryError, PricingUnknownError):
             # A 500, a non-JSON 200, or an unlimited key is not a refusal.
             # The selection fails closed and the next claim can try again.
+            return f"{source.name}: the key probe failed"
+        if status.limit is None or status.limit_remaining is None:
+            # The funding probe parses strictly, so an unlimited key is
+            # refused in the parse; this guard fails closed if that ever
+            # relaxes, since a source ceiling has no answer to an
+            # unlimited key.
             return f"{source.name}: the key probe failed"
         if status.limit > source.key_ceiling_usd:
             return f"{source.name}: the key limit is over the source ceiling"

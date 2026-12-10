@@ -97,7 +97,11 @@ any final reply with the limit's cause and stop attached, so findings
 already verified survive a limit that would otherwise discard them. The
 attempt is still reported partial, never clean, and no ceiling is
 raised: the reserve comes out of the room the attempt already had, and
-an attempt with no room left ends as it always did.
+an attempt with no room left ends as it always did. The per-call input
+cap has the same reserve by other means (D1100): a request bounded past
+the input room cannot be sent at all, so the oldest tool results the
+lens was already shown are replaced by a controller note, as few as
+make room, and the next turn is that finalize.
 
 The five review limits have defaults Brandon set on 2026-11-11, for
 headroom: a $5 reservation, 50 calls, 50 turns, 20 minutes per lens and
@@ -127,12 +131,14 @@ override can tighten a bound and cannot exceed the model. Load them with
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal
 from pathlib import Path
@@ -173,6 +179,7 @@ from atlas_reviewer.bridge_args import (
 )
 from atlas_reviewer.budget import BudgetRefusedError, refused_bill, valid_cost
 from atlas_reviewer.call_facts import (
+    note_cache_wait,
     note_call_retry,
     note_nudge,
     note_page_mask,
@@ -181,11 +188,17 @@ from atlas_reviewer.call_facts import (
     reset_events,
 )
 from atlas_reviewer.diffs import scope_text, split_files
+from atlas_reviewer.domain import Conclusion
 from atlas_reviewer.grounding import (
+    GroundingCommand,
     GroundingOutcome,
     GroundingPlan,
+    GroundingResult,
+    ci_backed_results,
     grounding_evidence,
+    merge_grounding_results,
     scoped_results,
+    workflows_touched_in_diff,
 )
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
@@ -209,11 +222,13 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.pricing import ModelTerms, PricingUnknownError
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence, fence_rule
 from atlas_reviewer.quotes import SourceText, Verified, check_all, with_head_files
+from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_CONCURRENCY,
     DEFAULT_CREATE_RETRIES,
     DeadlineExceededError,
 )
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 SYNTHESIS = BUNDLE_ROOT / "reference" / "synthesis.md"
 CONTRACT_HEADING = "## Finding contract"
@@ -664,6 +679,42 @@ class Derivation:
     reservation_derived: bool
     clamped: bool
     ceiling_note: str = ""
+    wall_note: str = ""
+    """D1165: controller text naming a repo wall
+    (`review_wall_seconds:`) that was moved to fit the operator's
+    bounds."""
+    diff_bytes: int = 0
+    size_factor: Decimal = Decimal(1)
+    """D1163: the diff's size past the base size the per-lens budgets
+    were set for, as the multiplier on the derived call budget, the
+    derived reservation, the default ceiling and the derived wall. 1 for
+    a diff at or under the base size."""
+    ceiling_scaled: bool = False
+    """True when `ceiling` is the default ceiling raised by `size_factor`
+    or `tier_usd_factor` (capped at the operator's max per review)."""
+    tier: str = ""
+    tier_usd_factor: Decimal = Decimal(1)
+    """D1177: the model tier the review runs on, and how many times its
+    model costs what the standard model costs, as the multiplier on the
+    derived reservation and the default ceiling. 1 when the review runs
+    on the standard model or the tier's model costs no more."""
+
+    def _tier_term(self) -> str:
+        """The tier's price multiplier as a term of the derived
+        reservation, empty when the tier did not scale it."""
+        if self.tier_usd_factor <= 1:
+            return ""
+        return f" x {self.tier_usd_factor} for the {self.tier} model tier's price"
+
+    def _size_term(self) -> str:
+        """The size multiplier as a term of a derived formula, empty for
+        a diff the derivation did not scale."""
+        if self.size_factor <= 1:
+            return ""
+        return (
+            f" x {self.size_factor} for a "
+            f"{self.diff_bytes / (1024 * 1024):.2f} MiB diff"
+        )
 
     def calls_configured(self) -> str:
         """The configured value a `max_calls` stop names: the number, and
@@ -679,7 +730,7 @@ class Derivation:
         lens = "lens" if self.planned_lenses == 1 else "lenses"
         return (
             f"{self.max_calls} ({self.per_lens_calls} per lens x "
-            f"{self.planned_lenses} planned {lens}{picker}; the "
+            f"{self.planned_lenses} planned {lens}{self._size_term()}{picker}; the "
             f"${self.ceiling:.2f} per-review dollar ceiling bounds the spend)"
         )
 
@@ -696,12 +747,19 @@ class Derivation:
     def reservation_configured(self) -> str:
         """The configured value a `reservation_usd` stop names: the effective
         reservation, with its derivation and the absolute ceiling."""
-        derived = self.per_lens_usd * self.planned_lenses + self.picker_usd
+        derived = (
+            self.per_lens_usd
+            * self.planned_lenses
+            * self.size_factor
+            * self.tier_usd_factor
+            + self.picker_usd
+        )
         lens = "lens" if self.planned_lenses == 1 else "lenses"
         if self.reservation_derived:
             formula = (
                 f"derived ${derived:.2f} = ${self.per_lens_usd:.2f} per lens x "
-                f"{self.planned_lenses} planned {lens}"
+                f"{self.planned_lenses} planned {lens}{self._size_term()}"
+                f"{self._tier_term()}"
                 + (
                     f" + ${self.picker_usd:.2f} the picker committed"
                     if self.picker_usd
@@ -716,6 +774,19 @@ class Derivation:
             tail = f"; the ${self.ceiling:.2f} per-review ceiling is above it"
         else:
             tail = f", which is the ${self.ceiling:.2f} per-review ceiling"
+        if self.ceiling_scaled:
+            by = " and ".join(
+                what
+                for scaled, what in (
+                    (self.size_factor > 1, "the diff's size"),
+                    (self.tier_usd_factor > 1, "the model tier's price"),
+                )
+                if scaled
+            )
+            tail += (
+                f" (the default ceiling scaled by {by}, up to the "
+                "operator's max per review, ATLAS_REPO_CEILING_MAX_USD)"
+            )
         return f"${self.reservation_usd:.2f} ({formula}{tail})"
 
     def reservation_setting(self) -> str:
@@ -724,7 +795,7 @@ class Derivation:
         the ceiling is named either way."""
         ceiling = (
             "--review-ceiling-usd or ATLAS_REVIEW_CEILING_USD, or the reviewed "
-            "repo's REVIEW.md"
+            "repo's REVIEW.md, or the installation's settings-page default"
         )
         if not self.reservation_derived:
             return f"{SETTINGS['reservation_usd']}; the ceiling: {ceiling}"
@@ -1265,6 +1336,19 @@ class SharedPrefix:
         per-call token check stays the backstop for the whole payload."""
         return len(self.system.encode("utf-8")) + len(self.diff.encode("utf-8"))
 
+    @property
+    def digest(self) -> str:
+        """The shared block's sha256 hex digest: the identity the review's
+        cache-write barrier keys its waits on (speed item 4). Two
+        byte-identical prefixes hash equal, so one write serves both; an
+        attempt whose block differs cannot read the writer's cache, and
+        the barrier does not make it wait for one. The tools sit outside
+        these three texts, and are constant within a review, so the three
+        texts are the block's whole identity within one."""
+        return hashlib.sha256(
+            (self.system + self.diff + self.context).encode("utf-8")
+        ).hexdigest()
+
 
 def diff_prefix_for(
     job: LensJob, limits: Limits, model: LensModel
@@ -1756,8 +1840,11 @@ NOTED_TIMEOUT_TOOLS = frozenset({"bash", "run_probe"})
 
 @dataclass(frozen=True)
 class LensJob:
-    """`first_turn` is fenced controller-assembled PR context; `changed` are
-    the PR's changed paths at head; `sources` is what quotes are checked
+    """`first_turn` is fenced controller-assembled PR context; `changed`
+    is what this attempt is held to: the PR's changed paths at head on a
+    first pass, the lens's own assigned subset of them on a continuation
+    round -- never the review's whole diff, which `diff` carries.
+    `sources` is what quotes are checked
     against. `diff` is the review's whole diff text; the shared prefix
     fences exactly the sections of the paths in `changed` (`diff_prefix_for`),
     so the coverage it attests is the coverage it held. The first turn's
@@ -1797,6 +1884,17 @@ class LensJob:
     # (rendered and capped), one JSON line. None logs nothing --
     # the production reviews keep their telemetry only.
     tool_log: Callable[[str], None] | None = None
+    # Where this lens's earlier entries stopped in each file's diff
+    # (D1130): the path and the byte offset its next unread page starts
+    # at. The attempt's chain for such a file starts there instead of at
+    # offset 0, so a continuation reads on and does not read again. Empty
+    # on a first pass.
+    resume: tuple[tuple[str, int], ...] = ()
+    # The source archive's limits the review runs on (`source_limits`):
+    # the same object the upload and staging were held to, so the quote
+    # check's read of the head tree refuses at the configured cap and
+    # not at a private default.
+    unpack: UnpackLimits = DEFAULT_UNPACK
 
     def __post_init__(self) -> None:
         """The two halves stand or fall together: a shared context without
@@ -1855,6 +1953,16 @@ class _DiffPages:
             sorted(path for path in changed if self.need.get(path, 0) is not None)
         )
 
+    def resume(self, changed: frozenset[str]) -> tuple[tuple[str, int], ...]:
+        """Where each unread file's chain stands past its first page
+        (D1130): the path and the offset its next page starts at."""
+        return tuple(
+            (path, offset)
+            for path in sorted(changed)
+            for offset in (self.need.get(path, 0),)
+            if offset
+        )
+
 
 @dataclass
 class _PageSlot:
@@ -1906,6 +2014,14 @@ class _Progress:
     reread_credit: dict[tuple[str, str], int] = field(default_factory=dict)
     masked_pages: int = 0
     masked_bytes: int = 0
+    # Passes that had to mask pages of a file still being read (D1092).
+    open_file_passes: int = 0
+    # Tool results the input room's reserve replaced so one finalize
+    # turn fits (D1100), and the flag set with them: the unread-list
+    # nudge is not earned after it -- the room that could not hold the
+    # read cannot hold more of it.
+    held_back_results: int = 0
+    input_held: bool = False
     mask_passes: int = 0
     mask_room: int = 0
     repair_sent: bool = False
@@ -2037,6 +2153,13 @@ class _Progress:
             return ()
         return self.pages.unread(self.changed)
 
+    def resume(self) -> tuple[tuple[str, int], ...]:
+        """Where each unread file's diff chain stopped (D1130); empty
+        on the shared-prefix path, like the unread list beside it."""
+        if self.prefixed:
+            return ()
+        return self.pages.resume(self.changed)
+
     def cut(
         self, cause: Cause, detail: str = "", limit_hit: LimitHit | None = None
     ) -> AttemptOutcome:
@@ -2094,6 +2217,7 @@ class _Progress:
             turns=self.turns,
             detail=detail,
             unread=unread,
+            resume=self.resume(),
             changed_files=len(self.changed),
             test_runs=self.runs_executed,
             mutants_survived=self.mutants_survived,
@@ -2285,6 +2409,17 @@ def _place_call(
             held,
         )
 
+    def settle_served(reported: Any) -> None:
+        """Settle a served call that failed: at the cost its response
+        priced when that is a valid cost, otherwise at the kept
+        reservation (D43)."""
+        if reported is not None and valid_cost(reported):
+            spend.settle(worst, reported)
+            usage(reported)
+        else:
+            spend.settle(worst, None)
+            usage(worst)
+
     try:
         reply = model.turn(send)
     except LimitRefused as exc:
@@ -2292,13 +2427,7 @@ def _place_call(
         # the cost its own usage priced (issue #913) -- the reservation
         # stays the bill only when the response carried no usable usage
         # (D43), not when the refusal just discarded a priced one.
-        reported = exc.reported_cost
-        if reported is not None and valid_cost(reported):
-            spend.settle(worst, reported)
-            usage(reported)
-        else:
-            spend.settle(worst, None)
-            usage(worst)
+        settle_served(exc.reported_cost)
         return p.cut(*_stopped(exc.hit))
     except KeyRefusedError as exc:
         # A refused key is a review error, not a spend (D92): the settle
@@ -2355,16 +2484,11 @@ def _place_call(
         # response that never arrived -- a non-retryable status that
         # refused the request before any body was served -- is a failed
         # call, released at $0.
-        reported = exc.reported_cost
-        if reported is not None and valid_cost(reported):
-            spend.settle(worst, reported)
-            usage(reported)
-        elif reported is not None:
-            spend.settle(worst, None)
-            usage(worst)
-        else:
+        if exc.reported_cost is None:
             spend.settle_failure(worst, None)
             usage(Decimal(0))
+        else:
+            settle_served(exc.reported_cost)
         if _refusal_cause(exc) == Cause.MODEL_REFUSED:
             # A ZDR or a worst-case pricing refusal is a decision, not a
             # failure: it is not retried (D49).
@@ -2417,6 +2541,11 @@ class SharedSweep:
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entries: dict[tuple[SweepSpec, ...], _SweepEntry] = field(default_factory=dict)
+    # Set when the review's sweep is claimed for its background runner,
+    # and set again -- with the entries -- when that runner finishes,
+    # whatever its outcome. None: no background claim, the lenses' own
+    # owner path.
+    _background_done: threading.Event | None = None
 
     def verdicts(
         self,
@@ -2451,6 +2580,176 @@ class SharedSweep:
             return None
         return entry.verdicts
 
+    def claim_background(self) -> bool:
+        """Reserve the review's sweep for the background runner (speed
+        item 1, 2026-12-07): True for the caller that will run it, so the
+        sweep lenses wait on that runner's verdicts instead of running
+        the mutants on their own. Claimed once, before any lens starts."""
+        with self._lock:
+            if self._background_done is None:
+                self._background_done = threading.Event()
+                return True
+            return False
+
+    @property
+    def background_claimed(self) -> bool:
+        """Whether a background runner owns this review's sweep."""
+        return self._background_done is not None
+
+    def complete(
+        self, specs: Sequence[SweepSpec], verdicts: Sequence[SweepVerdict] | None
+    ) -> None:
+        """The background runner's verdicts, whatever they are, and the
+        completion signal the waiting sweep lenses read."""
+        key = tuple(specs)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _SweepEntry(threading.Event(), None)
+                self._entries[key] = entry
+            entry.verdicts = tuple(verdicts) if verdicts is not None else None
+            entry.done.set()
+            if self._background_done is not None:
+                self._background_done.set()
+
+    def finish_background(self) -> None:
+        """The background runner is done -- a refusal before it ran, an
+        exec that never reached the sweep -- so the waiters stop waiting."""
+        with self._lock:
+            if self._background_done is not None:
+                self._background_done.set()
+
+    def background_result(
+        self,
+        specs: Sequence[SweepSpec],
+        run: Callable[[], tuple[SweepVerdict, ...] | None],
+        wait_s: float,
+    ) -> tuple[SweepVerdict, ...] | None:
+        """The sweep lens's verdicts behind a background claim: wait
+        bounded for the background runner to finish, then read the entry
+        under these specs' key. `run` -- the caller's own sweep -- is
+        never invoked: a second sweep on the lens's own runner is exactly
+        what the background exists to avoid, so specs whose key the
+        background did not register get no evidence, the way an expired
+        wait already does. An unclaimed memo falls back to the owner
+        path."""
+        if not self.background_claimed:
+            return self.verdicts(specs, run, wait_s)
+        done = self._background_done
+        assert done is not None
+        if not done.wait(wait_s):
+            return None
+        with self._lock:
+            entry = self._entries.get(tuple(specs))
+            if entry is None or not entry.done.is_set():
+                return None
+            return entry.verdicts
+
+
+CACHE_WRITE_WAIT_S = 120.0
+"""The bound on one attempt's wait for the review's first prompt-cache
+write to land (speed item 4). A first call resolves in the low seconds on
+the live evidence, so the cap is generous headroom, and like the other
+working defaults it is pending the owner: a waiter the cap expires on
+proceeds and writes its own prefix, the behavior the barrier replaces."""
+
+
+@dataclass
+class SharedCacheWrite:
+    """One review's prompt-cache write barrier (speed item 4): the
+    review's lens attempts share one byte-identical prefix, and every
+    first call that goes out before the first one lands writes its own
+    copy of it. The first attempt to reach its first model call claims
+    the write and proceeds; the attempts that arrive while it is in
+    flight wait -- bounded, never unbounded -- then send their identical
+    prefix at the cache-read price. The claim lands when the writer's
+    first call resolves, whatever it resolved with: a served response
+    carried the write, and a call that never reached the provider
+    releases the waiters to their own writes, so the barrier costs a
+    wait, never a stuck review. After the land, every arrival passes
+    instantly, so the review's retries and continuations wait for
+    nothing."""
+
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _claimed: bool = False
+    _key: str = ""
+    _landed: threading.Event = field(default_factory=threading.Event)
+
+    def claim(self, key: str, wait_s: float) -> tuple[bool, bool]:
+        """Claim the review's first cache write for the caller's first
+        model call, or wait for the claim that is already in flight. The
+        return is `(writer, waited)`: a True writer must `land()` when its
+        first call resolves; a True waited actually blocked on the
+        writer's claim -- a pass over the landed barrier, or a claimant
+        whose key differs from the writer's, reports neither, so its
+        zero-cost pass is never noted as a wait. The key is the caller's
+        shared block's digest: a claimant whose block differs from the
+        writer's proceeds without waiting, because a different block
+        cannot read the writer's cache."""
+        if self._landed.is_set():
+            return False, False
+        with self._lock:
+            if self._landed.is_set():
+                return False, False
+            writer = not self._claimed
+            self._claimed = True
+            if writer:
+                self._key = key
+        if writer:
+            return True, False
+        if key != self._key:
+            return False, False
+        self._landed.wait(wait_s)
+        return False, True
+
+    def land(self) -> None:
+        """Release the waiters: the writer's first call resolved."""
+        self._landed.set()
+
+
+@contextmanager
+def _cache_write_claim(
+    prefix: SharedPrefix | None,
+    shared: SharedCacheWrite | None,
+    clock: Clock,
+    wait_until: float,
+    first_call: bool,
+) -> Iterator[None]:
+    """The barrier around an attempt's first model call (speed item 4):
+    the call inside the block waits, when it is not the writer, for the
+    review's first cache write to land -- never for the writer, which
+    lands the claim when the call resolves, and never when there is no
+    shared prefix, no barrier, or this is not the attempt's first call.
+    The wait is keyed on the prefix's digest, so an attempt whose shared
+    block differs from the writer's proceeds instead of waiting: a
+    different block cannot read the writer's cache. A wait that actually
+    blocked is noted with its measured seconds for the completion span
+    that follows it; a pass over the landed barrier waits for nothing
+    and notes nothing."""
+    if prefix is None or shared is None or not first_call:
+        yield
+        return
+    room = wait_until - clock.monotonic()
+    started = clock.monotonic()
+    writer, waited = shared.claim(
+        prefix.digest, max(0.0, min(CACHE_WRITE_WAIT_S, room))
+    )  # fmt: skip
+    seconds = clock.monotonic() - started if waited else 0.0
+    try:
+        if seconds:
+            note_cache_wait(seconds)
+        yield
+    finally:
+        if writer:
+            shared.land()
+
+
+GROUNDING_WAIT_EXPIRED = (
+    "this lens's wait for the review's shared grounding pass ran out "
+    "before the pass finished, so no tool evidence reached this lens"
+)
+"""The failure a `SharedGrounding` waiter reads when its wait expires."""
+
 
 @dataclass
 class SharedGrounding:
@@ -2462,10 +2761,18 @@ class SharedGrounding:
     which the render reads to tell a family's owner is selected from an
     orphan family the selection names none for; empty means the render
     falls back to the routing table's own lenses. The waiter's wait is
-    bounded by the review's remaining wall; a waiter whose wait expires
-    runs its own pass, and a failed pass is shared as the review's
-    outcome, named in the evidence block, because every lens would fail
-    it the same way."""
+    the bound its caller passes -- `run_attempt` passes the review's
+    remaining wall -- and a waiter whose wait expires reads a failed
+    outcome that names the expiry instead of running its own pass, as
+    `SharedSweep`'s expired waiter runs no sweep (issue #874): under
+    `run_attempt`'s bound, expiry means the review deadline has passed
+    and the lens stops at its first clock check, while a pass started
+    then could run for the whole grounding budget past that deadline.
+    The expired waiter's outcome is its own and is not stored, so
+    `stored()` reads the owner's once its pass finishes (None until
+    then). A failed pass is shared as the
+    review's outcome, named in the evidence block, because every lens
+    would fail it the same way."""
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entry: _GroundingEntry | None = None
@@ -2477,8 +2784,9 @@ class SharedGrounding:
         wait_s: float,
     ) -> GroundingOutcome:
         """The review's grounding outcome, computed once: the first caller
-        owns the run; the rest wait `wait_s` for it, then fall back to
-        running their own."""
+        owns the run; the rest wait `wait_s` for it, and a waiter the
+        wait expires on gets a failed outcome naming the expiry -- `run`
+        is not invoked for it."""
         with self._lock:
             if self._entry is None:
                 self._entry = _GroundingEntry(threading.Event(), None)
@@ -2496,7 +2804,11 @@ class SharedGrounding:
             return entry.outcome
         assert entry is not None
         if not entry.done.wait(wait_s):
-            return run()
+            # The owner has not finished inside the bound: no tool
+            # evidence for this waiter, and the block says why.
+            return GroundingOutcome(
+                GroundingPlan((), ()), (), failure=GROUNDING_WAIT_EXPIRED
+            )
         assert entry.outcome is not None
         return entry.outcome
 
@@ -2519,12 +2831,38 @@ class _GroundingEntry:
     outcome: GroundingOutcome | None
 
 
+def _note_grounding_split(
+    note: Any | None,
+    backed: Mapping[GroundingCommand, GroundingResult],
+    executed: Sequence[GroundingResult],
+) -> None:
+    """The grounding split, on the review span (speed item 1,
+    2026-12-07): the declared commands the pull request's own CI already
+    ran at the reviewed head -- their results stand in the block -- and
+    the ones the pass still ran in the runner because CI had no result
+    for them. Trace-only detail (issue #926): the draft and the post
+    render neither."""
+    if note is None:
+        return
+    if backed:
+        note.set(
+            "atlas.grounding.ci_backed",
+            "; ".join(result.command.command for result in backed.values()),
+        )
+    if executed:
+        note.set(
+            "atlas.grounding.rerun",
+            "; ".join(result.command.command for result in executed if result.ran),
+        )
+
+
 def _grounding_evidence(
     bridge: Bridge,
     job: LensJob,
     clock: Clock,
     shared: SharedGrounding | None = None,
     wait_s: float = 0.0,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> str:
     """The grounding pre-pass, for every lens: the repo's declared CI
     tooling run in this runner's disposable copy, fenced as one
@@ -2545,16 +2883,68 @@ def _grounding_evidence(
     def run() -> GroundingOutcome:
         try:
             plan = bridge.grounding_plan()
-            results = (
+            backing = ci_backing if ci_backing is not None else {}
+            # A late import: tracing imports this module's protocol types.
+            from atlas_reviewer.tracing import current_review
+
+            note = current_review()
+            # The gate reads the review's WHOLE diff, not the job's own
+            # changed set: on a continuation round the job's `changed` is
+            # the lens's narrowed assigned subset, and a narrowed scope
+            # must not reopen a gate the review's own diff holds shut.
+            touched = workflows_touched_in_diff(job.diff)
+            if touched:
+                # The plan parses the merge-base tree's workflows, and the
+                # backing comes from the head's own runs: a pull request
+                # that edits its workflows -- a dropped step, a
+                # `continue-on-error`, an `if:` skip, a `|| true` -- can
+                # make a declared command look green at the head when
+                # nobody ran it there. Fail closed: while a workflow file
+                # is in the diff, CI backs nothing and every declared
+                # command runs in the runner; the touched paths are named
+                # on the span (trace-only, issue #926).
+                backing = {}
+                if note is not None:
+                    note.set(
+                        "atlas.grounding.workflows_edited",
+                        "; ".join(sorted(touched)),
+                    )
+            backed, remaining = ci_backed_results(plan.commands, backing)
+            executed = (
                 scoped_results(
-                    plan.commands,
+                    remaining,
                     job.changed,
                     lambda commands: bridge.grounding(commands, clock=clock),
                     exists=lambda path: path in bridge.head_files(),
                 )
-                if plan.configured
+                if remaining
                 else ()
             )
+            results = merge_grounding_results(plan.commands, backed, executed)
+            if note is not None:
+                swallowed = [
+                    command.command
+                    for command in plan.commands
+                    if command.failure_swallowed
+                ]
+                if swallowed:
+                    # Commands marked as swallowing failure -- the
+                    # construct and shell rules the parse applies -- back
+                    # nothing and rerun; the span names them (trace-only,
+                    # issue #926), beside the backed and rerun lists.
+                    note.set("atlas.grounding.swallowed", "; ".join(swallowed))
+                step_gated = [
+                    command.command for command in plan.commands if command.step_skipped
+                ]
+                if step_gated:
+                    # Commands whose step carries an `if:` or runs under a
+                    # `shell:` other than bash -- the two causes
+                    # `GroundingCommand.step_skipped` merges -- back
+                    # nothing either; they get their own list so a trace
+                    # can tell them from the swallowed ones (trace-only,
+                    # issue #1092).
+                    note.set("atlas.grounding.step_gated", "; ".join(step_gated))
+            _note_grounding_split(note, backed, executed)
         except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
             # A boundary error, a lost runner, or anything else the pass
             # did not expect is the pass's failure, not the lens's crash:
@@ -2635,6 +3025,8 @@ def _sweep_evidence(
 
     if shared is None:
         verdicts = run()
+    elif shared.background_claimed:
+        verdicts = shared.background_result(specs, run, wait_s)
     else:
         verdicts = shared.verdicts(specs, run, wait_s)
     if verdicts is None:
@@ -2642,22 +3034,41 @@ def _sweep_evidence(
     lines = [
         "The controller swept the diff's changed conditions before this",
         "lens started, through the same machinery a mutate call uses:",
-        "each mutant ran against the test files that import its module.",
+        "each mutant ran against a bounded slice of the tests that",
+        "import its module -- the test files the pull request changed",
+        "among them run first; where the slice was cut short, the",
+        "verdict's note names it.",
         "A survivor means those tests still passed with the guard dropped",
         "or the comparison flipped -- the guard is unpinned. A kill means",
         "the tests pin it. An inconclusive or refused one proved nothing.",
         "",
     ]
+    verdict_lines = []
     for verdict in verdicts:
         spec = verdict.spec
         operand = "" if spec.operand is None else f" keep {spec.operand}"
         line = f"- {spec.path}:{spec.line} {spec.operator}{operand}: {verdict.outcome}"
         if verdict.note:
             line += f" ({verdict.note})"
-        lines.append(line)
-    text = "\n".join(lines)
-    if len(text) > SWEEP_EVIDENCE_CHARS:
-        text = text[: SWEEP_EVIDENCE_CHARS - 3] + "..."
+        verdict_lines.append(line)
+    # The cap spends its room on whole verdict lines, never a mid-line
+    # cut through a verdict's note -- the intro promises the note, and a
+    # truncated note is the one thing a survivor must not be read
+    # without -- and names the cut with the block's own marker.
+    intro = "\n".join(lines)
+    budget = SWEEP_EVIDENCE_CHARS - TRUNCATION_MARKER_CHARS
+    kept: list[str] = []
+    spent = len(intro) + 1
+    cut = False
+    for line in verdict_lines:
+        if spent + len(line) > budget:
+            cut = True
+            break
+        kept.append(line)
+        spent += len(line) + 1
+    text = intro + ("\n" + "\n".join(kept) if kept else "")
+    if cut:
+        text += "\n" + TRUNCATION_MARKER.strip("\n")
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), job.nonce)
 
 
@@ -2677,6 +3088,8 @@ def run_attempt(
     sleep: Callable[[float], None] = time.sleep,
     shared_sweep: SharedSweep | None = None,
     shared_grounding: SharedGrounding | None = None,
+    shared_cache_write: SharedCacheWrite | None = None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None = None,
 ) -> AttemptOutcome:
     """Run one attempt to its end. `review_deadline` and `review_started`
     are on `clock.monotonic`; `attempt` is the attempt's number in its
@@ -2705,6 +3118,7 @@ def run_attempt(
         clock,
         shared_grounding,
         max(review_deadline - clock.monotonic(), 0.0),
+        ci_backing,
     )
     sweep_text = _sweep_evidence(
         bridge,
@@ -2730,6 +3144,13 @@ def run_attempt(
     reset_events()
     p = _Progress(
         changed=job.changed,
+        pages=_DiffPages(
+            need={
+                path: offset
+                for path, offset in job.resume
+                if path in job.changed and offset > 0
+            }
+        ),
         secrets=[] if secrets is None else secrets,
         prefixed=prefix is not None,
         prefix_note=prefix_note,
@@ -2740,6 +3161,7 @@ def run_attempt(
     # The request without its conversation: what the page mask (D1085)
     # and the page deferral (D1091) price a tentative conversation on.
     frame = TurnRequest(system, (), tools, prefix)
+    first_call = True
     clocks = _AttemptClocks(
         attempt_start, review_started, lens_deadline, review_deadline
     )
@@ -2752,6 +3174,7 @@ def run_attempt(
             return _finish(stopped, p)
         if retry_request is None:
             _mask_read_pages(p, limits, messages, model, frame)
+            _hold_back_for_input(p, limits, messages, model, frame)
             _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
             request = TurnRequest(system, tuple(messages), tools, prefix)
         else:
@@ -2766,6 +3189,7 @@ def run_attempt(
         timeout_retry = False
         # The call now being placed answers whatever nudge waited for it.
         p.nudge_awaited = False
+        wait_until = min(lens_deadline, review_deadline)
         while True:
             # Every call prices and reserves its own worst case and counts
             # toward max_calls (D49). A failed call settles by what the
@@ -2776,11 +3200,19 @@ def run_attempt(
             # (D58 item 5), and a definite refusal -- the key's own, or a
             # status that refused the request -- releases at $0, billed
             # nothing.
-            placed = _place_call(
+            #
+            # The attempt's first call sits behind the review's cache-write
+            # barrier (speed item 4): the writer's claim lands when this
+            # call resolves, and the waiters' identical prefix reads its
+            # cache. Only the first call claims.
+            placed = _place_behind_barrier(
                 request, model, spend, p, clock,
-                min(lens_deadline, review_deadline), retried_request,
+                wait_until, retried_request,
                 lens_deadline, review_deadline, job, attempt,
+                prefix, shared_cache_write, first_call,
+                limits, review_started, attempt_start,
             )  # fmt: skip
+            first_call = False
             if isinstance(placed, _TimeoutRetry):
                 retried_request = request
                 retry_request = request
@@ -2831,6 +3263,59 @@ def run_attempt(
             ToolResults(turn_tools),
         ]
         _after_tool_turn(job, attempt, bridge, p, messages, limits)
+
+
+def _place_behind_barrier(
+    request: TurnRequest,
+    model: LensModel,
+    spend: Spend,
+    p: _Progress,
+    clock: Clock,
+    wait_until: float,
+    retried_request: TurnRequest | None,
+    lens_deadline: float,
+    review_deadline: float,
+    job: LensJob,
+    attempt: int,
+    prefix: SharedPrefix | None,
+    shared_cache_write: SharedCacheWrite | None,
+    first_call: bool,
+    limits: Limits,
+    review_started: float,
+    attempt_start: float,
+) -> ModelTurn | AttemptOutcome | str | _TimeoutRetry:
+    """One model call, behind the review's cache-write barrier when it is
+    the attempt's first (speed item 4). The clock is re-checked inside
+    the barrier -- the wait can consume the wall the loop's top-of-loop
+    check left -- so a deadline that passed in the wait stops the attempt
+    before the call goes out; the recheck rides the barrier path alone,
+    and a call off it keeps the loop's own check as its only gate. When
+    only the wait cap expired with time still left, the recheck reports
+    none and the call proceeds."""
+    behind = first_call and prefix is not None and shared_cache_write is not None
+    with _cache_write_claim(
+        prefix, shared_cache_write, clock, wait_until, first_call
+    ):  # fmt: skip
+        stopped = (
+            _time_up(
+                p,
+                clock,
+                limits,
+                review_deadline,
+                review_started,
+                lens_deadline,
+                attempt_start,
+            )
+            if behind
+            else None
+        )
+        if stopped is not None:
+            return stopped
+        return _place_call(
+            request, model, spend, p, clock,
+            wait_until, retried_request,
+            lens_deadline, review_deadline, job, attempt,
+        )  # fmt: skip
 
 
 def _run_turn_tools(
@@ -2911,7 +3396,9 @@ def _page_room(
         return None
 
     def fits(results: list[str]) -> bool:
-        blank = ("",) * (len(reply.calls) - len(results))
+        # The calls not yet run will each be answered, at the least with
+        # the deferral note, so the request is priced carrying that.
+        blank = (DEFERRED_PAGE_NOTE,) * (len(reply.calls) - len(results))
         pending: list[Message] = [
             AssistantCalls(reply.calls, reply.reasoning_details),
             ToolResults((*results, *blank)),
@@ -3043,6 +3530,7 @@ def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
         for part in (
             _page_mask_record(p) if p.mask_passes else "",
             _deferred_record(p) if p.deferred_pages else "",
+            _held_back_record(p) if p.held_back_results else "",
         )
         if part
     )
@@ -3057,11 +3545,24 @@ def _deferred_record(p: _Progress) -> str:
     )
 
 
+def _held_back_record(p: _Progress) -> str:
+    return (
+        f"{p.held_back_results} older tool result(s) were replaced when the "
+        "next request passed the input room, so one finalize turn would fit"
+    )
+
+
 def _page_mask_record(p: _Progress) -> str:
     return (
         f"{p.masked_pages} read diff page(s), {p.masked_bytes} bytes, were "
         f"replaced by a controller note in {p.mask_passes} pass(es) to keep "
         f"the conversation inside the model's {p.mask_room}-token input room"
+        + (
+            f"; {p.open_file_passes} of them reached into a file still being "
+            "read, which the window could not hold whole"
+            if p.open_file_passes
+            else ""
+        )
     )
 
 
@@ -3094,16 +3595,23 @@ def _input_bound_tokens(model: LensModel, request: TurnRequest) -> int | None:
     return bound
 
 
-def _maskable_pages(p: _Progress) -> list[_PageSlot]:
+def _maskable_pages(p: _Progress, *, open_files: bool = False) -> list[_PageSlot]:
     """The pages a mask may replace now: not among the newest
     `PAGE_MASK_KEEP_RECENT` unmasked pages, already sent to the model in
     an answered request, and of a file whose `diff_file` chain is
     complete in the controller's record and whose every page, the last
     one included, was in an answered request -- a file still being read
     keeps every page, and the request that first carries its last page
-    carries the whole file, so the lens holds it whole at least once."""
+    carries the whole file, so the lens holds it whole at least once.
+
+    `open_files` is the last resort (D1092): every page that is answered
+    and not among the newest, whatever its file's chain. It reads a file
+    larger than the window, at the price of the lens never holding that
+    file whole."""
     shown = [slot for slot in p.page_slots if not slot.masked]
     older = shown[: max(len(shown) - PAGE_MASK_KEEP_RECENT, 0)]
+    if open_files:
+        return [slot for slot in older if slot.message < p.sent_messages]
     unanswered = {slot.path for slot in p.page_slots if slot.message >= p.sent_messages}
     return [
         slot
@@ -3134,18 +3642,28 @@ def _mask_read_pages(
     share = limits.page_mask_share
     if not share or p.prefixed:
         return
-    slots = _maskable_pages(p)
-    if not slots:
-        return
     room = input_room_tokens(model)
     if room is None:
         return
-    notes = {id(slot): _masked_page_note(slot.size) for slot in slots}
-    freed = sum(slot.size - len(notes[id(slot)].encode()) for slot in slots)
-    if freed < PAGE_MASK_MIN_FREED_SHARE * room:
+    # Finished files first. Only when they cannot free enough does the
+    # mask reach into a file still being read (D1092): the case is a
+    # file the window cannot hold whole.
+    last_resort = False
+    for last_resort in (False, True):
+        slots = _maskable_pages(p, open_files=last_resort)
+        notes = {id(slot): _masked_page_note(slot.size) for slot in slots}
+        freed = sum(slot.size - len(notes[id(slot)].encode()) for slot in slots)
+        if slots and freed >= PAGE_MASK_MIN_FREED_SHARE * room:
+            break
+    else:
         return
     bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
     if bound is None or bound < share * room:
+        return
+    if last_resort and bound + PAGE_DEFER_BYTES <= room:
+        # A file still open is masked only when the next page would no
+        # longer fit; until then its pages are kept and finished files
+        # are left to free the room.
         return
     by_message: dict[int, list[_PageSlot]] = {}
     for slot in slots:
@@ -3166,6 +3684,7 @@ def _mask_read_pages(
     p.masked_pages += len(slots)
     p.masked_bytes += freed
     p.mask_passes += 1
+    p.open_file_passes += last_resort
     p.mask_room = room
     note_page_mask(f"{len(slots)} page(s), {freed} bytes")
 
@@ -3495,6 +4014,162 @@ def _limit_finalize_nudge(reserve: LimitHit) -> str:
     return f"{reserve.limit} is at its edge ({reserve.observed}). {_FINALIZE_NOW}"
 
 
+HELD_BACK_NOTE = "[controller note] This tool result"
+
+
+def _held_back_note(size: int) -> str:
+    """What stands in a result the input room's reserve took (D1100).
+    Controller text only, like the page mask's note; it invites no
+    re-read, because the turn it makes room for is the finalize."""
+    return (
+        f"{HELD_BACK_NOTE} ({size} bytes) was delivered in full earlier in "
+        "this attempt. Its text has been removed from the conversation "
+        "because the conversation had passed the model's input room."
+    )
+
+
+@dataclass(frozen=True)
+class _ResultRef:
+    """One tool result in the conversation: its message, its place in
+    that message, and its bytes."""
+
+    message: int
+    index: int
+    size: int
+
+
+def _answered_results(p: _Progress, messages: list[Message]) -> list[_ResultRef]:
+    """Every tool result already in an answered request, oldest first,
+    that replacing would shorten: not one a note already stands in for."""
+    floor = len(_held_back_note(0).encode()) + 8
+    out: list[_ResultRef] = []
+    for at, message in enumerate(messages[: p.sent_messages]):
+        if not isinstance(message, ToolResults):
+            continue
+        for index, text in enumerate(message.results):
+            size = len(text.encode())
+            if size > floor and not text.startswith("[controller"):
+                out.append(_ResultRef(at, index, size))
+    return out
+
+
+def _with_results_held(
+    messages: list[Message], taken: list[_ResultRef]
+) -> list[Message]:
+    """`messages` with each taken result replaced by the note. The input
+    is left as it was, so a caller can price the outcome before keeping
+    it."""
+    out = list(messages)
+    for ref in taken:
+        message = out[ref.message]
+        assert isinstance(message, ToolResults)
+        results = list(message.results)
+        results[ref.index] = _held_back_note(ref.size)
+        out[ref.message] = ToolResults(tuple(results))
+    return out
+
+
+def _fewest_oldest(
+    refs: list[_ResultRef], fits: Callable[[list[_ResultRef]], bool]
+) -> list[_ResultRef] | None:
+    """The shortest oldest-first run of `refs` whose replacement `fits`,
+    or None when even all of them do not. Replacing more never raises
+    the bound, so the run is found by halving."""
+    if not fits(refs):
+        return None
+    low, high = 0, len(refs)
+    while low < high:
+        mid = (low + high) // 2
+        if fits(refs[:mid]):
+            high = mid
+        else:
+            low = mid + 1
+    return refs[:low]
+
+
+def _input_room_hit(room: int, bound: int) -> LimitHit:
+    return hit(
+        "max_input_tokens",
+        room,
+        f"{bound} for the next request; older tool results were replaced "
+        "so one more turn fits",
+    )
+
+
+def _may_nudge_for_input(p: _Progress) -> bool:
+    """Whether the input room's reserve may ask for the finalize now: the
+    same waits as the limits' reserve (`_finalize_reserve`) -- one
+    reserve an attempt, and a turn already owed is answered first."""
+    if p.limit_nudged or p.finalizing or p.nudge_awaited:
+        return False
+    return not (
+        (p.held_outcome is not None and not p.held_placed) or p.quote_repair_pending
+    )
+
+
+def _hold_back_for_input(
+    p: _Progress,
+    limits: Limits,
+    messages: list[Message],
+    model: LensModel,
+    frame: TurnRequest,
+) -> None:
+    """The input room's finalize reserve (D1100), before a new request
+    is placed and after the page mask has run. A request bounded past
+    the input room is refused when it is priced, and the attempt used
+    to end there with nothing: no finalize turn fits a conversation that
+    is itself over the cap. Here the oldest tool results already in an
+    answered request -- of any tool, diff pages the mask kept included
+    -- are replaced by a controller note, as few as bring the request
+    and the finalize nudge inside the room, and the next turn is held
+    for "finalize with what you have" through the limits' reserve
+    (#906), so the reply is judged like any final reply and the outcome
+    names the input cap.
+
+    The attempt is marked with the input cap's cause as soon as a result
+    is taken, whether or not the nudge is placed, so it is partial and
+    never clean. A result not yet in an answered request is never taken:
+    the lens has not seen it. Coverage is the controller's own record
+    and is untouched. Off with `page_mask_share` 0, on the shared-prefix
+    path, and for a model that names no input room or bound. When even
+    every answered result does not make room, nothing is changed and the
+    attempt stops on the input cap as before."""
+    if not limits.page_mask_share or p.prefixed:
+        return
+    room = input_room_tokens(model)
+    if room is None:
+        return
+    bound = _input_bound_tokens(model, replace(frame, messages=tuple(messages)))
+    if bound is None or bound <= room:
+        return
+    stop = _input_room_hit(room, bound)
+    nudge = (UserText(_limit_finalize_nudge(stop)),) if _may_nudge_for_input(p) else ()
+
+    def fits(taken: list[_ResultRef]) -> bool:
+        tentative = (*_with_results_held(messages, taken), *nudge)
+        found = _input_bound_tokens(model, replace(frame, messages=tentative))
+        return found is not None and found <= room
+
+    taken = _fewest_oldest(_answered_results(p, messages), fits)
+    if not taken:
+        return
+    messages[:] = _with_results_held(messages, taken)
+    gone = {(ref.message, ref.index) for ref in taken}
+    for slot in p.page_slots:
+        if (slot.message, slot.index) in gone:
+            slot.masked = True
+    p.held_back_results += len(taken)
+    p.input_held = True
+    p.causes.add(Cause.INPUT_CAP)
+    note_page_mask(f"{len(taken)} result(s) held back for the input room")
+    if nudge:
+        p.limit_nudged = True
+        p.reserve_hit = stop
+        p.nudges.append("input-room")
+        note_nudge("input-room")
+        messages.extend(nudge)
+
+
 def _hold_back_finalize(
     p: _Progress,
     limits: Limits,
@@ -3724,7 +4399,8 @@ def _accept_or_repair(
         # The newest finding-bearing judgment is the evidence a later stop
         # returns, across any follow-up turns (review round 4, probe E).
         p.finding_hold = outcome
-    if not p.prefixed and not p.unread_nudged and not p.finalizing and outcome.unread:
+    asks_reads = not (p.unread_nudged or p.finalizing or p.input_held)
+    if not p.prefixed and asks_reads and outcome.unread:
         # D58 reverses D42's no-nudge rule once: the unread list goes back
         # before a final reply is accepted, so a triaging model can finish
         # its coverage. The shared-prefix path never earns it: its
@@ -3743,7 +4419,7 @@ def _accept_or_repair(
         note_nudge("unread-files")
         p.held_outcome = outcome
         p.held_placed = False
-        messages += [UserText(_unread_nudge(outcome.unread, job.nonce))]
+        messages += [UserText(_unread_nudge(outcome.unread, outcome.resume, job.nonce))]
         if not progressed:
             # A finding-less reply that only earns the unread list back is
             # a stalled turn like any other (D66); its nudge, if the window
@@ -3836,8 +4512,11 @@ def _held_with(
     causes and detail folded on. The reply it came from is attested, so
     its verified findings are the attempt's evidence whatever the turns
     after it did; the tools, turns, unread list and nudges are the
-    attempt's current ones."""
+    attempt's current ones. The resume offsets stay the held reply's own
+    (D1130): a page read after it was reported on by no accepted reply,
+    so the lens's next entry reads it again."""
     causes = frozenset(held.causes) | frozenset(extra_causes)
+    unread = p.unread()
     both = (
         f"{held.detail}; {detail}" if held.detail and detail else (detail or held.detail)
     )  # fmt: skip
@@ -3846,7 +4525,8 @@ def _held_with(
         causes=causes,
         tools=tuple(p.tools),
         turns=p.turns,
-        unread=p.unread(),
+        unread=unread,
+        resume=tuple(pair for pair in held.resume if pair[0] in unread),
         detail=both,
         nudges=tuple(p.nudges),
     )
@@ -3880,7 +4560,9 @@ def _alias_sentence() -> str:
     for alias, severity in _SEVERITY_ALIASES.items():
         by_severity.setdefault(severity.value, []).append(alias)
     return "; ".join(
-        f"{', '.join(aliases)} {'are' if len(aliases) > 1 else 'is'} {severity}"
+        f"{', '.join(aliases[:-1])} and {aliases[-1]} are {severity}"
+        if len(aliases) > 1
+        else f"{aliases[0]} is {severity}"
         for severity, aliases in by_severity.items()
     )
 
@@ -3914,16 +4596,33 @@ def _repair(text: str, p: _Progress) -> str | None:
     return None
 
 
-def _unread_nudge(unread: tuple[str, ...], nonce: str) -> str:
+def _unread_nudge(
+    unread: tuple[str, ...], resume: tuple[tuple[str, int], ...], nonce: str
+) -> str:
     """The one turn the unread list earns (D58). The paths are PR-chosen
     strings, so they travel fenced as data; the instruction around them is
-    controller text."""
+    controller text. Each line leads with the byte offset the file's next
+    unread page starts at (D1130), a controller number, so a file read
+    part-way is read on from there and not from its first page again."""
     return (
         "Your reply is not accepted as a final review: you have not read "
-        "the diff of every changed file. Read each one below with "
-        "diff_file, then reply again, or finalize now with what you have.\n"
-        + fence(UntrustedBlock("unread-files", RepoText("\n".join(unread))), nonce)
+        "the diff of every changed file. Each line below gives the byte "
+        "offset a file's next unread page starts at, then its path. Read "
+        "each with diff_file from that offset, following every later page "
+        "a truncated page names, then reply again, or finalize now with "
+        "what you have.\n"
+        + fence(
+            UntrustedBlock("unread-files", RepoText(resume_lines(unread, resume))),
+            nonce,
+        )
     )
+
+
+def resume_lines(unread: Sequence[str], resume: Sequence[tuple[str, int]]) -> str:
+    """One `offset N: path` line per unread file: N is where its next
+    unread page starts, 0 for a file not started."""
+    at = dict(resume)
+    return "\n".join(f"offset {at.get(path, 0)}: {path}" for path in unread)
 
 
 def _zero_call_nudge() -> str:
@@ -4041,6 +4740,7 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
             tools=tuple(p.tools),
             turns=p.turns,
             unread=unread,
+            resume=p.resume(),
             changed_files=len(job.changed),
             test_runs=p.runs_executed,
             mutants_survived=p.mutants_survived,
@@ -4068,7 +4768,7 @@ def _final(job: LensJob, text: str, p: _Progress, limits: Limits) -> AttemptOutc
         else CheckedFinding(c.finding, problem=c.reason)
         for c in check_all(
             reply.findings,
-            with_head_files(job.sources, job.head_tree, p.head_reads),
+            with_head_files(job.sources, job.head_tree, p.head_reads, job.unpack),
             limits.quote_tolerance,
             body=job.pr_body,
         )

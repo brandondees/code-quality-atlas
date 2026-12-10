@@ -11,6 +11,7 @@ from atlas_reviewer.diffs import PathRanks
 from atlas_reviewer.picker import LensPreferences
 from atlas_reviewer.repo_config import (
     MAX_CHECKED_BYTES,
+    ModelTierRead,
     read_repo_config,
     review_md_ceiling,
     review_md_lens_preferences,
@@ -835,3 +836,145 @@ def test_repeated_patterns_deduplicate_in_file_order():
         _tarball({"REVIEW.md": b"review_path_include: src/**, src/**, docs/\n"})
     )
     assert read.ranks == PathRanks(include=("src/**", "docs/"))
+
+
+# ------------------------------------------------------------- wall (D1165)
+
+
+def test_the_reviewed_repos_review_md_sets_the_wall():
+    tarball = _tarball({"REVIEW.md": b"review_wall_seconds: 5400  # big diffs\n"})
+    read = read_repo_config(tarball).wall
+    assert (read.value, read.note) == (5400.0, "")
+    assert (
+        read_repo_config(
+            _tarball({"REVIEW.md": b"review_wall_seconds:900\n"})
+        ).wall.value
+        == 900.0
+    )
+
+
+def test_no_wall_line_leaves_the_derived_wall_standing():
+    for files in (
+        {},
+        {"REVIEW.md": b"no setting here\n"},
+        {"README.md": b"review_wall_seconds: 9\n"},
+    ):
+        read = read_repo_config(_tarball(files)).wall
+        assert (read.value, read.note) == (None, "")
+
+
+def test_an_unusable_wall_line_is_ignored_and_named_without_its_value():
+    for raw in (
+        b"review_wall_seconds: soon\n",
+        b"review_wall_seconds: 0\n",
+        b"review_wall_seconds: -5\n",
+        b"review_wall_seconds: 1.5\n",
+        b"review_wall_seconds: 1e9\n",
+        b"review_wall_seconds: 1234567\n",
+        b"review_wall_seconds:\n",
+        b"review_wall_seconds: 900\nreview_wall_seconds: 1800\n",
+    ):
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).wall
+        assert read.value is None, raw
+        assert "review_wall_seconds:" in read.note
+        assert "derived review wall stands" in read.note
+        for echoed in ("soon", "1234567", "1e9", "1800"):
+            assert echoed not in read.note
+
+
+def test_the_wall_key_is_not_named_unsupported_and_an_over_bound_file_names_it():
+    config = read_repo_config(_tarball({"REVIEW.md": b"review_wall_seconds: 900\n"}))
+    assert config.unsupported_notes == ()
+    big = b"review_wall_seconds: 900\n" + b"x" * (MAX_CHECKED_BYTES + 1)
+    over = read_repo_config(_tarball({"REVIEW.md": big})).wall
+    assert over.value is None
+    assert "review_wall_seconds:" in over.note
+
+
+def test_the_reviewed_repos_review_md_names_its_model_tier_and_strong_paths():
+    """D1172: a tier name and a pattern list, each on its own line."""
+    read = read_repo_config(
+        _tarball(
+            {
+                "REVIEW.md": b"review_model_tier: Strong  # payments\n"
+                b"review_strong_paths: auth/*, *.tf\n"
+            }
+        )
+    )
+    assert read.model_tier == ModelTierRead(
+        tier="strong", strong_paths=("auth/*", "*.tf")
+    )
+    assert read.unsupported_notes == ()
+    assert read_repo_config(_tarball({})).model_tier == ModelTierRead()
+
+
+def test_an_unusable_tier_line_is_ignored_and_keeps_a_usable_path_list():
+    for raw in (
+        b"review_model_tier: opus\n",
+        b"review_model_tier:\n",
+        b"review_model_tier: vendor/large-1\n",
+        b"review_model_tier: fast\nreview_model_tier: strong\n",
+    ):
+        read = read_repo_config(
+            _tarball({"REVIEW.md": raw + b"review_strong_paths: auth/*\n"})
+        ).model_tier
+        assert read.tier is None, raw
+        assert read.strong_paths == ("auth/*",)
+        assert "review_model_tier:" in read.note
+        assert "standard model tier stands" in read.note
+        for echoed in ("opus", "vendor"):
+            assert echoed not in read.note
+
+
+def test_an_unusable_strong_paths_line_is_ignored_and_keeps_a_usable_tier():
+    for raw in (
+        b"review_strong_paths:\n",
+        b"review_strong_paths: [a-z]*\n",
+        b"review_strong_paths: auth/*\nreview_strong_paths: billing/*\n",
+    ):
+        read = read_repo_config(
+            _tarball({"REVIEW.md": b"review_model_tier: fast\n" + raw})
+        ).model_tier
+        assert read.tier == "fast", raw
+        assert read.strong_paths == ()
+        assert "review_strong_paths:" in read.note
+        assert "billing" not in read.note
+
+
+def test_an_over_bound_file_names_the_model_tier_keys():
+    big = b"review_model_tier: strong\n" + b"x" * (MAX_CHECKED_BYTES + 1)
+    over = read_repo_config(_tarball({"REVIEW.md": big})).model_tier
+    assert over.tier is None
+    assert "review_model_tier:" in over.note
+    assert "were not read" in over.note
+
+
+def test_the_reviewed_repos_review_md_names_its_fast_paths():
+    """D1175: the low-risk list, read beside the other two tier lines."""
+    read = read_repo_config(
+        _tarball(
+            {
+                "REVIEW.md": b"review_fast_paths: docs/*, *.md\n"
+                b"review_strong_paths: auth/*\n"
+            }
+        )
+    )
+    assert read.model_tier == ModelTierRead(
+        strong_paths=("auth/*",), fast_paths=("docs/*", "*.md")
+    )
+    assert read.unsupported_notes == ()
+
+
+def test_an_unusable_fast_paths_line_is_ignored_and_lowers_nothing():
+    for raw in (
+        b"review_fast_paths:\n",
+        b"review_fast_paths: [a-z]*\n",
+        b"review_fast_paths: docs/*\nreview_fast_paths: site/*\n",
+    ):
+        read = read_repo_config(
+            _tarball({"REVIEW.md": b"review_strong_paths: auth/*\n" + raw})
+        ).model_tier
+        assert read.fast_paths == (), raw
+        assert read.strong_paths == ("auth/*",)
+        assert "review_fast_paths:" in read.note
+        assert "site" not in read.note

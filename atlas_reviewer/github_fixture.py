@@ -161,27 +161,32 @@ class FixtureGitHub:
                 zf.write(path, path.relative_to(folder).as_posix())
         return self._capped(buf.getvalue(), max_bytes, f"artifact {artifact_id}")
 
-    def get_tarball(self, repo: str, sha: str) -> bytes:
+    def get_tarball(self, repo: str, sha: str, max_bytes: int) -> bytes:
         self.calls.append(("get_tarball", repo, sha))
         # A fixture that ships the recorded tarballs as files serves the
         # exact bytes the live review would fetch: `source.tar.gz` is the
         # head tree's, and a `source-<first 7 hex of the SHA>.tar.gz`
         # names one other revision's (the merge base the diff is
         # against). The directory forms below are the older shape, built
-        # into a tarball on read.
+        # into a tarball on read. The bytes are held to `max_bytes` -- the
+        # caller's configured archive cap -- the same read bound the live
+        # client enforces, so a fixture past it is refused exactly where
+        # the live review would refuse the fetch.
         override = self._root / f"source-{sha[:7]}.tar.gz"
         if override.is_file():
-            return override.read_bytes()
+            return self._capped(
+                override.read_bytes(), max_bytes, f"source tarball {sha[:7]}"
+            )
         prebuilt = self._root / "source.tar.gz"
         if prebuilt.is_file():
-            return prebuilt.read_bytes()
+            return self._capped(prebuilt.read_bytes(), max_bytes, "source tarball")
         source = self._tree(sha)
         if source is None:
             raise NotFoundError("fixture source/ not found")
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             tf.add(source, arcname=f"{repo.replace('/', '-')}-{sha[:7]}")
-        return buf.getvalue()
+        return self._capped(buf.getvalue(), max_bytes, "source tarball")
 
     def _tree(self, sha: str) -> Path | None:
         """The tree served at `sha`: a `source-<first 7 hex>/` directory

@@ -50,6 +50,28 @@ def test_a_round_is_stored_0600_and_a_torn_line_is_counted(tmp_path):
     assert loaded.unreadable == ()
 
 
+def test_an_append_after_a_torn_tail_starts_on_its_own_line(tmp_path):
+    """A fragment with no trailing newline does not swallow the next record.
+
+    An `append` that wrote straight after the fragment would put both on
+    one line that does not parse, and `read` would return the first
+    record only.
+    """
+    path = tmp_path / "rounds.jsonl"
+    log = RoundLog(path)
+    first, second = record(), record(head_sha="b" * 40)
+    log.append(first)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"repo": "example-org/exa')
+    log.append(second)
+    loaded = log.read()
+    assert loaded.records == (first, second)
+    assert loaded.unattributed == 1
+    assert loaded.unreadable == ()
+    log.append(first)
+    assert path.read_text(encoding="utf-8").count("\n") == 4
+
+
 def test_a_record_over_the_cap_keeps_no_finding_prefix(tmp_path):
     huge = "y" * (RECORD_CHARS + 50)
     stored = fit_record(record(findings=(huge,)))
@@ -166,6 +188,19 @@ def test_an_existing_0644_log_is_forced_to_0600_on_append(tmp_path):
     path.chmod(0o644)
     RoundLog(path).append(record())
     assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_an_append_does_not_follow_a_symlink_at_the_log_path(tmp_path):
+    """A symlink where the round log should be: `append` raises an
+    OSError and the file the link points at is left as it was. A write
+    that followed the link would add the record to that file."""
+    target = tmp_path / "elsewhere"
+    target.write_text("kept\n", encoding="utf-8")
+    path = tmp_path / "rounds.jsonl"
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        RoundLog(path).append(record())
+    assert target.read_text(encoding="utf-8") == "kept\n"
 
 
 def test_an_undecodable_file_is_quarantined_and_the_next_read_starts_fresh(
@@ -387,6 +422,36 @@ def test_packed_prior_text_stays_within_the_budget_including_separators():
     assert len(blocks) == 1
     assert len(blocks[0].content.text) <= budget
     assert "\n\n" not in blocks[0].content.text
+
+
+def test_a_third_record_is_charged_for_both_separators():
+    """Three records at the head under review, and a budget one character
+    short of the three joined by two separators. The oldest is left out
+    and named as an omission. Adding only the record's own length to the
+    running total, without the separator before it, keeps all three and
+    packs one character over the budget."""
+    head = "b" * 40
+    records = tuple(
+        record(head_sha=head, findings=(mark,))
+        for mark in ("oldest-block", "middle-block", "newest-block")
+    )
+    lengths = []
+    for item in records:
+        (alone,), _ = prior_blocks(
+            (item,), head, 10**6, unreadable=(), scrub=lambda text: text
+        )
+        lengths.append(len(alone.content.text))
+    budget = sum(lengths) + 3
+    blocks, omissions = prior_blocks(
+        records, head, budget, unreadable=(), scrub=lambda text: text
+    )
+    assert len(blocks) == 1
+    text = blocks[0].content.text
+    assert len(text) <= budget
+    assert "middle-block" in text
+    assert "newest-block" in text
+    assert "oldest-block" not in text
+    assert len(omissions) == 1
 
 
 def test_an_empty_head_sha_is_not_a_record():

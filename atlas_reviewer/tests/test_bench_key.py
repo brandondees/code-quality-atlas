@@ -102,9 +102,41 @@ def test_parse_row_refuses_a_pull_url_that_is_not_one():
         aacr.parse_row(_row(pr_url="https://github.com/o/n/issues/5"), "v1.json", 0)
 
 
-def test_parse_row_refuses_a_reversed_line_span():
-    with pytest.raises(EvalFormatError, match="at or after from_line"):
-        aacr.parse_row(_row(from_line=9, to_line=4), "v1.json", 0)
+def test_parse_row_reorders_a_reversed_line_span():
+    """The vendor's evaluation guide reorders reversed endpoints rather
+    than refusing them (aacr-bench evaluation/README.md: the annotation
+    carries the pair unordered) -- and the live v1 data has them, so the
+    span normalizes to (min, max)."""
+    row = aacr.parse_row(_row(from_line=9, to_line=4), "v1.json", 0)
+    assert (row.line_start, row.line_end) == (4, 9)
+
+
+def test_parse_row_fills_the_span_from_a_supplied_from_line():
+    """The vendor's evaluation guide: "One supplied line endpoint fills
+    the other" -- a row carrying only from_line grades the one-line
+    span at it, instead of being refused for the missing to_line."""
+    row = aacr.parse_row(_row(from_line=9, to_line=None), "v1.json", 0)
+    assert (row.line_start, row.line_end) == (9, 9)
+
+
+def test_parse_row_fills_the_span_from_a_supplied_to_line():
+    """The fill runs the other way too: a row carrying only to_line
+    grades the one-line span at it."""
+    row = aacr.parse_row(_row(from_line=None, to_line=4), "v1.json", 0)
+    assert (row.line_start, row.line_end) == (4, 4)
+
+
+@pytest.mark.parametrize(
+    ("from_line", "to_line", "field"),
+    [(None, 0, "to_line"), (0, None, "from_line")],
+)
+def test_parse_row_names_the_endpoint_that_was_malformed(from_line, to_line, field):
+    """A lone malformed endpoint is refused under its own field name.
+    Fails on revert for the to_line case, where the missing from_line
+    was filled from to_line before the check and the refusal named
+    from_line."""
+    with pytest.raises(EvalFormatError, match=f"{field} must be a positive integer"):
+        aacr.parse_row(_row(from_line=from_line, to_line=to_line), "v1.json", 0)
 
 
 def test_parse_row_refuses_a_file_that_does_not_name_a_version(tmp_path: Path):
@@ -184,10 +216,7 @@ def test_fixture_slice_parses_whole_and_carries_both_labels():
 def test_before_first_remark_is_the_earliest_review_instant():
     reviews = [{"submitted_at": "2026-11-01T12:00:00Z"}]
     review_comments = [{"created_at": "2026-11-01T11:30:00+00:00"}]
-    issue_comments = [{"created_at": "2026-10-30T09:00:00Z"}]
-    cutoff = bench_key.before_first_remark(reviews, review_comments, issue_comments)
-    # The conversation comment does not set the cutoff: one posted before
-    # the first review remark cannot quote it.
+    cutoff = bench_key.before_first_remark(reviews, review_comments)
     assert cutoff == "2026-11-01T11:30:00Z"
 
 
@@ -200,13 +229,14 @@ def test_before_first_remark_normalizes_offsets_before_comparing():
 
 
 def test_before_first_remark_returns_none_when_nothing_is_dated():
-    assert bench_key.before_first_remark([{}], [{}], []) is None
-    assert bench_key.before_first_remark([], [], []) is None
-    # A conversation comment alone sets no cutoff: it is not a review
-    # remark, and the golden comments are the review remarks.
+    assert bench_key.before_first_remark([{}], [{}]) is None
+    assert bench_key.before_first_remark([], []) is None
+    # The conversation listing is not consulted at all: the golden
+    # comments are the review remarks, so a dated conversation comment
+    # never reaches this helper, and a dated review comment does.
     assert (
-        bench_key.before_first_remark([], [], [{"created_at": "2026-01-01T00:00:00Z"}])
-        is None
+        bench_key.before_first_remark([], [{"created_at": "2026-01-01T00:00:00Z"}])
+        == "2026-01-01T00:00:00Z"
     )
 
 

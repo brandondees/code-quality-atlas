@@ -21,6 +21,12 @@ installation's coverage, not the variable's presence. The README's
 operator section, added with this stack's final layer, documents each
 variable's purpose, required-or-optional status, and default; nothing
 here is set in any deployment yet.
+
+D1178: the page also reads the service's two tier-model variables
+(`ATLAS_MODEL_FAST`, `ATLAS_MODEL_STRONG`), only to know which tiers
+have a model, so it can tell an admin when a tier floor would not be
+served. They are optional; a set value that is not a model id stops the
+page, as it stops the service.
 """
 
 from __future__ import annotations
@@ -36,7 +42,8 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 
 from atlas_reviewer.installation_store import ENV_STORE_KEY
-from atlas_settings.phrases import CAP_REFUSED
+from atlas_reviewer.model_tier import tier_models
+from atlas_settings.phrases import CAP_REFUSED, LIMITS_REFUSED
 
 ENV_CLIENT_ID = "ATLAS_SETTINGS_GITHUB_CLIENT_ID"
 ENV_CLIENT_SECRET = "ATLAS_SETTINGS_GITHUB_CLIENT_SECRET"
@@ -69,6 +76,16 @@ _MIN_SESSION_KEY_CHARS = 32
 _CAP_RE = re.compile(r"\A[0-9]{1,7}(\.[0-9]{1,2})?\Z")
 
 
+# The review wall's shape (D1169): the digits a repo's own
+# `review_wall_seconds:` line takes.
+_WALL_RE = re.compile(r"\A[0-9]{1,6}\Z")
+
+
+class LimitsRejectedError(ValueError):
+    """A submitted review-limit default the page refuses; its text is
+    the fixed phrase, never the submitted value."""
+
+
 class CapRejectedError(ValueError):
     """The submitted daily cap is not a positive dollar amount within
     the bounds; the fixed phrase is the whole message."""
@@ -96,6 +113,9 @@ class SettingsConfig:
     app_id: str
     app_private_key: str
     allowlist: frozenset[str]
+    # The tiers the operator named a model for in this page's own
+    # environment (D1178): tier names only, never a model id.
+    served_tiers: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return (
@@ -176,6 +196,10 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         raise SettingsConfigError(
             f"{ENV_SESSION_KEY} must be at least {_MIN_SESSION_KEY_CHARS} characters"
         )
+    try:
+        served_tiers = frozenset(tier_models(environ))
+    except ValueError as exc:
+        raise SettingsConfigError(str(exc)) from None
     return SettingsConfig(
         client_id=environ[ENV_CLIENT_ID].strip(),
         client_secret=environ[ENV_CLIENT_SECRET].strip(),
@@ -186,6 +210,7 @@ def settings_config(env: Mapping[str, str] | None = None) -> SettingsConfig:
         app_id=app_id,
         app_private_key=environ[ENV_APP_KEY],
         allowlist=_allowlist(environ),
+        served_tiers=served_tiers,
     )
 
 
@@ -240,3 +265,27 @@ def parse_daily_cap(raw: str) -> Decimal | None:
     if cap <= 0 or cap > MAX_CAP_USD:
         raise CapRejectedError(CAP_REFUSED)
     return cap
+
+
+def parse_review_limits(
+    raw_ceiling: str, raw_wall: str
+) -> tuple[Decimal | None, int | None]:
+    """The submitted review-limit defaults as the store takes them
+    (D1169): the per-review ceiling in the daily cap's grammar and
+    bounds, and the review wall as a whole number of seconds. An empty
+    field is None, "no default". Either field failing refuses both with
+    the fixed phrase, so one submit is one write or none."""
+    ceiling_text, wall_text = raw_ceiling.strip(), raw_wall.strip()
+    ceiling: Decimal | None = None
+    if ceiling_text:
+        if _CAP_RE.fullmatch(ceiling_text) is None:
+            raise LimitsRejectedError(LIMITS_REFUSED)
+        ceiling = Decimal(ceiling_text)
+        if ceiling <= 0 or ceiling > MAX_CAP_USD:
+            raise LimitsRejectedError(LIMITS_REFUSED)
+    wall: int | None = None
+    if wall_text:
+        if _WALL_RE.fullmatch(wall_text) is None or int(wall_text) < 1:
+            raise LimitsRejectedError(LIMITS_REFUSED)
+        wall = int(wall_text)
+    return ceiling, wall

@@ -11,11 +11,15 @@ import html
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from atlas_reviewer.model_tier import FAST, STRONG, TIERS
 from atlas_settings.phrases import (
     CAP_STATEMENT,
     CONSENT_PROMPT,
     CONSENT_STATEMENT,
     DELETE_CONFIRM_PROMPT,
+    LIMITS_STATEMENT,
+    TIER_FLOOR_STATEMENT,
+    TIER_FLOOR_UNSERVED,
 )
 
 
@@ -84,6 +88,10 @@ def settings_page(
     consent_acknowledged_at: datetime | None,
     daily_cap_usd: str | None,
     csrf: str,
+    review_ceiling_usd: str | None = None,
+    review_wall_s: int | None = None,
+    model_tier_floor: str | None = None,
+    served_tiers: frozenset[str] = frozenset(),
     flash: str | None = None,
     prefill_base_url: str = "",
     prefill_model: str = "",
@@ -99,6 +107,8 @@ def settings_page(
     sections.append(_credentials_section(credentials))
     sections.append(_consent_section(consent_acknowledged_at, csrf))
     sections.append(_cap_section(daily_cap_usd, csrf))
+    sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf))
+    sections.append(_tier_floor_section(model_tier_floor, csrf, served_tiers))
     sections.append(
         _credentials_form_section(
             csrf,
@@ -172,6 +182,82 @@ def _cap_section(daily_cap_usd: str | None, csrf: str) -> str:
 <input type="text" name="cap_usd" inputmode="decimal"
  placeholder="e.g. 5.00"></label>
 <button type="submit">Set cap</button>
+</form>
+</section>"""
+
+
+def _limits_section(
+    review_ceiling_usd: str | None, review_wall_s: int | None, csrf: str
+) -> str:
+    """The review-limit defaults (D1169). Both fields are refilled with
+    the stored values, because one submit writes both: an admin changing
+    one must not clear the other by leaving it empty."""
+    ceiling = (
+        f"${esc(review_ceiling_usd)} per review"
+        if review_ceiling_usd is not None
+        else "none set"
+    )
+    wall = f"{review_wall_s} seconds" if review_wall_s is not None else "none set"
+    return f"""<section id="limits">
+<h2>Review limits</h2>
+<p>Default ceiling: {ceiling}</p>
+<p>Default time limit: {wall}</p>
+<p>{esc(LIMITS_STATEMENT)}</p>
+<form method="post" action="/settings/limits">
+<input type="hidden" name="csrf" value="{esc_attr(csrf)}">
+<label>Ceiling per review in USD
+<input type="text" name="ceiling_usd" inputmode="decimal"
+ value="{esc_attr(review_ceiling_usd or "")}" placeholder="e.g. 15.00"></label>
+<label>Time limit per review in seconds
+<input type="text" name="wall_s" inputmode="numeric"
+ value="{esc_attr("" if review_wall_s is None else str(review_wall_s))}"
+ placeholder="e.g. 5400"></label>
+<button type="submit">Set review limits</button>
+</form>
+</section>"""
+
+
+# Fast is the lowest tier, so a fast floor raises nothing: the page
+# offers only the floors that bind, and shows a stored fast as no floor.
+_TIER_OPTIONS = ("", *TIERS[1:])
+
+
+def _tier_floor_section(
+    model_tier_floor: str | None,
+    csrf: str,
+    served_tiers: frozenset[str] = frozenset(),
+) -> str:
+    """The model-tier floor (D1173): a closed list, so the page never
+    renders a stored value it did not offer. D1178: the section names
+    the tiers this page's configuration has a model for, and warns when
+    the current floor is not one of them."""
+    current = model_tier_floor if model_tier_floor in _TIER_OPTIONS else ""
+    options = "".join(
+        f'<option value="{option}"{" selected" if option == current else ""}>'
+        f"{option or 'no floor'}</option>"
+        for option in _TIER_OPTIONS
+    )
+    own = [tier for tier in (FAST, STRONG) if tier in served_tiers]
+    models = (
+        f"Tiers with a model of their own: {', '.join(own)}."
+        if own
+        else "No tier has a model of its own: every review runs on the standard model."
+    )
+    unserved = (
+        f"\n<p><strong>{esc(TIER_FLOOR_UNSERVED)}</strong></p>"
+        if current == STRONG and STRONG not in served_tiers
+        else ""
+    )
+    return f"""<section id="tier-floor">
+<h2>Model tier floor</h2>
+<p>Current floor: {current or "none set"}</p>{unserved}
+<p>{esc(TIER_FLOOR_STATEMENT)}</p>
+<p>{models}</p>
+<form method="post" action="/settings/tier-floor">
+<input type="hidden" name="csrf" value="{esc_attr(csrf)}">
+<label>Lowest model tier
+<select name="tier_floor">{options}</select></label>
+<button type="submit">Set tier floor</button>
 </form>
 </section>"""
 

@@ -42,6 +42,9 @@ from atlas_reviewer.lens_loop import (
     ToolCalls,
     ToolRequest,
     ToolResults,
+    UserText,
+    _fewest_oldest,
+    _ResultRef,
     finding_contract,
     run_attempt,
 )
@@ -50,7 +53,7 @@ from atlas_reviewer.quotes import read_sources
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import RunnerStatus
 
-from .agentic import BODY, DIGEST, LENS
+from .agentic import BODY, DIGEST, LENS, final, finding
 from .helpers import FakeClock, LocalSprites
 from .oversized import BYTES_PER_TOKEN, COST, WindowedReader, oversized_pr
 
@@ -598,3 +601,296 @@ def test_an_attempt_that_fails_its_calls_after_a_mask_still_records_the_mask(tmp
     )
     assert Cause.MODEL_ERROR in outcome.causes
     assert outcome.page_masks.startswith("3 read diff page(s)")
+
+
+# ------------------------------------------- a file larger than the window
+
+
+def one_file_of(window: int, share: float):
+    return oversized_pr(int(window * BYTES_PER_TOKEN * share), files=1)
+
+
+def test_a_single_file_larger_than_the_window_is_read_in_full(tmp_path):
+    """Q26's single-file case (D1092). One file whose diff is one and a
+    half windows: no chain ever completes while its early pages are still
+    the oldest, so the finished-files rule frees nothing and the read
+    used to stop on the input cap. The last resort masks the older pages
+    of the file still being read, and the lens reaches its end."""
+    pr = one_file_of(NARROW, 1.5)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert outcome.limit_hit is None
+    assert model.peak_bound <= model.input_cap
+    assert "reached into a file still being read" in outcome.page_masks
+
+
+def test_the_same_single_file_stops_on_the_input_cap_with_masking_off(tmp_path):
+    pr = one_file_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, limits=UNMASKED)
+    assert outcome.causes == {Cause.FILES_UNREAD, Cause.INPUT_CAP}
+    assert outcome.page_masks == ""
+
+
+def test_a_file_still_open_is_masked_only_when_finished_files_cannot_help(tmp_path):
+    """Finished files are always masked first: a read whose files each
+    fit the window never reaches into an open one."""
+    pr = diff_of(NARROW, 1.5)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    assert outcome.page_masks
+    assert "reached into a file still being read" not in outcome.page_masks
+
+
+def test_the_newest_pages_of_an_open_file_stay_whole(tmp_path):
+    pr = one_file_of(NARROW, 1.5)
+    _outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1)
+    history = _page_history(model)
+    assert any(t.startswith(NOTE) for pages in history for _, _, t in pages)
+    for pages in history:
+        assert not any(t.startswith(NOTE) for _, _, t in pages[-PAGE_MASK_KEEP_RECENT:])
+
+
+# ---------------------------- the room check prices the calls still to run
+
+
+@pytest.mark.parametrize("files, share", [(12, 3), (16, 4), (24, 2), (30, 3)])
+def test_a_turn_asking_for_every_file_at_once_is_deferred_not_refused(
+    tmp_path, files, share
+):
+    """D1093. Every changed file asked for in one turn on a 200,000-token
+    window. The room check priced the calls not yet run as empty
+    results, but each is answered with the deferral note at the least:
+    the notes were past the cap and the attempt ended with nothing. The calls still to run are now priced as the note."""
+    pr = oversized_pr(int(NARROW * BYTES_PER_TOKEN * share), files=files)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=files)
+    assert outcome.attestation is Attestation.ATTESTED
+    assert outcome.unread == ()
+    assert not outcome.causes
+    assert outcome.limit_hit is None
+    assert model.peak_bound <= model.input_cap
+
+
+# ------------------------------------------- the input room's reserve
+
+HELD = "[controller note] This tool result"
+
+
+class _AlsoReadsHead(WindowedReader):
+    """Reads the whole diff, then every changed file at HEAD from four
+    starting lines, one `read_file` call a turn, then finalizes with one
+    finding quoted from the first file's first line. The HEAD reads are
+    not diff pages, so no page mask frees them."""
+
+    starts = (1, 301, 601, 901)
+
+    def turn(self, request):
+        reply = super().turn(request)
+        if not isinstance(reply, FinalReply):
+            return reply
+        if len(request.messages) > 1 and isinstance(request.messages[-1], UserText):
+            return self._found()
+        made = sum(
+            call.tool == "read_file"
+            for message in request.messages
+            if isinstance(message, AssistantCalls)
+            for call in message.calls
+        )
+        plan = [(path, start) for path in self.paths for start in self.starts]
+        if made >= len(plan):
+            return self._found()
+        path, start = plan[made]
+        call = ToolRequest("read_file", {"path": path, "start": start})
+        return ToolCalls((call,), COST)
+
+    def _found(self):
+        return final(
+            finding(
+                location="ledger/part_000.py:1",
+                evidence="total_000000 = ledger.settle(account_000000, amount_000000)",
+            )
+        )
+
+
+def _results(request):
+    return [
+        text
+        for message in request.messages
+        if isinstance(message, ToolResults)
+        for text in message.results
+    ]
+
+
+def test_an_input_cap_stop_keeps_what_the_lens_found(tmp_path):
+    """A lens that reads a window of diff and then keeps reading files
+    at HEAD passes the input room on results no page mask frees. The
+    attempt used to end on the refusal with no reply. Now the oldest
+    answered results make room for one finalize turn, the reply is
+    judged, and the outcome is partial on the input cap."""
+    pr = diff_of(NARROW, 1.0)
+    outcome, model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_AlsoReadsHead)
+    assert outcome.attestation is Attestation.ATTESTED
+    (kept,) = outcome.findings
+    assert kept.source is not None, kept.problem
+    assert kept.finding.location.path == "ledger/part_000.py"
+    assert outcome.causes == {Cause.INPUT_CAP}
+    assert outcome.limit_hit is not None
+    assert outcome.limit_hit.limit == "max_input_tokens"
+    assert outcome.nudges == ("input-room",)
+    assert "older tool result(s) were replaced" in outcome.page_masks
+    assert model.peak_bound <= model.input_cap
+
+
+def test_the_reserve_takes_only_results_the_lens_was_already_shown(tmp_path):
+    """The finalize request carries the newest result whole: it had not
+    been in an answered request, so replacing it would drop text the
+    lens never saw. The results replaced are the oldest still whole,
+    and the nudge is the last message."""
+    pr = diff_of(NARROW, 1.0)
+    _outcome, model = read(
+        tmp_path, pr, NARROW, pages_per_turn=1, reader=_AlsoReadsHead
+    )
+    last = model.requests[-1]
+    assert isinstance(last.messages[-1], UserText)
+    assert "max_input_tokens is at its edge" in last.messages[-1].text
+    whole = [not text.startswith("[controller") for text in _results(last)]
+    assert whole[-1]
+    assert whole == sorted(whole)
+    held = sum(text.startswith(HELD) for text in _results(last))
+    assert 0 < held < len(whole)
+    before = _results(model.requests[-2])
+    assert not any(text.startswith(HELD) for text in before)
+
+
+def test_with_masking_off_the_reserve_is_off_too(tmp_path):
+    pr = diff_of(NARROW, 0.6)
+    outcome, _model = read(
+        tmp_path, pr, NARROW, pages_per_turn=1, limits=UNMASKED,
+        reader=_AlsoReadsHead,
+    )  # fmt: skip
+    assert outcome.attestation is Attestation.UNACKNOWLEDGED
+    assert Cause.INPUT_CAP in outcome.causes
+    assert outcome.findings == ()
+    assert outcome.page_masks == ""
+
+
+class _HeadNoBound(_AlsoReadsHead):
+    input_tokens_bound = None  # type: ignore[assignment]
+
+
+def test_a_model_that_names_no_bound_still_stops_on_the_input_cap(tmp_path):
+    pr = diff_of(NARROW, 0.6)
+    outcome, _model = read(tmp_path, pr, NARROW, pages_per_turn=1, reader=_HeadNoBound)
+    assert outcome.attestation is Attestation.UNACKNOWLEDGED
+    assert Cause.INPUT_CAP in outcome.causes
+    assert outcome.page_masks == ""
+
+
+def test_a_read_that_fits_is_never_held_back(tmp_path):
+    """The reserve fires only on a request bounded past the room. The
+    reads the page mask carries end clean, with no input-room nudge."""
+    for n, pr in enumerate((diff_of(NARROW, 1.5), one_file_of(NARROW, 1.5))):
+        outcome, _model = read(tmp_path / str(n), pr, NARROW, pages_per_turn=1)
+        assert outcome.causes == frozenset()
+        assert outcome.nudges == ()
+        assert "older tool result(s)" not in outcome.page_masks
+
+
+def test_the_fewest_oldest_results_are_found_by_halving():
+    refs = [_ResultRef(n, 0, 10) for n in range(7)]
+    asked = []
+
+    def fits(taken):
+        asked.append(len(taken))
+        return len(taken) >= 3
+
+    assert _fewest_oldest(refs, fits) == refs[:3]
+    assert len(asked) <= 4
+    assert _fewest_oldest(refs, lambda taken: False) is None
+    assert _fewest_oldest(refs, lambda taken: True) == []
+
+
+class _ByteModel:
+    """Names an input room and bounds a request at its results' bytes."""
+
+    def __init__(self, room):
+        self.room = room
+
+    def prefix_room_tokens(self):
+        return self.room
+
+    def input_tokens_bound(self, request):
+        return sum(
+            len(text)
+            for message in request.messages
+            if isinstance(message, ToolResults)
+            for text in message.results
+        )
+
+
+def _three_results(**progress):
+    """A conversation of three 1,000-byte results, the first two already
+    answered, against a 2,500-token room: one result over."""
+    from atlas_reviewer.lens_loop import TurnRequest, _Progress
+
+    call = ToolRequest("read_file", {"path": "a.py"})
+    messages = [UserText("review")]
+    for letter in "abc":
+        messages += [AssistantCalls((call,)), ToolResults((letter * 1000,))]
+    p = _Progress(sent_messages=5, **progress)
+    return p, messages, _ByteModel(2500), TurnRequest("system", (), ())
+
+
+def test_with_a_finalize_already_owed_results_are_taken_and_no_nudge_is_added():
+    """One reserve an attempt. When a limit has already asked for the
+    finalize, the oldest answered result still makes room for that turn,
+    the attempt is still marked with the input cap, and no second nudge
+    joins the conversation."""
+    from atlas_reviewer.lens_loop import _hold_back_for_input
+
+    p, messages, model, frame = _three_results(limit_nudged=True)
+    before = len(messages)
+    _hold_back_for_input(p, AgenticLimits().resolve(), messages, model, frame)
+    assert len(messages) == before
+    assert [text.startswith(HELD) for text in _results(frame_of(messages))] == [
+        True,
+        False,
+        False,
+    ]
+    assert p.held_back_results == 1
+    assert p.input_held
+    assert Cause.INPUT_CAP in p.causes
+    assert "input-room" not in p.nudges
+    assert p.reserve_hit is None
+
+
+def test_with_nothing_owed_the_same_conversation_gets_the_nudge():
+    from atlas_reviewer.lens_loop import _hold_back_for_input
+
+    p, messages, model, frame = _three_results()
+    _hold_back_for_input(p, AgenticLimits().resolve(), messages, model, frame)
+    assert isinstance(messages[-1], UserText)
+    assert p.nudges == ["input-room"]
+    assert p.limit_nudged
+    assert p.reserve_hit is not None
+    assert p.reserve_hit.limit == "max_input_tokens"
+
+
+def test_when_every_answered_result_is_not_enough_nothing_is_changed():
+    """The unanswered result alone is past the room: taking the others
+    cannot help, so the conversation is left for the input cap's stop."""
+    from atlas_reviewer.lens_loop import _hold_back_for_input
+
+    p, messages, model, frame = _three_results()
+    model.room = 900
+    kept = list(messages)
+    _hold_back_for_input(p, AgenticLimits().resolve(), messages, model, frame)
+    assert messages == kept
+    assert p.held_back_results == 0
+    assert not p.input_held
+    assert p.causes == set()
+
+
+def frame_of(messages):
+    from atlas_reviewer.lens_loop import TurnRequest
+
+    return TurnRequest("system", tuple(messages), ())

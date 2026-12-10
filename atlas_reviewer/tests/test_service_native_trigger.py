@@ -8,8 +8,9 @@ The reviewer identities are the operator's ``ATLAS_REVIEW_REQUEST_LOGINS``
 -- the decoy login or logins that stand in for the App, which GitHub
 itself cannot be asked to review -- plus, per repo, the
 ``review_request_teams`` entries of the default-branch ``REVIEW.md``,
-matched against the payload's ``requested_team`` alone (payload-only;
-no Members: read). The requester is the ``sender`` -- who clicked
+matched on the payload alone -- the ``requested_team`` slug against
+the entry's slug, the repository owner against the entry's org (no
+Members: read). The requester is the ``sender`` -- who clicked
 Request or Assign -- and it passes the same requester policy the comment
 trigger checks. Every lookup is faked: the tests carry no GitHub call."""
 

@@ -67,6 +67,23 @@ class FakeBake:
             ]
 
 
+@dataclass
+class _FastVenvBake:
+    """A test-only runner around the live one: the bake's own
+    `<python> -m venv ...` scaffolding step runs `true` instead, and
+    every other argv goes to the wrapped runner unchanged. The timeout
+    tests use it so the wrapped runner's bound is measured against the
+    spec command alone; no venv is created, so their commands name the
+    test host's interpreter."""
+
+    live: SubprocessBake
+
+    def run(self, argv, *, cwd):
+        if list(argv[1:3]) == ["-m", "venv"]:
+            argv = [shutil.which("true") or "/usr/bin/true"]
+        self.live.run(argv, cwd=cwd)
+
+
 def _bake(tmp_path: Path, runner, commands=COMMANDS, files=FILES):
     return bake_toolchain(commands, files, tmp_path / "bake", sys.executable, runner)
 
@@ -399,8 +416,8 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
     # fake venv step below scaffolds no python, and the pipes whose
     # inheritance matters here are the command's own.
     commands = ((sys.executable, "-c", spawn_src),)
-    # The bound is the spec command's alone: the venv scaffolding runs
-    # through a caller-chosen fast command, so real venv-creation timing
+    # The bound is the spec command's alone: the test's runner answers
+    # the venv scaffolding step with `true`, so real venv-creation timing
     # on a loaded CI runner cannot fire the bound before the hung command
     # even exists.
     with pytest.raises(BoundaryError, match="did not finish"):
@@ -409,11 +426,12 @@ def test_a_timeout_kills_the_whole_process_group(tmp_path):
             FILES,
             tmp_path / "bake",
             sys.executable,
-            SubprocessBake(
-                bound_s=10,
-                env_extra={"BAKE_GRANDCHILD": str(marker)},
+            _FastVenvBake(
+                SubprocessBake(
+                    bound_s=10,
+                    env_extra={"BAKE_GRANDCHILD": str(marker)},
+                )
             ),
-            venv_command=(shutil.which("true") or "/usr/bin/true",),
         )
     assert marker.exists(), "the grandchild ran"
     grandchild = int(marker.read_text())
@@ -601,13 +619,14 @@ def test_a_setsid_descendant_cannot_hang_the_bake(tmp_path):
                 FILES,
                 tmp_path / "bake",
                 sys.executable,
-                SubprocessBake(
-                    bound_s=10,
-                    env_extra={"BAKE_SURVIVOR": str(marker)},
-                ),
                 # The fake venv step keeps the bound a property of the
                 # spec command, not of real venv-creation timing.
-                venv_command=(shutil.which("true") or "/usr/bin/true",),
+                _FastVenvBake(
+                    SubprocessBake(
+                        bound_s=10,
+                        env_extra={"BAKE_SURVIVOR": str(marker)},
+                    )
+                ),
             )
         elapsed = time.monotonic() - started
         assert elapsed < 60, f"the bake hung {elapsed:.0f}s past its bound"

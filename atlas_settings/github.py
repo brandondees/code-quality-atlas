@@ -30,6 +30,7 @@ import secrets as random_secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeGuard
+from urllib.parse import quote
 
 from atlas_reviewer.github_auth import (
     AppInstallationTokens,
@@ -113,11 +114,12 @@ class JwtEncoder(Protocol):
 
 @dataclass
 class GitHubClient:
-    """The page's GitHub reads. One client per process; the installation
-    token sources mint and cache under their own locks, and the
-    re-verification on every write re-runs the API checks even when the
-    token is cached — the token being fresh never stands in for the
-    check being fresh."""
+    """The page's GitHub reads. One client per process. `_mint` builds
+    a new installation token source on every call, so each check that
+    needs an installation token (the organization membership read in
+    `admin_status` and the listing in `installation_repositories`)
+    mints a fresh one, and the client keeps no installation token
+    between checks (issue #818)."""
 
     transport: Transport
     clock: Clock
@@ -229,14 +231,16 @@ class GitHubClient:
         try:
             status, data = self._api_status(
                 "GET",
-                f"/orgs/{_urlpath(account.login)}/memberships/{_urlpath(user.login)}",
+                f"/orgs/{_urlquote(account.login)}/memberships/{_urlquote(user.login)}",
                 token=token,
             )
         finally:
             del token
         # 404 is GitHub's definitive "not a member": a negative answer,
         # not a failure — the admin verdict is False, fail-closed in the
-        # same direction. Any other non-200 stays the named refusal.
+        # same direction. Any other non-200 stays the named refusal, and
+        # so does a 404 whose body is not a JSON object: the reader
+        # parses every reply before it returns a status.
         if status == 404:
             return False, account
         if status != 200:
@@ -357,16 +361,12 @@ class GitHubClient:
         headers["Authorization"] = f"Bearer {token}"
         try:
             resp = self.transport.request(
-                "GET", f"{self.api_url}{path}", headers, None, 30.0
+                method, f"{self.api_url}{path}", headers, None, 30.0
             )
         except (BoundaryError, OSError, TimeoutError, ValueError) as exc:
             raise GitHubRefused(
                 "GitHub could not be reached for this check; the request is refused"
             ) from exc
-        if resp.status == 404 and path.startswith("/orgs/"):
-            # The membership read's definitive negative: answered, and
-            # the caller decides.
-            return 404, {}
         return resp.status, _json_body(
             resp.body, "GitHub did not answer this check as it must"
         )
@@ -391,12 +391,4 @@ def _json_body(raw: bytes, phrase: str) -> dict[str, Any]:
 
 
 def _urlquote(value: str) -> str:
-    from urllib.parse import quote
-
-    return quote(value, safe="")
-
-
-def _urlpath(value: str) -> str:
-    from urllib.parse import quote
-
     return quote(value, safe="")

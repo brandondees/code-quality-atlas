@@ -20,6 +20,7 @@ head -- the one review the service runs on request (D105).
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import math
@@ -85,6 +86,11 @@ from atlas_reviewer.installation_store import (
     retention_days,
 )
 from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.model_tier import (
+    tier_models,
+    tier_wall_factors,
+    tiers_fit_sources,
+)
 from atlas_reviewer.openrouter import MODEL_ID
 from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
@@ -99,7 +105,11 @@ from atlas_reviewer.repo_config import (
     PostConfigRead,
     parse_post_config,
 )
-from atlas_reviewer.review_wide import operator_repo_ceiling_max
+from atlas_reviewer.review_wide import (
+    InstallationLimits,
+    operator_repo_ceiling_max,
+    operator_review_wall_max,
+)
 from atlas_reviewer.runner import event_runner_name
 from atlas_reviewer.service_admit import (
     COMMENT_EVENT,
@@ -134,6 +144,7 @@ from atlas_reviewer.service_run import (
     APP_KEY_ENV,
     CLEANUP_WAIT_S,
     DEFAULT_SERVICE_MODE,
+    LENS_SUMMARY_KEYS,
     MAX_SERVICE_DEADLINE_S,
     MIN_SERVICE_DEADLINE_S,
     MODE_AGENTIC,
@@ -154,11 +165,13 @@ from atlas_reviewer.service_run import (
 )
 from atlas_reviewer.stops import install_interrupts
 from atlas_reviewer.telemetry import ERROR, OK, Event, EventSink, JsonlSink, Telemetry
+from atlas_reviewer.tier_check import check_tier_routes
 from atlas_reviewer.tracing import header_values
 from atlas_reviewer.verdict import STATUS_PREFIX
 
 if TYPE_CHECKING:
     from atlas_reviewer.github_api import GitHubClient
+    from atlas_reviewer.http import Transport
 
 DEFAULT_REPO = "brandondees/code-quality-atlas"
 # A pool past this is a bad environment value, not a review budget. Each
@@ -179,6 +192,8 @@ _POST_BACKOFF_S = (5.0, 15.0, 30.0, 60.0)
 # own log retention, which keeps about a minute.
 _SERVICE_LOG_BYTES = 64 * 1024 * 1024
 _BACKOFF_JITTER = 0.2
+
+LENS_SUMMARY_STEP = "lens summary"
 
 
 class PostNotCurrent(Exception):
@@ -217,7 +232,7 @@ _REQUEST_TIMEOUT_S = 20.0
 _BODY_BUDGET_S = _REQUEST_TIMEOUT_S
 _MAX_HTTP_HANDLERS = 16
 
-Publisher = Callable[[PrEvent, ReviewReport], bool | None]
+Publisher = Callable[[PrEvent, ReviewReport], bool]
 Runner = Callable[[PrEvent, threading.Event], ReviewRun]
 
 
@@ -239,7 +254,7 @@ class PostPublisher(Protocol):
         report: ReviewReport,
         post_config: PostConfigSource | None = ...,
         stale_report: Callable[[Sequence[str]], None] | None = ...,
-    ) -> bool | None: ...
+    ) -> bool: ...
 
 
 # The default-branch ``REVIEW.md`` fetch behind the repo's own post
@@ -655,9 +670,14 @@ def _comment_command(
     A read that fails, times out, or names no head ignores the comment
     with the fixed reason and the gap on the telemetry. The policy's
     reads and the head read share the handler's one read budget. The
-    queue's own dedupe then decides, exactly as a ``pull_request``
-    delivery would: a head already settled is a duplicate, a newer head
-    decides keep-or-cancel under the configured policy."""
+    queue's own dedupe then decides as a ``pull_request`` delivery's
+    would -- a head with a review in progress is a duplicate, a newer
+    head decides keep-or-cancel under the configured policy -- with one
+    difference (#1112): a comment on the current head whose review
+    already finished queues that head again as a re-review, because the
+    comment is a request and not a redelivered event. The comment's id
+    names the re-review, and a redelivery of a comment the queue already
+    acted on stays a duplicate."""
     started = telemetry.elapsed() if telemetry is not None else 0.0
     trigger = admit_comment(payload, config.allowlist, _bot_logins(config))
     if isinstance(trigger, Ignored):
@@ -749,6 +769,7 @@ def _comment_command(
         classifier=classifier,
         telemetry=telemetry,
         read_started=read_started,
+        request_id=trigger.comment_id,
     )
 
 
@@ -1239,6 +1260,7 @@ def _admit_to_queue(
     telemetry: Telemetry | None,
     read_started: float | None = None,
     requested_reviewer: str = "",
+    request_id: int = 0,
 ) -> HttpResult:
     """Queue an admitted delivery, deciding keep-or-cancel first (#702).
 
@@ -1254,7 +1276,10 @@ def _admit_to_queue(
     `requested_reviewer` is the pending review-request identity a native
     trigger named (#1052), recorded on the job for the post's cleanup;
     a head kept as a pending follow-up does not carry it -- the follow-up
-    is the keep policy's own review, not the requested one."""
+    is the keep policy's own review, not the requested one.
+    `request_id` is the id of the `/atlas review` comment behind the
+    delivery, 0 for any other: it lets the queue review an
+    already-reviewed head again on that explicit request (#1112)."""
     settled: list[Job] = []
     candidate = (
         board.head_change_candidate(decision.event, at=decision.updated_at)
@@ -1267,6 +1292,7 @@ def _admit_to_queue(
             at=decision.updated_at,
             superseded=settled,
             requested_reviewer=requested_reviewer,
+            request_id=request_id,
         )
     else:
         budget = (
@@ -1283,6 +1309,7 @@ def _admit_to_queue(
                 at=decision.updated_at,
                 superseded=settled,
                 requested_reviewer=requested_reviewer,
+                request_id=request_id,
             )
         else:
             result = board.keep_head(
@@ -1562,6 +1589,21 @@ def _key_refusal_report(cause: str) -> ReviewReport:
     )
 
 
+def _posted_phase(report: ReviewReport) -> str:
+    """The check-run phase a posted review closes with, read off the
+    draft's own status line -- the review's observable output, not its
+    internals (the 2026-12-09 live review): no lens in `lenses_run`
+    means nothing judged the code (`no-lens`); a coverage flag that says
+    False means the review posted with files unread (`incomplete`); a
+    draft that does not say (`None`, a pre-#702 draft) or says True is
+    the completed review it always was."""
+    if not report.lenses_run:
+        return service_status.NO_LENS
+    if report.coverage_complete is False:
+        return service_status.INCOMPLETE
+    return service_status.COMPLETED
+
+
 class Worker:
     """Claims queued jobs and runs them. A publisher, when set, is called
     only after a review that was not superseded and did not fail."""
@@ -1683,7 +1725,7 @@ class Worker:
         if job is None:
             return False
         if self._stop.is_set():
-            self._stored_supersede(job, self._board.release_claim(job))
+            self._release_stopped(job, _fields(job.event))
             return False
         try:
             self._execute(job)
@@ -1822,9 +1864,10 @@ class Worker:
         review instead of falling through to an operator source. Every
         source refused posts the D92 error without a child. This head's
         recorded cause, when it has one, is the post, including when
-        every source is now unavailable. When every source is already
-        unavailable and this head has no recorded cause, the post is
-        the selector's notice: ``no funding source is available: ``,
+        every source that matches the model is now unavailable. When at
+        least one source matches the model, every source that matches
+        is already unavailable, and this head has no recorded cause,
+        the post is the selector's notice: ``no funding source is available: ``,
         then each source whose filter matches, as ``name: cause``,
         joined by ``; ``, in spend order. The cause is the recorded
         refusal, or ``unavailable`` when the mark stored none. A
@@ -1847,7 +1890,8 @@ class Worker:
             return None, active_choice.set(selection.choice)
         # This head already advanced off a refused source. That cause
         # wins over the selector-wide notice, including when every
-        # source is now unavailable. Another head's cause is not this.
+        # source that matches the model is now unavailable. Another
+        # head's cause is not this.
         remembered = self._head_cause(job)
         if remembered:
             return ReviewRun(True, _key_refusal_report(remembered)), None
@@ -2023,7 +2067,7 @@ class Worker:
             # after the check above is SUPERSEDED, and that directory
             # still has to go.
             self._cost_event(job, None, source=source_name)
-            self._stored_supersede(job, self._board.release_claim(job))
+            self._release_stopped(job, fields)
             return
         if not run.ok or run.report is None:
             self._cost_event(job, None, source=source_name)
@@ -2047,10 +2091,26 @@ class Worker:
         if self._advance_on_refusal(job, run.report, choice):
             return
         self._cost_event(job, run.report, source=source_name)
+        self._lens_summary_events(job, run.report)
         if not self._board.still_current(job):
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
         self._publish(job, run.report)
+
+    def _lens_summary_events(self, job: Job, report: ReviewReport) -> None:
+        """One `lens summary` line per lens run of a finished review
+        (D1105): the draft status line's records, logged before the run
+        directory goes, so what each run did -- its turns, its nudges,
+        the limit that stopped it, what was masked -- outlives the job
+        whether or not a trace was exported. A log write that fails
+        costs the line and nothing else: the finished review is still
+        published."""
+        for record in report.lens_summaries:
+            fields: dict[str, str | int] = dict(_fields(job.event))
+            fields.update(record)
+            if report.trace_id:
+                fields["trace_id"] = report.trace_id
+            _record(self._telemetry, LENS_SUMMARY_STEP, fields)
 
     def _cost_event(
         self, job: Job, report: ReviewReport | None, *, source: str = ""
@@ -2334,8 +2394,14 @@ class Worker:
                 covered_by_post=True,
             )
         else:
-            # Completion is tied to the posted review (issue #910).
-            self._status_update(job.event, service_status.COMPLETED)
+            # Completion is tied to the posted review (issue #910), and
+            # its honesty rides the draft's own status line (the
+            # 2026-12-09 live review): a review whose every lens failed
+            # to run is a `no-lens` check (failure -- the service ran
+            # nothing that judged the code), an incomplete one is
+            # `incomplete` (neutral -- partially judged), and only a
+            # fully covered review concludes success.
+            self._status_update(job.event, _posted_phase(report))
 
     def _cleanup_request(
         self, job: Job, report: ReviewReport, fields: dict[str, str | int]
@@ -2353,12 +2419,23 @@ class Worker:
         taken under the queue lock together with the decision that the
         read is final, so an attach landing mid-send is honored here and
         an attach landing after it is refused into the remover, whose
-        ledger gate matches the state this send left."""
-        if report.review_error:
-            return
+        ledger gate matches the state this send left. A refused review
+        takes the same final read (issue #1087): without it a
+        re-request landing between this call and the settle would be
+        recorded as attached to a send that removes nothing. The
+        identity a refused send read is recorded as kept, through the
+        isolated `_record` helper, and the cleaner is not called."""
         identity = self._board.begin_cleanup(job)
-        if identity:
-            self._remove_request(job, fields, identity)
+        if not identity:
+            return
+        if report.review_error:
+            _record(
+                self._telemetry,
+                "review request kept",
+                {**fields, "reviewer": identity},
+            )
+            return
+        self._remove_request(job, fields, identity)
 
     def _remove_request(
         self, job: Job, fields: dict[str, str | int], identity: str
@@ -2579,6 +2656,22 @@ class Worker:
         if stored in {JobState.QUEUED, JobState.POST_PENDING}:
             self._telemetry.record("service", "review stopped", fields)
 
+    def _release_stopped(self, job: Job, fields: dict[str, str | int]) -> None:
+        """A stop found this claimed job before its review ran, or after
+        its runner returned with the job's cancel set: the claim is
+        released, and a job the Board put back to ``queued`` is logged as
+        stopped (issue #675). A job the Board stored as superseded gets
+        the supersede cleanup and that line instead, and a job that was
+        not running gets no line."""
+        stored = self._board.release_claim(job)
+        self._stored_supersede(job, stored)
+        if stored is JobState.QUEUED:
+            # A sink that cannot take the line must not cost the requeued
+            # job its place: an escape here would reach the fail-closed
+            # settle and store the job FAILED.
+            with contextlib.suppress(Exception):
+                self._telemetry.record("service", "review stopped", fields)
+
     def _settle(self, job: Job, state: JobState, *, covered: bool = True) -> JobState:
         """The terminal state stored and the kept head's follow-up taken
         as one queue step (`Board.settle`, round-2 review of #747,
@@ -2650,6 +2743,10 @@ def _fields(event: PrEvent) -> dict[str, str | int]:
     }
     if event.delta_from:
         fields["delta_from"] = event.delta_from[:12]
+    if event.rerun:
+        # The comment that asked for an already-reviewed head again
+        # (#1112): it tells the second review's events from the first's.
+        fields["rerun"] = event.rerun
     return fields
 
 
@@ -2898,9 +2995,19 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # Validated here so a mistyped per-tenant bound stops the service
         # at boot, not the first review that reads it in the child.
         operator_repo_ceiling_max(env)
+        operator_review_wall_max(env)
+        # D1172: a mistyped tier model stops the service at boot too, and
+        # so does a tier model the chosen funding source could not pay
+        # for.
+        tiers = tier_models(env)
+        tier_wall_factors(env)
         sources = load_funding_sources(env)
         if sources is not None:
-            sources_cover(sources, configured_model(env, MODEL_ID))
+            standard = configured_model(env, MODEL_ID)
+            sources_cover(sources, standard)
+            tiers_fit_sources(
+                standard, tiers, tuple(source.allows for source in sources)
+            )
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
     return ServiceConfig(
@@ -2953,6 +3060,7 @@ def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str
     values = [config.secret]
     for name in (
         "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         ENV_STORE_KEY,
     ):
@@ -3032,6 +3140,34 @@ def _tenant_credentials_source(
     return source
 
 
+def _installation_limits_source(
+    store: InstallationStore, env: Mapping[str, str]
+) -> Callable[[], InstallationLimits]:
+    """The review-limit resolver the runner calls at run time (D1169):
+    the configured installation's stored ceiling and wall defaults, on
+    the operator path and the tenant path alike. A store that cannot be
+    read raises, and the runner fails the review with the reason named.
+    The unconfigured store, a deployment with no installation id, and
+    an installation with no record all have no defaults."""
+    installation = env.get("ATLAS_GITHUB_INSTALLATION_ID", "")
+
+    def source() -> InstallationLimits:
+        if store.broken_reason:
+            raise InstallationStoreError(store.broken_reason)
+        if store.fernet is None or not installation:
+            return InstallationLimits()
+        record = store.load(installation)
+        if record is None:
+            return InstallationLimits()
+        return InstallationLimits(
+            record.review_ceiling_usd,
+            None if record.review_wall_s is None else float(record.review_wall_s),
+            record.model_tier_floor,
+        )
+
+    return source
+
+
 def _state_is_writable(path: Path) -> bool:
     try:
         make_private_dirs(path)
@@ -3087,9 +3223,38 @@ class _LoggingSink:
             # config; it is what tells a rule-based skip apart from the
             # service being down.
             line += f" reason={reason}"
+        if event.step == LENS_SUMMARY_STEP:
+            line += _lens_summary_text(event.fields)
         if event.error:
             line += f" error={event.error}"
         self._log(line)
+
+
+def _lens_summary_text(fields: Mapping[str, object]) -> str:
+    """The `lens summary` record (D1105) as ` key=value` pairs for the
+    operator log line, so the platform's log holds what each lens run
+    did and not only that a line was written. Only the record's own keys
+    are printed, in the coordinator's order, plus the trace id; a text
+    value is JSON-quoted so one that holds spaces stays one field.
+    `attempts` is left to the line's own `attempts=` field. The values
+    reach here already bounded and scrubbed: the service reads them from
+    the status line through a typed key list with a length cut, and the
+    telemetry scrubber has run over the event."""
+    text = ""
+    for key in (*LENS_SUMMARY_KEYS, "trace_id"):
+        value = fields.get(key, "")
+        if key == "attempts" or value == "":
+            continue
+        text += f" {key}={_log_value(value)}"
+    return text
+
+
+def _log_value(value: object) -> object:
+    if isinstance(value, str) and (
+        not value.isprintable() or " " in value or '"' in value or "=" in value
+    ):
+        return json.dumps(value)
+    return value
 
 
 def serve(
@@ -3180,6 +3345,7 @@ def serve(
                 deadline_s=deadline,
                 tenant_source=tenant_source,
                 tenant_secrets=run_secrets,
+                limits_source=_installation_limits_source(store, env),
             )
         posting_publisher = _post_config_publisher(
             publisher, post_config_fetcher, telemetry
@@ -3699,7 +3865,7 @@ def _post_config_publisher(
     if publisher is None or fetcher is None:
         return publisher
 
-    def posted(event: PrEvent, report: ReviewReport) -> bool | None:
+    def posted(event: PrEvent, report: ReviewReport) -> bool:
         return publisher(
             event,
             report,
@@ -3715,6 +3881,7 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
     scrub them, because the child's stderr is recorded here."""
     names = (
         "ATLAS_SPRITES_TOKEN",
+        "ATLAS_SPRITES2_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         "ATLAS_GITHUB_INSTALLATION_TOKEN",
         # The OpenInference export's headers value (D105's stack): the
@@ -3737,6 +3904,29 @@ def _child_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
         if value not in held:
             held.append(value)
     return tuple(held)
+
+
+def tier_routes_served(
+    config: ServiceConfig,
+    env: Mapping[str, str],
+    transport: Transport,
+    log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
+) -> bool:
+    """The boot check on the model tiers' routes (D1178): False when a
+    tier's model has no eligible endpoint on a route a review may take,
+    with each such route logged. A route that could not be checked is
+    logged and does not stop the boot. An offline service makes no model
+    call and is not checked; no tier model set means no read at all."""
+    if config.provider != "openrouter":
+        return True
+    found = check_tier_routes(
+        env, transport, configured_model(env, MODEL_ID), load_funding_sources(env)
+    )
+    for line in found.unverified:
+        log(f"atlas-reviewer: could not check a model tier's route: {line}")
+    for line in found.refused:
+        log(f"atlas-reviewer: a model tier's route has no endpoint: {line}")
+    return not found.refused
 
 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
@@ -3774,6 +3964,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             transport=UrllibTransport(),
             clock=SystemClock(),
         )
+        if not tier_routes_served(config, env, UrllibTransport()):
+            return 2
     except (ServiceError, ValueError, BoundaryError) as exc:
         print(f"atlas-reviewer: {exc}", file=sys.stderr)
         return 2

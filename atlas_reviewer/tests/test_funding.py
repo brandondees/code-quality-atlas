@@ -813,6 +813,26 @@ def test_the_key_probe_classifies_401_and_402_and_never_echoes_the_body(monkeypa
         )
 
 
+def test_the_sprites2_token_is_a_scrubbed_child_secret():
+    """The beta organization's token rides the review child like the
+    Sprites 1 token does: the child may hold it, and the service log
+    scrubs it wherever the child's stderr or a run record quotes it --
+    a second Fly organization's credential is as loud a leak as the
+    first."""
+    from atlas_reviewer.service import (
+        ServiceConfig,
+        _child_secrets,
+        _service_secrets,
+    )
+
+    env = _env(_source())
+    env["ATLAS_SPRITES2_TOKEN"] = "org2/secret"
+    assert "org2/secret" in _child_secrets(env)
+    assert "org2/secret" in _service_secrets(
+        ServiceConfig(secret=SECRET, allowlist=frozenset({"o/r"})), env
+    )
+
+
 def test_a_funding_key_is_scrubbed_and_boot_does_not_probe(tmp_path, monkeypatch):
     """The subscription key is a secret the service log scrubs, and
     building the service does not call the key endpoint. Kills scrubbing
@@ -868,3 +888,27 @@ def test_a_funding_key_is_scrubbed_and_boot_does_not_probe(tmp_path, monkeypatch
     tenant_active = captured["tenant_active"]
     assert callable(tenant_active)
     assert tenant_active() is False
+
+
+def test_a_tier_model_a_standard_source_cannot_serve_is_a_boot_failure(tmp_path):
+    """D1172: the service picks the funding source by the standard model
+    before the review picks its tier, so a tier model that source's
+    filter refuses stops the process, and a mistyped one does too."""
+    from atlas_reviewer.service import ServiceError, config_from_env
+
+    env = {
+        **_env(_source()),
+        "ATLAS_GITHUB_WEBHOOK_SECRET": "s" * 40,
+        "ATLAS_REVIEWER_STATE_DIR": str(tmp_path),
+        "ATLAS_SERVICE_PROVIDER": "offline",
+        "ATLAS_REPO_ALLOWLIST": "o/r",
+    }
+    config_from_env({**env, "ATLAS_MODEL_STRONG": "anthropic/claude-large"})
+    with pytest.raises(ServiceError, match="ATLAS_MODEL_STRONG"):
+        config_from_env({**env, "ATLAS_MODEL_STRONG": "openai/gpt-large"})
+    with pytest.raises(ServiceError, match="ATLAS_MODEL_FAST"):
+        config_from_env({**env, "ATLAS_MODEL_FAST": "small"})
+    # D1177: a mistyped tier wall factor stops the process too.
+    config_from_env({**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "2"})
+    with pytest.raises(ServiceError, match="ATLAS_MODEL_STRONG_WALL_FACTOR"):
+        config_from_env({**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "fast"})

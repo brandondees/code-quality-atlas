@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -29,6 +30,8 @@ import jwt
 
 from atlas_reviewer.http import HttpResponse, Transport, safe_url
 from atlas_reviewer.ports import BoundaryError, Clock
+
+_monotonic = time.monotonic
 
 
 class MintError(BoundaryError):
@@ -154,9 +157,13 @@ class AppInstallationTokens:
         self._lock = threading.Lock()
 
     def limit_timeout(self, seconds: float) -> None:
-        """The next mint on this thread waits at most ``seconds``. The
-        poster's attempt deadline is what passes this in, so the mint
-        cannot run past it. Another thread keeps its own value."""
+        """The next `token()` on this thread waits at most ``seconds``:
+        for another thread's mint to release the shared lock, and then
+        for its own mint with what the wait left. The poster's attempt
+        deadline is what passes this in. The lock wait is bounded by it;
+        the remainder is the mint's socket timeout, which bounds each
+        socket operation and not the mint's whole exchange. Another
+        thread keeps its own value."""
         self._timeout_override.seconds = max(0.0, seconds)
 
     def _mint_timeout(self) -> float:
@@ -165,16 +172,37 @@ class AppInstallationTokens:
             return self._timeout_s
         return override
 
+    def _acquire(self) -> None:
+        """Take the mint lock. A thread that called `limit_timeout` waits
+        for a held lock at most that long, is refused when the wait runs
+        out, and keeps only the remainder for its own mint. A thread with
+        no limit waits as long as the holder takes."""
+        if self._lock.acquire(blocking=False):
+            return
+        override = getattr(self._timeout_override, "seconds", None)
+        if override is None:
+            self._lock.acquire()
+            return
+        started = _monotonic()
+        if not self._lock.acquire(timeout=min(override, threading.TIMEOUT_MAX)):
+            raise BoundaryError(
+                "GitHub App token mint: timed out waiting for another mint"
+            )
+        self._timeout_override.seconds = max(0.0, override - (_monotonic() - started))
+
     def token(self) -> str:
-        with self._lock:
+        try:
+            self._acquire()
             try:
                 if self._cached is None or self._stale(self._cached):
                     self._cached = self._mint()
                     self._minted.append(self._cached.token)
                 return self._cached.token
             finally:
-                if hasattr(self._timeout_override, "seconds"):
-                    del self._timeout_override.seconds
+                self._lock.release()
+        finally:
+            if hasattr(self._timeout_override, "seconds"):
+                del self._timeout_override.seconds
 
     def secrets(self) -> tuple[str, ...]:
         with self._lock:

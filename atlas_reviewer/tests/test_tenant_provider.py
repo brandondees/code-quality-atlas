@@ -850,3 +850,61 @@ def test_the_adapter_span_records_the_finish_reason():
     assert facts.finish_reason == "stop"
     assert facts.prompt_tokens == 10
     assert facts.completion_tokens == 5
+    # The tenant path sends no reasoning request and records neither
+    # reasoning fact (#975, issue #991).
+    assert facts.reasoning_hint is None
+    assert facts.reasoning_effort is None
+
+
+def test_a_step_budget_bounds_each_tenant_attempt_at_its_own_allowance():
+    """The tenant provider's attempt loop honors the same per-completion
+    bound the OpenRouter provider's does: on a step budget, one call's
+    burst of retryable failures ends at one planned call plus its retry
+    allowance, and a later planned call still gets its attempt; a
+    review's limits -- the field unset -- keep the pooled bound. Fails
+    on revert, where the field cannot be constructed."""
+    provider, transport = _provider(
+        [
+            (503, b'{"error": "overloaded"}'),
+            (429, b'{"error": "busy"}'),
+            (200, _completion_body(prompt_tokens=1000, completion_tokens=200)),
+            (200, _completion_body(prompt_tokens=1000, completion_tokens=200)),
+        ],
+        limits=CallLimits(
+            max_calls=4,
+            budget_usd=Decimal("10.00"),
+            per_review=False,
+            attempts_per_call=2,
+        ),
+    )
+    provider.preflight()
+    # The first call's repeated retryable failures end at its own bound:
+    # one planned call plus its one retry allowance.
+    with pytest.raises(BoundaryError, match="HTTP 429"):
+        provider.complete(PROMPT)
+    chat_calls = [c for c in transport.calls if "/chat/completions" in str(c["url"])]
+    assert len(chat_calls) == 2
+    # Every later planned call still gets its attempt: the pool was not
+    # drained by the first call's retries.
+    provider.complete(PROMPT)
+    provider.complete(PROMPT)
+    chat_calls = [c for c in transport.calls if "/chat/completions" in str(c["url"])]
+    assert len(chat_calls) == 4
+
+
+def test_the_tenant_attempt_bound_stays_pooled_for_a_review():
+    """A review's limits carry no per-call attempt bound: one completion
+    still retries within the whole call cap, the pooled shape the tenant
+    path has always had."""
+    provider, transport = _provider(
+        [
+            (503, b'{"error": "overloaded"}'),
+            (429, b'{"error": "busy"}'),
+            (200, _completion_body(prompt_tokens=1000, completion_tokens=200)),
+        ],
+        limits=CallLimits(max_calls=3),
+    )
+    provider.preflight()
+    assert provider.complete(PROMPT) == ("Findings: none that survived verification.")
+    chat_calls = [c for c in transport.calls if "/chat/completions" in str(c["url"])]
+    assert len(chat_calls) == 3

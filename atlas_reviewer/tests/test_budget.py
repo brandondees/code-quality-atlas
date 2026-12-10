@@ -518,3 +518,38 @@ def test_when_both_bounds_are_spent_the_record_names_the_budget(tmp_path):
     spend = _spend(tmp_path, cap={"1234": Decimal("10.00")})
     spend.record("o/r", Decimal("100.0000"), 1)
     assert spend.refusal("o/r", "1234") == (BUDGET_REACHED, "")
+
+
+def test_the_probe_steps_sizing_never_loosens_a_review_s_cap():
+    """D25's hard ceilings survive the probe steps' own limits. A review's
+    limits -- the default, and anything a review path builds -- still
+    refuse a fourth call and a budget over the review ceiling, and the
+    refusal still reads "per review"; the one construction past the
+    ceilings is the named non-review flag the probe's sizing passes, and
+    a step budget's own refusal reads "per step". Fails on revert, where
+    the flag does not exist and the step-sized construction cannot be
+    built at all; it also fails on any "fix" that widened the ceilings
+    for reviews instead, where these refusals stop raising."""
+    from atlas_reviewer.budget import BudgetRefusedError, CallLimits, ReviewBudget
+
+    assert CallLimits().per_review is True
+    assert CallLimits().max_calls == 3
+    with pytest.raises(ValueError, match="at most 3 model calls per review"):
+        CallLimits(max_calls=4)
+    with pytest.raises(ValueError, match="budget is capped at"):
+        CallLimits(budget_usd=Decimal("3.01"))
+    # The probe's step sizing is the one named escape, and its budget's
+    # own refusal says what it governs.
+    step = CallLimits(max_calls=10, budget_usd=Decimal("10.00"), per_review=False)
+    budget = ReviewBudget(step)
+    for _ in range(step.max_calls):
+        budget.reserve(Decimal("0.01"))
+    with pytest.raises(BudgetRefusedError, match="call cap reached: 10 model calls"):
+        budget.reserve(Decimal("0.01"))
+    assert budget.refusals[-1].endswith("model calls per step, retries included")
+    # A review budget's refusal is unchanged, word for word.
+    review = ReviewBudget(CallLimits(max_calls=2))
+    review.reserve(Decimal("0.01"))
+    review.reserve(Decimal("0.01"))
+    with pytest.raises(BudgetRefusedError, match="per review"):
+        review.reserve(Decimal("0.01"))

@@ -142,6 +142,40 @@ def test_ledger_writes_and_their_directory_are_synced(tmp_path, monkeypatch):
     assert ledger.pending() == ()
 
 
+def test_a_clear_keeps_the_surviving_records_backends(tmp_path):
+    """The rewrite a clear does must not strip the annotation: a record's
+    backend is what keeps another organization's sweep from taking a 404
+    there as absence of a runner this one may still host, so clearing
+    one name leaves the survivor's backend on its line."""
+    ledger = FileLedger(tmp_path / "runners.ledger", backend="sprites2")
+    ledger.record("cqa-rev-20261209-010000-aaaaaa")
+    ledger.record("cqa-rev-20261209-010000-bbbbbb")
+    ledger.clear("cqa-rev-20261209-010000-aaaaaa")
+    assert ledger.backends() == {"cqa-rev-20261209-010000-bbbbbb": "sprites2"}
+
+
+def test_a_clear_then_sweep_keeps_the_other_backends_record(tmp_path):
+    """The end-to-end shape of the leak: a sprites2 review's teardown
+    clears one runner, the machine crashes before it clears the rest,
+    and a Sprites 1 sweep later reads the ledger -- the surviving record
+    keeps its annotation, so the default backend's sweep reports it kept
+    instead of taking a 404 there as verified absence."""
+    from atlas_reviewer.fakes import FakeSprites
+    from atlas_reviewer.runner import sweep
+
+    ledger = FileLedger(tmp_path / "runners.ledger", backend="sprites2")
+    ledger.record("cqa-rev-20261209-010000-aaaaaa")
+    ledger.record("cqa-rev-20261209-010000-bbbbbb")
+    ledger.clear("cqa-rev-20261209-010000-aaaaaa")
+
+    api = FakeSprites()
+    results = sweep(api, FileLedger(tmp_path / "runners.ledger"), backend="sprites1")
+    assert results["cqa-rev-20261209-010000-bbbbbb"].kept == "recorded under sprites2"
+    assert FileLedger(tmp_path / "runners.ledger", backend="sprites2").pending() == (
+        "cqa-rev-20261209-010000-bbbbbb",
+    )
+
+
 def test_a_record_during_a_clear_is_not_dropped(tmp_path, monkeypatch):
     """Two lenses' runners: one clears while the other records. Without
     the lock the record lands between clear's read and its replace."""
@@ -175,6 +209,26 @@ def test_a_ledger_named_like_its_temp_file_still_clears(tmp_path):
     ledger.clear("a")
     assert ledger.pending() == ("b",)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["runners.tmp"]
+
+
+@pytest.mark.parametrize("mode", ["a", "w"])
+def test_a_synced_write_does_not_follow_a_symlink_at_its_path(tmp_path, mode):
+    """`_write_synced` called directly, in both of its modes: a symlink
+    at the path is refused with an OSError, and the file it points at
+    keeps its bytes and its mode. Without `O_NOFOLLOW` the write lands
+    in the target and the `fchmod` narrows it to 0600 (issue #673)."""
+    from atlas_reviewer.ledger import _write_synced
+
+    target = tmp_path / "target"
+    target.write_text("kept\n", encoding="utf-8")
+    target.chmod(0o644)
+    link = tmp_path / "runners.ledger"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        _write_synced(link, mode, "written\n")
+    assert target.read_text(encoding="utf-8") == "kept\n"
+    assert oct(target.stat().st_mode & 0o777) == "0o644"
+    assert link.is_symlink()
 
 
 def test_only_one_review_at_a_time(tmp_path):

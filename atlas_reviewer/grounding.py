@@ -30,11 +30,18 @@ from __future__ import annotations
 import enum
 import re
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import yaml
 
+from atlas_reviewer.domain import (
+    Conclusion,
+    EvidenceItem,
+    Missing,
+    SourceKind,
+    ToolInfo,
+)
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, fence
 from atlas_reviewer.redact import TRUNCATION_MARKER, TRUNCATION_MARKER_CHARS
 
@@ -90,6 +97,8 @@ _STDERR_TAIL_CHARS = 600
 # The workflow files the pass reads, under the directory GitHub reserves
 # for them.
 _WORKFLOW_DIR = ".github/workflows/"
+_DIFF_HEADER = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+_DIFF_HEADER_QUOTED = re.compile(r'^diff --git "a/(.+)" "b/(.+)"$')
 _WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 # The tool each classified command names, and the file types it covers,
@@ -205,6 +214,32 @@ class GroundingCommand:
     workflow: str
     unreproducible: bool = False
     scope: Scope = Scope.TREE
+    # The display name the job's runs are listed under in the pull
+    # request's own CI evidence -- "<workflow name> / <job name>" -- half
+    # of the key the CI-backed result lookup matches against (the
+    # workflow's file path is the other half). The parser always names
+    # the job, by its `name:` key or its id; empty only on a hand-built
+    # command, which backs nothing.
+    ci_job: str = ""
+    # The step or job this command sits in swallows its failure -- a
+    # `continue-on-error`, any `||` or `;` continuation after the check
+    # in the step's own line, a pipeline without pipefail, an explicit
+    # errexit-off -- so the job's green conclusion is not this command's
+    # exit: the command is never CI-backed and reruns in the runner,
+    # where its own exit is the evidence.
+    failure_swallowed: bool = False
+    # The step can be skipped at run time -- a step-level `if:` condition
+    # (whatever it reads), or a `shell:` override whose failure semantics
+    # the parse cannot know -- so the job's green conclusion says nothing
+    # about whether this command ran at all: the command is never
+    # CI-backed and reruns in the runner.
+    step_skipped: bool = False
+    # The workflow does not provably check out the ref that triggered the
+    # run: it has no `actions/checkout` step, or one of them pins its own
+    # `ref` or `repository` -- so the job's green conclusion may describe
+    # a different tree than the reviewed head. The command is never
+    # CI-backed and reruns in the runner.
+    checkout_unproven: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,6 +276,12 @@ class GroundingResult:
     tail: str = ""
     stderr_tail: str = ""
     note: str = ""
+    # The CI job whose concluded run at the reviewed head stands in for
+    # this command's execution (`"<workflow> / <job>"`): the command was
+    # not run again in the runner's copy because the pull request's own
+    # CI already ran it there and it passed. Empty for a run the pass
+    # executed itself.
+    via: str = ""
 
     @property
     def ran(self) -> bool:
@@ -257,6 +298,161 @@ class GroundingOutcome:
     plan: GroundingPlan
     results: tuple[GroundingResult, ...] = ()
     failure: str = ""
+
+
+def _workflow_path(tool: ToolInfo) -> str | None:
+    """The workflow file path a job's evidence carries -- the job's tool
+    detail is `<path>@<sha>` -- or None when this item's tool names no
+    path, where backing nothing is the fail-open reading: the lookup
+    finds no key and the command runs in the runner."""
+    if tool.name != "github-actions":
+        return None
+    if "@" not in tool.version:
+        return None
+    return tool.version.rsplit("@", 1)[0]
+
+
+def ci_backing(
+    items: Iterable[EvidenceItem], head_sha: str
+) -> Mapping[tuple[str, str], Conclusion]:
+    """The pull request's own CI job conclusions at `head_sha`, keyed by
+    the workflow's file path and the display name the job's runs are
+    listed under -- the pair the workflow parse records on each declared
+    command (its `workflow` and its `ci_job`). The path in the key keeps
+    two workflows, or two jobs, sharing a display name from backing each
+    other's commands; the path comes from the job's own tool detail, and
+    an item whose tool names no path backs nothing. Only jobs whose
+    evidence sits at the head SHA are kept -- a job at an earlier commit
+    is stale evidence, never a result for the head -- and a key backs
+    only when EVERY job at the head under it concluded success: one red,
+    skipped, cancelled or still-running run under a shared name backs
+    nothing, rather than the first item's conclusion winning. The caller
+    passes the items the review's CI gather already collected -- nothing
+    is fetched again."""
+    seen: dict[tuple[str, str], list[Conclusion]] = {}
+    for item in items:
+        if item.head_sha != head_sha:
+            continue
+        if item.provenance.key.kind not in (SourceKind.JOB, SourceKind.WORKFLOW_LOG):
+            continue
+        path = _workflow_path(item.tool)
+        if path is None:
+            continue
+        seen.setdefault((path, item.provenance.key.name), []).append(item.conclusion)
+    return {
+        key: Conclusion.SUCCESS
+        for key, conclusions in seen.items()
+        if all(conclusion is Conclusion.SUCCESS for conclusion in conclusions)
+    }
+
+
+def grounding_backing(
+    items: Iterable[EvidenceItem],
+    head_sha: str,
+    *,
+    listing_complete: bool,
+    block_present: bool,
+) -> Mapping[tuple[str, str], Conclusion]:
+    """The review's CI backing decision, its fail-closed gates in one
+    place. The gather's run listing must be complete -- a listing cut by
+    a cap, or a fetch that failed, can hide a newer red run of the same
+    workflow at the head, so an incomplete gather backs nothing -- and
+    the CI evidence block must have been built: a backed command points
+    the lens at that block, so a block the input room omitted backs
+    nothing. When both hold, the key rules decide (`ci_backing`)."""
+    if not listing_complete or not block_present:
+        return {}
+    return ci_backing(items, head_sha)
+
+
+def workflows_touched_in_diff(diff_text: str) -> frozenset[str]:
+    """The workflow files a diff touches on EITHER side of every `diff
+    --git` header: a rename that moves a workflow out of
+    `.github/workflows` has its new path outside the directory, while the
+    merge-base parse still declares the old file's commands -- so the old
+    side gates the same way an in-place edit does. git quotes a path with
+    spaces (or special characters) in the header; the quoted form gates
+    the same, and a header that parses to neither form -- exotic quoting
+    the gate cannot read -- fails closed: the header's own line names
+    what fired."""
+    touched: set[str] = set()
+    for line in diff_text.split("\n"):
+        if not line.startswith("diff --git "):
+            continue
+        quoted = _DIFF_HEADER_QUOTED.fullmatch(line)
+        plain = _DIFF_HEADER.fullmatch(line)
+        if quoted is not None:
+            sides = (quoted.group(1), quoted.group(2))
+        elif plain is not None:
+            sides = (plain.group(1), plain.group(2))
+        else:
+            touched.add(line)
+            continue
+        for side in sides:
+            if side.startswith(_WORKFLOW_DIR) and side.endswith(_WORKFLOW_SUFFIXES):
+                touched.add(side)
+    return frozenset(touched)
+
+
+def listing_completeness(failures: Iterable[Missing]) -> bool:
+    """Whether the CI gather's listings were read whole: a keyed failure
+    on a listing -- the runs of the head, the jobs of a run, the check
+    runs of a commit -- means the listing was cut or its fetch failed,
+    and the jobs it would have held are UNKNOWN; a job-log or artifact
+    cut hides log text, not a job, and does not count."""
+    return not any(failure.key.kind is SourceKind.LISTING for failure in failures)
+
+
+def ci_backed_results(
+    commands: Sequence[GroundingCommand],
+    backing: Mapping[tuple[str, str], Conclusion],
+) -> tuple[dict[GroundingCommand, GroundingResult], tuple[GroundingCommand, ...]]:
+    """The declared commands split into what the pull request's own CI
+    already proved at the reviewed head and what still has to run in the
+    runner: a command whose job's evidence at the head concluded success
+    is backed -- its result is the CI run's (a clean run, `via` naming
+    the job), and no in-sprite run is spent on it -- and every other
+    command (no job found, a red, skipped, cancelled or still-running
+    one, or one whose step or job swallows its failure or can skip the
+    step outright -- a step-level `if:`, a `shell:` override -- where the
+    job's green conclusion is not the command's own exit or does not
+    prove it ran) is returned for the pass to execute, the fallback the
+    block and the trace name. A red job backs nothing because a job's conclusion
+    is not a per-command exit: the pass runs the command itself, under
+    its own bounded clock, so the hit's tail is the command's own."""
+    backed: dict[GroundingCommand, GroundingResult] = {}
+    remaining: list[GroundingCommand] = []
+    for command in commands:
+        conclusion = (
+            backing.get((command.workflow, command.ci_job))
+            if command.ci_job
+            and not command.failure_swallowed
+            and not command.step_skipped
+            and not command.checkout_unproven
+            else None
+        )
+        if conclusion is Conclusion.SUCCESS:
+            backed[command] = GroundingResult(command, exit=0, via=command.ci_job)
+        else:
+            remaining.append(command)
+    return backed, tuple(remaining)
+
+
+def merge_grounding_results(
+    commands: Sequence[GroundingCommand],
+    backed: Mapping[GroundingCommand, GroundingResult],
+    executed: Sequence[GroundingResult],
+) -> tuple[GroundingResult, ...]:
+    """The pass's results in the plan's own order: the CI-backed results
+    stand where their commands sit, and the executed results -- which
+    `scoped_results` produced over exactly the non-backed commands, in
+    order -- fill the rest. The executed sequence must name every
+    non-backed command exactly once; the merge zips the two orders."""
+    executed_iter = iter(executed)
+    return tuple(
+        backed[command] if command in backed else next(executed_iter)
+        for command in commands
+    )
 
 
 def _classify(line: str) -> tuple[str, str] | None:
@@ -378,7 +574,12 @@ def _workflow_commands(
     whose chain mixes a provisioning segment with its check -- `pip
     install x && pytest` -- carries `unreproducible`: the sandbox's
     deny-all egress fails the provisioning the chain would run first, and
-    the pass will not report that failure as the check's own."""
+    the pass will not report that failure as the check's own. A command
+    whose step or job swallows its failure -- a `continue-on-error`, a
+    trailing `|| true` or `|| :`, an explicit `set +e` -- carries
+    `failure_swallowed`: the job can end green over this command's red
+    exit, so the job's conclusion is no evidence for it and the command
+    reruns in the runner."""
     try:
         parsed = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError):
@@ -393,26 +594,90 @@ def _workflow_commands(
     if not isinstance(jobs, dict):
         unparseable.append(path)
         return []
+    # The display name the workflow's runs are listed under in the CI
+    # evidence: the workflow's own `name:` when it names one, else the
+    # file path -- the same figure GitHub lists an unnamed workflow's
+    # runs under. A mismatch here only costs the CI-backed result: the
+    # lookup finds no job and the command runs in the runner as before.
+    workflow_name = parsed.get("name")
+    workflow_name = workflow_name if isinstance(workflow_name, str) else path
+    # The shell a step runs under resolves step, then the job's
+    # `defaults.run.shell`, then the workflow's -- the pipeline rule reads
+    # the effective shell, and an override the parse cannot know marks
+    # the step.
+    workflow_shell = _defaults_shell(parsed)
     commands: list[GroundingCommand] = []
-    for job in jobs.values():
+    for job_id, job in jobs.items():
         if not isinstance(job, dict):
             continue
+        job_name = job.get("name")
+        ci_job = (
+            f"{workflow_name} / {job_name if isinstance(job_name, str) else job_id}"
+        )
+        # The checkout rule is the job's own: the job must provably check
+        # out the ref that triggered the run -- some `actions/checkout`
+        # step present and none pinning its own `ref` or `repository` --
+        # else the job's green conclusion may describe a tree that is not
+        # the reviewed head.
+        checkout_unproven = not _checkout_tests_the_trigger(job)
+        job_shell = _defaults_shell(job)
+        # A job whose own `continue-on-error` swallows its steps'
+        # failures ends green over a red command, so its green conclusion
+        # is no command's exit. An unreadable value -- an expression the
+        # runner would fill in -- reads as swallowing: fail closed.
+        job_swallows = _swallows_failure(job.get("continue-on-error"))
         steps = job.get("steps")
         if not isinstance(steps, list):
             continue
         for step in steps:
             if not isinstance(step, dict) or not isinstance(step.get("run"), str):
                 continue
+            step_swallows = job_swallows or _swallows_failure(
+                step.get("continue-on-error")
+            )
+            # A step-level `if:` can skip the step -- the job ends green
+            # over a command that never ran at the head -- so its commands
+            # are no evidence, whatever the condition reads. A job-level
+            # `if:` needs no rule: a skipped job concludes `skipped`,
+            # which backs nothing.
+            step_skipped = "if" in step
+            # The shell decides whether a pipeline's exit is the check's:
+            # GitHub's `shell: bash` sets pipefail, the default shell does
+            # not, an explicit `set -o pipefail` in the run text does, and
+            # any other override's semantics the parse cannot know -- the
+            # fail-closed reading marks it.
+            shell = (
+                step.get("shell") or job_shell or workflow_shell
+                if isinstance(step.get("shell"), str) or step.get("shell") is None
+                else step.get("shell")
+            )
+            run_text = step["run"]
+            # Pipefail is a state along the run text: it counts for a
+            # pipeline only when set on an earlier line (the step's own
+            # `shell: bash` sets it from the first line).
+            pipefail_on = shell == "bash"
+            shell_marked = shell is not None and shell != "bash"
             prefix = _step_prefix(step)
-            for line in _joined_lines(step["run"]):
-                segments = _SEGMENT_SPLIT.split(line)
+            for line in _joined_lines(run_text):
+                # The set-segments of a line govern the lines AFTER it, so
+                # the state updates before the line's own commands are
+                # classified -- a `set -o pipefail` above a pipeline makes
+                # the pipeline backable, one below it does not.
+                pipefail_on = _pipefail_after(pipefail_on, line)
+                chain = _CHAIN_SPLIT.split(line)
+                segments = chain[0::2]
+                separators = chain[1::2]
                 classified = next(
-                    (found for segment in segments if (found := _classify(segment))),
+                    (
+                        (index, found)
+                        for index, segment in enumerate(segments)
+                        if (found := _classify(segment))
+                    ),
                     None,
                 )
                 if classified is None:
                     continue
-                family, tool = classified
+                classified_index, (family, tool) = classified
                 provisions = any(
                     _provisions(segment) for segment in segments if segment.split()
                 )
@@ -429,6 +694,29 @@ def _workflow_commands(
                 # run-line-only check ran as a live command and reported
                 # as a real exit 1.
                 unreproducible = provisions or "${{" in prefix + line
+                # The construct rule, not a literal list: a `||` after the
+                # classified segment runs whatever arm the check's failure
+                # would take, a `;`-chained later segment makes the step's
+                # exit that segment's, and a pipeline's exit is its last
+                # command's unless pipefail is on -- each leaves the job's
+                # green conclusion saying nothing about this command's own
+                # exit.
+                later = separators[classified_index:]
+                # The continuation rule is total over the list operators:
+                # bash's errexit does not exit on a non-final left-side
+                # failure (`check && next` with a red check runs `next`
+                # and ends green), so a check with any `&&`, `||` or `;`
+                # after it in its line is not proven to fail the step. A
+                # pipeline's own `|` is not on this list -- its exit is
+                # the last command's, adjudicated by the pipefail state.
+                chained = any(separator in ("&&", "||", ";") for separator in later)
+                piped = any(separator == "|" for separator in separators)
+                failure_swallowed = (
+                    step_swallows
+                    or chained
+                    or (piped and not pipefail_on)
+                    or _disables_errexit(run_text)
+                )
                 commands.append(
                     GroundingCommand(
                         family,
@@ -436,9 +724,94 @@ def _workflow_commands(
                         tool,
                         path,
                         unreproducible=unreproducible,
+                        ci_job=ci_job,
+                        failure_swallowed=failure_swallowed,
+                        step_skipped=step_skipped or shell_marked,
+                        checkout_unproven=checkout_unproven,
                     )
                 )
     return commands
+
+
+def _defaults_shell(mapping: Mapping[str, object]) -> str | None:
+    """A mapping's `defaults.run.shell` when it names a string -- the
+    workflow's or a job's own default for its steps' shells."""
+    defaults = mapping.get("defaults")
+    if not isinstance(defaults, Mapping):
+        return None
+    run = defaults.get("run")
+    if not isinstance(run, Mapping):
+        return None
+    shell = run.get("shell")
+    return shell if isinstance(shell, str) else None
+
+
+def _pipefail_after(pipefail_on: bool, line: str) -> bool:
+    """The pipefail state after one run line: the line's own `set -o
+    pipefail` / `set +o pipefail` segments, else the state it inherited."""
+    for segment in _CHAIN_SPLIT.split(line):
+        stripped = segment.strip().rstrip(";").strip() if segment else ""
+        if stripped == "set -o pipefail":
+            return True
+        if stripped == "set +o pipefail":
+            return False
+    return pipefail_on
+
+
+def _checkout_tests_the_trigger(job: Mapping[str, object]) -> bool:
+    """Whether the JOB provably checks out the ref that triggered the
+    run: some `actions/checkout` step must exist, and none of them may
+    pin its own `ref` or `repository` -- a checkout without an explicit
+    ref uses the triggering ref, and anything else could test a
+    different tree, whose green conclusion says nothing about the
+    reviewed head."""
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return False
+    found_checkout = False
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        uses = step.get("uses")
+        if isinstance(uses, str) and "actions/checkout" in uses:
+            found_checkout = True
+            with_block = step.get("with")
+            if isinstance(with_block, dict) and (
+                "ref" in with_block or "repository" in with_block
+            ):
+                return False
+    return found_checkout
+
+
+def _swallows_failure(value: object) -> bool:
+    """Whether a `continue-on-error` value swallows the step's or job's
+    failure: a true-ish literal does, an explicit false does not, and
+    anything the runner would have to fill in -- an expression -- reads
+    as swallowing, the fail-closed reading of a value the parse cannot
+    evaluate."""
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() != "false"
+    return True
+
+
+def _disables_errexit(run_text: str) -> bool:
+    """Whether the step's run text turns the shell's errexit off -- a
+    `set +e` or `set +o errexit` segment, bare or chained -- so any
+    failure inside the step still ends the step green. The step's
+    commands rerun in the runner, where each command's own exit is read
+    directly."""
+    for line in run_text.split("\n"):
+        for segment in _CHAIN_SPLIT.split(line):
+            if segment and segment.strip().rstrip(";").strip() in (
+                "set +e",
+                "set +o errexit",
+            ):
+                return True
+    return False
 
 
 def _step_prefix(step: Mapping[str, object]) -> str:
@@ -465,6 +838,11 @@ def _step_prefix(step: Mapping[str, object]) -> str:
 
 
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||;")
+# The chain split keeps the operators: the swallow rule reads the
+# operators AFTER the classified segment (`||` and `;` mask the check's
+# own exit) and the pipelines (`|`, whose exit is the last command's
+# without pipefail).
+_CHAIN_SPLIT = re.compile(r"(\|\||&&|;|\|)")
 
 # The heads whose segment installs, fetches or escalates: a chain mixing
 # one of these with a check is a sequence the sandbox cannot reproduce
@@ -863,6 +1241,35 @@ def _orphan_sentence(mine: set[str], degenerate: bool) -> str:
     )
 
 
+def _block_header(outcome: GroundingOutcome) -> list[str]:
+    """The evidence block's own intro: what the pass ran and where, plus
+    -- when any command's result came from the pull request's own CI --
+    the sentence that says a marked command was not run again here and
+    where its CI evidence sits."""
+    lines = [
+        "The controller ran the reviewed repo's declared CI tooling before",
+        "this lens started: the lint, type and test commands the repo's own",
+        "GitHub workflows run (parsed from the merge-base tree's",
+        ".github/workflows run steps), each unmarked one in this runner's",
+        "disposable copy of the head tree under the same sandbox every",
+        "execution tool uses.",
+        "A hit is evidence for the lens that owns its family -- confirm,",
+        "contextualize or dismiss it; a clean run clears nothing.",
+        "",
+    ]
+    if any(result.via for result in outcome.results):
+        lines.extend(
+            (
+                "A command marked (in CI: ...) was not run again here: the",
+                "pull request's own CI ran it at the reviewed head SHA and",
+                "its job passed, so that run stands in the command's place;",
+                "the job's record is in the CI evidence block.",
+                "",
+            )
+        )
+    return lines
+
+
 def grounding_evidence(
     outcome: GroundingOutcome,
     *,
@@ -899,16 +1306,7 @@ def grounding_evidence(
         )
     owned = {family for family, lenses in FAMILY_LENSES.items() if lens in lenses}
 
-    lines = [
-        "The controller ran the reviewed repo's declared CI tooling before",
-        "this lens started: the lint, type and test commands the repo's own",
-        "GitHub workflows run (parsed from the merge-base tree's",
-        ".github/workflows run steps), each in this runner's disposable copy",
-        "of the head tree under the same sandbox every execution tool uses.",
-        "A hit is evidence for the lens that owns its family -- confirm,",
-        "contextualize or dismiss it; a clean run clears nothing.",
-        "",
-    ]
+    lines = _block_header(outcome)
     handed = {
         result.command.family
         for result in outcome.results
@@ -937,7 +1335,8 @@ def grounding_evidence(
     if outcome.failure:
         lines.append(f"The pass itself failed: {outcome.failure}")
     if (
-        not outcome.plan.configured
+        not outcome.failure
+        and not outcome.plan.configured
         and not outcome.plan.unparseable
         and not outcome.plan.unreproducible
     ):
@@ -1145,9 +1544,16 @@ def _orphan_assignments(
 def _exit_line(result: GroundingResult) -> str:
     """The command, its exit and its scope, no output tail: the family's
     hits go to the lenses that own it (skill step 3), and what another
-    lens sees of the run is the fact it ran and how it ended."""
+    lens sees of the run is the fact it ran and how it ended. A CI-backed
+    result names the job whose run stands in for the command -- and says
+    the job passed, not an exit code the pass never read."""
     assert result.exit is not None
     state = "clean, " if result.exit == 0 else ""
+    if result.via:
+        return (
+            f"- {result.command.command} -- the CI job passed "
+            f"(clean, {result.command.scope.value}; in CI: {result.via})"
+        )
     return (
         f"- {result.command.command} -- exit {result.exit} "
         f"({state}{result.command.scope.value})"
@@ -1175,7 +1581,8 @@ def grounding_coverage_lines(
     or the tree), what the budget never reached or whose run the
     per-command bound killed (a bound-killed run is a `timed out` Not-run
     line, never a Tools-run exit), which families carry no
-    configured command, and which changed file types no configured tool
+    configured command (or, when the pass itself failed, that none ran
+    because it failed), and which changed file types no configured tool
     covers. The Pending in CI line is the CI evidence's own to state and
     is not produced here. `quote` renders the repo-derived values (the
     commands, the workflow names, the file types) as quoted data for the
@@ -1186,13 +1593,19 @@ def grounding_coverage_lines(
     if ran:
         shown = "; ".join(
             f"{result.command.family} {quote(result.command.command)} "
-            f"exit {result.exit} ({result.command.scope.value})"
+            + (
+                f"the CI job passed ({result.command.scope.value}"
+                + f"; in CI: {quote(result.via)})"
+                if result.via
+                else f"exit {result.exit} ({result.command.scope.value})"
+            )
             for result in ran
         )
         lines.append(
-            f"Tools run: {shown} -- each in the runner's disposable copy of "
-            "the head tree, under the repo's own config; a clean run clears "
-            "nothing."
+            f"Tools run: {shown} -- in the runner's disposable copy of the "
+            "head tree, under the repo's own config, except the commands "
+            "marked (in CI: ...), which the pull request's own CI ran at "
+            "the reviewed head SHA; a clean run clears nothing."
         )
     not_run = [result for result in outcome.results if not result.ran]
     notes = [
@@ -1233,7 +1646,13 @@ def grounding_coverage_lines(
         # wording says which absence it is -- a command the repo never
         # declared, or one the pass had but never ran (the Not run line
         # above carries the why).
-        if family in configured_families:
+        if outcome.failure:
+            # A pass with a recorded failure stores an empty plan, so it
+            # cannot tell a declared command from an absent one: say the pass failed
+            # (the line above carries the error), not that nothing is
+            # configured.
+            parts.append(f"{family} (not run: the pass failed)")
+        elif family in configured_families:
             parts.append(f"{family} (configured, none ran)")
         else:
             parts.append(f"{family} (no configured command)")
@@ -1244,7 +1663,9 @@ def grounding_coverage_lines(
         )
     if parts:
         lines.append("No deterministic coverage: " + "; ".join(parts) + ".")
-    types = _uncovered_types(outcome, changed)
+    # A failed pass has no plan to read tool coverage from, so it cannot
+    # say which types are uncovered.
+    types = () if outcome.failure else _uncovered_types(outcome, changed)
     if types:
         lines.append(
             "Changed file types with no configured tool: "

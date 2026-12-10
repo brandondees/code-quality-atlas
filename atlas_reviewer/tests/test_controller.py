@@ -7,6 +7,7 @@ from decimal import Decimal
 
 import pytest
 
+from atlas_reviewer.call_facts import CallFacts, ServedCall, note_call, note_usage_sink
 from atlas_reviewer.controller import Deps, ReviewConfig, review
 from atlas_reviewer.conversation import ConversationBudget
 from atlas_reviewer.diffs import UNPARSED_PATH
@@ -26,6 +27,7 @@ from atlas_reviewer.ports import (
 from atlas_reviewer.providers import OfflineProvider
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import ToolSpec
+from atlas_reviewer.source_archive import UnpackLimits
 
 from .helpers import FIXTURE, HEAD, OLD, FakeClock, StubLibrary, fake_token
 
@@ -90,6 +92,21 @@ class PickingProvider(OfflineProvider):
         if "--- lens picker ---" in prompt.system:
             self.picks.append(prompt)
             return self.reply
+        return super().complete(prompt)
+
+
+class NotingPickingProvider(PickingProvider):
+    """The picker's provider, noting the served facts the way a live
+    provider's completion does: the run file's token totals read these
+    through the usage sink."""
+
+    def complete(self, prompt):
+        if "--- lens picker ---" in prompt.system:
+            note_call(
+                CallFacts(
+                    model="fixture-model", prompt_tokens=4321, completion_tokens=21
+                )
+            )
         return super().complete(prompt)
 
 
@@ -315,7 +332,7 @@ def test_github_listing_failures_become_unknown_evidence():
 
 def test_missing_tarball_skips_the_runner_without_creating_one():
     class NoTarball(FixtureGitHub):
-        def get_tarball(self, repo, sha):
+        def get_tarball(self, repo, sha, max_bytes):
             raise NotFoundError("404")
 
     s = Setup(github=NoTarball(FIXTURE))
@@ -326,11 +343,16 @@ def test_missing_tarball_skips_the_runner_without_creating_one():
     assert "| missing | runner_tool | ruff | runner skipped: could not fetch" in draft
 
 
-def test_oversized_tarball_is_not_uploaded():
+def test_an_oversized_tarball_is_refused_at_the_fetch():
+    """The tarball fetch carries the configured archive cap as its read
+    bound: a tarball over it is refused at the fetch with the cap named,
+    before any runner exists and before any later check sees the
+    bytes."""
     s = Setup()
-    draft = s.run(max_tarball_bytes=10)
+    draft = s.run(unpack=UnpackLimits(max_archive_bytes=10))
     assert s.sprites.calls == []
-    assert "over 10" in draft
+    assert "could not fetch the head-SHA tarball" in draft
+    assert "exceeded 10 bytes" in draft
 
 
 def test_runner_failure_marks_every_unrun_tool_unknown():
@@ -1329,6 +1351,28 @@ def test_the_picker_runs_the_repos_skill_over_fenced_paths_and_pr_text():
     assert 'label="changed-paths"' in pick.user
     assert 'label="pull-request"' in pick.user
     assert 'label="diff"' not in pick.user
+
+
+def test_the_picker_call_is_reported_to_the_usage_sink_with_its_facts():
+    """The picker's served facts — the token counts the run file's token
+    totals read — reach the usage sink under the picker's own name.
+    Without the report the facts sit noted until the first lens call's
+    settle replaces them, and the picker's tokens are missing from the
+    totals (CodeRabbit round 3 on #1078)."""
+    recorded: list[ServedCall] = []
+    note_usage_sink(recorded.append)
+    s = Setup(lenses=ROOMY, provider=NotingPickingProvider())
+    s.run()
+    pickers = [call for call in recorded if call.lens == "picker"]
+    assert len(pickers) == 1
+    (picker,) = pickers
+    assert picker.facts is not None
+    assert picker.facts.prompt_tokens == 4321
+    assert picker.facts.completion_tokens == 21
+    # The reported call is the served facts' carrier, not a second bill:
+    # the picker's own settle is booked through the provider's budget and
+    # reaches the review's committed spend there.
+    assert picker.cost_usd == Decimal(0)
 
 
 def test_picked_lenses_follow_the_critical_tier_and_are_attributed():

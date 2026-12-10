@@ -11,7 +11,7 @@ import tomllib
 from pathlib import Path
 
 from atlas_reviewer.service import config_from_env
-from atlas_reviewer.tests.helpers import entrypoint_with_bare_id
+from atlas_reviewer.tests.helpers import entrypoint_with_bare_id, write_stub_id
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE = tomllib.loads((ROOT / "fly.service.toml").read_text(encoding="utf-8"))
@@ -20,9 +20,12 @@ RUNBOOK = (ROOT / "atlas_reviewer" / "deploy-service.md").read_text(encoding="ut
 ENTRYPOINT = ROOT / "atlas_reviewer" / "docker-entrypoint.sh"
 
 
-def test_the_service_app_stays_up_and_the_one_off_publishes_nothing():
+def test_the_service_app_has_its_own_name_and_region():
     assert SERVICE["app"] == "atlas-reviewer-service"
     assert SERVICE["primary_region"] == "iad"
+
+
+def test_the_http_service_stays_up_and_runs_serve():
     http = SERVICE["http_service"]
     assert http["internal_port"] == 8080
     assert http["force_https"] is True
@@ -30,24 +33,41 @@ def test_the_service_app_stays_up_and_the_one_off_publishes_nothing():
     assert http["auto_start_machines"] is False
     assert http["processes"] == ["app"]
     assert SERVICE["processes"] == {"app": "serve"}
+
+
+def test_the_service_vm_size():
     vm = SERVICE["vm"][0]
     assert vm["size"] == "shared-cpu-1x"
     assert vm["memory"] == "1024mb"
+
+
+def test_the_service_env_sets_the_state_dir_and_host_and_no_port():
     assert SERVICE["env"]["ATLAS_REVIEWER_STATE_DIR"] == "/data"
     assert SERVICE["env"]["ATLAS_SERVICE_HOST"] == "0.0.0.0"
     assert "ATLAS_SERVICE_PORT" not in SERVICE["env"]
-    assert http["internal_port"] == 8080
+
+
+def test_the_state_volume_is_mounted_at_the_state_dir():
     mounts = SERVICE["mounts"]
     assert mounts["source"] == "atlas_reviewer_state"
     assert mounts["destination"] == "/data"
     assert mounts["initial_size"] == "1gb"
     assert mounts["processes"] == ["app"]
+
+
+def test_the_health_check_is_a_get_on_health():
     check = SERVICE["http_service"]["checks"][0]
     assert check["path"] == "/health"
     assert check["method"] == "GET"
+
+
+def test_the_one_off_app_publishes_nothing():
     assert "http_service" not in ONE_OFF
     assert "services" not in ONE_OFF
     assert ONE_OFF["app"] == "atlas-reviewer"
+
+
+def test_the_service_kill_settings():
     assert SERVICE["kill_signal"] == "SIGINT"
     assert SERVICE["kill_timeout"] == "120s"
 
@@ -195,9 +215,7 @@ def test_serve_runs_the_service_module_and_not_the_one_off_cli(tmp_path):
     # about "serve" dispatch, not the privilege drop (see #994).
     script = tmp_path / "entrypoint.sh"
     script.write_text(entrypoint_with_bare_id(ENTRYPOINT.read_text(encoding="utf-8")))
-    fake_id = bindir / "id"
-    fake_id.write_text("#!/bin/sh\necho 1000\n", encoding="utf-8")
-    fake_id.chmod(fake_id.stat().st_mode | stat.S_IEXEC)
+    write_stub_id(bindir)
     env = os.environ.copy()
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     env["RECORD"] = str(recorded)
