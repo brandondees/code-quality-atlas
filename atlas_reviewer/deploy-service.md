@@ -270,11 +270,41 @@ in `iad` when one does not exist yet (Fly's configuration reference,
 is `ATLAS_REVIEWER_STATE_DIR`. The image starts as root. The entrypoint
 chowns that directory to uid 10001 and continues as that user, so a fresh
 root-owned volume does not need a manual chown. `kill_signal` is `SIGINT`
-and `kill_timeout` is `120s`. A review child is signalled SIGTERM and the
-parent waits 90 seconds, the 60 second Sprite cleanup budget plus one 30
-second Sprites call, before SIGKILL. The extra 30 seconds is the parent
-exiting after that wait. A shorter `kill_timeout` kills the process while
-the Sprite is still being destroyed.
+and `kill_timeout` is `300s`, Fly's maximum (Fly's configuration
+reference, `kill_timeout`, read 2026-12-10). The stop first drains
+(#1142): no new review or post is claimed, deliveries are still queued on
+the volume, and the review in flight gets up to 180 seconds to finish.
+A review still running after that is cancelled: its child is signalled
+SIGTERM and the parent waits 90 seconds, the 60 second Sprite cleanup
+budget plus one 30 second Sprites call, before SIGKILL. The last 30
+seconds is the parent exiting after that wait. A shorter `kill_timeout`
+kills the process while the Sprite is still being destroyed.
+
+### Deploying while a review runs (#1142)
+
+A review takes longer than any stop can wait, so the deploy itself waits
+first. `fly.service.toml`'s `release_command` runs `wait-idle` on a
+temporary Machine with the new image, before the running Machine is
+replaced. It polls `https://atlas-reviewer-service.fly.dev/status` every
+15 seconds until nothing is running or posting, then lets the release go
+on. `flyp deploy` therefore can sit for up to 30 minutes on a busy
+service; its output shows `wait-idle: busy (...)` while it waits.
+
+`wait-idle` never fails a deploy. After 30 minutes of back-to-back
+reviews, or when `/status` cannot be read (a release from before #1142
+has none and answers 404), it lets the release go on, and the stop drain
+above is the fallback. A queued review is not "busy": it is on the
+volume and runs after the restart.
+
+`/status` is unauthenticated and carries counts only:
+
+```text
+{"draining": false, "idle": true, "post_pending": 0, "posting": 0, "queued": 0, "running": 0}
+```
+
+Read it by hand before a deploy that must not wait, or that should not
+start until a review is done:
+`curl -s https://atlas-reviewer-service.fly.dev/status`.
 
 After that, restarts keep the queue and the post
 ledger. The queue refuses a new job when 2,000 active jobs (`queued`, `running`, `post_pending`, `posting`) belong to other pull requests. A newer head of a pull request that already has an active job takes that slot. Replacing a job that is still `running` or `posting` can leave the count at 2,000 plus those superseded jobs, and that extra is at most the worker concurrency. The dedupe list keeps every pull request's current head, so it
@@ -553,12 +583,12 @@ create a Sprite the sweep already missed. In the App's webhook settings,
 turn the webhook off, or unsubscribe **Pull requests**.
 
 Stop the Machine only after that, and let it drain. The stop below sends
-SIGINT. `--timeout 120` is the number of seconds Fly waits before
+SIGINT. `--timeout 300` is the number of seconds Fly waits before
 SIGKILL, the same number as `kill_timeout`. It does not make flyctl
 wait. Without `--wait-timeout`, flyctl returns when the stop API
 accepts the request, and the Machine can still be running. A sweep
 then can meet a review that is still creating a Sprite.
-`--wait-timeout 120s` is what blocks until the Machine's state is
+`--wait-timeout 330s` is what blocks until the Machine's state is
 `stopped`. If that wait expires, flyctl exits with an error that the
 machine did not stop within the wait timeout, and the script below
 does not sweep. Check `flyp machine status <id> --app "$APP"` and run
@@ -593,7 +623,7 @@ Sprite is still billable. Run that name again. Destroy the app only after
 those lines say verified absent.
 
 ```sh
-if ! flyp machine stop <id> --app "$APP" --signal SIGINT --timeout 120 --wait-timeout 120s
+if ! flyp machine stop <id> --app "$APP" --signal SIGINT --timeout 300 --wait-timeout 330s
 then
   echo "atlas-reviewer: the Machine did not reach stopped; do not sweep" >&2
   exit 1

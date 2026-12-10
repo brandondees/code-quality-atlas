@@ -69,7 +69,7 @@ def test_the_one_off_app_publishes_nothing():
 
 def test_the_service_kill_settings():
     assert SERVICE["kill_signal"] == "SIGINT"
-    assert SERVICE["kill_timeout"] == "120s"
+    assert SERVICE["kill_timeout"] == "300s"
 
 
 def _fenced(text: str) -> str:
@@ -307,7 +307,7 @@ def test_teardown_disables_the_webhook_before_it_sweeps():
         "Disable the GitHub App webhook",
         (
             "flyp machine stop <id> --app "
-            '"$APP" --signal SIGINT --timeout 120 --wait-timeout 120s'
+            '"$APP" --signal SIGINT --timeout 300 --wait-timeout 330s'
         ),
         "do not sweep",
         "exit 1",
@@ -349,6 +349,39 @@ def test_the_kill_timeout_covers_sprite_cleanup():
     number = SERVICE["kill_timeout"]
     assert number.endswith("s")
     assert int(number[:-1]) >= CLEANUP_WAIT_S
+
+
+def test_the_kill_timeout_covers_the_drain_then_the_cleanup():
+    """#1142: a stop first drains, then cancels and cleans up, then the
+    parent exits. All three fit inside Fly's kill_timeout, whose maximum
+    is 300 seconds."""
+    from atlas_reviewer.service import SHUTDOWN_DRAIN_S
+    from atlas_reviewer.service_run import CLEANUP_WAIT_S
+
+    seconds = int(SERVICE["kill_timeout"].removesuffix("s"))
+    assert seconds <= 300
+    assert SHUTDOWN_DRAIN_S > 0
+    assert SHUTDOWN_DRAIN_S + CLEANUP_WAIT_S + 30 <= seconds
+
+
+def test_the_release_command_waits_for_the_service_to_go_idle():
+    """#1142: the release command polls this app's own /status, through
+    the entrypoint's wait-idle branch, and the deploy's command timeout
+    outlasts its wait."""
+    from atlas_reviewer.service import STATUS_ROUTE
+
+    deploy = SERVICE["deploy"]
+    words = deploy["release_command"].split()
+    assert words[0] == "wait-idle"
+    url = words[words.index("--url") + 1]
+    assert url == f"https://{SERVICE['app']}.fly.dev{STATUS_ROUTE}"
+    wait_s = float(words[words.index("--timeout") + 1])
+    timeout = deploy["release_command_timeout"]
+    assert timeout.endswith("m")
+    assert int(timeout[:-1]) * 60 >= wait_s + 120
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    assert 'if [ "${1:-}" = "wait-idle" ]; then' in text
+    assert "exec python -m atlas_reviewer.service_wait_idle" in text
 
 
 def test_the_fly_host_is_what_config_from_env_binds():
