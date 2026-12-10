@@ -2902,15 +2902,16 @@ def test_a_merge_cluster_keeps_a_wider_members_citation_on_the_draft(tmp_path):
     draft = render_draft(result, Redactor())
     (line,) = [x for x in draft.splitlines() if x.startswith("- **L1-F1**")]
     assert (
-        '. Also cited: `"L2-F1 calc.py:1-2: the whole total function rounds '
-        'before it sums"`'
+        '. Also cited at: `"calc.py:1-2"`. Also reported: `"L2-F1: the whole '
+        'total function rounds before it sums"`'
     ) in line
-    assert line.index(". Also cited: ") < line.index(" Merge: ")
+    assert line.index(". Also cited at: ") < line.index(" Merge: ")
     from atlas_reviewer.service_run import parsed_finding
 
     parsed = parsed_finding(line)
     assert parsed is not None
     assert parsed.finding == "the rounding at line 2 is the defect"
+    assert parsed.also_cited_at == "calc.py:1-2"
 
 
 def test_a_merge_call_the_review_limits_refuse_is_not_sent_and_fails_closed():

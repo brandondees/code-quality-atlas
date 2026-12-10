@@ -209,7 +209,8 @@ class MergeResult:
     drop annotations as `(id, text)` pairs the draft appends to the
     finding's line. `ignored` names the reply's second mentions and the
     clusters the controller could not apply without dropping a
-    citation (a member in another file, D1210), which it dropped while the rest applied (issue #1011)."""
+    citation (a member in another file, D1210), which it dropped while
+    the rest applied (issue #1011)."""
 
     applied: bool
     note: str = ""

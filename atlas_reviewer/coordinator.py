@@ -6176,15 +6176,21 @@ def _finding_line(
 
 def _also_cited(f: MintedFinding, scrub: Callable[[str], str]) -> str:
     """The merged-away members' kept citations (D1210), appended to the
-    representative's line as one span: each member's id, its own
-    location and its own statement, so one defect two lenses anchored at
-    different lines reads as one finding with every line either cited.
-    Empty when the merge kept no citation beside the finding's own."""
+    representative's line as two spans: the members' own locations,
+    which the poster's stale-thread report reads as still covered, and
+    each member's id with its own statement, so one defect two lenses
+    anchored at different lines reads as one finding with every line
+    either cited. Empty when the merge kept no citation beside the
+    finding's own."""
     if not f.also_cited:
         return ""
-    text = "; ".join(f"{c.id} {c.location}: {c.finding}" for c in f.also_cited)
+    where = ", ".join(str(c.location) for c in f.also_cited)
+    said = "; ".join(f"{c.id}: {c.finding}" for c in f.also_cited)
     cap = QUOTED_CHARS * len(f.also_cited)
-    return f". Also cited: {quote_untrusted(text, cap, scrub=scrub)}"
+    return (
+        f". Also cited at: {quote_untrusted(where, cap, scrub=scrub)}"
+        f". Also reported: {quote_untrusted(said, cap, scrub=scrub)}"
+    )
 
 
 def _merge_section(review: AgenticReview, scrub: Callable[[str], str]) -> list[str]:
