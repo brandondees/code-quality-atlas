@@ -5,6 +5,7 @@ command runs from, the record, and the CLI's exit codes. Offline: a
 recording fake runs the commands, except two tests that run a real
 `{python} -c` subprocess."""
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -340,19 +341,55 @@ def test_an_unvalidated_spec_in_actions_draws_a_warning_annotation(
 
 
 def test_the_tail_buffer_never_holds_more_than_its_bound():
-    import io
-
     buffer = env_validate._TailBuffer()
-    buffer.drain(io.BufferedReader(io.BytesIO(b"y" * 3_000_000 + b"LAST")))
+    for _ in range(50):
+        buffer.add(b"y" * 64_000)
+    buffer.add(b"LAST")
     assert len(buffer._data) == env_validate.TAIL_KEEP_BYTES
     assert buffer.text().endswith("LAST")
 
 
-def test_the_tail_buffer_stops_quietly_on_a_pipe_closed_under_it():
-    import io
+def test_the_tail_buffer_stops_quietly_on_a_closed_descriptor():
+    import os
 
-    stream = io.BufferedReader(io.BytesIO(b"gone"))
-    stream.close()
+    read_end, write_end = os.pipe()
+    os.close(write_end)
+    os.close(read_end)
     buffer = env_validate._TailBuffer()
-    buffer.drain(stream)
+    buffer.drain(read_end)
     assert buffer.text() == ""
+
+
+def test_a_detached_descendant_holding_stdout_cannot_outlive_the_bound(
+    tmp_path, monkeypatch
+):
+    """A descendant that calls setsid survives the group kill and keeps
+    the pipe open; the run must still return within the bound plus the
+    reap bounds, not wait on the descendant."""
+    import os
+    import signal
+    import time
+
+    monkeypatch.setattr(env_validate, "_REAP_BOUND_S", 1)
+    pid_file = tmp_path / "escaped.pid"
+    script = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+        " start_new_session=True)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "print('started', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+    try:
+        code, tail, note = SubprocessCommands(bound_s=1).run(
+            [sys.executable, "-c", script], cwd=tmp_path
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        if pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    assert code is None and "1s bound" in note
+    assert tail == "started"
+    assert elapsed < 6

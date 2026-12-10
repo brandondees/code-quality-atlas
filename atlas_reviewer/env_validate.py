@@ -46,6 +46,7 @@ import contextlib
 import hashlib
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -171,6 +172,7 @@ class SubprocessCommands:
                 list(argv),
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
+                bufsize=0,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -179,15 +181,17 @@ class SubprocessCommands:
             return None, "", f"could not run: {exc}"
         assert proc.stdout is not None  # stdout=PIPE above
         tail = _TailBuffer()
-        reader = threading.Thread(target=tail.drain, args=(proc.stdout,), daemon=True)
+        reader = threading.Thread(
+            target=tail.drain, args=(proc.stdout.fileno(),), daemon=True
+        )
         reader.start()
         try:
             proc.wait(timeout=self.bound_s)
         except subprocess.TimeoutExpired:
             _kill_group(proc)
-            _finish(reader, proc.stdout)
+            _finish(reader, tail, proc.stdout)
             return None, tail.text(), f"did not finish within its {self.bound_s}s bound"
-        _finish(reader, proc.stdout)
+        _finish(reader, tail, proc.stdout)
         return proc.returncode, tail.text(), ""
 
 
@@ -201,20 +205,38 @@ _READ_CHUNK = 64 * 1024
 _REAP_BOUND_S = 5
 
 
+# How often the reader checks whether it has been told to stop.
+_POLL_S = 0.1
+
+
 class _TailBuffer:
-    """The last `TAIL_KEEP_BYTES` of a stream, kept as it is read."""
+    """The last `TAIL_KEEP_BYTES` of a pipe, kept as it is read. The
+    reader never blocks in a read: it waits on `select` with a short
+    timeout and stops when `stop` is set, so a detached descendant that
+    survives the group kill and holds the pipe open cannot hold the
+    reader, or the close after it, past the reap bound."""
 
     def __init__(self) -> None:
         self._data = bytearray()
+        self.stop = threading.Event()
 
-    def drain(self, stream: IO[bytes]) -> None:
+    def add(self, chunk: bytes) -> None:
+        self._data += chunk
+        if len(self._data) > TAIL_KEEP_BYTES:
+            del self._data[: len(self._data) - TAIL_KEEP_BYTES]
+
+    def drain(self, fd: int) -> None:
         try:
-            while chunk := stream.read1(_READ_CHUNK):  # type: ignore[attr-defined]
-                self._data += chunk
-                if len(self._data) > TAIL_KEEP_BYTES:
-                    del self._data[: len(self._data) - TAIL_KEEP_BYTES]
+            while not self.stop.is_set():
+                ready, _, _ = select.select([fd], [], [], _POLL_S)
+                if not ready:
+                    continue
+                chunk = os.read(fd, _READ_CHUNK)
+                if not chunk:
+                    return
+                self.add(chunk)
         except (OSError, ValueError):
-            return  # the pipe was closed under a reader that outlived the reap bound
+            return  # the descriptor was closed under the reader
 
     def text(self) -> str:
         return bytes(self._data).decode("utf-8", "replace")[-TAIL_CHARS:].strip()
@@ -229,11 +251,13 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=_REAP_BOUND_S)
 
 
-def _finish(reader: threading.Thread, stream: IO[bytes]) -> None:
-    """Let the reader reach end of stream, bounded, then close the pipe."""
+def _finish(reader: threading.Thread, tail: _TailBuffer, stream: IO[bytes]) -> None:
+    """Let the reader reach end of stream, bounded; then stop it, which it
+    notices within one poll, and close the pipe."""
+    reader.join(timeout=_REAP_BOUND_S)
+    tail.stop.set()
     reader.join(timeout=_REAP_BOUND_S)
     stream.close()
-    reader.join(timeout=_REAP_BOUND_S)
 
 
 def substitute(argv: Sequence[str], python: str, uv: str | None) -> list[str] | None:
