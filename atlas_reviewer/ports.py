@@ -120,6 +120,74 @@ there. The window cut runs *before* `redact()` ever sees the text, so it
 can't rely on the scrubber having already redacted a value straddling
 the boundary -- it has to drop the whole ambiguous tail itself."""
 
+_QUOTE_OPENER = re.compile(r"[=:]\s*([\"'])")
+"""A quote that opens an assignment's value (`key="`, `key: '`,
+`{"key": "`): the only quotes the window cut treats as opening a value
+that could hold spaces (issue #1048, quoted-secret follow-up), so a
+prose apostrophe (`it's`) never reads as one."""
+
+_KEY_TAIL = re.compile(r"""(?:(["'])[\w.\-\[\]]*\1|[\w.\-\[\]]*)\s*[=:]$""")
+"""The `key=` / `key:` (or `"key":`) run ending a bounded tail, backed out
+together with the open value so the excerpt never ends on a bare key.
+A quoted key needs both its quotes, so the closing quote of the
+previous value (`"abc"password="`) is not reused as a key quote
+(round-2 review of #1197). Searched only over
+`_KEY_WINDOW` characters, because an unanchored search from every offset
+of a long word-class run is quadratic on a body the remote server
+controls (round-1 review of #1197)."""
+
+_KEY_WINDOW = 128
+"""How far back from a value's opener the key is looked for. A key name
+longer than this is not a real key, so the bound loses nothing."""
+
+
+def _drop_open_quoted_value(text: str) -> str:
+    """`text` with its trailing still-open quoted assignment value (and
+    the key before it) removed, or `text` unchanged when no value is open.
+
+    Issue #1048, quoted-secret follow-up: the scan window can end inside a
+    quoted multi-word value (`password="correct horse`). The scrubber
+    redacts the complete `password="correct horse battery"` but has no
+    shape for the cut-off prefix, and `_NON_SPACE_TAIL` only backs out the
+    last word -- so `password="correct` would survive into the excerpt.
+    Walk the text the way a reader would: an opener-style quote opens a
+    value, the same quote character (not backslash-escaped) closes it,
+    and a value still open at the end is dropped from its key onward
+    (the key's own quotes included)."""
+    quote = ""
+    opened_at = -1
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        else:
+            match = _QUOTE_OPENER.match(text, i)
+            if match is not None:
+                quote = match.group(1)
+                opened_at = i
+                i = match.end()
+                continue
+        i += 1
+    if not quote:
+        return text
+    start = max(0, opened_at - _KEY_WINDOW)
+    key = _KEY_TAIL.search(text, start, opened_at + 1)
+    if key is None or (start > 0 and key.start() == start):
+        # No key, or the match begins at the window's own edge: the run
+        # before the opener is longer than the window, so it may be a
+        # credential, not a key (round-2 review of #1197: a 140-character
+        # token before `: "open value` was cut to its last 128 characters,
+        # leaving a prefix too short for the scrubber). Keep that run
+        # whole for the scrubber and drop only the `=`/`:` and the value.
+        return text[:opened_at].rstrip()
+    return text[: key.start()].rstrip()
+
+
 BODY_DETAIL_MARKER = " (body: "
 """The separator a failure detail writes before the error's body excerpt
 (`lens_loop._failure_detail`). The controller part of a detail -- the
@@ -182,6 +250,7 @@ def body_excerpt(body: bytes | None) -> str:
         )
         if not edge.isspace() and not dropped_byte.isspace():
             text = _NON_SPACE_TAIL.sub("", text).rstrip()
+        text = _drop_open_quoted_value(text)
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text

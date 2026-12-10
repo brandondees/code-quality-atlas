@@ -1250,6 +1250,93 @@ def test_an_assignment_value_straddling_the_window_still_cannot_leak():
     assert "abc" not in error.body_excerpt
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        'password="correct horse battery staple xyzzy"',
+        "secret: 'correct horse battery staple xyzzy'",
+        '{"api_key": "correct horse battery staple xyzzy"}',
+    ],
+)
+def test_a_quoted_multi_word_value_split_by_the_scan_window_cannot_leak(value):
+    """Issue #1048, quoted-secret follow-up: the scan window can end
+    inside a quoted value with spaces. The scrubber redacts the whole
+    `password="correct horse ..."` but has no shape for its cut-off
+    prefix, and backing out only the last word left `password="correct`
+    in the excerpt. A leading run of whitespace (flattened away) puts the
+    value inside the first 200 characters, and the window is slid across
+    every offset of the value. Kills the mutant that drops the
+    open-quoted-value backout (only `_NON_SPACE_TAIL` runs)."""
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES, body_excerpt
+
+    for offset in range(len(value) + 1):
+        body = (
+            (" " * (_EXCERPT_SCAN_BYTES - offset)).encode() + value.encode() + b" tail"
+        )
+        excerpt = body_excerpt(body)
+        for word in ("correct", "horse", "battery", "staple", "xyzzy"):
+            assert word not in excerpt, (offset, excerpt)
+
+
+def test_the_open_value_backout_drops_a_quoted_key_and_stays_linear():
+    """Round-1 review of #1197: the key before an open value goes with
+    it, quotes included (`{"api_key": "correct horse` leaves `{`), and the
+    key search is bounded so a hostile long word-class run before an
+    opener cannot make it quadratic (`'a' * 8000 + '!="correct'` takes
+    ~0.6 s unbounded). Kills the mutants that leave the key's quotes
+    behind and that search the whole text."""
+    import time
+
+    from atlas_reviewer.ports import _drop_open_quoted_value
+
+    assert _drop_open_quoted_value('x {"api_key": "correct horse') == "x {"
+    assert _drop_open_quoted_value("secret: 'correct horse") == ""
+    assert _drop_open_quoted_value('password="correct horse') == ""
+    hostile = "a" * 8000 + '!="correct horse'
+    started = time.perf_counter()
+    _drop_open_quoted_value(hostile)
+    assert time.perf_counter() - started < 0.1
+
+
+def test_the_key_recovery_never_reuses_a_closing_quote_or_cuts_a_credential():
+    """Round-2 review of #1197. (1) The closing quote of a previous value
+    (`token="abc"password="open`) is not a key quote: the earlier value
+    keeps its closing quote. (2) A run longer than the key window before
+    an opener may be a credential, not a key: `Bearer` plus 140 token
+    characters before `: "open value` was cut to its last 128 characters,
+    leaving a prefix shorter than the scrubber's minimum, so the run stays
+    whole for the scrubber and only the opener and value go. Kills the
+    mutants that let a key quote follow a word character and that drop the
+    window-edge match."""
+    from atlas_reviewer.ports import (
+        _EXCERPT_SCAN_BYTES,
+        _drop_open_quoted_value,
+        body_excerpt,
+    )
+
+    assert (
+        _drop_open_quoted_value('token="abcdefghijklmnop"password="cont')
+        == 'token="abcdefghijklmnop"'
+    )
+    prefix = b"Bearer " + b"a" * 140 + b': "open value '
+    body = b" " * (_EXCERPT_SCAN_BYTES - len(prefix)) + prefix + b'continued"'
+    excerpt = body_excerpt(body)
+    assert "aaaa" not in excerpt
+
+
+def test_a_closed_quoted_value_and_prose_apostrophes_survive_the_window_cut():
+    """The open-quote backout drops only a value still open at the
+    window's end: a closed value stays (redacted by the scrubber as
+    usual) and a prose apostrophe never opens one, so ordinary text
+    before the window edge is kept. Kills a mutant that drops everything
+    from the first quote of any kind."""
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES, body_excerpt
+
+    head = b'it\'s fine, status="ok" '
+    body = head + b" " * (_EXCERPT_SCAN_BYTES - len(head) - 5) + b"tail1 tail2"
+    assert body_excerpt(body).startswith('it\'s fine, status="ok"')
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error
