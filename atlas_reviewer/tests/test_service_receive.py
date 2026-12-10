@@ -8057,3 +8057,21 @@ def test_the_http_log_line_ends_with_the_context(tmp_path):
         f"event=issues action=opened delivery={_DELIVERY_ID} pr=7"
     )
     assert log_lines == [expected]
+
+
+def test_the_events_trail_keeps_the_runs_last_events_cut_to_scalars(tmp_path):
+    import json
+
+    from atlas_reviewer.service_run import events_trail
+
+    path = tmp_path / "events.jsonl"
+    old = json.dumps({"step": "before the launch"})
+    lines = [
+        json.dumps({"step": f"s{n}", "text": "x" * 900, "nest": {"a": 1}})
+        for n in range(60)
+    ]
+    path.write_text(old + "\n" + "\n".join(lines) + "\nnot json\n", encoding="utf-8")
+    trail = events_trail(path, start_offsets=(len(old) + 1,))
+    assert [e["step"] for e in trail] == [f"s{n}" for n in range(20, 60)]
+    assert all(len(e["text"]) == 300 and "nest" not in e for e in trail)
+    assert events_trail(tmp_path / "absent.jsonl") == ()
