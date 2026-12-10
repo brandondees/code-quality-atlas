@@ -2545,7 +2545,8 @@ class Bridge:
                 SweepVerdict(
                     spec,
                     "inconclusive",
-                    note=(
+                    note=self.staged.environment_gap
+                    or (
                         "no pytest-capable interpreter was staged for the "
                         "runner, so the sweep could not run it"
                     ),
@@ -2876,6 +2877,14 @@ class Bridge:
         limits = ToolLimits(16 * 1024, GROUNDING_RUN_BOUND_S)
         per_command = GROUNDING_RUN_BOUND_S + EXEC_SLACK_S + MUTATE_STAGE_SLACK_S
         out: list[GroundingResult] = []
+        if self.staged.environment_gap:
+            # The same reason the execution tools refuse by (D1203): the
+            # repo's own mypy, pytest or ruff would run over a half-built
+            # environment.
+            return tuple(
+                GroundingResult(command, note=self.staged.environment_gap)
+                for command in commands
+            )
         if self.staged.shim_python is None:
             return tuple(
                 GroundingResult(
@@ -3210,6 +3219,15 @@ class Bridge:
         error is not on their path -- so the probe's verdict is not
         their fact, and their own run's exit and output tail report any
         collection error they do hit."""
+        if self.staged.environment_gap:
+            # The repo's declared setup failed and the run continued
+            # (D1203): every execution call is refused, a proposed command
+            # included, because its tools would run over whatever the
+            # failed install left half built and report the missing
+            # imports as results.
+            return self._failed(
+                call, Status.UNAVAILABLE, self.staged.environment_gap, started
+            )
         if argv is None and self.staged.pytest is None:
             return self._failed(
                 call,
@@ -4052,6 +4070,25 @@ def run_bridge(
                     "git_version": staged.git_version,
                     "pytest": staged.pytest.path if staged.pytest else "none",
                 },
+            )  # fmt: skip
+        if session.setup_failure:
+            # The repo's declared setup failed and the run continued
+            # (D1203): the test interpreter is withheld by name, so a half
+            # built environment cannot produce evidence that reads as a
+            # real test result.
+            staged = replace(
+                staged,
+                pytest=None,
+                environment_gap=(
+                    "the repo's declared setup did not complete, so the "
+                    "test environment was not built and the test tools are "
+                    f"unavailable on this review: {session.setup_failure}"
+                ),
+            )
+            telemetry.record(
+                "bridge staging", "test interpreter withheld",
+                {"reason": "setup failed"}, status=ERROR,
+                error=session.setup_failure,
             )  # fmt: skip
         return body(
             Bridge(
