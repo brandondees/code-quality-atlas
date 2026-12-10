@@ -1142,6 +1142,56 @@ def test_the_excerpt_is_bounded_and_backs_out_of_a_split_token():
     assert blank.body_excerpt == ""
 
 
+def test_the_scan_is_bounded_before_it_reaches_the_scrubber(monkeypatch):
+    """Issue #1048: `body_excerpt` bounds the work *before* `redact()`
+    ever runs, not just at the final `ERROR_BODY_CHARS` cut -- the
+    scrubber never sees more than `_EXCERPT_SCAN_BYTES` worth of decoded
+    text, however large the transport let the body through (up to the
+    50 MiB default). Spies on `redact` directly (round-1 review of
+    #1191: the prior version of this test passed with the fix reverted,
+    since the final cut alone already bounds the *output*; this pins
+    the *input* to the scrubber instead, which the final cut cannot)."""
+    from atlas_reviewer import ports
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    seen_lengths: list[int] = []
+    real_redact = ports.redact
+
+    def spy(text, *args, **kwargs):
+        seen_lengths.append(len(text))
+        return real_redact(text, *args, **kwargs)
+
+    monkeypatch.setattr(ports, "redact", spy)
+    body = b"g " * (_EXCERPT_SCAN_BYTES * 10)
+    key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert seen_lengths
+    assert all(n <= _EXCERPT_SCAN_BYTES for n in seen_lengths)
+
+
+def test_a_credential_straddling_the_scan_window_still_cannot_leak():
+    """Round-1 review of #1191 (Major, correctness/security): a credential
+    the scrubber knows, positioned to start just before the scan window's
+    own boundary and run past it, used to slip through. The padding is
+    whitespace, not a token character, so it flattens away entirely and
+    the window-cut credential fragment is the whole visible text -- short
+    enough to hit `body_excerpt`'s early `len(text) <= ERROR_BODY_CHARS`
+    return, which sits *before* the final cut's own backout and so never
+    exercised it. The window-boundary backout added in this round covers
+    exactly this path: the fragment is dropped before `redact()` ever
+    sees it, the same no-fragment-survives guarantee
+    `test_the_cut_backs_out_of_a_credential_the_scrubber_knows` pins for
+    the final 200-character cut."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - 14)
+    body = padding + b"sk-or-v1-" + b"a" * 2000
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert "sk-or-v1" not in error.body_excerpt
+    assert "aaaa" not in error.body_excerpt
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error
