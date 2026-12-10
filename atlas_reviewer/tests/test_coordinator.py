@@ -5023,6 +5023,45 @@ def test_a_dispose_joins_a_prepare_still_running(tmp_path):
         fleet.dispose()
 
 
+def test_an_unverified_base_delete_reaches_the_draft(tmp_path, monkeypatch):
+    """The fleet base's own destroy report joins the draft: a base whose
+    delete cannot be verified is named by the draft's "Runner delete NOT
+    verified" line with its sweep recovery, beside the lens runners.
+    Dropping `fleet.dispose()`'s report in `review_lenses` leaves the base
+    unnamed and the review looking clean."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    base_name = _sprite_name("fleet-base")
+
+    class BaseDeleteUnverified(LocalSprites):
+        def delete(self, name):
+            if name.startswith(base_name):
+                self._record("delete", name)
+                raise BoundaryError("Sprites HTTP 503 for DELETE")
+            super().delete(name)
+
+    api = BaseDeleteUnverified()
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, _ = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    unverified = [
+        r.runner_name
+        for r in result.runners
+        if r.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    ]
+    assert len(unverified) == 1 and unverified[0].startswith(base_name)
+    draft = render_draft(result, Redactor())
+    assert f"Runner delete NOT verified for `{unverified[0]}`" in draft
+
+
 def test_the_base_does_not_outlive_a_review_whose_lens_failed(tmp_path):
     """A lens that fails does not keep the base alive: the review ends,
     the base is disposed, and the draft still names the failed lens."""

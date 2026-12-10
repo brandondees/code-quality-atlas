@@ -34,6 +34,7 @@ from atlas_reviewer.bridge_staging import (
     UnpackLimits,
     stage,
 )
+from atlas_reviewer.domain import RunnerReport
 from atlas_reviewer.ports import Clock, RunnerLedger, SpritesApi, context_target
 from atlas_reviewer.runner import (
     TOOLCHAIN_ROOT,
@@ -208,19 +209,23 @@ class ReviewFleet:
             return None
         return PreparedBase(self._prepared.name, CHECKPOINT_ID, self._staged)
 
-    def dispose(self) -> None:
+    def dispose(self) -> RunnerReport | None:
         """End the base: the prepare joined, the Sprite destroyed and
         verified. A review that ends while the prepare is still running
         waits for it here, so what the prepare made is what the dispose
         ends -- nothing is left to the review wall's watchdog that the
         caller's own teardown could have caught. A prepare that failed
         destroyed its own runner already, so this is the completed base's
-        teardown."""
+        teardown. Returns the destroy's report so the caller can name an
+        unverified delete, or None when there is no base left to end (a
+        prepare that failed, or a second dispose)."""
         if self._thread is not None:
             self._done.wait()
-        if self._prepared is not None:
-            self._prepared.dispose()
-            self._prepared = None
+        if self._prepared is None:
+            return None
+        report = self._prepared.dispose()
+        self._prepared = None
+        return report
 
     def failure_note(self) -> str:
         """The failed prepare's own note, or "" when none is known: the
