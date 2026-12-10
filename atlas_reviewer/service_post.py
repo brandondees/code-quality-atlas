@@ -75,6 +75,7 @@ from atlas_reviewer.lens_contract import (
 from atlas_reviewer.notes import quote_untrusted
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
+from atlas_reviewer.post_markdown import render_quoted
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import (
     DEFAULT_POST_CONFIG,
@@ -258,7 +259,7 @@ def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
         text += (
             f" Fix: {quote_untrusted(parsed.fix, INLINE_FINDING_CHARS, scrub=scrub)}"
         )
-    return text
+    return render_quoted(text)
 
 
 def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
@@ -409,7 +410,7 @@ def _inline_batch(
         body = (
             inline_body(parsed, scrub)
             if parsed is not None
-            else quote_untrusted(line, INLINE_FINDING_CHARS, scrub=scrub)
+            else render_quoted(quote_untrusted(line, INLINE_FINDING_CHARS, scrub=scrub))
         )
         comments.append(inline_payload(placement, body))
         annotated.append(placement)
@@ -668,7 +669,9 @@ def _section(title: str, items: tuple[str, ...], scrub: Callable[[str], str]) ->
     if not items:
         listed = "None."
     else:
-        listed = "\n".join(f"- {quote_untrusted(item, scrub=scrub)}" for item in items)
+        listed = "\n".join(
+            f"- {render_quoted(quote_untrusted(item, scrub=scrub))}" for item in items
+        )
     return f"## {title}\n\n{listed}"
 
 
@@ -687,7 +690,7 @@ def _carried_section(
     if not items:
         listed = "None."
     else:
-        listed = "\n".join(f"- {scrub(item)}" for item in items)
+        listed = "\n".join(f"- {render_quoted(scrub(item))}" for item in items)
     return f"## {title}\n\n{listed}"
 
 
@@ -733,7 +736,8 @@ def _findings_section(
     200-character default would cut a real finding's Fix and Evidence off
     (the controller mints finding text at 600 and evidence at 1,200
     characters). So the line is posted as the controller rendered it,
-    scrubbed and uncapped. The invariant this rests on -- findings reach
+    scrubbed and uncapped, with each inner span turned from its JSON
+    literal into inert Markdown by `render_quoted` (issue #1053). The invariant this rests on -- findings reach
     `ReviewReport` only through `summarize_draft`, from a draft the
     coordinator rendered -- is pinned by the round-trip tests through the
     real `render_draft`.
@@ -764,7 +768,7 @@ def _findings_section(
     payload carries; a finding the cut drops takes its own annotation
     with it, and its inline comment still posts."""
     if items:
-        listed = "\n".join(f"- {scrub(item)}" for item in items)
+        listed = "\n".join(f"- {render_quoted(scrub(item))}" for item in items)
         if dropped:
             listed += (
                 f"\n[{dropped} of {dropped + len(items)} findings"

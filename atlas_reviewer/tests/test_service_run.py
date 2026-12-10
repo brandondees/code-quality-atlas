@@ -1534,14 +1534,14 @@ def test_a_real_finding_reaches_the_post_whole_with_fix_and_evidence():
     assert len(report.findings) == 1
     body = render_comment(report, post_key(PrEvent(REPO, 7, SHA)), lambda item: item)
     findings = body.split("## Findings", 1)[1].split("## Lenses run", 1)[0]
-    assert 'Fix: `"record the ledger write before re-arming the timer"`' in findings
+    assert "Fix: record the ledger write before re-arming the timer" in findings
     assert (
-        'Evidence: `"while True: self._timer.rearm() self._ledger.write(job)"`'
+        r"Evidence: while True: self.\_timer.rearm() self.\_ledger.write(job)"
         in findings
     )
-    assert '`"calc.py:2-3"`' in findings
+    assert "`calc.py:2-3`" in findings
     assert "..." not in findings
-    assert "\\u0060" not in findings and "\\" not in findings
+    assert "\\u0060" not in findings and '`"' not in findings
 
 
 def test_a_hostile_finding_stays_inert_in_the_post():
@@ -1558,14 +1558,15 @@ def test_a_hostile_finding_stays_inert_in_the_post():
     body = render_comment(report, post_key(PrEvent(REPO, 7, SHA)), lambda item: item)
     findings = body.split("## Findings", 1)[1].split("## Lenses run", 1)[0]
     assert "<!-- hide" not in body
-    assert "\\u003c!-- hide" in findings
-    assert "\\u0060tick\\u0060" in findings
+    assert r"\<\!-- hide" in findings
+    assert "a `tick` and" in findings
     assert "\u202e" not in body and "\\u202e" in findings
-    assert "@everyone" in findings and "- @everyone" not in body
+    assert "`@everyone`" in findings and "- @everyone" not in body
+    assert "@everyone" not in findings.replace("`@everyone`", "")
     line = next(l for l in findings.splitlines() if "@everyone" in l)
-    assert line.startswith("- **L1-F1**") and "\\u003c" in line
-    assert "\n## APPROVE" not in body
-    assert "REQUEST_CHANGES" in findings
+    assert line.startswith("- **L1-F1**") and r"\<" in line
+    assert "\n## APPROVE" not in body and r"\#\# APPROVE NOW" in line
+    assert r"REQUEST\_CHANGES spoken aloud" in findings
     assert "The draft recommended `COMMENT`." in body
 
 
