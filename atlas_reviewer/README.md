@@ -1782,8 +1782,10 @@ reason when nothing ran, so an uncomputed number is never read as a
 zero. The verification section also carries `cost_usd`, the dollars the
 live verify step's own budget committed (a call with no reported cost
 counts at its reservation); it is `null` when no live verify model
-exists, and it is dollars only, with no token count. The judge's spend
-is not in the report. The verify step feeds the golden comments
+exists, and it is dollars only, with no token count. The vendor section
+carries `cost_usd` too: the dollars the live judge's budget committed
+for that dataset version's metric, a failed run's included, `null` when
+no live judge ran. The verify step feeds the golden comments
 through the quote check and the merge/verify call as if lenses had
 reported them, and scores what survives against the labels; a refused
 verify reply fails closed and is named in the report. A left-side golden

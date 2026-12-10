@@ -372,6 +372,9 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     # The section names the model that ran: the offline rehearsal's
     # scripted judge records no model id.
     assert vendor["judge_model"] is None
+    # No live judge ran, so the section's spend is unmeasured, not zero.
+    # Fails on revert, where the section carries no cost_usd.
+    assert vendor["cost_usd"] is None
     assert vendor["expected_notes"] == 3
     assert vendor["matched_generated_notes"] == 1
     assert vendor["file_semantic_match_rate"] == 1.0
@@ -495,6 +498,9 @@ def test_probe_names_the_verify_step_it_did_not_run(tmp_path):
     # number is named, never read as a zero.
     vendor = payload["benchmarks"][0]["vendor_metric"]
     assert "no judge configured" in vendor["not_run"]
+    # No judge ran, so its spend is unmeasured: None, not a zero. Fails
+    # on revert, where the not_run section carries no cost_usd.
+    assert vendor["cost_usd"] is None
 
 
 def test_probe_refuses_a_fixture_the_leak_guard_did_not_record(tmp_path):
@@ -1759,6 +1765,13 @@ def test_a_probe_judge_needing_more_calls_than_a_review_completes(
     # Fails on revert, where the section carries no cost_usd at all.
     assert verify.budget.committed_usd() == Decimal("0.0123")
     assert report["verification"]["cost_usd"] == 0.0123
+    # The vendor section carries the judge's own spend: what its budget
+    # committed over the five calls. Fails on revert, where the section
+    # carries no cost_usd.
+    assert judge.budget.committed_usd() > 0
+    assert report["benchmarks"][0]["vendor_metric"]["cost_usd"] == float(
+        judge.budget.committed_usd()
+    )
 
 
 def test_a_probe_plan_over_the_probe_ceiling_refuses_before_any_call(
@@ -2322,8 +2335,12 @@ def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
         zdr=reply(zdr),
     )
 
+    built: list[OpenRouterProvider] = []
+
     def factory(key, limits):
-        return OpenRouterProvider(fake, key, limits=limits)
+        provider = OpenRouterProvider(fake, key, limits=limits)
+        built.append(provider)
+        return provider
 
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(
@@ -2337,6 +2354,11 @@ def test_a_judge_call_that_fails_is_named_in_the_report(tmp_path, monkeypatch):
     report = json.loads((tmp_path / "probe" / "report.json").read_text())
     vendor = report["benchmarks"][0]["vendor_metric"]
     assert "the judge's model calls failed" in vendor["not_run"]
+    # The failed judge's spend is still reported: whatever its budget
+    # holds for the refused call. Fails on revert, where the not_run
+    # section carries no cost_usd.
+    judge = next(provider for provider in built if provider.model_id == judge_id)
+    assert vendor["cost_usd"] == float(judge.budget.committed_usd())
     # The span-graded score the run file priced is still in the report:
     # all five verified findings sit inside the correct golden's span.
     assert report["benchmarks"][0]["results"][0]["own_score"]["hits_on_correct"] == 5

@@ -4194,16 +4194,26 @@ def _probe_vendor(
     reservation its budget refuses -- is a boundary, and the section
     names it as the metric it did not run rather than escaping: the
     judge's calls are already paid for, and the report keeps the
-    span-graded score it priced alongside."""
+    span-graded score it priced alongside.
+
+    Every branch carries `cost_usd`: the dollars the live judge's own
+    budget committed during this dataset version's metric (a delta, as
+    one judge provider serves every version), a failed run's included,
+    and None when no live judge ran, so an unmeasured spend is never
+    read as a zero. Dollars only: the budget keeps no token totals."""
     if judge_script is not None:
         judge = ScriptedJudge(judge_script)
-        return bench_vendor_metric(version_rows, recorded.findings, judge)
+        return {
+            **bench_vendor_metric(version_rows, recorded.findings, judge),
+            "cost_usd": None,
+        }
     if args.judge_model:
         assert judge_provider is not None, (
             "the front pass preflighted the judge provider"
         )
+        before = judge_provider.budget.committed_usd()
         try:
-            return bench_vendor_metric(
+            metric = bench_vendor_metric(
                 version_rows,
                 recorded.findings,
                 OpenRouterJudge(args.judge_model, judge_provider),
@@ -4211,11 +4221,17 @@ def _probe_vendor(
         except BoundaryError as exc:
             return {
                 "not_run": (f"the judge's model calls failed: {exc}"),
+                "cost_usd": float(judge_provider.budget.committed_usd() - before),
             }
+        return {
+            **metric,
+            "cost_usd": float(judge_provider.budget.committed_usd() - before),
+        }
     return {
         "not_run": "no judge configured: pass --judge-script for the offline "
         "rehearsal, or --allow-live-inference with --judge-model for the "
-        "live judge"
+        "live judge",
+        "cost_usd": None,
     }
 
 
