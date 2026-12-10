@@ -52,7 +52,9 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
-BRIDGE_ROOT = "/work/bridge"
+# Under /tmp, which every exec user can create in: the sprite exec user is
+# not root on the Sprites 2 beta, and `/` is root-owned with no `/work`.
+BRIDGE_ROOT = "/tmp/atlas-bridge"
 GIT_PATHS = ("/usr/bin/git", "/bin/git")
 GIT_TAG = "atlas-git"
 ROOT_TAG = "atlas-root-unwritable"

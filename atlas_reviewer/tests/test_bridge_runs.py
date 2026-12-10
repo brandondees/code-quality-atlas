@@ -1487,7 +1487,7 @@ def test_the_default_execution_caps_sit_below_the_default_call_cap():
 
 def test_the_built_argv_is_pytest_module_mode_isolated_and_fixed():
     staged = Staged(
-        "/work/bridge",
+        "/tmp/atlas-bridge",
         "/usr/bin/git",
         MappingProxyType({Rev.HEAD: "h" * 40}),
         pytest=choose_pytest(f"atlas-pytest:{PYTEST}:3.12.3\n", (PYTEST,)),
