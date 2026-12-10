@@ -3,13 +3,13 @@
 **Status: proposed 2026-12-10; Brandon answered Q1 and Q3 the same day
 ("do both 1 and 3, CI first") — validation runs in the owner's CI and in
 the service, CI first, and the non-fatal failure policy (§5) lands first,
-as D0000. Q2, Q4 and Q5 stay open. Of the rest, only §5's first slice is
+as D1203. Q2, Q4 and Q5 stay open. Of the rest, only §5's first slice is
 built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive
 diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
 `REVIEW.md` setup line failed inside the review sandbox. The open
 choices are in §7; D95's fail-closed rule is what §5 amends, for a
-failed setup command only (D0000 records it); the rest of D95 stands.
+failed setup command only (D1203 records it); the rest of D95 stands.
 
 ## 1. What we are solving for
 

@@ -4057,7 +4057,7 @@ def run_bridge(
             )  # fmt: skip
         if session.setup_failure:
             # The repo's declared setup failed and the run continued
-            # (D0000): the test interpreter is withheld by name, so a half
+            # (D1203): the test interpreter is withheld by name, so a half
             # built environment cannot produce evidence that reads as a
             # real test result.
             staged = replace(

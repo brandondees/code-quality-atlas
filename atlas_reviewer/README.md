@@ -969,7 +969,7 @@ program) — `review_setup_commands: {python} -m pip install pytest` or
 `{uv} pip install --python {python} -r requirements.txt`. The same fail-open rules apply: an
 unusable value or a repeated key runs no setup phase and is named with a
 note that never echoes the rejected text; a command that exits non-zero
-does not end the review (D0000): the failure is recorded in the trace, the
+does not end the review (D1203): the failure is recorded in the trace, the
 run goes on to the verified deny-all flip, and `run_tests`, `mutate` and the
 sweep are refused by name with the failure as the reason (`bash` is not
 gated), so a half-built environment never produces a test result. A command

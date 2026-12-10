@@ -1002,7 +1002,7 @@ def _tolerant(*commands):
 
 
 def test_a_tolerated_setup_failure_lets_the_run_continue_under_deny_all():
-    """D0000 (amending D95): a spec that tolerates failure records the
+    """D1203 (amending D95): a spec that tolerates failure records the
     failed command's note and goes on to the flip, so the body still runs,
     verified deny-all, and the runner is still destroyed. The session
     tells the body what failed."""

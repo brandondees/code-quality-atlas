@@ -546,7 +546,7 @@ class SetupSpec:
     # Whether a setup command that exits non-zero ends the run (the
     # default: the setup-timing and eval callers want the failure raised)
     # or is recorded and the run goes on without the execution tools
-    # (`SetupCommandFailed`, D0000's amendment of D95). The review path
+    # (`SetupCommandFailed`, D1203's amendment of D95). The review path
     # sets it, because a repo's optional enrichment must not discard the
     # lenses' read-only work.
     tolerate_failure: bool = False
@@ -2947,7 +2947,7 @@ def setup_command_script(
 
 def _tolerant_setup_phase(run: _Run) -> None:
     """The setup phase, with a failed command recorded instead of raised
-    when the spec tolerates it (D0000's amendment of D95). The run goes on
+    when the spec tolerates it (D1203's amendment of D95). The run goes on
     to the deny-all flip and its read-back exactly as after a success --
     nothing about the policy changes -- and the body is told
     (`Session.setup_failure`) that the environment did not build, so the
