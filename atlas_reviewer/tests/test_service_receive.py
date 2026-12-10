@@ -1178,6 +1178,39 @@ def test_the_worker_relays_the_childs_sprites_failures_to_the_service_log(tmp_pa
     assert any("sprites failure" in line and "01ABC" in line for line in lines), lines
 
 
+def test_the_worker_relays_the_childs_stderr_when_no_lens_ran(tmp_path):
+    """A review that finished clean with no lens run leaves the end of
+    the child's stderr on the service log: the draft names no cause."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.service_run import ReviewRun
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("kept until the job ends\n", encoding="utf-8")
+    lines: list[str] = []
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        telemetry = Telemetry(
+            SystemClock(),
+            sink=_LoggingSink(sink, lines.append),
+            scrub=lambda text: text,
+        )
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(
+                False, error="no", stderr_tail="Traceback: the lens pool never started"
+            ),
+            telemetry,
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    logged = (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+    assert '"step": "review stderr"' in logged
+    assert "the lens pool never started" in logged
+
+
 def test_a_failing_relay_record_does_not_cost_the_review_its_settling(tmp_path):
     """The relay is evidence, not a gate. `Telemetry.record` propagates
     sink errors, so a service-log write that fails while a relayed

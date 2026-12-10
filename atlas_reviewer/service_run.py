@@ -544,6 +544,13 @@ class ReviewRun:
     was. Fly's own log retention keeps about a minute, so this relay --
     into the service JSONL and stderr, on the volume -- is what makes an
     incident reconstructible after the fact."""
+    stderr_tail: str = ""
+    """The end of the review child's stderr, set only when the child
+    exited cleanly and wrote a draft in which no lens ran. Such a review
+    posts as incomplete with nothing in the draft saying why, and the
+    child's stderr sits on the volume where only a shell reads it; the
+    worker relays this tail into the service log so the operator reads
+    the cause there."""
 
 
 def run_dir(root: Path, event: PrEvent) -> Path:
@@ -801,7 +808,16 @@ def make_runner(
                 error=f"draft parse failed: {type(exc).__name__}: {exc}",
                 sprites_failures=failures,
             )
-        return ReviewRun(True, report, sprites_failures=failures)
+        return ReviewRun(
+            True,
+            report,
+            sprites_failures=failures,
+            stderr_tail=(
+                _tail(stderr_path, _NO_LENS_STDERR_KEPT)
+                if not report.lenses_run
+                else ""
+            ),
+        )
 
     return run
 
@@ -1525,6 +1541,12 @@ def _write_event(path: Path, event: PrEvent) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(payload))
+
+
+# How much of the child's stderr a review in which no lens ran carries
+# into the service log: enough for a traceback or a stop reason, bounded
+# so a noisy child cannot balloon the log.
+_NO_LENS_STDERR_KEPT = 4000
 
 
 def _tail(path: Path, limit: int = 500) -> str:
