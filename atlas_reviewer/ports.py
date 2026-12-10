@@ -122,19 +122,32 @@ def body_excerpt(body: bytes | None) -> str:
     #1048): that window holds any shape the scrubber's patterns know in
     full, so the redaction guarantee below is unchanged, but the work
     stays bounded instead of scaling with a body the transport let
-    through at up to 50 MiB. The flattened body is scrubbed of its known
-    credential shapes before the cut (issue #1047): a secret the shape
-    scrubber knows is redacted whole, so no cut can split it, and the
-    rest stays raw for the surfaces to scrub again. The bound then backs
-    out of any token-like run it would split -- unless the cut already
-    ends on a boundary, where nothing is split and the final word stands
-    -- or, when the whole cut is one run, the excerpt is dropped rather
-    than shipped split."""
+    through at up to 50 MiB. When the window itself is the cut (the body
+    is longer than the window), a trailing token-like run is backed out
+    of the decoded text *before* it reaches the scrubber, the same shape
+    of fragment the final cut below guards against -- otherwise a
+    credential split by the window, not the final cut, could be too
+    short for the scrubber's own patterns to recognise, and a body whose
+    flattened, window-cut text is already under `ERROR_BODY_CHARS` would
+    reach `return text` without ever exercising that cut's own backout.
+    The flattened body is scrubbed of its known credential shapes before
+    the cut (issue #1047): a secret the shape scrubber knows is redacted
+    whole, so no cut can split it, and the rest stays raw for the
+    surfaces to scrub again. The bound then backs out of any token-like
+    run it would split -- unless the cut already ends on a boundary,
+    where nothing is split and the final word stands -- or, when the
+    whole cut is one run, the excerpt is dropped rather than shipped
+    split."""
     if not body:
         return ""
+    window_cut = len(body) > _EXCERPT_SCAN_BYTES
     text = " ".join(
         body[:_EXCERPT_SCAN_BYTES].decode("utf-8", errors="replace").split()
     )
+    if window_cut:
+        run = _TOKEN_TAIL.search(text)
+        if run is not None:
+            text = text[: run.start()].rstrip()
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
