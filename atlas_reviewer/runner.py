@@ -715,8 +715,9 @@ def _next_nonce() -> str:
 class _Attempt:
     """The runner name one create attempt owns. A run with `owned_names`
     starts every attempt -- the first included -- on its own nonce over
-    the caller's base name, so no sibling review can hold the name it is
-    about to create, and rotates to a fresh nonce after a create whose
+    the caller's base name, so a sibling review is unlikely to hold the
+    name it is about to create (the odds are `_next_nonce`'s; it is not a
+    proof of ownership), and rotates to a fresh nonce after a create whose
     verdict was lost was deleted and verified absent. Without it the name
     is exactly the caller's, deterministic and shared by construction."""
 
@@ -745,8 +746,8 @@ class _Run:
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_gate: threading.Semaphore | None = None
     # Whether this run owns its name: `unique_names` minted the current
-    # attempt's nonce, so no sibling review can hold the name and a create
-    # whose verdict was lost may delete it, verify it absent, and retry
+    # attempt's nonce, so a sibling review is unlikely to hold the name
+    # (`_next_nonce` gives the odds) and a create whose verdict was lost may delete it, verify it absent, and retry
     # under a fresh one. False keeps the caller's exact name and the
     # #934-only delete-verify.
     owned_names: bool = False
@@ -818,7 +819,8 @@ class _Exec:
 
 
 # The DNS label limit (RFC 1035) a runner's whole name -- base plus the
-# per-attempt nonce -- is held to. `_provision` refuses a longer one.
+# per-attempt nonce -- is held to on the create path: `_provision`
+# refuses a longer one. The fork phase does not check.
 MAX_RUNNER_NAME_CHARS = 63
 
 
@@ -2293,7 +2295,8 @@ def _create_attempts(run: _Run) -> None:
             # review of the commit holds is refused with a 4xx, which
             # completes instead of stalling -- and an owned run may also
             # recover a stall whose status refused or said nothing, the
-            # nonce making the name its own. A stall whose status line is
+            # nonce making the name its own short of a collision
+            # (`_next_nonce`). A stall whose status line is
             # a 4xx refusal delivered its verdict; retrying would only
             # replay it -- which is `_is_verdict_loss`'s own answer for a
             # stalled status.
@@ -2358,8 +2361,9 @@ def _delete_unsettled_create(run: _Run) -> bool:
     whose name this run owns: either the success answer the server sent
     (the status line is this run's own, so the Sprite was made -- the
     2026-12-01 probe leaked exactly that, `cqa-rev-*` sitting until a
-    `sweep --force-live`) or the per-attempt nonce that puts the name
-    beyond any sibling review's reach. The delete is sent whatever the
+    `sweep --force-live`) or the per-attempt nonce, which makes a
+    sibling review holding the name unlikely but not impossible: the
+    delete checks no ownership (`_next_nonce`). The delete is sent whatever the
     name's current state -- a 404 is the answer where nothing was made
     -- and the existence check after it is the verdict: True, and the
     create's outcome `cleaned`, only when the name is verified absent, so
