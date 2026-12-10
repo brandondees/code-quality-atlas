@@ -17,7 +17,7 @@ _EVENT = PrEvent("comfyanonymous/ComfyUI", 7952, _HEAD)
 _NONCE = "nonce"
 
 
-def _row(**over: object):
+def _row(version: str = "v1", **over: object):
     body: dict[str, object] = {
         "project_main_language": "Python",
         "pr_url": "https://github.com/comfyanonymous/ComfyUI/pull/7952",
@@ -37,7 +37,7 @@ def _row(**over: object):
         "label": 1,
     }
     body.update(over)
-    return parse_row(body, "v1.json", 0)
+    return parse_row(body, f"{version}.json", 0)
 
 
 class ScriptedMerge:
@@ -216,6 +216,39 @@ def test_skipped_rows_are_named_with_their_reasons():
     assert len(reasons) == 2
     assert any("outside the scored slice" in reason for reason in reasons)
     assert any("no line span" in reason for reason in reasons)
+
+
+def test_a_v2_twin_of_a_v1_golden_is_skipped_not_scored_as_dropped():
+    """Pooled, the merge call folds the v2 twin into the v1 row and the
+    twin scores `dropped_correct` for a golden the step never lost. A
+    mutant that scores every row (no cross-version skip) reports two
+    scored rows and one dropped_correct."""
+    v1 = _row(note="    return flag", from_line=5, to_line=5)
+    v2 = _row("v2", note="    return flag", from_line=5, to_line=5)
+    assert v1.row_id != v2.row_id
+    model = ScriptedMerge(drops=(v2.row_id,))
+    report = bench_verify.verify_rows(
+        [v1, v2], _EVENT, _sources(), model, _NONCE, diff=""
+    )
+    assert report["rows_scored"] == 1
+    assert report["outcomes"]["dropped_correct"] == 0
+    assert [row["row_id"] for row in report["rows_skipped"]] == [v2.row_id]
+    assert v1.row_id in report["rows_skipped"][0]["reason"]
+    prompt = bench_verify.planned_verify_prompt(
+        [v1, v2], _EVENT, _sources(), "", _NONCE
+    )
+    assert prompt is not None and v2.row_id not in prompt
+
+
+def test_a_v2_golden_that_differs_from_its_v1_row_is_still_scored():
+    """Only an identical twin is skipped: a v2 row with another label is
+    its own golden."""
+    v1 = _row(note="    return flag", from_line=5, to_line=5)
+    v2 = _row("v2", note="    return flag", from_line=5, to_line=5, label=0)
+    report = bench_verify.verify_rows(
+        [v1, v2], _EVENT, _sources(), ScriptedMerge(), _NONCE, diff=""
+    )
+    assert report["rows_scored"] == 2
 
 
 def test_the_merge_turn_carries_the_findings_and_not_the_labels():
