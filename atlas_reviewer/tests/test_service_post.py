@@ -3279,6 +3279,35 @@ def test_coverage_reaches_findings_that_cannot_go_inline(tmp_path):
     assert reported == []
 
 
+@pytest.mark.parametrize(("kept_at", "stale"), [("calc.py:5", False), ("", True)])
+def test_a_kept_citation_covers_its_thread(tmp_path, kept_at, stale):
+    """A merged finding's kept citations (D1210) still speak for their
+    lines: the bot's earlier thread on calc.py:5, where a merged-away
+    member was cited, stays off the stale report while the merged
+    finding at calc.py:9 stands. Without the kept citation the same
+    thread is reported. Mutant: `_coverage` reading only the finding's
+    own location, which calls the thread stale although its defect is
+    still listed."""
+    line = inline_finding(
+        "L1-F1",
+        "calc.py:9",
+        "a finding the hunks cannot anchor",
+        evidence="no such line here",
+    )
+    if kept_at:
+        line += f'. Also cited at: `"{kept_at}"`. Also reported: `"L2-F1: the same"`'
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster, _ = _poster(tmp_path, github)
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT,
+        _inline_report(line),
+        None,
+        lambda lines: reported.append(tuple(lines)),
+    )
+    assert bool(reported) is stale
+
+
 def test_a_raising_sink_costs_the_report_not_the_post(tmp_path):
     """The report is best-effort at both destinations: a sink that
     raises after GitHub accepted the review costs the log line, and the

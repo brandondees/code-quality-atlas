@@ -1210,7 +1210,11 @@ class ParsedFinding:
 
     `evidence` is empty on a carried finding's line: the carry-forward
     writes no evidence clause, and the location it carries is the one
-    its own quote check verified against the new head."""
+    its own quote check verified against the new head.
+
+    `also_cited_at` is the kept citations' span (D1210): the locations
+    of merged-away members the finding's own location does not carry,
+    comma-separated; empty when the line keeps none."""
 
     id: str
     severity: Severity | None
@@ -1218,6 +1222,7 @@ class ParsedFinding:
     finding: str
     fix: str = ""
     evidence: str = ""
+    also_cited_at: str = ""
 
 
 _DRAFT_FINDING = re.compile(
@@ -1231,6 +1236,8 @@ _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
     ("fix", ". Fix: "),
     ("evidence", ". Evidence: "),
     ("siblings", ". Siblings: "),
+    ("also_at", ". Also cited at: "),
+    ("also_said", ". Also reported: "),
     ("merge", " Merge: "),
 )
 
@@ -1240,7 +1247,8 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     not a finding line this coordinator renders.
 
     The line's spans are read in order -- finding, fix, evidence,
-    siblings, merge -- each named by the controller text between the
+    siblings, also cited at, also reported, merge -- each named by the
+    controller text between the
     spans, so a `. Fix: ` written inside a finding's own text cannot be
     mistaken for the fix's label: only the text *between* spans is read
     for labels, and a span never carries a raw backtick. The span
@@ -1268,7 +1276,9 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     for label, separator in _SPAN_LABELS:
         if separator is not None:
             if not rest.startswith(separator, position):
-                break
+                # An optional span the line does not carry: the next
+                # label is read at the same position.
+                continue
             position += len(separator)
         if position >= len(rest) or rest[position] != "`":
             break
@@ -1296,6 +1306,7 @@ def parsed_finding(line: str) -> ParsedFinding | None:
         spans["finding"],
         spans.get("fix", ""),
         spans.get("evidence", ""),
+        spans.get("also_at", ""),
     )
 
 

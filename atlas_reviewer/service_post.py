@@ -349,20 +349,26 @@ def _coverage(report: ReviewReport) -> tuple[Coverage, ...]:
     for the thread's subject, which is exactly when the report must not
     call the thread stale -- and a whole-file finding covers its file. A
     line the parse cannot type covers nothing: the report stays quiet on
-    what it can name, never on a guess."""
+    what it can name, never on a guess. A merged finding's kept
+    citations (D1210) cover their lines too: the defect a thread on one
+    of them raised still stands, represented by the merged finding."""
     covered: list[Coverage] = []
     for line in report.findings:
         parsed = parsed_finding(line)
         if parsed is None:
             continue
-        try:
-            location: Location = parse_location(parsed.location_text)
-        except ContractError:
-            continue
-        if isinstance(location, LineRange):
-            covered.append(Coverage(location.path, location.start, location.end))
-        elif isinstance(location, WholeFile):
-            covered.append(Coverage(location.path, None, None))
+        texts = [parsed.location_text]
+        if parsed.also_cited_at:
+            texts += parsed.also_cited_at.split(", ")
+        for text in texts:
+            try:
+                location: Location = parse_location(text)
+            except ContractError:
+                continue
+            if isinstance(location, LineRange):
+                covered.append(Coverage(location.path, location.start, location.end))
+            elif isinstance(location, WholeFile):
+                covered.append(Coverage(location.path, None, None))
     return tuple(covered)
 
 

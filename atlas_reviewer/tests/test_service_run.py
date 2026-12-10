@@ -2367,6 +2367,24 @@ def test_a_finding_line_round_trips_through_the_real_renderer():
     )
 
 
+def test_kept_citations_parse_when_optional_spans_are_absent():
+    """The kept citations' span (D1210) is read whether or not the line
+    carries evidence or siblings: a missing optional span is skipped,
+    not the end of the parse. Mutant: the loop stopping at the first
+    absent label, which never reaches `Also cited at:`."""
+    from atlas_reviewer.service_run import parsed_finding
+
+    parsed = parsed_finding(
+        '- **L1-F1** [minor, defect, route: eng, introduced] `"a.py:9"` '
+        '(tracing): `"x"`. Fix: `"y"`. Also cited at: `"a.py:1-2, a.py:40"`'
+        '. Also reported: `"L2-F1: z; L3-F1: w"` Merge: `"merged: L2-F1, L3-F1"`'
+    )
+    assert parsed is not None
+    assert parsed.fix == "y"
+    assert parsed.evidence == ""
+    assert parsed.also_cited_at == "a.py:1-2, a.py:40"
+
+
 def test_a_carried_finding_line_parses_without_fix_or_evidence():
     from atlas_reviewer.coordinator import _finding_line
     from atlas_reviewer.findings import MintedFinding

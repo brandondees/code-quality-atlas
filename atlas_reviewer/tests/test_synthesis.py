@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from atlas_reviewer.findings import MintedFinding
+from atlas_reviewer.findings import CoCitation, MintedFinding
 from atlas_reviewer.lens_contract import (
     Attribution,
     ContractError,
@@ -419,15 +419,14 @@ def test_a_cluster_over_same_shape_members_of_different_severity_still_merges():
     assert result.applied
 
 
-def test_a_cluster_whose_representative_shrinks_a_citation_is_ignored():
-    """r4's shape (issue #1011, the clustering contract): two distinct
-    defects on toolchain.py:402-408 -- no env= on subprocess.run, and no
-    process-group kill on timeout, the latter also cited at line 407 --
-    must not fold into a representative citing only line 406. A cluster
-    whose representative would not still cite every member's span is
-    ignored whole: the findings stand separate, nothing is applied, and
-    the note names it. Mutant: the span check dropped, which folds the
-    pair into one finding citing one line of them and loses the rest."""
+def test_a_cluster_whose_representative_does_not_carry_a_same_file_member_keeps_it():
+    """r4's shape (issue #1011) under D1210: a representative citing
+    only toolchain.py:406 over two members cited at 402-408. D1018
+    ignored the cluster whole; the merge now applies and keeps each
+    member's citation and its own statement on the representative, so
+    nothing either lens cited or said is lost while the defect is listed
+    once. Mutant: the members merged away without their kept
+    citations, which drops lines 402-408 and both statements."""
     env = minted(
         "L2-F1",
         "sweeping-for-security",
@@ -462,17 +461,155 @@ def test_a_cluster_whose_representative_shrinks_a_citation_is_ignored():
         ),
         [short, env, kill],
     )
-    assert [f.id for f in kept] == ["L1-F1", "L2-F1", "L3-F1"]
-    assert result.applied
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert kept[0].finding.location == LineRange("toolchain.py", 406, 406)
+    assert kept[0].lenses == ("naming", "sweeping-for-security", "tracing")
+    assert kept[0].also_cited == (
+        CoCitation("L2-F1", env.finding.location, env.finding.finding),
+        CoCitation("L3-F1", kill.finding.location, kill.finding.finding),
+    )
+    assert result.merged == (("L1-F1", ("L2-F1", "L3-F1")),)
+    assert result.clusters == 1
+    assert result.ignored == ()
+
+
+def test_one_defect_anchored_at_distant_lines_of_one_file_merges():
+    """#822's evidence from #794: the same dropped-OSError defect
+    reported by hunting-silent-failures at app.py:402 and by
+    observability at app.py:353. Neither citation contains the other,
+    so D1018 could never merge the pair; under D1210 it is one finding
+    that keeps both lines. Mutant: the same-file check removed (every
+    uncarried cluster ignored), which lists the defect twice."""
+    silent = minted(
+        "L7-F1",
+        "hunting-silent-failures",
+        finding=a_finding(
+            severity=Severity.MAJOR,
+            location=LineRange("app.py", 402, 402),
+            finding="the audit write's OSError is swallowed without its cause",
+        ),
+    )
+    observe = minted(
+        "L9-F1",
+        "reviewing-observability-and-operability",
+        finding=a_finding(
+            location=LineRange("app.py", 353, 353),
+            finding="operators cannot tell why the write returned 500",
+        ),
+    )
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L9-F1", "L7-F1"], "reason": "same root cause"}])
+        ),
+        [silent, observe],
+    )
+    assert [f.id for f in kept] == ["L7-F1"]
+    assert kept[0].also_cited == (
+        CoCitation(
+            "L9-F1",
+            LineRange("app.py", 353, 353),
+            "operators cannot tell why the write returned 500",
+        ),
+    )
+    assert result.merged == (("L7-F1", ("L9-F1",)),)
+
+
+def test_a_cluster_with_a_member_in_another_file_is_ignored():
+    """The bound D1210 keeps: a member in a file the representative does
+    not cite is never folded under it. The cluster is ignored whole, the
+    findings stand separate, and the note names it. Mutant: the path
+    comparison dropped from the same-file check, which folds a.py's
+    defect under b.py's citation."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        [
+            minted(
+                "L1-F1",
+                "tracing",
+                severity=Severity.BLOCKER,
+                location=LineRange("b.py", 5, 5),
+            ),
+            minted("L2-F1", "naming", location=LineRange("a.py", 5, 5)),
+        ],
+    )
+    assert [f.id for f in kept] == ["L1-F1", "L2-F1"]
     assert result.merged == () and result.clusters == 0
     assert result.ignored == (
         (
-            "a cluster of L1-F1, L2-F1, L3-F1 is ignored -- its representative "
-            "cites toolchain.py:406, which does not carry every member's "
-            "citation (toolchain.py:402-408), and a merge must not shrink a "
-            "citation"
+            "a cluster of L1-F1, L2-F1 is ignored -- its representative cites "
+            "b.py:5, which does not carry every member's citation and is not "
+            "in the same file as a.py:5, and a merge must not drop a citation"
         ),
     )
+
+
+def test_the_first_listed_member_is_checked_when_another_represents_the_cluster():
+    """The citation check reads every member but the representative, not
+    every id after the first: a reply listing a weaker finding first
+    over a stronger one in another file must not fold the first one's
+    citation away. Mutant: the check over `ids[1:]` again, which skips
+    L1-F1 and merges b.py's finding under a.py's."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        [
+            minted("L1-F1", "tracing", location=LineRange("b.py", 5, 5)),
+            minted(
+                "L2-F1",
+                "naming",
+                severity=Severity.BLOCKER,
+                location=LineRange("a.py", 1, 10),
+            ),
+        ],
+    )
+    assert [f.id for f in kept] == ["L1-F1", "L2-F1"]
+    assert result.merged == ()
+    assert "is not in the same file as b.py:5" in result.ignored[0]
+
+
+def test_kept_citations_travel_through_a_second_cluster():
+    """A finding that already keeps a member's citation, merged again
+    under a stronger representative, hands its kept citations on: every
+    line any lens cited for the defect stays on the one finding that
+    represents it. Mutant: only the direct members' citations kept,
+    which drops L1-F1's line from the final finding."""
+    kept, _result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L2-F1", "L1-F1"], "reason": "one defect"}])
+        ),
+        [
+            minted("L1-F1", "tracing", location=LineRange("a.py", 1, 1)),
+            minted(
+                "L2-F1",
+                "naming",
+                severity=Severity.MAJOR,
+                location=LineRange("a.py", 40, 40),
+            ),
+            minted(
+                "L3-F1",
+                "security",
+                severity=Severity.BLOCKER,
+                location=LineRange("a.py", 80, 80),
+            ),
+        ],
+    )
+    # One reply names each id once, so the chain forms across two
+    # reconciles: the representative of the first is a member of the
+    # second, as when a delta review merges a prior round's finding.
+    assert [f.id for f in kept] == ["L2-F1", "L3-F1"]
+    assert [c.id for c in kept[0].also_cited] == ["L1-F1"]
+    again, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L3-F1", "L2-F1"], "reason": "one defect"}])
+        ),
+        kept,
+    )
+    assert [f.id for f in again] == ["L3-F1"]
+    assert [c.id for c in again[0].also_cited] == ["L1-F1", "L2-F1"]
+    assert result.merged == (("L3-F1", ("L2-F1",)),)
 
 
 def test_a_cluster_whose_representative_carries_every_member_applies():
@@ -503,29 +640,31 @@ def test_a_cluster_whose_representative_carries_every_member_applies():
 
 
 @pytest.mark.parametrize(
-    ("representative", "member", "applies"),
+    ("representative", "member", "applies", "kept_beside"),
     [
-        (LineRange("a.py", 402, 408), LineRange("a.py", 406, 406), True),
-        (LineRange("a.py", 406, 406), LineRange("a.py", 402, 408), False),
-        (LineRange("a.py", 402, 408), LineRange("a.py", 402, 408), True),
-        (LineRange("a.py", 400, 410), LineRange("b.py", 402, 408), False),
-        (WholeFile("a.py"), LineRange("a.py", 406, 406), True),
-        (WholeFile("a.py"), LineRange("b.py", 406, 406), False),
-        (LineRange("a.py", 402, 408), WholeFile("a.py"), False),
-        (WholeFile("a.py"), WholeFile("a.py"), True),
-        (DesignRef("component:runner"), DesignRef("component:runner"), True),
-        (DesignRef("component:runner"), DesignRef("component:cli"), False),
-        (PullBody(), PullBody(), True),
-        (PullBody(), LineRange("a.py", 406, 406), False),
+        (LineRange("a.py", 402, 408), LineRange("a.py", 406, 406), True, False),
+        (LineRange("a.py", 406, 406), LineRange("a.py", 402, 408), True, True),
+        (LineRange("a.py", 402, 408), LineRange("a.py", 402, 408), True, False),
+        (LineRange("a.py", 400, 410), LineRange("b.py", 402, 408), False, False),
+        (WholeFile("a.py"), LineRange("a.py", 406, 406), True, False),
+        (WholeFile("a.py"), LineRange("b.py", 406, 406), False, False),
+        (LineRange("a.py", 402, 408), WholeFile("a.py"), True, True),
+        (WholeFile("a.py"), WholeFile("a.py"), True, False),
+        (DesignRef("component:runner"), DesignRef("component:runner"), True, False),
+        (DesignRef("component:runner"), DesignRef("component:cli"), False, False),
+        (PullBody(), PullBody(), True, False),
+        (PullBody(), LineRange("a.py", 406, 406), False, False),
+        (LineRange("a.py", 406, 406), PullBody(), False, False),
     ],
 )
-def test_a_cluster_applies_only_when_the_representative_carries_the_member(
-    representative, member, applies
+def test_a_cluster_keeps_every_citation_over_the_location_kinds(
+    representative, member, applies, kept_beside
 ):
-    """The citation-preservation rule over the location kinds: a merge
-    keeps a member's citation only when the representative's location
-    still carries it -- the same path contained, a whole file over
-    anything in it, and otherwise the identical location."""
+    """The citation-preservation rule over the location kinds (D1210):
+    a member the representative's location carries -- the same path
+    contained, a whole file over anything in it, otherwise the identical
+    location -- merges away; one it does not carry in the same file
+    merges and is kept beside it; anything else ignores the cluster."""
     kept, result = reconcile(
         parse_merge_reply(
             reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one defect"}])
@@ -543,6 +682,9 @@ def test_a_cluster_applies_only_when_the_representative_carries_the_member(
     if applies:
         assert [f.id for f in kept] == ["L1-F1"]
         assert result.ignored == ()
+        assert [c.location for c in kept[0].also_cited] == (
+            [member] if kept_beside else []
+        )
     else:
         assert [f.id for f in kept] == ["L1-F1", "L2-F1"]
         assert result.merged == () and result.ignored
@@ -550,7 +692,8 @@ def test_a_cluster_applies_only_when_the_representative_carries_the_member(
 
 def test_an_id_first_named_by_an_ignored_cluster_is_free_to_be_named_again():
     """Naming records at application: a cluster the controller ignores --
-    here because its representative would shrink a member's citation --
+    here because its representative cites another file than its
+    members --
     applies nothing and so names nothing, and a disposition on an id it
     mentioned still applies (round-1 review of #1018). Mutant: the id
     recorded at mention time, which ignores the disposition although
@@ -560,7 +703,7 @@ def test_an_id_first_named_by_an_ignored_cluster_is_free_to_be_named_again():
         "naming",
         severity=Severity.BLOCKER,
         finding=a_finding(
-            location=LineRange("toolchain.py", 406, 406),
+            location=LineRange("runner.py", 406, 406),
             finding="the call reads as one defect at line 406",
         ),
     )
@@ -601,7 +744,7 @@ def test_an_id_first_named_by_an_ignored_cluster_is_free_to_be_named_again():
         ("L2-F1", "merge proposal: drop -- the quote is wrong"),
     )
     assert len(result.ignored) == 1
-    assert "shrink a citation" in result.ignored[0]
+    assert "drop a citation" in result.ignored[0]
     assert "second time" not in result.ignored[0]
 
 
