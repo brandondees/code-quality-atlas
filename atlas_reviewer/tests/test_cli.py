@@ -6250,3 +6250,52 @@ def test_a_price_ratio_too_large_to_round_leaves_the_dollars_unscaled():
     )
     assert factor == Decimal(1)
     assert "could not be compared" in note
+
+
+_COLLECTOR_HEADER = "Bearer collector-token-0123456789"
+
+
+def test_dry_run_wiring_scrubs_the_collector_header_value():
+    """`_dry_run_wiring` hands the invocation's credentials redactor to the
+    deps, so a collector header value reaches no draft or lens text. A
+    mutant that builds a bare `Redactor()` there leaves the value in."""
+    env = {"ATLAS_OTEL_HEADERS": f"authorization={_COLLECTOR_HEADER}"}
+    wiring = cli._dry_run_wiring(
+        SimpleNamespace(fixtures=str(FIXTURE)),
+        Path(EVENT),
+        cli.OfflineProvider(),
+        cli.Telemetry(FakeClock()),
+        cli._Credentials(env),
+    )
+    text = f"sent {_COLLECTOR_HEADER} and collector-token-0123456789"
+    assert "collector-token-0123456789" not in wiring.deps.redactor(text).text
+
+
+def test_agentic_dry_run_redactor_carries_the_collector_header_value(
+    tmp_path, monkeypatch
+):
+    """The agentic dry run builds the redactor its per-lens scrubbers
+    inherit from the invocation's credentials, so the header value is a
+    known secret there. A mutant restoring `Redactor()` on that branch
+    fails this."""
+    seen = []
+    real = cli.SkillBundleHarness
+
+    def spy(provider, bundle, redactor):
+        seen.append(redactor)
+        return real(provider, bundle, redactor)
+
+    monkeypatch.setattr(cli, "SkillBundleHarness", spy)
+    cli.main(
+        [
+            "--state-dir", str(tmp_path), "agentic-review", "--dry-run",
+            "--event", EVENT, "--depth", "triage", "--pool-size", "1",
+            "--out", str(tmp_path / "draft.md"),
+        ],
+        env={"ATLAS_OTEL_HEADERS": f"authorization={_COLLECTOR_HEADER}"},
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )  # fmt: skip
+    assert seen
+    scrubbed = seen[0]("x collector-token-0123456789").text
+    assert "collector-token-0123456789" not in scrubbed
