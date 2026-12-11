@@ -4028,6 +4028,21 @@ def _drain_on_stop(
 
 _CLASSIFY_TIMEOUT_S = 5.0
 _READ_BUDGET_S = 8.0
+"""The handler's overall read budget, inside the webhook handler thread
+(round-2 review of #747, R2-F8; round-1 review of #756, Minor 2): the
+parent's GitHub reads on one delivery -- the repo admission read and,
+when a review is running, the head-change classification's token mint
+plus three reads at their own 5-second timeouts -- share it, so however
+many reads run they cannot together hold the handler past GitHub's ~10
+second response window. Past the budget a read has no result -- the
+owner's keep default for the classification, the operator envelope for
+the admission read -- with the gap and the `timed_out` flag on the
+decision's event, and the handler answers. The read still finishes in
+its background thread and is then simply not used. With the intake
+inbox on (D1222), deliveries are admitted on the intake thread instead,
+where ``_read_budget()`` returns ``INTAKE_READ_BUDGET_S``; this budget
+then bounds only the admission the handler still does itself (the inbox
+switched off)."""
 # The read budget when the intake thread admits an inbox entry
 # (service_inbox): no GitHub delivery is held open then, so the 10-second
 # window that sized ``_READ_BUDGET_S`` does not apply. Still bounded, so
@@ -4043,19 +4058,6 @@ def _read_budget() -> float:
     thread's when it set one, else the handler's ``_READ_BUDGET_S``."""
     override = _read_budget_override.get()
     return _READ_BUDGET_S if override is None else override
-
-
-"""The handler's overall read budget, inside the webhook handler thread
-(round-2 review of #747, R2-F8; round-1 review of #756, Minor 2): the
-parent's GitHub reads on one delivery -- the repo admission read and,
-when a review is running, the head-change classification's token mint
-plus three reads at their own 5-second timeouts -- share it, so however
-many reads run they cannot together hold the handler past GitHub's ~10
-second response window. Past the budget a read has no result -- the
-owner's keep default for the classification, the operator envelope for
-the admission read -- with the gap and the `timed_out` flag on the
-decision's event, and the handler answers. The read still finishes in
-its background thread and is then simply not used."""
 
 
 def _call_bounded(

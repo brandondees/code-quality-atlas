@@ -156,6 +156,82 @@ def test_an_admit_that_raises_keeps_the_entry(tmp_path):
     assert any("intake error RuntimeError: boom" in line for line in lines)
 
 
+def test_a_failed_reschedule_write_still_counts_the_attempt(tmp_path, monkeypatch):
+    # Round 1 on #1222: a volume that refuses the reschedule write must
+    # not turn one entry into an unbounded re-admission loop. Mutant:
+    # the attempt not remembered in memory -- the entry is admitted on
+    # every pass forever.
+    inbox = Inbox(tmp_path / "inbox")
+    inbox.put({}, b"x")
+
+    def refuse(entry, retry_at):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(inbox, "again", refuse)
+    clock = _Clock()
+    seen: list[int] = []
+
+    def admit(entry: Entry) -> Outcome:
+        seen.append(entry.attempts)
+        return Outcome(True, "head read failed")
+
+    loop = IntakeLoop(inbox, admit, lambda line: None, clock=clock, delays=(10.0, 20.0))
+    for _pass in range(6):
+        loop.run_once()
+        clock.now += 30
+    assert seen == [0, 1, 2]
+    assert len(inbox) == 0
+
+
+def test_an_entry_that_cannot_be_deleted_is_not_admitted_again(tmp_path, monkeypatch):
+    inbox = Inbox(tmp_path / "inbox")
+    inbox.put({}, b"x")
+    monkeypatch.setattr(inbox, "done", lambda entry: False)
+    admitted: list[str] = []
+    lines: list[str] = []
+    loop = IntakeLoop(
+        inbox, lambda e: admitted.append(e.name) or Outcome(False, "ok"), lines.append
+    )
+    loop.run_once()
+    loop.run_once()
+    assert len(admitted) == 1
+    assert any("could not delete" in line for line in lines)
+
+
+def test_done_reports_a_delete_it_could_not_make(tmp_path, monkeypatch):
+    inbox = Inbox(tmp_path / "inbox")
+    inbox.put({}, b"x")
+    (entry,) = inbox.entries()
+
+    def refuse(self, *a, **k):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(type(tmp_path), "unlink", refuse)
+    assert inbox.done(entry) is False
+
+
+def test_start_sweeps_temps_and_old_set_aside_entries(tmp_path):
+    from atlas_reviewer.service_inbox import MAX_SET_ASIDE
+
+    inbox = Inbox(tmp_path / "inbox")
+    inbox.put({}, b"live")
+    folder = tmp_path / "inbox"
+    (folder / f"{5:020d}-a.json.tmp").write_text("half")
+    for n in range(MAX_SET_ASIDE + 3):
+        (folder / f"{n:020d}-b.json.bad").write_text("bad")
+    lines: list[str] = []
+    loop = IntakeLoop(inbox, lambda e: Outcome(True, "wait"), lines.append, idle_s=5.0)
+    loop.start()
+    loop.stop()
+    names = sorted(p.name for p in folder.iterdir())
+    assert not any(name.endswith(".tmp") for name in names)
+    bad = [name for name in names if name.endswith(".bad")]
+    assert len(bad) == MAX_SET_ASIDE
+    assert bad[0] == f"{3:020d}-b.json.bad"
+    assert any("swept 4 leftover" in line for line in lines)
+    assert len(inbox) == 1
+
+
 def test_the_thread_admits_what_arrives(tmp_path):
     inbox = Inbox(tmp_path / "inbox")
     done = threading.Event()

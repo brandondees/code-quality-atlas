@@ -41,6 +41,9 @@ from pathlib import Path
 from atlas_reviewer.ledger import make_private_dirs
 
 MAX_ENTRIES = 1000
+# Unreadable entries set aside as ``.bad`` are kept for diagnosis, newest
+# first, up to this many; older ones are deleted by ``sweep``.
+MAX_SET_ASIDE = 20
 # Retry delays for an entry whose outcome is retryable, in seconds. After
 # the last one the entry is dropped with its last outcome logged. The
 # total, about 34 minutes, outlasts a burst of reviews holding the CPU.
@@ -159,12 +162,39 @@ class Inbox:
             out.append(Entry(name, headers, body, attempts, float(retry_at)))
         return out
 
-    def done(self, entry: Entry) -> None:
+    def done(self, entry: Entry) -> bool:
+        """Delete a finished entry. False when the file could not be
+        deleted (it is then still on the volume)."""
         with self._lock:
             try:
                 (self._dir / entry.name).unlink()
             except FileNotFoundError:
-                pass
+                return True
+            except OSError:
+                return False
+        return True
+
+    def sweep(self) -> int:
+        """Delete what a crash or a bad entry left behind: every
+        ``.tmp`` (never a live entry once the process that wrote it is
+        gone, so call this before the intake thread starts) and all but
+        the newest ``MAX_SET_ASIDE`` ``.bad`` files. Returns how many
+        files were deleted."""
+        removed = 0
+        with self._lock:
+            try:
+                names = os.listdir(self._dir)
+            except FileNotFoundError:
+                return 0
+            temps = [n for n in names if n.endswith(".tmp")]
+            bad = sorted(n for n in names if n.endswith(".bad"))
+            for name in temps + bad[: max(len(bad) - MAX_SET_ASIDE, 0)]:
+                try:
+                    (self._dir / name).unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     def again(self, entry: Entry, retry_at: float) -> Entry:
         """Record one more attempt and when the next is due."""
@@ -231,8 +261,17 @@ class IntakeLoop:
         self._idle_s = idle_s
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # What this process knows that the volume could not record: an
+        # attempt whose reschedule write failed, and an entry whose delete
+        # failed. Without these a volume that refuses writes would make
+        # one entry re-admit on every pass, with no bound.
+        self._unrecorded: dict[str, tuple[int, float]] = {}
+        self._finished: set[str] = set()
 
     def start(self) -> None:
+        removed = self._inbox.sweep()
+        if removed:
+            self._log(f"atlas-reviewer: intake swept {removed} leftover file(s)")
         self._thread = threading.Thread(
             target=self._run, name="atlas-intake", daemon=True
         )
@@ -248,9 +287,12 @@ class IntakeLoop:
         """Admit every due entry once. Returns the seconds until the
         next retry is due, or None when nothing waits."""
         next_due: float | None = None
-        for entry in self._inbox.entries():
+        for stored in self._inbox.entries():
             if self._stop.is_set():
                 break
+            if stored.name in self._finished:
+                continue
+            entry = self._remembered(stored)
             now = self._clock()
             if entry.retry_at > now:
                 wait = entry.retry_at - now
@@ -266,11 +308,13 @@ class IntakeLoop:
             self._log(outcome.line)
             if outcome.retry and entry.attempts < len(self._delays):
                 delay = self._delays[entry.attempts]
+                due = self._clock() + delay
                 try:
-                    self._inbox.again(entry, self._clock() + delay)
+                    self._inbox.again(entry, due)
+                    self._unrecorded.pop(entry.name, None)
                 except OSError as exc:
+                    self._unrecorded[entry.name] = (entry.attempts + 1, due)
                     self._log(f"atlas-reviewer: intake could not reschedule: {exc}")
-                    continue
                 self._log(
                     "atlas-reviewer: intake will retry"
                     f" {entry.name} in {delay:.0f}s"
@@ -283,8 +327,22 @@ class IntakeLoop:
                     f"atlas-reviewer: intake gave up on {entry.name}"
                     f" after {entry.attempts + 1} attempts"
                 )
-            self._inbox.done(entry)
+            self._unrecorded.pop(entry.name, None)
+            if not self._inbox.done(entry):
+                self._finished.add(entry.name)
+                self._log(
+                    f"atlas-reviewer: intake could not delete {entry.name};"
+                    " it will not be admitted again by this process"
+                )
         return next_due
+
+    def _remembered(self, entry: Entry) -> Entry:
+        """The entry with any attempt this process made but could not
+        write down."""
+        known = self._unrecorded.get(entry.name)
+        if known is None or known[0] <= entry.attempts:
+            return entry
+        return Entry(entry.name, entry.headers, entry.body, known[0], known[1])
 
     def _run(self) -> None:
         while not self._stop.is_set():
