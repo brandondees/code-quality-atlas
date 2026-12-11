@@ -157,6 +157,8 @@ from atlas_reviewer.service_inbox import (
     Outcome,
 )
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
+from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
+from atlas_reviewer.service_redeliver import start_after as start_redelivery
 from atlas_reviewer.service_run import (
     APP_KEY_ENV,
     CLEANUP_WAIT_S,
@@ -3699,6 +3701,7 @@ def serve(
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
+    redeliverer: Redeliverer | None = None,
 ) -> int:
     install_interrupts()
     if not _state_is_writable(config.state_dir):
@@ -3878,6 +3881,9 @@ def serve(
             )
         worker.start()
         _start_intake(intake, server, log)
+        # After the listener is built, so the redeliveries GitHub sends
+        # land on it (slice 2 of the scale-out plan, D1223).
+        start_redelivery(redeliverer, log)
         _start_self_test(self_test, log)
         log(
             "atlas-reviewer: service listening"
@@ -4498,6 +4504,30 @@ def tier_routes_served(
     return not found.refused
 
 
+REDELIVER_ENV = "ATLAS_SERVICE_REDELIVER"
+
+
+def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer | None:
+    """The boot pass that asks GitHub to redeliver what a restart missed
+    (service_redeliver), signed with the App's own JWT. None without the
+    App credentials, or with ``ATLAS_SERVICE_REDELIVER=off``."""
+    from atlas_reviewer.github_auth import normalize_pem_key
+    from atlas_reviewer.http import UrllibTransport
+
+    if env.get(REDELIVER_ENV, "").strip().lower() == "off":
+        return None
+    app_id = env.get("ATLAS_GITHUB_APP_ID", "")
+    private_key = env.get(APP_KEY_ENV, "")
+    if not app_id.isdigit() or not private_key:
+        return None
+    key = normalize_pem_key(private_key)
+    return Redeliverer(
+        UrllibTransport(),
+        lambda: app_jwt(app_id, key, time.time()),
+        config.state_dir,
+    )
+
+
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     del argv
     env = os.environ if env is None else env
@@ -4543,6 +4573,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     comment_head_reader, comment_head_reason = _comment_head_reader(config, env)
     permission_reader, permission_reason = _permission_reader(config, env)
     post_config_fetcher, post_config_reason = _post_config_fetcher(config, env)
+    redeliverer = _redeliverer(config, env)
     try:
         return serve(
             config,
@@ -4566,6 +4597,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             run_secrets=run_secrets,
             status=status,
             request_cleaner=publisher.remove_requested_reviewer,
+            redeliverer=redeliverer,
         )
     except KeyboardInterrupt:
         return 0

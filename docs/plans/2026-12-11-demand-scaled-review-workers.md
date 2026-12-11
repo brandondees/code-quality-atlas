@@ -1,7 +1,7 @@
 # Plan: scale the reviewer out with demand
 
 **Status: proposed 2026-12-11. Slice 0 (§5) is built in the PR that adds
-this plan (D1221), slice 1 in #1222 (D1222). The runner shape (§4, Q1)
+this plan (D1221), slice 1 in #1222 (D1222), slice 2 in #1223 (D1223). The runner shape (§4, Q1)
 waits on Brandon's choice; slices 1 and 2 do not depend on it.**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
@@ -121,7 +121,7 @@ still shared, so the incidents in §1 move further out rather than away.
    with a read budget that is no longer tied to GitHub's 10-second window
    and with retries on a read that times out. A slow GitHub read no
    longer drops a request.
-2. **Redeliver what a restart missed.** On boot, the coordinator lists
+2. **Redeliver what a restart missed (built, D1223).** On boot, the coordinator lists
    the App's recent webhook deliveries (`GET /app/hook/deliveries`, App
    JWT) and asks GitHub to redeliver any that failed while it was down
    and never succeeded later (`POST /app/hook/deliveries/{id}/attempts`).
