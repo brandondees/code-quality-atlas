@@ -56,7 +56,7 @@ one small Machine, and only the **review runs** scale out. That keeps
 every single-writer invariant the queue already proves, and it moves the
 part that needs CPU and memory off the coordinator.
 
-## 4. The runner: three shapes (Q1, Brandon's choice)
+## 4. The runner: three shapes (Q1, decided: B)
 
 The worker's runner is already a seam: `service_run.make_runner` returns
 `run(event, cancel) -> ReviewRun`, and the worker threads do not care
@@ -160,10 +160,19 @@ after 15 minutes without a client and wakes on the next connection in
 about 8 seconds, at most 15 (Fly changelog, 2026-11-23). Basic is $38
 per month: always on, with connection pooling and point-in-time restore.
 
-The wake is why Developer is enough here. Since D1222 the webhook handler
-answers from the local inbox, so a sleeping store delays admission by
-seconds and never holds a GitHub delivery open. A worker that finds the
-store asleep waits for the wake once per burst of reviews.
+In practice the store does not pause while the service runs: the
+coordinator keeps one connection open (the queue's), and any open client
+connection keeps a Developer cluster awake. The price is flat, so that
+costs nothing extra. A wake happens only when the coordinator reconnects
+after a dropped connection or a restart, and since D1222 the webhook
+handler answers from the local inbox, so a wake delays admission by
+seconds and never holds a GitHub delivery open.
+
+Connections: the coordinator holds one per store it opens (the queue
+now, the round log, spend and ledgers in slice 2, so at most five), and
+each worker holds one while it runs. With a pool of 4 that is at most
+nine of the plan's 20, whatever `ATLAS_REVIEW_CONCURRENCY` is: the
+coordinator's worker threads share the queue's one connection.
 
 Postgres over Redis: the queue's rules are relational (a unique key per
 repository, PR and head; a pending head per PR; a supersede that must be
@@ -198,14 +207,22 @@ running `shared-cpu-2x` with 2 GB is about $0.019 per hour, so a
 
 A worker loop: claim one job, run the existing review child
 (`service_run`) against it, write the result back, repeat; after 60
-seconds with nothing to claim, exit, and the Machine stops. Fly restarts
-nothing on a clean exit.
+seconds with nothing to claim, exit, and the Machine stops. That holds
+only if the worker Machines are created with restart policy `no` (or
+`on-failure`): a Machine whose policy restarts it after any exit would
+never stay stopped, and would bill while idle. `fly.workers.toml` and
+the Machine creation in slice 4 set it explicitly.
 
 Secrets stay split as D48 split them. Workers hold the model key and
 the Sprites token. The GitHub App private key stays on the coordinator:
 a worker asks the coordinator for the job's read-only installation token
 (and a tenant model key, on a tenant-path run) over Fly's private
-network, authenticated by a per-job secret stored with the job.
+network, authenticated by a per-job secret stored with the job. That
+secret is valid only for its job while the job's lease is live: it stops
+working when the lease lapses or the job finishes, and the endpoint
+mints a token for that job's repository alone, never an
+installation-wide or pool-wide credential, since the worker has just
+run a review of untrusted pull request content.
 
 ### 7.4 Scaling with demand
 
