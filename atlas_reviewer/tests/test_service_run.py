@@ -2473,7 +2473,8 @@ def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
     seen: dict[str, str] = {}
 
     class _Done:
-        pid = 1
+        # No pid: run_process renices a real pid, and pid 1 here would
+        # renice the test host's init when the suite runs as root.
         returncode = 1
 
         def poll(self):
@@ -2557,6 +2558,20 @@ def test_lower_priority_leaves_a_process_without_a_pid_alone():
     assert service_run.lower_priority(_NoPid()) is False
     assert service_run.lower_priority(type("P", (), {"pid": True})()) is False
     assert service_run.lower_priority(type("P", (), {"pid": 0})()) is False
+
+
+def test_lower_priority_is_relative_to_the_parent_and_capped(monkeypatch):
+    # A parent already at nice 5 or 12: the child goes to 15 or 19, never
+    # to an absolute 10, which would be a refused priority raise for 12.
+    set_to: list[int] = []
+    monkeypatch.setattr(
+        service_run.os, "setpriority", lambda _w, _p, value: set_to.append(value)
+    )
+    proc = type("P", (), {"pid": 4242})()
+    for parent, expected in ((0, 10), (5, 15), (12, 19)):
+        monkeypatch.setattr(service_run.os, "getpriority", lambda *_a, n=parent: n)
+        assert service_run.lower_priority(proc) is True
+        assert set_to[-1] == expected
 
 
 def test_lower_priority_swallows_a_refusal(monkeypatch):

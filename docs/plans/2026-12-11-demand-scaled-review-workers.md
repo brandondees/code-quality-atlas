@@ -91,8 +91,10 @@ exits; the coordinator holds the job until it does.
   On boot it lists Machines tagged with a job key and reattaches or
   stops each one, so none is orphaned.
 - *New risk:* Machine create latency (seconds, against reviews of
-  minutes) and Machines API availability. A create that fails leaves
-  the job queued for retry, as a failed child does today.
+  minutes) and Machines API availability. Today a child that fails to
+  start settles its job as failed, and only a later delivery queues the
+  head again. A failed create should leave the job queued for a retry
+  instead, which the runner and the queue do not do yet.
 
 **B. A fixed worker pool with an external queue.** Move the queue into a
 managed store (Postgres or Redis) and run N worker Machines that Fly
@@ -109,7 +111,7 @@ still shared, so the incidents in §1 move further out rather than away.
 ## 5. Slices
 
 0. **Stopgap, no new infrastructure (built with this plan, D1221).**
-   The review child runs at nice 10, so the handler's threads win the
+   The review child runs at the parent's niceness plus 10, so the handler's threads win the
    vCPU over review children, which fixes incident 3 while reviews still
    run on the coordinator. `fly.service.toml` says 2048 MB, so the next
    deploy keeps the memory fix instead of reverting to 1024 MB.

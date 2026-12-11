@@ -27,8 +27,9 @@ one-off app.
 Fly's pricing page (https://fly.io/docs/about/pricing, read 2026-11-12)
 prices Machines in `iad` and `ewr` as its lowest regions, for 30 days of
 continuous runtime. `shared-cpu-1x` with 1 GB of RAM is $6.70 per 30 days.
-This Machine is `shared-cpu-1x` with 1024 MB, the same memory as the
-one-off review Machine, so that row is the compute cost while it stays up.
+When this was written the Machine was `shared-cpu-1x` with 1024 MB, the
+same memory as the one-off review Machine, so that row was the compute
+cost while it stayed up.
 **Update (2026-12-11):** the Machine runs with 2048 MB since a review
 child was OOM-killed at 830 MB (D1220). Fly's pricing page
 (https://fly.io/pricing.md, read 2026-12-11) lists `shared-cpu-1x` with
