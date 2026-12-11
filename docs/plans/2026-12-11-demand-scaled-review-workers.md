@@ -241,10 +241,12 @@ thread's post step does today.
 ### 7.5 Slices
 
 1. **Store and schema, behind a switch.** `psycopg` 3, a schema migration
-   runner, and a `PgBoard` with the `Board` interface, chosen by
-   `ATLAS_QUEUE_BACKEND=postgres` (default `file`). The `Board` test
-   suite runs against both backends, the Postgres one against a local
-   server in CI. Nothing is created in production.
+   runner, and the `Board` saving through a store, with a Postgres store
+   chosen by `ATLAS_QUEUE_BACKEND=postgres` (default `file`). The `Board`
+   tests run against both backends, the Postgres one against a real
+   server in CI. Nothing is created in production. Built as D1225: the
+   queue is one versioned row for now, and the per-job lease of §7.2
+   comes with slice 3.
 2. **Round log, spend and ledgers in the store**, same switch.
 3. **The worker loop and the token endpoint**, runnable locally against
    a local Postgres.
