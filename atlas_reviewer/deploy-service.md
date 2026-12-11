@@ -14,7 +14,7 @@ trusted machine, with a token scoped to the Fly org `personal`.
 
 | File | Role |
 | --- | --- |
-| [`fly.service.toml`](../fly.service.toml) | App `atlas-reviewer-service`, HTTP on 8080, `auto_stop_machines = "off"`, `auto_start_machines = false`, one `shared-cpu-1x` Machine with 1024 MB, and a 1 GB volume at `/data` for the queue and the post ledger |
+| [`fly.service.toml`](../fly.service.toml) | App `atlas-reviewer-service`, HTTP on 8080, `auto_stop_machines = "off"`, `auto_start_machines = false`, one `shared-cpu-1x` Machine with 2048 MB (since 2026-12-11, D1220), and a 1 GB volume at `/data` for the queue and the post ledger |
 | [`docker-entrypoint.sh`](docker-entrypoint.sh) | `serve` runs `python -m atlas_reviewer.service`. Any other argument stays the one-off CLI |
 | [`Dockerfile`](../Dockerfile) | The same image as the one-off controller. It does not publish a port by itself |
 
@@ -29,6 +29,12 @@ prices Machines in `iad` and `ewr` as its lowest regions, for 30 days of
 continuous runtime. `shared-cpu-1x` with 1 GB of RAM is $6.70 per 30 days.
 This Machine is `shared-cpu-1x` with 1024 MB, the same memory as the
 one-off review Machine, so that row is the compute cost while it stays up.
+**Update (2026-12-11):** the Machine runs with 2048 MB since a review
+child was OOM-killed at 830 MB (D1220). Fly's pricing page
+(https://fly.io/pricing.md, read 2026-12-11) lists `shared-cpu-1x` with
+256 MB at $2.19 per month and extra RAM at $6.00 per GB per month, so
+2048 MB is about $12.69 per month of compute. `fly.service.toml`'s `[[vm]]`
+says 2048 MB so a deploy keeps that size rather than reverting it.
 A stopped Machine is billed $0.15 per GB of its root filesystem per month.
 This image's root filesystem size is not measured here. The queue volume
 is 1 GB, which that page prices at $0.15 per GB per month, so $0.15 per
