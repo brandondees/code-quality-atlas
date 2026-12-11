@@ -75,6 +75,24 @@ A head whose review failed can be queued again. A newer head SHA
 cancels the review of the previous one, and that cancelled review is not
 posted — unless the head-change policy below decides to keep it.
 
+### The intake inbox: answered first, admitted after (D1222)
+
+By default the handler checks only the route, the body size and the
+signature, writes the delivery to its own file under `<state>/inbox`
+(mode 0600, fsynced), and answers `202 accepted`. One intake thread then
+admits each entry, in arrival order, with the admission described in
+this section and the ones below. Its GitHub reads get
+`INTAKE_READ_BUDGET_S` (30 seconds) instead of the handler's 8, since no
+delivery is held open. An entry whose pull request head could not be
+read, or that met a full queue or an unusable store, is retried after
+30 s, 2 min, 10 min and 20 min, then dropped with the drop logged. Any
+other outcome is final and deletes the entry. Entries a stop left behind
+are admitted at the next boot; the queue's own dedupe makes a replayed
+entry a duplicate. More than 1,000 waiting entries answers 503, and an
+inbox that cannot be written answers 500, so GitHub records a failed
+delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off` admits
+inside the handler, as before.
+
 ### The comment trigger: a review on request
 
 One `issue_comment` delivery is more than acknowledged. A `created`
@@ -3806,6 +3824,7 @@ D41 records the 2026-11-12 probe that did.
 | `service_admit.py` | webhook signature, event and allowlist admission (including the base-change `edited` retarget, which re-runs admission against the new base); the repo-narrowed admission config (config slice S4): the default-branch `REVIEW.md` narrowing lines parsed bounded and fail-open with named notes, and the pure narrowing of an admitted delivery — skip events and base-branch include/exclude — that can only remove a review, never widen the operator's envelope | no |
 | `head_change.py` | the keep-or-cancel decision for a push that lands mid-review (#702, D79): the range's classification, the progress read back from the run's events file, the pure decision, and the live classification reads | GitHub (classification reads) |
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
+| `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |

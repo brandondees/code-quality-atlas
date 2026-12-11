@@ -149,6 +149,13 @@ from atlas_reviewer.service_admit import (
     valid_app_slug,
     valid_login,
 )
+from atlas_reviewer.service_inbox import (
+    Entry,
+    Inbox,
+    InboxError,
+    IntakeLoop,
+    Outcome,
+)
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
 from atlas_reviewer.service_run import (
     APP_KEY_ENV,
@@ -358,6 +365,11 @@ class ServiceConfig:
     self_test_interval_s: float = 0.0
     self_test_first_delay_s: float = 0.0
 
+    # The intake inbox (service_inbox): on by default. Off
+    # (ATLAS_SERVICE_INBOX=off) admits inside the webhook handler, as
+    # before the inbox.
+    inbox: bool = True
+
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
             raise ServiceError("the webhook secret must be at least 16 characters")
@@ -505,6 +517,72 @@ def _in_flight(board: Board) -> bool:
     """True while a review is running or posting: a self-test does not
     start then, so it does not add a Sprite to a review's in flight."""
     return any(state in _IN_FLIGHT for _sha, state in board.states())
+
+
+def accept_delivery(
+    path: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    config: ServiceConfig,
+    inbox: Inbox,
+) -> HttpResult | None:
+    """The inbox's half of a webhook POST (service_inbox): check what
+    needs no GitHub read -- the route, the size and the signature --
+    then keep the delivery and answer 202. None for a request that is
+    not a webhook POST, which ``handle_delivery`` answers as before.
+
+    The answer is the same 202 for every verified delivery; whether it
+    queues a review is decided later, by the intake thread, and logged
+    there. A full inbox answers 503 and an inbox that cannot be written
+    500, so GitHub records the delivery as failed rather than accepted."""
+    if path.split("?", 1)[0] != "/webhook":
+        return None
+    if len(body) > config.max_body_bytes:
+        return HttpResult(413, b"body too large\n", "body too large")
+    if not signature_matches(body, _header(headers, SIGNATURE_HEADER), config.secret):
+        return HttpResult(401, b"bad signature\n", "bad signature")
+    context = _log_context(headers, body)
+    try:
+        kept = inbox.put(headers, body)
+    except InboxError as exc:
+        return HttpResult(
+            500, b"inbox unavailable\n", f"inbox unavailable: {exc}", context
+        )
+    if not kept:
+        return HttpResult(503, b"inbox full\n", "inbox full", context)
+    return HttpResult(202, b"accepted\n", "inbox:accepted", context)
+
+
+def retryable(result: HttpResult) -> bool:
+    """True when an admission outcome may change on a later attempt: a
+    full queue or a store it could not use (5xx), or a pull request
+    head that could not be read. Every other outcome is final."""
+    return result.status >= 500 or result.detail == f"ignored:{HEAD_READ_REASON}"
+
+
+def admit_entry(
+    entry: Entry,
+    config: ServiceConfig,
+    board: Board,
+    **deps: Any,
+) -> Outcome:
+    """Admit one inbox entry with ``handle_delivery``, under the intake
+    read budget. The stored signature is checked again, as on any
+    delivery."""
+    token = _read_budget_override.set(INTAKE_READ_BUDGET_S)
+    try:
+        result = handle_delivery(
+            "POST", "/webhook", entry.headers, entry.body, config, board, **deps
+        )
+    finally:
+        _read_budget_override.reset(token)
+    detail = f" {result.detail}" if result.detail else ""
+    context = f" {result.context}" if result.context else ""
+    return Outcome(
+        retryable(result),
+        f"atlas-reviewer: intake {result.status} attempt {entry.attempts + 1}"
+        f"{detail}{context}",
+    )
 
 
 def handle_delivery(
@@ -1184,7 +1262,7 @@ def _repo_admission(
         reader,
         repo,
         branch,
-        budget_s=_READ_BUDGET_S,
+        budget_s=_read_budget(),
         what="admission read",
     )
     if raw is None:
@@ -1232,8 +1310,8 @@ def _budget_left(read_started: float | None) -> float:
     far spent. A caller that has none left gets zero, and its read is
     given up on immediately."""
     if read_started is None:
-        return _READ_BUDGET_S
-    return max(_READ_BUDGET_S - (_monotonic() - read_started), 0.0)
+        return _read_budget()
+    return max(_read_budget() - (_monotonic() - read_started), 0.0)
 
 
 def _requester_gate(
@@ -1456,9 +1534,9 @@ def _admit_to_queue(
         )
     else:
         budget = (
-            _READ_BUDGET_S - (_monotonic() - read_started)
+            _read_budget() - (_monotonic() - read_started)
             if read_started is not None
-            else _READ_BUDGET_S
+            else _read_budget()
         )
         verdict = _head_change_decision(
             candidate, decision.event, config, classifier, telemetry, budget
@@ -1508,7 +1586,7 @@ def _head_change_decision(
     records the gap; the progress read can only contribute nothing.
     ``budget_s`` is what is left of the handler's shared read budget;
     None means the caller did not bound it and the full budget stands."""
-    budget = _READ_BUDGET_S if budget_s is None else budget_s
+    budget = _read_budget() if budget_s is None else budget_s
     posting = candidate.state is JobState.POSTING
     push: PushClass | None = None
     gap = ""
@@ -3119,6 +3197,24 @@ class _Handler(BaseHTTPRequestHandler):
         return self.path.split("?", 1)[0][:200]
 
     def _respond(self, body: bytes) -> None:
+        inbox = getattr(self.server, "inbox", None)
+        if inbox is not None and self.command == "POST":
+            accepted = accept_delivery(
+                self.path,
+                {key: value for key, value in self.headers.items()},
+                body,
+                self.server.config,
+                inbox,
+            )
+            if accepted is not None:
+                self._send(accepted.status, accepted.body)
+                detail = f" {accepted.detail}" if accepted.detail else ""
+                context = f" {accepted.context}" if accepted.context else ""
+                self.server.log(
+                    f"atlas-reviewer: http {accepted.status} POST {self._route()}"
+                    f"{detail}{context}"
+                )
+                return
         result = handle_delivery(
             self.command,
             self.path,
@@ -3203,6 +3299,7 @@ class ReviewServer(ThreadingHTTPServer):
     spend: DailySpend | None = None
     installations: InstallationStore | None = None
     self_test: SelfTest | None = None
+    inbox: Inbox | None = None
 
     def __init__(
         self,
@@ -3317,7 +3414,23 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         request_logins=request_logins,
         self_test_interval_s=self_test_interval,
         self_test_first_delay_s=self_test_delay,
+        inbox=inbox_from_env(env),
     )
+
+
+INBOX_ENV = "ATLAS_SERVICE_INBOX"
+
+
+def inbox_from_env(env: Mapping[str, str]) -> bool:
+    """``ATLAS_SERVICE_INBOX``: unset or ``on`` keeps the intake inbox,
+    ``off`` admits inside the handler. Anything else stops the boot, so
+    a typo cannot silently pick either."""
+    raw = env.get(INBOX_ENV, "").strip().lower()
+    if raw in {"", "on"}:
+        return True
+    if raw == "off":
+        return False
+    raise ServiceError(f"{INBOX_ENV} must be on or off")
 
 
 def _funding_selector(env: Mapping[str, str]) -> FundingSelector | None:
@@ -3690,6 +3803,7 @@ def serve(
             first_delay_s=config.self_test_first_delay_s,
         )
         server.self_test = self_test
+        intake = _intake(server, config, log)
         # A pending head stranded by a crash or a failed save (round-1
         # review of #747, F7) is queued here at boot, before any worker
         # runs, and the same recovery runs on the worker's idle passes.
@@ -3763,6 +3877,7 @@ def serve(
                 f" ({post_config_reason})"
             )
         worker.start()
+        _start_intake(intake, server, log)
         _start_self_test(self_test, log)
         log(
             "atlas-reviewer: service listening"
@@ -3786,10 +3901,65 @@ def serve(
         try:
             _serve_until_stopped(server, worker, log)
         finally:
+            _stop_intake(intake)
             self_test.stop()
     finally:
         sink.__exit__(None, None, None)
     return 0
+
+
+def _intake(
+    server: ReviewServer, config: ServiceConfig, log: Callable[[str], None]
+) -> IntakeLoop | None:
+    """The intake inbox and its thread (service_inbox), admitting with
+    the same collaborators the handler would have used. None when the
+    operator turned the inbox off."""
+    if not config.inbox:
+        return None
+    inbox = Inbox(config.state_dir / "inbox")
+    server.inbox = inbox
+    return IntakeLoop(
+        inbox,
+        lambda entry: admit_entry(
+            entry,
+            config,
+            server.board,
+            worker=server.worker,
+            classifier=server.classifier,
+            telemetry=server.telemetry,
+            admission_reader=server.admission_reader,
+            comment_head_reader=server.comment_head_reader,
+            permission_reader=server.permission_reader,
+            spend=server.spend,
+            installations=server.installations,
+            self_test=server.self_test,
+        ),
+        log,
+    )
+
+
+def _start_intake(
+    intake: IntakeLoop | None, server: ReviewServer, log: Callable[[str], None]
+) -> None:
+    """Start the intake thread, or name its absence at boot. Entries a
+    stop left behind are admitted first, in arrival order."""
+    if intake is None:
+        log(
+            "atlas-reviewer: intake inbox off"
+            f" ({INBOX_ENV}=off): deliveries are admitted inside the"
+            " webhook handler under its 8s read budget"
+        )
+        return
+    intake.start()
+    log(
+        "atlas-reviewer: intake inbox on"
+        f" ({len(server.inbox or ())} delivery(ies) waiting)"
+    )
+
+
+def _stop_intake(intake: IntakeLoop | None) -> None:
+    if intake is not None:
+        intake.stop()
 
 
 def _start_self_test(self_test: SelfTest, log: Callable[[str], None]) -> None:
@@ -3868,7 +4038,26 @@ second response window. Past the budget a read has no result -- the
 owner's keep default for the classification, the operator envelope for
 the admission read -- with the gap and the `timed_out` flag on the
 decision's event, and the handler answers. The read still finishes in
-its background thread and is then simply not used."""
+its background thread and is then simply not used. With the intake
+inbox on (D1222), deliveries are admitted on the intake thread instead,
+where ``_read_budget()`` returns ``INTAKE_READ_BUDGET_S``; this budget
+then bounds only the admission the handler still does itself (the inbox
+switched off)."""
+# The read budget when the intake thread admits an inbox entry
+# (service_inbox): no GitHub delivery is held open then, so the 10-second
+# window that sized ``_READ_BUDGET_S`` does not apply. Still bounded, so
+# one stalled read cannot hold the intake thread.
+INTAKE_READ_BUDGET_S = 30.0
+_read_budget_override: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "atlas_read_budget_override", default=None
+)
+
+
+def _read_budget() -> float:
+    """The read budget for the delivery being admitted: the intake
+    thread's when it set one, else the handler's ``_READ_BUDGET_S``."""
+    override = _read_budget_override.get()
+    return _READ_BUDGET_S if override is None else override
 
 
 def _call_bounded(
