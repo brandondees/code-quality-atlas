@@ -270,3 +270,42 @@ def test_main_builds_the_pass_only_with_app_credentials(tmp_path):
     assert isinstance(service_module._redeliverer(config, env), Redeliverer)
     off = {**env, "ATLAS_SERVICE_REDELIVER": "off"}
     assert service_module._redeliverer(config, off) is None
+
+
+def test_every_request_carries_a_fresh_jwt(tmp_path):
+    # Round 1 on #1223: one JWT for the whole pass could expire midway.
+    minted: list[str] = []
+
+    def jwt():
+        minted.append(f"t{len(minted)}")
+        return minted[-1]
+
+    transport = _Transport([([_item(1, "a", 4, 502), _item(2, "b", 3, 502)], None)])
+    Redeliverer(transport, jwt, tmp_path, clock=lambda: NOW).run()
+    tokens = [c[2]["Authorization"] for c in transport.calls]
+    assert tokens == ["Bearer t0", "Bearer t1", "Bearer t2"]
+
+
+def test_an_auth_refusal_does_not_spend_a_guids_attempts(tmp_path):
+    for _boot in range(MAX_ATTEMPTS + 2):
+        transport = _Transport([([_item(1, "g", 4, 502)], None)], redeliver_status=401)
+        report = _redeliverer(tmp_path, transport).run()
+        assert [d.guid for d, _s in report.refused] == ["g"]
+    assert "g" not in json.loads((tmp_path / STATE_FILE).read_text())["guids"]
+
+
+def test_a_listing_cut_short_by_the_page_cap_is_reported(tmp_path, monkeypatch):
+    from atlas_reviewer import service_redeliver
+
+    monkeypatch.setattr(service_redeliver, "MAX_PAGES", 1)
+    page = (
+        [_item(1, "a", 1, 202)],
+        f'<{API}/app/hook/deliveries?per_page=100&cursor=x>; rel="next"',
+    )
+    report = _redeliverer(tmp_path, _Transport([page])).run()
+    assert report.truncated is True
+    lines: list[str] = []
+    start_after(
+        _redeliverer(tmp_path, _Transport([page])), lines.append, delay_s=0
+    ).join(5)
+    assert "older failures unseen" in lines[0]

@@ -48,6 +48,7 @@ MAX_PAGES = 20
 STATE_FILE = "redelivered.json"
 _NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 _TRANSIENT = frozenset({0, 408, 429})
+_AUTH_REFUSED = frozenset({401, 403})
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,9 @@ class Report:
     asked: tuple[Delivery, ...]
     refused: tuple[tuple[Delivery, int], ...]
     capped: int
+    # True when the listing stopped at MAX_PAGES before reaching the
+    # window's start: older failures in the window were not seen.
+    truncated: bool = False
 
 
 def transient(status_code: int) -> bool:
@@ -146,8 +150,7 @@ class Redeliverer:
     def run(self) -> Report:
         now = self._clock()
         since = now - self._lookback_s
-        token = self._jwt()
-        deliveries = self._list(token, since)
+        deliveries, truncated = self._list(since)
         records = self._load(since)
         picked = to_redeliver(
             deliveries, since, {guid: count for guid, (count, _at) in records.items()}
@@ -156,34 +159,41 @@ class Redeliverer:
         asked: list[Delivery] = []
         refused: list[tuple[Delivery, int]] = []
         for item in picked[: self._max]:
-            status = self._redeliver(token, item.id)
-            # Counted whether or not GitHub accepted it: a refusal on
-            # every boot must still stop after MAX_ATTEMPTS.
-            count = records.get(item.guid, (0, now))[0]
-            records[item.guid] = (count + 1, now)
+            status = self._redeliver(item.id)
+            # Counted whether or not GitHub accepted it, so a refusal on
+            # every boot still stops after MAX_ATTEMPTS -- except an
+            # authentication refusal (401, 403), which says nothing about
+            # the delivery and must not spend its chances.
+            if status not in _AUTH_REFUSED:
+                count = records.get(item.guid, (0, now))[0]
+                records[item.guid] = (count + 1, now)
             if status == 202:
                 asked.append(item)
             else:
                 refused.append((item, status))
         self._save(records)
-        return Report(len(deliveries), tuple(asked), tuple(refused), capped)
+        return Report(len(deliveries), tuple(asked), tuple(refused), capped, truncated)
 
-    def _headers(self, token: str) -> dict[str, str]:
+    def _headers(self) -> dict[str, str]:
+        # A fresh JWT per request: a slow pass of many requests must not
+        # outlive one token's 9-minute lifetime.
         return {
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {self._jwt()}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "code-quality-atlas-reviewer",
         }
 
-    def _list(self, token: str, since: float) -> list[Delivery]:
+    def _list(self, since: float) -> tuple[list[Delivery], bool]:
+        """The deliveries back to ``since``, and whether MAX_PAGES cut the
+        listing short of it."""
         url: str | None = f"{self._api}/app/hook/deliveries?per_page=100"
         out: list[Delivery] = []
         for _page in range(MAX_PAGES):
             if url is None:
-                break
+                return out, False
             resp = self._transport.request(
-                "GET", url, self._headers(token), None, self._timeout_s
+                "GET", url, self._headers(), None, self._timeout_s
             )
             if resp.status != 200:
                 raise BoundaryError(
@@ -194,15 +204,15 @@ class Redeliverer:
             out.extend(page)
             # Newest first: once a page reaches past the window, stop.
             if not page or min(d.delivered_at for d in page) < since:
-                break
+                return out, False
             url = _next_link(resp.header("Link"), self._api)
-        return out
+        return out, url is not None
 
-    def _redeliver(self, token: str, delivery_id: int) -> int:
+    def _redeliver(self, delivery_id: int) -> int:
         url = f"{self._api}/app/hook/deliveries/{delivery_id}/attempts"
         try:
             resp = self._transport.request(
-                "POST", url, self._headers(token), b"", self._timeout_s
+                "POST", url, self._headers(), b"", self._timeout_s
             )
         except BoundaryError:
             return 0
@@ -289,6 +299,11 @@ def start_after(
                 for item, status in report.refused
             )
             + (f"; {report.capped} over the per-boot cap" if report.capped else "")
+            + (
+                f"; listing stopped at {MAX_PAGES} pages, older failures unseen"
+                if report.truncated
+                else ""
+            )
         )
 
     thread = threading.Thread(target=run, name="atlas-redeliver", daemon=True)
