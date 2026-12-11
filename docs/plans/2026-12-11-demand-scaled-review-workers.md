@@ -3,7 +3,8 @@
 **Status: proposed 2026-12-11. Slices 0-2 (§5) are built and merged
 as #1221 (D1221), #1222 (D1222), #1223 (D1223); none is deployed yet. Q1 is
 answered: Brandon chose shape B, a worker pool with an external queue
-(2026-12-11). §7 is that design; Q2 (the store's plan) is open.**
+(2026-12-11). §7 is that design. Q2 is answered: the Managed Postgres
+Developer plan (2026-12-11).**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -140,9 +141,9 @@ still shared, so the incidents in §1 move further out rather than away.
 ## 6. Open questions
 
 - **Q1 — the runner shape** (§4). Answered 2026-12-11: B.
-- **Q2 — the store's plan** (§7.1). Recommended: Managed Postgres
-  Developer ($4 per month); Basic ($38) if a paused store's wake proves
-  too slow.
+- **Q2 — the store's plan** (§7.1). Answered 2026-12-11: Managed
+  Postgres Developer ($4 per month). Basic ($38) stays the fallback if a
+  paused store's wake proves too slow.
 - **Q3 — the worker size and pool size** (§7.3). Proposed:
   `shared-cpu-2x` with 2 GB, a pool of 4. The memory a large diff needs
   is not measured yet; #1093 (830 MB at the kill) is the one data point.
