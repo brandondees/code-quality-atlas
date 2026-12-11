@@ -1,8 +1,10 @@
 # Plan: scale the reviewer out with demand
 
-**Status: proposed 2026-12-11. Slice 0 (§5) is built in the PR that adds
-this plan (D1221), slice 1 in #1222 (D1222), slice 2 in #1223 (D1223). The runner shape (§4, Q1)
-waits on Brandon's choice; slices 1 and 2 do not depend on it.**
+**Status: proposed 2026-12-11. Slices 0-2 (§5) are built and merged
+as #1221 (D1221), #1222 (D1222), #1223 (D1223); none is deployed yet. Q1 is
+answered: Brandon chose shape B, a worker pool with an external queue
+(2026-12-11). §7 is that design. Q2 is answered: the Managed Postgres
+Developer plan (2026-12-11).**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -54,13 +56,14 @@ one small Machine, and only the **review runs** scale out. That keeps
 every single-writer invariant the queue already proves, and it moves the
 part that needs CPU and memory off the coordinator.
 
-## 4. The runner: three shapes (Q1, Brandon's choice)
+## 4. The runner: three shapes (Q1, decided: B)
 
 The worker's runner is already a seam: `service_run.make_runner` returns
 `run(event, cancel) -> ReviewRun`, and the worker threads do not care
 how the review runs. A new runner can replace the local child process.
 
-**A. One ephemeral Fly Machine per review (recommended).** When a worker
+**A. One ephemeral Fly Machine per review (recommended at first, not
+chosen).** When a worker
 claims a job, the coordinator creates a Machine through the Machines API
 in a separate app, sized to the review, with `auto_destroy` and no
 restart policy. The Machine runs the same image's review command and
@@ -96,7 +99,8 @@ exits; the coordinator holds the job until it does.
   head again. A failed create should leave the job queued for a retry
   instead, which the runner and the queue do not do yet.
 
-**B. A fixed worker pool with an external queue.** Move the queue into a
+**B. A fixed worker pool with an external queue (chosen, 2026-12-11).**
+Move the queue into a
 managed store (Postgres or Redis) and run N worker Machines that Fly
 autostarts and autostops with queue depth. This is the textbook shape,
 but every piece of `/data` state the queue's dedupe, supersede and spend
@@ -126,11 +130,9 @@ still shared, so the incidents in §1 move further out rather than away.
    JWT) and asks GitHub to redeliver any that failed while it was down
    and never succeeded later (`POST /app/hook/deliveries/{id}/attempts`).
    This closes incident 2.
-3. **The off-box runner (Q1).** Under shape A: a `MachineRunner` behind
-   an operator switch (`ATLAS_REVIEW_RUNNER=machine`, default `local`),
-   the private job endpoint, the worker app's `fly.worker.toml`, and the
-   boot-time reconcile. Deploying it needs Brandon's OK, since it changes
-   what is billed.
+3. **The worker pool (shape B).** Sliced in §7.5. Creating the store and
+   the worker Machines needs Brandon's OK, since it changes what is
+   billed.
 4. **Shrink the coordinator.** Once no review child runs on it, the
    coordinator can go back to `shared-cpu-1x` with 1 GB, and
    `wait-idle` no longer has to hold deploys, because a coordinator
@@ -138,7 +140,115 @@ still shared, so the incidents in §1 move further out rather than away.
 
 ## 6. Open questions
 
-- **Q1 — the runner shape** (§4). Recommended: A.
-- **Q2 — the review Machine's size.** Proposed: `shared-cpu-2x` with
-  2 GB by default, and a larger size above a diff-size threshold. The
-  threshold is not measured yet; #1093 is the one data point.
+- **Q1 — the runner shape** (§4). Answered 2026-12-11: B.
+- **Q2 — the store's plan** (§7.1). Answered 2026-12-11: Managed
+  Postgres Developer ($4 per month). Basic ($38) stays the fallback if a
+  paused store's wake proves too slow.
+- **Q3 — the worker size and pool size** (§7.3). Proposed:
+  `shared-cpu-2x` with 2 GB, a pool of 4. The memory a large diff needs
+  is not measured yet; #1093 (830 MB at the kill) is the one data point.
+
+## 7. Shape B: the design
+
+### 7.1 The store
+
+Fly Managed Postgres (https://fly.io/pricing.md, read 2026-12-11). The
+Developer plan is $4 per month: two shared-1x 256 MB members with
+failover, 1 GB of storage growing to 5 GB included, a daily backup with
+no point-in-time restore, at most 20 client connections, and it pauses
+after 15 minutes without a client and wakes on the next connection in
+about 8 seconds, at most 15 (Fly changelog, 2026-11-23). Basic is $38
+per month: always on, with connection pooling and point-in-time restore.
+
+In practice the store does not pause while the service runs: the
+coordinator keeps one connection open (the queue's), and any open client
+connection keeps a Developer cluster awake. The price is flat, so that
+costs nothing extra. A wake happens only when the coordinator reconnects
+after a dropped connection or a restart, and since D1222 the webhook
+handler answers from the local inbox, so a wake delays admission by
+seconds and never holds a GitHub delivery open.
+
+Connections: the coordinator holds one per store it opens (the queue
+now, the round log, spend and ledgers in slice 2, so at most five), and
+each worker holds one while it runs. With a pool of 4 that is at most
+nine of the plan's 20, whatever `ATLAS_REVIEW_CONCURRENCY` is: the
+coordinator's worker threads share the queue's one connection.
+
+Postgres over Redis: the queue's rules are relational (a unique key per
+repository, PR and head; a pending head per PR; a supersede that must be
+atomic with the claim), and `SELECT ... FOR UPDATE SKIP LOCKED` gives a
+safe multi-worker claim without another dependency. The client library
+is `psycopg` 3, the one new dependency.
+
+### 7.2 What moves into the store
+
+Everything two Machines must agree on:
+
+- **The queue** (`service_queue.Board`): jobs, the dedupe set, the
+  current head per PR, the pending follow-up, reruns. The claim becomes
+  a row lock with a lease: a worker holds a job while it renews
+  `lease_until`; a job whose lease lapses goes back to `queued`, which is
+  what `_RELOAD` does today for a crashed process.
+- **The round log** (D74), read by the next head's review.
+- **The daily spend** (`DailySpend`), so the budget holds across workers.
+- **The post ledger** and the Sprite ledger, so a retry on another
+  Machine does not post twice or leak a Sprite.
+
+The installation store (S10's encrypted records) and the inbox stay on
+the coordinator's volume: only the coordinator reads them.
+
+### 7.3 The workers
+
+A second Fly app, `atlas-reviewer-workers`, from the same image, with N
+pre-created Machines (proposed 4) that are stopped when idle. A stopped
+Machine bills only its root filesystem ($0.15 per GB per month). A
+running `shared-cpu-2x` with 2 GB is about $0.019 per hour, so a
+40-minute review is about $0.013 of compute.
+
+A worker loop: claim one job, run the existing review child
+(`service_run`) against it, write the result back, repeat; after 60
+seconds with nothing to claim, exit, and the Machine stops. That holds
+only if the worker Machines are created with restart policy `no` (or
+`on-failure`): a Machine whose policy restarts it after any exit would
+never stay stopped, and would bill while idle. `fly.workers.toml` and
+the Machine creation in slice 4 set it explicitly.
+
+Secrets stay split as D48 split them. Workers hold the model key and
+the Sprites token. The GitHub App private key stays on the coordinator:
+a worker asks the coordinator for the job's read-only installation token
+(and a tenant model key, on a tenant-path run) over Fly's private
+network, authenticated by a per-job secret stored with the job. That
+secret is valid only for its job while the job's lease is live: it stops
+working when the lease lapses or the job finishes, and the endpoint
+mints a token for that job's repository alone, never an
+installation-wide or pool-wide credential, since the worker has just
+run a review of untrusted pull request content.
+
+### 7.4 Scaling with demand
+
+The coordinator scales the pool itself, with no extra app: whenever the
+queue has more claimable jobs than running workers, it starts stopped
+worker Machines through the Machines API, up to the pool size and
+`ATLAS_REVIEW_CONCURRENCY`. Workers stop themselves when idle (§7.3), so
+scale-in needs no call. `fly-autoscaler` (github.com/superfly/fly-autoscaler)
+does the same from a Prometheus metric, but would need the queue depth
+exported and a third app; the coordinator already knows the depth.
+
+Posting stays on the coordinator: a worker writes the finished report to
+the job row, and the coordinator's post loop sends it, as the worker
+thread's post step does today.
+
+### 7.5 Slices
+
+1. **Store and schema, behind a switch.** `psycopg` 3, a schema migration
+   runner, and a `PgBoard` with the `Board` interface, chosen by
+   `ATLAS_QUEUE_BACKEND=postgres` (default `file`). The `Board` test
+   suite runs against both backends, the Postgres one against a local
+   server in CI. Nothing is created in production.
+2. **Round log, spend and ledgers in the store**, same switch.
+3. **The worker loop and the token endpoint**, runnable locally against
+   a local Postgres.
+4. **The pool scaler and `fly.workers.toml`**, with the runbook.
+5. **Production**, on Brandon's OK: create the Developer cluster and the
+   worker app, set the switch, and watch one review end to end.
+6. **Shrink the coordinator** (§5, slice 4).
