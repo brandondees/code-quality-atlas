@@ -66,9 +66,12 @@ kill_timeout = "300s"
   timeout = "2s"
   path = "/health"
 
+# 2048 MB: a review child was OOM-killed at 830 MB on 1024 MB (D1220),
+# and the live Machine was scaled to 2048 MB on 2026-12-11. `fly deploy`
+# applies this block, so it must match what is running.
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "1024mb"
+  memory = "2048mb"
 
 # Created on first deploy when the volume does not exist yet
 # (fly deploy reads initial_size). One Machine, one volume, region iad.

@@ -242,6 +242,15 @@ POSTABLE_EXITS = frozenset({0, 4, 5})
 _SPRITE_CALL_S = 30.0
 CLEANUP_WAIT_S = CLEANUP_BUDGET_S + _SPRITE_CALL_S
 _KILL_WAIT_S = 5.0
+# The review child's scheduling niceness. The webhook handler shares the
+# Machine's one shared vCPU with every running review child. Two
+# concurrent reviews starved it until a comment's head read overran its
+# budget and the `/atlas review` request was dropped (2026-12-10). At
+# the parent's niceness plus 10 the kernel's fair scheduler weights a child at about a tenth of
+# the parent, so the parent's handler threads win the CPU when both are
+# runnable, and an idle parent costs a review nothing. Processes the child
+# starts, the agentic lens workers included, inherit the value.
+CHILD_NICE = 10
 # What the parent's deadline must leave after a size-scaled review wall
 # (D1163): at the wall the child still has to end its lenses and write
 # its draft before it exits, and a wall equal to the deadline races the
@@ -855,6 +864,7 @@ def run_process(
             stdout=subprocess.DEVNULL,
             stderr=handle,
         )
+        lower_priority(proc)
         started = clock()
         while True:
             if cancel.is_set():
@@ -1697,6 +1707,30 @@ def launch_offsets(*paths: Path) -> tuple[int, ...]:
         except OSError:
             sizes.append(0)
     return tuple(sizes)
+
+
+_MAX_NICE = 19
+
+
+def lower_priority(proc: object, nice: int = CHILD_NICE) -> bool:
+    """Set the started child's niceness to the parent's plus ``nice``,
+    capped at 19; True when it was set.
+
+    Relative, not absolute: an absolute 10 would raise the priority of a
+    parent already running above nice 10, which an unprivileged process
+    is refused. Best-effort by design: a child that cannot be reniced
+    still runs the review, at the parent's priority, as it did before
+    this existed. A process with no ``pid`` (a test double) is left
+    alone."""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        target = min(os.getpriority(os.PRIO_PROCESS, 0) + nice, _MAX_NICE)
+        os.setpriority(os.PRIO_PROCESS, pid, target)
+    except OSError:
+        return False
+    return True
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:

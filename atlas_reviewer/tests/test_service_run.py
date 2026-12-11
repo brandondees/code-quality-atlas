@@ -2473,7 +2473,8 @@ def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
     seen: dict[str, str] = {}
 
     class _Done:
-        pid = 1
+        # No pid: run_process renices a real pid, and pid 1 here would
+        # renice the test host's init when the suite runs as root.
         returncode = 1
 
         def poll(self):
@@ -2523,3 +2524,62 @@ def test_the_child_env_carries_the_installations_tier_floor():
     env = child_env(parent, installation=InstallationLimits(tier_floor="strong"))
     assert env["ATLAS_INSTALLATION_MODEL_TIER_FLOOR"] == "strong"
     assert installation_limits(env).tier_floor == "strong"
+
+
+# ------------------------------------- the review child yields the CPU
+
+
+def test_run_process_lowers_a_real_childs_priority(tmp_path):
+    # A real child: its niceness, read from inside it, is the parent's
+    # plus CHILD_NICE (capped at 19). Mutant: the lower_priority call
+    # dropped from run_process -- the child would print the parent's
+    # own niceness and the webhook handler would compete with it.
+    out = tmp_path / "nice.txt"
+    script = (
+        "import os, sys, time\n"
+        "time.sleep(0.2)\n"
+        f"open({str(out)!r}, 'w').write(str(os.nice(0)))\n"
+    )
+    code = service_run.run_process(
+        [sys.executable, "-c", script],
+        {"PATH": os.environ.get("PATH", "")},
+        threading.Event(),
+        tmp_path / "stderr.txt",
+    )
+    assert code == 0
+    expected = min(19, os.nice(0) + service_run.CHILD_NICE)
+    assert int(out.read_text()) == expected
+
+
+def test_lower_priority_leaves_a_process_without_a_pid_alone():
+    class _NoPid:
+        pass
+
+    assert service_run.lower_priority(_NoPid()) is False
+    assert service_run.lower_priority(type("P", (), {"pid": True})()) is False
+    assert service_run.lower_priority(type("P", (), {"pid": 0})()) is False
+
+
+def test_lower_priority_is_relative_to_the_parent_and_capped(monkeypatch):
+    # A parent already at nice 5 or 12: the child goes to 15 or 19, never
+    # to an absolute 10, which would be a refused priority raise for 12.
+    set_to: list[int] = []
+    monkeypatch.setattr(
+        service_run.os, "setpriority", lambda _w, _p, value: set_to.append(value)
+    )
+    proc = type("P", (), {"pid": 4242})()
+    for parent, expected in ((0, 10), (5, 15), (12, 19)):
+        monkeypatch.setattr(service_run.os, "getpriority", lambda *_a, n=parent: n)
+        assert service_run.lower_priority(proc) is True
+        assert set_to[-1] == expected
+
+
+def test_lower_priority_swallows_a_refusal(monkeypatch):
+    # A host that refuses the renice still runs the review, at the
+    # parent's priority. Mutant: the OSError allowed through -- the
+    # review would fail before it started.
+    def refuse(*_args):
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(service_run.os, "setpriority", refuse)
+    assert service_run.lower_priority(type("P", (), {"pid": 4242})()) is False

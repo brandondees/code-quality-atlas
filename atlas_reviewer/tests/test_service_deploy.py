@@ -38,7 +38,11 @@ def test_the_http_service_stays_up_and_runs_serve():
 def test_the_service_vm_size():
     vm = SERVICE["vm"][0]
     assert vm["size"] == "shared-cpu-1x"
-    assert vm["memory"] == "1024mb"
+    # 2048 MB since 2026-12-11: a review child was OOM-killed at 830 MB
+    # on 1024 MB (D1220), and the live Machine was scaled to 2048 MB with
+    # `fly scale memory`. A deploy applies this file's [[vm]], so a
+    # 1024mb here would undo that scale on the next release.
+    assert vm["memory"] == "2048mb"
 
 
 def test_the_service_env_sets_the_state_dir_and_host_and_no_port():
