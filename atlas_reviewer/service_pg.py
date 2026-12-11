@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import ssl
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Protocol
@@ -56,6 +57,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             name text PRIMARY KEY,
             doc jsonb NOT NULL,
             version bigint NOT NULL,
+            write_id text NOT NULL,
             updated_at timestamptz NOT NULL DEFAULT now()
         )
         """,
@@ -186,6 +188,9 @@ class PgStore:
         self._connector = connector
         self._conn: _Connection | None = None
         self._version: int | None = None
+        # (write id, version) of a write whose outcome is unknown: the
+        # connection failed after it was sent, so it may have committed.
+        self._unsure: tuple[str, int] | None = None
         self._lock = threading.Lock()
         self.where = f"postgres:atlas_queue/{name}"
 
@@ -201,6 +206,7 @@ class PgStore:
             except Exception as exc:
                 self._drop()
                 raise QueueError(f"cannot read the review queue {self.where}") from exc
+            self._unsure = None
             if row is None:
                 self._version = None
                 return None
@@ -209,29 +215,33 @@ class PgStore:
 
     def write(self, doc: dict[str, object]) -> None:
         text = json.dumps(doc)
+        write_id = uuid.uuid4().hex
         with self._lock:
             expected = self._version
             try:
                 with self._transaction() as cur:
+                    expected = self._resolve_unsure(cur, expected)
                     if expected is None:
                         cur.execute(
-                            "INSERT INTO atlas_queue (name, doc, version)"
-                            " VALUES (%s, %s::jsonb, 1) ON CONFLICT (name) DO NOTHING",
-                            (self._name, text),
+                            "INSERT INTO atlas_queue (name, doc, version, write_id)"
+                            " VALUES (%s, %s::jsonb, 1, %s)"
+                            " ON CONFLICT (name) DO NOTHING",
+                            (self._name, text, write_id),
                         )
                     else:
                         cur.execute(
                             "UPDATE atlas_queue SET doc = %s::jsonb,"
-                            " version = version + 1, updated_at = now()"
+                            " version = version + 1, write_id = %s,"
+                            " updated_at = now()"
                             " WHERE name = %s AND version = %s",
-                            (text, self._name, expected),
+                            (text, write_id, self._name, expected),
                         )
                     written = cur.rowcount == 1
-                    if not written:
-                        written = self._already_landed(cur, text, expected)
             except Exception as exc:
+                self._unsure = (write_id, (expected or 0) + 1)
                 self._drop()
                 raise QueueError(f"cannot save the review queue {self.where}") from exc
+            self._unsure = None
             if not written:
                 raise QueueConflict(
                     f"the review queue {self.where} was changed by another"
@@ -239,19 +249,23 @@ class PgStore:
                 )
             self._version = (expected or 0) + 1
 
-    def _already_landed(self, cur: _Cursor, text: str, expected: int | None) -> bool:
-        """A write whose commit landed but whose reply was lost is retried
-        by the Board after its save backoff; that retry finds its own
-        document one version on, which is not a conflict."""
+    def _resolve_unsure(self, cur: _Cursor, expected: int | None) -> int | None:
+        """The version to write over. After a write whose reply was lost,
+        the row may hold that write: if its write id and version match,
+        the write landed and this one replaces it (the Board may since
+        have rolled the change back, so the document need not match).
+        Any other row is left to the compare-and-set to judge."""
+        if self._unsure is None:
+            return expected
+        write_id, version = self._unsure
         cur.execute(
-            "SELECT doc, version FROM atlas_queue WHERE name = %s", (self._name,)
+            "SELECT version, write_id FROM atlas_queue WHERE name = %s",
+            (self._name,),
         )
         row = cur.fetchone()
-        return (
-            row is not None
-            and int(row[1]) == (expected or 0) + 1
-            and row[0] == json.loads(text)
-        )
+        if row is not None and int(row[0]) == version and row[1] == write_id:
+            return version
+        return expected
 
     @contextmanager
     def _transaction(self) -> Iterator[_Cursor]:

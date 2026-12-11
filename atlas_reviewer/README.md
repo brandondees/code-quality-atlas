@@ -117,14 +117,22 @@ review` comment. By default it is `<state>/queue.json` on the volume.
 `fly mpg attach` sets); the service applies its schema migrations at the
 first connection. Each write is a compare-and-set on the row's version,
 so a second process writing the same queue is refused with a logged
-save failure instead of overwriting it. A Postgres outage while running
-is a failed save, which the queue already backs off and retries and
-`/health` reports; a database that cannot be read at boot stops the boot
-with exit 2, as an unreadable queue file does. The connect bound is 30
-seconds, room for the Developer plan to wake from its idle pause. Any other value of `ATLAS_QUEUE_BACKEND`, or
-`postgres` without `DATABASE_URL`, stops the boot. `DATABASE_URL` is
-scrubbed from the service log and is not passed to the review child.
-Switching backends does not copy the queue: switch while it is empty.
+save failure instead of overwriting it. Each write also carries a
+`write_id`, so a write whose reply was lost is recognised as this
+process's own on the next save.
+
+The connection opens at boot and stays open. A Postgres outage while
+running is a failed save, which the queue backs off and retries and
+`/health` reports; a database that cannot be read at boot stops the
+boot with exit 2, as an unreadable queue file does. The connect bound
+is 30 seconds, room for the Developer plan to wake from its idle pause,
+and a save waits it out under the queue's lock, so `postgres` needs the
+intake inbox (D1222) to keep that wait out of GitHub's delivery window.
+Any other value of `ATLAS_QUEUE_BACKEND`, `postgres` without
+`DATABASE_URL`, or `postgres` with `ATLAS_SERVICE_INBOX=off` stops the
+boot. `DATABASE_URL` is scrubbed from the service log and is not passed
+to the review child. Switching backends does not copy the queue: switch
+while it is empty.
 
 ### The comment trigger: a review on request
 

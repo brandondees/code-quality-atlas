@@ -51,16 +51,20 @@ class _FakeCursor:
         elif sql.startswith("INSERT INTO atlas_schema"):
             self.conn.schema = params[0]
         elif sql.startswith("SELECT doc, version"):
-            self._row = rows.get(params[0])
+            row = rows.get(params[0])
+            self._row = None if row is None else row[:2]
+        elif sql.startswith("SELECT version, write_id"):
+            row = rows.get(params[0])
+            self._row = None if row is None else row[1:]
         elif sql.startswith("INSERT INTO atlas_queue"):
-            name, doc = params
+            name, doc, write_id = params
             self.rowcount = 0 if name in rows else 1
-            rows.setdefault(name, (json.loads(doc), 1))
+            rows.setdefault(name, (json.loads(doc), 1, write_id))
         elif sql.startswith("UPDATE atlas_queue"):
-            doc, name, version = params
+            doc, write_id, name, version = params
             current = rows.get(name)
             if current is not None and current[1] == version:
-                rows[name] = (json.loads(doc), version + 1)
+                rows[name] = (json.loads(doc), version + 1, write_id)
                 self.rowcount = 1
             else:
                 self.rowcount = 0
@@ -76,7 +80,7 @@ class _FakeCursor:
 
 class _FakeConn:
     def __init__(self) -> None:
-        self.rows: dict[str, tuple[object, int]] = {}
+        self.rows: dict[str, tuple[object, int, str]] = {}
         self.schema = 0
         self.closed = False
         self.fail_next = False
@@ -113,7 +117,7 @@ def test_the_store_round_trips_the_document_and_bumps_the_version():
     assert store.read() is None
     store.write({"jobs": []})
     store.write({"jobs": [], "seen": ["a"]})
-    assert conn.rows["queue"] == ({"jobs": [], "seen": ["a"]}, 2)
+    assert conn.rows["queue"][:2] == ({"jobs": [], "seen": ["a"]}, 2)
     assert conn.schema == MIGRATIONS[-1][0]
     again = PgStore("postgresql://x", connector=_connector(conn))
     assert again.read() == {"jobs": [], "seen": ["a"]}
@@ -142,7 +146,11 @@ def test_a_first_write_racing_another_first_write_is_a_conflict():
         second.write({"jobs": [], "by": "second"})
 
 
-def test_a_retry_of_a_write_whose_reply_was_lost_is_not_a_conflict():
+@pytest.mark.parametrize("retry", [{"jobs": [], "n": 1}, {"jobs": [], "n": 0}])
+def test_the_write_after_a_lost_reply_is_not_a_conflict(retry):
+    """The lost write landed. The Board either retries the same document
+    or, having rolled its change back, writes a different one; both
+    replace the landed write instead of wedging the queue."""
     conn = _FakeConn()
     store = PgStore("postgresql://x", connector=_connector(conn))
     store.read()
@@ -150,10 +158,38 @@ def test_a_retry_of_a_write_whose_reply_was_lost_is_not_a_conflict():
     conn.lose_reply_once = True
     with pytest.raises(QueueError):
         store.write({"jobs": [], "n": 1})
-    # The update did land; the Board's retry writes the same document.
-    store.write({"jobs": [], "n": 1})
+    assert conn.rows["queue"][:2] == ({"jobs": [], "n": 1}, 2)
+    store.write(retry)
     store.write({"jobs": [], "n": 2})
-    assert conn.rows["queue"] == ({"jobs": [], "n": 2}, 3)
+    assert conn.rows["queue"][:2] == ({"jobs": [], "n": 2}, 4)
+
+
+def test_a_lost_reply_whose_write_never_landed_writes_over_the_old_version():
+    conn = _FakeConn()
+    store = PgStore("postgresql://x", connector=_connector(conn))
+    store.read()
+    store.write({"jobs": []})
+    conn.fail_next = True
+    with pytest.raises(QueueError):
+        store.write({"jobs": [], "n": 1})
+    store.write({"jobs": [], "n": 0})
+    assert conn.rows["queue"][:2] == ({"jobs": [], "n": 0}, 2)
+
+
+def test_another_writer_after_a_lost_reply_is_still_a_conflict():
+    conn = _FakeConn()
+    store = PgStore("postgresql://x", connector=_connector(conn))
+    other = PgStore("postgresql://x", connector=_connector(conn))
+    store.read()
+    store.write({"jobs": []})
+    conn.lose_reply_once = True
+    with pytest.raises(QueueError):
+        store.write({"jobs": [], "n": 1})
+    other.read()
+    other.write({"jobs": [], "by": "other"})
+    with pytest.raises(QueueConflict):
+        store.write({"jobs": [], "n": 0})
+    assert conn.rows["queue"][0] == {"jobs": [], "by": "other"}
 
 
 def test_a_failed_operation_reconnects_on_the_next_one():
@@ -292,6 +328,13 @@ def test_postgres_without_a_database_url_stops_the_boot():
         _queue_backend({"ATLAS_QUEUE_BACKEND": "postgres", "DATABASE_URL": SECRET_DSN})
         == "postgres"
     )
+
+
+def test_postgres_with_the_inbox_off_stops_the_boot():
+    env = {"ATLAS_QUEUE_BACKEND": "postgres", "DATABASE_URL": SECRET_DSN}
+    with pytest.raises(ServiceError, match="ATLAS_SERVICE_INBOX"):
+        _queue_backend(env, inbox=False)
+    assert _queue_backend({}, inbox=False) == "file"
 
 
 class _Config:

@@ -3427,7 +3427,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         self_test_interval_s=self_test_interval,
         self_test_first_delay_s=self_test_delay,
         inbox=inbox_from_env(env),
-        queue_backend=_queue_backend(env),
+        queue_backend=_queue_backend(env, inbox=inbox_from_env(env)),
     )
 
 
@@ -3446,15 +3446,21 @@ def inbox_from_env(env: Mapping[str, str]) -> bool:
     raise ServiceError(f"{INBOX_ENV} must be on or off")
 
 
-def _queue_backend(env: Mapping[str, str]) -> str:
+def _queue_backend(env: Mapping[str, str], *, inbox: bool = True) -> str:
     """``ATLAS_QUEUE_BACKEND``: ``file`` (unset) or ``postgres``, which
-    also needs ``DATABASE_URL``. Anything else stops the boot."""
+    also needs ``DATABASE_URL`` and the intake inbox. Anything else stops
+    the boot. A queue save to Postgres can wait out a reconnect (up to the
+    30 s connect bound) under the queue's lock, so it must not run inside
+    GitHub's 10 s delivery window, which is where admission runs with the
+    inbox off."""
     try:
         backend = backend_from_env(env)
     except QueueError as exc:
         raise ServiceError(str(exc)) from exc
     if backend == "postgres" and not env.get(DATABASE_URL_ENV, "").strip():
         raise ServiceError(f"{BACKEND_ENV}=postgres needs {DATABASE_URL_ENV}")
+    if backend == "postgres" and not inbox:
+        raise ServiceError(f"{BACKEND_ENV}=postgres needs {INBOX_ENV} on")
     return backend
 
 
