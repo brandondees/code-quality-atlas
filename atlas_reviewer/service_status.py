@@ -170,7 +170,7 @@ _OVER_CAP = "bytes"
 # a cancel, and those return the ``review deadline`` and ``superseded``
 # labels instead, so this exit names a kill from outside the service: on
 # the Fly machine that is the kernel's OOM killer (PR #1093's review on
-# 2026-12-10).
+# 2026-12-10, D1220).
 _KILLED_EXIT = "review exited -9:"
 
 _MARKER_PREFIX = "<!-- atlas-service-status: "
