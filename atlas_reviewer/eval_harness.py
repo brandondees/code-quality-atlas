@@ -247,7 +247,7 @@ def gate_failures(
         )
     if candidate.coverage_complete is not True:
         failures.append("coverage_complete is not true")
-    if candidate.unreviewed_files not in (0,):
+    if candidate.unreviewed_files != 0:
         failures.append("unreviewed_files is not 0")
     if candidate.lenses_run is None:
         failures.append("candidate does not record lenses_run")
@@ -922,7 +922,7 @@ def _head_pair_failures(
         failures.append(f"{name}: head pair run is {run}; it must record lens-fan-out")
     if candidate.coverage_complete is not True:
         failures.append(f"{name}: coverage_complete is not true")
-    if candidate.unreviewed_files not in (0,):
+    if candidate.unreviewed_files != 0:
         failures.append(f"{name}: unreviewed_files is not 0")
     if not candidate.lenses_run:
         failures.append(f"{name}: head pair does not record a lens that ran")

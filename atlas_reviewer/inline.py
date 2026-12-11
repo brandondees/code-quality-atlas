@@ -117,7 +117,7 @@ class DiffFile:
     hunks: tuple[Hunk, ...] = ()
 
     def answers_to(self, path: str) -> bool:
-        return path == self.path or path == self.old_path
+        return path in (self.path, self.old_path)
 
 
 def parse_hunks(diff: str) -> tuple[DiffFile, ...]:

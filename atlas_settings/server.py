@@ -420,5 +420,4 @@ def serve(
     # becomes a method, and the sink's first argument would be the
     # handler itself.
     Bound.log_sink = staticmethod(log_sink)
-    server = SettingsServer((host, port), Bound, max_concurrent=max_concurrent)
-    return server
+    return SettingsServer((host, port), Bound, max_concurrent=max_concurrent)
