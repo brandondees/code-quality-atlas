@@ -170,10 +170,10 @@ handler answers from the local inbox, so a wake delays admission by
 seconds and never holds a GitHub delivery open.
 
 Connections: the coordinator holds one per store it opens (the queue
-now, the round log, spend and ledgers in slice 2, so at most five), and
+now, and the Sprite ledger with slice 3, so at most two; §7.2), and
 each worker holds one while it runs. With a pool of 4 that is at most
-nine of the plan's 20, whatever `ATLAS_REVIEW_CONCURRENCY` is: the
-coordinator's worker threads share the queue's one connection.
+six of the plan's 20, whatever `ATLAS_REVIEW_CONCURRENCY` is: the
+coordinator's threads share each store's one connection.
 
 Postgres over Redis: the queue's rules are relational (a unique key per
 repository, PR and head; a pending head per PR; a supersede that must be
