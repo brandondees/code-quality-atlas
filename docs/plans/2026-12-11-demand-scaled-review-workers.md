@@ -1,8 +1,8 @@
 # Plan: scale the reviewer out with demand
 
 **Status: proposed 2026-12-11. Slice 0 (§5) is built in the PR that adds
-this plan. The runner shape (§4, Q1) waits on Brandon's choice; slices 1
-and 2 do not depend on it.**
+this plan (D1221), slice 1 in #1222 (D1222). The runner shape (§4, Q1)
+waits on Brandon's choice; slices 1 and 2 do not depend on it.**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -115,7 +115,7 @@ still shared, so the incidents in §1 move further out rather than away.
    vCPU over review children, which fixes incident 3 while reviews still
    run on the coordinator. `fly.service.toml` says 2048 MB, so the next
    deploy keeps the memory fix instead of reverting to 1024 MB.
-1. **A durable intake inbox.** The handler verifies the signature,
+1. **A durable intake inbox (built, D1222).** The handler verifies the signature,
    writes the delivery to an fsynced inbox on `/data`, and answers 202 at
    once. An intake thread admits inbox entries with the existing logic,
    with a read budget that is no longer tied to GitHub's 10-second window
