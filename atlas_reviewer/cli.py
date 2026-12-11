@@ -5536,15 +5536,14 @@ def _cmd_eval_run(args: argparse.Namespace, run: _Run) -> int:
     args.round_log = str(state_rounds)
     if not args.allow_live_inference:
         args.dry_run = True
-    else:
+    elif args.staged_python:
         # The staged interpreter is a dry-run seam (D98): the live path's
         # runners are real Sprites whose interpreters are resolved by the
         # image's own trusted-shape probe, never by a caller's flag.
-        if args.staged_python:
-            raise UsageError(
-                "--staged-python is a dry-run fixture; a live run's "
-                "interpreters are the image's own"
-            )
+        raise UsageError(
+            "--staged-python is a dry-run fixture; a live run's "
+            "interpreters are the image's own"
+        )
     if args.dry_run and not args.staged_python:
         # The decision's default (D98): the staged runner probes the
         # eval's own interpreter -- the one running this command -- so

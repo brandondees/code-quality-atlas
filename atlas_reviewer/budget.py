@@ -420,7 +420,7 @@ class ReviewBudget:
         """Known bills: finished calls that are not holds. A served call
         with no actual counts at its reservation. An in-flight call is
         not a bill yet."""
-        amount = sum(
+        return sum(
             (
                 (
                     record.actual_usd
@@ -432,7 +432,6 @@ class ReviewBudget:
             ),
             Decimal(0),
         )
-        return amount
 
     def reserve(
         self, worst_case: Decimal, ceiling_usd: Decimal | None = None

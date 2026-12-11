@@ -3213,7 +3213,7 @@ class _Handler(BaseHTTPRequestHandler):
         if inbox is not None and self.command == "POST":
             accepted = accept_delivery(
                 self.path,
-                {key: value for key, value in self.headers.items()},
+                dict(self.headers.items()),
                 body,
                 self.server.config,
                 inbox,
@@ -3230,7 +3230,7 @@ class _Handler(BaseHTTPRequestHandler):
         result = handle_delivery(
             self.command,
             self.path,
-            {key: value for key, value in self.headers.items()},
+            dict(self.headers.items()),
             body,
             self.server.config,
             self.server.board,

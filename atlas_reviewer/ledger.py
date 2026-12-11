@@ -89,7 +89,7 @@ class FileLedger:
         written before annotations existed -- every such record predates
         the second organization, so only the default backend's sweep may
         take its 404 as absence."""
-        return {name: backend for name, backend in self._entries()}
+        return dict(self._entries())
 
     def clear(self, name: str) -> None:
         with self._lock:

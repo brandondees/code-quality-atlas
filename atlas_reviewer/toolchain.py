@@ -347,8 +347,7 @@ def archive_manifest(
             outside = [
                 member.name
                 for member in members
-                if member.name != TOOLCHAIN_DIR
-                and member.name != MANIFEST_MEMBER
+                if member.name not in (TOOLCHAIN_DIR, MANIFEST_MEMBER)
                 and not member.name.startswith(TOOLCHAIN_DIR + "/")
             ]
             escapes = [
