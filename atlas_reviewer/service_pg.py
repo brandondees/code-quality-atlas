@@ -16,7 +16,7 @@ turns a second, unexpected writer into a loud error instead of a silent
 lost update. Per-job rows with leased claims come with the worker loop
 (plan §7.5, slice 3).
 
-``psycopg`` is imported lazily, so the file backend never loads it. The
+``pg8000`` (pure Python, BSD-3-Clause) is imported lazily, so the file backend never loads it. The
 connection string carries a password: it is never logged or put in an
 error message; ``where`` names only the queue.
 """
@@ -24,10 +24,12 @@ error message; ``where`` names only the queue.
 from __future__ import annotations
 
 import json
+import ssl
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Protocol
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from atlas_reviewer.service_queue import QueueError
 
@@ -74,12 +76,11 @@ class _Cursor(Protocol):
 
 
 class _Connection(Protocol):
-    @property
-    def closed(self) -> bool: ...
-
     def cursor(self) -> Any: ...
 
-    def transaction(self) -> Any: ...
+    def commit(self) -> None: ...
+
+    def rollback(self) -> None: ...
 
     def close(self) -> None: ...
 
@@ -87,25 +88,71 @@ class _Connection(Protocol):
 Connect = Callable[[str], _Connection]
 
 
-def connect(dsn: str) -> _Connection:
-    """A psycopg 3 connection in autocommit mode: each operation opens its
-    own ``transaction()`` block."""
-    import psycopg  # only the postgres backend loads it
+def connect_args(dsn: str) -> dict[str, Any]:
+    """``pg8000.dbapi.connect`` keywords for a ``postgres://`` URL.
+    ``sslmode`` follows libpq: unset, ``disable``, ``allow`` and ``prefer``
+    connect without TLS (Fly's private network is already encrypted);
+    ``require`` uses TLS without checking the certificate, as libpq does;
+    ``verify-ca`` checks the chain and ``verify-full`` the host name too."""
+    url = urlsplit(dsn)
+    if url.scheme not in {"postgres", "postgresql"} or not url.hostname:
+        raise QueueError(f"{DATABASE_URL_ENV} is not a postgres:// URL")
+    query = parse_qs(url.query)
+    sslmode = (query.get("sslmode") or [""])[0]
+    args: dict[str, Any] = {
+        "user": unquote(url.username or ""),
+        "password": unquote(url.password) if url.password is not None else None,
+        "host": url.hostname,
+        "port": url.port or 5432,
+        "database": unquote(url.path.lstrip("/")) or None,
+        "timeout": CONNECT_TIMEOUT_S,
+    }
+    if sslmode in {"", "disable", "allow", "prefer"}:
+        return args
+    if sslmode not in {"require", "verify-ca", "verify-full"}:
+        raise QueueError(f"{DATABASE_URL_ENV} has an sslmode this store cannot use")
+    context = ssl.create_default_context()
+    if sslmode != "verify-full":
+        context.check_hostname = False
+    if sslmode == "require":
+        context.verify_mode = ssl.CERT_NONE
+    args["ssl_context"] = context
+    return args
 
-    conn: _Connection = psycopg.connect(
-        dsn,
-        autocommit=True,
-        connect_timeout=CONNECT_TIMEOUT_S,
-        options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-    )
+
+def connect(dsn: str) -> _Connection:
+    """A pg8000 DB-API connection with the statement bound set. Every
+    operation is one transaction, committed or rolled back by the
+    caller."""
+    import pg8000.dbapi  # type: ignore[import-untyped]  # postgres backend only; no stubs
+
+    conn: _Connection = pg8000.dbapi.connect(**connect_args(dsn))
+    try:
+        cur = conn.cursor()
+        cur.execute(f"SET statement_timeout = {STATEMENT_TIMEOUT_MS}")
+        conn.commit()
+    except Exception:
+        conn.close()
+        raise
     return conn
+
+
+@contextmanager
+def _transaction(conn: _Connection) -> Iterator[_Cursor]:
+    cur = conn.cursor()
+    try:
+        yield cur
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
 
 
 def migrate(conn: _Connection) -> tuple[int, ...]:
     """Apply every migration the database has not recorded, in order,
     under one advisory lock. Returns the versions applied by this call."""
     applied: list[int] = []
-    with conn.transaction(), conn.cursor() as cur:
+    with _transaction(conn) as cur:
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK,))
         cur.execute(
             "CREATE TABLE IF NOT EXISTS atlas_schema ("
@@ -161,8 +208,7 @@ class PgStore:
             return row[0]
 
     def write(self, doc: dict[str, object]) -> None:
-        from psycopg.types.json import Jsonb
-
+        text = json.dumps(doc)
         with self._lock:
             expected = self._version
             try:
@@ -170,18 +216,19 @@ class PgStore:
                     if expected is None:
                         cur.execute(
                             "INSERT INTO atlas_queue (name, doc, version)"
-                            " VALUES (%s, %s, 1) ON CONFLICT (name) DO NOTHING",
-                            (self._name, Jsonb(doc)),
+                            " VALUES (%s, %s::jsonb, 1) ON CONFLICT (name) DO NOTHING",
+                            (self._name, text),
                         )
                     else:
                         cur.execute(
-                            "UPDATE atlas_queue SET doc = %s, version = version + 1,"
-                            " updated_at = now() WHERE name = %s AND version = %s",
-                            (Jsonb(doc), self._name, expected),
+                            "UPDATE atlas_queue SET doc = %s::jsonb,"
+                            " version = version + 1, updated_at = now()"
+                            " WHERE name = %s AND version = %s",
+                            (text, self._name, expected),
                         )
                     written = cur.rowcount == 1
                     if not written:
-                        written = self._already_landed(cur, doc, expected)
+                        written = self._already_landed(cur, text, expected)
             except Exception as exc:
                 self._drop()
                 raise QueueError(f"cannot save the review queue {self.where}") from exc
@@ -192,9 +239,7 @@ class PgStore:
                 )
             self._version = (expected or 0) + 1
 
-    def _already_landed(
-        self, cur: _Cursor, doc: dict[str, object], expected: int | None
-    ) -> bool:
+    def _already_landed(self, cur: _Cursor, text: str, expected: int | None) -> bool:
         """A write whose commit landed but whose reply was lost is retried
         by the Board after its save backoff; that retry finds its own
         document one version on, which is not a conflict."""
@@ -205,24 +250,33 @@ class PgStore:
         return (
             row is not None
             and int(row[1]) == (expected or 0) + 1
-            and row[0] == json.loads(json.dumps(doc))
+            and row[0] == json.loads(text)
         )
 
     @contextmanager
     def _transaction(self) -> Iterator[_Cursor]:
-        if self._conn is None or self._conn.closed:
-            self._conn = (self._connector or connect)(self._dsn)
-            migrate(self._conn)
-        with self._conn.transaction(), self._conn.cursor() as cur:
+        if self._conn is None:
+            conn = (self._connector or connect)(self._dsn)
+            try:
+                migrate(conn)
+            except Exception:
+                _close_quietly(conn)
+                raise
+            self._conn = conn
+        with _transaction(self._conn) as cur:
             yield cur
 
     def _drop(self) -> None:
         conn, self._conn = self._conn, None
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001, S110 - already failing; reconnect next time
-                pass
+            _close_quietly(conn)
+
+
+def _close_quietly(conn: _Connection) -> None:
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001, S110 - already failing; reconnect next time
+        pass
 
 
 def backend_from_env(env: dict[str, str] | Any) -> str:

@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -21,6 +21,7 @@ from atlas_reviewer.service_pg import (
     QueueConflict,
     backend_from_env,
     connect,
+    connect_args,
     migrate,
 )
 from atlas_reviewer.service_queue import Board, FileStore, JobState, QueueError
@@ -39,12 +40,6 @@ class _FakeCursor:
         self.rowcount = 0
         self._row: object = None
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
     def execute(self, query, params=()):
         if self.conn.fail_next:
             self.conn.fail_next = False
@@ -60,12 +55,12 @@ class _FakeCursor:
         elif sql.startswith("INSERT INTO atlas_queue"):
             name, doc = params
             self.rowcount = 0 if name in rows else 1
-            rows.setdefault(name, (json.loads(json.dumps(doc.obj)), 1))
+            rows.setdefault(name, (json.loads(doc), 1))
         elif sql.startswith("UPDATE atlas_queue"):
             doc, name, version = params
             current = rows.get(name)
             if current is not None and current[1] == version:
-                rows[name] = (json.loads(json.dumps(doc.obj)), version + 1)
+                rows[name] = (json.loads(doc), version + 1)
                 self.rowcount = 1
             else:
                 self.rowcount = 0
@@ -87,13 +82,17 @@ class _FakeConn:
         self.fail_next = False
         self.lose_reply_once = False
         self.opened = 0
+        self.commits = 0
+        self.rollbacks = 0
 
     def cursor(self):
         return _FakeCursor(self)
 
-    @contextmanager
-    def transaction(self):
-        yield
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
     def close(self):
         self.closed = True
@@ -166,6 +165,7 @@ def test_a_failed_operation_reconnects_on_the_next_one():
         store.read()
     assert not isinstance(caught.value, QueueConflict)
     assert conn.closed
+    assert conn.rollbacks == 1
     assert store.read() is None
     assert conn.opened == 2
 
@@ -213,6 +213,63 @@ def test_a_board_on_the_store_survives_a_restart():
     restarted = Board(PgStore("postgresql://x", connector=_connector(conn)))
     # A job left running by a stopped process is queued again (_RELOAD).
     assert restarted.states() == (("a" * 40, JobState.QUEUED),)
+
+
+def test_a_migration_that_fails_on_a_new_connection_closes_it():
+    conn = _FakeConn()
+    conn.fail_next = True
+    store = PgStore("postgresql://x", connector=_connector(conn))
+    with pytest.raises(QueueError):
+        store.read()
+    assert conn.closed
+    assert store.read() is None
+
+
+def test_connect_args_split_the_url():
+    args = connect_args("postgresql://u%40x:p%2Fw@db.flycast:6543/atlas%20q")
+    assert args == {
+        "user": "u@x",
+        "password": "p/w",
+        "host": "db.flycast",
+        "port": 6543,
+        "database": "atlas q",
+        "timeout": 30,
+    }
+    bare = connect_args("postgres://u@db")
+    assert (bare["password"], bare["port"], bare["database"]) == (None, 5432, None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "check_hostname", "verify"),
+    [
+        ("require", False, ssl.CERT_NONE),
+        ("verify-ca", False, ssl.CERT_REQUIRED),
+        ("verify-full", True, ssl.CERT_REQUIRED),
+    ],
+)
+def test_connect_args_follow_libpq_sslmode(mode, check_hostname, verify):
+    context = connect_args(f"postgres://u@db/a?sslmode={mode}")["ssl_context"]
+    assert context.check_hostname is check_hostname
+    assert context.verify_mode == verify
+
+
+def test_connect_args_without_tls_for_prefer_and_disable():
+    for mode in ("disable", "allow", "prefer"):
+        assert "ssl_context" not in connect_args(f"postgres://u@db/a?sslmode={mode}")
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "mysql://u:hunter2-secret@db/a",
+        "postgres:///a",
+        "postgres://u:hunter2-secret@db/a?sslmode=bogus",
+    ],
+)
+def test_connect_args_refuse_what_they_cannot_use_without_echoing_it(dsn):
+    with pytest.raises(QueueError) as caught:
+        connect_args(dsn)
+    assert "hunter2" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -292,3 +349,31 @@ def test_a_real_server_refuses_a_second_writer_and_round_trips():
     with pytest.raises(QueueConflict):
         first.write({"jobs": [], "n": 3})
     assert PgStore(DSN, name=name).read() == {"jobs": [], "n": 2}
+
+
+def test_connect_sets_the_statement_bound_and_closes_on_failure(monkeypatch):
+    import pg8000.dbapi
+
+    made: list[_FakeConn] = []
+    seen: list[str] = []
+
+    def fake_connect(**kwargs):
+        conn = _FakeConn()
+        conn.fail_next = bool(made)
+        made.append(conn)
+        return conn
+
+    monkeypatch.setattr(pg8000.dbapi, "connect", fake_connect)
+
+    def execute(self, query, params=()):
+        if self.conn.fail_next:
+            raise OSError("reset")
+        seen.append(query)
+
+    monkeypatch.setattr(_FakeCursor, "execute", execute)
+    conn = connect("postgres://u@db/a")
+    assert seen == ["SET statement_timeout = 15000"]
+    assert conn.commits == 1
+    with pytest.raises(OSError):
+        connect("postgres://u@db/a")
+    assert made[1].closed

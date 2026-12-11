@@ -178,7 +178,7 @@ Postgres over Redis: the queue's rules are relational (a unique key per
 repository, PR and head; a pending head per PR; a supersede that must be
 atomic with the claim), and `SELECT ... FOR UPDATE SKIP LOCKED` gives a
 safe multi-worker claim without another dependency. The client library
-is `psycopg` 3, the one new dependency.
+is `pg8000` (D1225; psycopg's LGPL-3.0 fails the license gate).
 
 ### 7.2 What moves into the store
 
@@ -240,13 +240,14 @@ thread's post step does today.
 
 ### 7.5 Slices
 
-1. **Store and schema, behind a switch.** `psycopg` 3, a schema migration
+1. **Store and schema, behind a switch.** A Postgres driver, a schema migration
    runner, and the `Board` saving through a store, with a Postgres store
    chosen by `ATLAS_QUEUE_BACKEND=postgres` (default `file`). The `Board`
    tests run against both backends, the Postgres one against a real
    server in CI. Nothing is created in production. Built as D1225: the
    queue is one versioned row for now, and the per-job lease of §7.2
-   comes with slice 3.
+   comes with slice 3. The driver is `pg8000`, not psycopg: psycopg is
+   LGPL-3.0, which the CI license gate refuses.
 2. **Round log, spend and ledgers in the store**, same switch.
 3. **The worker loop and the token endpoint**, runnable locally against
    a local Postgres.
