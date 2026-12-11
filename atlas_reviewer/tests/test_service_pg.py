@@ -325,9 +325,28 @@ def test_connect_args_follow_libpq_sslmode(mode, check_hostname, verify):
     assert context.verify_mode == verify
 
 
-def test_connect_args_without_tls_for_prefer_and_disable():
-    for mode in ("disable", "allow", "prefer"):
-        assert "ssl_context" not in connect_args(f"postgres://u@db/a?sslmode={mode}")
+def test_connect_args_disable_turns_tls_off_and_prefer_leaves_it_opportunistic():
+    disabled = connect_args("postgres://u@db/a?sslmode=disable")
+    assert disabled["ssl_context"] is False
+    for mode in ("", "allow", "prefer"):
+        query = f"?sslmode={mode}" if mode else ""
+        # pg8000's default (None) uses TLS when the server offers it.
+        assert "ssl_context" not in connect_args(f"postgres://u@db/a{query}")
+
+
+def test_a_null_queue_row_is_refused():
+    conn = _FakeConn()
+    conn.rows["queue"] = (None, 3, "w")
+    with pytest.raises(QueueError, match="null"):
+        PgStore("postgresql://x", connector=_connector(conn)).read()
+
+
+@pytest.mark.file_queue
+def test_a_queue_file_holding_null_is_refused(tmp_path):
+    path = tmp_path / "queue.json"
+    path.write_text("null", encoding="utf-8")
+    with pytest.raises(QueueError):
+        Board(path)
 
 
 @pytest.mark.parametrize(

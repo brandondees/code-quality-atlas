@@ -1135,9 +1135,14 @@ class FileStore:
         if not self.path.exists():
             return None
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise QueueError(f"cannot read the review queue {self.path}") from exc
+        if doc is None:
+            # A file holding `null` is not a missing queue: refuse it, as
+            # the loader did before the store split.
+            raise QueueError(f"review queue {self.path} has no jobs list")
+        return doc
 
     def write(self, doc: dict[str, object]) -> None:
         path = self.path

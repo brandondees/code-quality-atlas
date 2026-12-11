@@ -98,10 +98,12 @@ Connect = Callable[[str], _Connection]
 
 def connect_args(dsn: str) -> dict[str, Any]:
     """``pg8000.dbapi.connect`` keywords for a ``postgres://`` URL.
-    ``sslmode`` follows libpq: unset, ``disable``, ``allow`` and ``prefer``
-    connect without TLS (Fly's private network is already encrypted);
-    ``require`` uses TLS without checking the certificate, as libpq does;
-    ``verify-ca`` checks the chain and ``verify-full`` the host name too."""
+    ``sslmode`` follows libpq: ``disable`` never uses TLS (pg8000 needs
+    ``ssl_context=False`` for that); unset, ``allow`` and ``prefer`` use
+    TLS when the server offers it, unverified (pg8000's default, ``None``;
+    Fly's private network is already encrypted); ``require`` insists on
+    TLS without checking the certificate, as libpq does; ``verify-ca``
+    checks the chain and ``verify-full`` the host name too."""
     url = urlsplit(dsn)
     if url.scheme not in {"postgres", "postgresql"} or not url.hostname:
         raise QueueError(f"{DATABASE_URL_ENV} is not a postgres:// URL")
@@ -115,7 +117,10 @@ def connect_args(dsn: str) -> dict[str, Any]:
         "database": unquote(url.path.lstrip("/")) or None,
         "timeout": CONNECT_TIMEOUT_S,
     }
-    if sslmode in {"", "disable", "allow", "prefer"}:
+    if sslmode == "disable":
+        args["ssl_context"] = False
+        return args
+    if sslmode in {"", "allow", "prefer"}:
         return args
     if sslmode not in {"require", "verify-ca", "verify-full"}:
         raise QueueError(f"{DATABASE_URL_ENV} has an sslmode this store cannot use")
@@ -219,6 +224,8 @@ class PgStore:
             if row is None:
                 self._version = None
                 return None
+            if row[0] is None:
+                raise QueueError(f"the review queue {self.where} holds null")
             self._version = int(row[1])
             return row[0]
 
