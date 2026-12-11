@@ -589,6 +589,7 @@ def test_the_kept_heads_race_install_carries_the_identity(tmp_path):
     assert job.requested_reviewer == DECOY
 
 
+@pytest.mark.file_queue
 def test_a_bad_requested_reviewer_record_names_itself(tmp_path):
     """A queue file whose job carries a non-string pending-reviewer
     field is refused with its own message, not the retry record's: the

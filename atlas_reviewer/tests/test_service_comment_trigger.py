@@ -9,6 +9,8 @@ import json
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
 from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
@@ -568,7 +570,7 @@ def test_a_failed_save_leaves_the_reviewed_head_as_it_was(tmp_path, monkeypatch)
     def refuse(*_args, **_kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr("atlas_reviewer.service_queue._store", refuse)
+    monkeypatch.setattr(board._store, "write", refuse)
     try:
         board.enqueue(PrEvent(REPO, 7, SHA_B), request_id=11)
     except OSError:
@@ -581,6 +583,7 @@ def test_a_failed_save_leaves_the_reviewed_head_as_it_was(tmp_path, monkeypatch)
     assert again.body == b"queued\n"
 
 
+@pytest.mark.file_queue
 def test_a_queue_file_with_an_unreadable_rerun_does_not_load(tmp_path):
     path = tmp_path / "queue.json"
     path.write_text(json.dumps({"jobs": [], "reruns": [{"repo": REPO, "pr": 7}]}))
