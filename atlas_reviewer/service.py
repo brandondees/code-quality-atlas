@@ -156,6 +156,12 @@ from atlas_reviewer.service_inbox import (
     IntakeLoop,
     Outcome,
 )
+from atlas_reviewer.service_pg import (
+    BACKEND_ENV,
+    DATABASE_URL_ENV,
+    PgStore,
+    backend_from_env,
+)
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
 from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
 from atlas_reviewer.service_redeliver import start_after as start_redelivery
@@ -371,6 +377,10 @@ class ServiceConfig:
     # (ATLAS_SERVICE_INBOX=off) admits inside the webhook handler, as
     # before the inbox.
     inbox: bool = True
+    # Where the review queue lives (D1225): "file" (the JSON file on the
+    # volume, the default) or "postgres" (ATLAS_QUEUE_BACKEND=postgres,
+    # with DATABASE_URL).
+    queue_backend: str = "file"
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -3417,6 +3427,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         self_test_interval_s=self_test_interval,
         self_test_first_delay_s=self_test_delay,
         inbox=inbox_from_env(env),
+        queue_backend=_queue_backend(env, inbox=inbox_from_env(env)),
     )
 
 
@@ -3433,6 +3444,31 @@ def inbox_from_env(env: Mapping[str, str]) -> bool:
     if raw == "off":
         return False
     raise ServiceError(f"{INBOX_ENV} must be on or off")
+
+
+def _queue_backend(env: Mapping[str, str], *, inbox: bool = True) -> str:
+    """``ATLAS_QUEUE_BACKEND``: ``file`` (unset) or ``postgres``, which
+    also needs ``DATABASE_URL`` and the intake inbox. Anything else stops
+    the boot. A queue save to Postgres can wait out a reconnect (up to the
+    30 s connect bound) under the queue's lock, so it must not run inside
+    GitHub's 10 s delivery window, which is where admission runs with the
+    inbox off."""
+    try:
+        backend = backend_from_env(env)
+    except QueueError as exc:
+        raise ServiceError(str(exc)) from exc
+    if backend == "postgres" and not env.get(DATABASE_URL_ENV, "").strip():
+        raise ServiceError(f"{BACKEND_ENV}=postgres needs {DATABASE_URL_ENV}")
+    if backend == "postgres" and not inbox:
+        raise ServiceError(f"{BACKEND_ENV}=postgres needs {INBOX_ENV} on")
+    return backend
+
+
+def open_board(config: ServiceConfig, env: Mapping[str, str]) -> Board:
+    """The review queue on the backend the config names."""
+    if config.queue_backend == "postgres":
+        return Board(PgStore(env.get(DATABASE_URL_ENV, "").strip()))
+    return Board(config.state_dir / "queue.json")
 
 
 def _funding_selector(env: Mapping[str, str]) -> FundingSelector | None:
@@ -3467,6 +3503,7 @@ def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str
         "ATLAS_SPRITES2_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         ENV_STORE_KEY,
+        DATABASE_URL_ENV,
     ):
         value = env.get(name, "")
         if value:
@@ -3738,7 +3775,7 @@ def serve(
         # was complete (r1 review of #776, Major 1). main() passes the
         # holder the poster's redactor shares.
         run_secrets = RunSecrets()
-    board = Board(config.state_dir / "queue.json")
+    board = open_board(config, env)
     redactor = Redactor(
         known_secrets=_service_secrets(config, env),
         sources=(*secret_sources, run_secrets),

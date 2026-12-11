@@ -406,6 +406,7 @@ def test_a_failed_review_is_recorded_and_not_published(tmp_path):
     assert "RuntimeError" in failed[0].error
 
 
+@pytest.mark.file_queue
 def test_a_running_job_is_queued_again_after_a_restart(tmp_path):
     path = tmp_path / "queue.json"
     board = Board(path)
@@ -1771,7 +1772,6 @@ def test_stop_before_claim_does_not_claim(tmp_path):
 
 
 def test_a_failed_post_claim_save_stays_pending(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1783,7 +1783,7 @@ def test_a_failed_post_claim_save_stays_pending(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.claim_post(1.0)
     assert board.states() == ((SHA_A, JobState.POST_PENDING),)
@@ -1791,19 +1791,18 @@ def test_a_failed_post_claim_save_stays_pending(tmp_path, monkeypatch):
 
 
 def test_a_persistent_save_failure_does_not_hot_loop(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
     started = time.monotonic()
-    real = queue_mod._store
+    real = board._store.write
 
     def boom(*args, **kwargs):
         if time.monotonic() - started < 1.0:
             raise OSError("disk")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     claims = {"n": 0, "at": []}
     real_claim = board.claim
 
@@ -1850,7 +1849,6 @@ def test_a_persistent_save_failure_does_not_hot_loop(tmp_path, monkeypatch):
 
 
 def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1860,7 +1858,7 @@ def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkey
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.enqueue(
             PrEvent(REPO, 7, SHA_B), at=datetime(2026, 11, 12, 21, tzinfo=UTC)
@@ -1877,7 +1875,6 @@ def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkey
 
 
 def test_a_claim_save_error_names_the_job(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1885,7 +1882,7 @@ def test_a_claim_save_error_names_the_job(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     holder: dict[str, Worker] = {}
 
     class Sink:
@@ -1929,7 +1926,6 @@ def test_the_same_second_with_a_different_sha_is_not_stale(tmp_path):
 
 
 def test_a_post_claim_waits_out_a_failed_save(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1941,7 +1937,7 @@ def test_a_post_claim_waits_out_a_failed_save(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError):
         board._save()
     assert board.claim_post(time.time()) is None
@@ -2391,7 +2387,6 @@ def test_a_supersede_during_pause_removes_the_run_directory(tmp_path, monkeypatc
 
 
 def test_a_failed_pause_save_restores_a_superseded_post(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A), at=datetime(2026, 11, 12, 20, tzinfo=UTC))
@@ -2411,7 +2406,7 @@ def test_a_failed_pause_save_restores_a_superseded_post(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.pause_post(job)
     assert job.state is JobState.POSTING
@@ -2427,7 +2422,6 @@ def test_a_failed_pause_save_keeps_the_draft_and_the_posting_job(tmp_path, monke
     Here the call is made directly, so the claim is only that hop: the
     job stays POSTING, the draft stays, and a worker error is recorded.
     """
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     event = PrEvent(REPO, 7, SHA_A)
@@ -2446,7 +2440,7 @@ def test_a_failed_pause_save_keeps_the_draft_and_the_posting_job(tmp_path, monke
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
     assert job.state is JobState.POSTING
     assert (directory / "draft.md").exists()
@@ -2460,7 +2454,6 @@ def test_a_failed_release_save_keeps_the_running_job(tmp_path, monkeypatch):
     """The RUNNING half of the stop guard: a stop whose `release_claim`
     save fails leaves the job claimed and logs the failure. A mutant that
     guards only the POSTING branch lets the OSError escape here."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     event = PrEvent(REPO, 7, SHA_A)
@@ -2475,7 +2468,7 @@ def test_a_failed_release_save_keeps_the_running_job(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
     assert job.state is JobState.RUNNING
     assert any(
@@ -2492,7 +2485,6 @@ def test_a_job_superseded_during_a_failed_stop_save_still_settles(
     protects a plain stop's draft must not strand a superseded job. A
     mutant that swallows every failure leaves it POSTING with its run
     directory."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     event = PrEvent(REPO, 7, SHA_A)
@@ -2515,7 +2507,7 @@ def test_a_job_superseded_during_a_failed_stop_save_still_settles(
         if calls["n"] == 1:
             raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", flip_then_boom)
+    monkeypatch.setattr(board._store, "write", flip_then_boom)
     worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
     assert (SHA_A, JobState.SUPERSEDED) in board.states()
 
@@ -2545,6 +2537,7 @@ def test_a_superseded_running_job_reloads_as_superseded(tmp_path):
     assert loaded.states() == ((SHA_A, JobState.SUPERSEDED),)
 
 
+@pytest.mark.file_queue
 def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
     # Posting builds a publisher and a status publisher before it opens
     # the queue. Stub both so this test reaches the corrupt file.
@@ -3931,6 +3924,7 @@ def test_the_worker_loop_recovers_a_stranded_pending_head(tmp_path):
     assert [e.fields["sha12"] for e in queued] == [SHA_B[:12]]
 
 
+@pytest.mark.file_queue
 def test_a_stale_pending_head_is_dropped_not_installed_by_the_recovery(tmp_path):
     """The recovery's stale window (round-2 R2-F4): a pending head the
     pull request has moved past must not be installed -- it would
@@ -4100,7 +4094,6 @@ def test_a_failed_save_rolls_back_keep_head(tmp_path, monkeypatch):
     touched job's flags back, the way the enqueue/finish/begin-post
     rollback does. Mutant: the rollback dropped, which leaves a pending
     head recorded for a push the queue never acknowledged."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -4110,7 +4103,7 @@ def test_a_failed_save_rolls_back_keep_head(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.keep_head(
             PrEvent(REPO, 7, SHA_B), at=datetime(2026, 11, 12, 20, 0, tzinfo=UTC)
@@ -4128,7 +4121,6 @@ def test_a_failed_save_rolls_back_settle(tmp_path, monkeypatch):
     two-step path could not give, which this failing save is also what
     pins structurally (round-3 R3-F10). Mutant: the rollback dropped,
     which leaves a queued follow-up whose review never settled."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -4144,7 +4136,7 @@ def test_a_failed_save_rolls_back_settle(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.settle(job, JobState.DONE)
     assert job.state is JobState.RUNNING
@@ -4159,7 +4151,6 @@ def test_a_failed_save_rolls_back_the_recovery(tmp_path, monkeypatch):
     instead of half-installed in memory while absent from the queue
     file. Mutant: the rollback dropped, which leaves the appended job
     and the lost pending entry."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -4177,7 +4168,7 @@ def test_a_failed_save_rolls_back_the_recovery(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.recover_pending()
     assert board.states() == ((SHA_A, JobState.DONE),)

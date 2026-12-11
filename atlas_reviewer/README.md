@@ -107,6 +107,33 @@ boot. The pass logs one `redelivery pass` line and never stops the boot.
 It is off without the App credentials, or with
 `ATLAS_SERVICE_REDELIVER=off`.
 
+### The queue's backend: file or Postgres (D1225)
+
+The review queue is one document: its jobs, the dedupe set, each pull
+request's current and held-back head, and the last honoured `/atlas
+review` comment. By default it is `<state>/queue.json` on the volume.
+`ATLAS_QUEUE_BACKEND=postgres` keeps the same document in one row of the
+`atlas_queue` table of the database `DATABASE_URL` names (the variable
+`fly mpg attach` sets); the service applies its schema migrations at the
+first connection. Each write is a compare-and-set on the row's version,
+so a second process writing the same queue is refused with a logged
+save failure instead of overwriting it. Each write also carries a
+`write_id`, so a write whose reply was lost is recognised as this
+process's own on the next save.
+
+The connection opens at boot and stays open. A Postgres outage while
+running is a failed save, which the queue backs off and retries and
+`/health` reports; a database that cannot be read at boot stops the
+boot with exit 2, as an unreadable queue file does. The connect bound
+is 30 seconds, room for the Developer plan to wake from its idle pause,
+and a save waits it out under the queue's lock, so `postgres` needs the
+intake inbox (D1222) to keep that wait out of GitHub's delivery window.
+Any other value of `ATLAS_QUEUE_BACKEND`, `postgres` without
+`DATABASE_URL`, or `postgres` with `ATLAS_SERVICE_INBOX=off` stops the
+boot. `DATABASE_URL` is scrubbed from the service log and is not passed
+to the review child. Switching backends does not copy the queue: switch
+while it is empty.
+
 ### The comment trigger: a review on request
 
 One `issue_comment` delivery is more than acknowledged. A `created`
@@ -3840,6 +3867,7 @@ D41 records the 2026-11-12 probe that did.
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
 | `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
+| `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |

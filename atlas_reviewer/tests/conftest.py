@@ -12,6 +12,8 @@ proves the partition over the suite's real collected ids."""
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 
 import pytest
 
@@ -88,3 +90,41 @@ def _runner_retry_sleeps_do_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     no-op. A test that records the waits, or advances a fake clock, patches
     `_sleep` itself: the later patch wins."""
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+
+
+QUEUE_DATABASE_ENV = "ATLAS_TEST_DATABASE_URL"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "file_queue: reads or writes the queue's JSON file directly, so it"
+        " runs only on the file backend",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _queue_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """With `ATLAS_TEST_DATABASE_URL` set (the `reviewer-queue-postgres` CI
+    job), every `Board(path)` a test opens keeps its queue in that
+    Postgres database instead, one row per path (D1225), so the same
+    tests cover both backends. A test that inspects the JSON file itself
+    is marked `file_queue` and skipped there."""
+    dsn = os.environ.get(QUEUE_DATABASE_ENV, "")
+    if not dsn:
+        yield
+        return
+    if request.node.get_closest_marker("file_queue"):
+        pytest.skip("inspects the queue's JSON file (file backend only)")
+    from atlas_reviewer import service_queue
+    from atlas_reviewer.service_pg import PgStore
+
+    real_init = service_queue.Board.__init__
+
+    def init(self, path, **kwargs):
+        if isinstance(path, Path):
+            path = PgStore(dsn, name=str(path))
+        real_init(self, path, **kwargs)
+
+    monkeypatch.setattr(service_queue.Board, "__init__", init)
+    yield

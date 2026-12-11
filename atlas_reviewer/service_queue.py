@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Protocol
 
 from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.ledger import make_private_dirs
@@ -144,12 +145,12 @@ _SAVE_BACKOFF_S = 1.0
 class Board:
     def __init__(
         self,
-        path: Path,
+        path: Path | QueueStore,
         *,
         max_remembered: int = MAX_REMEMBERED,
         max_seen: int = MAX_SEEN,
     ) -> None:
-        self._path = path
+        self._store = FileStore(path) if isinstance(path, Path) else path
         self._cv = threading.Condition()
         self._jobs: list[Job] = []
         self._seen_order: list[tuple[str, int, str]] = []
@@ -169,8 +170,10 @@ class Board:
         self._max_seen = max_seen
         self._saves_ok = True
         self._save_retry_at = 0.0
-        if path.exists():
-            self._jobs, seen, self._heads, self._pending, self._reruns = _load(path)
+        raw = self._store.read()
+        if raw is not None:
+            loaded = _load(raw, self._store.where)
+            self._jobs, seen, self._heads, self._pending, self._reruns = loaded
             for key in seen:
                 self._remember(key)
 
@@ -1044,19 +1047,23 @@ class Board:
     def _save(self) -> None:
         self._trim()
         try:
-            _store(
-                self._path,
-                [job.as_dict() for job in self._jobs],
-                [_key_text(key) for key in self._seen_order],
-                [_head_record(key, sha, at) for key, (sha, at) in self._heads.items()],
-                [
-                    _head_record(key, sha, at)
-                    for key, (sha, at) in self._pending.items()
-                ],
-                [
-                    {"repo": repo, "pr": pr, "comment": comment}
-                    for (repo, pr), comment in self._reruns.items()
-                ],
+            self._store.write(
+                {
+                    "jobs": [job.as_dict() for job in self._jobs],
+                    "seen": [_key_text(key) for key in self._seen_order],
+                    "heads": [
+                        _head_record(key, sha, at)
+                        for key, (sha, at) in self._heads.items()
+                    ],
+                    "pending": [
+                        _head_record(key, sha, at)
+                        for key, (sha, at) in self._pending.items()
+                    ],
+                    "reruns": [
+                        {"repo": repo, "pr": pr, "comment": comment}
+                        for (repo, pr), comment in self._reruns.items()
+                    ],
+                }
             )
         except Exception:
             self._saves_ok = False
@@ -1103,40 +1110,60 @@ class Board:
         self._seen_order.append(key)
 
 
-def _store(
-    path: Path,
-    jobs: list[dict[str, object]],
-    seen: list[str],
-    heads: list[dict[str, object]],
-    pending: list[dict[str, object]],
-    reruns: list[dict[str, object]],
-) -> None:
-    make_private_dirs(path.parent)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(
-            {
-                "jobs": jobs,
-                "seen": seen,
-                "heads": heads,
-                "pending": pending,
-                "reruns": reruns,
-            },
-            handle,
-        )
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    dir_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+class QueueStore(Protocol):
+    """Where the queue document lives. ``read`` returns the parsed
+    document, or None when no queue was ever saved; ``write`` replaces it
+    whole. ``where`` names the store in error messages and never holds a
+    secret. The Board calls both under its own lock."""
+
+    where: str
+
+    def read(self) -> object | None: ...
+
+    def write(self, doc: dict[str, object]) -> None: ...
+
+
+class FileStore:
+    """The queue as one JSON file, rewritten with ``os.replace`` and an
+    fsync, mode 0600 (the only store before D1225)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.where = str(path)
+
+    def read(self) -> object | None:
+        if not self.path.exists():
+            return None
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise QueueError(f"cannot read the review queue {self.path}") from exc
+        if doc is None:
+            # A file holding `null` is not a missing queue: refuse it, as
+            # the loader did before the store split.
+            raise QueueError(f"review queue {self.path} has no jobs list")
+        return doc
+
+    def write(self, doc: dict[str, object]) -> None:
+        path = self.path
+        make_private_dirs(path.parent)
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 def _load(
-    path: Path,
+    raw: object,
+    path: str,
 ) -> tuple[
     list[Job],
     list[tuple[str, int, str]],
@@ -1144,10 +1171,6 @@ def _load(
     dict[tuple[str, int], tuple[str, datetime | None]],
     dict[tuple[str, int], int],
 ]:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise QueueError(f"cannot read the review queue {path}") from exc
     jobs = raw.get("jobs") if isinstance(raw, dict) else None
     if not isinstance(jobs, list):
         raise QueueError(f"review queue {path} has no jobs list")
@@ -1168,7 +1191,7 @@ def _load(
     return loaded, seen, heads, pending, reruns
 
 
-def _reruns(raw: object, path: Path) -> dict[tuple[str, int], int]:
+def _reruns(raw: object, path: str) -> dict[tuple[str, int], int]:
     """The last honoured `/atlas review` comment per pull request (#1112).
     A queue file written before this record existed has none."""
     if raw is None:
@@ -1193,7 +1216,7 @@ def _reruns(raw: object, path: Path) -> dict[tuple[str, int], int]:
     return reruns
 
 
-def _job(item: object, path: Path) -> Job:
+def _job(item: object, path: str) -> Job:
     if not isinstance(item, dict):
         raise QueueError(f"review queue {path} holds a non-object job")
     repo, pr, sha, state_raw = (
@@ -1250,7 +1273,7 @@ def _job(item: object, path: Path) -> Job:
     )
 
 
-def _seen(raw: object, path: Path) -> list[tuple[str, int, str]]:
+def _seen(raw: object, path: str) -> list[tuple[str, int, str]]:
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -1296,7 +1319,7 @@ def _head_record(
 
 
 def _heads(
-    raw: object, jobs: list[Job], path: Path
+    raw: object, jobs: list[Job], path: str
 ) -> dict[tuple[str, int], tuple[str, datetime | None]]:
     if raw is None:
         return _inferred_heads(jobs)
@@ -1309,7 +1332,7 @@ def _heads(
     return heads
 
 
-def _head(item: object, path: Path) -> tuple[str, int, str, datetime | None]:
+def _head(item: object, path: str) -> tuple[str, int, str, datetime | None]:
     if not isinstance(item, dict):
         raise QueueError(f"review queue {path} holds a head that is not an object")
     try:
