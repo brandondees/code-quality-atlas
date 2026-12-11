@@ -93,6 +93,20 @@ inbox that cannot be written answers 500, so GitHub records a failed
 delivery rather than an accepted one. `ATLAS_SERVICE_INBOX=off` admits
 inside the handler, as before.
 
+### Redelivering what a restart missed (D1223)
+
+While the Machine is down GitHub's delivery fails, and GitHub does not
+retry it. A few seconds after boot, the service lists the App's webhook
+deliveries from the last six hours (`GET /app/hook/deliveries`, signed
+with the App's JWT) and asks GitHub to redeliver each delivery GUID that
+never succeeded and whose newest attempt got no response, 408, 429 or a
+5xx (`POST /app/hook/deliveries/{id}/attempts`). A 4xx the service chose,
+such as a bad signature, is not retried. Each GUID is asked for at most
+twice across boots (`<state>/redelivered.json`), and at most 50 per
+boot. The pass logs one `redelivery pass` line and never stops the boot.
+It is off without the App credentials, or with
+`ATLAS_SERVICE_REDELIVER=off`.
+
 ### The comment trigger: a review on request
 
 One `issue_comment` delivery is more than acknowledged. A `created`
@@ -3825,6 +3839,7 @@ D41 records the 2026-11-12 probe that did.
 | `head_change.py` | the keep-or-cancel decision for a push that lands mid-review (#702, D79): the range's classification, the progress read back from the run's events file, the pure decision, and the live classification reads | GitHub (classification reads) |
 | `delta.py` | the delta review a kept head's follow-up runs (#702, D83): the delta scope — what is new and the resolution gate, not a lens scope — the coordinator's per-lens re-run/reuse decision, the incremental-diff highlight block, the prior findings parsed from the round record, the carry-forward turn's pieces and the composition | GitHub (the range comparison) |
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
+| `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |
