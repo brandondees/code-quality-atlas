@@ -164,6 +164,42 @@ def test_the_write_after_a_lost_reply_is_not_a_conflict(retry):
     assert conn.rows["queue"][:2] == ({"jobs": [], "n": 2}, 4)
 
 
+def test_a_landed_write_followed_by_a_failure_before_sending_still_recovers():
+    """Write A lands but its reply is lost; write B's connection fails
+    before its update reaches the server; write C still finds A."""
+    conn = _FakeConn()
+    store = PgStore("postgresql://x", connector=_connector(conn))
+    store.read()
+    store.write({"jobs": []})
+    conn.lose_reply_once = True
+    with pytest.raises(QueueError):
+        store.write({"jobs": [], "n": 1})
+    real_connector = store._connector
+
+    def refuse(dsn):
+        raise OSError("still waking")
+
+    store._connector = refuse
+    with pytest.raises(QueueError):
+        store.write({"jobs": [], "n": 2})
+    store._connector = real_connector
+    store.write({"jobs": [], "n": 3})
+    assert conn.rows["queue"][:2] == ({"jobs": [], "n": 3}, 3)
+
+
+def test_the_unconfirmed_writes_are_bounded(monkeypatch):
+    monkeypatch.setattr("atlas_reviewer.service_pg.MAX_UNSURE", 2)
+
+    def refuse(dsn):
+        raise OSError("down")
+
+    store = PgStore("postgresql://x", connector=refuse)
+    for _ in range(5):
+        with pytest.raises(QueueError):
+            store.write({"jobs": []})
+    assert len(store._unsure) == 2
+
+
 def test_a_lost_reply_whose_write_never_landed_writes_over_the_old_version():
     conn = _FakeConn()
     store = PgStore("postgresql://x", connector=_connector(conn))

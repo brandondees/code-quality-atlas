@@ -43,6 +43,12 @@ BACKENDS = ("file", "postgres")
 # wake with room to spare. A statement bound keeps a stuck query from
 # holding the queue lock forever.
 CONNECT_TIMEOUT_S = 30
+
+# Unconfirmed writes remembered at once. The Board backs off a second
+# after each failed save, so this covers minutes of a flapping link; past
+# it the oldest are forgotten and a write that landed among them shows up
+# as a conflict, the safe side.
+MAX_UNSURE = 64
 STATEMENT_TIMEOUT_MS = 15_000
 
 # One advisory lock id for the migration runner, so two processes that
@@ -188,9 +194,12 @@ class PgStore:
         self._connector = connector
         self._conn: _Connection | None = None
         self._version: int | None = None
-        # (write id, version) of a write whose outcome is unknown: the
-        # connection failed after it was sent, so it may have committed.
-        self._unsure: tuple[str, int] | None = None
+        # write id -> version of every write since the last confirmed read
+        # or write whose outcome is unknown: its connection failed, so it
+        # may have committed. Kept as a set, not only the latest, because
+        # a later attempt can fail before it reaches the server while an
+        # earlier one landed (round-2 review of #1225).
+        self._unsure: dict[str, int] = {}
         self._lock = threading.Lock()
         self.where = f"postgres:atlas_queue/{name}"
 
@@ -206,7 +215,7 @@ class PgStore:
             except Exception as exc:
                 self._drop()
                 raise QueueError(f"cannot read the review queue {self.where}") from exc
-            self._unsure = None
+            self._unsure.clear()
             if row is None:
                 self._version = None
                 return None
@@ -238,10 +247,10 @@ class PgStore:
                         )
                     written = cur.rowcount == 1
             except Exception as exc:
-                self._unsure = (write_id, (expected or 0) + 1)
+                self._remember_unsure(write_id, (expected or 0) + 1)
                 self._drop()
                 raise QueueError(f"cannot save the review queue {self.where}") from exc
-            self._unsure = None
+            self._unsure.clear()
             if not written:
                 raise QueueConflict(
                     f"the review queue {self.where} was changed by another"
@@ -249,22 +258,27 @@ class PgStore:
                 )
             self._version = (expected or 0) + 1
 
+    def _remember_unsure(self, write_id: str, version: int) -> None:
+        self._unsure[write_id] = version
+        while len(self._unsure) > MAX_UNSURE:
+            del self._unsure[next(iter(self._unsure))]
+
     def _resolve_unsure(self, cur: _Cursor, expected: int | None) -> int | None:
-        """The version to write over. After a write whose reply was lost,
-        the row may hold that write: if its write id and version match,
-        the write landed and this one replaces it (the Board may since
-        have rolled the change back, so the document need not match).
-        Any other row is left to the compare-and-set to judge."""
-        if self._unsure is None:
+        """The version to write over. After writes whose replies were
+        lost, the row may hold one of them: if its write id and version
+        match any of them, that write landed and this one replaces it (the
+        Board may since have rolled the change back, so the document need
+        not match). Any other row is left to the compare-and-set to
+        judge."""
+        if not self._unsure:
             return expected
-        write_id, version = self._unsure
         cur.execute(
             "SELECT version, write_id FROM atlas_queue WHERE name = %s",
             (self._name,),
         )
         row = cur.fetchone()
-        if row is not None and int(row[0]) == version and row[1] == write_id:
-            return version
+        if row is not None and self._unsure.get(str(row[1])) == int(row[0]):
+            return int(row[0])
         return expected
 
     @contextmanager
