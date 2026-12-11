@@ -79,6 +79,15 @@ def test_a_run_directory_round_trips_and_optional_counts_may_be_null(tmp_path: P
         (lambda body: body.update(cost_usd=math.inf), "finite number"),
         (lambda body: body.update(cost_usd=True), "finite number"),
         (
+            # Same OverflowError-before-EvalFormatError bug #1218 fixed in
+            # `_optional_confidence` (see that case below), but in
+            # `_number`: `cost_usd`/`wall_seconds` have no upper bound for
+            # a range check to reject, so the fix has to guard the
+            # `float()` conversion itself rather than rely on bounds.
+            lambda body: body.update(cost_usd=10**400),
+            "finite number",
+        ),
+        (
             lambda body: body.update(false_positive_majors=True),
             "integer that is at least 0",
         ),

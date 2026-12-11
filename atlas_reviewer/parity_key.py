@@ -990,14 +990,27 @@ def _count(value: object, name: str) -> int:
 
 
 def _number(value: object, name: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    """Unlike `_optional_confidence`'s `[0, 1]` range (bounded above, so a
+    plain comparison rejects an oversized `int` without ever calling
+    `math.isfinite` on it -- see that function's own comment), this field
+    has no upper bound: an `int` this large is legitimately `>= 0` and
+    never NaN/inf, so the same `OverflowError` the confidence fix avoided
+    (#1218) can still come from the `float()` conversion itself. Guard
+    that conversion explicitly instead of trying to rule it out by range."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise EvalFormatError(f"{name} must be a finite number that is at least 0")
-    return float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            raise EvalFormatError(f"{name} must be a finite number that is at least 0")
+        return value
+    if value < 0:
+        raise EvalFormatError(f"{name} must be a finite number that is at least 0")
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise EvalFormatError(
+            f"{name} must be a finite number that is at least 0"
+        ) from exc
 
 
 def _bool(value: object, name: str) -> bool:
