@@ -139,6 +139,7 @@ TENANT_REFUSED = "tenant-refused"
 CREDENTIALS_REFUSED = "credentials-refused"
 FUNDING_UNAVAILABLE = "funding-unavailable"
 POST_FAILED = "post-failed"
+KILLED = "killed"
 INTERNAL_ERROR = "internal-error"
 
 _REFUSAL_CLASSES = frozenset(
@@ -155,7 +156,7 @@ _REFUSAL_CLASSES = frozenset(
 # The refusal classes decide the phase a caller that knows only the error
 # string gets: a refusal means the review never ran (a neutral conclusion
 # is the honest one -- the code was not judged); a failure (deadline,
-# post-failed, internal error) means it ran and stopped. The partition is
+# post-failed, killed, internal error) means it ran and stopped. The partition is
 # `is_refusal`'s and `phase_for_error`'s.
 
 # The child's stderr tail the run error carries is untrusted, and only a
@@ -164,6 +165,13 @@ _REFUSAL_CLASSES = frozenset(
 # matched text itself is never posted.
 _SOURCE_TREE_REFUSED = "source tree refused"
 _OVER_CAP = "bytes"
+# The child's exit line when a SIGKILL the parent did not send ended it.
+# The parent's own kill (`service_run._stop`) only follows its deadline or
+# a cancel, and those return the ``review deadline`` and ``superseded``
+# labels instead, so this exit names a kill from outside the service: on
+# the Fly machine that is the kernel's OOM killer (PR #1093's review on
+# 2026-12-10).
+_KILLED_EXIT = "review exited -9:"
 
 _MARKER_PREFIX = "<!-- atlas-service-status: "
 _MARKER_SUFFIX = " -->"
@@ -221,6 +229,8 @@ def reason_class(error: str) -> str:
         return SUPERSEDED
     if error == "review deadline":
         return DEADLINE
+    if error.startswith(_KILLED_EXIT):
+        return KILLED
     if _SOURCE_TREE_REFUSED in error:
         return SIZE_CAP if _OVER_CAP in error else STAGING_REFUSED
     if error.startswith("the tenant path refused"):
@@ -349,6 +359,11 @@ _REASON_SENTENCES = {
         "The review of head `{sha12}` finished, but its advisory comment "
         "could not be posted. Nothing here is a judgment of this pull "
         "request."
+    ),
+    KILLED: (
+        "The review of head `{sha12}` was killed by the host before it "
+        "finished, most likely because it ran out of memory. It posted no "
+        "findings; nothing here is a judgment of this pull request."
     ),
     INTERNAL_ERROR: (
         "The review of head `{sha12}` stopped on an internal error. It "

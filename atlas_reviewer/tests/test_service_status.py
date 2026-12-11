@@ -39,6 +39,7 @@ from atlas_reviewer.service_status import (
     INCOMPLETE,
     INTERNAL_ERROR,
     KEY_REFUSED,
+    KILLED,
     NO_LENS,
     POST_FAILED,
     REFUSED,
@@ -400,11 +401,26 @@ def test_phase_for_error_sorts_refusals_from_failures():
         assert is_refusal(classified)
     for error, reason in (
         ("review deadline", "deadline"),
+        ("review exited -9: ", KILLED),
         ("draft parse failed: DraftParseError: x", INTERNAL_ERROR),
     ):
         phase, classified = phase_for_error(error)
         assert (phase, classified) == (FAILED, reason)
         assert not is_refusal(classified)
+
+
+def test_a_kill_from_outside_the_service_is_its_own_class():
+    """An exit the parent's own stops never produce (they return the
+    deadline and superseded labels) names the host's kill -- on Fly, the
+    OOM killer -- and its sentence says so, not "internal error"."""
+    assert reason_class("review exited -9: ") == KILLED
+    assert reason_class("review exited -9: Traceback SECRET") == KILLED
+    assert reason_class("review exited -15: ") == INTERNAL_ERROR
+    assert reason_class("review exited 9: ") == INTERNAL_ERROR
+    body = status_body(EVENT, FAILED, KILLED)
+    assert "ran out of memory" in body
+    assert "internal error" not in body
+    assert "SECRET" not in body
 
 
 def test_the_conclusions_map_the_outcomes():
