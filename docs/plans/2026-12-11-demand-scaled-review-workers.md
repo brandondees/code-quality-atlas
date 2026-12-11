@@ -4,7 +4,8 @@
 as #1221 (D1221), #1222 (D1222), #1223 (D1223); none is deployed yet. Q1 is
 answered: Brandon chose shape B, a worker pool with an external queue
 (2026-12-11). §7 is that design. Q2 is answered: the Managed Postgres
-Developer plan (2026-12-11).**
+Developer plan (2026-12-11). §7.5 slice 1 is merged as #1225 (D1225),
+switched off. Slices 2 and 3 were merged into one on 2026-12-11 (§7.2).**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -189,10 +190,30 @@ Everything two Machines must agree on:
   a row lock with a lease: a worker holds a job while it renews
   `lease_until`; a job whose lease lapses goes back to `queued`, which is
   what `_RELOAD` does today for a crashed process.
-- **The round log** (D74), read by the next head's review.
-- **The daily spend** (`DailySpend`), so the budget holds across workers.
-- **The post ledger** and the Sprite ledger, so a retry on another
-  Machine does not post twice or leak a Sprite.
+- **The Sprite ledger**, so a runner a worker could not verify gone
+  still has a record a sweep reads after that worker's Machine is gone.
+  Today the service carries each run's ledger into
+  `<state>/runners.ledger` when it drops the run directory
+  (`carry_runner_ledger`); a worker carries it into the store instead.
+
+Revised 2026-12-11, after slice 1: three things this list first named
+stay on the coordinator, because only the coordinator touches them once
+posting stays there (§7.4).
+
+- **The post ledger** is read and written only by the post step.
+- **The daily spend** is checked at admission and recorded at settle
+  (`DailySpend.record_once`, after the review child ends), both on the
+  coordinator; the worker returns the run's committed spend with its
+  result, and the coordinator records it as it does today.
+- **The round log** (D74) is read by the review child through
+  `--round-log`. The coordinator puts the pull request's prior rounds on
+  the job when a worker claims it, and the worker returns the new round
+  with its result; the coordinator appends it. A worker never holds
+  another pull request's log.
+
+So slice 2 has no consumer before workers exist, and it is folded into
+slice 3, which builds the round-log hand-off, the spend hand-back and
+the Postgres Sprite ledger with the worker loop that needs them.
 
 The installation store (S10's encrypted records) and the inbox stay on
 the coordinator's volume: only the coordinator reads them.
@@ -248,9 +269,10 @@ thread's post step does today.
    queue is one versioned row for now, and the per-job lease of §7.2
    comes with slice 3. The driver is `pg8000`, not psycopg: psycopg is
    LGPL-3.0, which the CI license gate refuses.
-2. **Round log, spend and ledgers in the store**, same switch.
+2. *(Folded into slice 3, see §7.2.)*
 3. **The worker loop and the token endpoint**, runnable locally against
-   a local Postgres.
+   a local Postgres: per-job claims with leases, the round-log hand-off,
+   the spend hand-back and the Postgres Sprite ledger.
 4. **The pool scaler and `fly.workers.toml`**, with the runbook.
 5. **Production**, on Brandon's OK: create the Developer cluster and the
    worker app, set the switch, and watch one review end to end.
