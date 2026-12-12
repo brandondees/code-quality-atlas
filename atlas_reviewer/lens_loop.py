@@ -198,6 +198,7 @@ from atlas_reviewer.grounding import (
     grounding_evidence,
     merge_grounding_results,
     scoped_results,
+    skip_slow,
     workflows_touched_in_diff,
 )
 from atlas_reviewer.lens_contract import (
@@ -2868,6 +2869,10 @@ class SharedGrounding:
     _entry: _GroundingEntry | None = None
     lenses: frozenset[str] = frozenset()
     budget_s: float | None = None
+    # The commands this review skips for timing out in its earlier
+    # rounds (D1244), command line -> not-run note; every pass of the
+    # review applies it, whichever runner runs the pass.
+    slow: Mapping[str, str] = field(default_factory=dict)
     _background: bool = False
 
     def outcome(
@@ -3003,6 +3008,7 @@ def grounding_pass(
     clock: Clock,
     budget_s: float | None,
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+    slow: Mapping[str, str] | None = None,
 ) -> GroundingOutcome:
     """The grounding pass itself, on `bridge`: the declared commands the
     head's CI runs did not back, run in the runner's disposable copies,
@@ -3039,6 +3045,10 @@ def grounding_pass(
                     "; ".join(sorted(touched)),
                 )
         backed, remaining = ci_backed_results(plan.commands, backing)
+        # A command that kept timing out in this pull request's earlier
+        # rounds is named as skipped, not run again (D1244): it would
+        # spend its whole bound and still show nothing.
+        skipped, remaining = skip_slow(remaining, slow or {})
         executed = (
             scoped_results(
                 remaining,
@@ -3053,8 +3063,15 @@ def grounding_pass(
             if remaining
             else ()
         )
-        results = merge_grounding_results(plan.commands, backed, executed)
+        results = merge_grounding_results(
+            plan.commands, {**backed, **skipped}, executed
+        )
         if note is not None:
+            if skipped:
+                note.set(
+                    "atlas.grounding.skipped_slow",
+                    "; ".join(command.command for command in skipped),
+                )
             swallowed = [
                 command.command
                 for command in plan.commands
@@ -3122,6 +3139,7 @@ def _grounding_evidence(
             clock,
             shared.budget_s if shared is not None else None,
             ci_backing,
+            shared.slow if shared is not None else None,
         )
 
     outcome = run() if shared is None else shared.outcome(run, wait_s)

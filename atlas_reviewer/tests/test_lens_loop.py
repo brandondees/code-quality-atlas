@@ -5550,6 +5550,46 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
     )
 
 
+def test_the_grounding_pass_skips_a_command_that_keeps_timing_out():
+    """D1244: a command named in the review's slow list is not run; its
+    result is the named not-run note, and the other commands still run."""
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.lens_loop import grounding_pass
+
+    suite = GroundingCommand("test", "pytest", "pytest", ".github/workflows/ci.yml")
+    lint = GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
+
+    class Bridge:
+        def __init__(self) -> None:
+            self.runs: list[list[str]] = []
+
+        def grounding_plan(self):
+            return GroundingPlan((suite, lint))
+
+        def head_files(self):
+            return {"calc.py": b"x = 1\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(GroundingResult(command, exit=0) for command in commands)
+
+    bridge = Bridge()
+    outcome = grounding_pass(
+        bridge, DIFF, frozenset({"calc.py"}), FakeClock(), None, None,
+        {"pytest": "skipped: it timed out in the last 2 reviews"},
+    )  # fmt: skip
+    assert len(bridge.runs) == 1
+    assert [line.split()[:2] for line in bridge.runs[0]] == [["ruff", "check"]]
+    assert [result.note for result in outcome.results] == [
+        "skipped: it timed out in the last 2 reviews",
+        "",
+    ]
+
+
 def test_an_edited_workflow_fails_the_ci_backing_closed():
     """The plan parses the merge-base tree's workflows, and the backing
     comes from the head's own runs: a pull request that edits its

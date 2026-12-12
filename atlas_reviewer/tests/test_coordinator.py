@@ -9531,6 +9531,83 @@ def test_the_grounding_pass_needs_a_runner_only_for_commands_it_would_run():
     )
 
 
+def test_a_command_skipped_for_being_slow_needs_no_runner():
+    """D1244: a command this pull request's earlier rounds saw time out
+    twice is skipped, so when it is the only command left the review
+    provisions no grounding runner for it."""
+    from atlas_reviewer.coordinator import _grounding_preflight
+
+    slow = {"ruff check .": "skipped: it timed out in the last 2 reviews"}
+    assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, slow) is None
+    assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, {}) is not None
+
+
+def test_the_round_record_names_the_commands_that_were_slow():
+    """D1244: the record keeps each command the bound killed or the
+    review skipped for being slow, and the skipped subset; a review with
+    no pass outcome, or whose pass failed, records None so it neither
+    extends nor ends a streak."""
+    from atlas_reviewer.coordinator import _grounding_slow
+    from atlas_reviewer.grounding import (
+        TIMED_OUT_NOTE,
+        GroundingCommand,
+        GroundingOutcome,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.rounds import SKIPPED_SLOW_LEAD
+
+    def command(line: str) -> GroundingCommand:
+        return GroundingCommand("test", line, "pytest", ".github/workflows/ci.yml")
+
+    killed, skipped, clean = command("pytest a"), command("pytest b"), command("ruff")
+    outcome = GroundingOutcome(
+        GroundingPlan((killed, skipped, clean)),
+        (
+            GroundingResult(killed, note=TIMED_OUT_NOTE),
+            GroundingResult(skipped, note=SKIPPED_SLOW_LEAD + "2 reviews"),
+            GroundingResult(clean, exit=0),
+        ),
+    )
+    assert _grounding_slow(outcome) == (("pytest a", "pytest b"), ("pytest b",))
+    assert _grounding_slow(None) == (None, ())
+    assert _grounding_slow(GroundingOutcome(GroundingPlan(()), failure="lost")) == (
+        None,
+        (),
+    )
+    assert _grounding_slow(
+        GroundingOutcome(GroundingPlan((clean,)), (GroundingResult(clean, exit=0),))
+    ) == ((), ())
+
+
+def test_the_review_reads_its_slow_commands_from_this_pull_requests_rounds(tmp_path):
+    """D1244: the skip list comes from this pull request's own earlier
+    rounds; another pull request's rounds in the same file do not count."""
+    from atlas_reviewer.coordinator import _review_context
+    from atlas_reviewer.redact import Redactor
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    def _slow_grounding(log, event):
+        return _review_context(event, (), (), log, 16_384, Redactor())[3]
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    event = EVENT
+
+    def round_of(pr: int) -> RoundRecord:
+        return RoundRecord(
+            event.repo, pr, HEAD, "lens", "COMMENT", (), False,
+            grounding_slow=("ruff check .",),
+        )  # fmt: skip
+
+    log.append(round_of(event.pr_number + 1))
+    log.append(round_of(event.pr_number + 1))
+    assert _slow_grounding(log, event) == {}
+    log.append(round_of(event.pr_number))
+    log.append(round_of(event.pr_number))
+    assert list(_slow_grounding(log, event)) == ["ruff check ."]
+    assert _slow_grounding(None, event) == {}
+
+
 def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -9553,7 +9630,7 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
         "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
     )
 
-    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing):
+    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing, slow):
         ran_on.append("background")
         return GroundingOutcome(
             GroundingPlan((command,)),

@@ -440,6 +440,26 @@ def ci_backed_results(
     return backed, tuple(remaining)
 
 
+TIMED_OUT_NOTE = "timed out"
+"""The not-run note of a command the per-command bound killed."""
+
+
+def skip_slow(
+    remaining: Sequence[GroundingCommand],
+    slow: Mapping[str, str],
+) -> tuple[dict[GroundingCommand, GroundingResult], tuple[GroundingCommand, ...]]:
+    """The commands left to run split into the ones the review skips for
+    timing out in its earlier rounds (D1244) -- each a not-run result
+    with `slow`'s note, keyed by the command line as the workflow writes
+    it -- and the rest, still to run, in order."""
+    skipped = {
+        command: GroundingResult(command, note=slow[command.command])
+        for command in remaining
+        if command.command in slow
+    }
+    return skipped, tuple(command for command in remaining if command not in skipped)
+
+
 def merge_grounding_results(
     commands: Sequence[GroundingCommand],
     backed: Mapping[GroundingCommand, GroundingResult],

@@ -90,6 +90,7 @@ from atlas_reviewer.bridge_staging import (
 from atlas_reviewer.diffs import risk_tier, split_files
 from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
 from atlas_reviewer.grounding import (
+    TIMED_OUT_NOTE,
     GroundingCommand,
     GroundingPlan,
     GroundingResult,
@@ -2977,7 +2978,7 @@ class Bridge:
         # The sibling `_run_status`'s rule decides: a killed process is a
         # timeout, so a bound-killed run is the named not-run result below.
         if run.code in (_TIMED_OUT, _KILLED):
-            return GroundingResult(command, note="timed out")
+            return GroundingResult(command, note=TIMED_OUT_NOTE)
         return GroundingResult(
             command,
             exit=run.code,

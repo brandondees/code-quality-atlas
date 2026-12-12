@@ -699,3 +699,91 @@ def test_the_limit_stop_is_fenced_back_into_the_next_round():
         (record(),), "a" * 40, 16_384, unreadable=(), scrub=lambda text: text
     )
     assert "stopped on a limit" not in plain.content.text
+
+
+# --- D1244: grounding commands that keep timing out -------------------------
+
+SUITE = "python -m pytest tests/ -q"
+
+
+def test_the_slow_command_fields_round_trip_and_an_old_line_reads_as_none():
+    stored = record(grounding_slow=(SUITE,), grounding_skipped=(SUITE,))
+    assert _parse(json.dumps(_dump(stored))) == stored
+    old = _dump(record())
+    assert "grounding_slow" not in old
+    assert _parse(json.dumps(old)).grounding_slow is None
+    ran_clean = record(grounding_slow=())
+    assert _parse(json.dumps(_dump(ran_clean))).grounding_slow == ()
+
+
+def test_a_damaged_slow_command_list_reads_as_absent_and_keeps_the_record():
+    data = _dump(record())
+    data["grounding_slow"] = [1, 2]
+    data["grounding_skipped"] = [SUITE]
+    parsed = _parse(json.dumps(data))
+    assert parsed is not None
+    assert parsed.findings == record().findings
+    assert parsed.grounding_slow is None
+    assert parsed.grounding_skipped == ()
+
+
+def test_a_record_cut_to_fit_keeps_its_slow_commands():
+    big = record(
+        findings=tuple("L1 major x.py:1 " + "y" * 400 for _ in range(40)),
+        grounding_slow=(SUITE,),
+        grounding_skipped=(SUITE,),
+    )
+    fitted = fit_record(big)
+    assert fitted.findings == ()
+    assert fitted.grounding_slow == (SUITE,)
+    assert fitted.grounding_skipped == (SUITE,)
+
+
+def _rounds(*marks: str | None) -> list[RoundRecord]:
+    """Rounds oldest first: "T" timed out, "S" skipped, "" ran clean, None
+    recorded no pass."""
+    out = []
+    for mark in marks:
+        if mark is None:
+            out.append(record())
+        else:
+            out.append(
+                record(
+                    grounding_slow=(SUITE,) if mark else (),
+                    grounding_skipped=(SUITE,) if mark == "S" else (),
+                )
+            )
+    return out
+
+
+def test_one_timeout_is_not_enough_to_skip():
+    assert rounds.slow_commands(_rounds("T")) == {}
+    assert rounds.slow_commands(_rounds("T", "", "T")) == {}
+
+
+def test_two_timeouts_in_a_row_skip_the_command_with_a_named_note():
+    skip = rounds.slow_commands(_rounds("T", "T"))
+    assert list(skip) == [SUITE]
+    assert skip[SUITE].startswith(rounds.SKIPPED_SLOW_LEAD)
+    assert "timed out in the last 2 reviews" in skip[SUITE]
+
+
+def test_a_round_with_no_pass_neither_extends_nor_breaks_the_streak():
+    assert list(rounds.slow_commands(_rounds("T", None, "T", None))) == [SUITE]
+
+
+def test_a_clean_run_ends_the_streak():
+    assert rounds.slow_commands(_rounds("T", "T", "")) == {}
+
+
+def test_the_command_runs_again_after_the_retry_count_of_skips():
+    skips = "S" * rounds.SLOW_RETRY_AFTER
+    assert rounds.slow_commands(_rounds("T", "T", *skips[:-1])) != {}
+    assert rounds.slow_commands(_rounds("T", "T", *skips)) == {}
+    # The retry timed out again: skipped again at once.
+    assert list(rounds.slow_commands(_rounds("T", "T", *skips, "T"))) == [SUITE]
+
+
+def test_no_rounds_skip_nothing():
+    assert rounds.slow_commands([]) == {}
+    assert rounds.slow_commands(_rounds(None, None)) == {}
