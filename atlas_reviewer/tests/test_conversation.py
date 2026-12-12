@@ -8,6 +8,8 @@ import json
 import pytest
 
 from atlas_reviewer.conversation import (
+    FOLDED_NOTE,
+    SERVICE_POST_MARKER,
     SUBJECT_CHARS,
     ConversationBudget,
     build_conversation,
@@ -168,6 +170,65 @@ def test_the_default_budget_keeps_every_remark_and_the_whole_body():
     assert all("z" * 6_000 in c.text.text for n in range(1, 41))
     assert c.omissions == ()
     assert (c.remarks_shown, c.remarks_total) == (40, 40)
+
+
+def post(n, author="code-quality-atlas[bot]", body=None, at=None):
+    """A review the service posted (D1246): marker in the body."""
+    text = (
+        body
+        if body is not None
+        else f"{SERVICE_POST_MARKER}k{n} -->\n" + f"finding {n} " * 500
+    )
+    return Remark(
+        f"review:{n}",
+        at or f"2026-11-06T11:{n:02d}:00Z",
+        author,
+        'review, state "COMMENTED"',
+        text,
+    )
+
+
+def test_every_service_post_but_the_newest_is_folded_to_its_heading():
+    """D1246: earlier rounds' posts fold; the newest stays whole, and so
+    does every person's remark, whatever its size (revert-check: folding
+    none, or folding the newest, fails here)."""
+    remarks = [post(1), remark(2, "human " * 400), post(3), post(4)]
+    c = build(remarks=remarks)
+    text = c.text.text
+    assert c.folded == 2
+    assert "finding 1 " not in text and "finding 3 " not in text
+    assert "finding 4 " * 500 in text
+    assert "human " * 400 in text
+    assert text.count(FOLDED_NOTE) == 2
+    assert all(f"review:{n} by" in text for n in (1, 3, 4))
+    assert c.omissions == ()
+    assert (c.remarks_shown, c.remarks_total) == (4, 4)
+
+
+def test_a_marker_by_a_person_or_in_a_comment_is_not_folded():
+    """Only a `[bot]` login's review counts: a person pasting the marker,
+    or the marker in a conversation comment, stays whole."""
+    pasted = f"{SERVICE_POST_MARKER}x -->\n" + "mine " * 300
+    remarks = [
+        post(1, author="someone", body=pasted),
+        Remark("issue_comment:2", "2026-11-06T11:02:00Z", "ci[bot]", "c", pasted),
+        post(3),
+    ]
+    c = build(remarks=remarks)
+    assert c.folded == 0
+    assert c.text.text.count("mine " * 300) == 2
+
+
+def test_the_fold_marker_is_the_posters_own():
+    from atlas_reviewer import service_post
+
+    assert service_post.marker_for("k").startswith(SERVICE_POST_MARKER)
+
+
+def test_one_service_post_is_never_folded():
+    c = build(remarks=[post(1)])
+    assert c.folded == 0
+    assert "finding 1 " * 500 in c.text.text
 
 
 def test_remarks_are_in_time_order_and_the_oldest_are_dropped_by_name():
