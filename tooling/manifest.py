@@ -40,7 +40,7 @@ class Source:
         if "#" not in self.source:
             raise ValueError(f"source must be '<path>#<section>', got {self.source!r}")
         fragment = self.source.rsplit("#", 1)[1]
-        if not fragment.isdigit():
+        if not (fragment.isascii() and fragment.isdigit()):
             raise ValueError(
                 f"source section must be a non-negative integer, got {self.source!r}"
             )

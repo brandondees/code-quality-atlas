@@ -2251,7 +2251,9 @@ def _grep_records(text: str, commit: str) -> tuple[list[tuple[str, str, str]], b
     records: list[tuple[str, str, str]] = []
     for line, rest in zip(fields[1::2], fields[2::2], strict=False):
         match, newline, after = rest.partition("\n")
-        if not (head.startswith(prefix) and line.isdigit() and newline):
+        if not (
+            head.startswith(prefix) and line.isascii() and line.isdigit() and newline
+        ):
             return records, False
         records.append((head[len(prefix) :], line, match))
         head = after
@@ -3007,9 +3009,7 @@ class Bridge:
                 raise BoundaryError(
                     f"no run reply (exit {code}): {guest_text(text, GUEST_TAIL_CHARS)}"
                 )
-        except StreamTimeoutError as exc:
-            return GroundingResult(command, note=f"the exec failed: {exc}")
-        except BoundaryError as exc:
+        except (StreamTimeoutError, BoundaryError) as exc:
             return GroundingResult(command, note=f"the exec failed: {exc}")
         stage, run = _single_run(blocks)
         if stage.code != 0:

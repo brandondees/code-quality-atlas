@@ -661,6 +661,15 @@ jobs:
       - name: format (ruff)
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
         run: ruff format --check .
+      - name: lint (ruff preview rules)
+        if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
+        # Preview-only rules that past reviews kept finding by hand (D1247):
+        # RUF027, a `{name}` template missing its f prefix. Its own step
+        # because `--preview` in the main config would also change stable
+        # rules' behavior; `--select` replaces the configured rule set, so
+        # only this rule runs here. pyproject.toml marks RUF027 external so
+        # the main step's RUF100 accepts its `noqa` markers.
+        run: ruff check --preview --select RUF027 .
       - name: type-check (mypy)
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
         # Scoped to tooling/, atlas_reviewer/ and atlas_settings/ via

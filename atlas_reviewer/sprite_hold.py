@@ -124,7 +124,7 @@ def exchange(socket_path: str, method: str, target: str, body: str) -> None:
         sock.close()
     line = bytes(data).split(b"\r\n", 1)[0]
     parts = line.split()
-    if len(parts) < 2 or not parts[1].isdigit():
+    if len(parts) < 2 or not parts[1].isdigit():  # noqa: CQA006 -- bytes.isdigit is ASCII-only
         raise RuntimeError(f"sprite task socket {method} returned no status")
     status = int(parts[1])
     allowed = {200, 201, 204, 404} if method == "DELETE" else {200, 201, 204}

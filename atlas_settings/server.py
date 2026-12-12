@@ -186,7 +186,7 @@ class SettingsServer(ThreadingHTTPServer):
             self.shutdown_request(request)
 
 
-class SettingsHandler(BaseHTTPRequestHandler):
+class SettingsHandler(BaseHTTPRequestHandler):  # noqa: CQA002 -- setup() bounds every read
     """One request. The `app`, `log_sink`, and the deadline settings are
     class attributes set by `serve`; the handler holds no per-request
     state of its own."""

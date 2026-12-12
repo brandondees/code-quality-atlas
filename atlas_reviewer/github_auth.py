@@ -132,7 +132,7 @@ class AppInstallationTokens:
         encode: Encoder = rs256,
         timeout_s: float = 30.0,
     ) -> None:
-        if not app_id.isdigit():
+        if not (app_id.isascii() and app_id.isdigit()):
             raise ValueError("GitHub App ID must be numeric")
         if installation_id < 1:
             raise ValueError("installation id must be positive")

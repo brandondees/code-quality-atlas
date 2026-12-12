@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: MIT
+# tooling/pattern_checks.py
+"""Deterministic checks for problem patterns the review lenses kept finding
+by hand (D1247). A study of 851 past service findings on this repo (the
+cost/speed track's decision-model notes, `decision-eval/phase2/RESULTS.md`,
+X5) found about a fifth catchable by a fixed rule. The two largest classes
+already became tests in #1184 (append-only logs edited in place, committed
+conflict markers); RUF027 runs as its own ruff step in CI. This module owns
+the next ones, each a small AST rule with few false positives over the
+current tree:
+
+- CQA001: a name imported and then deleted with `del` in the same body --
+  an unused import kept alive to silence the linter.
+- CQA002: an HTTP request handler class with no class-level `timeout`, so
+  a client that opens a connection and stops sending holds a handler
+  thread forever (slowloris).
+- CQA003: a stdlib network call (`urlopen`, `HTTPConnection`,
+  `HTTPSConnection`, `socket.create_connection`) with no timeout, which
+  blocks for as long as the peer likes. ruff's S113 covers `requests`.
+- CQA004: an `assert` that cannot fail -- an `or` with a truthy constant
+  operand (`assert x or True`) or a bare truthy constant.
+- CQA005: two adjacent `except` handlers of one `try` with the same body
+  and binding, which belong in one handler catching a tuple.
+- CQA006: `str.isdigit()` / `str.isnumeric()` with no `isascii()` guard on
+  the same value in the same condition: both are true for '²' or '½',
+  which `int()` rejects, so the check a boundary relies on lets a crash
+  through.
+
+CQA002, CQA003 and CQA006 skip test modules: their handlers and calls
+serve loopback fixtures, and their digit checks parse the suite's own
+inputs rather than a boundary's. A hit is silenced on its own line with
+`# noqa: CQA00N` plus a reason; ruff treats the CQA prefix as external
+(`lint.external` in pyproject.toml), so RUF100 leaves those markers alone.
+
+Run over the tracked Python files, or the paths given:
+
+    python -m tooling.pattern_checks [path ...]
+
+Each hit prints as `path:line: CODE message`, the shape the review's
+grounding pass reads. Exit 0: no hits. Exit 1: hits. Exit 2: a file that
+cannot be read or parsed."""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+RULES = {
+    "CQA001": "import kept alive with del",
+    "CQA002": "HTTP handler without a timeout",
+    "CQA003": "network call without a timeout",
+    "CQA004": "assert that cannot fail",
+    "CQA005": "duplicate except-handler body",
+    "CQA006": "isdigit/isnumeric without an isascii guard",
+}
+
+# The stdlib request handler bases whose connections read with no timeout
+# unless the subclass sets one.
+_HANDLER_BASES = frozenset(
+    {
+        "BaseHTTPRequestHandler",
+        "SimpleHTTPRequestHandler",
+        "CGIHTTPRequestHandler",
+        "StreamRequestHandler",
+    }
+)
+
+# Network calls and the 1-based position their `timeout` takes when passed
+# positionally (None: keyword-only).
+_TIMEOUT_POSITION: dict[str, int | None] = {
+    "urlopen": 3,
+    "HTTPConnection": 3,
+    "HTTPSConnection": None,
+    "create_connection": 2,
+}
+
+_UNSAFE_DIGIT_CHECKS = frozenset({"isdigit", "isnumeric"})
+
+_NOQA = re.compile(r"#\s*noqa:\s*(?P<codes>[A-Z]+\d+(?:\s*,\s*[A-Z]+\d+)*)")
+
+
+@dataclass(frozen=True)
+class Hit:
+    path: str
+    line: int
+    code: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line}: {self.code} {self.message}"
+
+
+def is_test_path(path: str) -> bool:
+    """A test module: under a `tests` directory, or named `test_*.py` /
+    `*_test.py` / `conftest.py`."""
+    parts = Path(path).parts
+    name = parts[-1] if parts else ""
+    return (
+        "tests" in parts[:-1]
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+    )
+
+
+def check_source(text: str, path: str) -> list[Hit]:
+    """Every hit in one module's source, minus those its own lines
+    silence with `# noqa: CODE`. Raises SyntaxError on unparsable
+    source."""
+    tree = ast.parse(text, filename=path)
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    found: list[tuple[int, str, str]] = []
+    found.extend(_deleted_imports(tree))
+    if not is_test_path(path):
+        found.extend(_handlers_without_timeout(tree))
+        found.extend(_calls_without_timeout(tree))
+        found.extend(_unguarded_digit_checks(tree, parents))
+    found.extend(_vacuous_asserts(tree))
+    found.extend(_duplicate_handlers(tree))
+    lines = text.splitlines()
+    hits = [
+        Hit(path, line, code, message)
+        for line, code, message in sorted(set(found))
+        if code not in _silenced(lines, line)
+    ]
+    return hits
+
+
+def _silenced(lines: Sequence[str], line: int) -> frozenset[str]:
+    """The codes a `# noqa: A1, B2` comment on the (1-based) line names."""
+    if not 1 <= line <= len(lines):
+        return frozenset()
+    match = _NOQA.search(lines[line - 1])
+    if match is None:
+        return frozenset()
+    return frozenset(code.strip() for code in match["codes"].split(","))
+
+
+def _bodies(tree: ast.AST) -> Iterator[list[ast.stmt]]:
+    """Every statement list in the tree: module, function, class, and
+    compound-statement bodies alike."""
+    for node in ast.walk(tree):
+        for field in ("body", "orelse", "finalbody"):
+            value = getattr(node, field, None)
+            if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+                yield value
+
+
+def _deleted_imports(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA001: a name an import in a body binds, deleted by a later `del`
+    in the same body."""
+    for body in _bodies(tree):
+        imported: dict[str, int] = {}
+        for stmt in body:
+            if isinstance(stmt, ast.Import | ast.ImportFrom):
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    imported[bound] = stmt.lineno
+            elif isinstance(stmt, ast.Delete):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and target.id in imported:
+                        yield (
+                            imported[target.id],
+                            "CQA001",
+                            (
+                                f"`{target.id}` is imported, then deleted on line "
+                                f"{stmt.lineno}: drop the import, or use it"
+                            ),
+                        )
+
+
+def _base_name(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _handlers_without_timeout(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA002: a direct subclass of a stdlib request handler whose class
+    body never assigns `timeout`."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if not any(_base_name(base) in _HANDLER_BASES for base in node.bases):
+            continue
+        if any(_assigns_timeout(stmt) for stmt in node.body):
+            continue
+        yield (
+            node.lineno,
+            "CQA002",
+            (
+                f"`{node.name}` sets no class-level `timeout`, so a client "
+                "that stops sending holds the handler forever"
+            ),
+        )
+
+
+def _assigns_timeout(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Assign):
+        targets = stmt.targets
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        targets = [stmt.target]
+    else:
+        return False
+    return any(isinstance(t, ast.Name) and t.id == "timeout" for t in targets)
+
+
+def _calls_without_timeout(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA003: a tabled network call given neither a `timeout` keyword,
+    a positional timeout, nor `**kwargs` that could carry one."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _base_name(node.func)
+        if name not in _TIMEOUT_POSITION:
+            continue
+        if any(kw.arg in ("timeout", None) for kw in node.keywords):
+            continue
+        position = _TIMEOUT_POSITION[name]
+        if position is not None and (
+            len(node.args) >= position
+            or any(isinstance(arg, ast.Starred) for arg in node.args)
+        ):
+            continue
+        yield (
+            node.lineno,
+            "CQA003",
+            f"`{name}(...)` has no timeout, so it waits as long as the peer likes",
+        )
+
+
+def _truthy_constant(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and bool(node.value)
+
+
+def _vacuous_asserts(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA004: an assert whose test is a truthy constant, or an `or`
+    with one among its operands."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert):
+            continue
+        test = node.test
+        vacuous = _truthy_constant(test) or (
+            isinstance(test, ast.BoolOp)
+            and isinstance(test.op, ast.Or)
+            and any(_truthy_constant(value) for value in test.values)
+        )
+        if vacuous:
+            yield (
+                node.lineno,
+                "CQA004",
+                "this assert can never fail: a truthy constant decides it",
+            )
+
+
+def _duplicate_handlers(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
+    """CQA005: adjacent handlers of one `try` with identical bodies and
+    the same bound name. Only adjacent ones: merging across a handler in
+    between could change which handler a subclass reaches."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try | ast.TryStar):
+            continue
+        for first, second in zip(node.handlers, node.handlers[1:], strict=False):
+            if first.type is None or second.type is None:
+                continue
+            if first.name != second.name:
+                continue
+            if [ast.dump(s) for s in first.body] == [ast.dump(s) for s in second.body]:
+                yield (
+                    second.lineno,
+                    "CQA005",
+                    (
+                        f"same body as the handler on line {first.lineno}: "
+                        "catch both types in one tuple"
+                    ),
+                )
+
+
+def _unguarded_digit_checks(
+    tree: ast.AST, parents: dict[ast.AST, ast.AST]
+) -> Iterator[tuple[int, str, str]]:
+    """CQA006: `x.isdigit()` / `x.isnumeric()` whose enclosing boolean
+    condition (climbing `and`/`or`/`not`) holds no `x.isascii()`."""
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _UNSAFE_DIGIT_CHECKS
+            and not node.args
+        ):
+            continue
+        receiver = node.func.value
+        if isinstance(receiver, ast.Constant):
+            continue
+        top: ast.AST = node
+        while isinstance(parents.get(top), ast.BoolOp | ast.UnaryOp):
+            top = parents[top]
+        if _has_isascii(top, ast.dump(receiver)):
+            continue
+        yield (
+            node.lineno,
+            "CQA006",
+            (
+                f"`.{node.func.attr}()` is true for '²' and other non-ASCII "
+                "digits that int() rejects: check `.isascii()` on the same "
+                "value in the same condition"
+            ),
+        )
+
+
+def _has_isascii(root: ast.AST, receiver: str) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "isascii"
+        and ast.dump(node.func.value) == receiver
+        for node in ast.walk(root)
+    )
+
+
+def tracked_python_files(root: Path = ROOT) -> list[str]:
+    """Every tracked `.py` path, relative to the repo root."""
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--", "*.py"],
+        cwd=root,
+        capture_output=True,
+        check=True,
+    )
+    return [p for p in result.stdout.decode("utf-8").split("\0") if p]
+
+
+def check_paths(paths: Sequence[str], root: Path = ROOT) -> list[Hit]:
+    """Every hit across the given repo-relative (or absolute) paths."""
+    hits: list[Hit] = []
+    for path in paths:
+        text = (root / path).read_text(encoding="utf-8")
+        hits.extend(check_source(text, path))
+    return hits
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    root = ROOT
+    try:
+        paths = (
+            [p for p in args if p.endswith(".py")]
+            if args
+            else tracked_python_files(root)
+        )
+        hits = check_paths(paths, root)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        SyntaxError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        print(f"pattern_checks: cannot check: {exc}", file=sys.stderr)
+        return 2
+    for hit in hits:
+        print(hit)
+    return 1 if hits else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

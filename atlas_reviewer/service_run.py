@@ -1530,7 +1530,8 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
     app_id = env.get("ATLAS_GITHUB_APP_ID", "")
     installation = env.get("ATLAS_GITHUB_INSTALLATION_ID", "")
     if (
-        not app_id.isdigit()
+        not app_id.isascii()
+        or not app_id.isdigit()
         or not installation.isascii()
         or not installation.isdigit()
         or int(installation) < 1
