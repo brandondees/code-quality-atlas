@@ -229,8 +229,9 @@ class GroundingCommand:
     # where its own exit is the evidence.
     failure_swallowed: bool = False
     # The step can be skipped at run time -- a step-level `if:` condition
-    # (whatever it reads), or a `shell:` override whose failure semantics
-    # the parse cannot know -- so the job's green conclusion says nothing
+    # other than `always()` or `success()`, or a `shell:` override other
+    # than `bash` and `sh` whose failure semantics the parse cannot know
+    # -- so the job's green conclusion says nothing
     # about whether this command ran at all: the command is never
     # CI-backed and reruns in the runner.
     step_skipped: bool = False
@@ -414,7 +415,8 @@ def ci_backed_results(
     the job), and no in-sprite run is spent on it -- and every other
     command (no job found, a red, skipped, cancelled or still-running
     one, or one whose step or job swallows its failure or can skip the
-    step outright -- a step-level `if:`, a `shell:` override -- where the
+    step outright -- a step-level `if:`, a `shell:` override other than
+    `bash` or `sh` -- where the
     job's green conclusion is not the command's own exit or does not
     prove it ran) is returned for the pass to execute, the fallback the
     block and the trace name. A red job backs nothing because a job's conclusion
@@ -637,10 +639,11 @@ def _workflow_commands(
             )
             # A step-level `if:` can skip the step -- the job ends green
             # over a command that never ran at the head -- so its commands
-            # are no evidence, whatever the condition reads. A job-level
+            # are no evidence, whatever the condition reads, except
+            # `always()` and `success()`, which cannot skip it. A job-level
             # `if:` needs no rule: a skipped job concludes `skipped`,
             # which backs nothing.
-            step_skipped = "if" in step
+            step_skipped = "if" in step and not _if_cannot_skip(step["if"])
             # The shell decides whether a pipeline's exit is the check's:
             # GitHub's `shell: bash` sets pipefail, the default shell does
             # not, an explicit `set -o pipefail` in the run text does, and
@@ -656,13 +659,28 @@ def _workflow_commands(
             # pipeline only when set on an earlier line (the step's own
             # `shell: bash` sets it from the first line).
             pipefail_on = shell == "bash"
-            shell_marked = shell is not None and shell != "bash"
+            # `sh` runs as `sh -e {0}`: errexit on, no pipefail -- the
+            # default shell's semantics, so it needs no mark.
+            shell_marked = shell is not None and shell not in ("bash", "sh")
             prefix = _step_prefix(step)
+            # Shell control flow (`if`/`for`/`while`/`until`/`case`/
+            # `select`) around a check can end the step green without the
+            # check having run, so a command on a line inside one is
+            # marked. The depth is the openers minus the closers
+            # (`fi`/`done`/`esac`) leading a segment, so a one-line block
+            # balances itself.
+            control_depth = 0
             for line in _joined_lines(run_text):
+                in_control = control_depth > 0
+                control_depth = max(0, control_depth + _control_depth_delta(line))
                 # The set-segments of a line govern the lines AFTER it, so
                 # the state updates before the line's own commands are
                 # classified -- a `set -o pipefail` above a pipeline makes
-                # the pipeline backable, one below it does not.
+                # the pipeline backable, one below it does not. A set to
+                # the right of a check on the same line is chained
+                # behind a `;`, `&&` or `||` after the check, which marks
+                # it; a set joined to the check by `|` is a subshell's
+                # and counts for nothing.
                 pipefail_on = _pipefail_after(pipefail_on, line)
                 chain = _CHAIN_SPLIT.split(line)
                 segments = chain[0::2]
@@ -710,9 +728,16 @@ def _workflow_commands(
                 # pipeline's own `|` is not on this list -- its exit is
                 # the last command's, adjudicated by the pipefail state.
                 chained = any(separator in ("&&", "||", ";") for separator in later)
-                piped = any(separator == "|" for separator in separators)
+                # Only a pipe at or after the classified segment makes
+                # its exit a pipeline's: the pipe joining it to the
+                # segment before it, or one in `later`. A pipe earlier in
+                # a `;` chain ends before the check starts.
+                piped = any(separator == "|" for separator in later) or (
+                    classified_index > 0 and separators[classified_index - 1] == "|"
+                )
                 failure_swallowed = (
                     step_swallows
+                    or in_control
                     or chained
                     or (piped and not pipefail_on)
                     or _disables_errexit(run_text)
@@ -733,6 +758,55 @@ def _workflow_commands(
     return commands
 
 
+_CONTROL_OPENERS = ("if", "for", "while", "until", "case", "select")
+_CONTROL_CLOSERS = ("fi", "done", "esac")
+
+
+def _segment_head(segment: str) -> str:
+    """The first word of a shell segment, or an empty string."""
+    words = segment.split()
+    return words[0] if words else ""
+
+
+_CONTROL_PREFIXES = ("then", "do", "else", "time", "!")
+"""Words that may lead a segment before its real head: `then if b`,
+`else if c`, `do while d`, `time if e` (round-1 review of #1092 follow-up:
+an opener after one of them was missed, so a later `fi` cancelled the
+outer opener and a check still inside the outer block went unmarked)."""
+
+
+def _control_depth_delta(line: str) -> int:
+    """The change in control-flow depth a run line makes: one per
+    `;`/`&&`/`||`/`|`-separated segment leading with an opener (after any
+    `then`/`do`/`else`/`time`/`!` prefix), minus one per segment leading
+    with a closer."""
+    delta = 0
+    for segment in _CHAIN_SPLIT.split(line)[0::2]:
+        words = segment.split()
+        while words and words[0] in _CONTROL_PREFIXES:
+            words = words[1:]
+        head = words[0] if words else ""
+        if head in _CONTROL_OPENERS:
+            delta += 1
+        elif head in _CONTROL_CLOSERS:
+            delta -= 1
+    return delta
+
+
+def _if_cannot_skip(value: object) -> bool:
+    """Whether a step's `if:` value is one that cannot skip the step:
+    `always()` or `success()`, bare or wrapped in `${{ }}`. `always()`
+    runs the step whatever came before; `success()` skips it only after
+    an earlier failure, which leaves the job red. Anything else,
+    including a non-string, can skip it."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    return text.lower() in ("always()", "success()")
+
+
 def _defaults_shell(mapping: Mapping[str, object]) -> str | None:
     """A mapping's `defaults.run.shell` when it names a string -- the
     workflow's or a job's own default for its steps' shells."""
@@ -748,13 +822,24 @@ def _defaults_shell(mapping: Mapping[str, object]) -> str | None:
 
 def _pipefail_after(pipefail_on: bool, line: str) -> bool:
     """The pipefail state after one run line: the line's own `set -o
-    pipefail` / `set +o pipefail` segments, else the state it inherited."""
-    for segment in _CHAIN_SPLIT.split(line):
+    pipefail` / `set +o pipefail` segments, the last one winning, else
+    the state it inherited. A `set` that is an element of a pipeline
+    (joined to a neighbour by `|`) runs in a subshell and counts for
+    nothing."""
+    parts = _CHAIN_SPLIT.split(line)
+    for index in range(0, len(parts), 2):
+        # A pipeline element runs in a subshell, so a `set` joined to its
+        # neighbour by `|` sets nothing for the line.
+        if (index > 0 and parts[index - 1] == "|") or (
+            index + 1 < len(parts) and parts[index + 1] == "|"
+        ):
+            continue
+        segment = parts[index]
         stripped = segment.strip().rstrip(";").strip() if segment else ""
         if stripped == "set -o pipefail":
-            return True
-        if stripped == "set +o pipefail":
-            return False
+            pipefail_on = True
+        elif stripped == "set +o pipefail":
+            pipefail_on = False
     return pipefail_on
 
 

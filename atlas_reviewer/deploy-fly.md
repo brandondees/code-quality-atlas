@@ -138,7 +138,8 @@ caching does not depend on that switch: Anthropic-family routes send
 `ATLAS_MAX_OUTPUT_TOKENS` overrides the per-call output cap. Unset, that
 cap is a quarter of the selected endpoints' context when their
 completion limit is larger than that quarter, and the completion limit
-otherwise. `ATLAS_MODEL` and `ATLAS_PROVIDERS` select the model and the
+otherwise, and never more than 16,000 (#959). A set value is not held to
+that 16,000. `ATLAS_MODEL` and `ATLAS_PROVIDERS` select the model and the
 `provider.only` pin. The webhook service's review child, the
 `python -m atlas_reviewer review` process, receives `ATLAS_MODEL`,
 `ATLAS_PROVIDERS`, `ATLAS_ALLOW_SAFETY_RETENTION`, `ATLAS_REQUIRE_ZDR`,
@@ -330,7 +331,7 @@ flyp machine run "$IMAGE" \
   --env ATLAS_EVENT_JSON="$EVENT" \
   --env ATLAS_HOLD_SECONDS=3600 \
   --env ATLAS_REQUIRE_ZDR=true \
-  --env ATLAS_MAX_OUTPUT_TOKENS=128000 \
+  --env ATLAS_MAX_OUTPUT_TOKENS=16000 \
   -- review --event /home/atlas/event.json \
        --out /home/atlas/out/draft.md \
        --events /home/atlas/out/events.jsonl \
@@ -339,10 +340,11 @@ flyp machine run "$IMAGE" \
 
 `ATLAS_REQUIRE_ZDR=true` is the default; set it to `false` on that
 Machine to drop the ZDR requirement. Safety Retention stays opt-in
-either way. `ATLAS_MAX_OUTPUT_TOKENS=128000` is the completion limit
-both `anthropic/claude-haiku-5.5` (the default) and
-`anthropic/claude-sonnet-5.5` report on their 1,000,000-token context,
-which is also the unset default there.
+either way. `ATLAS_MAX_OUTPUT_TOKENS=16000` is the unset default cap on
+the 1,000,000-token context that both `anthropic/claude-haiku-5.5` (the
+default) and `anthropic/claude-sonnet-5.5` report; their completion
+limit is 128,000. Setting 128000 raises the per-call worst case to about
+$2.2, so a $5 reservation halts lenses after about two turns each.
 Set another positive integer to override the per-call output cap.
 Omit either variable to keep its default.
 

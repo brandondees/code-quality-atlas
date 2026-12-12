@@ -79,6 +79,15 @@ def test_a_run_directory_round_trips_and_optional_counts_may_be_null(tmp_path: P
         (lambda body: body.update(cost_usd=math.inf), "finite number"),
         (lambda body: body.update(cost_usd=True), "finite number"),
         (
+            # Same OverflowError-before-EvalFormatError bug #1218 fixed in
+            # `_optional_confidence` (see that case below), but in
+            # `_number`: `cost_usd`/`wall_seconds` have no upper bound for
+            # a range check to reject, so the fix has to guard the
+            # `float()` conversion itself rather than rely on bounds.
+            lambda body: body.update(cost_usd=10**400),
+            "finite number",
+        ),
+        (
             lambda body: body.update(false_positive_majors=True),
             "integer that is at least 0",
         ),
@@ -106,6 +115,32 @@ def test_a_run_directory_round_trips_and_optional_counts_may_be_null(tmp_path: P
         (lambda body: body["findings"][0].update(end_line=1), "end_line must be"),
         (lambda body: body["findings"][0].pop("line"), "end_line must be"),
         (lambda body: body["findings"][0].update(lens="  "), "lens must be"),
+        (
+            lambda body: body["findings"][0].update(confidence=1.01),
+            "confidence must be",
+        ),
+        (
+            lambda body: body["findings"][0].update(confidence=-0.5),
+            "confidence must be",
+        ),
+        (
+            lambda body: body["findings"][0].update(confidence="0.5"),
+            "confidence must be",
+        ),
+        (
+            lambda body: body["findings"][0].update(confidence=float("nan")),
+            "confidence must be",
+        ),
+        (
+            # Pins a real bug (surfaced by review on PR #1218): an
+            # earlier `_optional_confidence` called `math.isfinite`
+            # before the range check, which raises `OverflowError`
+            # converting an int this large to `float` -- an
+            # unhandled exception instead of this validator's own
+            # `EvalFormatError`.
+            lambda body: body["findings"][0].update(confidence=10**400),
+            "confidence must be",
+        ),
         (lambda body: body.update(model="  "), "model must be a non-empty string"),
         (
             lambda body: body.update(head_sha="72c56eb"),
@@ -146,6 +181,30 @@ def test_a_null_lens_is_absent(tmp_path: Path):
     body["findings"][0]["lens"] = None
     (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
     assert load_runs(tmp_path)[0].findings[0].lens is None
+
+
+def test_a_findings_confidence_round_trips(tmp_path: Path):
+    """issue #907: the eval export carries a lens's own confidence."""
+    body = _payload()
+    body["findings"][0]["confidence"] = 0.6
+    (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
+    assert load_runs(tmp_path)[0].findings[0].confidence == 0.6
+
+
+def test_a_missing_confidence_key_is_absent(tmp_path: Path):
+    """A run file written before #907 has no `confidence` key at all --
+    not even a null -- and still loads, with confidence unknown."""
+    body = _payload()
+    assert "confidence" not in body["findings"][0]
+    (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
+    assert load_runs(tmp_path)[0].findings[0].confidence is None
+
+
+def test_a_null_confidence_is_absent(tmp_path: Path):
+    body = _payload()
+    body["findings"][0]["confidence"] = None
+    (tmp_path / "one.json").write_text(json.dumps(body), encoding="utf-8")
+    assert load_runs(tmp_path)[0].findings[0].confidence is None
 
 
 def test_a_mixed_case_minor_is_found_and_an_unknown_severity_is_lost(tmp_path: Path):

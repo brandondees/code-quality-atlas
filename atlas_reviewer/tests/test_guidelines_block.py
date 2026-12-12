@@ -9,8 +9,8 @@ stacked PR controls both); the content travels as repository data inside
 the review's one nonce fence and never as trusted controller text; hostile
 content -- fence-closing strings, the nonce's own shape, a guessed nonce,
 markup, an instruction -- stays inside the fence and out of the system
-prompt; and every omission (a failed read, an over-bound file, a cap or
-room cut) is named with fixed phrases and counts, never the content.
+prompt; and every omission (a failed read, an over-bound file, a block the
+room cannot hold) is named with fixed phrases and counts, never the content.
 
 Offline only: GitHub is a stub or the fixture directory, no model call, no
 network, no credential.
@@ -28,7 +28,6 @@ import pytest
 from atlas_reviewer.conversation import (
     _GUIDELINE_HEADER,
     AGENTS_MD,
-    GUIDELINE_CHARS,
     GUIDELINE_MAX_BYTES,
     GUIDELINES_LABEL,
     GUIDELINES_SOURCE,
@@ -43,11 +42,7 @@ from atlas_reviewer.ports import (
     ResponseTooLargeError,
 )
 from atlas_reviewer.prompt import RepoText, UntrustedBlock, build_prompt, fence
-from atlas_reviewer.redact import (
-    MIN_FIT_CHARS,
-    TRUNCATION_MARKER,
-    TRUNCATION_MARKER_CHARS,
-)
+from atlas_reviewer.redact import MIN_FIT_CHARS, TRUNCATION_MARKER
 from atlas_reviewer.repo_config import MAX_CHECKED_BYTES
 from atlas_reviewer.tests.helpers import FIXTURE
 
@@ -299,61 +294,63 @@ def test_invalid_utf_8_content_still_builds():
     assert omissions == ()
 
 
-def test_an_ascii_truncation_fits_the_room_in_one_build():
-    """An ASCII build truncated to the room ships at exactly the room's
-    bytes in one build: the first build is sized at the room minus the
-    marker, and the omission names that budget (the skipped-marker mutant
-    builds at the room itself, overflows by exactly the marker, and burns
-    the rebuild -- killed by the omission's budget here)."""
+def test_a_block_over_the_room_is_not_run_and_not_cut():
+    """Guideline text is instruction-shaped, so a block the room cannot
+    hold is left out whole and named, never cut to fit (#1054): no block,
+    no marker, and the omission says it was not run and names the block's
+    size (the cut-to-the-room mutant ships a marked block and names a
+    character cap instead)."""
     room = 1_000
-    block, omissions = _block_at(_Source(raw=b"# rule\n\n" + b"x" * 10_000), room)
-    assert block is not None
-    assert len(block.content.text.encode("utf-8")) <= room
-    assert any(
-        omission.limit == f"{room - TRUNCATION_MARKER_CHARS}-character cap"
-        for omission in omissions
-    )
-
-
-def test_the_multi_byte_rebuild_leaves_room_for_the_marker():
-    """The rebuild's own budget leaves room for the marker too: with a
-    1,000-character room and four-byte content, the first build (at
-    `room - marker` characters) overflows the room in bytes and the
-    rebuild lands at `(room - marker) // 4` = 240 characters -- the
-    unmarked-quarter mutant rebuilds at 250 and names the wrong budget,
-    so the omission's value is what kills it (the byte bound alone does
-    not separate the two, since both builds fit the room in bytes)."""
-    room = 1_000
-    block, omissions = _block_at(_Source(raw=("😀" * 2_000).encode()), room)
-    assert block is not None
-    assert len(block.content.text.encode("utf-8")) <= room
-    assert any(
-        omission.limit == f"{(room - TRUNCATION_MARKER_CHARS) // 4}-character cap"
-        for omission in omissions
-    )
-
-
-def test_content_over_the_cap_is_truncated_with_a_named_omission():
-    """Content past the block's own cap is cut at the cap with the
-    truncation marker, and the cut is named with both counts -- a model
-    that names no room keeps the fixed cap and the per-call token check
-    as its only bound, exactly as the conversation and CI blocks do."""
-    text = "# rule\n\n" + "x" * 20_000
-    block, omissions = _block_at(_Source(raw=text.encode()), None)
-    assert block is not None
-    content = block.content.text
-    assert len(content) <= GUIDELINE_CHARS + TRUNCATION_MARKER_CHARS
-    assert content.endswith(TRUNCATION_MARKER)
-    assert content.startswith("The reviewed repo's AGENTS.md")
-    assert "# rule" in content
+    raw = b"# rule\n\n" + b"x" * 10_000
+    block, omissions = _block_at(_Source(raw=raw), room)
+    assert block is None
     assert len(omissions) == 1
     assert omissions[0].source == GUIDELINES_SOURCE
-    assert f"{GUIDELINE_CHARS}-character cap" in omissions[0].limit
+    assert omissions[0].limit == "model input room"
+    size = len(_GUIDELINE_HEADER) + 2 + len(raw)
+    assert f"({size} bytes)" in omissions[0].detail
+    assert "not run" in omissions[0].detail
+
+
+def test_the_room_is_measured_in_bytes_not_characters():
+    """A multi-byte block whose character count fits the room but whose
+    UTF-8 bytes do not is not run: the room is the model's input bytes
+    (the length-in-characters mutant ships it over the room)."""
+    room = 1_000
+    raw = ("\U0001f600" * 300).encode()
+    assert len(raw.decode()) + len(_GUIDELINE_HEADER) + 2 < room
+    block, omissions = _block_at(_Source(raw=raw), room)
+    assert block is None
+    assert [o.limit for o in omissions] == ["model input room"]
+
+
+def test_a_block_of_exactly_the_room_goes_in_whole():
+    """The boundary: a block whose bytes equal the room fits, with no
+    omission and no marker (the off-by-one mutant, `>=`, drops it)."""
+    body = "x" * 500
+    room = len(_GUIDELINE_HEADER) + 2 + len(body)
+    block, omissions = _block_at(_Source(raw=body.encode()), room)
+    assert block is not None
+    assert len(block.content.text.encode("utf-8")) == room
+    assert omissions == ()
+
+
+def test_a_long_guidelines_file_goes_in_whole_with_no_cap():
+    """The old 16,384-character cap is gone (#1054): a 17,255-character
+    block, the size a live review hit the cap at, ships whole for a model
+    that names no room and for one whose room holds it, with the file's
+    own end intact, no truncation marker and no omission (a reinstated
+    fixed cap cuts it and names the cut)."""
+    text = "# rule\n\n" + "x" * 17_000 + "\nthe last rule\n"
     assembled = len(_GUIDELINE_HEADER) + 2 + len(text)
-    assert (
-        omissions[0].detail
-        == f"kept {GUIDELINE_CHARS} of {assembled} characters; the end was cut"
-    )
+    assert assembled > 16_384
+    for room in (None, assembled + 1_000):
+        block, omissions = _block_at(_Source(raw=text.encode()), room)
+        assert block is not None
+        assert block.content.text.endswith("the last rule\n")
+        assert len(block.content.text) == assembled
+        assert TRUNCATION_MARKER not in block.content.text
+        assert omissions == ()
 
 
 def test_a_room_below_the_fit_gate_omits_the_block_whole_by_name():
@@ -366,7 +363,7 @@ def test_a_room_below_the_fit_gate_omits_the_block_whole_by_name():
     assert len(omissions) == 1
     assert omissions[0].source == GUIDELINES_SOURCE
     assert omissions[0].limit == "model input room"
-    assert "left out" in omissions[0].detail
+    assert "not run" in omissions[0].detail
 
 
 def test_a_room_that_fits_builds_the_block_within_it():
@@ -376,20 +373,6 @@ def test_a_room_that_fits_builds_the_block_within_it():
     assert block is not None
     assert len(block.content.text.encode("utf-8")) <= 8_000
     assert omissions == ()
-
-
-def test_multi_byte_content_is_rebuilt_to_the_room():
-    """UTF-8 encodes up to four bytes per character, so a build whose
-    character count fits the room can still overflow it in bytes; the
-    assembly rebuilds once at a quarter of the room with the marker
-    counted, whose byte bound holds by construction -- the conversation
-    block's own arithmetic (D67's round 2)."""
-    source = _Source(raw=("😀" * 5_000).encode())
-    block, omissions = _block_at(source, 5_000)
-    assert block is not None
-    assert len(block.content.text.encode("utf-8")) <= 5_000
-    assert len(omissions) == 1
-    assert "character cap" in omissions[0].limit
 
 
 @pytest.mark.parametrize("room", range(1, 61))
@@ -409,19 +392,6 @@ def test_the_small_fit_band_never_crashes_and_never_ships_an_oversized_block(roo
         assert any(o.limit == "model input room" for o in omissions)
     else:
         assert len(block.content.text.encode("utf-8")) <= room
-
-
-def test_a_multi_byte_file_in_a_room_within_the_fixed_cap_is_rebuilt():
-    """A room between the marker gate and the fixed cap: a multi-byte file
-    that fits the room's character count but not its bytes is rebuilt once
-    to the room's bytes -- never shipped over the room, never dropped
-    whole when a smaller build fits."""
-    source = _Source(raw=("😀" * 4_000).encode())
-    room = 12_000
-    block, omissions = _block_at(source, room)
-    assert block is not None
-    assert len(block.content.text.encode("utf-8")) <= room
-    assert omissions
 
 
 # --- the fence: hostile content stays inside it ---

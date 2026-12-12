@@ -1534,14 +1534,14 @@ def test_a_real_finding_reaches_the_post_whole_with_fix_and_evidence():
     assert len(report.findings) == 1
     body = render_comment(report, post_key(PrEvent(REPO, 7, SHA)), lambda item: item)
     findings = body.split("## Findings", 1)[1].split("## Lenses run", 1)[0]
-    assert 'Fix: `"record the ledger write before re-arming the timer"`' in findings
+    assert "Fix: record the ledger write before re-arming the timer" in findings
     assert (
-        'Evidence: `"while True: self._timer.rearm() self._ledger.write(job)"`'
+        r"Evidence: while True: self.\_timer.rearm() self.\_ledger.write(job)"
         in findings
     )
-    assert '`"calc.py:2-3"`' in findings
+    assert "`calc.py:2-3`" in findings
     assert "..." not in findings
-    assert "\\u0060" not in findings and "\\" not in findings
+    assert "\\u0060" not in findings and '`"' not in findings
 
 
 def test_a_hostile_finding_stays_inert_in_the_post():
@@ -1558,14 +1558,15 @@ def test_a_hostile_finding_stays_inert_in_the_post():
     body = render_comment(report, post_key(PrEvent(REPO, 7, SHA)), lambda item: item)
     findings = body.split("## Findings", 1)[1].split("## Lenses run", 1)[0]
     assert "<!-- hide" not in body
-    assert "\\u003c!-- hide" in findings
-    assert "\\u0060tick\\u0060" in findings
+    assert r"\<\!-- hide" in findings
+    assert "a `tick` and" in findings
     assert "\u202e" not in body and "\\u202e" in findings
-    assert "@everyone" in findings and "- @everyone" not in body
+    assert "`@everyone`" in findings and "- @everyone" not in body
+    assert "@everyone" not in findings.replace("`@everyone`", "")
     line = next(l for l in findings.splitlines() if "@everyone" in l)
-    assert line.startswith("- **L1-F1**") and "\\u003c" in line
-    assert "\n## APPROVE" not in body
-    assert "REQUEST_CHANGES" in findings
+    assert line.startswith("- **L1-F1**") and r"\<" in line
+    assert "\n## APPROVE" not in body and r"\#\# APPROVE NOW" in line
+    assert r"REQUEST\_CHANGES spoken aloud" in findings
     assert "The draft recommended `COMMENT`." in body
 
 
@@ -2366,6 +2367,24 @@ def test_a_finding_line_round_trips_through_the_real_renderer():
     )
 
 
+def test_kept_citations_parse_when_optional_spans_are_absent():
+    """The kept citations' span (D1210) is read whether or not the line
+    carries evidence or siblings: a missing optional span is skipped,
+    not the end of the parse. Mutant: the loop stopping at the first
+    absent label, which never reaches `Also cited at:`."""
+    from atlas_reviewer.service_run import parsed_finding
+
+    parsed = parsed_finding(
+        '- **L1-F1** [minor, defect, route: eng, introduced] `"a.py:9"` '
+        '(tracing): `"x"`. Fix: `"y"`. Also cited at: `"a.py:1-2, a.py:40"`'
+        '. Also reported: `"L2-F1: z; L3-F1: w"` Merge: `"merged: L2-F1, L3-F1"`'
+    )
+    assert parsed is not None
+    assert parsed.fix == "y"
+    assert parsed.evidence == ""
+    assert parsed.also_cited_at == "a.py:1-2, a.py:40"
+
+
 def test_a_carried_finding_line_parses_without_fix_or_evidence():
     from atlas_reviewer.coordinator import _finding_line
     from atlas_reviewer.findings import MintedFinding
@@ -2454,7 +2473,8 @@ def test_the_runner_hands_the_resolved_review_limits_to_the_child(tmp_path):
     seen: dict[str, str] = {}
 
     class _Done:
-        pid = 1
+        # No pid: run_process renices a real pid, and pid 1 here would
+        # renice the test host's init when the suite runs as root.
         returncode = 1
 
         def poll(self):
@@ -2504,3 +2524,62 @@ def test_the_child_env_carries_the_installations_tier_floor():
     env = child_env(parent, installation=InstallationLimits(tier_floor="strong"))
     assert env["ATLAS_INSTALLATION_MODEL_TIER_FLOOR"] == "strong"
     assert installation_limits(env).tier_floor == "strong"
+
+
+# ------------------------------------- the review child yields the CPU
+
+
+def test_run_process_lowers_a_real_childs_priority(tmp_path):
+    # A real child: its niceness, read from inside it, is the parent's
+    # plus CHILD_NICE (capped at 19). Mutant: the lower_priority call
+    # dropped from run_process -- the child would print the parent's
+    # own niceness and the webhook handler would compete with it.
+    out = tmp_path / "nice.txt"
+    script = (
+        "import os, sys, time\n"
+        "time.sleep(0.2)\n"
+        f"open({str(out)!r}, 'w').write(str(os.nice(0)))\n"
+    )
+    code = service_run.run_process(
+        [sys.executable, "-c", script],
+        {"PATH": os.environ.get("PATH", "")},
+        threading.Event(),
+        tmp_path / "stderr.txt",
+    )
+    assert code == 0
+    expected = min(19, os.nice(0) + service_run.CHILD_NICE)
+    assert int(out.read_text()) == expected
+
+
+def test_lower_priority_leaves_a_process_without_a_pid_alone():
+    class _NoPid:
+        pass
+
+    assert service_run.lower_priority(_NoPid()) is False
+    assert service_run.lower_priority(type("P", (), {"pid": True})()) is False
+    assert service_run.lower_priority(type("P", (), {"pid": 0})()) is False
+
+
+def test_lower_priority_is_relative_to_the_parent_and_capped(monkeypatch):
+    # A parent already at nice 5 or 12: the child goes to 15 or 19, never
+    # to an absolute 10, which would be a refused priority raise for 12.
+    set_to: list[int] = []
+    monkeypatch.setattr(
+        service_run.os, "setpriority", lambda _w, _p, value: set_to.append(value)
+    )
+    proc = type("P", (), {"pid": 4242})()
+    for parent, expected in ((0, 10), (5, 15), (12, 19)):
+        monkeypatch.setattr(service_run.os, "getpriority", lambda *_a, n=parent: n)
+        assert service_run.lower_priority(proc) is True
+        assert set_to[-1] == expected
+
+
+def test_lower_priority_swallows_a_refusal(monkeypatch):
+    # A host that refuses the renice still runs the review, at the
+    # parent's priority. Mutant: the OSError allowed through -- the
+    # review would fail before it started.
+    def refuse(*_args):
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(service_run.os, "setpriority", refuse)
+    assert service_run.lower_priority(type("P", (), {"pid": 4242})()) is False

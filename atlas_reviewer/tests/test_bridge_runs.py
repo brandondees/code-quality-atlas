@@ -27,6 +27,7 @@ from atlas_reviewer.bridge import (
     _WRITE_REFUSAL,
     DEFAULT_LIMITS,
     EXEC_SLACK_S,
+    GROUNDING_BUDGET_S,
     GROUNDING_RUN_BOUND_S,
     MUTATE_STAGE_SLACK_S,
     MUTATION_SCRIPT,
@@ -1486,7 +1487,7 @@ def test_the_default_execution_caps_sit_below_the_default_call_cap():
 
 def test_the_built_argv_is_pytest_module_mode_isolated_and_fixed():
     staged = Staged(
-        "/work/bridge",
+        "/tmp/atlas-bridge",
         "/usr/bin/git",
         MappingProxyType({Rev.HEAD: "h" * 40}),
         pytest=choose_pytest(f"atlas-pytest:{PYTEST}:3.12.3\n", (PYTEST,)),
@@ -2377,6 +2378,126 @@ def test_the_resolve_exec_widens_the_ancestor_chain_it_creates_the_root_under(
     climbed = (tmp_path, tmp_path / "private", deep)
     for directory in climbed:
         assert os.stat(directory).st_mode & stat.S_IXOTH, directory
+
+
+def test_a_root_the_exec_cannot_create_fails_the_resolve_exec_by_name(tmp_path):
+    """A `mkdir` that fails used to leave the resolve exec's exit at the
+    git probe's, so staging died later on `git init` with a bare
+    "Permission denied" (live review, 2026-12-10). With a `mkdir` first
+    on PATH that refuses, the script now exits nonzero, prints the
+    root-unwritable tag with the exec's uid and the root's listing, and
+    `choose_git` raises a `BoundaryError` that names the root instead of
+    blaming git."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG, choose_git
+
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    mkdir = shims / "mkdir"
+    mkdir.write_text(
+        "#!/bin/sh\necho first-complaint >&2\necho second-complaint >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    os.chmod(mkdir, 0o755)
+    root = str(tmp_path / "bridge")
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(root, (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+    with pytest.raises(BoundaryError, match="bridge root is not writable") as raised:
+        choose_git(done.returncode, done.stdout)
+    # What names the cause rides the error: mkdir's own complaint, and
+    # the listing of the root's parents folded onto the one line.
+    # A two-line complaint folds onto the one line, so the second line
+    # (and the listings after it) survive `choose_git`'s first-line cut.
+    assert "first-complaint second-complaint" in str(raised.value)
+    assert str(tmp_path) in str(raised.value)
+    assert "\n" not in done.stdout.split(f"{ROOT_TAG}:")[1].split("\n")[0]
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root writes through a mode-0555 directory"
+)
+def test_a_root_that_exists_but_is_not_writable_fails_the_resolve_exec_by_name(
+    tmp_path,
+):
+    """The `[ -w ]` branch: `mkdir -p` succeeds because the directories
+    exist, but the exec's user cannot write the root. The script exits
+    nonzero with the root-unwritable tag, and `choose_git` names the root."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG, choose_git
+
+    root = tmp_path / "bridge"
+    (root / "trees").mkdir(parents=True)
+    os.chmod(root, 0o555)
+    try:
+        done = subprocess.run(
+            ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    finally:
+        os.chmod(root, 0o755)
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+    with pytest.raises(BoundaryError, match="bridge root is not writable"):
+        choose_git(done.returncode, done.stdout)
+
+
+def test_a_root_that_is_a_symlink_fails_the_resolve_exec_by_name(tmp_path):
+    """A name under a world-writable parent can be pre-made by anyone: a
+    symlink at the root's path must fail the probe, not be written through."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG, choose_git
+
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "trees").mkdir(parents=True)
+    root = tmp_path / "bridge"
+    root.symlink_to(elsewhere)
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+    with pytest.raises(BoundaryError, match="bridge root is not writable"):
+        choose_git(done.returncode, done.stdout)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="chown to another uid needs root")
+def test_a_root_owned_by_another_uid_fails_the_resolve_exec_by_name(tmp_path):
+    """A root another uid created first passes `mkdir -p` and `[ -w ]` (mode
+    777) but is not this exec's own: the probe fails by name."""
+    from atlas_reviewer.bridge_staging import ROOT_TAG
+
+    root = tmp_path / "bridge"
+    (root / "trees").mkdir(parents=True)
+    for d in (root, root / "trees"):
+        os.chown(d, 65534, 65534)
+        os.chmod(d, 0o777)
+    done = subprocess.run(
+        ["/bin/sh", "-c", git_resolve_script(str(root), (sys.executable,))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert f"{ROOT_TAG}:" in done.stdout
+
+
+def test_the_bridge_root_lives_under_tmp():
+    from atlas_reviewer.bridge_staging import BRIDGE_ROOT
+
+    assert BRIDGE_ROOT == "/tmp/atlas-bridge"
 
 
 def test_a_refused_ancestor_chmod_does_not_fail_the_resolve_exec(tmp_path):
@@ -3709,7 +3830,7 @@ def test_the_grounding_pass_runs_the_declared_commands_and_names_the_gaps(tmp_pa
     def body(bridge):
         plan = bridge.grounding_plan()
         ran.extend(bridge.grounding(plan.commands, clock=FakeClock()))
-        skipped.extend(bridge.grounding(plan.commands, clock=FakeClock(), budget_s=0.0))
+        skipped.extend(bridge.grounding(plan.commands, clock=FakeClock(), budget_s=1.0))
         return "done"
 
     bridge_run(tmp_path, body, source=_grounding_source(), sprites=sprites)
@@ -3723,6 +3844,12 @@ def test_the_grounding_pass_runs_the_declared_commands_and_names_the_gaps(tmp_pa
         for r in skipped
     )
     assert all(r.exit is None for r in skipped)
+    # The note carries the operator-actionable numbers and the knob's name.
+    assert all("1s left of a 1s budget" in r.note for r in skipped)
+    # ...and says where the knob really lives: the repo's REVIEW.md line,
+    # not a code constant.
+    assert all("review_grounding_budget_seconds:" in r.note for r in skipped)
+    assert all("code constant" not in r.note for r in skipped)
     # The commands run behind the no-root guard in the sandbox, exactly
     # like the bash tool's own execs: the guard's marker is in the script.
     assert any("atlas-privilege-drop failed" in argv[-1] for argv in sprites.argv_seen)
@@ -6310,7 +6437,85 @@ def test_a_command_the_remaining_wall_cannot_fit_is_named_not_clamped(tmp_path):
         "the grounding pass's remaining wall could not fit this command" in r.note
         for r in results
     )
+    assert all(
+        f"{per_command - 1:.0f}s left of a {per_command - 1:.0f}s budget, "
+        f"{per_command:.0f}s needed per command" in r.note
+        for r in results
+    )
     assert all(r.exit is None for r in results)
+
+
+class _SteppedClock:
+    """A clock whose `monotonic` reads follow a script and then hold the
+    last value: the grounding pass reads it once at its start and once
+    before each command, so `[0, 0, 300]` is "the first command took 300s"."""
+
+    def __init__(self, reads: list[float]) -> None:
+        self._reads = list(reads)
+
+    def monotonic(self) -> float:
+        return self._reads.pop(0) if len(self._reads) > 1 else self._reads[0]
+
+
+def test_the_default_grounding_budget_is_ten_minutes_and_starts_a_second_command(
+    tmp_path,
+):
+    """Issue #1012: without a repo line the pass's budget is 600s, so a
+    second command that begins 300s in (300s left, 255s needed) starts.
+    A mutant restoring the old 540s default leaves 240s there and skips
+    it."""
+    assert GROUNDING_BUDGET_S == 600
+    results: list[object] = []
+
+    def body(bridge):
+        plan = bridge.grounding_plan()
+        results.extend(
+            bridge.grounding(plan.commands, clock=_SteppedClock([0, 0, 300]))
+        )
+        return "done"
+
+    bridge_run(tmp_path, body, source=_grounding_source())
+    assert [r.ran for r in results] == [True, True]
+
+
+def test_a_configured_grounding_budget_reaches_the_pass(tmp_path):
+    """Issue #1012: `budget_s` is the pass's whole wall. At 500s the same
+    second command (200s left, 255s needed) is named, not started, and the
+    note carries the configured figure. A mutant that ignores the argument
+    for the default starts it."""
+    results: list[object] = []
+
+    def body(bridge):
+        plan = bridge.grounding(
+            bridge.grounding_plan().commands,
+            clock=_SteppedClock([0, 0, 300]),
+            budget_s=500.0,
+        )
+        results.extend(plan)
+        return "done"
+
+    bridge_run(tmp_path, body, source=_grounding_source())
+    assert [r.ran for r in results] == [True, False]
+    assert "200s left of a 500s budget" in results[1].note
+
+
+def test_an_unusable_grounding_budget_is_refused_before_anything_runs(tmp_path):
+    """Issue #1012: a zero, negative, non-finite, boolean or non-numeric
+    budget raises rather than silently running with some other figure. A
+    mutant that drops the check lets `-1` skip every command quietly and
+    `"600"` raise a TypeError instead."""
+    refused: list[object] = []
+
+    def body(bridge):
+        commands = bridge.grounding_plan().commands
+        for bad in (0, -1, float("nan"), float("inf"), True, "600"):
+            with pytest.raises(ValueError, match="grounding budget"):
+                bridge.grounding(commands, clock=FakeClock(), budget_s=bad)
+            refused.append(bad)
+        return "done"
+
+    bridge_run(tmp_path, body, source=_grounding_source())
+    assert len(refused) == 6
 
 
 def test_sweep_groups_prefer_the_tests_the_pull_request_changed_and_cap():

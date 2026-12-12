@@ -104,6 +104,37 @@ def run_toolchain(api, toolchain, *, setup=None, deadline_s=120.0, **kw):
 # --------------------------------------------------- the runner lifecycle
 
 
+def test_a_lease_backend_retries_a_failed_lease_before_the_toolchain_extract(
+    tmp_path,
+):
+    """Issue #1168, option (a), toolchain half: the provisioning lease was
+    refused on a lease-wakefulness backend, and the archive's upload and
+    extract are a quiet stretch (the long polls cover detached execs
+    only), so the lease is asked for once more before the first toolchain
+    call. Kills the mutant that drops the retry from the toolchain phase."""
+    from atlas_reviewer.ports import WAKEFULNESS_LEASE, RefusedError
+
+    class LeaseRefusedOnce(FakeSprites):
+        wakefulness = WAKEFULNESS_LEASE
+
+        def keep_awake(self, name, duration_ms):
+            first = not [c for c in self.calls if c[0] == "keep_awake"]
+            self._record("keep_awake", name, str(duration_ms))
+            if first:
+                raise RefusedError("Sprites HTTP 403 for POST keep-awake")
+
+    api = LeaseRefusedOnce(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    report = run_toolchain(api, _archive(tmp_path))
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    sequence = ops(api)
+    assert sequence.count("keep_awake") == 2, sequence
+    second = [i for i, op in enumerate(sequence) if op == "keep_awake"][1]
+    first_toolchain_call = next(
+        i for i, op in enumerate(sequence) if op in ("exec", "write_file")
+    )
+    assert second < first_toolchain_call
+
+
 def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     """The archive path's order: the upload and the extract run before the
     flip -- controller scripts over default-branch-derived content, no PR

@@ -47,6 +47,12 @@ Today's keys:
   either direction (D81 Q2 keeps D68's semantics), and the ceiling
   actually used is resolved by `review_wide.resolve_ceiling` and named
   in the draft and the post through D68's ceiling note.
+- `review_grounding_budget_seconds:` (issue #1012) -- the wall budget of
+  the grounding pre-pass that runs the repo's declared CI commands, a
+  whole number of seconds from 1 to `GROUNDING_BUDGET_MAX_S`; absent or
+  unusable, the bridge's default (600 s) stands. Read from the
+  merge-base tree like the wall line, so a PR cannot raise its own
+  budget.
 - `review_lens_include:` / `review_lens_exclude:` (D69) -- the lens
   preference that overrides the picker's guideline, applied by
   `picker`, whose protection set is the manifest's whole `tier: floor`
@@ -111,7 +117,9 @@ Today's keys:
   content is uploaded. Same token grammar as the S7 proposals, one
   addition: the program token may be the `{python}` placeholder,
   substituted with the interpreter the controller resolved by absolute
-  path. Parsed by `parse_setup_commands` from the **default branch**
+  path, or `{uv}` (the image's uv by absolute path); `{python}` may
+  also be an argument (`{uv} pip install --python {python} ...`).
+  Parsed by `parse_setup_commands` from the **default branch**
   (the same read source the S7 proposals take -- a PR that could carry
   its own setup commands would name installs into its own review's
   runner while the network is open), never from the merge-base, whose
@@ -129,6 +137,15 @@ Today's keys:
   default branch does not hold, or one over the read bound, leaves no
   setup phase with the note that says so -- never a PR-named file, and
   nothing of the PR ever reaches the setup phase.
+
+- `review_verify_commands:` (D1208) -- the commands that must exit 0
+  inside the built environment for it to count as working (`{python} -m
+  pytest --collect-only -q`). The setup commands' grammar and bounds, the
+  same default-branch read source, and the same fail-open rule: an
+  unusable line leaves no verify commands, with a named note. Parsed by
+  `parse_verify_commands`; run today only by the owner-side validator
+  (`env_validate.py`, `python -m atlas_reviewer.env_validate`), never by
+  a review.
 
 The admission-class keys (`review_base_include:` /
 `review_base_exclude:` / `review_skip_events:`, #756 and #761) are
@@ -177,6 +194,14 @@ CEILING_LINE = re.compile(r"^review_ceiling_usd:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)
 # with (D1165): whole seconds, the ceiling line's value grammar.
 WALL_LINE = re.compile(r"^review_wall_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _WALL_VALUE = re.compile(r"[0-9]{1,6}")
+# The `REVIEW.md` line the reviewed repo sets the grounding pre-pass's
+# wall budget with (issue #1012): whole seconds, the wall line's grammar,
+# held to GROUNDING_BUDGET_MAX_S -- the review wall's own default, so one
+# repo line cannot ask for a pass longer than a default review.
+GROUNDING_BUDGET_LINE = re.compile(
+    r"^review_grounding_budget_seconds:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+GROUNDING_BUDGET_MAX_S = 3600
 # The `REVIEW.md` lines the reviewed repo names its review's model tier
 # with (D1172): one of the three tier names, and a comma-separated list
 # of path patterns whose changes run on the strong tier.
@@ -221,6 +246,14 @@ _UNUSABLE_WALL_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} carries a "
     "review_wall_seconds: line that is not a whole number of seconds from 1 "
     "to 999999; it is ignored and the derived review wall stands"
+)
+# What a seen-but-unusable grounding budget line says (issue #1012):
+# fail-open, named, and the default it falls back to.
+_UNUSABLE_GROUNDING_BUDGET_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} carries a "
+    "review_grounding_budget_seconds: line that is not a whole number of "
+    f"seconds from 1 to {GROUNDING_BUDGET_MAX_S}, or has more than one; it "
+    "is ignored and the default grounding budget stands"
 )
 # What a seen-but-unusable lens preference line says (D69): the
 # guideline stands, and the note says the lines were seen and ignored.
@@ -475,6 +508,7 @@ SETUP_COMMANDS_LINE = re.compile(
 )
 SETUP_FILES_LINE = re.compile(r"^review_setup_files:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 _SETUP_PLACEHOLDER = "{python}"
+_SETUP_UV_PLACEHOLDER = "{uv}"
 _MAX_SETUP_COMMANDS = 4
 _MAX_SETUP_FILES = 4
 # A declared file's name: repo-root-relative, plain path characters, no
@@ -521,9 +555,11 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
     the bridge's own path rule refuses, or the same command twice -- with
     the one addition the setup grammar carries: the program token may be
     the `{python}` placeholder, substituted with the resolved
-    interpreter's absolute path at run time. A placeholder anywhere but
-    the program position is not a token the grammar accepts, so it is
-    unusable, like any other out-of-grammar token."""
+    interpreter's absolute path at run time, or the `{uv}` placeholder,
+    the image's own uv by absolute path; `{python}` may also stand as an
+    argument. `{uv}` anywhere but the program position is not a token
+    the grammar accepts, so it is unusable, like any other
+    out-of-grammar token."""
     if raw is None or not raw.strip():
         return None
     commands: list[tuple[str, ...]] = []
@@ -532,13 +568,17 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
         if not tokens or len(tokens) > _MAX_COMMAND_TOKENS:
             return None
         program, *args = tokens
-        if program != _SETUP_PLACEHOLDER and (
+        if program not in (_SETUP_PLACEHOLDER, _SETUP_UV_PLACEHOLDER) and (
             not _COMMAND_PROGRAM_TOKEN.fullmatch(program)
             or path_problem(program) is not None
         ):
             return None
+        # `{python}` may also stand as an argument (`{uv} pip install
+        # --python {python} ...`): the controller's own resolved path,
+        # never a repo-named one.
         if not all(
-            _COMMAND_ARG_TOKEN.fullmatch(token) and token not in _TRAVERSAL_ARGS
+            token == _SETUP_PLACEHOLDER
+            or (_COMMAND_ARG_TOKEN.fullmatch(token) and token not in _TRAVERSAL_ARGS)
             for token in args
         ):
             return None
@@ -560,7 +600,7 @@ def _unusable_setup_note(lines: int) -> str:
             "review_setup_commands: line it cannot use as the run's setup "
             "commands (a comma-separated list of declared setup commands, "
             "one line per key, the program token may be the {python} "
-            "placeholder); it is ignored and the runner runs no setup "
+            "or {uv} placeholder); it is ignored and the runner runs no setup "
             "phase -- the execution tools stay as unavailable as they "
             "were without one"
         )
@@ -569,7 +609,7 @@ def _unusable_setup_note(lines: int) -> str:
         f"{lines} review_setup_commands: lines it cannot use as the run's "
         "setup commands (a comma-separated list of declared setup "
         "commands, one line per key, the program token may be the "
-        "{python} placeholder); they are ignored and the runner runs no "
+        "{python} or {uv} placeholder); they are ignored and the runner runs no "
         "setup phase -- the execution tools stay as unavailable as they "
         "were without one"
     )
@@ -675,6 +715,86 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     return SetupRead(commands or (), files or ())
 
 
+# `review_verify_commands:` (D1208) -- the commands that must pass inside
+# the built environment for it to count as working: `pytest
+# --collect-only -q`, `ruff --version`. The setup commands' own grammar,
+# placeholders included, and the same default-branch read source. Read
+# today by the owner-side validator (`env_validate.py`) only; no review
+# runs them yet.
+VERIFY_COMMANDS_LINE = re.compile(
+    r"^review_verify_commands:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+
+
+def _unusable_verify_note(lines: int) -> str:
+    """The note for the offending `review_verify_commands:` lines: the
+    key, the condition, the count, and the default that stands -- no
+    verify commands -- and never any rejected value."""
+    if lines == 1:
+        return (
+            f"the reviewed repo's default-branch {REVIEW_MD} carries a "
+            "review_verify_commands: line it cannot use as the environment's "
+            "verify commands (a comma-separated list of commands in the "
+            "setup commands' grammar, one line per key); it is ignored and "
+            "the environment has no verify commands"
+        )
+    return (
+        f"the reviewed repo's default-branch {REVIEW_MD} carries "
+        f"{lines} review_verify_commands: lines it cannot use as the "
+        "environment's verify commands (a comma-separated list of commands "
+        "in the setup commands' grammar, one line per key); they are "
+        "ignored and the environment has no verify commands"
+    )
+
+
+@dataclass(frozen=True)
+class VerifyRead:
+    """What the reviewed repo's default-branch `REVIEW.md` declared as its
+    environment's **verify commands** (D1208): the argv tuples that must
+    exit 0 inside the built environment for it to count as working, in
+    the setup commands' grammar (`{python}` and `{uv}` placeholders
+    included). `notes` is controller text, non-empty only when a line was
+    seen and ignored; it names the key and the condition, never the
+    rejected text."""
+
+    commands: tuple[tuple[str, ...], ...]
+    notes: tuple[str, ...] = ()
+
+
+DEFAULT_VERIFY = VerifyRead((), ())
+
+
+def parse_verify_commands(text: str | None) -> VerifyRead:
+    """The `review_verify_commands:` line, parsed from one `REVIEW.md`
+    text by the setup commands' own grammar and bounds. No file or no
+    line reads as no verify commands, silently. A line that is present
+    but unusable -- an empty or out-of-grammar value, or the key more
+    than once -- drops every verify command, with the note that says so.
+    A verify line needs no setup line: a repo whose tools the image
+    already ships can still name the commands that prove them. Fence-blind,
+    exactly as the other known keys' parsers are."""
+    if text is None:
+        return DEFAULT_VERIFY
+    commands: tuple[tuple[str, ...], ...] | None = None
+    unusable = False
+    lines = 0
+    for line in text.splitlines():
+        match = VERIFY_COMMANDS_LINE.match(line)
+        if match is None:
+            continue
+        lines += 1
+        parsed = _setup_commands(match.group(1))
+        if parsed is None or commands is not None:
+            unusable = True
+        else:
+            commands = parsed
+    if unusable:
+        return VerifyRead((), (_unusable_verify_note(lines),))
+    if commands is None:
+        return DEFAULT_VERIFY
+    return VerifyRead(commands)
+
+
 def parse_post_config(text: str | None) -> PostConfigRead:
     """The service's two post-window lines, parsed from one `REVIEW.md`
     **text** -- the default-branch file the service fetches, never the
@@ -747,6 +867,17 @@ class WallRead:
     review's wall time (D1165): `value` is the repo's wall in seconds,
     None when there is none; `note` is controller text, non-empty only
     when a wall line was seen and ignored."""
+
+    value: float | None
+    note: str
+
+
+@dataclass(frozen=True)
+class GroundingBudgetRead:
+    """What the reviewed repo's merge-base `REVIEW.md` said about the
+    grounding pre-pass's wall budget (issue #1012): `value` is the repo's
+    budget in seconds, None when there is none; `note` is controller
+    text, non-empty only when a budget line was seen and ignored."""
 
     value: float | None
     note: str
@@ -849,6 +980,29 @@ def _wall_value(text: str) -> WallRead:
             return WallRead(None, _UNUSABLE_WALL_NOTE)
         found = float(int(raw))
     return WallRead(found, "")
+
+
+def _grounding_budget_value(text: str) -> GroundingBudgetRead:
+    """The `review_grounding_budget_seconds:` line's value (issue #1012).
+    One line, one value; no line reads as absent (empty note); a line
+    that is present but not a whole number of seconds from 1 to
+    `GROUNDING_BUDGET_MAX_S` -- or more than one line -- reads as
+    unusable, with the note that says so. Fence-blind, as the wall line
+    is."""
+    found: float | None = None
+    for line in text.splitlines():
+        match = GROUNDING_BUDGET_LINE.match(line)
+        if match is None:
+            continue
+        raw = (match.group(1) or "").strip()
+        if (
+            found is not None
+            or not _WALL_VALUE.fullmatch(raw)
+            or not 1 <= int(raw) <= GROUNDING_BUDGET_MAX_S
+        ):
+            return GroundingBudgetRead(None, _UNUSABLE_GROUNDING_BUDGET_NOTE)
+        found = float(int(raw))
+    return GroundingBudgetRead(found, "")
 
 
 _UNUSABLE_TIER_NOTE = (
@@ -1133,6 +1287,7 @@ _KNOWN_KEYS = frozenset(
     {
         "review_ceiling_usd",
         "review_wall_seconds",
+        "review_grounding_budget_seconds",
         "review_model_tier",
         "review_strong_paths",
         "review_fast_paths",
@@ -1152,6 +1307,7 @@ _KNOWN_KEYS = frozenset(
         "review_test_commands",
         "review_setup_commands",
         "review_setup_files",
+        "review_verify_commands",
     }
 )
 # How many distinct unsupported keys one note names; the remainder is
@@ -1260,6 +1416,7 @@ class RepoConfig:
     unsupported_notes: tuple[str, ...] = ()
     wall: WallRead = WallRead(None, "")
     model_tier: ModelTierRead = ModelTierRead()
+    grounding_budget: GroundingBudgetRead = GroundingBudgetRead(None, "")
 
 
 def read_repo_config(
@@ -1306,6 +1463,11 @@ def read_repo_config(
                 "review_fast_paths: lines, if any, were not read; the standard "
                 "model tier stands",
             ),
+            grounding_budget=GroundingBudgetRead(
+                None,
+                bound + "review_grounding_budget_seconds: line, if any, was "
+                "not read; the default grounding budget stands",
+            ),
         )
     if text is None:
         return RepoConfig(
@@ -1320,6 +1482,7 @@ def read_repo_config(
         _unsupported_notes(text),
         _wall_value(text),
         _model_tier(text),
+        _grounding_budget_value(text),
     )
 
 

@@ -87,12 +87,106 @@ ERROR_BODY_CHARS = 200
 """The bound on an error response's body excerpt: enough to name the
 failure, never a transcript."""
 
+_EXCERPT_SCAN_BYTES = 8 * 1024
+"""The body prefix `body_excerpt` decodes and scrubs, in bytes (issue
+#1048): the longest shape the scrubber's patterns know end-to-end is a
+PEM private-key block, which runs to a few KiB even for a 4096-bit RSA
+key; 8 KiB is generous headroom over that. The transport's own read cap
+(`DEFAULT_MAX_BYTES`, `http.py`) is 50 MiB, so without this bound a large
+error body pays for a full UTF-8 decode and several regex passes --
+including the unbounded-lookahead `_LOOSE_VALUE`/`_ASSIGNMENT` patterns --
+just to show `ERROR_BODY_CHARS` of it. Bounding the scan, not just the
+final cut, keeps that cost proportional to the excerpt actually shown."""
+
 _TOKEN_TAIL = re.compile(r"[A-Za-z0-9._~+/=-]+$")
 """A token-like run at a cut's end: the union of the credential character
 classes the shape scrubber's patterns know -- the bearer token's
 `._~+/=`, the JWT's dot segments, the model key's `_-`, the Sprites
 token's slash-separated segments -- so a cut can never leave a fragment
 of any shape the scrubber knows."""
+
+_NON_SPACE_TAIL = re.compile(r"\S+$")
+"""A non-whitespace run at the scan window's own boundary (issue #1048,
+round-2 review of #1193): broader than `_TOKEN_TAIL`, because an
+assignment-shaped value (`redact._ASSIGNMENT`/`_LOOSE_VALUE`) allows
+punctuation `_TOKEN_TAIL` doesn't cover (e.g. `!`) -- a `password=abc!`
+window cut has a non-token `!` as its last byte, which `_TOKEN_TAIL`
+alone would read as "the window already ends on a boundary" and wrongly
+skip the backout, leaving `password=abc` (too short for `_ASSIGNMENT`'s
+own 8-character minimum to catch) in the excerpt. `_TOKEN_TAIL` is still
+safe for the *final* cut below: by the time that cut runs, `redact()`
+has already scrubbed the complete text, so a known shape is never split
+there. The window cut runs *before* `redact()` ever sees the text, so it
+can't rely on the scrubber having already redacted a value straddling
+the boundary -- it has to drop the whole ambiguous tail itself."""
+
+_QUOTE_OPENER = re.compile(r"[=:]\s*([\"'])")
+"""A quote that opens an assignment's value (`key="`, `key: '`,
+`{"key": "`): the only quotes the window cut treats as opening a value
+that could hold spaces (issue #1048, quoted-secret follow-up), so a
+prose apostrophe (`it's`) never reads as one."""
+
+_KEY_TAIL = re.compile(r"""(?:(["'])[\w.\-\[\]]*\1|[\w.\-\[\]]*)\s*[=:]$""")
+"""The `key=` / `key:` (or `"key":`) run ending a bounded tail, backed out
+together with the open value so the excerpt never ends on a bare key.
+A quoted key needs both its quotes, so the closing quote of the
+previous value (`"abc"password="`) is not reused as a key quote
+(round-2 review of #1197). Searched only over
+`_KEY_WINDOW` characters, because an unanchored search from every offset
+of a long word-class run is quadratic on a body the remote server
+controls (round-1 review of #1197)."""
+
+_KEY_WINDOW = 128
+"""How far back from a value's opener the key is looked for. A key name
+longer than this is not a real key, so the bound loses nothing."""
+
+
+def _drop_open_quoted_value(text: str) -> str:
+    """`text` with its trailing still-open quoted assignment value (and
+    the key before it) removed, or `text` unchanged when no value is open.
+
+    Issue #1048, quoted-secret follow-up: the scan window can end inside a
+    quoted multi-word value (`password="correct horse`). The scrubber
+    redacts the complete `password="correct horse battery"` but has no
+    shape for the cut-off prefix, and `_NON_SPACE_TAIL` only backs out the
+    last word -- so `password="correct` would survive into the excerpt.
+    Walk the text the way a reader would: an opener-style quote opens a
+    value, the same quote character (not backslash-escaped) closes it,
+    and a value still open at the end is dropped from its key onward
+    (the key's own quotes included)."""
+    quote = ""
+    opened_at = -1
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        else:
+            match = _QUOTE_OPENER.match(text, i)
+            if match is not None:
+                quote = match.group(1)
+                opened_at = i
+                i = match.end()
+                continue
+        i += 1
+    if not quote:
+        return text
+    start = max(0, opened_at - _KEY_WINDOW)
+    key = _KEY_TAIL.search(text, start, opened_at + 1)
+    if key is None or (start > 0 and key.start() == start):
+        # No key, or the match begins at the window's own edge: the run
+        # before the opener is longer than the window, so it may be a
+        # credential, not a key (round-2 review of #1197: a 140-character
+        # token before `: "open value` was cut to its last 128 characters,
+        # leaving a prefix too short for the scrubber). Keep that run
+        # whole for the scrubber and drop only the `=`/`:` and the value.
+        return text[:opened_at].rstrip()
+    return text[: key.start()].rstrip()
+
 
 BODY_DETAIL_MARKER = " (body: "
 """The separator a failure detail writes before the error's body excerpt
@@ -106,17 +200,57 @@ several failures' texts around one consolidated excerpt."""
 def body_excerpt(body: bytes | None) -> str:
     """The error response's first characters, whitespace-flattened and
     bounded, for the trace span and the internal failure details (issue
-    #926). Empty when the failure carried no body. The flattened body is
-    scrubbed of its known credential shapes before the cut (issue #1047):
-    a secret the shape scrubber knows is redacted whole, so no cut can
-    split it, and the rest stays raw for the surfaces to scrub again. The
-    bound then backs out of any token-like run it would split -- unless
-    the cut already ends on a boundary, where nothing is split and the
-    final word stands -- or, when the whole cut is one run, the excerpt is
-    dropped rather than shipped split."""
+    #926). Empty when the failure carried no body. Only the first
+    `_EXCERPT_SCAN_BYTES` of the body are decoded and scrubbed (issue
+    #1048): that window holds any shape the scrubber's patterns know in
+    full, so the redaction guarantee below is unchanged, but the work
+    stays bounded instead of scaling with a body the transport let
+    through at up to 50 MiB. When the window itself is the cut (the body
+    is longer than the window) *and* a non-whitespace run actually
+    straddles it, that whole trailing run is backed out of the decoded
+    text *before* it reaches the scrubber, the same shape of fragment
+    the final cut below guards against -- otherwise a credential or an
+    assignment-shaped value split by the window, not the final cut,
+    could be too short for the scrubber's own patterns to recognise
+    (`_NON_SPACE_TAIL`'s own docstring has the `password=abc!defgh`
+    repro that motivated using it here instead of `_TOKEN_TAIL`), and a
+    body whose flattened, window-cut text is already under
+    `ERROR_BODY_CHARS` would reach `return text` without ever exercising
+    that cut's own backout.
+    The flattened body is scrubbed of its known credential shapes before
+    the cut (issue #1047): a secret the shape scrubber knows is redacted
+    whole, so no cut can split it, and the rest stays raw for the
+    surfaces to scrub again. The bound then backs out of any token-like
+    run it would split -- unless the cut already ends on a boundary,
+    where nothing is split and the final word stands -- or, when the
+    whole cut is one run, the excerpt is dropped rather than shipped
+    split."""
     if not body:
         return ""
-    text = " ".join(body.decode("utf-8", errors="replace").split())
+    window_cut = len(body) > _EXCERPT_SCAN_BYTES
+    text = " ".join(
+        body[:_EXCERPT_SCAN_BYTES].decode("utf-8", errors="replace").split()
+    )
+    if window_cut:
+        # A word or value only straddles the window if the last byte the
+        # window keeps AND the first byte it drops are both non-space;
+        # decoded one at a time so an incomplete multi-byte sequence at
+        # either edge reads as a replacement character, which also
+        # counts as non-space (the conservative direction: back out when
+        # uncertain). When the window's own last byte is already
+        # whitespace, whatever preceded it ended inside the window on
+        # its own, and the final word stands -- the same "ends on a
+        # boundary" case the final cut below makes (round-2 review nit
+        # on #1191).
+        edge = body[_EXCERPT_SCAN_BYTES - 1 : _EXCERPT_SCAN_BYTES].decode(
+            "utf-8", errors="replace"
+        )
+        dropped_byte = body[_EXCERPT_SCAN_BYTES : _EXCERPT_SCAN_BYTES + 1].decode(
+            "utf-8", errors="replace"
+        )
+        if not edge.isspace() and not dropped_byte.isspace():
+            text = _NON_SPACE_TAIL.sub("", text).rstrip()
+        text = _drop_open_quoted_value(text)
     text = redact(text).text
     if len(text) <= ERROR_BODY_CHARS:
         return text
@@ -243,6 +377,12 @@ class ByokRefusedError(BoundaryError):
 
 class NotFoundError(BoundaryError):
     """The external resource does not exist (HTTP 404)."""
+
+
+class KnownAbsentError(NotFoundError):
+    """A resource the offline fixture names as expired and unrestorable
+    (its `known-absent-logs.json`). Only `FixtureGitHub` raises it; the
+    live client never does, so a live 404 stays a `NotFoundError`."""
 
 
 class RefusedError(BoundaryError):

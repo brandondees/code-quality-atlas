@@ -24,6 +24,7 @@ from atlas_reviewer.lens_loop import (
     _reserve_call,
     _Reserved,
     default_reasoning_tokens,
+    dollar_fence_note,
 )
 from atlas_reviewer.ports import BoundaryError, TransportTimeoutError
 from atlas_reviewer.pricing import PricingUnknownError
@@ -33,9 +34,22 @@ from .agentic import COST, LIMITS, READ_ALL, final
 from .helpers import FakeClock
 from .test_lens_loop import attempt, job
 from .test_openrouter import catalog, completion, reply, zdr_payload
-from .test_tool_model import model, request, sent
+from .test_tool_model import model as _default_model
+from .test_tool_model import request, sent
 
 FULL = 64_000
+
+
+def model(*chat, **kwargs):
+    """The live adapter with the output cap set to the catalog fixture's
+    64_000 completion limit. These tests fit a cap below the resolved one,
+    so they need a resolved cap above the 16_000 default ceiling (#959);
+    an explicit cap is not held to that ceiling."""
+    lens, fake = _default_model(*chat, **kwargs)
+    lens.per_call = replace(AgenticLimits().resolve(), max_output_tokens=FULL)
+    return lens, fake
+
+
 BASE_USD = Decimal("0.10")
 PER_TOKEN_USD = Decimal("0.00001")
 
@@ -550,6 +564,48 @@ def test_the_overrun_rides_the_drafts_cost_line():
         [], spend=Spend(replace(LIMITS, reservation_usd=Decimal("1.00")).resolve())
     )
     assert "settle(s)" not in render_draft(clean, Redactor())
+
+
+def test_the_draft_prices_the_dollar_fence_at_the_first_lens_call(tmp_path):
+    """Issue #959: a run's reader could not tell a fence stop from a
+    model miss without the stop message, because the per-call worst case
+    was printed nowhere. The first lens call's worst case is kept on the
+    spend -- a later, dearer call does not replace it -- and the draft
+    names it with the settled spend at which the fence (settled + two
+    worst cases against the reservation) tells a lens to finalize."""
+    limits = replace(LIMITS, reservation_usd=Decimal("5.00"))
+    model = ScriptedLensModel([READ_ALL, final()], worst_usd=Decimal("0.2500"))
+    outcome, _, spend = attempt(tmp_path, [], limits=limits, model=model)
+    assert outcome.state is LensState.CLEAN
+    assert spend.first_worst == Decimal("0.2500")
+    spend.note_first_worst(Decimal("0.9000"))
+    assert spend.first_worst == Decimal("0.2500")
+    review = synthesize([], spend=spend)
+    assert review.fence_note == (
+        "Dollar fence: the first lens call's worst case was $0.2500, against "
+        "a $5.00 reservation. At that worst case, a lens is told to finalize "
+        "once the review's settled spend passes $4.50 (the reservation less "
+        "two worst cases); later calls carry more input, so the point can "
+        "come earlier."
+    )
+    assert review.fence_note in render_draft(review, Redactor()).splitlines()
+
+
+def test_the_fence_line_says_when_two_worst_cases_do_not_fit():
+    """Issue #959's failure shape: a worst case over half the reservation
+    leaves the fence no room, so every lens finalizes after its first
+    tool turn. The line says that, and names the two knobs, rather than
+    printing a negative stop point. No lens call, no line."""
+    spend = Spend(replace(LIMITS, reservation_usd=Decimal("1.00")).resolve())
+    assert synthesize([], spend=spend).fence_note == ""
+    assert "Dollar fence" not in render_draft(synthesize([], spend=spend), Redactor())
+    spend.note_first_worst(Decimal("0.60"))
+    note = dollar_fence_note(spend)
+    assert note.startswith(
+        "Dollar fence: the first lens call's worst case was $0.6000, against "
+        "a $1.00 reservation. Two worst cases do not fit in it"
+    )
+    assert "raise the reservation or lower the output cap" in note
 
 
 def test_the_fit_walks_up_to_the_true_whole_payload_boundary():

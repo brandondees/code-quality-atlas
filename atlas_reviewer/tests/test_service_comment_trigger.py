@@ -9,6 +9,8 @@ import json
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
 from atlas_reviewer.budget import DailySpend, no_installation_cap
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
@@ -21,7 +23,7 @@ from atlas_reviewer.service import (
     handle_delivery,
 )
 from atlas_reviewer.service_admit import REVIEW_COMMAND, admit_comment
-from atlas_reviewer.service_queue import Board, JobState, QueueError
+from atlas_reviewer.service_queue import Board, Enqueue, JobState, QueueError
 from atlas_reviewer.telemetry import Telemetry
 
 SECRET = "webhook-secret-value"
@@ -503,6 +505,42 @@ def test_a_reviewed_head_remembered_only_as_seen_is_queued_again(tmp_path):
     assert (SHA_B, JobState.QUEUED, 13) in _jobs(board)
 
 
+def test_a_comment_after_a_failed_re_review_queues_the_head_again(tmp_path):
+    """A re-review leaves the done review's key in the seen set; when
+    that re-review fails, the next comment must retry the head, not be
+    dropped as a duplicate (PR #1093, 2026-12-12)."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    _reviewed(board, JobState.FAILED)
+    assert _jobs(board) == [(SHA_B, JobState.FAILED, 11)]
+    again = _deliver(config, board, _comment_body(comment_id=12), head_reader=reader)
+    assert again.body == b"queued\n"
+    assert _jobs(board) == [(SHA_B, JobState.QUEUED, 12)]
+    replay = _deliver(config, board, _comment_body(comment_id=12), head_reader=reader)
+    assert replay.body == b"duplicate\n"
+    reloaded = Board(tmp_path / "queue.json")
+    assert _jobs(reloaded) == [(SHA_B, JobState.QUEUED, 12)]
+
+
+def test_a_non_comment_delivery_after_a_failed_re_review_stays_a_duplicate(tmp_path):
+    """Round-1 review of #1231: only a comment carries a rerun identity,
+    so a webhook or poller delivery of the head must not queue it as an
+    ordinary review under the identity of the review that posted."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    _reviewed(board, JobState.FAILED)
+    assert board.enqueue(PrEvent(REPO, 7, SHA_B)) is Enqueue.DUPLICATE
+    assert _jobs(board) == [(SHA_B, JobState.FAILED, 11)]
+
+
 def test_a_redelivered_comment_does_not_review_the_head_again(tmp_path):
     """The comment that queued the review, and the comment that queued
     the re-review, are each acted on once."""
@@ -568,7 +606,7 @@ def test_a_failed_save_leaves_the_reviewed_head_as_it_was(tmp_path, monkeypatch)
     def refuse(*_args, **_kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr("atlas_reviewer.service_queue._store", refuse)
+    monkeypatch.setattr(board._store, "write", refuse)
     try:
         board.enqueue(PrEvent(REPO, 7, SHA_B), request_id=11)
     except OSError:
@@ -581,6 +619,7 @@ def test_a_failed_save_leaves_the_reviewed_head_as_it_was(tmp_path, monkeypatch)
     assert again.body == b"queued\n"
 
 
+@pytest.mark.file_queue
 def test_a_queue_file_with_an_unreadable_rerun_does_not_load(tmp_path):
     path = tmp_path / "queue.json"
     path.write_text(json.dumps({"jobs": [], "reruns": [{"repo": REPO, "pr": 7}]}))

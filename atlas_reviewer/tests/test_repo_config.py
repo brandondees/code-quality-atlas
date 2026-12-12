@@ -891,6 +891,69 @@ def test_the_wall_key_is_not_named_unsupported_and_an_over_bound_file_names_it()
     assert "review_wall_seconds:" in over.note
 
 
+# ------------------------------------------- grounding budget (issue #1012)
+
+
+def test_the_reviewed_repos_review_md_sets_the_grounding_budget():
+    """The value is whole seconds from 1 to the 3600 maximum, both ends
+    inclusive; a mutant that reads another key's line, or an off-by-one
+    bound, fails here."""
+    for raw, want in (
+        (b"review_grounding_budget_seconds: 900  # slow suite\n", 900.0),
+        (b"review_grounding_budget_seconds:1\n", 1.0),
+        (b"review_grounding_budget_seconds: 3600\n", 3600.0),
+    ):
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).grounding_budget
+        assert (read.value, read.note) == (want, ""), raw
+    other = read_repo_config(_tarball({"REVIEW.md": b"review_wall_seconds: 900\n"}))
+    assert other.grounding_budget.value is None
+
+
+def test_no_grounding_budget_line_leaves_the_default_standing():
+    for files in (
+        {},
+        {"REVIEW.md": b"no setting here\n"},
+        {"README.md": b"review_grounding_budget_seconds: 900\n"},
+    ):
+        read = read_repo_config(_tarball(files)).grounding_budget
+        assert (read.value, read.note) == (None, "")
+
+
+def test_an_unusable_grounding_budget_line_is_ignored_and_named_without_its_value():
+    """Over the maximum, zero, negative, fractional, exponent, empty and
+    repeated lines all fall back to the default and say so; the note never
+    echoes the rejected text. A mutant that drops the upper bound fails on
+    3601."""
+    key = b"review_grounding_budget_seconds:"
+    for raw in (
+        key + b" soon\n",
+        key + b" 0\n",
+        key + b" -5\n",
+        key + b" 1.5\n",
+        key + b" 1e9\n",
+        key + b" 3601\n",
+        key + b" 99999\n",
+        key + b"\n",
+        key + b" 900\n" + key + b" 1800\n",
+    ):
+        read = read_repo_config(_tarball({"REVIEW.md": raw})).grounding_budget
+        assert read.value is None, raw
+        assert "review_grounding_budget_seconds:" in read.note
+        assert "default grounding budget stands" in read.note
+        for echoed in ("soon", "3601", "99999", "1e9", "1800"):
+            assert echoed not in read.note
+
+
+def test_the_grounding_budget_key_is_not_unsupported_and_an_over_bound_file_names_it():
+    key = b"review_grounding_budget_seconds:"
+    config = read_repo_config(_tarball({"REVIEW.md": key + b" 900\n"}))
+    assert config.unsupported_notes == ()
+    big = key + b" 900\n" + b"x" * (MAX_CHECKED_BYTES + 1)
+    over = read_repo_config(_tarball({"REVIEW.md": big})).grounding_budget
+    assert over.value is None
+    assert "review_grounding_budget_seconds:" in over.note
+
+
 def test_the_reviewed_repos_review_md_names_its_model_tier_and_strong_paths():
     """D1172: a tier name and a pattern list, each on its own line."""
     read = read_repo_config(

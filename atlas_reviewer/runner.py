@@ -102,8 +102,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, NamedTuple
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerReport, RunnerStatus
 from atlas_reviewer.guest_unpack import (
@@ -115,6 +116,8 @@ from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
     SYSTEM_PYTHON,
+    UV_PATHS,
+    UV_PLACEHOLDER,
     DiagnosticSpec,
     TrustedPython,
     bounded,
@@ -122,6 +125,7 @@ from atlas_reviewer.interpreter import (
     choose_python,
     diagnostics_after_unpack,
     diagnostics_before_unpack,
+    reported_candidates,
     resolve_script,
     summarize,
     with_python,
@@ -155,7 +159,14 @@ from atlas_reviewer.sprite_hold import (
     exec_task_name,
 )
 from atlas_reviewer.stops import held
-from atlas_reviewer.telemetry import ERROR, OK, Fields, Telemetry, failure_evidence
+from atlas_reviewer.telemetry import (
+    ERROR,
+    OK,
+    Fields,
+    Telemetry,
+    failure_evidence,
+    failure_step,
+)
 from atlas_reviewer.toolchain import (
     TOOLCHAIN_UNPACK,
     ToolchainArchive,
@@ -249,6 +260,16 @@ def wakefulness_of(api: SpritesApi) -> str:
     rather than toward a guess."""
     found = getattr(api, "wakefulness", WAKEFULNESS_TASKS)
     return found if found in WAKEFULNESSES else WAKEFULNESS_TASKS
+
+
+def guest_lockdown_of(api: SpritesApi) -> bool:
+    """Whether the backend behind one api needs the in-guest lockdown
+    (`_guest_lockdown`) beside its network policy: the adapter's own
+    marker, answered through the review's gate like `wakefulness_of`.
+    Only a literal `True` turns it on; an api that names nothing -- the
+    Sprites 1 client, every fake -- keeps the policy as its only egress
+    control, the behavior it was built with."""
+    return getattr(api, "guest_lockdown", False) is True
 
 
 START_MARKER = "__ATLAS_START__"
@@ -540,6 +561,21 @@ class SetupSpec:
 
     commands: tuple[tuple[str, ...], ...] = ()
     files: Mapping[str, bytes] = MappingProxyType({})
+    # Whether a setup command that exits non-zero ends the run (the
+    # default: the setup-timing and eval callers want the failure raised)
+    # or is recorded and the run goes on without the execution tools
+    # (`SetupCommandFailed`, D1203's amendment of D95). The review path
+    # sets it, because a repo's optional enrichment must not discard the
+    # lenses' read-only work.
+    tolerate_failure: bool = False
+
+
+class SetupCommandFailed(BoundaryError):
+    """A declared setup command exited non-zero. Distinct from every other
+    setup-phase failure (a lost interpreter resolution, a failed upload,
+    a stream that went quiet, the deadline), which stay fatal: those say
+    the machinery or the image is broken, where this says the repo's own
+    declared environment did not build."""
 
 
 SETUP_FILE_MAX_BYTES = 8 * 1024 * 1024
@@ -776,6 +812,17 @@ class _Run:
     # provisioning and never asks the guest socket. Set once at framing
     # from the api the run carries.
     wakefulness: str = WAKEFULNESS_TASKS
+    # Whether the run's last keep-awake lease attempt failed, so the
+    # setup and toolchain phases know to try the lease once more.
+    lease_failed: list[bool] = field(default_factory=lambda: [False])
+    # The note of a setup command that failed under a spec that tolerates
+    # it, empty otherwise. Set once, in the provisioning phase, and read
+    # by the body (`Session.setup_failure`), so the execution tools can
+    # name it instead of running over a half-built environment.
+    setup_failure: list[str] = field(default_factory=list)
+    # Whether this run's backend needs the in-guest lockdown after the
+    # deny-all flip (`guest_lockdown_of`), set once at framing.
+    guest_lockdown: bool = False
     # Whether the guest carries the Tasks socket the detached execs'
     # holds need, asked once at the first detached exec and cached: the
     # socket is a property of the image, so the answer does not change
@@ -1254,6 +1301,7 @@ def _frame(
         setup=setup, python_candidates=python_candidates,
         toolchain=toolchain, toolchain_root=toolchain_root,
         wakefulness=wakefulness_of(api),
+        guest_lockdown=guest_lockdown_of(api),
         neutral_dir=f"{NEUTRAL_DIR}-{name}",
     )  # fmt: skip
     ledger.record(run.name)
@@ -1276,6 +1324,18 @@ def _watchdog_for(
     watchdog.daemon = True
     watchdog.start()
     return watchdog
+
+
+def _unarmed_report(run: _Run, destroyer: _Destroyer, exc: Exception) -> RunnerReport:
+    """A watchdog that could not start leaves the run without its
+    deadline wall, so nothing of the review runs on it: the final
+    destroy runs (it is idempotent, clears the ledger entry `_frame`
+    wrote, and finds no runner yet created) and the report is a failure
+    naming the launch error, the way `fleet.start` settles a thread that will not start."""
+    with held():
+        cleanup = destroyer.destroy("final")
+    note = run.telemetry.scrub(f"the deadline watchdog could not start: {exc}")
+    return RunnerReport(RunnerStatus.FAILED, cleanup, run.name, note)
 
 
 def _disposable(
@@ -1310,14 +1370,24 @@ def _disposable(
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
     try:
-        status, note = _guarded(run, body, fork_from=fork_from)
+        watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
+        return _unarmed_report(run, destroyer, exc)
+    try:
+        guarded = _guarded(run, body, fork_from=fork_from)
     finally:
         watchdog.cancel()
         with held():
             cleanup = destroyer.destroy("final")
-    return RunnerReport(status, cleanup, run.name, note)
+    return RunnerReport(
+        guarded.status,
+        cleanup,
+        run.name,
+        guarded.note,
+        guarded.failure,
+        guarded.step,
+    )
 
 
 class PreparedSprite:
@@ -1327,7 +1397,9 @@ class PreparedSprite:
     (the watchdog cancelled, the destroy run under the hold) and answers
     the final report with the destroy's own cleanup status; the deadline's
     watchdog destroys it too, and the destroyer is idempotent, so a base
-    the review lost track of still dies at the wall."""
+    the review lost track of still dies at the wall. A watchdog that could
+    not start leaves `None` here: the base was already destroyed and the
+    handle's status is FAILED."""
 
     def __init__(
         self,
@@ -1335,7 +1407,7 @@ class PreparedSprite:
         status: RunnerStatus,
         note: str,
         destroyer: _Destroyer,
-        watchdog: threading.Timer,
+        watchdog: threading.Timer | None,
     ) -> None:
         self.name = name
         self.status = status
@@ -1346,7 +1418,8 @@ class PreparedSprite:
     def dispose(self) -> RunnerReport:
         """End the prepared base: the watchdog cancelled, the destroy run
         under the hold, the report carrying the destroy's own verdict."""
-        self._watchdog.cancel()
+        if self._watchdog is not None:
+            self._watchdog.cancel()
         with held():
             cleanup = self._destroyer.destroy("final")
         return RunnerReport(self.status, cleanup, self.name, self.note)
@@ -1388,9 +1461,13 @@ def prepare_sprite(
         python_candidates=python_candidates, toolchain=toolchain,
         toolchain_root=toolchain_root, unique_names=unique_names,
     )  # fmt: skip
-    watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
     try:
-        status, note = _guarded(run, body)
+        watchdog = _watchdog_for(deadline_s, run.deadline, destroyer)
+    except RuntimeError as exc:  # thread exhaustion: no deadline wall to run under
+        report = _unarmed_report(run, destroyer, exc)
+        return PreparedSprite(run.name, report.status, report.note, destroyer, None)
+    try:
+        status, note, _failure, _step = _guarded(run, body)
     except BaseException:
         watchdog.cancel()
         with held():
@@ -1406,13 +1483,34 @@ def prepare_sprite(
     return PreparedSprite(run.name, status, note, destroyer, watchdog)
 
 
+class _Guarded(NamedTuple):
+    status: RunnerStatus
+    note: str
+    failure: str = ""
+    step: str = ""
+
+
+def failure_class(exc: BaseException) -> str:
+    """The fixed label (`skip_causes`) for a runner failure, chosen from
+    the exception's type alone -- never its message, which can quote URLs
+    and runner output (issue #926)."""
+    if isinstance(exc, PolicyNotEnforcedError):
+        return skip_causes.EGRESS_NOT_ENFORCED
+    if isinstance(exc, DeadlineExceededError):
+        return skip_causes.RUNNER_DEADLINE
+    if isinstance(exc, StreamTimeoutError):
+        return skip_causes.EXEC_TIMEOUT
+    return skip_causes.RUNNER_FAILED
+
+
 def _guarded(
     run: _Run, body: Body, fork_from: tuple[str, str] | None = None
-) -> tuple[RunnerStatus, str]:
+) -> _Guarded:
     """Steps that are never fatal (diagnostics, the stdin check) swallow
     their own errors, so a body can return normally after the deadline
     passed; that run is not complete either. A `fork_from` runner's
-    provisioning is the fork phase, not a create."""
+    provisioning is the fork phase, not a create. A failure carries its
+    fixed label and the failing span's name beside the note."""
     try:
         if fork_from is None:
             _provision(run)
@@ -1420,21 +1518,31 @@ def _guarded(
             _fork_phase(run, *fork_from)
         note = body(run)
     except DeadlineExceededError as exc:
-        return _deadline_reached(run, str(exc))
+        return _deadline_reached(run, str(exc), failure_step(exc))
     except CreateRefusedError:
         raise
     except BoundaryError as exc:
         if run.deadline.remaining() <= 0:
-            return _deadline_reached(run, f"deadline reached: {exc}")
-        return RunnerStatus.FAILED, run.telemetry.scrub(str(exc))
+            return _deadline_reached(run, f"deadline reached: {exc}", failure_step(exc))
+        return _Guarded(
+            RunnerStatus.FAILED,
+            run.telemetry.scrub(str(exc)),
+            failure_class(exc),
+            failure_step(exc),
+        )
     if run.deadline.remaining() <= 0:
         return _deadline_reached(run, f"deadline reached by the last step ({note})")
-    return RunnerStatus.COMPLETED, run.telemetry.scrub(note)
+    return _Guarded(RunnerStatus.COMPLETED, run.telemetry.scrub(note))
 
 
-def _deadline_reached(run: _Run, note: str) -> tuple[RunnerStatus, str]:
+def _deadline_reached(run: _Run, note: str, step: str = "") -> _Guarded:
     run.telemetry.record("deadline", "exceeded", status=ERROR, error=note)
-    return RunnerStatus.DEADLINE_EXCEEDED, run.telemetry.scrub(note)
+    return _Guarded(
+        RunnerStatus.DEADLINE_EXCEEDED,
+        run.telemetry.scrub(note),
+        skip_causes.RUNNER_DEADLINE,
+        step,
+    )
 
 
 @dataclass(frozen=True)
@@ -1458,6 +1566,22 @@ class Session:
         from `parse_exit`. Raises `BoundaryError` (a `StreamTimeoutError`
         when output stopped) and `DeadlineExceededError`."""
         return _exec(self._run, _Exec(stage, purpose, script, budget_s=budget_s))
+
+    @property
+    def setup_failure(self) -> str:
+        """The note of the declared setup command that failed and was
+        tolerated, or empty when the environment built (or none was
+        declared)."""
+        return self._run.setup_failure[0] if self._run.setup_failure else ""
+
+    def prove_egress(self) -> None:
+        """The behavioral egress proof every runner with a setup or
+        toolchain phase already runs after the deny-all flip, on demand:
+        the self-test runs it on a bare runner so a lockdown that reads
+        back deny-all but still connects out is caught between reviews.
+        Raises `PolicyNotEnforcedError` on `OPEN`, as the provisioning
+        does."""
+        _egress_proof(self._run)
 
     def upload(self, data: bytes, path: str, purpose: str) -> None:
         """Writes `data` to the controller-chosen `path` and verifies the
@@ -1670,10 +1794,12 @@ def probe_concurrently(
     probed, destroyed in its own thread -- and every thread is joined
     before this returns, so no Sprite outlives the probe whatever any
     sibling did; a thread that ended without an outcome is the failure
-    it is, raised after the joins. The telemetry is one shared sink: the
-    runners' events interleave in it, in the order they happened."""
+    it is, raised after the joins -- the lowest-index runner's error,
+    with a note naming the siblings that also failed. The telemetry is
+    one shared sink: the runners' events interleave in it, in the order
+    they happened."""
     outcomes: list[ProbeOutcome | None] = [None] * len(names)
-    failures: list[BaseException] = []
+    failures: list[tuple[int, BaseException]] = []
 
     def probe_one(index: int, name: str) -> None:
         try:
@@ -1682,7 +1808,7 @@ def probe_concurrently(
                 clock=clock, telemetry=telemetry, first_frame_s=first_frame_s,
             )  # fmt: skip
         except BaseException as exc:  # noqa: BLE001 -- joined below; nothing left behind
-            failures.append(exc)
+            failures.append((index, exc))
 
     threads = [
         threading.Thread(
@@ -1705,7 +1831,21 @@ def probe_concurrently(
     for thread in threads:
         thread.join()
     if failures:
-        raise failures[0]
+        # Thread-completion order is arbitrary, so the one error raised is
+        # the lowest-index runner's, and a note names the siblings that
+        # also failed and how many runners passed, rather than dropping them.
+        failures.sort(key=lambda pair: pair[0])
+        first = failures[0][1]
+        others = ", ".join(
+            f"{names[i]} ({type(e).__name__}: {e})" for i, e in failures[1:]
+        )
+        first.add_note(
+            f"{len(failures)} of {len(names)} concurrent probe runners failed"
+            f" (raised here: {names[failures[0][0]]})"
+            + (f"; also failed: {others}" if others else "")
+            + f"; {len(names) - len(failures)} passed"
+        )
+        raise first
     if any(outcome is None for outcome in outcomes):
         raise BoundaryError("a concurrent probe thread ended without an outcome")
     return tuple(outcome for outcome in outcomes if outcome is not None)
@@ -2435,8 +2575,10 @@ def _provision(run: _Run) -> None:
         # exec is not activity, and the setup or toolchain phase this
         # provisioning may run next can hold the runner silent for
         # minutes. A lease that still cannot be had is recorded, never
-        # fatal -- the execs' long polls are the activity fallback --
-        # and the failure's evidence rides the record.
+        # fatal -- the execs' long polls are the activity fallback, and
+        # the toolchain and setup phases ask for the lease once more
+        # (`_relase_for_phase`) -- and the failure's evidence rides the
+        # record.
         _lease_awake(run, "lease the runner", "lease failed; long polls stand in")
     spec = run.setup if run.setup is not None and run.setup.commands else None
     if run.toolchain is not None:
@@ -2454,7 +2596,7 @@ def _provision(run: _Run) -> None:
         # reach its indexes; every setup exec is still before any PR
         # content is uploaded or unpacked. The deny-all flip below is
         # what ends the phase, and nothing of the review runs before it.
-        _setup_phase(run)
+        _tolerant_setup_phase(run)
     run.deadline.check("network policy")
     # Every policy call names the Sprite the create actually settled: the
     # name a rotation moved is the retry's, never the failed attempt's.
@@ -2485,7 +2627,11 @@ def _provision(run: _Run) -> None:
         ),
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
-    if run.toolchain is not None or spec is not None:
+    if run.guest_lockdown:
+        _guest_lockdown(run)
+    if run.guest_lockdown or run.toolchain is not None or spec is not None:
+        # A lockdown backend's fresh image is open by default, so its
+        # runners prove the flip whether or not a setup phase ran.
         _egress_proof(run)
 
 
@@ -2542,6 +2688,10 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         ),
         after=lambda _: {"deny_all": True, "inherited": True},
     )  # fmt: skip
+    if run.guest_lockdown:
+        # A fork boots fresh: the base's lockdown lived in its kernel, not
+        # its checkpoint, so every fork locks itself down again.
+        _guest_lockdown(run)
     _egress_proof(run)
     run.deadline.check("resource policy")
     t.span(
@@ -2553,7 +2703,11 @@ def _fork_phase(run: _Run, base_name: str, checkpoint_id: str) -> None:
         {"memory_mb": MEMORY_LIMIT_MB},
     )  # fmt: skip
     _lease_awake(
-        run, "lease the run", "lease failed; the controller's task hold takes over"
+        run,
+        "lease the run",
+        "lease failed; long polls stand in"
+        if run.wakefulness == WAKEFULNESS_LEASE
+        else "lease failed; the controller's task hold takes over",
     )
 
 
@@ -2564,10 +2718,14 @@ def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
     recorded with its failure evidence, never fatal. What the failure
     means is the caller's: a tasks-wakefulness fork reads the report and
     holds the runner with the guest task hold (round-8 review of #1071);
-    a lease-wakefulness runner's fallback is the execs' long polls, so
-    the lease is latency insurance either way, not correctness."""
+    a lease-wakefulness runner takes no task hold at all (the
+    coordinator's `_lens_hold`), so its fallback is the execs' long
+    polls, and a failed lease is tried once more at the start of the
+    toolchain or setup phase (`_relase_for_phase`). The lease is
+    latency insurance either way, not correctness."""
     api, t = run.api, run.telemetry
     lease = _lease_ms(run)
+    run.lease_failed[0] = False
     try:
         t.span(
             "keep-awake", step,
@@ -2584,6 +2742,22 @@ def _lease_awake(run: _Run, step: str, on_fail: str) -> None:
             status=ERROR, error=str(exc),
         )  # fmt: skip
         LEASE_LOST.set(True)
+        run.lease_failed[0] = True
+
+
+def _relase_for_phase(run: _Run) -> None:
+    """One more try at the lease where the long quiet stretch begins: on a
+    lease-wakefulness run whose provisioning lease failed, the toolchain
+    extract and the setup execs have no activity signal of their own (the
+    long polls cover detached execs only), so the lease is asked for
+    again before they run. A run whose lease landed, or a backend that is
+    not lease-wakefulness, takes no second lease. `LEASE_LOST` stays set
+    for the run once the first lease has failed, even if this one lands;
+    its one reader, `_lens_hold`, takes no hold on a lease backend."""
+    if run.wakefulness == WAKEFULNESS_LEASE and run.lease_failed[0]:
+        _lease_awake(
+            run, "re-lease the runner", "lease failed again; long polls stand in"
+        )
 
 
 def _lease_ms(run: _Run) -> int:
@@ -2716,6 +2890,7 @@ def _toolchain_phase(run: _Run) -> None:
     runner before anything of the review could execute."""
     toolchain = run.toolchain
     assert toolchain is not None
+    _relase_for_phase(run)
     refused = refused_toolchain_archive(toolchain.data)
     if refused is not None:
         raise BoundaryError(refused)
@@ -2767,7 +2942,7 @@ def _toolchain_phase(run: _Run) -> None:
         # The mismatch is a mismatched archive, the same legitimate state a
         # stale one is: the declared setup phase runs while egress is still
         # available, and the flip that follows gates the review as always.
-        _setup_phase(run)
+        _tolerant_setup_phase(run)
 
 
 def _toolchain_base_answer(text: str) -> str | None:
@@ -2827,6 +3002,271 @@ def _require_deny_all(policy: Json) -> None:
         )
 
 
+LOCKDOWN_TAG = "atlas-lockdown"
+LOCKDOWN_LOCKED = "locked"
+# The lockdown's fixed failure answers, keyed by the tag the script
+# prints. The guest's own words never reach a message: the tag picks one
+# of these, and anything else reads as the script not answering.
+LOCKDOWN_FAILURES = {
+    "route-remains": "a route out of the guest remained after the default routes were removed",
+    "privilege-remains": "the guest user could still use sudo beyond removing default routes",
+}
+LOCKDOWN_NO_ANSWER = "the lockdown script did not report a result"
+LOCKDOWN_BUDGET_S = 60.0
+# The sudoers grant the Sprites 2 image gives its guest user (all
+# commands, no password), and the narrow grant the lockdown puts in its
+# place: deleting a default route, by the `ip` binary's resolved path,
+# and nothing else. sudo-rs matches the command by path, so the script
+# always runs that exact path.
+SUDOERS_GRANT = "/etc/sudoers.d/sprite"
+SUDOERS_LOCKDOWN = "/etc/sudoers.d/atlas-lockdown"
+# The lockdown's own PATH, so the `ip` and `sudo` it runs are the image's.
+LOCKDOWN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+_LOCKDOWN_RE = re.compile(re.escape(LOCKDOWN_TAG) + r":([a-z-]+)")
+
+
+def guest_lockdown_script() -> str:
+    """The in-guest lockdown (D1217), one controller-built script, the
+    same on every runner. The Sprites 2 network policy filters names only
+    -- a raw IP connects under deny-all (the 2026-12-10 probes) -- so:
+
+    1. While the image's full sudo grant is still there (a fresh runner,
+       before anything of the PR exists on it), the grant is replaced by
+       one that allows deleting a default route and nothing else. A fork
+       inherits the narrow grant from its base's files, which is all its
+       own lockdown needs.
+    2. The default routes are deleted under that grant, which leaves only
+       the link to the guest's own gateway.
+    3. The routing tables are read back: any default or gateway (`via`)
+       route left, or a table that cannot be read, fails.
+    4. Any sudo beyond the narrow grant fails.
+
+    Nothing the review runs can then put a route back. Each failure
+    prints a fixed tag and exits non-zero."""
+    remains = f"{{ echo {LOCKDOWN_TAG}:route-remains; exit 3; }}"
+    privileged = f"{{ echo {LOCKDOWN_TAG}:privilege-remains; exit 4; }}"
+    grant = (
+        "$(id -un) ALL=(root) NOPASSWD: $ip -4 route del default\\n"
+        "$(id -un) ALL=(root) NOPASSWD: $ip -6 route del default\\n"
+    )
+    lines = [
+        f"export PATH={LOCKDOWN_PATH}",
+        f'ip=$(command -v ip) && ip=$(readlink -f "$ip") || {remains}',
+        (
+            f"if [ -e {SUDOERS_GRANT} ]; then "
+            f'printf "{grant}" | sudo -n tee {SUDOERS_LOCKDOWN} >/dev/null && '
+            f"sudo -n chmod 0440 {SUDOERS_LOCKDOWN} && "
+            f"sudo -n rm -f {SUDOERS_GRANT} || {privileged}; fi"
+        ),
+        (
+            "for f in -4 -6; do n=0; "
+            'while [ $n -lt 8 ] && sudo -n "$ip" $f route del default 2>/dev/null; '
+            "do n=$((n+1)); done; done"
+        ),
+        # Each table is read into a variable first, so a listing that
+        # fails (no `ip`, a form the image does not take) fails closed
+        # instead of reading as an empty table.
+        f'out4=$("$ip" -4 route show table all type unicast) || {remains}',
+        f'out6=$("$ip" -6 route show table all type unicast) || {remains}',
+        (
+            "if printf '%s\\n' \"$out4\" \"$out6\" | grep -q -E '^default| via '; "
+            f"then {remains}; fi"
+        ),
+        f"if sudo -n true 2>/dev/null; then {privileged}; fi",
+        f"echo {LOCKDOWN_TAG}:{LOCKDOWN_LOCKED}",
+    ]
+    return "\n".join(lines)
+
+
+SEAL_TAG = "atlas-seal"
+SEAL_SEALED = "sealed"
+SEAL_FAILURES = {
+    "persistence-remains": "a guest service or automation outlived the seal before the checkpoint",
+    "unreadable": "the guest's services or automations could not be read",
+}
+SEAL_NO_ANSWER = "the seal script did not report a result"
+SEAL_BUDGET_S = 120.0
+# The guest's own control CLI on the Sprites 2 image. Its services and
+# automations are kept in the guest's files, so they are part of a
+# checkpoint and start again in every fork at boot -- before the fork's
+# own lockdown runs, with its routes back (the 2026-12-10 probe: a
+# service planted on the base connected out five times in a fork before
+# the lockdown). The only service the image itself defines is `http`,
+# with no process of its own.
+SPRITE_ENV = "/.sprite/bin/sprite-env"
+_SEAL_RE = re.compile(re.escape(SEAL_TAG) + r":([a-z-]+)")
+# The seal, run by the system Python in isolated mode. It stops every
+# other process of the guest user first (a daemon the PR's collection
+# left behind would otherwise put a service straight back), deletes
+# every service but the image's own `http` and every automation, stops
+# the user's processes again, and reads both lists back. Every answer is
+# a fixed tag.
+_SEAL_SOURCE = """import json, os, signal, subprocess, sys
+E = {env!r}
+TAG = {tag!r}
+
+
+def out(word, code):
+    print(f"{TAG}:{word}")
+    sys.exit(code)
+
+
+def call(*args):
+    try:
+        r = subprocess.run([E, *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        out("unreadable", 6)
+    return r
+
+
+def listing(*args):
+    r = call(*args)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else out("unreadable", 6)
+    except ValueError:
+        out("unreadable", 6)
+
+
+def services():
+    s = listing("services", "list").get("services")
+    return s if isinstance(s, dict) else out("unreadable", 6)
+
+
+def automations():
+    a = listing("automation", "list").get("data")
+    return a if isinstance(a, list) else out("unreadable", 6)
+
+
+def builtin(name, spec):
+    return name == "http" and isinstance(spec, dict) and "process" not in spec
+
+
+def ancestors():
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return seen
+
+
+def stop_others():
+    keep, uid = ancestors(), os.getuid()
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) not in keep:
+            try:
+                if os.stat(f"/proc/{d}").st_uid == uid:
+                    os.kill(int(d), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+stop_others()
+for name, spec in services().items():
+    if not builtin(name, spec):
+        call("services", "delete", name)
+for entry in automations():
+    if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+        call("automation", "delete", entry["name"])
+stop_others()
+left = [n for n, s in services().items() if not builtin(n, s)]
+if left or automations():
+    out("persistence-remains", 5)
+out("sealed", 0)
+"""
+
+
+def seal_script(env: str = SPRITE_ENV) -> str:
+    """The seal (D1217) as one shell line: the system Python, isolated,
+    running the controller's own source with the guest CLI's path and
+    the tag filled in."""
+    source = _SEAL_SOURCE.replace("{env!r}", repr(env)).replace(
+        "{tag!r}", repr(SEAL_TAG)
+    )
+    return f"{SYSTEM_PYTHON} -I -c {shlex.quote(source)}"
+
+
+def seal_verdict(code: int | None, text: str) -> str:
+    """`sealed`, or the fixed reason the seal did not hold, read the way
+    the lockdown's verdict is: the last tag, and `sealed` only under
+    exit 0."""
+    tags = _SEAL_RE.findall(text)
+    last = tags[-1] if tags else ""
+    if last == SEAL_SEALED and code == 0:
+        return SEAL_SEALED
+    return SEAL_FAILURES.get(last, SEAL_NO_ANSWER)
+
+
+def seal_before_checkpoint(run: _Run) -> None:
+    """On a lockdown backend, clear what a checkpoint would carry into
+    every fork's boot, and fail the prepare closed unless the guest
+    reports `sealed`. The caller runs it after staging -- the PR's test
+    collection is the last thing of the PR that runs on the base -- and
+    right before the checkpoint. A failed seal fails the base, and the
+    lenses take the per-lens runners, which lock down before any of the
+    PR exists on them and never reboot."""
+    if not run.guest_lockdown:
+        return
+    run.deadline.check("seal before checkpoint")
+    code, text = _exec(
+        run,
+        _Exec(
+            "egress", "seal before checkpoint", seal_script(), budget_s=SEAL_BUDGET_S
+        ),
+    )
+    verdict = seal_verdict(code, text)
+    sealed = verdict == SEAL_SEALED
+    run.telemetry.record(
+        "egress", "seal before checkpoint", {"verdict": verdict},
+        status=OK if sealed else ERROR,
+        error="" if sealed else f"the base's seal did not hold: {verdict}",
+    )  # fmt: skip
+    if not sealed:
+        raise PolicyNotEnforcedError(f"the base's seal did not hold: {verdict}")
+
+
+def lockdown_verdict(code: int | None, text: str) -> str:
+    """`locked`, or the fixed reason the lockdown did not hold. Only the
+    last tag the script printed counts, and only with the exit status
+    that tag is printed with: a `locked` under a failing exit is not a
+    lockdown."""
+    tags = _LOCKDOWN_RE.findall(text)
+    last = tags[-1] if tags else ""
+    if last == LOCKDOWN_LOCKED and code == 0:
+        return LOCKDOWN_LOCKED
+    return LOCKDOWN_FAILURES.get(last, LOCKDOWN_NO_ANSWER)
+
+
+def _guest_lockdown(run: _Run) -> None:
+    """Run the lockdown on this runner and fail the run closed unless it
+    reports `locked`. It runs after the deny-all flip and before the
+    behavioral egress proof, which then shows the result from the
+    guest's side."""
+    run.deadline.check("guest lockdown")
+    code, text = _exec(
+        run,
+        _Exec(
+            "egress",
+            "guest lockdown",
+            guest_lockdown_script(),
+            budget_s=LOCKDOWN_BUDGET_S,
+        ),
+    )
+    verdict = lockdown_verdict(code, text)
+    locked = verdict == LOCKDOWN_LOCKED
+    run.telemetry.record(
+        "egress", "guest lockdown",
+        {"verdict": verdict},
+        status=OK if locked else ERROR,
+        error="" if locked else f"the guest lockdown did not hold: {verdict}",
+    )  # fmt: skip
+    if not locked:
+        raise PolicyNotEnforcedError(f"the guest lockdown did not hold: {verdict}")
+
+
 def setup_command_script(
     command: Sequence[str], python: TrustedPython, neutral_dir: str = NEUTRAL_DIR
 ) -> str:
@@ -2839,14 +3279,52 @@ def setup_command_script(
     under its own `timeout -k` bound. The tokens are the repo's
     default-branch `REVIEW.md` grammar's output, so quoting is
     belt-and-braces, not the containment guarantee."""
-    argv = [
-        python.quoted if token == PYTHON_PLACEHOLDER else shlex.quote(token)
-        for token in command
-    ]
+    resolved = {PYTHON_PLACEHOLDER: python.quoted, UV_PLACEHOLDER: '"$atlas_uv"'}
+    argv = [resolved.get(token) or shlex.quote(token) for token in command]
+    run = bounded(" ".join(argv), SETUP_BOUND_S)
+    if UV_PLACEHOLDER in command:
+        run = f"( {uv_preamble()}{run} )"
     return (
         f"mkdir -p {shlex.quote(neutral_dir)} && cd {shlex.quote(neutral_dir)} && "
-        + bounded(" ".join(argv), SETUP_BOUND_S)
+        + run
     )
+
+
+def uv_preamble() -> str:
+    """Binds `atlas_uv` to the first executable of the image's known uv
+    locations (`UV_PATHS`, absolute and controller-named, never a PATH
+    lookup), or ends the command's subshell with exit 127 naming every
+    location tried, so a missing uv reads as such rather than as `not
+    found` on one stale path."""
+    tried = " ".join(shlex.quote(p) for p in UV_PATHS)
+    return (
+        f"atlas_uv=; for u in {tried}; do "
+        'if [ -x "$u" ]; then atlas_uv="$u"; break; fi; done; '
+        f'if [ -z "$atlas_uv" ]; then echo "no uv at any of: {" ".join(UV_PATHS)}" >&2; '
+        "exit 127; fi; "
+    )
+
+
+def _tolerant_setup_phase(run: _Run) -> None:
+    """The setup phase, with a failed command recorded instead of raised
+    when the spec tolerates it (D1203's amendment of D95). The run goes on
+    to the deny-all flip and its read-back exactly as after a success --
+    nothing about the policy changes -- and the body is told
+    (`Session.setup_failure`) that the environment did not build, so the
+    execution tools refuse by name rather than run over whatever the
+    failed command left half installed. Every other failure of the phase
+    still ends the run."""
+    spec = run.setup
+    try:
+        _setup_phase(run)
+    except SetupCommandFailed as exc:
+        if spec is None or not spec.tolerate_failure:
+            raise
+        run.setup_failure.append(str(exc))
+        run.telemetry.record(
+            "setup", "setup failed; the review continues without tool evidence",
+            {"tolerated": True}, status=ERROR, error=str(exc),
+        )  # fmt: skip
 
 
 def _setup_phase(run: _Run) -> None:
@@ -2860,11 +3338,12 @@ def _setup_phase(run: _Run) -> None:
     right after; nothing of the review runs before it."""
     spec = run.setup
     assert spec is not None and spec.commands
-    python = run.telemetry.span(
+    _relase_for_phase(run)
+    python, answered = run.telemetry.span(
         "interpreter",
         "resolve trusted python",
-        lambda: _resolve_python(run),
-        after=_python_fields,
+        lambda: _resolve_python_text(run),
+        after=lambda resolved: _python_fields(resolved[0]),
     )
     if isinstance(python, ExecFailed):
         # The resolution exec itself failed -- a machinery failure this
@@ -2923,8 +3402,10 @@ def _setup_phase(run: _Run) -> None:
             ),
         )  # fmt: skip
         if code != 0:
-            raise BoundaryError(
-                f"setup command {n} failed (exit {code}): "
+            raise SetupCommandFailed(
+                f"setup command {n} failed (exit {code}) with the resolved "
+                f"interpreter {python.path} ({python.version}; the resolve "
+                f"step answered for: {reported_candidates(answered)}): "
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
 
@@ -3553,6 +4034,12 @@ def _python_for(run: _Run, job: RunnerJob) -> Resolved:
 
 
 def _resolve_python(run: _Run) -> Resolved:
+    return _resolve_python_text(run)[0]
+
+
+def _resolve_python_text(run: _Run) -> tuple[Resolved, str]:
+    """The trusted interpreter and the resolve exec's own answer, so a caller
+    that needs to say what was found (the setup phase's failure note) can."""
     code, text = _exec(
         run,
         _Exec(
@@ -3567,10 +4054,13 @@ def _resolve_python(run: _Run) -> Resolved:
         ),
     )
     if code != 0:
-        return ExecFailed(
-            "interpreter resolution", code, guest_text(text, GUEST_TAIL_CHARS)
+        return (
+            ExecFailed(
+                "interpreter resolution", code, guest_text(text, GUEST_TAIL_CHARS)
+            ),
+            text,
         )
-    return choose_python(text, run.python_candidates or ())
+    return choose_python(text, run.python_candidates or ()), text
 
 
 def _python_fields(python: Resolved) -> Fields:

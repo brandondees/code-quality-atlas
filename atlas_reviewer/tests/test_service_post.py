@@ -22,6 +22,7 @@ from atlas_reviewer.github_auth import (
 )
 from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.ports import BoundaryError
+from atlas_reviewer.post_markdown import render_quoted
 from atlas_reviewer.repo_config import PostConfigRead
 from atlas_reviewer.service import (
     PostAuthError,
@@ -516,7 +517,7 @@ def test_a_finished_review_is_one_comment_with_the_banner_and_the_lists(tmp_path
         "PARTIAL",
         "src/a.py",
         "too large for one review pass",
-        "actual $0.10",
+        r"actual \$0.10",
         "## Findings",
         "## Lenses run",
         "## Lenses not run",
@@ -822,8 +823,9 @@ def test_the_cut_drops_whole_findings_and_never_splits_a_span():
     cut = render_comment(report, key, identity)
     assert cut.endswith("\n\n" + mark)
     assert len(cut) <= 65_000
-    assert findings[0] in cut and findings[1] in cut
-    assert findings[2] not in cut
+    shown = [render_quoted(f) for f in findings]
+    assert shown[0] in cut and shown[1] in cut
+    assert shown[2] not in cut
     findings_part = cut.split("## Findings", 1)[1].split("## Lenses run", 1)[0]
     assert drop_note in findings_part
     assert "[comment cut to fit the post limit]" not in cut
@@ -845,7 +847,7 @@ def test_the_hard_cut_fallback_lands_on_a_line_boundary():
 
     # A tail of span-carrying one-line items sized to overflow the limit:
     # every rendered line is whole, so the cut must land between lines.
-    stops = tuple(_SPAN_ITEM.format(i=i) for i in range(1600))
+    stops = tuple(_SPAN_ITEM.format(i=i) for i in range(2000))
     report = ReviewReport(
         (), (), "note", (), stops, (), "COMMENT", coverage_complete=True
     )
@@ -858,8 +860,8 @@ def test_the_hard_cut_fallback_lands_on_a_line_boundary():
     from atlas_reviewer.notes import quote_untrusted
 
     expected = {
-        f"- {quote_untrusted(_SPAN_ITEM.format(i=i), scrub=identity)}"
-        for i in range(1600)
+        f"- {render_quoted(quote_untrusted(_SPAN_ITEM.format(i=i), scrub=identity))}"
+        for i in range(2000)
     }
     assert last in expected, last
 
@@ -898,6 +900,54 @@ def test_an_incomplete_review_posts_the_stop_banner():
     unknown = replace(REPORT, coverage_complete=None)
     assert "REVIEW INCOMPLETE -- not a clean review" in render_comment(
         unknown, post_key(EVENT), lambda item: item
+    )
+
+
+def test_a_review_whose_setup_failed_posts_the_no_tool_evidence_banner():
+    """D1203's follow-up slice: the post names the lenses whose runner's
+    declared setup failed, read from the status line's per-lens records,
+    above the findings -- a lens with two such runs is named once. A
+    report with no flagged record, or from before the record carried the
+    flag, posts no banner."""
+    flagged = replace(
+        REPORT,
+        coverage_complete=True,
+        lens_summaries=(
+            {
+                "lens": "tracing",
+                "attempts": 1,
+                "attestation": "attested",
+                "setup_failed": 1,
+            },
+            {
+                "lens": "tracing",
+                "attempts": 1,
+                "attestation": "attested",
+                "setup_failed": 1,
+            },
+            {
+                "lens": "security",
+                "attempts": 1,
+                "attestation": "attested",
+                "setup_failed": 0,
+            },
+            {"lens": "naming", "attempts": 0},
+        ),
+    )
+    body = render_comment(flagged, post_key(EVENT), lambda item: item)
+    banner = "> **NO TOOL EVIDENCE on 1 of 2 lens(es) (tracing).**"
+    assert banner in body
+    assert body.index(banner) < body.index("## Findings")
+    # A review that stopped early after its lenses ran posts the partial
+    # head, and the banner rides on that head too.
+    stopped = replace(flagged, review_error="model key out of credit")
+    partial = render_comment(stopped, post_key(EVENT), lambda item: item)
+    assert "REVIEW PARTIAL" in partial
+    assert banner in partial
+    assert partial.index(banner) < partial.index("## Findings")
+    old = replace(flagged, lens_summaries=({"lens": "tracing", "attempts": 1},))
+    assert "NO TOOL EVIDENCE" not in render_comment(
+        old, post_key(EVENT), lambda item: item
     )
 
 
@@ -1006,8 +1056,8 @@ def test_a_secret_and_markup_in_the_report_do_not_reach_the_comment(tmp_path):
     body = _posted_body(github)["body"]
     assert secret not in body
     assert "<!-- hide" not in body
-    assert r"\u003c!-- hide" in body
-    assert "[REDACTED]" in body
+    assert r"\<\!-- hide" in body
+    assert r"\[REDACTED\]" in body
 
 
 def test_a_failed_lens_reason_does_not_carry_its_secret_to_the_comment(tmp_path):
@@ -2649,8 +2699,8 @@ def test_the_payload_gains_the_comments_array(tmp_path):
             "path": "calc.py",
             "side": "RIGHT",
             "line": 2,
-            "body": '**L1-F1** (minor): `"the sum rounds before it '
-            'accumulates"` Fix: `"sum first, round last"`',
+            "body": "**L1-F1** (minor): the sum rounds before it accumulates "
+            "Fix: sum first, round last",
         }
     ]
     body = payload["body"]
@@ -2683,7 +2733,7 @@ def test_a_multiline_quote_spans_its_range_in_the_payload(tmp_path):
             "start_line": 2,
             "start_side": "RIGHT",
             "line": 3,
-            "body": '**L1-F1** (minor): `"spans both added lines"`',
+            "body": "**L1-F1** (minor): spans both added lines",
         }
     ]
 
@@ -3227,6 +3277,55 @@ def test_coverage_reaches_findings_that_cannot_go_inline(tmp_path):
     payload = _posted_body(github)
     assert "comments" not in payload
     assert reported == []
+
+
+@pytest.mark.parametrize(("kept_at", "stale"), [("calc.py:5", False), ("", True)])
+def test_a_kept_citation_covers_its_thread(tmp_path, kept_at, stale):
+    """A merged finding's kept citations (D1210) still speak for their
+    lines: the bot's earlier thread on calc.py:5, where a merged-away
+    member was cited, stays off the stale report while the merged
+    finding at calc.py:9 stands. Without the kept citation the same
+    thread is reported. Mutant: `_coverage` reading only the finding's
+    own location, which calls the thread stale although its defect is
+    still listed."""
+    line = inline_finding(
+        "L1-F1",
+        "calc.py:9",
+        "a finding the hunks cannot anchor",
+        evidence="no such line here",
+    )
+    if kept_at:
+        line += f'. Also cited at: `"{kept_at}"`. Also reported: `"L2-F1: the same"`'
+    github = GitHub(diff=SERVICE_DIFF, graphql=graphql_page())
+    poster, _ = _poster(tmp_path, github)
+    reported: list[tuple[str, ...]] = []
+    poster.post(
+        EVENT,
+        _inline_report(line),
+        None,
+        lambda lines: reported.append(tuple(lines)),
+    )
+    assert bool(reported) is stale
+
+
+def test_a_merged_findings_inline_comment_names_its_kept_citations(tmp_path):
+    """One thread per defect (issue #822): a merged finding posts one
+    inline comment at its own lines, and that comment names the kept
+    citations (D1210) a merged-away member cited, so the author sees
+    every line the defect touches without a second thread. Mutant: the
+    kept citations left off the comment body, which posts the thread
+    with no pointer to calc.py:9."""
+    merged = PLACED + '. Also cited at: `"calc.py:9"`. Also reported: `"L2-F1: same"`'
+    github = GitHub(diff=SERVICE_DIFF)
+    poster, _ = _poster(tmp_path, github)
+    poster.post(EVENT, _inline_report(merged))
+    payload = _posted_body(github)
+    assert [c["body"] for c in payload["comments"]] == [
+        (
+            "**L1-F1** (minor): the sum rounds before it accumulates "
+            "Fix: sum first, round last Also cited at: `calc.py:9`"
+        )
+    ]
 
 
 def test_a_raising_sink_costs_the_report_not_the_post(tmp_path):

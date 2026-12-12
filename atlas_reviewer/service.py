@@ -26,6 +26,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import threading
@@ -85,7 +86,11 @@ from atlas_reviewer.installation_store import (
     TenantCredentials,
     retention_days,
 )
-from atlas_reviewer.ledger import make_private_dirs
+from atlas_reviewer.ledger import (
+    RUNNER_LEDGER,
+    carry_runner_ledger,
+    make_private_dirs,
+)
 from atlas_reviewer.model_tier import (
     tier_models,
     tier_wall_factors,
@@ -111,8 +116,13 @@ from atlas_reviewer.review_wide import (
     operator_review_wall_max,
 )
 from atlas_reviewer.runner import event_runner_name
+from atlas_reviewer.self_test import ENV_INTERVAL_S as ENV_SELF_TEST_INTERVAL_S
+from atlas_reviewer.self_test import SelfTest
+from atlas_reviewer.self_test import first_delay_from as self_test_first_delay_from
+from atlas_reviewer.self_test import interval_from as self_test_interval_from
 from atlas_reviewer.service_admit import (
     COMMENT_EVENT,
+    DELIVERY_HEADER,
     EVENT_HEADER,
     MAX_ADMISSION_BYTES,
     NO_NARROWING,
@@ -139,7 +149,29 @@ from atlas_reviewer.service_admit import (
     valid_app_slug,
     valid_login,
 )
+from atlas_reviewer.service_dispatch import (
+    DISPATCH_ENV,
+    DispatchError,
+    PgDispatch,
+    RemoteRunner,
+    dispatch_from_env,
+)
+from atlas_reviewer.service_inbox import (
+    Entry,
+    Inbox,
+    InboxError,
+    IntakeLoop,
+    Outcome,
+)
+from atlas_reviewer.service_pg import (
+    BACKEND_ENV,
+    DATABASE_URL_ENV,
+    PgStore,
+    backend_from_env,
+)
 from atlas_reviewer.service_queue import Board, Enqueue, Job, JobState, QueueError
+from atlas_reviewer.service_redeliver import Redeliverer, app_jwt
+from atlas_reviewer.service_redeliver import start_after as start_redelivery
 from atlas_reviewer.service_run import (
     APP_KEY_ENV,
     CLEANUP_WAIT_S,
@@ -155,6 +187,7 @@ from atlas_reviewer.service_run import (
     ReviewRun,
     RunConfig,
     RunSecrets,
+    child_env,
     known_review_error,
     make_runner,
     review_cost,
@@ -226,6 +259,17 @@ before_send: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.Con
     "atlas_review_before_send", default=None
 )
 _POLL_S = 0.2
+# How long a stop waits for the running review before it cancels it
+# (#1142). Fly sends the kill signal, waits ``kill_timeout`` (300 s, its
+# maximum) and then ends the Machine. The drain, the cancelled child's
+# Sprite cleanup (``CLEANUP_WAIT_S``, 90 s) and 30 s for the parent to
+# exit have to fit inside that, so the drain gets what is left: 180 s.
+SHUTDOWN_DRAIN_S = 180.0
+# The job states that hold paid work in flight. A stop that lands while
+# one of them is set throws that work away, so the drain waits on them
+# and ``/status`` reports the service busy. A queued or post-pending job
+# is on the volume and is picked up again after a restart.
+_IN_FLIGHT = frozenset({JobState.RUNNING, JobState.POSTING})
 _REQUEST_TIMEOUT_S = 20.0
 # How long one request body may take, separate from the socket's idle
 # timeout so a test can shorten it without also shortening every read.
@@ -329,6 +373,25 @@ class ServiceConfig:
     # empty -- the default -- leaves the native trigger off, and the
     # comment trigger is the only way to ask.
     request_logins: frozenset[str] = frozenset()
+    # The periodic self-test (D1216): its period and the delay
+    # before the first run after boot, in seconds. 0 -- this dataclass's
+    # default, so a config built in code runs none -- turns it off;
+    # `config_from_env` defaults it on, every 6 hours.
+    self_test_interval_s: float = 0.0
+    self_test_first_delay_s: float = 0.0
+
+    # The intake inbox (service_inbox): on by default. Off
+    # (ATLAS_SERVICE_INBOX=off) admits inside the webhook handler, as
+    # before the inbox.
+    inbox: bool = True
+    # Where the review queue lives (D1225): "file" (the JSON file on the
+    # volume, the default) or "postgres" (ATLAS_QUEUE_BACKEND=postgres,
+    # with DATABASE_URL).
+    queue_backend: str = "file"
+    # Where reviews run (D1230): "local" (a child of this process, the
+    # default) or "postgres" (ATLAS_REVIEW_DISPATCH=postgres: a worker
+    # Machine claims the run through DATABASE_URL, `service_dispatch`).
+    dispatch: str = "local"
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -402,6 +465,10 @@ class HttpResult:
     status: int
     body: bytes
     detail: str = ""
+    # The sanitized event/action/delivery/changes/pr fields of a
+    # signature-verified delivery, appended to the result log line (#941).
+    # Empty for the replies sent before the signature is checked.
+    context: str = ""
 
 
 # The read behind the comment trigger (D105): one repository and issue
@@ -436,6 +503,109 @@ class CommentHead:
 
 # The fixed reason a comment trigger's head resolution failed under.
 HEAD_READ_REASON = "head"
+STATUS_ROUTE = "/status"
+
+
+def status_body(
+    board: Board, worker: Worker | None, self_test: SelfTest | None = None
+) -> bytes:
+    """The ``/status`` reply (#1142): whether a deploy would throw work
+    away right now. Counts only, by job state, with no repository, pull
+    request or head in it, since the route needs no signature. ``idle``
+    is true when nothing is running or posting; ``draining`` is true
+    once a stop has begun waiting for the work in flight. ``self_test``
+    is the periodic self-test's last result (D1216): fixed labels
+    and a UTC time, ``off`` when the schedule is off; absent when the
+    service runs none. A self-test in flight makes the service not idle,
+    so a deploy waits for its Sprite to be destroyed."""
+    counts = {state.value: 0 for state in JobState}
+    for _sha, state in board.states():
+        counts[state.value] += 1
+    in_flight = sum(counts[state.value] for state in _IN_FLIGHT)
+    testing = self_test is not None and self_test.running
+    body: dict[str, object] = {
+        "idle": in_flight == 0 and not testing,
+        "draining": worker is not None and worker.draining,
+        "running": counts[JobState.RUNNING.value],
+        "posting": counts[JobState.POSTING.value],
+        "queued": counts[JobState.QUEUED.value],
+        "post_pending": counts[JobState.POST_PENDING.value],
+    }
+    if self_test is not None:
+        body["self_test"] = self_test.status()
+    return (json.dumps(body, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _in_flight(board: Board) -> bool:
+    """True while a review is running or posting: a self-test does not
+    start then, so it does not add a Sprite to a review's in flight."""
+    return any(state in _IN_FLIGHT for _sha, state in board.states())
+
+
+def accept_delivery(
+    path: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    config: ServiceConfig,
+    inbox: Inbox,
+) -> HttpResult | None:
+    """The inbox's half of a webhook POST (service_inbox): check what
+    needs no GitHub read -- the route, the size and the signature --
+    then keep the delivery and answer 202. None for a request that is
+    not a webhook POST, which ``handle_delivery`` answers as before.
+
+    The answer is the same 202 for every verified delivery; whether it
+    queues a review is decided later, by the intake thread, and logged
+    there. A full inbox answers 503 and an inbox that cannot be written
+    500, so GitHub records the delivery as failed rather than accepted."""
+    if path.split("?", 1)[0] != "/webhook":
+        return None
+    if len(body) > config.max_body_bytes:
+        return HttpResult(413, b"body too large\n", "body too large")
+    if not signature_matches(body, _header(headers, SIGNATURE_HEADER), config.secret):
+        return HttpResult(401, b"bad signature\n", "bad signature")
+    context = _log_context(headers, body)
+    try:
+        kept = inbox.put(headers, body)
+    except InboxError as exc:
+        return HttpResult(
+            500, b"inbox unavailable\n", f"inbox unavailable: {exc}", context
+        )
+    if not kept:
+        return HttpResult(503, b"inbox full\n", "inbox full", context)
+    return HttpResult(202, b"accepted\n", "inbox:accepted", context)
+
+
+def retryable(result: HttpResult) -> bool:
+    """True when an admission outcome may change on a later attempt: a
+    full queue or a store it could not use (5xx), or a pull request
+    head that could not be read. Every other outcome is final."""
+    return result.status >= 500 or result.detail == f"ignored:{HEAD_READ_REASON}"
+
+
+def admit_entry(
+    entry: Entry,
+    config: ServiceConfig,
+    board: Board,
+    **deps: Any,
+) -> Outcome:
+    """Admit one inbox entry with ``handle_delivery``, under the intake
+    read budget. The stored signature is checked again, as on any
+    delivery."""
+    token = _read_budget_override.set(INTAKE_READ_BUDGET_S)
+    try:
+        result = handle_delivery(
+            "POST", "/webhook", entry.headers, entry.body, config, board, **deps
+        )
+    finally:
+        _read_budget_override.reset(token)
+    detail = f" {result.detail}" if result.detail else ""
+    context = f" {result.context}" if result.context else ""
+    return Outcome(
+        retryable(result),
+        f"atlas-reviewer: intake {result.status} attempt {entry.attempts + 1}"
+        f"{detail}{context}",
+    )
 
 
 def handle_delivery(
@@ -454,6 +624,7 @@ def handle_delivery(
     permission_reader: PermissionReader | None = None,
     spend: DailySpend | None = None,
     installations: InstallationStore | None = None,
+    self_test: SelfTest | None = None,
 ) -> HttpResult:
     """One HTTP request. A bad signature is refused. Everything else that
     is not a queued review is acknowledged so GitHub does not keep the
@@ -464,13 +635,103 @@ def handle_delivery(
     route = path.split("?", 1)[0]
     if method == "GET" and route == "/health":
         return HttpResult(200, b"ok\n")
+    if method == "GET" and route == STATUS_ROUTE:
+        return HttpResult(200, status_body(board, worker, self_test))
     if method != "POST" or route != "/webhook":
         return HttpResult(404, b"not found\n")
     if len(body) > config.max_body_bytes:
         return HttpResult(413, b"body too large\n", "body too large")
     if not signature_matches(body, _header(headers, SIGNATURE_HEADER), config.secret):
         return HttpResult(401, b"bad signature\n", "bad signature")
-    event_name = _header(headers, EVENT_HEADER)
+    context = _log_context(headers, body)
+    return replace(
+        _verified_delivery(
+            _header(headers, EVENT_HEADER),
+            body,
+            config,
+            board,
+            worker=worker,
+            classifier=classifier,
+            telemetry=telemetry,
+            admission_reader=admission_reader,
+            comment_head_reader=comment_head_reader,
+            permission_reader=permission_reader,
+            spend=spend,
+            installations=installations,
+        ),
+        context=context,
+    )
+
+
+_LOG_EVENT = re.compile(r"[a-z_.]{1,40}")
+_LOG_ACTION = re.compile(r"[a-z_]{1,40}")
+_LOG_DELIVERY = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_LOG_CHANGE_KEYS = ("base", "body", "title")
+
+
+def _log_context(headers: Mapping[str, str], body: bytes) -> str:
+    """The log fields of a signature-verified delivery. Every value is
+    matched against a fixed shape and replaced by a placeholder when it
+    does not fit, so a sender cannot put free text in the log line; the
+    body is read defensively because it is only parsed here, not yet
+    validated."""
+    event = _header(headers, EVENT_HEADER) or ""
+    delivery = _header(headers, DELIVERY_HEADER) or ""
+    payload = parse_delivery(body)
+    action = payload.get("action") if payload is not None else None
+    changes = payload.get("changes") if payload is not None else None
+    fields = [
+        f"event={event if _LOG_EVENT.fullmatch(event) else 'other'}",
+        "action="
+        + (
+            "none"
+            if action is None
+            else action
+            if isinstance(action, str) and _LOG_ACTION.fullmatch(action)
+            else "other"
+        ),
+        f"delivery={delivery if _LOG_DELIVERY.fullmatch(delivery) else 'none'}",
+    ]
+    if isinstance(changes, dict):
+        kept = ",".join(key for key in _LOG_CHANGE_KEYS if key in changes)
+        fields.append(f"changes={kept or 'none'}")
+    number = _log_pr_number(payload)
+    if number is not None:
+        fields.append(f"pr={number}")
+    return " ".join(fields)
+
+
+def _log_pr_number(payload: Mapping[str, Any] | None) -> int | None:
+    """The pull request (or commented issue) number, only when it is an
+    integer; a bool is not one."""
+    if payload is None:
+        return None
+    for key in ("pull_request", "issue"):
+        holder = payload.get(key)
+        number = holder.get("number") if isinstance(holder, dict) else None
+        if isinstance(number, int) and not isinstance(number, bool):
+            return number
+    return None
+
+
+def _verified_delivery(
+    event_name: str | None,
+    body: bytes,
+    config: ServiceConfig,
+    board: Board,
+    *,
+    worker: Worker | None,
+    classifier: PushClassifier | None,
+    telemetry: Telemetry | None,
+    admission_reader: AdmissionReader | None,
+    comment_head_reader: CommentHeadReader | None,
+    permission_reader: PermissionReader | None,
+    spend: DailySpend | None,
+    installations: InstallationStore | None,
+) -> HttpResult:
+    """The dispatch of a delivery whose signature already matched."""
     if event_name == "ping":
         return HttpResult(200, b"pong\n", "ping")
     if event_name == "installation.deleted":
@@ -1024,7 +1285,7 @@ def _repo_admission(
         reader,
         repo,
         branch,
-        budget_s=_READ_BUDGET_S,
+        budget_s=_read_budget(),
         what="admission read",
     )
     if raw is None:
@@ -1072,8 +1333,8 @@ def _budget_left(read_started: float | None) -> float:
     far spent. A caller that has none left gets zero, and its read is
     given up on immediately."""
     if read_started is None:
-        return _READ_BUDGET_S
-    return max(_READ_BUDGET_S - (_monotonic() - read_started), 0.0)
+        return _read_budget()
+    return max(_read_budget() - (_monotonic() - read_started), 0.0)
 
 
 def _requester_gate(
@@ -1296,9 +1557,9 @@ def _admit_to_queue(
         )
     else:
         budget = (
-            _READ_BUDGET_S - (_monotonic() - read_started)
+            _read_budget() - (_monotonic() - read_started)
             if read_started is not None
-            else _READ_BUDGET_S
+            else _read_budget()
         )
         verdict = _head_change_decision(
             candidate, decision.event, config, classifier, telemetry, budget
@@ -1348,7 +1609,7 @@ def _head_change_decision(
     records the gap; the progress read can only contribute nothing.
     ``budget_s`` is what is left of the handler's shared read budget;
     None means the caller did not bound it and the full budget stands."""
-    budget = _READ_BUDGET_S if budget_s is None else budget_s
+    budget = _read_budget() if budget_s is None else budget_s
     posting = candidate.state is JobState.POSTING
     push: PushClass | None = None
     gap = ""
@@ -1634,6 +1895,9 @@ class Worker:
         self._now = now or time.time
         self._random = random.random
         self._stop = threading.Event()
+        # Set by `drain`: no new review or post is claimed, while the one
+        # already running is left to finish (#1142).
+        self._draining = threading.Event()
         self._threads: list[threading.Thread] = []
         # The per-tenant daily bounds (config slice S9, D81): the
         # preflight re-check runs here, inside the worker, because a
@@ -1717,14 +1981,48 @@ class Worker:
         for thread in self._threads:
             thread.join(timeout=timeout)
 
+    @property
+    def draining(self) -> bool:
+        return self._draining.is_set()
+
+    def in_flight(self) -> int:
+        """How many jobs are running or posting now."""
+        return sum(1 for _sha, state in self._board.states() if state in _IN_FLIGHT)
+
+    def drain(
+        self,
+        budget_s: float = SHUTDOWN_DRAIN_S,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> bool:
+        """Stop claiming work and wait for the jobs in flight (#1142).
+
+        A review or post already running is left to finish, for up to
+        ``budget_s`` seconds. Queued and post-pending jobs stay on the
+        volume for the next boot. True when nothing was left in flight;
+        False when the budget ran out first, and the caller's ``stop``
+        then cancels what is still running. The workers stay alive, so
+        ``/health`` keeps answering 200 through the drain."""
+        self._draining.set()
+        self._board.wake()
+        deadline = clock() + budget_s
+        while self.in_flight():
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return False
+            self._stop.wait(min(_POLL_S, remaining))
+        return True
+
     def run_one(self) -> bool:
-        if self._stop.is_set():
+        if self._stop.is_set() or self._draining.is_set():
             return False
         self._recover()
         job = self._board.claim()
         if job is None:
             return False
-        if self._stop.is_set():
+        # A drain that began while this claim was being made puts the job
+        # back, the same as a stop: it has not started, so nothing is lost.
+        if self._stop.is_set() or self._draining.is_set():
             self._release_stopped(job, _fields(job.event))
             return False
         try:
@@ -1735,6 +2033,11 @@ class Worker:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            if self._draining.is_set():
+                # Nothing is claimed while draining, so the wait below
+                # would return at once for a queued job and spin.
+                self._stop.wait(_POLL_S)
+                continue
             try:
                 self._board.wait_for_work(
                     _POLL_S,
@@ -1764,7 +2067,7 @@ class Worker:
     def _retry_post(self) -> None:
         if self._publisher is None:
             return
-        if self._stop.is_set():
+        if self._stop.is_set() or self._draining.is_set():
             return
         job = self._board.claim_post(self._now(), stop=self._stop)
         if job is None:
@@ -2003,6 +2306,29 @@ class Worker:
             {**fields, "sources": ",".join(names)},
         )
 
+    def _relay_stderr(self, run: ReviewRun, fields: dict[str, str | int]) -> None:
+        """A review that finished with no lens run posts as incomplete
+        and its draft names no cause; the child's stderr tail, scrubbed
+        on the way in, is the cause. Evidence, not a gate: a sink that
+        cannot take the record must not cost the review its outcome."""
+        try:
+            if run.stderr_tail:
+                self._telemetry.record(
+                    "service",
+                    "review stderr",
+                    fields,
+                    status=ERROR,
+                    error=run.stderr_tail,
+                )
+            for entry in run.events_trail:
+                self._telemetry.record(
+                    "service",
+                    REVIEW_EVENT_STEP,
+                    {**fields, **{f"child_{k}": v for k, v in entry.items()}},
+                )
+        except Exception:  # noqa: BLE001, S110 -- the log itself failed; the decision stands
+            pass
+
     def _execute(self, job: Job) -> None:
         fields = _fields(job.event)
         if self._budget_stops(job, fields):
@@ -2056,6 +2382,7 @@ class Worker:
                 )
         except Exception:  # noqa: BLE001, S110 -- the log itself failed; the decision stands
             pass
+        self._relay_stderr(run, fields)
         source_name = choice.name if choice is not None else ""
         if job.superseded:
             self._cost_event(job, None, source=source_name)
@@ -2401,7 +2728,17 @@ class Worker:
             # nothing that judged the code), an incomplete one is
             # `incomplete` (neutral -- partially judged), and only a
             # fully covered review concludes success.
-            self._status_update(job.event, _posted_phase(report))
+            # The post module imports this one, so its helper is read
+            # here, where the review is already posted.
+            from atlas_reviewer.service_post import shared_skip_cause
+
+            phase = _posted_phase(report)
+            cause = (
+                shared_skip_cause(report)[0]
+                if phase != service_status.COMPLETED
+                else ""
+            )
+            self._status_update(job.event, phase, cause)
 
     def _cleanup_request(
         self, job: Job, report: ReviewReport, fields: dict[str, str | int]
@@ -2642,14 +2979,36 @@ class Worker:
 
     def _stopped_or_superseded(self, job: Job, fields: dict[str, str | int]) -> None:
         """A real supersede ends the job. A stop puts it back so the same
-        commit is reviewed or posted after the process starts again."""
+        commit is reviewed or posted after the process starts again. When
+        the save behind that put-back fails, the job and its run
+        directory are left as they were and the failure is logged."""
         if job.superseded:
             self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
             return
-        if job.state is JobState.POSTING:
-            stored = self._board.pause_post(job)
-        else:
-            stored = self._board.release_claim(job)
+        try:
+            if job.state is JobState.POSTING:
+                stored = self._board.pause_post(job)
+            else:
+                stored = self._board.release_claim(job)
+        except Exception as exc:  # noqa: BLE001 -- a failed save must not settle the job FAILED
+            # The Board put the in-memory state back before re-raising.
+            # Letting this reach `_fail_closed` would store FAILED and
+            # drop the run directory, and the draft with it. The job
+            # stays as it was; a restart reloads a posting job as
+            # post-pending and a running one as queued. A job superseded
+            # after the check above is the exception: it settles
+            # SUPERSEDED, as it did before the guard existed.
+            if job.superseded:
+                self._note(job, self._settle(job, JobState.SUPERSEDED), fields)
+                return
+            self._telemetry.record(
+                "service",
+                "worker error",
+                fields,
+                status=ERROR,
+                error=f"stop save failed: {type(exc).__name__}: {exc}",
+            )
+            return
         if stored is JobState.SUPERSEDED:
             self._stored_supersede(job, stored)
             return
@@ -2707,6 +3066,29 @@ class Worker:
         path = run_dir(self._state_root, job.event)
         if not path.is_dir():
             return
+        try:
+            left = carry_runner_ledger(
+                path / "state" / RUNNER_LEDGER, self._state_root / RUNNER_LEDGER
+            )
+        except (OSError, ValueError) as exc:
+            # The run's ledger is the only record of a runner its review
+            # could not verify gone; a directory whose ledger could not be
+            # carried is kept, so the name still has a sweepable record.
+            self._telemetry.record(
+                "service",
+                "runner ledger not carried",
+                _fields(job.event),
+                status=ERROR,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        if left:
+            self._telemetry.record(
+                "service",
+                "runners left",
+                {**_fields(job.event), "runners": " ".join(left)},
+                status=ERROR,
+            )
         try:
             shutil.rmtree(path)
         except OSError as exc:
@@ -2838,10 +3220,28 @@ class _Handler(BaseHTTPRequestHandler):
         return self.path.split("?", 1)[0][:200]
 
     def _respond(self, body: bytes) -> None:
+        inbox = getattr(self.server, "inbox", None)
+        if inbox is not None and self.command == "POST":
+            accepted = accept_delivery(
+                self.path,
+                dict(self.headers.items()),
+                body,
+                self.server.config,
+                inbox,
+            )
+            if accepted is not None:
+                self._send(accepted.status, accepted.body)
+                detail = f" {accepted.detail}" if accepted.detail else ""
+                context = f" {accepted.context}" if accepted.context else ""
+                self.server.log(
+                    f"atlas-reviewer: http {accepted.status} POST {self._route()}"
+                    f"{detail}{context}"
+                )
+                return
         result = handle_delivery(
             self.command,
             self.path,
-            {key: value for key, value in self.headers.items()},
+            dict(self.headers.items()),
             body,
             self.server.config,
             self.server.board,
@@ -2853,12 +3253,15 @@ class _Handler(BaseHTTPRequestHandler):
             permission_reader=getattr(self.server, "permission_reader", None),
             spend=getattr(self.server, "spend", None),
             installations=getattr(self.server, "installations", None),
+            self_test=getattr(self.server, "self_test", None),
         )
         self._send(result.status, result.body)
         route = self._route()
         detail = f" {result.detail}" if result.detail else ""
+        context = f" {result.context}" if result.context else ""
         self.server.log(
-            f"atlas-reviewer: http {result.status} {self.command} {route}{detail}"
+            f"atlas-reviewer: http {result.status} {self.command} {route}"
+            f"{detail}{context}"
         )
 
     def _send(self, status: int, body: bytes) -> None:
@@ -2918,6 +3321,8 @@ class ReviewServer(ThreadingHTTPServer):
     permission_reader: PermissionReader | None = None
     spend: DailySpend | None = None
     installations: InstallationStore | None = None
+    self_test: SelfTest | None = None
+    inbox: Inbox | None = None
 
     def __init__(
         self,
@@ -3001,6 +3406,8 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # for.
         tiers = tier_models(env)
         tier_wall_factors(env)
+        self_test_interval = self_test_interval_from(env)
+        self_test_delay = self_test_first_delay_from(env)
         sources = load_funding_sources(env)
         if sources is not None:
             standard = configured_model(env, MODEL_ID)
@@ -3028,7 +3435,107 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         review_command_login=command_login,
         app_slug=app_slug,
         request_logins=request_logins,
+        self_test_interval_s=self_test_interval,
+        self_test_first_delay_s=self_test_delay,
+        inbox=inbox_from_env(env),
+        queue_backend=_queue_backend(env, inbox=inbox_from_env(env)),
+        dispatch=_dispatch(env),
     )
+
+
+INBOX_ENV = "ATLAS_SERVICE_INBOX"
+
+
+def inbox_from_env(env: Mapping[str, str]) -> bool:
+    """``ATLAS_SERVICE_INBOX``: unset or ``on`` keeps the intake inbox,
+    ``off`` admits inside the handler. Anything else stops the boot, so
+    a typo cannot silently pick either."""
+    raw = env.get(INBOX_ENV, "").strip().lower()
+    if raw in {"", "on"}:
+        return True
+    if raw == "off":
+        return False
+    raise ServiceError(f"{INBOX_ENV} must be on or off")
+
+
+def _queue_backend(env: Mapping[str, str], *, inbox: bool = True) -> str:
+    """``ATLAS_QUEUE_BACKEND``: ``file`` (unset) or ``postgres``, which
+    also needs ``DATABASE_URL`` and the intake inbox. Anything else stops
+    the boot. A queue save to Postgres can wait out a reconnect (up to the
+    30 s connect bound) under the queue's lock, so it must not run inside
+    GitHub's 10 s delivery window, which is where admission runs with the
+    inbox off."""
+    try:
+        backend = backend_from_env(env)
+    except QueueError as exc:
+        raise ServiceError(str(exc)) from exc
+    if backend == "postgres" and not env.get(DATABASE_URL_ENV, "").strip():
+        raise ServiceError(f"{BACKEND_ENV}=postgres needs {DATABASE_URL_ENV}")
+    if backend == "postgres" and not inbox:
+        raise ServiceError(f"{BACKEND_ENV}=postgres needs {INBOX_ENV} on")
+    return backend
+
+
+def _dispatch(env: Mapping[str, str]) -> str:
+    """``ATLAS_REVIEW_DISPATCH``: ``local`` (unset) or ``postgres``, which
+    also needs ``DATABASE_URL``. Anything else stops the boot."""
+    try:
+        dispatch = dispatch_from_env(env)
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from exc
+    if dispatch == "postgres" and not env.get(DATABASE_URL_ENV, "").strip():
+        raise ServiceError(f"{DISPATCH_ENV}=postgres needs {DATABASE_URL_ENV}")
+    return dispatch
+
+
+def _remote_runner(
+    config: ServiceConfig,
+    env: Mapping[str, str],
+    store: InstallationStore,
+    deadline_s: float,
+    log: Callable[[str], None],
+) -> RemoteRunner:
+    """The worker-dispatched runner (D1230). Refused while a review could
+    need credentials only this process holds: a worker has no way yet to
+    get the installation's tenant key or review limits, or an operator
+    funding choice made at claim time (the per-job token endpoint, plan
+    §7.5 slice 3, comes next)."""
+    if store.configured or store.broken_reason:
+        # A broken store counts: the local runner fails every review on
+        # it rather than fall back to the operator key, and a worker
+        # could not tell.
+        raise ServiceError(
+            f"{DISPATCH_ENV}=postgres cannot serve an installation store yet:"
+            " a worker cannot get its credentials or limits"
+        )
+    if load_funding_sources(env) is not None:
+        raise ServiceError(
+            f"{DISPATCH_ENV}=postgres cannot serve funding sources yet:"
+            " a worker cannot get the key chosen at claim time"
+        )
+    runner = RemoteRunner(
+        PgDispatch(env.get(DATABASE_URL_ENV, "").strip()),
+        config.state_dir,
+        deadline_s=deadline_s,
+        log=log,
+    )
+    try:
+        left = runner.recover()
+    except DispatchError as exc:
+        log(f"atlas-reviewer: could not abandon earlier review runs: {exc}")
+    else:
+        if left:
+            log(
+                f"atlas-reviewer: abandoned {left} review run(s) an earlier process left open"
+            )
+    return runner
+
+
+def open_board(config: ServiceConfig, env: Mapping[str, str]) -> Board:
+    """The review queue on the backend the config names."""
+    if config.queue_backend == "postgres":
+        return Board(PgStore(env.get(DATABASE_URL_ENV, "").strip()))
+    return Board(config.state_dir / "queue.json")
 
 
 def _funding_selector(env: Mapping[str, str]) -> FundingSelector | None:
@@ -3063,6 +3570,7 @@ def _service_secrets(config: ServiceConfig, env: Mapping[str, str]) -> tuple[str
         "ATLAS_SPRITES2_TOKEN",
         "ATLAS_OPENROUTER_API_KEY",
         ENV_STORE_KEY,
+        DATABASE_URL_ENV,
     ):
         value = env.get(name, "")
         if value:
@@ -3225,9 +3733,27 @@ class _LoggingSink:
             line += f" reason={reason}"
         if event.step == LENS_SUMMARY_STEP:
             line += _lens_summary_text(event.fields)
+        if event.step == REVIEW_EVENT_STEP:
+            line += _child_event_text(event.fields)
         if event.error:
             line += f" error={event.error}"
         self._log(line)
+
+
+REVIEW_EVENT_STEP = "review event"
+_CHILD_PREFIX = "child_"
+
+
+def _child_event_text(fields: Mapping[str, object]) -> str:
+    """A relayed child event's own fields (`child_*`) as ` key=value`
+    pairs for the operator log line, so the platform's log shows what
+    the review child did and not only that an event was relayed. The
+    values are already scrubbed and bounded when they reach here."""
+    return "".join(
+        f" {key}={_log_value(value)}"
+        for key, value in fields.items()
+        if key.startswith(_CHILD_PREFIX) and value != ""
+    )
 
 
 def _lens_summary_text(fields: Mapping[str, object]) -> str:
@@ -3257,6 +3783,38 @@ def _log_value(value: object) -> object:
     return value
 
 
+def _default_runner(
+    config: ServiceConfig,
+    env: Mapping[str, str],
+    store: InstallationStore,
+    tenant_source: Callable[[], TenantCredentials | None],
+    run_secrets: RunSecrets,
+    log: Callable[[str], None],
+) -> Runner:
+    """The review runner the config names: a child of this process, or a
+    worker Machine through Postgres (D1230)."""
+    deadline = (
+        config.deadline_s
+        if config.deadline_s is not None
+        else service_deadline(env, mode=config.mode)
+    )
+    if config.dispatch == "postgres":
+        return _remote_runner(config, env, store, deadline, log)
+    return make_runner(
+        RunConfig(
+            config.provider,
+            config.allow_live_inference,
+            config.state_dir,
+            config.mode,
+        ),
+        env,
+        deadline_s=deadline,
+        tenant_source=tenant_source,
+        tenant_secrets=run_secrets,
+        limits_source=_installation_limits_source(store, env),
+    )
+
+
 def serve(
     config: ServiceConfig,
     env: Mapping[str, str],
@@ -3279,6 +3837,7 @@ def serve(
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
+    redeliverer: Redeliverer | None = None,
 ) -> int:
     install_interrupts()
     if not _state_is_writable(config.state_dir):
@@ -3315,7 +3874,7 @@ def serve(
         # was complete (r1 review of #776, Major 1). main() passes the
         # holder the poster's redactor shares.
         run_secrets = RunSecrets()
-    board = Board(config.state_dir / "queue.json")
+    board = open_board(config, env)
     redactor = Redactor(
         known_secrets=_service_secrets(config, env),
         sources=(*secret_sources, run_secrets),
@@ -3329,23 +3888,8 @@ def serve(
             sink=_LoggingSink(sink, log),
         )
         if runner is None:
-            deadline = (
-                config.deadline_s
-                if config.deadline_s is not None
-                else service_deadline(env, mode=config.mode)
-            )
-            runner = make_runner(
-                RunConfig(
-                    config.provider,
-                    config.allow_live_inference,
-                    config.state_dir,
-                    config.mode,
-                ),
-                env,
-                deadline_s=deadline,
-                tenant_source=tenant_source,
-                tenant_secrets=run_secrets,
-                limits_source=_installation_limits_source(store, env),
+            runner = _default_runner(
+                config, env, store, tenant_source, run_secrets, log
             )
         posting_publisher = _post_config_publisher(
             publisher, post_config_fetcher, telemetry
@@ -3374,6 +3918,16 @@ def serve(
         server.permission_reader = permission_reader
         server.spend = spend
         server.installations = store
+        self_test = SelfTest(
+            config.state_dir / "self-test",
+            child_env(env),
+            telemetry,
+            lambda: _in_flight(board),
+            interval_s=config.self_test_interval_s,
+            first_delay_s=config.self_test_first_delay_s,
+        )
+        server.self_test = self_test
+        intake = _intake(server, config, log)
         # A pending head stranded by a crash or a failed save (round-1
         # review of #747, F7) is queued here at boot, before any worker
         # runs, and the same recovery runs on the worker's idle passes.
@@ -3447,6 +4001,11 @@ def serve(
                 f" ({post_config_reason})"
             )
         worker.start()
+        _start_intake(intake, server, log)
+        # After the listener is built, so the redeliveries GitHub sends
+        # land on it (slice 2 of the scale-out plan, D1223).
+        start_redelivery(redeliverer, log)
+        _start_self_test(self_test, log)
         log(
             "atlas-reviewer: service listening"
             f" on {config.host}:{config.port};"
@@ -3467,13 +4026,131 @@ def serve(
             )
         )
         try:
-            server.serve_forever()
+            _serve_until_stopped(server, worker, log)
         finally:
-            worker.stop()
-            server.server_close()
+            _stop_intake(intake)
+            self_test.stop()
     finally:
         sink.__exit__(None, None, None)
     return 0
+
+
+def _intake(
+    server: ReviewServer, config: ServiceConfig, log: Callable[[str], None]
+) -> IntakeLoop | None:
+    """The intake inbox and its thread (service_inbox), admitting with
+    the same collaborators the handler would have used. None when the
+    operator turned the inbox off."""
+    if not config.inbox:
+        return None
+    inbox = Inbox(config.state_dir / "inbox")
+    server.inbox = inbox
+    return IntakeLoop(
+        inbox,
+        lambda entry: admit_entry(
+            entry,
+            config,
+            server.board,
+            worker=server.worker,
+            classifier=server.classifier,
+            telemetry=server.telemetry,
+            admission_reader=server.admission_reader,
+            comment_head_reader=server.comment_head_reader,
+            permission_reader=server.permission_reader,
+            spend=server.spend,
+            installations=server.installations,
+            self_test=server.self_test,
+        ),
+        log,
+    )
+
+
+def _start_intake(
+    intake: IntakeLoop | None, server: ReviewServer, log: Callable[[str], None]
+) -> None:
+    """Start the intake thread, or name its absence at boot. Entries a
+    stop left behind are admitted first, in arrival order."""
+    if intake is None:
+        log(
+            "atlas-reviewer: intake inbox off"
+            f" ({INBOX_ENV}=off): deliveries are admitted inside the"
+            " webhook handler under its 8s read budget"
+        )
+        return
+    intake.start()
+    log(
+        "atlas-reviewer: intake inbox on"
+        f" ({len(server.inbox or ())} delivery(ies) waiting)"
+    )
+
+
+def _stop_intake(intake: IntakeLoop | None) -> None:
+    if intake is not None:
+        intake.stop()
+
+
+def _start_self_test(self_test: SelfTest, log: Callable[[str], None]) -> None:
+    """Start the schedule, or name its absence at boot: a service with
+    no self-test has no check between reviews, and that is a named gap,
+    not a silent one."""
+    self_test.start()
+    if not self_test.enabled:
+        log(
+            "atlas-reviewer: the periodic self-test is off"
+            f" ({ENV_SELF_TEST_INTERVAL_S}=0): /status reports no"
+            " Sprite, egress or model check between reviews"
+        )
+
+
+def _serve_until_stopped(
+    server: ThreadingHTTPServer, worker: Worker, log: Callable[[str], None]
+) -> None:
+    """Serve until the first stop signal, drain, then stop the worker."""
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        _drain_on_stop(server, worker, log)
+    finally:
+        worker.stop()
+        server.server_close()
+
+
+def _drain_on_stop(
+    server: ThreadingHTTPServer,
+    worker: Worker,
+    log: Callable[[str], None],
+    budget_s: float = SHUTDOWN_DRAIN_S,
+) -> None:
+    """The first stop signal (#1142): finish the work in flight when it
+    can, instead of cancelling it at once.
+
+    The HTTP server goes back up on a helper thread, so a delivery that
+    lands during the drain is still queued on the volume for the next
+    boot, while the worker claims nothing new. Later signals are ignored
+    (`stops.install_interrupts`), so Fly's follow-up SIGTERM does not cut
+    the drain or the cleanup after it short. The caller's ``stop`` then
+    cancels whatever is still running."""
+    running = worker.in_flight()
+    log(
+        "atlas-reviewer: stop received; draining"
+        f" {running} job(s) in flight for up to {budget_s:.0f}s"
+    )
+    serving = threading.Thread(
+        target=server.serve_forever, name="atlas-drain-http", daemon=True
+    )
+    serving.start()
+    try:
+        finished = worker.drain(budget_s)
+    finally:
+        server.shutdown()
+        serving.join(timeout=_REQUEST_TIMEOUT_S)
+    if finished:
+        log("atlas-reviewer: drained; nothing was in flight at exit")
+    else:
+        log(
+            "atlas-reviewer: drain budget spent;"
+            f" cancelling {worker.in_flight()} job(s) still in flight"
+        )
 
 
 _CLASSIFY_TIMEOUT_S = 5.0
@@ -3488,7 +4165,26 @@ second response window. Past the budget a read has no result -- the
 owner's keep default for the classification, the operator envelope for
 the admission read -- with the gap and the `timed_out` flag on the
 decision's event, and the handler answers. The read still finishes in
-its background thread and is then simply not used."""
+its background thread and is then simply not used. With the intake
+inbox on (D1222), deliveries are admitted on the intake thread instead,
+where ``_read_budget()`` returns ``INTAKE_READ_BUDGET_S``; this budget
+then bounds only the admission the handler still does itself (the inbox
+switched off)."""
+# The read budget when the intake thread admits an inbox entry
+# (service_inbox): no GitHub delivery is held open then, so the 10-second
+# window that sized ``_READ_BUDGET_S`` does not apply. Still bounded, so
+# one stalled read cannot hold the intake thread.
+INTAKE_READ_BUDGET_S = 30.0
+_read_budget_override: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "atlas_read_budget_override", default=None
+)
+
+
+def _read_budget() -> float:
+    """The read budget for the delivery being admitted: the intake
+    thread's when it set one, else the handler's ``_READ_BUDGET_S``."""
+    override = _read_budget_override.get()
+    return _READ_BUDGET_S if override is None else override
 
 
 def _call_bounded(
@@ -3929,6 +4625,30 @@ def tier_routes_served(
     return not found.refused
 
 
+REDELIVER_ENV = "ATLAS_SERVICE_REDELIVER"
+
+
+def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer | None:
+    """The boot pass that asks GitHub to redeliver what a restart missed
+    (service_redeliver), signed with the App's own JWT. None without the
+    App credentials, or with ``ATLAS_SERVICE_REDELIVER=off``."""
+    from atlas_reviewer.github_auth import normalize_pem_key
+    from atlas_reviewer.http import UrllibTransport
+
+    if env.get(REDELIVER_ENV, "").strip().lower() == "off":
+        return None
+    app_id = env.get("ATLAS_GITHUB_APP_ID", "")
+    private_key = env.get(APP_KEY_ENV, "")
+    if not app_id.isdigit() or not private_key:
+        return None
+    key = normalize_pem_key(private_key)
+    return Redeliverer(
+        UrllibTransport(),
+        lambda: app_jwt(app_id, key, time.time()),
+        config.state_dir,
+    )
+
+
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     del argv
     env = os.environ if env is None else env
@@ -3974,6 +4694,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     comment_head_reader, comment_head_reason = _comment_head_reader(config, env)
     permission_reader, permission_reason = _permission_reader(config, env)
     post_config_fetcher, post_config_reason = _post_config_fetcher(config, env)
+    redeliverer = _redeliverer(config, env)
     try:
         return serve(
             config,
@@ -3997,10 +4718,11 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             run_secrets=run_secrets,
             status=status,
             request_cleaner=publisher.remove_requested_reviewer,
+            redeliverer=redeliverer,
         )
     except KeyboardInterrupt:
         return 0
-    except QueueError as exc:
+    except (QueueError, ServiceError) as exc:
         print(f"atlas-reviewer: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:

@@ -3,6 +3,7 @@
 each become an explicit omission, and whatever they left unread is UNKNOWN."""
 
 import io
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -1029,3 +1030,78 @@ def test_a_pr_at_githubs_commit_limit_is_noted():
 
     out = gather(Full(FIXTURE), max_ci_commits=1)
     assert any("at most 250 commits" in n for n in out.notes)
+
+
+def _copy_without_log(tmp_path, job_id):
+    root = tmp_path / "fx"
+    shutil.copytree(FIXTURE, root)
+    (root / f"job-log-{job_id}.txt").unlink()
+    return root
+
+
+def test_a_known_absent_log_is_an_accepted_gap_not_a_failure(tmp_path):
+    """Issue #1013, the gather hop: a log the fixture names in
+    `known-absent-logs.json` lands in `accepted_gaps` and in neither
+    `failures` nor `omissions`. The mutant that drops the `KnownAbsentError`
+    branch in `_gather_job_log` records a failure and fails here."""
+    root = _copy_without_log(tmp_path, 7001)
+    (root / "known-absent-logs.json").write_text("[7001]")
+    out = gather(FixtureGitHub(root))
+    assert [g for g in out.accepted_gaps if "job:7001" in g]
+    # The gap is also a note, which the draft and the snapshot digest
+    # carry on every path; the mutant that drops the note leaves the
+    # one-shot path and the digest blind to it.
+    assert [n for n in out.notes if "Accepted fixture gap" in n and "job:7001" in n]
+    assert "ci / test" not in missing_reasons(out)
+    assert not [o for o in out.omissions if "7001" in o.source]
+
+
+def test_a_listed_log_that_exists_is_still_read(tmp_path):
+    """A job named in the manifest whose file is present is read, not
+    gapped: the manifest only excuses an absence."""
+    root = tmp_path / "fx"
+    shutil.copytree(FIXTURE, root)
+    (root / "known-absent-logs.json").write_text("[7001]")
+    out = gather(FixtureGitHub(root))
+    assert "job_log:7001" in {i.provenance.source_id for i in out.items}
+    assert not out.accepted_gaps
+
+
+def test_an_unlisted_absent_log_is_a_fetch_failure(tmp_path):
+    """The log 7001 is absent and the manifest names 7002: the 404 stays
+    the fetch failure."""
+    root = _copy_without_log(tmp_path, 7001)
+    (root / "known-absent-logs.json").write_text("[7002]")
+    out = gather(FixtureGitHub(root))
+    assert not out.accepted_gaps
+    assert missing_reasons(out)["ci / test"].startswith("could not fetch")
+
+
+@pytest.mark.parametrize("body", ["{", '{"a": 1}', '["7001"]', "[true]"])
+def test_a_malformed_known_absent_manifest_fails_closed(tmp_path, body):
+    """A manifest that is not JSON, or not an array of integer job ids,
+    raises a `BoundaryError` when an absent log consults it, so the log is
+    a fetch failure that names the manifest, not a silent gap. `[true]`
+    pins the bool-is-an-int guard: without it the manifest is accepted and
+    the failure is the plain 404 that does not name it."""
+    root = _copy_without_log(tmp_path, 7001)
+    (root / "known-absent-logs.json").write_text(body)
+    out = gather(FixtureGitHub(root))
+    assert not out.accepted_gaps
+    reason = missing_reasons(out)["ci / test"]
+    assert reason.startswith("could not fetch")
+    assert "known-absent-logs.json" in reason
+
+
+def test_a_live_style_404_is_never_an_accepted_gap():
+    """The live path raises plain `NotFoundError`, never
+    `KnownAbsentError`: the gather keeps recording it as a failure."""
+
+    class Live(FixtureGitHub):
+        def get_job_logs(self, repo, job_id, max_bytes):
+            self.calls.append(("get_job_logs", repo, str(job_id)))
+            raise NotFoundError("GitHub 404")
+
+    out = gather(Live(FIXTURE))
+    assert not out.accepted_gaps
+    assert missing_reasons(out)["ci / test"].startswith("could not fetch")

@@ -20,11 +20,13 @@ from atlas_reviewer.fakes import (
 )
 from atlas_reviewer.interpreter import (
     CANDIDATE_BOUND_S,
+    MISE_PYTHON_VERSIONS,
     NEUTRAL_DIR,
     PYENV_VERSIONS,
     SYSTEM_PYTHON,
     TrustedPython,
     choose_python,
+    reported_candidates,
     resolve_script,
     shim_script,
     summarize,
@@ -116,6 +118,49 @@ def test_the_system_python_is_the_fallback_and_none_is_unknown():
 )
 def test_only_the_two_trusted_path_shapes_are_accepted(path):
     assert choose_python(lines((path, "3.13.7"))) is None
+
+
+def mise(version):
+    return f"{MISE_PYTHON_VERSIONS}/{version}/bin/python3"
+
+
+def test_the_mise_python_of_the_rebuilt_image_is_chosen_over_the_system_one():
+    # The image rebuilt on 2026-12-11 has no pyenv tree: the resolve step
+    # answers for mise's 3.14.8 (with pip) and /usr/bin/python3 (without).
+    # Before mise was a trusted shape only the system python answered, so
+    # every review's `{python} -m pip install` failed (#1093, 2026-12-12).
+    text = lines((mise("3.14.8"), "3.14.8"), (SYSTEM_PYTHON, "3.14.4"))
+    assert choose_python(text) == TrustedPython(mise("3.14.8"), "3.14.8")
+    assert mise("3.14.8") in reported_candidates(text)
+
+
+def test_pyenv_and_mise_versions_compete_by_number():
+    text = lines((pyenv("3.13.17"), "3.13.17"), (mise("3.14.8"), "3.14.8"))
+    assert choose_python(text) == TrustedPython(mise("3.14.8"), "3.14.8")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # mise's alias entries are symlinks to the X.Y.Z directory; only
+        # the directory itself is a candidate shape.
+        mise("3.14"),
+        mise("latest"),
+        mise("3"),
+        mise("../../../../work/.venv"),
+        f"{MISE_PYTHON_VERSIONS}/3.14.8/bin/python3.14",
+        "/usr/local/share/mise/shims/python3",
+    ],
+)
+def test_only_the_mise_install_directory_shape_is_accepted(path):
+    assert choose_python(lines((path, "3.14.8"))) is None
+
+
+def test_the_resolve_loop_asks_mise_installs_between_pyenv_and_the_system():
+    script = resolve_script()
+    pyenv_at = script.index(f"{PYENV_VERSIONS}/*/bin/python3")
+    mise_at = script.index(f"{MISE_PYTHON_VERSIONS}/[0-9]*.[0-9]*.[0-9]*/bin/python3")
+    assert pyenv_at < mise_at < script.index(f" {SYSTEM_PYTHON};")
 
 
 def test_a_malformed_version_line_is_ignored():
@@ -427,3 +472,18 @@ def test_the_shim_script_reads_the_shim_as_text_without_running_it(tmp_path):
     assert summarize(sh(shim_script(str(tmp_path / "gone")))) == (
         f"absent={tmp_path / 'gone'}"
     )
+
+
+def test_reported_candidates_lists_what_the_resolve_step_answered_for():
+    text = (
+        "atlas-python:/.sprite/languages/python/pyenv/versions/3.13.17/bin/python3:3.13.17\n"
+        "atlas-python:/usr/bin/python3:3.14.4\n"
+    )
+    assert reported_candidates(text) == (
+        "/.sprite/languages/python/pyenv/versions/3.13.17/bin/python3:3.13.17, "
+        "/usr/bin/python3:3.14.4"
+    )
+    assert reported_candidates("atlas-python:/usr/bin/python3:3.14.4\n") == (
+        "/usr/bin/python3:3.14.4"
+    )
+    assert reported_candidates("") == "no candidate answered"

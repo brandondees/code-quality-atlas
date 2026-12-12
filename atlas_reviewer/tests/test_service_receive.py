@@ -24,6 +24,7 @@ from cryptography.fernet import Fernet
 from atlas_reviewer.budget import DailySpend, no_installation_cap, spend_file
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import PrEvent
+from atlas_reviewer.ledger import FileLedger, carry_runner_ledger
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import event_runner_name
@@ -405,6 +406,7 @@ def test_a_failed_review_is_recorded_and_not_published(tmp_path):
     assert "RuntimeError" in failed[0].error
 
 
+@pytest.mark.file_queue
 def test_a_running_job_is_queued_again_after_a_restart(tmp_path):
     path = tmp_path / "queue.json"
     board = Board(path)
@@ -641,6 +643,129 @@ def test_a_finished_review_removes_its_run_directory_and_is_logged(tmp_path):
         assert worker.run_one() is True
     assert not directory.exists()
     assert "review failed" in (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+
+
+def test_a_finished_review_carries_its_leftover_runners_to_the_service_ledger(
+    tmp_path,
+):
+    """A runner the review could not verify gone stays in its run's
+    ledger. Removing the run directory used to delete that record with
+    it, leaving a billed Sprite no sweep could find: 64 such Sprites from
+    Nov 18 to Dec 2 were found only by listing the organization."""
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    (directory / "state").mkdir(parents=True)
+    (directory / "state" / "runners.ledger").write_text(
+        "cqa-rev-pr7-left-a sprites2\ncqa-rev-pr7-left-b\ncqa-rev-pr7-left-b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "runners.ledger").write_text("cqa-rev-pr6-older\n", encoding="utf-8")
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(False, error="no"),
+            Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    assert not directory.exists()
+    ledger = FileLedger(tmp_path / "runners.ledger")
+    assert ledger.backends() == {
+        "cqa-rev-pr6-older": None,
+        "cqa-rev-pr7-left-a": "sprites2",
+        "cqa-rev-pr7-left-b": None,
+    }
+    lines = (tmp_path / "service.jsonl").read_text(encoding="utf-8").splitlines()
+    left = [json.loads(line) for line in lines if '"runners left"' in line]
+    assert len(left) == 1
+    assert left[0]["runners"] == "cqa-rev-pr7-left-a cqa-rev-pr7-left-b"
+
+
+def test_a_record_the_service_ledger_already_holds_is_not_appended_again(
+    tmp_path,
+):
+    source = tmp_path / "run" / "runners.ledger"
+    source.parent.mkdir()
+    source.write_text("cqa-rev-pr7-a sprites2\ncqa-rev-pr7-b\n", encoding="utf-8")
+    target = tmp_path / "runners.ledger"
+    target.write_text("cqa-rev-pr7-a sprites2\n", encoding="utf-8")
+    assert carry_runner_ledger(source, target) == ("cqa-rev-pr7-b",)
+    assert carry_runner_ledger(source, target) == ()
+    assert target.read_text(encoding="utf-8") == (
+        "cqa-rev-pr7-a sprites2\ncqa-rev-pr7-b\n"
+    )
+
+
+def test_a_run_whose_ledger_is_not_utf8_keeps_its_directory(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    (directory / "state").mkdir(parents=True)
+    (directory / "state" / "runners.ledger").write_bytes(b"cqa-rev-pr7-\xff\n")
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(False, error="no"),
+            Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    assert (directory / "state" / "runners.ledger").is_file()
+    assert "runner ledger not carried" in (tmp_path / "service.jsonl").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_a_finished_review_with_a_clean_ledger_carries_nothing(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    (directory / "state").mkdir(parents=True)
+    (directory / "state" / "runners.ledger").write_text("", encoding="utf-8")
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(False, error="no"),
+            Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    assert not directory.exists()
+    assert not (tmp_path / "runners.ledger").exists()
+    assert "runners left" not in (tmp_path / "service.jsonl").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_a_run_whose_ledger_cannot_be_carried_keeps_its_directory(tmp_path):
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    (directory / "state").mkdir(parents=True)
+    (directory / "state" / "runners.ledger").write_text(
+        "cqa-rev-pr7-left\n", encoding="utf-8"
+    )
+    # A directory where the service ledger belongs: the append fails.
+    (tmp_path / "runners.ledger").mkdir()
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(False, error="no"),
+            Telemetry(SystemClock(), sink=sink, scrub=lambda text: text),
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    assert (directory / "state" / "runners.ledger").read_text(
+        encoding="utf-8"
+    ) == "cqa-rev-pr7-left\n"
+    assert "runner ledger not carried" in (tmp_path / "service.jsonl").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_a_post_that_finds_the_head_moved_is_not_retried(tmp_path):
@@ -1178,6 +1303,80 @@ def test_the_worker_relays_the_childs_sprites_failures_to_the_service_log(tmp_pa
     assert any("sprites failure" in line and "01ABC" in line for line in lines), lines
 
 
+def test_the_worker_relays_the_childs_stderr_when_no_lens_ran(tmp_path):
+    """A review that finished clean with no lens run leaves the end of
+    the child's stderr on the service log: the draft names no cause."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.service_run import ReviewRun
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("kept until the job ends\n", encoding="utf-8")
+    lines: list[str] = []
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        telemetry = Telemetry(
+            SystemClock(),
+            sink=_LoggingSink(sink, lines.append),
+            scrub=lambda text: text,
+        )
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(
+                False, error="no", stderr_tail="Traceback: the lens pool never started"
+            ),
+            telemetry,
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    logged = (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+    assert '"step": "review stderr"' in logged
+    assert "the lens pool never started" in logged
+
+
+def test_the_worker_relays_the_childs_events_with_child_fields_on_the_log_line(
+    tmp_path,
+):
+    """A finished review that ran no lens relays the child's last events,
+    each with its own fields prefixed `child_` -- in the JSONL and on the
+    operator log line, where a platform log reader sees them."""
+    from atlas_reviewer.service import _LoggingSink
+    from atlas_reviewer.service_run import ReviewRun
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("kept until the job ends\n", encoding="utf-8")
+    lines: list[str] = []
+    with JsonlSink(tmp_path / "service.jsonl") as sink:
+        telemetry = Telemetry(
+            SystemClock(),
+            sink=_LoggingSink(sink, lines.append),
+            scrub=lambda text: text,
+        )
+        worker = Worker(
+            board,
+            lambda event, cancel: ReviewRun(
+                False,
+                error="no",
+                events_trail=({"step": "lens pool", "reason": "no tool bridge"},),
+            ),
+            telemetry,
+            state_root=tmp_path,
+        )
+        board.enqueue(event)
+        assert worker.run_one() is True
+    logged = (tmp_path / "service.jsonl").read_text(encoding="utf-8")
+    assert '"step": "review event"' in logged
+    assert '"child_step": "lens pool"' in logged
+    line = next(entry for entry in lines if " review event " in entry)
+    assert 'child_step="lens pool"' in line
+    assert 'child_reason="no tool bridge"' in line
+
+
 def test_a_failing_relay_record_does_not_cost_the_review_its_settling(tmp_path):
     """The relay is evidence, not a gate. `Telemetry.record` propagates
     sink errors, so a service-log write that fails while a relayed
@@ -1573,7 +1772,6 @@ def test_stop_before_claim_does_not_claim(tmp_path):
 
 
 def test_a_failed_post_claim_save_stays_pending(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1585,7 +1783,7 @@ def test_a_failed_post_claim_save_stays_pending(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.claim_post(1.0)
     assert board.states() == ((SHA_A, JobState.POST_PENDING),)
@@ -1593,19 +1791,18 @@ def test_a_failed_post_claim_save_stays_pending(tmp_path, monkeypatch):
 
 
 def test_a_persistent_save_failure_does_not_hot_loop(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
     started = time.monotonic()
-    real = queue_mod._store
+    real = board._store.write
 
     def boom(*args, **kwargs):
         if time.monotonic() - started < 1.0:
             raise OSError("disk")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     claims = {"n": 0, "at": []}
     real_claim = board.claim
 
@@ -1652,7 +1849,6 @@ def test_a_persistent_save_failure_does_not_hot_loop(tmp_path, monkeypatch):
 
 
 def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1662,7 +1858,7 @@ def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkey
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.enqueue(
             PrEvent(REPO, 7, SHA_B), at=datetime(2026, 11, 12, 21, tzinfo=UTC)
@@ -1679,7 +1875,6 @@ def test_a_failed_save_rolls_back_enqueue_finish_and_begin_post(tmp_path, monkey
 
 
 def test_a_claim_save_error_names_the_job(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1687,7 +1882,7 @@ def test_a_claim_save_error_names_the_job(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     holder: dict[str, Worker] = {}
 
     class Sink:
@@ -1731,7 +1926,6 @@ def test_the_same_second_with_a_different_sha_is_not_stale(tmp_path):
 
 
 def test_a_post_claim_waits_out_a_failed_save(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -1743,7 +1937,7 @@ def test_a_post_claim_waits_out_a_failed_save(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError):
         board._save()
     assert board.claim_post(time.time()) is None
@@ -2193,7 +2387,6 @@ def test_a_supersede_during_pause_removes_the_run_directory(tmp_path, monkeypatc
 
 
 def test_a_failed_pause_save_restores_a_superseded_post(tmp_path, monkeypatch):
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A), at=datetime(2026, 11, 12, 20, tzinfo=UTC))
@@ -2213,12 +2406,110 @@ def test_a_failed_pause_save_restores_a_superseded_post(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.pause_post(job)
     assert job.state is JobState.POSTING
     assert job.superseded
     assert job.cancel.is_set()
+
+
+def test_a_failed_pause_save_keeps_the_draft_and_the_posting_job(tmp_path, monkeypatch):
+    """``_stopped_or_superseded`` logs a failed stop save and returns.
+
+    A mutant that drops the ``try`` lets the OSError reach ``_fail_closed``
+    through ``run_one``, which settles the job FAILED and deletes draft.md.
+    Here the call is made directly, so the claim is only that hop: the
+    job stays POSTING, the draft stays, and a worker error is recorded.
+    """
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("the review\n", encoding="utf-8")
+    board.enqueue(event, at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    job.cancel.set()
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk")
+
+    monkeypatch.setattr(board._store, "write", boom)
+    worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
+    assert job.state is JobState.POSTING
+    assert (directory / "draft.md").exists()
+    assert any(
+        record.step == "worker error" and "stop save failed" in (record.error or "")
+        for record in worker._telemetry.events
+    )
+
+
+def test_a_failed_release_save_keeps_the_running_job(tmp_path, monkeypatch):
+    """The RUNNING half of the stop guard: a stop whose `release_claim`
+    save fails leaves the job claimed and logs the failure. A mutant that
+    guards only the POSTING branch lets the OSError escape here."""
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    board.enqueue(event, at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    job = board.claim()
+    assert job is not None
+    job.cancel.set()
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk")
+
+    monkeypatch.setattr(board._store, "write", boom)
+    worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
+    assert job.state is JobState.RUNNING
+    assert any(
+        record.step == "worker error" and "stop save failed" in (record.error or "")
+        for record in worker._telemetry.events
+    )
+
+
+def test_a_job_superseded_during_a_failed_stop_save_still_settles(
+    tmp_path, monkeypatch
+):
+    """A job superseded after the early check, whose pause save then
+    fails, is settled SUPERSEDED rather than left POSTING: the guard that
+    protects a plain stop's draft must not strand a superseded job. A
+    mutant that swallows every failure leaves it POSTING with its run
+    directory."""
+
+    board = Board(tmp_path / "queue.json")
+    event = PrEvent(REPO, 7, SHA_A)
+    directory = run_dir(tmp_path, event)
+    directory.mkdir(parents=True)
+    (directory / "draft.md").write_text("the review\n", encoding="utf-8")
+    board.enqueue(event, at=datetime(2026, 11, 12, 20, tzinfo=UTC))
+    job = board.claim()
+    assert job is not None
+    assert board.begin_post(job) is True
+    worker = _worker(
+        board, lambda event, cancel: ReviewRun(True, REPORT), root=tmp_path
+    )
+    calls = {"n": 0}
+
+    def flip_then_boom(*_args, **_kwargs):
+        # The supersede lands between the early check and the save.
+        job.superseded = True
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk")
+
+    monkeypatch.setattr(board._store, "write", flip_then_boom)
+    worker._stopped_or_superseded(job, {"pr": 7, "sha12": SHA_A[:12], "repo": REPO})
+    assert (SHA_A, JobState.SUPERSEDED) in board.states()
 
 
 def test_releasing_a_superseded_claim_does_not_leave_it_queued(tmp_path):
@@ -2246,6 +2537,7 @@ def test_a_superseded_running_job_reloads_as_superseded(tmp_path):
     assert loaded.states() == ((SHA_A, JobState.SUPERSEDED),)
 
 
+@pytest.mark.file_queue
 def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
     # Posting builds a publisher and a status publisher before it opens
     # the queue. Stub both so this test reaches the corrupt file.
@@ -3632,6 +3924,7 @@ def test_the_worker_loop_recovers_a_stranded_pending_head(tmp_path):
     assert [e.fields["sha12"] for e in queued] == [SHA_B[:12]]
 
 
+@pytest.mark.file_queue
 def test_a_stale_pending_head_is_dropped_not_installed_by_the_recovery(tmp_path):
     """The recovery's stale window (round-2 R2-F4): a pending head the
     pull request has moved past must not be installed -- it would
@@ -3801,7 +4094,6 @@ def test_a_failed_save_rolls_back_keep_head(tmp_path, monkeypatch):
     touched job's flags back, the way the enqueue/finish/begin-post
     rollback does. Mutant: the rollback dropped, which leaves a pending
     head recorded for a push the queue never acknowledged."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -3811,7 +4103,7 @@ def test_a_failed_save_rolls_back_keep_head(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.keep_head(
             PrEvent(REPO, 7, SHA_B), at=datetime(2026, 11, 12, 20, 0, tzinfo=UTC)
@@ -3829,7 +4121,6 @@ def test_a_failed_save_rolls_back_settle(tmp_path, monkeypatch):
     two-step path could not give, which this failing save is also what
     pins structurally (round-3 R3-F10). Mutant: the rollback dropped,
     which leaves a queued follow-up whose review never settled."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -3845,7 +4136,7 @@ def test_a_failed_save_rolls_back_settle(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.settle(job, JobState.DONE)
     assert job.state is JobState.RUNNING
@@ -3860,7 +4151,6 @@ def test_a_failed_save_rolls_back_the_recovery(tmp_path, monkeypatch):
     instead of half-installed in memory while absent from the queue
     file. Mutant: the rollback dropped, which leaves the appended job
     and the lost pending entry."""
-    import atlas_reviewer.service_queue as queue_mod
 
     board = Board(tmp_path / "queue.json")
     board.enqueue(PrEvent(REPO, 7, SHA_A))
@@ -3878,7 +4168,7 @@ def test_a_failed_save_rolls_back_the_recovery(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("disk")
 
-    monkeypatch.setattr(queue_mod, "_store", boom)
+    monkeypatch.setattr(board._store, "write", boom)
     with pytest.raises(OSError, match="disk"):
         board.recover_pending()
     assert board.states() == ((SHA_A, JobState.DONE),)
@@ -4403,7 +4693,8 @@ def test_the_operator_log_line_carries_the_lens_summary_record():
             "attempts": 1,
             "turns": 7,
             "unread_files": 8,
-            "causes": "files_unread",
+            "causes": "files_unread,tool_gap",
+            "tool_gaps": "run_tests:unavailable",
             "limit": "",
             "page_masks": "2 pass(es) masked 9 page(s)",
             "trace_id": "c" * 32,
@@ -4413,7 +4704,7 @@ def test_the_operator_log_line_carries_the_lens_summary_record():
         "atlas-reviewer: lens summary status=ok pr=7 sha=aaaaaaaaaaaa attempts=1"
     )
     assert " lens=tracing index=3 state=partial turns=7 unread_files=8" in line
-    assert " causes=files_unread" in line
+    assert " causes=files_unread,tool_gap tool_gaps=run_tests:unavailable" in line
     assert ' page_masks="2 pass(es) masked 9 page(s)"' in line
     assert line.endswith(" trace_id=" + "c" * 32)
     # An empty value prints nothing, and attempts prints once.
@@ -7899,3 +8190,146 @@ def test_the_limits_resolver_answers_the_stored_tier_floor(tmp_path):
         store, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
     )
     assert source().tier_floor == "strong"
+
+
+_DELIVERY_ID = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+
+
+def _context_of(tmp_path, body, *, event="pull_request", delivery=_DELIVERY_ID):
+    """handle_delivery's result for a correctly signed delivery."""
+    headers = {"X-GitHub-Event": event, "X-Hub-Signature-256": _sign(body)}
+    if delivery is not None:
+        headers["X-GitHub-Delivery"] = delivery
+    board = Board(tmp_path / "queue.json")
+    return handle_delivery("POST", "/webhook", headers, body, _config(tmp_path), board)
+
+
+def test_an_ignored_delivery_carries_its_event_action_and_delivery(tmp_path):
+    """handle_delivery only: a mutant that leaves context empty fails."""
+    body = json.dumps({"action": "labeled", "pull_request": {"number": 7}})
+    result = _context_of(tmp_path, body.encode(), event="issues")
+    assert result.detail == "ignored:event"
+    assert result.context == f"event=issues action=labeled delivery={_DELIVERY_ID} pr=7"
+
+
+def test_the_context_names_which_edited_fields_changed_and_none_of_their_text(tmp_path):
+    """Only the known keys are named; a mutant that echoes the keys or
+    values from the sender fails here."""
+    body = json.dumps(
+        {
+            "action": "edited",
+            "changes": {"title": {"from": "secret old"}, "evil key": 1, "base": {}},
+            "pull_request": {"number": 7},
+        }
+    ).encode()
+    result = _context_of(tmp_path, body, event="issues")
+    assert "changes=base,title" in result.context
+    assert "secret" not in result.context
+    assert "evil" not in result.context
+    empty = json.dumps({"action": "edited", "changes": {"x": 1}}).encode()
+    assert "changes=none" in _context_of(tmp_path, empty, event="issues").context
+
+
+def test_the_context_replaces_sender_text_that_does_not_fit_its_shape(tmp_path):
+    """A mutant that drops the shape checks puts the raw text in the log."""
+    body = json.dumps(
+        {"action": "x\ninjected", "pull_request": {"number": "7; drop"}}
+    ).encode()
+    result = _context_of(tmp_path, body, event="Bad Event\n", delivery="not-a-uuid")
+    assert result.context == "event=other action=other delivery=none"
+
+
+def test_the_context_survives_a_body_that_is_not_a_json_object(tmp_path):
+    """A mutant that indexes the payload without checking it raises."""
+    result = _context_of(tmp_path, b"[1, 2]", event="issues", delivery=None)
+    assert result.context == "event=issues action=none delivery=none"
+
+
+def test_a_bool_is_not_a_pull_request_number(tmp_path):
+    """bool is an int subclass; a mutant without the bool guard logs pr=True."""
+    body = json.dumps({"action": "opened", "pull_request": {"number": True}}).encode()
+    assert "pr=" not in _context_of(tmp_path, body, event="issues").context
+
+
+def test_the_replies_sent_before_the_signature_check_carry_no_context(tmp_path):
+    """A mutant that computes the context ahead of the signature check
+    would give the 401 and 413 a context."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    body = _body()
+    bad = handle_delivery(
+        "POST",
+        "/webhook",
+        {"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": "sha256=00"},
+        body,
+        config,
+        board,
+    )
+    assert (bad.status, bad.context) == (401, "")
+    big = handle_delivery(
+        "POST",
+        "/webhook",
+        {"X-GitHub-Event": "pull_request"},
+        b"x" * (config.max_body_bytes + 1),
+        config,
+        board,
+    )
+    assert (big.status, big.context) == (413, "")
+    assert handle_delivery("GET", "/health", {}, b"", config, board).context == ""
+
+
+def test_the_http_log_line_ends_with_the_context(tmp_path):
+    """Through the socket: _respond must append the context to the line."""
+    log_lines: list[str] = []
+    server = ReviewServer(
+        _config(tmp_path), Board(tmp_path / "q.json"), log_lines.append
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    body = _body()
+    try:
+        conn = HTTPConnection(host, port, timeout=2)
+        conn.request(
+            "POST",
+            "/webhook",
+            body=body,
+            headers={
+                "Content-Length": str(len(body)),
+                "X-Hub-Signature-256": _sign(body),
+                "X-GitHub-Event": "issues",
+                "X-GitHub-Delivery": _DELIVERY_ID,
+            },
+        )
+        assert conn.getresponse().status == 202
+        conn.close()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not log_lines:
+            time.sleep(0.01)
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+    expected = (
+        "atlas-reviewer: http 202 POST /webhook ignored:event "
+        f"event=issues action=opened delivery={_DELIVERY_ID} pr=7"
+    )
+    assert log_lines == [expected]
+
+
+def test_the_events_trail_keeps_the_runs_last_events_cut_to_scalars(tmp_path):
+    import json
+
+    from atlas_reviewer.service_run import events_trail
+
+    path = tmp_path / "events.jsonl"
+    old = json.dumps({"step": "before the launch"})
+    lines = [
+        json.dumps({"step": f"s{n}", "text": "x" * 900, "nest": {"a": 1}})
+        for n in range(60)
+    ]
+    path.write_text(old + "\n" + "\n".join(lines) + "\nnot json\n", encoding="utf-8")
+    trail = events_trail(path, start_offsets=(len(old) + 1,))
+    assert [e["step"] for e in trail] == [f"s{n}" for n in range(20, 60)]
+    assert all(len(e["text"]) == 300 and "nest" not in e for e in trail)
+    assert events_trail(tmp_path / "absent.jsonl") == ()

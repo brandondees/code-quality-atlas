@@ -812,6 +812,14 @@ class Derivation:
 # thinking bounded so the reply and the next tool call still fit.
 REASONING_HINT_CAP = 8_192
 
+# The ceiling on the default per-call output cap (issue #959, owner
+# decision). Observed completions are 0.5k-2.3k tokens, but the fence
+# prices a call at its output cap, so a 128,000-token default priced one
+# call near $2.2 and stopped lenses after two turns on a $5 reservation.
+# Only the default is clamped: an explicit `--max-output-tokens` or
+# `ATLAS_MAX_OUTPUT_TOKENS` is not.
+DEFAULT_OUTPUT_CEILING = 16_000
+
 
 def default_reasoning_tokens(output: int, model_id: str = "") -> int:
     """Half of `output`, so the reply has the other half -- capped at
@@ -845,21 +853,20 @@ def default_output_tokens(context_length: int, max_completion_tokens: int) -> in
     input. When the endpoint's completion limit is larger than a quarter
     of its context, the default is that quarter (at least 2, and never
     above the completion limit). Otherwise the default is the completion
-    limit itself. On a 262,144-token context the quarter is 65,536
-    output tokens, which leaves 196,608 for input. On a 1,000,000-token
-    context whose completion limit is already 128,000 — the limit both
-    default ids report — the default stays 128,000.
-    `ATLAS_MAX_OUTPUT_TOKENS` can set a larger cap, up to the
-    completion limit, as long as one input token remains.
+    limit itself. Either result is then held to `DEFAULT_OUTPUT_CEILING`
+    (16,000), so a 262,144-token context and a 1,000,000-token context
+    with a 128,000 completion limit both default to 16,000, while a
+    4,000-token quarter stays 4,000. `ATLAS_MAX_OUTPUT_TOKENS` is not
+    held to the ceiling: it can set a larger cap, up to the completion
+    limit, as long as one input token remains.
     """
     quarter = context_length // 4
     if max_completion_tokens > quarter:
         cap = max(quarter, 2)
     else:
         cap = max_completion_tokens
-    if cap > max_completion_tokens:
-        return max_completion_tokens
-    return cap
+    cap = min(cap, max_completion_tokens)
+    return min(cap, DEFAULT_OUTPUT_CEILING)
 
 
 def resolve_per_call(limits: Limits, terms: ModelTerms) -> ResolvedCall:
@@ -868,7 +875,7 @@ def resolve_per_call(limits: Limits, terms: ModelTerms) -> ResolvedCall:
     Hard caps exist to stop a runaway call, not to make a review shallow.
     With no override, the output cap is `default_output_tokens`: the
     completion limit, unless that limit would leave less than three
-    quarters of the context for input. The input cap is the context that
+    quarters of the context for input, and never above 16,000. The input cap is the context that
     cap leaves. The reasoning value defaults to half that output cap
     (`default_reasoning_tokens`), capped at `REASONING_HINT_CAP` for a
     model outside `anthropic/`, so the reply has the other half.
@@ -1523,6 +1530,11 @@ class Spend:
     to the reported actual -- which can sit above the reservation and
     pass the ceiling (D82's Cost paragraph) -- and the note is what makes
     that visible."""
+    first_worst: Decimal | None = None
+    """The worst case the review's first lens call reserved (issue #959),
+    None until a lens call is reserved. The draft's fence line prices the
+    dollar fence at it, because the per-call worst case exists only once
+    the model adapter has built a request."""
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
@@ -1673,17 +1685,29 @@ class Spend:
     def _reservation_stop(self, projected: Decimal) -> LimitHit:
         """The dollar cap's stop, same split: the derivation's configured
         text names the formula, the clamp and the absolute ceiling, and
-        its setting names the per-lens knob and the ceiling's own."""
+        its setting names the per-lens knob and the ceiling's own.
+
+        The observed figure is the committed spend plus the refused call's
+        worst case, which is not a bill (D102). The text splits it into the
+        billed part (`billed_usd`) and the reserved rest -- in-flight worst
+        cases, held reservations and this call's own worst case -- so an
+        operator can see how much of it was billed. The admission rule is
+        unchanged. Callers hold the lock."""
+        billed = self.billed_usd()
+        observed = (
+            f"${projected} (billed ${billed} + reserved ${projected - billed} "
+            "for in-flight calls, held reservations and this call)"
+        )
         if self.derivation is None:
             return hit(
                 "reservation_usd",
                 f"${self.limits.reservation_usd}",
-                f"${projected}",
+                observed,
             )
         return LimitHit(
             "reservation_usd",
             self.derivation.reservation_configured(),
-            f"${projected}",
+            observed,
             self.derivation.reservation_setting(),
         )
 
@@ -1730,6 +1754,14 @@ class Spend:
             self.settled_usd += worst_usd
             self.held_usd += worst_usd
             self._settled.notify_all()
+
+    def note_first_worst(self, worst_usd: Decimal) -> None:
+        """Record a lens call's worst case as the review's first, unless
+        one is already recorded (issue #959). Concurrent first turns race
+        here; the lock keeps the first one."""
+        with self._lock:
+            if self.first_worst is None:
+                self.first_worst = worst_usd
 
     def snapshot(self) -> tuple[Decimal, Decimal, Decimal]:
         """Committed, settled, and held, read under one lock.
@@ -1982,6 +2014,9 @@ class _PageSlot:
 @dataclass
 class _Progress:
     changed: frozenset[str] = frozenset()
+    # The runner's declared setup failed and the run went on without it
+    # (D1203): every outcome this attempt hands back says so.
+    setup_failed: bool = False
     causes: set[Cause] = field(default_factory=set)
     tools: list[ToolUse] = field(default_factory=list)
     turns: int = 0
@@ -2393,6 +2428,7 @@ def _place_call(
         return p.cut(*reserved)
     worst = reserved.worst
     p.last_worst = worst
+    spend.note_first_worst(worst)
     send = reserved.request
     _flush_pending_repair(p)
     call_started = clock.monotonic()
@@ -2760,7 +2796,9 @@ class SharedGrounding:
     section in the draft. `lenses` is the review's selected lens names,
     which the render reads to tell a family's owner is selected from an
     orphan family the selection names none for; empty means the render
-    falls back to the routing table's own lenses. The waiter's wait is
+    falls back to the routing table's own lenses. `budget_s` is the
+    pass's wall budget (the repo's `review_grounding_budget_seconds:`
+    line), None for the bridge's default. The waiter's wait is
     the bound its caller passes -- `run_attempt` passes the review's
     remaining wall -- and a waiter whose wait expires reads a failed
     outcome that names the expiry instead of running its own pass, as
@@ -2777,6 +2815,7 @@ class SharedGrounding:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entry: _GroundingEntry | None = None
     lenses: frozenset[str] = frozenset()
+    budget_s: float | None = None
 
     def outcome(
         self,
@@ -2914,7 +2953,11 @@ def _grounding_evidence(
                 scoped_results(
                     remaining,
                     job.changed,
-                    lambda commands: bridge.grounding(commands, clock=clock),
+                    lambda commands: bridge.grounding(
+                        commands,
+                        clock=clock,
+                        budget_s=shared.budget_s if shared is not None else None,
+                    ),
                     exists=lambda path: path in bridge.head_files(),
                 )
                 if remaining
@@ -2938,7 +2981,7 @@ def _grounding_evidence(
                 ]
                 if step_gated:
                     # Commands whose step carries an `if:` or runs under a
-                    # `shell:` other than bash -- the two causes
+                    # `shell:` other than bash or sh -- the two causes
                     # `GroundingCommand.step_skipped` merges -- back
                     # nothing either; they get their own list so a trace
                     # can tell them from the swallowed ones (trace-only,
@@ -3155,6 +3198,7 @@ def run_attempt(
         prefixed=prefix is not None,
         prefix_note=prefix_note,
         read_source=prefix is not None,
+        setup_failed=bridge.setup_failed,
     )
     retry_request: TurnRequest | None = None
     retried_request: TurnRequest | None = None
@@ -3521,10 +3565,13 @@ def _with_session_stop(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
 
 def _finish(done: AttemptOutcome, p: _Progress) -> AttemptOutcome:
     """What the attempt hands back: the outcome with the repeated-refusal
-    stop attached (`_with_session_stop`) and, when read diff pages were
+    stop attached (`_with_session_stop`), marked when the runner's declared
+    setup failed (D1203), and, when read diff pages were
     masked, the controller's record of it (D1085), so the ledger and the
     draft say how much of the conversation was replaced."""
     done = _with_session_stop(done, p)
+    if p.setup_failed:
+        done = replace(done, setup_failed=True)
     record = "; ".join(
         part
         for part in (
@@ -4005,6 +4052,39 @@ def _finalize_reserve(
     if settled + 2 * worst > spend.limits.reservation_usd:
         return _reservation_hit(spend, worst)
     return None
+
+
+def dollar_fence_note(spend: Spend) -> str:
+    """The draft's dollar-fence line (issue #959): the first lens call's
+    worst case, and the settled spend at which the reservation's fence
+    (`_finalize_reserve`) tells a lens to finalize at that worst case --
+    the reservation less two worst cases. Empty when no lens call was
+    reserved. Controller text: figures only, no PR data.
+
+    A later call carries more input, so its worst case, and with it the
+    point, can be higher; the line says so rather than promising a stop
+    point it cannot hold to."""
+    worst = spend.first_worst
+    if worst is None:
+        return ""
+    reservation = spend.limits.reservation_usd
+    point = reservation - 2 * worst
+    head = (
+        f"Dollar fence: the first lens call's worst case was ${worst:.4f}, "
+        f"against a ${reservation:.2f} reservation."
+    )
+    if point <= 0:
+        return (
+            f"{head} Two worst cases do not fit in it, so a lens is told "
+            "to finalize after its first tool turn; raise the reservation "
+            "or lower the output cap."
+        )
+    return (
+        f"{head} At that worst case, a lens is told to finalize once the "
+        f"review's settled spend passes ${point:.2f} (the reservation less "
+        "two worst cases); later calls carry more input, so the point can "
+        "come earlier."
+    )
 
 
 def _limit_finalize_nudge(reserve: LimitHit) -> str:
@@ -4718,12 +4798,19 @@ def _max_repeat(p: _Progress) -> int:
 def _new_findings(outcome: AttemptOutcome, p: _Progress) -> bool:
     """Whether the judged reply carried a verified finding the attempt has
     not recorded before (D66's second progress signal), recording the new
-    ones as it answers. A repeat finding is not progress."""
+    ones as it answers. A repeat finding is not progress.
+
+    The signature excludes `confidence` (issue #907): it is the lens's
+    own self-assessed number, advisory only and never part of what makes
+    a finding the *same* finding. Without this, a reply that repeats a
+    finding verbatim except for a changed confidence would register as
+    new progress and reset the stall window (D66), silently extending
+    how long a genuinely stalled lens keeps running."""
     fresh = False
     for checked in outcome.findings:
         if not checked.verified:
             continue
-        sig = repr(checked.finding)
+        sig = repr(replace(checked.finding, confidence=None))
         if sig not in p.finding_sigs:
             p.finding_sigs.add(sig)
             fresh = True

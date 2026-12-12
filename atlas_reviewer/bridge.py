@@ -35,6 +35,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import re
 import tarfile
@@ -46,6 +47,7 @@ from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.approval import RunApprovals
 from atlas_reviewer.bridge_args import (
     MAX_READ_LINES,
@@ -83,6 +85,7 @@ from atlas_reviewer.bridge_staging import (
     stage_copy_steps,
     stage_script,
     upload_history_bundle,
+    withhold_for_setup,
 )
 from atlas_reviewer.diffs import risk_tier, split_files
 from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
@@ -2369,11 +2372,14 @@ _NO_DIFF_DISTANCE = 1 << 30
 
 # The grounding pre-pass's clocks: one declared command runs at most as
 # long as an execution tool's test process (#843), and the pass's wall
-# budget holds about three of those runs -- a repo whose CI runs a lint, a
-# type check and a test suite fits; a command the remainder cannot start
-# is named, never silently skipped.
+# budget defaults to 10 minutes (issue #1012), enough that a repo whose CI
+# runs a lint, a type check and a test suite starts all three; a command
+# the remainder cannot start is named, never silently skipped. A repo
+# sets its own budget with a `review_grounding_budget_seconds:` line in
+# its merge-base `REVIEW.md` (`repo_config`); this constant is what
+# stands without one.
 GROUNDING_RUN_BOUND_S = 180
-GROUNDING_BUDGET_S = 3.0 * GROUNDING_RUN_BOUND_S
+GROUNDING_BUDGET_S = 600.0
 
 
 @dataclass
@@ -2541,7 +2547,8 @@ class Bridge:
                 SweepVerdict(
                     spec,
                     "inconclusive",
-                    note=(
+                    note=self.staged.environment_gap
+                    or (
                         "no pytest-capable interpreter was staged for the "
                         "runner, so the sweep could not run it"
                     ),
@@ -2859,10 +2866,27 @@ class Bridge:
         gap the report cannot show is a gap the lens reads as a clean
         run."""
         budget_s = GROUNDING_BUDGET_S if budget_s is None else budget_s
+        if (
+            isinstance(budget_s, bool)
+            or not isinstance(budget_s, (int, float))
+            or not math.isfinite(budget_s)
+            or budget_s <= 0
+        ):
+            raise ValueError(
+                "the grounding budget must be a positive finite number of seconds"
+            )
         started = clock.monotonic()
         limits = ToolLimits(16 * 1024, GROUNDING_RUN_BOUND_S)
         per_command = GROUNDING_RUN_BOUND_S + EXEC_SLACK_S + MUTATE_STAGE_SLACK_S
         out: list[GroundingResult] = []
+        if self.staged.environment_gap:
+            # The same reason the execution tools refuse by (D1203): the
+            # repo's own mypy, pytest or ruff would run over a half-built
+            # environment.
+            return tuple(
+                GroundingResult(command, note=self.staged.environment_gap)
+                for command in commands
+            )
         if self.staged.shim_python is None:
             return tuple(
                 GroundingResult(
@@ -2887,7 +2911,13 @@ class Bridge:
                         command,
                         note=(
                             "the grounding pass's remaining wall could "
-                            "not fit this command"
+                            f"not fit this command ({max(remaining, 0.0):.0f}s "
+                            f"left of a {budget_s:.0f}s budget, "
+                            f"{per_command:.0f}s needed per command); the "
+                            "budget (the repo's merge-base REVIEW.md "
+                            "review_grounding_budget_seconds: line, default "
+                            f"{GROUNDING_BUDGET_S:.0f}s) cannot cover the "
+                            "declared commands and should be raised"
                         ),
                     )
                 )
@@ -2954,6 +2984,16 @@ class Bridge:
             tail=run.content.decode("utf-8", errors="replace"),
             stderr_tail=run.stderr.decode("utf-8", errors="replace"),
         )
+
+    @property
+    def setup_failed(self) -> bool:
+        """The runner's declared setup failed and the run went on without
+        it (D1203): every attempt this bridge serves ran without the test
+        environment, and its outcome says so. A lens forked from a prepared
+        base whose setup failed counts too: its own session ran no setup
+        phase, and the failure reaches it as the adopted staging's
+        `environment_gap`."""
+        return bool(self.session.setup_failure or self.staged.environment_gap)
 
     def begin_attempt(self, lens: str, number: int) -> None:
         """Start one attempt's budget (#693): the call and output counters
@@ -3191,6 +3231,15 @@ class Bridge:
         error is not on their path -- so the probe's verdict is not
         their fact, and their own run's exit and output tail report any
         collection error they do hit."""
+        if self.staged.environment_gap:
+            # The repo's declared setup failed and the run continued
+            # (D1203): every execution call is refused, a proposed command
+            # included, because its tools would run over whatever the
+            # failed install left half built and report the missing
+            # imports as results.
+            return self._failed(
+                call, Status.UNAVAILABLE, self.staged.environment_gap, started
+            )
         if argv is None and self.staged.pytest is None:
             return self._failed(
                 call,
@@ -3981,14 +4030,24 @@ def run_bridge(
     except BoundaryError as exc:
         telemetry.record("tool limits", "refused", status=ERROR, error=str(exc))
         return RunnerReport(
-            RunnerStatus.FAILED, CleanupStatus.NOT_CREATED, name, str(exc)
+            RunnerStatus.FAILED,
+            CleanupStatus.NOT_CREATED,
+            name,
+            str(exc),
+            skip_causes.TOOL_LIMITS_REFUSED,
+            "tool limits / refused",
         )
     try:
         check_sizes(trees, unpack=unpack)
     except BoundaryError as exc:
         telemetry.record("upload", "size check", status=ERROR, error=str(exc))
         return RunnerReport(
-            RunnerStatus.FAILED, CleanupStatus.NOT_CREATED, name, str(exc)
+            RunnerStatus.FAILED,
+            CleanupStatus.NOT_CREATED,
+            name,
+            str(exc),
+            skip_causes.SOURCE_REFUSED,
+            "upload / size check",
         )
 
     def session_body(session: Session) -> str:
@@ -4033,6 +4092,19 @@ def run_bridge(
                     "git_version": staged.git_version,
                     "pytest": staged.pytest.path if staged.pytest else "none",
                 },
+            )  # fmt: skip
+        if session.setup_failure:
+            # The repo's declared setup failed and the run continued
+            # (D1203): the test interpreter is withheld by name, so a half
+            # built environment cannot produce evidence that reads as a
+            # real test result. A fork's own session ran no setup phase;
+            # the base's failure arrives already applied to the staging
+            # it adopted (`withhold_for_setup` in the fleet's prepare).
+            staged = withhold_for_setup(staged, session.setup_failure)
+            telemetry.record(
+                "bridge staging", "test interpreter withheld",
+                {"reason": "setup failed"}, status=ERROR,
+                error=session.setup_failure,
             )  # fmt: skip
         return body(
             Bridge(

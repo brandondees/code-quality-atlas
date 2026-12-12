@@ -622,7 +622,7 @@ def select_lenses(
         applied, auto_includes, preferences
     )
     with_body = sum(has_body(n) for n in picked)
-    note = (
+    head = (
         f"Lens selection: `choosing-review-lenses` ran as one model call at "
         f"{depth.value} depth over the PR's paths and text (untrusted input), "
         f"and ranked {len(picked)} lens name(s), {with_body} with a body in "
@@ -630,13 +630,8 @@ def select_lenses(
         f"{_order_note(hygiene)}then the picked names in rank order, and the "
         f"{budget_chars}-character lens budget decides what runs whole: the "
         f"Lenses line says which ran whole and which are NOT RUN, and why."
-        f"{_shapes_note(shapes)}"
-        f"{_auto_note(tuple(choice.name for choice in auto))}"
-        f"{_preference_record(preferences, applied)}"
     )
-    return LensSelection(
-        _with_critical(kept, applied.hygiene, auto) + includes, note, True
-    )
+    return _picked_selection(head, kept, includes, auto, applied, shapes, preferences)
 
 
 def _dedupe_auto_and_includes(
@@ -733,11 +728,28 @@ def _agentic_selection(
         applied, auto_includes, preferences
     )
     with_body = sum(has_body(n) for n in picked)
-    note = (
+    head = (
         f"Lens selection: `choosing-review-lenses` ran as one model call at "
         f"{depth.value} depth. The one-shot character budget does not apply. "
         f"The picker ranked {len(picked)} lens name(s), {with_body} with a body. "
         f"{_agentic_order_note(hygiene)}"
+    )
+    return _picked_selection(head, kept, includes, auto, applied, shapes, preferences)
+
+
+def _picked_selection(
+    head: str,
+    kept: tuple[str, ...],
+    includes: tuple[LensChoice, ...],
+    auto: tuple[LensChoice, ...],
+    applied: _Applied,
+    shapes: tuple[str, ...],
+    preferences: LensPreferences | None,
+) -> LensSelection:
+    """The success selection both pickers return: the caller's head text,
+    then the shared tail (shapes, auto-included lenses, preference record)."""
+    note = (
+        f"{head}"
         f"{_shapes_note(shapes)}"
         f"{_auto_note(tuple(choice.name for choice in auto))}"
         f"{_preference_record(preferences, applied)}"

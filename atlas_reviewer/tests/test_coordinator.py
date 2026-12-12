@@ -5,6 +5,7 @@ model, Sprite or GitHub call is made."""
 
 import json
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -74,6 +75,7 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     CreateRefusedError,
     DeadlineExceededError,
+    SetupSpec,
     event_runner_name,
     lens_runner_name,
 )
@@ -1165,6 +1167,12 @@ def test_a_cut_short_lens_is_partial_and_not_retried(tmp_path):
     assert not result.coverage_complete
 
 
+SOURCE_REFUSED_TEXT = (
+    "not run: the pull request's source tree was refused before a runner "
+    "was created (unreadable, or over the archive limits)"
+)
+
+
 def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_path):
     broken = replace(trees(), head=b"not a tarball")
     model = ScriptedLensModel([READ_DIFF, final()])
@@ -1178,8 +1186,10 @@ def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_
     assert lens.state is LensState.NOT_RUN
     # Fix round 2 on #1042: the runner's own note -- its error text -- is
     # debug detail; the reason renders fixed, and the note stays on the
-    # runner report and the draft's Runner line.
-    assert lens.reason == "no attempt was recorded"
+    # runner report and the draft's Runner line. The fixed reason names
+    # the refusal's class (the source tree), never its text.
+    assert lens.reason == SOURCE_REFUSED_TEXT
+    assert lens.cause == "source-refused"
     assert "gzip" not in lens.reason
     assert model.requests == []
     assert not result.coverage_complete
@@ -1190,13 +1200,14 @@ def test_a_runner_that_never_stages_leaves_the_lens_not_run_with_its_reason(tmp_
     from atlas_reviewer.service_run import MODE_AGENTIC, summarize_draft
 
     report = summarize_draft(draft, expect=MODE_AGENTIC)
-    assert report.lenses_not_run == (f"{LENS}: no attempt was recorded",)
+    assert report.lenses_not_run == (f"{LENS}: {SOURCE_REFUSED_TEXT}",)
+    assert report.lens_summaries[0]["cause"] == "source-refused"
     body = render_comment(
         report,
         post_key(PrEvent("example-org/example-app", 7, "a" * 40)),
         lambda item: item,
     )
-    assert "no attempt was recorded" in body
+    assert SOURCE_REFUSED_TEXT in body
     assert "gzip" not in body
 
 
@@ -1916,6 +1927,28 @@ def test_a_log_error_with_no_strerror_names_only_its_class():
     assert _log_write_cause(OSError(28, "", "/secret/path")) == "OSError"
 
 
+def test_a_status_note_holding_the_old_detail_marker_is_not_truncated(tmp_path):
+    """`status_line` called directly on a review whose cause text and
+    delta note both contain `. Detail: `. The status line carries the
+    cause field and the delta note whole. A mutant that splits the note on
+    the marker again truncates both at it."""
+    from atlas_reviewer.coordinator import status_line
+
+    result, _, _ = review(tmp_path, [READ_ALL, final()])
+    result = replace(
+        result,
+        delta_from=OLD,
+        delta_note="carry failed. Detail: scrubbed",
+        round_log_note="the round log was not written: a. Detail: b. Detail: /p",
+        round_log_cause="OSError: a. Detail: b",
+    )
+    fields = parse_status(status_line(result))
+    assert fields["round_log_note"] == (
+        "the round log was not written: OSError: a. Detail: b"
+    )
+    assert fields["delta_note"] == "carry failed. Detail: scrubbed"
+
+
 def test_other_pull_requests_are_on_the_status_line(tmp_path):
     from atlas_reviewer.rounds import RoundLog, RoundRecord
 
@@ -2176,12 +2209,15 @@ def test_the_status_line_is_the_drafts_first_line_and_only_controller_values():
                 "dropped": 0,
                 "unread_files": 0,
                 "causes": "",
+                "tool_gaps": "",
                 "nudges": "",
                 "limit": "",
                 "diff_prefix": "",
                 "page_masks": "",
+                "setup_failed": 0,
             }
         ],
+        "setup_failed_lenses": 0,
     }
 
 
@@ -2223,16 +2259,21 @@ def test_the_lens_summary_carries_counts_and_labels_and_no_model_text():
         "dropped": 1,
         "unread_files": 2,
         "causes": "files_unread,input_cap",
+        "tool_gaps": "",
         "nudges": "unread-files,input-room",
         "limit": "per-call input cap",
         "diff_prefix": "diff prefix off",
         "page_masks": "2 read page(s) masked",
+        "setup_failed": 0,
     }
     assert second == {
         "lens": "other-lens",
         "index": 2,
         "state": "not_run",
         "attempts": 0,
+        # A reason the controller did not write maps to the fixed `other`
+        # label, never to its own text.
+        "cause": "other",
     }
     assert "MODEL-WRITTEN" not in line
     assert "PR-WRITTEN" not in line
@@ -2830,13 +2871,14 @@ def test_a_merge_reply_that_names_a_finding_a_second_time_still_applies(tmp_path
     assert "a disposition names L1-F1 a second time" in draft
 
 
-def test_a_merge_cluster_that_would_shrink_a_citation_keeps_the_findings(tmp_path):
-    """r4's shape (issue #1011, the clustering contract): the reply
-    folds a narrow representative over a finding whose citation is
-    wider; the cluster is ignored, both findings stand, the review still
-    completes, and the note names the ignored cluster. Mutant: the span
-    check dropped, which folds the pair into one finding citing only the
-    representative's line."""
+def test_a_merge_cluster_keeps_a_wider_members_citation_on_the_draft(tmp_path):
+    """r4's shape (issue #1011) under D1210: the reply folds a narrow
+    representative over a same-file finding whose citation is wider.
+    The cluster applies, one finding is listed, and its draft line keeps
+    the member's id, citation and statement beside the representative's
+    own, so the posted line still names every line either lens cited.
+    Mutant: the kept citation left off the line, which posts calc.py:2
+    alone and loses the member's statement."""
     narrow = finding(
         location="calc.py:2",
         severity="blocker",
@@ -2867,12 +2909,22 @@ def test_a_merge_cluster_that_would_shrink_a_citation_keeps_the_findings(tmp_pat
     )
     assert result.coverage_complete
     assert result.merge is not None and result.merge.applied
-    assert result.merge.merged == ()
-    assert [f.id for f in result.verified] == ["L1-F1", "L2-F1"]
-    assert result.merge.ignored and "L1-F1" in result.merge.ignored[0]
-    assert "L2-F1" in result.merge.ignored[0]
+    assert result.merge.merged == (("L1-F1", ("L2-F1",)),)
+    assert result.merge.ignored == ()
+    assert [f.id for f in result.verified] == ["L1-F1"]
     draft = render_draft(result, Redactor())
-    assert "does not carry every member's citation" in draft
+    (line,) = [x for x in draft.splitlines() if x.startswith("- **L1-F1**")]
+    assert (
+        '. Also cited at: `"calc.py:1-2"`. Also reported: `"L2-F1: the whole '
+        'total function rounds before it sums"`'
+    ) in line
+    assert line.index(". Also cited at: ") < line.index(" Merge: ")
+    from atlas_reviewer.service_run import parsed_finding
+
+    parsed = parsed_finding(line)
+    assert parsed is not None
+    assert parsed.finding == "the rounding at line 2 is the defect"
+    assert parsed.also_cited_at == "calc.py:1-2"
 
 
 def test_a_merge_call_the_review_limits_refuse_is_not_sent_and_fails_closed():
@@ -3804,8 +3856,15 @@ def test_a_502_during_the_base_tree_upload_leaves_that_lens_not_run(
     assert lost.state is LensState.NOT_RUN and lost.outcome is None
     # Fix round 2 on #1042: the runner's own note is debug detail; the
     # reason renders fixed, and the note stays on the Runner line and the
-    # re-provision note -- draft only, never the post.
-    assert lost.reason == "no attempt was recorded"
+    # re-provision note -- draft only, never the post. The reason names
+    # the failure's class and the failing span (both controller text),
+    # not "no attempt was recorded", and never the 502 itself.
+    assert lost.reason == (
+        "not run: its runner failed at `upload / 221-byte tarball` before "
+        "the lens's first model call"
+    )
+    assert lost.cause == "runner-failed"
+    assert "502" not in lost.reason
     assert not result.coverage_complete
     assert result.event is not ReviewEvent.APPROVE
     draft = render_draft(result, Redactor())
@@ -4263,6 +4322,41 @@ def test_a_pooled_review_renders_the_grounding_pre_pass_section(tmp_path):
     assert "## Tool coverage (grounding pre-pass)" in draft
 
 
+def test_the_merge_base_grounding_budget_line_reaches_the_shared_memo(
+    tmp_path, monkeypatch
+):
+    """Issue #1012: `review_lenses` reads the merge-base `REVIEW.md`'s
+    `review_grounding_budget_seconds:` line and builds the review's shared
+    grounding memo with it; with no line the memo carries None, so the
+    bridge's default stands. Kills the dropped hop (the memo built with
+    no budget) and a read from the head tree instead of the merge base."""
+    from atlas_reviewer import coordinator
+    from atlas_reviewer.tests.agentic import BASE_FILES, HEAD_FILES
+
+    built: list[float | None] = []
+    real = coordinator.SharedGrounding
+
+    def recording(**kwargs):
+        built.append(kwargs.get("budget_s"))
+        return real(**kwargs)
+
+    monkeypatch.setattr(coordinator, "SharedGrounding", recording)
+    line = b"review_grounding_budget_seconds: 777\n"
+    for base, head in (
+        ({**BASE_FILES, "REVIEW.md": line}, HEAD_FILES),
+        (BASE_FILES, {**HEAD_FILES, "REVIEW.md": line}),
+    ):
+        _lenses(
+            tmp_path,
+            [LENS],
+            ScriptedLensModel([READ_ALL, _acknowledge]),
+            the_trees=SourceTrees(
+                source_tarball(base, TOP), source_tarball(head, TOP), OLD, HEAD
+            ),
+        )
+    assert built == [777.0, None]
+
+
 def test_a_fleets_fallback_runner_takes_the_task_hold(tmp_path):
     """The hold is decided per provisioning: the forked runner runs
     hold-less under its keep-awake lease, and a lens's own provisioned
@@ -4441,16 +4535,22 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     review ends. What the lenses review does not move: the fork's disk is
     the staged state a per-lens runner would have been given."""
     from atlas_reviewer.fleet import ReviewFleet
+    from atlas_reviewer.telemetry import Telemetry
 
     api = LocalSprites()
     base_name = _sprite_name("fleet-base")
-    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    telemetry = Telemetry(FakeClock())
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=base_name,
+        telemetry=telemetry,
+    )  # fmt: skip
     models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
     try:
         result, sprites = _lenses(
             tmp_path, PLAN, models[0], models=models,
             limits=replace(LIMITS, pool_size=len(PLAN)),
             library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
         )  # fmt: skip
     finally:
         fleet.dispose()
@@ -4460,6 +4560,17 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     assert len(creates) == 1, creates
     forks = [c for c in sprites.calls if c[0] == "fork"]
     assert len(forks) == len(PLAN), forks
+    # The decision points are recorded events: the base's success half
+    # names the base and its checkpoint, and each lens's fork names the
+    # lens and the base it forked from.
+    prepared = [e for e in telemetry.events if e.step == "base prepared"]
+    assert len(prepared) == 1, [e.step for e in telemetry.events]
+    assert prepared[0].fields["base"].startswith(base_name)
+    assert prepared[0].fields["checkpoint"]
+    forked = [e for e in telemetry.events if e.step == "forked from the base"]
+    assert {e.fields["lens"] for e in forked} == set(PLAN)
+    assert len(forked) == len(PLAN)
+    assert {e.fields["base"] for e in forked} == {prepared[0].fields["base"]}
     # The forks all name one base, and the staging's own writes all carry
     # that base's name: no lens staged anything of its own.
     base_used = forks[0][1]
@@ -4469,6 +4580,39 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     assert set(writes) == {base_used}, writes
     # The review's own end is what deletes the base.
     assert not any(name.startswith(base_name) for name in sprites.live_names())
+
+
+def test_a_forked_lens_inherits_the_bases_tolerated_setup_failure(tmp_path):
+    """The base runs the repo's setup phase; a fork runs none of its own.
+    When the base's setup failed and the run went on (D1203), every lens
+    forked from it ran without the test environment, so each outcome says
+    so and the staging it adopted withholds the test interpreter by name.
+    #1093's first wave (2026-12-12) reported `setup_failed: 0` on all 15
+    forked lenses while its continuations, on their own runners, reported
+    1 for the same failure."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-setup"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            setup=SetupSpec((("false",),), tolerate_failure=True),
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert len([c for c in sprites.calls if c[0] == "fork"]) == len(PLAN)
+    outcomes = [lens.outcome for lens in result.lenses]
+    assert outcomes and all(o is not None and o.setup_failed for o in outcomes)
+    staged = fleet._staged
+    assert staged is not None and staged.pytest is None
+    assert "setup command 1 failed" in staged.environment_gap
 
 
 def test_a_forked_lens_carries_the_history_bundle(tmp_path, monkeypatch):
@@ -4515,6 +4659,67 @@ def test_a_forked_lens_carries_the_history_bundle(tmp_path, monkeypatch):
         call["history_bundle"] == b"bundle-bytes" and call["history_base"] == "a" * 40
         for call in fork_calls
     ), fork_calls
+
+
+def test_a_forked_lens_refetches_the_history_after_a_restage(tmp_path):
+    """End to end through the coordinator: a forked lens that runs PR
+    code (run_tests marks its bridge suspect) and then reads again is
+    re-staged from the controller-held tarballs, which rebuilds the
+    repository without the real history; the re-stage then fetches the
+    history bundle's ref again, and the lens's `git_log` after it still
+    reads the pull request's real commits. The bridge-level hop is
+    pinned in test_bridge_runs; this pins that a fork's bridge carries
+    the bundle that hop needs. Kills the mutant that drops the bundle
+    from the fork's bridge (no re-fetch exec follows the re-stage) and
+    the one that skips the re-fetch (the post-restage `git_log` reports
+    the history gap)."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    from .test_bridge_runs import _seed_history
+
+    _repo, base, head, bundle_bytes = _seed_history(tmp_path)
+    files = {
+        "calc.py": b"def total(xs):\n    return sum(xs)  # rounded later\n",
+        "test_calc.py": (
+            b"from calc import total\n\ndef test_total():\n    assert total([1]) == 1\n"
+        ),
+    }
+    the_trees = SourceTrees(
+        source_tarball(files, TOP), source_tarball(files, TOP), base, head
+    )
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(), base_name=_sprite_name("fleet-base")
+    )
+    lines: list[str] = []
+    model = ScriptedLensModel(
+        [tools(("run_tests", {})), tools(("git_log", {})), _acknowledge]
+    )
+    try:
+        _, sprites = _lenses(
+            tmp_path, [LENS], model,
+            library=StubLibrary({LENS: BODY}), sprites=api, fleet=fleet,
+            the_trees=the_trees, tool_log=lines.append,
+            history=HistoryBundle(bundle=bundle_bytes, base_sha=base),
+            # The fleet's base stages the interpreter and every fork
+            # inherits it. The default candidates (pyenv and
+            # /usr/bin/python3) hold pytest only on some machines, so name
+            # this machine's own interpreter.
+            python_candidates=(sys.executable,),
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    entries = [json.loads(line) for line in lines]
+    assert [e["tool"] for e in entries[:2]] == ["run_tests", "git_log"], entries
+    assert entries[0]["status"] == "OK", entries[0]
+    assert entries[1]["status"] == "OK", entries[1]
+    assert "the change under review" in entries[1]["text"]
+    (fork,) = [c for c in sprites.calls if c[0] == "fork"]
+    fork_name = fork[3]
+    execs = [c[2] for c in sprites.calls if c[0] == "exec" and c[1] == fork_name]
+    fetches = [script for script in execs if "refs/atlas-history/head" in script]
+    # The restage's own fetch reads the keeper's copy of the bundle.
+    assert any("keeper" in script for script in fetches), fetches
 
 
 def test_the_bases_lease_is_retried_before_the_prepare_fails(tmp_path):
@@ -4944,6 +5149,57 @@ def test_a_dispose_joins_a_prepare_still_running(tmp_path):
         fleet.dispose()
 
 
+def test_an_unverified_base_delete_reaches_the_draft(tmp_path, monkeypatch):
+    """The fleet base's own destroy report joins the draft: a base whose
+    delete cannot be verified is named by the draft's "Runner delete NOT
+    verified" line with its sweep recovery, beside the lens runners.
+    Dropping `fleet.dispose()`'s report in `review_lenses` leaves the base
+    unnamed and the review looking clean."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda seconds: None)
+    base_name = _sprite_name("fleet-base")
+
+    class BaseDeleteUnverified(LocalSprites):
+        def delete(self, name):
+            if name.startswith(base_name):
+                self._record("delete", name)
+                raise BoundaryError("Sprites HTTP 503 for DELETE")
+            super().delete(name)
+
+    api = BaseDeleteUnverified()
+    fleet = ReviewFleet(api, MemoryLedger(), clock=FakeClock(), base_name=base_name)
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    from atlas_reviewer.telemetry import Telemetry
+
+    telemetry = Telemetry(FakeClock())
+    try:
+        result, _ = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            telemetry=telemetry,
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    unverified = [
+        r.runner_name
+        for r in result.runners
+        if r.cleanup is CleanupStatus.DESTROY_UNVERIFIED
+    ]
+    assert len(unverified) == 1 and unverified[0].startswith(base_name)
+    draft = render_draft(result, Redactor())
+    assert f"Runner delete NOT verified for `{unverified[0]}`" in draft
+    # The trace names it too: dropping the telemetry record leaves the
+    # events file silent about the base.
+    events = [
+        e
+        for e in telemetry.events
+        if (e.phase, e.step) == ("fleet", "base delete unverified")
+    ]
+    assert len(events) == 1 and events[0].fields["base"] == unverified[0]
+
+
 def test_the_base_does_not_outlive_a_review_whose_lens_failed(tmp_path):
     """A lens that fails does not keep the base alive: the review ends,
     the base is disposed, and the draft still names the failed lens."""
@@ -5107,6 +5363,33 @@ def test_a_continuation_adds_no_round_record_of_its_own(tmp_path):
     assert len(result.lenses) == 2
     records = log.read().records
     assert [(record.lens, record.event) for record in records] == [(LENS, "APPROVE")]
+
+
+def test_a_not_picked_lens_demotes_the_event_the_round_record_stores(tmp_path):
+    """`review_lenses` carries `not_picked` into the review before the round
+    record is written (#678): the record stores the COMMENT the review
+    posts. A mutant that drops the `not_picked=` argument from the
+    finalising replace leaves the stored event at the pre-demotion APPROVE."""
+    from atlas_reviewer.rounds import RoundLog
+
+    log = RoundLog(tmp_path / "state" / "rounds.jsonl")
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            tools(("diff_file", {"path": "config/keys.py"})),
+            final(),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [LENS],
+        model,
+        round_log=log,
+        not_picked=(("made-up-lens", "no body.md"),),
+    )
+    assert result.event is ReviewEvent.COMMENT
+    records = log.read().records
+    assert [record.event for record in records] == ["COMMENT"]
 
 
 def test_a_pooled_review_reads_the_round_log_once_for_every_lens(tmp_path):
@@ -5451,6 +5734,117 @@ def test_the_continuation_rounds_stop_at_max_continuations(tmp_path, monkeypatch
     assert [lens.lens for lens in result.lenses] == [LENS]
     assert result.lenses[0].outcome.nudges == ("unread-files",)
     assert not result.coverage_complete
+
+
+def test_a_continuation_the_reservations_room_cannot_start_is_not_started(tmp_path):
+    """Each continuation's first call needs the first lens call's worst
+    case reserved. With the room left under that, no continuation round
+    starts -- no runner, no refused first call recorded as an attempt
+    with 0 turns -- and the unread file stays on the entry that ran."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    # Each call reserves its $0.10 worst case and settles at $0.02: the
+    # three first-wave calls fit a $0.15 reservation, and leave $0.09 --
+    # under one more call's worst case.
+    model = ScriptedLensModel(
+        [tools(("diff_file", {"path": "calc.py"})), final(), final()]
+    )
+    telemetry = Telemetry(FakeClock())
+    result, sprites = _lenses(
+        tmp_path, [LENS], model,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal("0.15"),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+        telemetry=telemetry,
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS]
+    assert not result.coverage_complete
+    assert len([c for c in sprites.calls if c[0] == "create"]) == 1
+    (skipped,) = [
+        e for e in telemetry.events
+        if e.step == "skipped: the reservation's room is spent"
+    ]  # fmt: skip
+    assert skipped.fields["lenses"] == LENS
+    assert skipped.fields["first_call_worst_usd"] == "0.10"
+
+
+def test_a_trimmed_round_keeps_the_higher_ranked_continuation():
+    """Room for one of two continuations keeps the lens the first wave
+    ranked first, not the alphabetically first one the hand-off lists
+    first, and the skip event names the other."""
+    from atlas_reviewer.coordinator import _within_reservation
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import Telemetry
+
+    spend = Spend(
+        replace(
+            LIMITS, reservation_usd=Decimal("0.15"),
+            explicit=frozenset({"reservation_usd"}),
+        ).resolve()
+    )  # fmt: skip
+    spend.note_first_worst(Decimal("0.10"))
+    batch = [
+        ("a-lens", frozenset({"x.py"}), ()),
+        ("z-lens", frozenset({"x.py"}), ()),
+    ]
+    telemetry = Telemetry(FakeClock())
+    kept = _within_reservation(batch, spend, telemetry, ("z-lens", "a-lens"))
+    assert [lens for lens, _, _ in kept] == ["z-lens"]
+    (skipped,) = telemetry.events
+    assert skipped.fields["lenses"] == "a-lens"
+
+
+def test_a_continuation_the_reservation_deferred_runs_in_a_later_round(tmp_path):
+    """A lens the room deferred was not handed its continuation, so the
+    next round, with room again, hands it the same files. Calls reserve
+    $0.10 and settle at $0.02: after the two first-wave lenses $0.17 of
+    $0.29 is left (room for one), and after the kept continuation $0.13
+    (room for the deferred one)."""
+
+    def first_wave():
+        return ScriptedLensModel(
+            [tools(("diff_file", {"path": "calc.py"})), _acknowledge, _acknowledge]
+        )
+
+    def continuation():
+        return ScriptedLensModel(
+            [tools(("diff_file", {"path": "config/keys.py"})), _acknowledge]
+        )
+
+    models = [first_wave(), first_wave(), continuation(), continuation()]
+    result, _ = _lenses(
+        tmp_path, [LENS, OTHER], models[0], models=models,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal("0.29"),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS, OTHER, LENS, OTHER]
+
+
+def test_a_continuation_the_reservation_still_covers_runs(tmp_path):
+    """The same review with room for the continuation's calls runs it."""
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            final(),
+            final(),
+            tools(("diff_file", {"path": "config/keys.py"})),
+            final(),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path, [LENS], model,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal(5),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS, LENS]
 
 
 def test_the_draft_names_the_picker_fallback_and_the_names_it_did_not_run():
@@ -9018,3 +9412,53 @@ def test_a_fatal_exit_names_the_lens_errors_held_before_it(monkeypatch):
     with pytest.raises(KeyboardInterrupt) as caught:
         list(coordinator._each_settled([failed, stopped]))
     assert caught.value.__notes__ == ["1 lens future(s) raised before it: ValueError"]
+
+
+def test_the_lens_summary_names_the_tool_and_status_behind_a_gap():
+    """A `tool_gap` cause comes with the tool and status that raised it
+    (live review, 2026-12-10: a partial lens with the cause and no way to
+    tell which call). Ok calls are not listed; a noted timeout is, since
+    `TIMED_OUT` is a gap status even when the timeout policy only notes
+    it (round-1 review of #1198)."""
+    outcome = AttemptOutcome(
+        Attestation.ATTESTED,
+        causes=frozenset({Cause.TOOL_GAP}),
+        tools=(
+            ToolUse("read_file", "{}", "OK"),
+            ToolUse("run_tests", "{}", "UNAVAILABLE"),
+            ToolUse("mutate", "{}", "OVER_SESSION_LIMIT"),
+            ToolUse("bash", "{}", "TIMED_OUT"),
+        ),
+        noted_tools=("bash",),
+    )
+    result = synthesize([LensResult(LENS, 1, DIGEST, outcome, attempts=1)])
+    (record,) = parse_status(status_line(result))["lens_summary"]
+    assert record["tool_gaps"] == (
+        "run_tests:unavailable,mutate:over_session_limit,bash:timed_out"
+    )
+
+
+def test_a_lens_whose_setup_failed_is_counted_and_bannered():
+    """D1203's follow-up slice: a lens whose runner's declared setup
+    failed is flagged in its summary record, counted once on the status
+    line however many entries it has, and named in a banner under the
+    headline, so a review without tool evidence never reads as one with
+    it. A review with no such lens carries no banner."""
+    failed = AttemptOutcome(Attestation.ATTESTED, setup_failed=True)
+    clean = AttemptOutcome(Attestation.ATTESTED)
+    result = synthesize(
+        [
+            LensResult(LENS, 1, DIGEST, failed, attempts=1),
+            LensResult(LENS, 2, DIGEST, failed, attempts=1),
+            LensResult("other-lens", 3, DIGEST, clean, attempts=1),
+        ]
+    )
+    status = parse_status(status_line(result))
+    assert status["setup_failed_lenses"] == 1
+    assert [r["setup_failed"] for r in status["lens_summary"]] == [1, 1, 0]
+    draft = render_draft(result, Redactor())
+    banner = f"> **NO TOOL EVIDENCE on 1 of 2 lens(es) ({LENS}).**"
+    assert banner in draft
+    assert draft.index(banner) < draft.index("## Lens coverage")
+    plain = synthesize([LensResult("other-lens", 1, DIGEST, clean, attempts=1)])
+    assert "NO TOOL EVIDENCE" not in render_draft(plain, Redactor())

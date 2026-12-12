@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from atlas_reviewer.bridge import Status, run_bridge
+from atlas_reviewer.bridge_args import Call
 from atlas_reviewer.bridge_staging import SourceTrees
 from atlas_reviewer.cli import (
     _SETUP_FETCH_NOTE,
@@ -22,7 +23,8 @@ from atlas_reviewer.cli import (
     _setup_commands,
 )
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerStatus
-from atlas_reviewer.fakes import ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.fakes import PYENV_PYTHON, ExecRule, FakeSprites, MemoryLedger
+from atlas_reviewer.grounding import GroundingCommand
 from atlas_reviewer.ports import BoundaryError, NotFoundError, ResponseTooLargeError
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import parse_setup_commands, read_repo_config
@@ -37,7 +39,7 @@ from atlas_reviewer.runner import (
 from atlas_reviewer.sprite_hold import hold_script
 
 from .helpers import HEAD, OLD, FakeClock, hold_call, source_tarball
-from .test_bridge_runs import framed
+from .test_bridge_runs import CALC_SWEEP_DIFF, SUITE, SWEEP_MODULE, framed
 from .test_bridge_runs import staged as staged_reply
 
 LINE = "review_setup_commands: {value}"
@@ -87,13 +89,93 @@ def test_no_text_or_no_line_reads_as_no_setup():
     assert parse_setup_commands("# policy only\n").notes == ()
 
 
-def test_the_placeholder_is_the_program_token_only():
-    # An argument cannot carry the placeholder: the argument grammar has
-    # no braces, so the line is unusable, like any other out-of-grammar
-    # token.
-    read = parse("{python} -m pip install {python}")
-    assert read.commands == ()
-    assert "review_setup_commands:" in read.notes[0]
+def test_python_may_be_an_argument_and_uv_is_a_program_only_placeholder():
+    # `{python}` is the controller's own resolved path, so it may also stand
+    # as an argument; `{uv}` (the image's uv by absolute path) is the
+    # program token only. A `{uv}` argument has no braces in the argument
+    # grammar, so the line is unusable, like any other out-of-grammar token.
+    ok = parse("{uv} pip install --python {python} -r requirements.txt")
+    assert ok.commands == (
+        ("{uv}", "pip", "install", "--python", "{python}", "-r", "requirements.txt"),
+    )
+    assert parse("{python} -m pip install {python}").commands != ()
+    bad = parse("{python} -m pip install {uv}")
+    assert bad.commands == ()
+    assert "review_setup_commands:" in bad.notes[0]
+
+
+def test_the_uv_placeholder_runs_the_images_uv_by_absolute_path_and_python_resolves():
+    from atlas_reviewer.interpreter import UV_PATHS, TrustedPython
+    from atlas_reviewer.runner import setup_command_script
+
+    script = setup_command_script(
+        ("{uv}", "pip", "install", "--python", "{python}", "six"),
+        TrustedPython("/.sprite/x/bin/python3", "3.13.17"),
+    )
+    assert '"$atlas_uv" pip install --python /.sprite/x/bin/python3 six' in script
+    # Both image layouts' uv, by absolute path, the rebuilt image's first.
+    assert script.index(UV_PATHS[0]) < script.index(UV_PATHS[1])
+    assert UV_PATHS == ("/usr/local/bin/uv", "/.sprite/bin/uv")
+
+
+def _run_setup_script(script):
+    import subprocess
+
+    return subprocess.run(
+        ["sh", "-c", script + "; echo after=$?"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_uv_placeholder_takes_the_first_executable_location(tmp_path, monkeypatch):
+    from atlas_reviewer import runner
+    from atlas_reviewer.interpreter import TrustedPython
+
+    fake = tmp_path / "uv"
+    fake.write_text('#!/bin/sh\necho "fake uv: $*"\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(runner, "UV_PATHS", (str(tmp_path / "absent"), str(fake)))
+    script = runner.setup_command_script(
+        ("{uv}", "pip", "install", "six"),
+        TrustedPython("/usr/bin/python3", "3.14.4"),
+        str(tmp_path / "neutral"),
+    )
+    done = _run_setup_script(script)
+    assert "fake uv: pip install six" in done.stdout
+    assert "after=0" in done.stdout
+
+
+def test_no_uv_at_any_location_fails_the_command_with_127_naming_them(
+    tmp_path, monkeypatch
+):
+    from atlas_reviewer import runner
+    from atlas_reviewer.interpreter import TrustedPython
+
+    absent = (str(tmp_path / "a"), str(tmp_path / "b"))
+    monkeypatch.setattr(runner, "UV_PATHS", absent)
+    script = runner.setup_command_script(
+        ("{uv}", "pip", "install", "six"),
+        TrustedPython("/usr/bin/python3", "3.14.4"),
+        str(tmp_path / "neutral"),
+    )
+    done = _run_setup_script(script)
+    # Only the command's own subshell ends: the exec wrapper's exit marker,
+    # stood in for by the trailing echo, still runs and reads 127.
+    assert "after=127" in done.stdout
+    assert f"no uv at any of: {absent[0]} {absent[1]}" in done.stderr
+
+
+def test_a_command_without_uv_gets_no_preamble():
+    from atlas_reviewer.interpreter import TrustedPython
+    from atlas_reviewer.runner import setup_command_script
+
+    script = setup_command_script(
+        ("{python}", "-m", "pip", "install", "six"),
+        TrustedPython("/usr/bin/python3", "3.14.4"),
+    )
+    assert "atlas_uv" not in script
 
 
 # The fail-open note, verbatim: the key, the condition, and the default
@@ -102,7 +184,7 @@ UNUSABLE_NOTE = (
     "the reviewed repo's default-branch REVIEW.md carries a "
     "review_setup_commands: line it cannot use as the run's setup "
     "commands (a comma-separated list of declared setup commands, one "
-    "line per key, the program token may be the {python} placeholder); "
+    "line per key, the program token may be the {python} or {uv} placeholder); "
     "it is ignored and the runner runs no setup phase -- the execution "
     "tools stay as unavailable as they were without one"
 )
@@ -289,6 +371,12 @@ def test_a_failing_setup_command_fails_the_run_and_still_destroys():
     report = run_setup(api, SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.FAILED
     assert "setup command 1 failed" in report.note
+    # The note names the interpreter the placeholder resolved to, so a
+    # failure like "No module named pip" says which python it came from.
+    assert "with the resolved interpreter /" in report.note
+    # ...and what the resolve step answered for, so a system-python pick
+    # says whether pyenv answered at all.
+    assert f"answered for: {PYENV_PYTHON}:3.13.7)" in report.note
     assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
     assert api.live_names() == ()
 
@@ -969,3 +1057,157 @@ def test_the_setup_events_mirror_into_trace_spans():
         "egress check",
     } <= names
     assert "body" in names
+
+
+# ------------------------------------------------- a tolerated setup failure
+
+
+def _tolerant(*commands):
+    return SetupSpec(commands, tolerate_failure=True)
+
+
+def test_a_tolerated_setup_failure_lets_the_run_continue_under_deny_all():
+    """D1203 (amending D95): a spec that tolerates failure records the
+    failed command's note and goes on to the flip, so the body still runs,
+    verified deny-all, and the runner is still destroyed. The session
+    tells the body what failed."""
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    seen = []
+
+    def body(session):
+        seen.append(session.setup_failure)
+        session.exec("body", "true")
+        return "done"
+
+    report = run_session(
+        api, MemoryLedger(), body, name=NAME, deadline_s=120.0, clock=FakeClock(),
+        setup=_tolerant(SETUP_ECHO),
+    )  # fmt: skip
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    assert report.cleanup is CleanupStatus.DESTROYED_VERIFIED
+    assert api.live_names() == ()
+    (note,) = seen
+    assert "setup command 1 failed" in note
+    assert "with the resolved interpreter /" in note
+    sequence = ops(api)
+    flip = sequence.index("set_network_policy")
+    assert sequence[flip : flip + 2] == ["set_network_policy", "get_network_policy"]
+    assert api.policy_deny_at_exec[-1] is True
+
+
+def test_a_tolerated_failure_still_ends_the_run_when_the_machinery_failed():
+    """Only a command's non-zero exit is tolerated. A setup that cannot
+    resolve an interpreter at all is the image or the control plane, not
+    the repo's declared environment, and still fails the run."""
+    api = FakeSprites(rules=DENY_EGRESS, pythons=())
+    report = run_setup(api, _tolerant(SETUP_ECHO))
+    assert report.status is RunnerStatus.FAILED
+    assert "no trusted interpreter" in report.note
+
+
+def test_a_setup_failure_without_tolerance_is_still_fatal():
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    report = run_setup(api, SetupSpec((SETUP_ECHO,), tolerate_failure=False))
+    assert report.status is RunnerStatus.FAILED
+    assert "setup command 1 failed" in report.note
+
+
+def test_a_tolerated_failure_withholds_the_test_interpreter_by_name(tmp_path):
+    """Through the bridge: the staging probe finds pytest on the runner the
+    failed install half built, but the bridge refuses `run_tests` and
+    `mutate` with the setup failure as the reason, and the sweep names it
+    too -- a half-built environment never produces a test result. The
+    runner still completes, and `bash` is not gated."""
+    sprites = FakeSprites(
+        rules=(
+            ExecRule("pip install", "ERROR: no matching distribution", 1),
+            ExecRule(
+                "atlas-git",
+                (
+                    "atlas-git:/usr/bin/git\ngit version 2.43.0\n"
+                    "atlas-pytest:/usr/bin/python3:3.12.3\n"
+                    "atlas-shim:/usr/bin/python3:3.12.3\n"
+                ),
+                0,
+            ),
+            ExecRule(
+                "atlas-staged",
+                f"atlas-staged:base:{'b' * 40}\natlas-staged:head:{'c' * 40}\n",
+                0,
+            ),
+            ExecRule("atlas-collect", "atlas-collect:0:", 0),
+        )
+    )
+    results = []
+    declared = []
+    grounded = []
+    swept = []
+
+    def body(bridge):
+        assert bridge.staged.pytest is None
+        assert bridge.staged.shim_python is not None
+        # The flag every attempt's outcome carries (D1203's follow-up).
+        assert bridge.setup_failed is True
+        # An approved proposed command passes the built-in gate on a
+        # runner with no pytest, so the gate itself is read directly.
+        declared.append(
+            bridge._runner_gates(
+                Call("run_tests", (("command", "sh run.sh"),)), "sh run.sh", 0.0
+            )
+        )
+        grounded.extend(
+            bridge.grounding(
+                (GroundingCommand("type", "mypy .", "mypy", "ci.yml"),),
+                clock=FakeClock(),
+            )
+        )
+        swept.extend(
+            bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=FakeClock())
+        )
+        results.append(bridge.call("run_tests", {}))
+        results.append(
+            bridge.call(
+                "mutate",
+                {"path": "calc.py", "line": 2, "operator": "negate-condition"},
+            )
+        )
+        return "done"
+
+    report = run_bridge(
+        sprites,
+        MemoryLedger(),
+        SourceTrees(
+            source_tarball({**SUITE, "clamp.py": SWEEP_MODULE}),
+            source_tarball({**SUITE, "clamp.py": SWEEP_MODULE}),
+            OLD,
+            HEAD,
+        ),
+        body,
+        redactor=Redactor(),
+        changed=frozenset({"calc.py"}),
+        name=NAME,
+        deadline_s=300.0,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        setup=_tolerant(("pip", "install", "pytest")),
+    )
+    assert report.status is RunnerStatus.COMPLETED, report.note
+    for result in results:
+        assert result.status is Status.UNAVAILABLE
+        assert "the repo's declared setup did not complete" in result.error.text
+        assert "setup command 1 failed" in result.error.text
+    # The proposed command, the grounding pre-pass and the sweep are held
+    # back for the same reason: a declared mypy or pytest would report the
+    # half-built environment's missing imports as findings.
+    (gate,) = declared
+    assert gate is not None and gate.status is Status.UNAVAILABLE
+    assert "setup command 1 failed" in gate.error.text
+    (ground,) = grounded
+    assert "the repo's declared setup did not complete" in ground.note
+    assert swept
+    assert all(
+        v.outcome == "inconclusive"
+        and v.note.startswith("the repo's declared setup did not complete")
+        and "so the sweep could not run it" not in v.note
+        for v in swept
+    )

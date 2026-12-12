@@ -4,11 +4,23 @@
 
 app = "atlas-reviewer-service"
 primary_region = "iad"
-# A review's Sprite cleanup may take 60s plus one 30s Sprites call. The
-# parent waits that out before SIGKILL. This is longer, so Fly's own
-# SIGKILL does not land while that cleanup is still running.
+# A stop first drains: the running review gets up to 180s to finish
+# (SHUTDOWN_DRAIN_S, #1142). Then it is cancelled, and its Sprite cleanup
+# may take 60s plus one 30s Sprites call, which the parent waits out.
+# 300s is Fly's maximum and covers both plus 30s for the exit, so Fly's
+# own kill does not land while that cleanup is still running.
 kill_signal = "SIGINT"
-kill_timeout = "120s"
+kill_timeout = "300s"
+
+# Before any Machine is replaced, a temporary Machine with the new image
+# waits until the running release has no review in flight (#1142), so a
+# deploy lands between reviews. It always exits 0: after 30 minutes of
+# reviews, or with no /status to read, the deploy goes on and the stop
+# drain above is the fallback. The command timeout is that wait plus
+# room for the temporary Machine to boot.
+[deploy]
+  release_command = "wait-idle --url https://atlas-reviewer-service.fly.dev/status --timeout 1800"
+  release_command_timeout = "35m"
 
 [build]
   dockerfile = "Dockerfile"
@@ -24,6 +36,10 @@ kill_timeout = "120s"
   # process refuses any other ATLAS_SERVICE_PORT.
   ATLAS_REVIEWER_STATE_DIR = "/data"
   ATLAS_SERVICE_HOST = "0.0.0.0"
+  # The repositories the service reviews (the invite-only gate). One
+  # installation id covers both, so the GitHub App's installation must
+  # include each of them. A repo not listed here is ignored at admission.
+  ATLAS_REVIEW_REPOS = "brandondees/code-quality-atlas,brandondees/gentle-ember"
   # The strong tier's model (D1172). ATLAS_MODEL is unset, so the standard
   # model is the default, and no fast tier is set: the provider pin is
   # shared by every tier, and the cheaper non-Anthropic models are not
@@ -50,9 +66,12 @@ kill_timeout = "120s"
   timeout = "2s"
   path = "/health"
 
+# 2048 MB: a review child was OOM-killed at 830 MB on 1024 MB (D1220),
+# and the live Machine was scaled to 2048 MB on 2026-12-11. `fly deploy`
+# applies this block, so it must match what is running.
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "1024mb"
+  memory = "2048mb"
 
 # Created on first deploy when the volume does not exist yet
 # (fly deploy reads initial_size). One Machine, one volume, region iad.

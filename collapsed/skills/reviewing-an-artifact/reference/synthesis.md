@@ -66,6 +66,7 @@ Normalize every lens finding to this shape before merging — it is what makes d
 - **lens** — which lens raised it (the primary owner after dedupe)
 - **finding** — what is wrong, concretely
 - **fix** — the suggested change, or the evidence needed to decide
+- **confidence** — optional, a number from 0 (least) to 1 (most): how confident the lens is in this finding. Give an honest value when you have one; it is never guessed when you don't. It never changes the verdict, a severity floor, routing, or what gets posted — it is recorded alongside the finding for later precision/recall scoring, nothing more.
 
 ### Surfacing, routing, and valence
 

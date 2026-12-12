@@ -51,10 +51,15 @@ limits; the headroom is what keeps a second process's reviews possible;
 the 429 wait is what keeps any review -- here or in another process --
 from failing lenses over a busy org that is about to free a slot.
 
-The fork-per-lens flow is the seam's next consumer, not a wired one:
-when that flow's client carries its own org identity, it will share its
-own org's limiter and wait its own 429s out through this same gate,
-whatever the main flow's process is doing; nothing wires it yet.
+The fork-per-lens flow's base Sprite rides this gate too: its create
+waits the org's 429s out, and it holds one slot, taken in the fleet's
+`start()` on the caller's thread, before the prepare thread and the lens
+fan-out, and released when the base is disposed (or sooner, when its
+prepare did not complete). The base is skipped -- the
+lenses provision their own Sprites -- when the cap is below 2, so a cap
+of 1 is never held by a base while every lens queues, and when the queue
+runs past the review's remaining time. Only the background sweep's runner
+takes no slot.
 """
 
 from __future__ import annotations
@@ -77,6 +82,7 @@ from atlas_reviewer.runner import (
     CREATE_BACKOFF,
     CreateRefusedError,
     _delete_settle_rechecks,
+    guest_lockdown_of,
     wakefulness_of,
 )
 from atlas_reviewer.telemetry import ERROR, Telemetry, failure_evidence
@@ -207,6 +213,7 @@ class SpriteSlotLimiter:
 
 
 _limiters: dict[str, SpriteSlotLimiter] = {}
+_key_locks: dict[str, threading.Lock] = {}
 _registry_lock = threading.Lock()
 
 
@@ -217,21 +224,29 @@ def limiter_for(
 ) -> SpriteSlotLimiter:
     """The org's limiter for this process: the first caller resolves the
     cap and every later caller shares it, so concurrent reviews in one
-    process queue on one line. Resolution is single-flight -- the
-    registry lock is held across the probe and the insert -- so concurrent
-    first-touches of one org fire one fleet read and record one `cap
-    resolved` event, not one apiece; the probe is one bounded control
-    call, and first-touch is the only thing that waits on it. The cap
-    that landed, and the source that set it, are that one event, so a
-    cap pinned by a failed probe is visible as the default it fell back
-    to."""
+    process queue on one line. Resolution is single-flight per org -- a
+    per-key lock is held across the probe and the insert, and the
+    registry lock only guards the dicts -- so concurrent first-touches of
+    one org fire one fleet read and record one `cap resolved` event, not
+    one apiece, while another org's first touch does not wait on this
+    org's probe; the probe is one bounded control call, and only the same
+    org's first-touch waits on it. The cap that landed, and the source
+    that set it, are that one event, so a cap pinned by a failed probe is
+    visible as the default it fell back to."""
     with _registry_lock:
         found = _limiters.get(key)
         if found is not None:
             return found
+        key_lock = _key_locks.setdefault(key, threading.Lock())
+    with key_lock:
+        with _registry_lock:
+            found = _limiters.get(key)
+        if found is not None:
+            return found
         limit, source = _resolve_cap(running_limit)
         limiter = SpriteSlotLimiter(limit)
-        _limiters[key] = limiter
+        with _registry_lock:
+            _limiters[key] = limiter
         if telemetry is not None:
             telemetry.record(
                 "sprite slot",
@@ -488,7 +503,7 @@ class ReviewGate:
         self._api.keep_awake(name, duration_ms)
 
     # The backend markers the runner reads off the api it is handed --
-    # `wakefulness_of`, `_delete_settle_rechecks` -- must answer through
+    # `wakefulness_of`, `_delete_settle_rechecks`, `guest_lockdown_of` -- must answer through
     # this wrapper: the review's runners run on the gate, so a marker the
     # wrapper swallowed would silently revert that backend's behavior
     # (the 2026-12-09 round-1 review's Major). A new backend marker needs
@@ -499,6 +514,13 @@ class ReviewGate:
         wrapper answers for the backend it wraps, so a caller that reads
         the gate sees the same answer the adapter's own marker gives."""
         return wakefulness_of(self._api)
+
+    @property
+    def guest_lockdown(self) -> bool:
+        """Whether the adapter this gate wraps needs the in-guest
+        lockdown: a wrapper that swallowed this marker would run a
+        Sprites 2 review with raw-IP egress open."""
+        return guest_lockdown_of(self._api)
 
     @property
     def delete_settle_rechecks(self) -> int:
@@ -539,3 +561,4 @@ def reset_registry() -> None:
     empties."""
     with _registry_lock:
         _limiters.clear()
+        _key_locks.clear()

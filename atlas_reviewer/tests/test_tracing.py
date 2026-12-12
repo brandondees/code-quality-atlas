@@ -1761,13 +1761,15 @@ def test_export_is_not_an_sdk_exit_hook_and_the_flush_is_one_second(monkeypatch)
 
     assert tracing._FLUSH_MS <= 1000
     seen: dict[str, bool] = {}
-    real = tracing.TracerProvider
+    import opentelemetry.sdk.trace as sdk_trace
+
+    real = sdk_trace.TracerProvider
 
     def wrapped(*args: object, shutdown_on_exit: bool = True, **kwargs: object):
         seen["shutdown_on_exit"] = shutdown_on_exit
         return real(*args, shutdown_on_exit=shutdown_on_exit, **kwargs)
 
-    monkeypatch.setattr(tracing, "TracerProvider", wrapped)
+    monkeypatch.setattr(sdk_trace, "TracerProvider", wrapped)
     import opentelemetry.exporter.otlp.proto.http.trace_exporter as exporter_mod
 
     class Exporter:

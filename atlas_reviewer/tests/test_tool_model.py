@@ -219,7 +219,8 @@ def test_the_tool_request_omits_parameters_the_endpoint_does_not_list():
     bare2, fake2 = model(reply(completion("findings")))
     fake2.zdr = reply(zdr_payload(parameters=["tools"]))
     bare2.turn(request())
-    assert sent(fake2)["max_tokens"] == 64_000
+    # The catalog's 64_000 completion limit is held to the 16_000 ceiling.
+    assert sent(fake2)["max_tokens"] == 16_000
 
     cached, cached_fake = model(reply(completion("findings")))
     cached_fake.zdr = reply(
@@ -1373,7 +1374,7 @@ def test_a_truncated_turn_is_an_output_cap_stop():
     with pytest.raises(LimitRefused) as raised:
         lens.turn(request())
     assert raised.value.hit.limit == "max_output_tokens"
-    assert raised.value.hit.configured == "64000"
+    assert raised.value.hit.configured == "16000"
     assert raised.value.hit.observed == "finish_reason=length"
     # A length stop is a served call: the usage priced the bill before
     # the turn was rejected (issue #913), so the refusal carries it the

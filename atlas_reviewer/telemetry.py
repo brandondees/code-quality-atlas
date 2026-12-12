@@ -45,6 +45,7 @@ Fields = Mapping[str, FieldValue]
 OK, ERROR = "ok", "error"
 _LABELLED_AT = "atlas_step_labelled_at"
 _UNLABELLED = "atlas_step_unlabelled"
+_STEP = "atlas_step_name"
 _SPAN_SEQUENCE = itertools.count()
 
 
@@ -378,7 +379,16 @@ def _label(
         f"{phase} / {step} failed after {now - start:.1f}s ({now:.1f}s into the run): "
     )
     exc.args = (f"{prefix}{getattr(exc, _UNLABELLED)}",)
+    setattr(exc, _STEP, f"{phase} / {step}")
     setattr(exc, _LABELLED_AT, next(_SPAN_SEQUENCE))
+
+
+def failure_step(exc: BaseException) -> str:
+    """The `phase / step` of the span that labelled `exc`, or empty when
+    no span did. Both halves are the controller's own span names, never
+    the error's text."""
+    step = getattr(exc, _STEP, "")
+    return step if isinstance(step, str) else ""
 
 
 SUMMARY_HEADERS = (

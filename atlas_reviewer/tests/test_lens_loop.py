@@ -58,6 +58,7 @@ from atlas_reviewer.lens_loop import (
     _cache_write_claim,
     _DiffPages,
     _grounding_evidence,
+    _new_findings,
     _Progress,
     _quote_repair_nudge,
     _repair,
@@ -118,6 +119,8 @@ class _NoSweepBridge:
     plan is empty, so the controller's mutant pre-pass adds no evidence
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
+
+    setup_failed = False
 
     def sweep_plan(self, diff):
         return ()
@@ -270,6 +273,28 @@ def test_a_failed_call_settles_at_the_cost_its_response_reported():
     spend.settle_failure(Decimal("0.50"), Decimal("0.05"))
     assert spend.committed_usd == Decimal("0.05")
     assert spend.settled_usd == Decimal("0.05")
+
+
+def test_a_reservation_stop_splits_its_observed_figure_into_billed_and_reserved():
+    """D102: the stop's observed figure is committed spend plus the refused
+    call's worst case, and the text names the billed part beside the
+    reserved rest. One settled call bills $0.30; a second stays in flight
+    at $0.60; the refused third call would add $0.50 against a $1.00 cap.
+    Kills the old text (a bare `$1.40`, no billed figure) and a mutant that
+    reports the billed figure as committed spend or drops the reserved
+    remainder. Calls `Spend.reserve` only, so it claims that hop and not
+    the text's path to a draft."""
+    spend = Spend(replace(LIMITS, reservation_usd=Decimal("1.00")).resolve())
+    assert spend.reserve(Decimal("0.40")) is None
+    spend.settle(Decimal("0.40"), Decimal("0.30"))
+    assert spend.reserve(Decimal("0.60")) is None
+    refused = spend.reserve(Decimal("0.50"))
+    assert refused is not None
+    assert refused.limit == "reservation_usd"
+    assert refused.observed == (
+        "$1.40 (billed $0.30 + reserved $1.10 for in-flight calls, "
+        "held reservations and this call)"
+    )
 
 
 def test_every_exception_path_after_a_reservation_settles_it_as_spent():
@@ -1935,6 +1960,33 @@ def test_the_dollar_reservation_holds_a_finalize_turn(tmp_path):
     assert outcome.turns == 4
 
 
+def test_the_dollar_reservation_does_not_halt_a_lens_that_fits(tmp_path):
+    """Issue #959: the fence is settled + 2 x the last call's worst case
+    against the reservation, and a lens whose settled spend plus those
+    two worst cases fits at every turn is not stopped. Here settled spend
+    reaches $0.06 before the last turn and $0.06 + 2 x $0.10 is under
+    the $0.30 reservation, so the attempt is clean with no limit hit and
+    no nudge. A mutant that holds back a third worst case halts it as
+    partial."""
+    limits = replace(
+        LIMITS, reservation_usd=Decimal("0.30"), max_calls=20, max_turns=10
+    )
+    script = [
+        READ_ALL,
+        replace(_tool_turn("t2"), cost_usd=Decimal("0.02")),
+        replace(_tool_turn("t3"), cost_usd=Decimal("0.02")),
+        final(finding()),
+    ]
+    model = ScriptedLensModel(script, worst_usd=Decimal("0.10"))
+    outcome, _, spend = attempt(tmp_path, [], limits=limits, model=model)
+    assert outcome.state is LensState.CLEAN
+    assert outcome.limit_hit is None
+    assert outcome.causes == set()
+    assert outcome.nudges == ()
+    assert outcome.turns == 4
+    assert spend.committed_usd + 2 * Decimal("0.10") <= Decimal("0.30")
+
+
 def test_an_attempt_that_finishes_before_any_limit_earns_no_reserve(tmp_path):
     """Issue #906's unchanged case: an attempt that gives its final reply
     with room to spare settles clean, with no limit nudge and no stop."""
@@ -2264,6 +2316,8 @@ def test_a_runner_deadline_inside_a_tool_call_ends_the_lens_partial(tmp_path):
     clock = FakeClock()
 
     class DeadBridge:
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -4140,6 +4194,42 @@ def test_an_unverified_finding_is_not_progress(tmp_path):
     assert "2 turns without progress, as of turn 3" in nudge.text
 
 
+def test_confidence_alone_does_not_make_a_repeated_finding_new_progress():
+    """issue #907 regression (round-1 review on PR #1218, outside-diff
+    finding on this function): confidence is the lens's own self-assessed
+    number, advisory only -- a finding repeated verbatim except for a
+    changed confidence is still the same finding, and must not look like
+    new progress (D66). A `repr`-based signature that included
+    `confidence` would reset the stall window on every such repeat,
+    silently extending how long a genuinely stalled lens keeps running."""
+    from atlas_reviewer.attestation import QuoteSource
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+
+    def checked(confidence):
+        f = Finding(
+            LineRange("calc.py", 2, 2), Severity.MAJOR, Valence.DEFECT, Route.ENG,
+            Attribution.INTRODUCED, "something", "fix it", "return sum(xs)",
+            confidence=confidence,
+        )  # fmt: skip
+        return AttemptOutcome(
+            Attestation.ATTESTED, findings=(CheckedFinding(f, QuoteSource.REMOVED),)
+        )
+
+    p = _Progress()
+    assert _new_findings(checked(0.4), p) is True
+    # Same finding, confidence changed both ways: never progress.
+    assert _new_findings(checked(0.9), p) is False
+    assert _new_findings(checked(None), p) is False
+    assert _new_findings(checked(0.4), p) is False
+
+
 def test_seen_calls_reach_across_turns(tmp_path):
     """Round-1 review of #707, Minor 2, mutant M8: `seen_calls` is the
     attempt's memory, not the turn's -- a call repeated after an
@@ -4562,6 +4652,8 @@ def test_a_failed_sweep_degrades_to_no_evidence(monkeypatch):
     from atlas_reviewer.ports import BoundaryError
 
     class ExplodingBridge:
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return (SweepSpec("calc.py", 2, "negate-condition"),)
 
@@ -4584,6 +4676,8 @@ def _sweep_bridge(runs: list[int], *, block: threading.Event | None = None):
         parking until an event releases it (the slow winner). The
         grounding inventory is empty, so these tests exercise the sweep's
         sharing alone."""
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return (SweepSpec("calc.py", 2, "negate-condition"),)
@@ -4734,6 +4828,8 @@ def _grounding_bridge(runs: list[int], *, fail: bool = False):
             if fail:
                 raise BoundaryError("the grounding exec died")
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return ()
@@ -5074,6 +5170,8 @@ def test_the_sweeps_wait_is_recomputed_after_the_grounding_pass():
             clock.advance(100.0)
             return (GroundingResult(commands[0], exit=0),)
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return (SweepSpec("calc.py", 2, "negate-condition"),)
 
@@ -5138,6 +5236,27 @@ def test_a_shared_grounding_failure_reaches_the_waiters():
     assert runs == [1]
     assert "The pass itself failed: the runner died" in first
     assert first == second
+
+
+def test_the_shared_grounding_budget_reaches_the_bridges_pass():
+    """Issue #1012: the review's `SharedGrounding.budget_s` (the repo's
+    `review_grounding_budget_seconds:` line) is the `budget_s` the owner
+    lens's bridge runs the pass under, and a review with no memo or no
+    budget passes None so the bridge's default stands. A mutant that drops
+    the keyword leaves every case at None."""
+    seen: list[float | None] = []
+
+    class RecordingBridge(_grounding_bridge([]).__class__):
+        def grounding(self, commands, *, clock, budget_s=None):
+            seen.append(budget_s)
+            return super().grounding(commands, clock=clock, budget_s=budget_s)
+
+    _grounding_evidence(
+        RecordingBridge(), job(), FakeClock(), SharedGrounding(budget_s=900.0), 60
+    )
+    _grounding_evidence(RecordingBridge(), job(), FakeClock(), SharedGrounding(), 60)
+    _grounding_evidence(RecordingBridge(), job(), FakeClock(), None, 60)
+    assert seen == [900.0, None, None]
 
 
 def test_a_grounding_waiter_whose_wait_expires_runs_no_pass_of_its_own():
@@ -5252,6 +5371,8 @@ def test_the_grounding_pass_runs_only_what_ci_has_no_result_for():
             self.runs.append([command.command for command in commands])
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5314,6 +5435,8 @@ def test_run_attempt_hands_the_ci_backing_to_the_grounding_pass():
         def grounding(self, commands, *, clock, budget_s=None):
             self.runs.append([command.command for command in commands])
             return (GroundingResult(commands[0], exit=1, tail="F401 unused"),)
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return ()
@@ -5382,6 +5505,8 @@ def test_an_edited_workflow_fails_the_ci_backing_closed():
                 GroundingResult(command, exit=1, tail="F401 unused")
                 for command in commands
             )
+
+        setup_failed = False
 
         def sweep_plan(self, diff):
             return ()
@@ -5469,6 +5594,8 @@ def test_the_edited_workflow_gate_reads_the_whole_diff_on_a_narrowed_scope():
                 for command in commands
             )
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5551,6 +5678,8 @@ def test_the_rerun_span_list_carries_only_commands_that_ran():
                 ),
             )
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5618,6 +5747,8 @@ def test_the_span_names_step_gated_and_swallowed_commands_in_separate_lists():
         def grounding(self, commands, *, clock, budget_s=None):
             return tuple(GroundingResult(command, exit=0) for command in commands)
 
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return ()
 
@@ -5675,6 +5806,8 @@ def test_the_sweep_evidence_cuts_between_whole_verdict_lines():
     )
 
     class LongSweepBridge:
+        setup_failed = False
+
         def sweep_plan(self, diff):
             return tuple(
                 SweepSpec("calc.py", line, "negate-condition") for line in range(2, 42)
@@ -5904,3 +6037,34 @@ def test_a_held_reply_keeps_its_own_offsets_when_the_follow_up_read_further():
     kept = _held_with(held, p)
     assert kept.unread == ("calc.py",)
     assert kept.resume == (("calc.py", 80),)
+
+
+def test_an_attempt_on_a_runner_whose_setup_failed_says_so():
+    """D1203: the bridge knows the runner's declared setup failed, and
+    every outcome the attempt hands back carries the flag -- a stopped
+    attempt as much as a finished one -- so the draft can banner the lens.
+    A bridge whose setup built hands back an unflagged outcome."""
+    from atlas_reviewer.ports import BoundaryError
+
+    class ModelFails:
+        name = "model-error"
+
+        def worst_case_usd(self, request):
+            return Decimal("0.10")
+
+        def turn(self, request):
+            raise BoundaryError("the model refused")
+
+    class SetupFailedBridge(_NoSweepBridge):
+        setup_failed = True
+
+    for bridge, flagged in ((SetupFailedBridge(), True), (_NoSweepBridge(), False)):
+        clock = FakeClock()
+        outcome = run_attempt(
+            job(), bridge, ModelFails(), Spend(LIMITS.resolve()), clock,
+            review_deadline=clock.monotonic() + 600,
+            review_started=clock.monotonic(),
+            sleep=clock.advance,
+        )  # fmt: skip
+        assert Cause.MODEL_ERROR in outcome.causes
+        assert outcome.setup_failed is flagged

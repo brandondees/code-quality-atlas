@@ -3,7 +3,8 @@
 the boundary. Pure.
 
 The fields are `synthesis.md`'s *Finding contract* (location, evidence,
-severity, valence, route, attribution, siblings, finding, fix). The reply
+severity, valence, route, attribution, siblings, finding, fix), plus the
+optional `confidence` (issue #907). The reply
 is untrusted model output, so `parse_reply` accepts exactly one JSON
 object of the documented shape and raises `ContractError` naming the
 first problem with the object itself. `lens` is capped and `body_sha256`
@@ -14,8 +15,10 @@ a Blocker, `low` is a nit). A finding that meets the contract except for a
 severity string outside the four names and those aliases is dropped and
 named with its raw severity; the other findings stand. Any other problem
 in any finding refuses the whole reply. Nothing else is repaired or
-guessed.
-"""
+guessed -- except `confidence`, whose own rule is narrower still: a
+missing or unusable value (the wrong type, out of range, NaN) is simply
+unknown. It never drops the finding, never refuses the reply, and is
+never guessed or clamped into range."""
 
 from __future__ import annotations
 
@@ -48,7 +51,11 @@ _REQUIRED = (
     "finding",
     "fix",
 )
-_OPTIONAL = ("evidence", "siblings")
+_OPTIONAL = ("evidence", "siblings", "confidence")
+# The optional keys `_parse_finding` reads as plain text via `_text`.
+# `confidence` is optional too, but it is a number, not text, and is
+# parsed on its own by `confidence_from`.
+_TEXT_OPTIONAL = ("evidence", "siblings")
 # The Finding contract's per-finding `lens` field names the lens that raised
 # the finding. The reply's top-level `lens` already does that, so the parser
 # accepts the key and drops it rather than refusing the whole finding: the
@@ -164,6 +171,13 @@ class Finding:
     fix: str
     evidence: str = ""
     siblings: str = ""
+    confidence: float | None = None
+    """The lens's own confidence in the finding, 0 (least) to 1 (most)
+    inclusive; `None` when the reply left it out or gave a value
+    `confidence_from` cannot place in that range -- an unknown
+    confidence, never guessed or clamped (issue #907). Nothing reads
+    this to change the verdict, a severity floor, routing, or what gets
+    posted; it rides along for #886's benchmark precision/recall."""
 
     @property
     def sets_verdict(self) -> bool:
@@ -252,7 +266,7 @@ def _parse_finding(raw: Any) -> Finding:
         raise ContractError(f"has keys outside the contract ({len(unknown)})")
     if missing:
         raise ContractError(f"is missing {', '.join(missing)}")
-    text = {k: _text(k, raw.get(k, "")) for k in (*_REQUIRED, *_OPTIONAL)}
+    text = {k: _text(k, raw.get(k, "")) for k in (*_REQUIRED, *_TEXT_OPTIONAL)}
     location = parse_location(text["location"])
     severity = _severity(text["severity"])
     valence = _member(Valence, "valence", text["valence"])
@@ -261,6 +275,7 @@ def _parse_finding(raw: Any) -> Finding:
     body = _nonblank("finding", text["finding"])
     fix = _nonblank("fix", text["fix"])
     evidence = _evidence(location, text["evidence"])
+    confidence = confidence_from(raw.get("confidence"))
     _check_axes(severity, valence, route, attribution)
     # Last, so a finding with an unknown severity and any other problem
     # refuses the reply rather than being dropped.
@@ -276,7 +291,33 @@ def _parse_finding(raw: Any) -> Finding:
         fix,
         evidence,
         text["siblings"],
+        confidence,
     )
+
+
+def confidence_from(value: Any) -> float | None:
+    """A finding's `confidence`: a number in `[0, 1]` inclusive, or
+    `None` for anything else -- missing, the wrong type, out of range,
+    or not finite (`NaN`/`inf`). Issue #907's contract: unlike severity,
+    an unusable confidence is never a reason to drop the finding or
+    refuse the reply, so this never raises; it is also never guessed or
+    clamped into range. Shared with `attestation.py`'s ledger read-back,
+    so a value written by this parser and one read back from a stored
+    record are judged the same way.
+
+    The range check alone -- not `math.isfinite` -- is what rejects
+    `NaN`/`inf` here: `NaN` fails every ordered comparison by IEEE 754's
+    own rules, and `inf`/`-inf` compare normally but fall outside
+    `[0, 1]` either way, so the comparison already excludes both. Using
+    `math.isfinite` first would convert an arbitrary-precision `int` to
+    `float` to test it, which raises `OverflowError` on one too large to
+    represent (e.g. a stored or replied `confidence` of `10**400`) --
+    exactly the exception this function promises never to raise."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not 0.0 <= value <= 1.0:
+        return None
+    return float(value)
 
 
 def _text(key: str, value: Any) -> str:

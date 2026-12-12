@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import posixpath
 import re
 import shlex
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from atlas_reviewer.bridge_args import Rev
@@ -35,6 +36,7 @@ from atlas_reviewer.guest_unpack import (
 )
 from atlas_reviewer.interpreter import (
     CANDIDATE_BOUND_S,
+    MISE_PYTHON_GLOB,
     PYENV_VERSIONS,
     SYSTEM_PYTHON,
     TrustedPython,
@@ -52,9 +54,15 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
-BRIDGE_ROOT = "/work/bridge"
+# Under /tmp, which every exec user can create in: the sprite exec user is
+# not root on the Sprites 2 beta, and `/` is root-owned with no `/work`.
+# The resolve script checks the root is this exec's own, not a symlink.
+BRIDGE_ROOT = "/tmp/atlas-bridge"
 GIT_PATHS = ("/usr/bin/git", "/bin/git")
 GIT_TAG = "atlas-git"
+ROOT_TAG = "atlas-root-unwritable"
+# Room for mkdir's complaint plus three directory listings.
+ROOT_DETAIL_CHARS = 700
 STAGED_TAG = "atlas-staged"
 MUTANT_REF = "refs/tags/atlas-mutant"
 MUTANT_TAG = "atlas-mutant"
@@ -63,10 +71,11 @@ SCRATCH_WORK = "work"
 COLLECT_TAG = "atlas-collect"
 _SHA = re.compile(r"[0-9a-f]{40}")
 # The pythons the pytest probe asks about, in pick order: the pyenv
-# versions (the guest shell expands the glob), then the system one. The
-# same trusted shapes `interpreter` accepts; a caller may name further
-# literal candidates (the tests point it at this machine's venv).
-PYTEST_CANDIDATES = (f"{PYENV_VERSIONS}/*/bin/python3", SYSTEM_PYTHON)
+# versions, then the mise installs (the guest shell expands the globs),
+# then the system one. The same trusted shapes `interpreter` accepts; a
+# caller may name further literal candidates (the tests point it at this
+# machine's venv).
+PYTEST_CANDIDATES = (f"{PYENV_VERSIONS}/*/bin/python3", MISE_PYTHON_GLOB, SYSTEM_PYTHON)
 PYTEST_TAG = "atlas-pytest"
 SHIM_TAG = "atlas-shim"
 _PYTEST_RE = re.compile(
@@ -196,6 +205,13 @@ class Staged:
     # its first runner-side read or execution copy re-stages from the
     # controller-held tarballs, whatever the probe's verdict was.
     collection_ran: bool = False
+    # Why the test interpreter is withheld when the repo's declared setup
+    # failed (D1203): the failure's note. Set with `pytest` cleared, so
+    # the built-in `run_tests`, `mutate` and the sweep refuse by this
+    # reason instead of running over whatever the failed command left half
+    # installed. Empty on every other runner. The `bash` tool is not gated
+    # on it: git, grep and a tool the image itself ships still work.
+    environment_gap: str = ""
 
     @property
     def revs(self) -> frozenset[Rev]:
@@ -298,6 +314,23 @@ def ancestor_search_steps(root: str) -> str:
     )
 
 
+def withhold_for_setup(staged: Staged, failure: str) -> Staged:
+    """`staged` with the test interpreter withheld because the repo's
+    declared setup failed (D1203): `pytest` cleared and the reason named
+    as the `environment_gap` the execution tools refuse by. Applied on
+    the runner whose setup failed -- a per-lens runner, or the prepared
+    base, whose staging every fork adopts."""
+    return replace(
+        staged,
+        pytest=None,
+        environment_gap=(
+            "the repo's declared setup did not complete, so the "
+            "test environment was not built and the test tools are "
+            f"unavailable on this review: {failure}"
+        ),
+    )
+
+
 def git_resolve_script(
     root: str, pytest_candidates: Sequence[str] = PYTEST_CANDIDATES
 ) -> str:
@@ -310,8 +343,11 @@ def git_resolve_script(
     interpreter cannot stop the rest being found: once for a pytest it can
     run isolated (D80), and once for running at all -- the no-root guard
     (`as_nobody`) runs through an interpreter, and the execution tools'
-    guard needs one even where pytest is absent. The script still exits
-    nonzero when git is missing."""
+    guard needs one even where pytest is absent. The script exits
+    nonzero when git is missing, and also -- printing `ROOT_TAG` with the
+    exec's uid and the root's listing, which `choose_git` reports first --
+    when the root cannot be created or is not writable by the exec's own
+    user."""
     candidates = " ".join(GIT_PATHS)
     words = " ".join(pytest_candidates)
     query = "import sys, pytest; print('%d.%d.%d' % sys.version_info[:3])"
@@ -326,12 +362,33 @@ def git_resolve_script(
         "fi; done"
     )
     return (
-        f"mkdir -p {quote(root)}/trees && {ancestor_search_steps(root)}; "
+        # The root must be creatable and writable by this exec's own user
+        # (`[ -w ]` tests that uid, and the staging exec is the same user
+        # on a sprite): a `mkdir` that failed here used to leave the
+        # exec's exit untouched (the script ends on the git probe), the
+        # upload endpoint then created the directory under another
+        # owner, and staging died later on `git init` with a bare
+        # "Permission denied" (live review, 2026-12-10).
+        # The failure line carries what names the cause on one line:
+        # `mkdir`'s own complaint and the listings of the root, `/` and
+        # the root's parent (their owners and modes), newlines folded to
+        # spaces.
+        # Under a world-writable parent the root must also be this
+        # exec's own, and no symlink: `mkdir -p` and `[ -w ]` pass for a
+        # directory another uid made first, which a name under `/tmp`
+        # lets anyone do (review of D1195).
+        f"r=ok; if e=$(mkdir -p {quote(root)}/trees 2>&1) "
+        f"&& [ ! -L {quote(root)} ] && [ ! -L {quote(root)}/trees ] "
+        f"&& [ -O {quote(root)} ] && [ -O {quote(root)}/trees ] "
+        f"&& [ -w {quote(root)} ] && [ -w {quote(root)}/trees ]; then "
+        f"{ancestor_search_steps(root)}; else r=bad; "
+        f"echo \"{ROOT_TAG}:$(id -u):mkdir=[$(printf '%s' \"$e\" | tr '\\n' ' ')] "
+        f"$(ls -ld {quote(root)} / {quote(posixpath.dirname(root))} 2>&1 | tr '\\n' ' ')\"; fi; "
         f"g=''; for p in {candidates}; do "
         'if [ -z "$g" ] && [ -f "$p" ] && [ -x "$p" ]; then g=$p; fi; done; '
         f'if [ -n "$g" ]; then echo "{GIT_TAG}:$g"; "$g" --version; '
         f"else echo {GIT_TAG}:none; fi; "
-        f'{pytest_loop}; test -n "$g"'
+        f'{pytest_loop}; test -n "$g" && [ "$r" = ok ]'
     )
 
 
@@ -835,6 +892,13 @@ def choose_git(code: int | None, text: str) -> tuple[str, str]:
     marker: the same exec carries the pytest probe's labelled output, the
     live run's telemetry showed it glued past git's own newline, and the
     version is the one field that must not quote the probe's lines."""
+    if f"{ROOT_TAG}:" in text:
+        _, _, detail = text.rpartition(f"{ROOT_TAG}:")
+        raise BoundaryError(
+            "the bridge root is not writable by the staging user "
+            "(uid:mkdir output and listings of the root, / and the root's parent): "
+            f"{guest_text(detail.partition(chr(10))[0], ROOT_DETAIL_CHARS)}"
+        )
     _, found, after = text.rpartition(f"{GIT_TAG}:")
     path, _, version = after.partition("\n")
     version = version.split("atlas-")[0].rstrip()

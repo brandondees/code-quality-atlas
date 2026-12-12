@@ -12,7 +12,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from atlas_reviewer.lens_contract import Finding
+from atlas_reviewer.lens_contract import Finding, Location
+
+
+@dataclass(frozen=True)
+class CoCitation:
+    """A merged-away member's own citation and statement, kept on its
+    cluster's representative when the representative's location does
+    not carry the member's (D1210): one defect two lenses anchored at
+    different lines of one file still reads as one finding, and every
+    line a lens cited -- each one quote-checked under its own id -- and
+    every statement it made stays in the post."""
+
+    id: str
+    location: Location
+    finding: str
 
 
 @dataclass(frozen=True)
@@ -37,3 +51,8 @@ class MintedFinding:
     carries the whole cluster's attributions (issue #822), so a defect
     two lenses reported still reads as reported by two. Empty when the
     finding stands alone under its own `lens`."""
+    also_cited: tuple[CoCitation, ...] = ()
+    """The merged-away members whose citations this finding's location
+    does not carry (D1210), each with its own statement, in reply order.
+    Empty unless a merge cluster folded a same-file member cited at
+    other lines."""

@@ -46,6 +46,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from atlas_reviewer import skip_causes
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.github_auth import (
     DIFF_READ_PERMISSIONS,
@@ -72,9 +73,10 @@ from atlas_reviewer.lens_contract import (
     WholeFile,
     parse_location,
 )
-from atlas_reviewer.notes import quote_untrusted
+from atlas_reviewer.notes import quote_untrusted, setup_failed_banner_text
 from atlas_reviewer.pagination import DEFAULT_MAX_PAGES, next_link
 from atlas_reviewer.ports import BoundaryError, Clock, Json, TokenSource
+from atlas_reviewer.post_markdown import render_quoted
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.repo_config import (
     DEFAULT_POST_CONFIG,
@@ -250,7 +252,10 @@ def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
     """An inline comment's text: the minted id and severity, the finding
     and its fix -- the same inert spans the summary bullet carries, so
     the line's comment says exactly what the list's bullet says, minus
-    the evidence, which is the code the comment sits on."""
+    the evidence, which is the code the comment sits on. A merged
+    finding's kept citations (D1210) are named after the fix, so the one
+    thread for the defect points at every line a lens cited for it,
+    rather than opening a thread on each (issue #822)."""
     severity = f" ({parsed.severity.value})" if parsed.severity is not None else ""
     text = f"**{parsed.id}**{severity}: "
     text += quote_untrusted(parsed.finding, INLINE_FINDING_CHARS, scrub=scrub)
@@ -258,7 +263,11 @@ def inline_body(parsed: ParsedFinding, scrub: Callable[[str], str]) -> str:
         text += (
             f" Fix: {quote_untrusted(parsed.fix, INLINE_FINDING_CHARS, scrub=scrub)}"
         )
-    return text
+    if parsed.also_cited_at:
+        text += " Also cited at: " + quote_untrusted(
+            parsed.also_cited_at, INLINE_FINDING_CHARS, scrub=scrub
+        )
+    return render_quoted(text)
 
 
 def draft_placement(line: str, files: Sequence[DiffFile]) -> Placement:
@@ -348,20 +357,26 @@ def _coverage(report: ReviewReport) -> tuple[Coverage, ...]:
     for the thread's subject, which is exactly when the report must not
     call the thread stale -- and a whole-file finding covers its file. A
     line the parse cannot type covers nothing: the report stays quiet on
-    what it can name, never on a guess."""
+    what it can name, never on a guess. A merged finding's kept
+    citations (D1210) cover their lines too: the defect a thread on one
+    of them raised still stands, represented by the merged finding."""
     covered: list[Coverage] = []
     for line in report.findings:
         parsed = parsed_finding(line)
         if parsed is None:
             continue
-        try:
-            location: Location = parse_location(parsed.location_text)
-        except ContractError:
-            continue
-        if isinstance(location, LineRange):
-            covered.append(Coverage(location.path, location.start, location.end))
-        elif isinstance(location, WholeFile):
-            covered.append(Coverage(location.path, None, None))
+        texts = [parsed.location_text]
+        if parsed.also_cited_at:
+            texts += parsed.also_cited_at.split(", ")
+        for text in texts:
+            try:
+                location: Location = parse_location(text)
+            except ContractError:
+                continue
+            if isinstance(location, LineRange):
+                covered.append(Coverage(location.path, location.start, location.end))
+            elif isinstance(location, WholeFile):
+                covered.append(Coverage(location.path, None, None))
     return tuple(covered)
 
 
@@ -409,7 +424,7 @@ def _inline_batch(
         body = (
             inline_body(parsed, scrub)
             if parsed is not None
-            else quote_untrusted(line, INLINE_FINDING_CHARS, scrub=scrub)
+            else render_quoted(quote_untrusted(line, INLINE_FINDING_CHARS, scrub=scrub))
         )
         comments.append(inline_payload(placement, body))
         annotated.append(placement)
@@ -507,6 +522,8 @@ def render_comment(
                 f"early: {scrub(report.review_error)}{not_run}. What ran before "
                 "the stop stands below."
             ),
+            *_shared_cause_head(report, scrub),
+            *_setup_failed_head(report, scrub),
             *_trace_line(report, scrub),
         )
     elif report.review_error:
@@ -525,6 +542,8 @@ def render_comment(
         )
         if incomplete:
             head += (_INCOMPLETE,)
+        head += _shared_cause_head(report, scrub)
+        head += _setup_failed_head(report, scrub)
         head += _trace_line(report, scrub)
     config = post or DEFAULT_POST_CONFIG
     # The placements annotate the findings before the floor partitions
@@ -654,6 +673,63 @@ def render_comment(
     return body[: cut or max(keep, 0)] + ending
 
 
+def _setup_failed_head(
+    report: ReviewReport, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """The no-tool-evidence banner (D1203's follow-up slice), from the
+    status line's per-lens records: a lens with a run whose declared
+    setup failed is named once, against the lenses with a recorded
+    outcome -- the draft's own count. Empty when no run's setup failed, and on a draft from before
+    the record carried the flag."""
+    failed = sorted(
+        {str(r["lens"]) for r in report.lens_summaries if r.get("setup_failed") == 1}
+    )
+    if not failed:
+        return ()
+    # The draft's denominator is the lenses with a recorded outcome; a
+    # record carries `attestation` exactly when its outcome was recorded
+    # (`coordinator._lens_record`), so the two count the same lenses.
+    ran = len({r["lens"] for r in report.lens_summaries if "attestation" in r})
+    named = scrub(", ".join(failed))
+    return (setup_failed_banner_text(len(failed), ran, named),)
+
+
+def shared_skip_cause(report: ReviewReport) -> tuple[str, int, int]:
+    """The cause most of the lenses that did not run share, from the
+    status line's per-lens records: the fixed label, how many lenses
+    carry it and how many did not run in all. A lens is counted once,
+    by its last record. Empty label when no lens did not run, when no
+    cause is shared by two lenses or more, or when it is not most of
+    them -- a mix of causes is left to the Lenses not run list."""
+    causes = {
+        str(r["lens"]): str(r["cause"])
+        for r in report.lens_summaries
+        if r.get("cause") and "attestation" not in r
+    }
+    cause, count, total = skip_causes.dominant(causes.values())
+    if not cause or count < 2 or count * 2 <= total:
+        return "", count, total
+    return cause, count, total
+
+
+def _shared_cause_head(
+    report: ReviewReport, scrub: Callable[[str], str]
+) -> tuple[str, ...]:
+    """One line naming the shared cause when most lenses that did not run
+    stopped for the same reason (the #1093 outage: every lens refused by
+    the runner's egress check, rendered fourteen times as "no attempt was
+    recorded"). Controller text and a fixed label only."""
+    cause, count, total = shared_skip_cause(report)
+    if not cause:
+        return ()
+    share = f"All {total}" if count == total else f"{count} of {total}"
+    line = (
+        f"> **{share} lenses that did not run stopped for one cause: "
+        f"`{scrub(cause)}`.** The reason is listed under Lenses not run."
+    )
+    return (line,)
+
+
 def _trace_line(report: ReviewReport, scrub: Callable[[str], str]) -> tuple[str, ...]:
     """The run's trace id, when the review ran traced (issue #926): the
     one handle the post may carry to look the run up by. A controller hex
@@ -668,7 +744,9 @@ def _section(title: str, items: tuple[str, ...], scrub: Callable[[str], str]) ->
     if not items:
         listed = "None."
     else:
-        listed = "\n".join(f"- {quote_untrusted(item, scrub=scrub)}" for item in items)
+        listed = "\n".join(
+            f"- {render_quoted(quote_untrusted(item, scrub=scrub))}" for item in items
+        )
     return f"## {title}\n\n{listed}"
 
 
@@ -687,7 +765,7 @@ def _carried_section(
     if not items:
         listed = "None."
     else:
-        listed = "\n".join(f"- {scrub(item)}" for item in items)
+        listed = "\n".join(f"- {render_quoted(scrub(item))}" for item in items)
     return f"## {title}\n\n{listed}"
 
 
@@ -733,7 +811,8 @@ def _findings_section(
     200-character default would cut a real finding's Fix and Evidence off
     (the controller mints finding text at 600 and evidence at 1,200
     characters). So the line is posted as the controller rendered it,
-    scrubbed and uncapped. The invariant this rests on -- findings reach
+    scrubbed and uncapped, with each inner span turned from its JSON
+    literal into inert Markdown by `render_quoted` (issue #1053). The invariant this rests on -- findings reach
     `ReviewReport` only through `summarize_draft`, from a draft the
     coordinator rendered -- is pinned by the round-trip tests through the
     real `render_draft`.
@@ -764,7 +843,7 @@ def _findings_section(
     payload carries; a finding the cut drops takes its own annotation
     with it, and its inline comment still posts."""
     if items:
-        listed = "\n".join(f"- {scrub(item)}" for item in items)
+        listed = "\n".join(f"- {render_quoted(scrub(item))}" for item in items)
         if dropped:
             listed += (
                 f"\n[{dropped} of {dropped + len(items)} findings"

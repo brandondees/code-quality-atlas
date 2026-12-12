@@ -242,6 +242,15 @@ POSTABLE_EXITS = frozenset({0, 4, 5})
 _SPRITE_CALL_S = 30.0
 CLEANUP_WAIT_S = CLEANUP_BUDGET_S + _SPRITE_CALL_S
 _KILL_WAIT_S = 5.0
+# The review child's scheduling niceness. The webhook handler shares the
+# Machine's one shared vCPU with every running review child. Two
+# concurrent reviews starved it until a comment's head read overran its
+# budget and the `/atlas review` request was dropped (2026-12-10). At
+# the parent's niceness plus 10 the kernel's fair scheduler weights a child at about a tenth of
+# the parent, so the parent's handler threads win the CPU when both are
+# runnable, and an idle parent costs a review nothing. Processes the child
+# starts, the agentic lens workers included, inherit the value.
+CHILD_NICE = 10
 # What the parent's deadline must leave after a size-scaled review wall
 # (D1163): at the wall the child still has to end its lenses and write
 # its draft before it exits, and a wall equal to the deadline races the
@@ -544,6 +553,18 @@ class ReviewRun:
     was. Fly's own log retention keeps about a minute, so this relay --
     into the service JSONL and stderr, on the volume -- is what makes an
     incident reconstructible after the fact."""
+    stderr_tail: str = ""
+    """The end of the review child's stderr, set only when the child
+    exited cleanly and wrote a draft in which no lens ran. Such a review
+    posts as incomplete with nothing in the draft saying why, and the
+    child's stderr sits on the volume where only a shell reads it; the
+    worker relays this tail into the service log so the operator reads
+    the cause there."""
+    events_trail: tuple[dict[str, Any], ...] = ()
+    """The tail of the review child's own event trail for this run, set
+    on the same case as `stderr_tail`: a child that finishes clean and
+    silent with no lens run says why only in its events file. Each entry
+    is one event cut to its scalar fields, oldest first."""
 
 
 def run_dir(root: Path, event: PrEvent) -> Path:
@@ -801,7 +822,21 @@ def make_runner(
                 error=f"draft parse failed: {type(exc).__name__}: {exc}",
                 sprites_failures=failures,
             )
-        return ReviewRun(True, report, sprites_failures=failures)
+        return ReviewRun(
+            True,
+            report,
+            sprites_failures=failures,
+            stderr_tail=(
+                _tail(stderr_path, _NO_LENS_STDERR_KEPT)
+                if not report.lenses_run
+                else ""
+            ),
+            events_trail=(
+                events_trail(*event_files, start_offsets=offsets)
+                if not report.lenses_run
+                else ()
+            ),
+        )
 
     return run
 
@@ -829,6 +864,7 @@ def run_process(
             stdout=subprocess.DEVNULL,
             stderr=handle,
         )
+        lower_priority(proc)
         started = clock()
         while True:
             if cancel.is_set():
@@ -1006,10 +1042,13 @@ _LENS_SUMMARY_TYPES: Mapping[str, type] = {
     "dropped": int,
     "unread_files": int,
     "causes": str,
+    "tool_gaps": str,
     "nudges": str,
     "limit": str,
     "diff_prefix": str,
     "page_masks": str,
+    "setup_failed": int,
+    "cause": str,
 }
 _LENS_SUMMARY_CHARS = 400
 LENS_SUMMARY_KEYS: tuple[str, ...] = tuple(_LENS_SUMMARY_TYPES)
@@ -1182,7 +1221,11 @@ class ParsedFinding:
 
     `evidence` is empty on a carried finding's line: the carry-forward
     writes no evidence clause, and the location it carries is the one
-    its own quote check verified against the new head."""
+    its own quote check verified against the new head.
+
+    `also_cited_at` is the kept citations' span (D1210): the locations
+    of merged-away members the finding's own location does not carry,
+    comma-separated; empty when the line keeps none."""
 
     id: str
     severity: Severity | None
@@ -1190,6 +1233,7 @@ class ParsedFinding:
     finding: str
     fix: str = ""
     evidence: str = ""
+    also_cited_at: str = ""
 
 
 _DRAFT_FINDING = re.compile(
@@ -1203,6 +1247,8 @@ _SPAN_LABELS: tuple[tuple[str, str | None], ...] = (
     ("fix", ". Fix: "),
     ("evidence", ". Evidence: "),
     ("siblings", ". Siblings: "),
+    ("also_at", ". Also cited at: "),
+    ("also_said", ". Also reported: "),
     ("merge", " Merge: "),
 )
 
@@ -1212,7 +1258,8 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     not a finding line this coordinator renders.
 
     The line's spans are read in order -- finding, fix, evidence,
-    siblings, merge -- each named by the controller text between the
+    siblings, also cited at, also reported, merge -- each named by the
+    controller text between the
     spans, so a `. Fix: ` written inside a finding's own text cannot be
     mistaken for the fix's label: only the text *between* spans is read
     for labels, and a span never carries a raw backtick. The span
@@ -1240,7 +1287,9 @@ def parsed_finding(line: str) -> ParsedFinding | None:
     for label, separator in _SPAN_LABELS:
         if separator is not None:
             if not rest.startswith(separator, position):
-                break
+                # An optional span the line does not carry: the next
+                # label is read at the same position.
+                continue
             position += len(separator)
         if position >= len(rest) or rest[position] != "`":
             break
@@ -1268,6 +1317,7 @@ def parsed_finding(line: str) -> ParsedFinding | None:
         spans["finding"],
         spans.get("fix", ""),
         spans.get("evidence", ""),
+        spans.get("also_at", ""),
     )
 
 
@@ -1527,6 +1577,12 @@ def _write_event(path: Path, event: PrEvent) -> None:
         handle.write(json.dumps(payload))
 
 
+# How much of the child's stderr a review in which no lens ran carries
+# into the service log: enough for a traceback or a stop reason, bounded
+# so a noisy child cannot balloon the log.
+_NO_LENS_STDERR_KEPT = 4000
+
+
 def _tail(path: Path, limit: int = 500) -> str:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -1596,6 +1652,49 @@ def sprites_failures(
     return tuple(failures)
 
 
+# How many of one run's events the no-lens relay carries, and how much
+# of any one text value: enough to read the child's last steps, bounded
+# so a noisy child cannot balloon the service log.
+_EVENTS_TRAIL_KEPT = 40
+_EVENTS_TEXT_KEPT = 300
+
+
+def events_trail(
+    *paths: Path, start_offsets: Sequence[int] | None = None
+) -> tuple[dict[str, Any], ...]:
+    """The last `_EVENTS_TRAIL_KEPT` events of this run's span of the
+    child's events files, oldest first, each cut to its scalar fields
+    with text trimmed. The span is anchored at the launch offsets like
+    `sprites_failures`. A file or line that cannot be read contributes
+    nothing: evidence, not a gate."""
+    trail: deque[dict[str, Any]] = deque(maxlen=_EVENTS_TRAIL_KEPT)
+    offsets = (0,) * len(paths) if start_offsets is None else tuple(start_offsets)
+    for path, offset in zip(paths, offsets, strict=True):
+        try:
+            with path.open("rb") as handle:
+                handle.seek(max(offset, 0))
+                raw = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            trail.append(
+                {
+                    str(key): value[:_EVENTS_TEXT_KEPT]
+                    if isinstance(value, str)
+                    else value
+                    for key, value in data.items()
+                    if isinstance(value, (str, int, float, bool))
+                }
+            )
+    return tuple(trail)
+
+
 def launch_offsets(*paths: Path) -> tuple[int, ...]:
     """The byte size of each events file before a child launches -- the
     anchors `sprites_failures` scopes the run's own span by. A file that
@@ -1608,6 +1707,30 @@ def launch_offsets(*paths: Path) -> tuple[int, ...]:
         except OSError:
             sizes.append(0)
     return tuple(sizes)
+
+
+_MAX_NICE = 19
+
+
+def lower_priority(proc: object, nice: int = CHILD_NICE) -> bool:
+    """Set the started child's niceness to the parent's plus ``nice``,
+    capped at 19; True when it was set.
+
+    Relative, not absolute: an absolute 10 would raise the priority of a
+    parent already running above nice 10, which an unprivileged process
+    is refused. Best-effort by design: a child that cannot be reniced
+    still runs the review, at the parent's priority, as it did before
+    this existed. A process with no ``pid`` (a test double) is left
+    alone."""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        target = min(os.getpriority(os.PRIO_PROCESS, 0) + nice, _MAX_NICE)
+        os.setpriority(os.PRIO_PROCESS, pid, target)
+    except OSError:
+        return False
+    return True
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:

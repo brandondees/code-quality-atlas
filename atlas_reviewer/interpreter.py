@@ -43,8 +43,23 @@ SHIM_PATH = "/.sprite/bin/python3"
 PYENV_ROOT = "/.sprite/languages/python/pyenv"
 PYENV_VERSIONS = f"{PYENV_ROOT}/versions"
 SYSTEM_PYTHON = "/usr/bin/python3"
+# The Sprites 2 image rebuilt on 2026-12-11 (Ubuntu 26.04) installs its
+# languages with mise instead of pyenv: no `/.sprite/languages` tree, and
+# the one Python with pip is `<MISE_PYTHON_VERSIONS>/3.14.8/bin/python3`
+# (probed 2026-12-12 from a fresh runner; `/usr/bin/python3` there has no
+# pip, `ensurepip` or `venv`). Only the full `X.Y.Z` directories are
+# candidates: mise's `3`, `3.14` and `latest` entries are symlinks to them.
+MISE_PYTHON_VERSIONS = "/usr/local/share/mise/installs/python"
+MISE_PYTHON_GLOB = f"{MISE_PYTHON_VERSIONS}/[0-9]*.[0-9]*.[0-9]*/bin/python3"
 NEUTRAL_DIR = "/tmp/atlas-neutral"
 PYTHON_PLACEHOLDER = "{python}"
+# The image's own uv, named by absolute path so a setup command never
+# resolves it through PATH. The Sprites 2 beta image carried it at
+# `/.sprite/bin/uv` (probed 2026-12-10); the image rebuilt on 2026-12-11
+# carries it at `/usr/local/bin/uv` only (probed 2026-12-12). A setup
+# command takes the first of these that is executable, in this order.
+UV_PLACEHOLDER = "{uv}"
+UV_PATHS = ("/usr/local/bin/uv", "/.sprite/bin/uv")
 PYTHON_TAG = "atlas-python"
 DIAG_TAG = "atlas-diag"
 _VERSION = r"(\d+)\.(\d+)\.(\d+)"
@@ -54,6 +69,9 @@ _CANDIDATE_RE = re.compile(
 )
 _PYENV_PATH_RE = re.compile(
     re.escape(PYENV_VERSIONS) + r"/[A-Za-z0-9][A-Za-z0-9._+-]{0,63}/bin/python3"
+)
+_MISE_PATH_RE = re.compile(
+    re.escape(MISE_PYTHON_VERSIONS) + r"/\d{1,4}\.\d{1,4}\.\d{1,4}/bin/python3"
 )
 _DIAG_RE = re.compile(re.escape(DIAG_TAG) + r":([a-z_]+):(.*)$", re.MULTILINE)
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$", re.MULTILINE)
@@ -87,7 +105,7 @@ def resolve_script(
     words = (
         candidates
         if candidates is not None
-        else f"{PYENV_VERSIONS}/*/bin/python3 {SYSTEM_PYTHON}"
+        else f"{PYENV_VERSIONS}/*/bin/python3 {MISE_PYTHON_GLOB} {SYSTEM_PYTHON}"
     )
     return (
         f"mkdir -p {shlex.quote(neutral_dir)} && "
@@ -100,8 +118,8 @@ def resolve_script(
 
 
 def choose_python(text: str, named: Sequence[str] = ()) -> TrustedPython | None:
-    """The newest pyenv-installed interpreter, else the system one. Only
-    paths of exactly those two shapes are accepted from the guest's
+    """The newest pyenv- or mise-installed interpreter, else the system
+    one. Only paths of exactly those shapes are accepted from the guest's
     answer, plus the literal candidates the caller itself named (the eval
     run's staged interpreter, D98) -- a controller-named path is the same
     trust the bridge's pytest probe extends to its own callers' literal
@@ -118,6 +136,15 @@ def choose_python(text: str, named: Sequence[str] = ()) -> TrustedPython | None:
     return next((TrustedPython(p, ".".join(map(str, v))) for p, v in chosen), None)
 
 
+def reported_candidates(text: str) -> str:
+    """The interpreters the resolve exec answered for, one `path:version` each
+    and joined by commas, or a plain statement that none answered -- the
+    part of its output a setup failure note needs to say why the chosen
+    interpreter was the one it was."""
+    found = [f"{path}:{a}.{b}.{c}" for path, a, b, c in _CANDIDATE_RE.findall(text)]
+    return ", ".join(found) if found else "no candidate answered"
+
+
 def candidates_glob(candidates: Sequence[str] | None) -> str | None:
     """The shell word-list the resolve loop iterates: the caller's named
     interpreters, each quoted (they are controller-named paths, and the
@@ -130,10 +157,14 @@ def candidates_glob(candidates: Sequence[str] | None) -> str | None:
 
 def trusted_path(path: str) -> bool:
     """Whether `path` is an interpreter location this controller trusts:
-    the system one, or a pyenv versions directory. Shared with the bridge's
-    pytest probe (D80), which accepts the same shapes plus the literal
-    candidates its own caller named."""
-    return path == SYSTEM_PYTHON or bool(_PYENV_PATH_RE.fullmatch(path))
+    the system one, a pyenv versions directory, or a mise `X.Y.Z` install
+    directory. Shared with the bridge's pytest probe (D80), which accepts
+    the same shapes plus the literal candidates its own caller named."""
+    return (
+        path == SYSTEM_PYTHON
+        or bool(_PYENV_PATH_RE.fullmatch(path))
+        or bool(_MISE_PATH_RE.fullmatch(path))
+    )
 
 
 def _newest(candidate: tuple[str, tuple[int, int, int]]) -> tuple[int, ...]:

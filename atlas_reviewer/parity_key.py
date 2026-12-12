@@ -123,6 +123,11 @@ class CitedFinding:
     line: int | None = None
     end_line: int | None = None
     lens: str | None = None
+    confidence: float | None = None
+    """The lens's own confidence in the finding, 0 to 1 inclusive, or
+    `None` when the run file omitted it or recorded it before the field
+    existed (issue #907). The grader never reads it; it rides along for
+    #886's precision/recall-by-threshold scoring."""
 
 
 @dataclass(frozen=True)
@@ -137,6 +142,11 @@ class FindingGrades:
     grades: tuple[str, ...]
     extras: int
     extra_majors: int
+    duplicates: int = 0
+    """Unused candidates that would have found or partly found a key
+    finding another candidate already took: one defect posted more than
+    once (issue #822). Counted among ``extras`` too; recorded, never a
+    failure, like every extra."""
 
 
 def load_key(path: Path) -> tuple[KeyFinding, ...]:
@@ -388,7 +398,8 @@ def grade_findings(
     are both found when each can take a different candidate. A find is a
     verified citation that sits inside the defect span. A citation of the
     whole function overlaps and is partial. ``extra_majors`` counts unused
-    majors only, in any capitalization.
+    majors only, in any capitalization. ``duplicates`` counts unused
+    candidates that cite a key finding another candidate already took.
     """
     used: set[int] = set()
     grades = [LOST for _finding in findings]
@@ -398,7 +409,12 @@ def grade_findings(
         candidates[index] for index in range(len(candidates)) if index not in used
     ]
     majors = sum(_rank(item) == _RANK["major"] for item in unused)
-    return FindingGrades(tuple(grades), len(unused), majors)
+    taken = [finding for finding, grade in zip(findings, grades) if grade != LOST]
+    duplicates = sum(
+        any(_is_found(f, item) or _is_partial(f, item) for f in taken)
+        for item in unused
+    )
+    return FindingGrades(tuple(grades), len(unused), majors, duplicates)
 
 
 def _assign(
@@ -743,6 +759,7 @@ def _run_row(
         },
         "extras": graded.extras,
         "extra_majors": graded.extra_majors,
+        "duplicates": graded.duplicates,
         "false_positive_majors": run.false_positive_majors,
         "lenses_clean": run.lenses_clean,
         "lenses_planned": run.lenses_planned,
@@ -785,7 +802,16 @@ _RUN_KEYS = frozenset(
     }
 )
 _CANDIDATE_KEYS = frozenset(
-    {"severity", "path", "quote", "verified", "line", "end_line", "lens"}
+    {
+        "severity",
+        "path",
+        "quote",
+        "verified",
+        "line",
+        "end_line",
+        "lens",
+        "confidence",
+    }
 )
 
 
@@ -884,6 +910,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
         raise EvalFormatError(f"{name} end_line must be at or after line")
     lens_value = body.get("lens")
     lens = None if lens_value is None else _text(lens_value, f"{name} lens")
+    confidence = _optional_confidence(body, "confidence", name)
     return CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
@@ -892,6 +919,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
         line,
         end,
         lens,
+        confidence,
     )
 
 
@@ -926,6 +954,35 @@ def _optional_number(body: Mapping[str, object], key: str, name: str) -> float |
     return _number(body[key], f"{name} {key}")
 
 
+def _optional_confidence(
+    body: Mapping[str, object], key: str, name: str
+) -> float | None:
+    """A run file's own `confidence`: absent or explicit `null` is
+    unknown (issue #907), same as every other optional field here, but
+    anything else out of `[0, 1]` is refused outright rather than
+    degraded to unknown -- a run file is this suite's own export, not
+    untrusted model output, so a bad value here is a bug worth failing
+    loudly on, unlike the lens contract's own leniency rule for it.
+
+    The range comparison alone rejects `NaN`/`inf` (`NaN` fails every
+    ordered comparison; `inf`/`-inf` compare normally but fall outside
+    `[0, 1]` either way) and any out-of-range `int`, however
+    large -- deliberately not `math.isfinite`, which would first convert
+    an arbitrary-precision `int` to `float` and raise `OverflowError` on
+    one too large to represent (e.g. `10**400`), short-circuiting past
+    this function's own `EvalFormatError`."""
+    if key not in body or body[key] is None:
+        return None
+    value = body[key]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not 0.0 <= value <= 1.0
+    ):
+        raise EvalFormatError(f"{name} {key} must be a number in [0, 1]")
+    return float(value)
+
+
 def _count(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise EvalFormatError(f"{name} must be an integer that is at least 0")
@@ -933,14 +990,27 @@ def _count(value: object, name: str) -> int:
 
 
 def _number(value: object, name: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    """Unlike `_optional_confidence`'s `[0, 1]` range (bounded above, so a
+    plain comparison rejects an oversized `int` without ever calling
+    `math.isfinite` on it -- see that function's own comment), this field
+    has no upper bound: an `int` this large is legitimately `>= 0` and
+    never NaN/inf, so the same `OverflowError` the confidence fix avoided
+    (#1218) can still come from the `float()` conversion itself. Guard
+    that conversion explicitly instead of trying to rule it out by range."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise EvalFormatError(f"{name} must be a finite number that is at least 0")
-    return float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            raise EvalFormatError(f"{name} must be a finite number that is at least 0")
+        return value
+    if value < 0:
+        raise EvalFormatError(f"{name} must be a finite number that is at least 0")
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise EvalFormatError(
+            f"{name} must be a finite number that is at least 0"
+        ) from exc
 
 
 def _bool(value: object, name: str) -> bool:

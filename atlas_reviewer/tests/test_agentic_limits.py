@@ -31,7 +31,7 @@ from atlas_reviewer.verdict import parse_status
 from .agentic import LIMITS
 from .helpers import FakeClock
 from .test_attestation import KEY
-from .test_coordinator import lens_result
+from .test_coordinator import lens_result, scoped
 from .test_lens_loop import job
 from .test_openrouter import catalog, completion, reply, zdr_payload
 from .test_tool_model import model, request, sent
@@ -43,6 +43,8 @@ class _NoSweepBridge:
     plan is empty, so the controller's mutant pre-pass adds no evidence
     block, and whose grounding inventory is empty, so the pre-pass runs
     nothing."""
+
+    setup_failed = False
 
     def sweep_plan(self, diff):
         return ()
@@ -67,16 +69,16 @@ def test_unset_limits_keep_the_defaults_and_derive_per_call_bounds():
     assert resolved.max_input_tokens is None
     terms = parse_model_terms(catalog(), MODEL_ID)
     call = resolve_per_call(resolved, terms)
-    assert call.max_output_tokens == 64_000
+    # The catalog fixture's completion limit is 64_000; the default is
+    # held to the 16_000 ceiling (#959).
+    assert call.max_output_tokens == 16_000
     # An Anthropic Claude id keeps the half-output hint (D58 caps the
     # default only outside `anthropic/`).
     assert (
-        call.reasoning_max_tokens
-        == default_reasoning_tokens(64_000, MODEL_ID)
-        == 32_000
+        call.reasoning_max_tokens == default_reasoning_tokens(16_000, MODEL_ID) == 8_000
     )
-    assert call.max_output_tokens - call.reasoning_max_tokens == 32_000
-    assert call.max_input_tokens == 1_000_000 - 64_000
+    assert call.max_output_tokens - call.reasoning_max_tokens == 8_000
+    assert call.max_input_tokens == 1_000_000 - 16_000
 
 
 def test_a_flag_wins_over_the_environment_and_can_only_tighten():
@@ -94,7 +96,7 @@ def test_a_flag_wins_over_the_environment_and_can_only_tighten():
     with pytest.raises(LimitRefused, match="max_input_tokens"):
         resolve_per_call(replace(limits.resolve(), max_input_tokens=2_000_000), terms)
     with pytest.raises(LimitRefused, match="max_input_tokens"):
-        resolve_per_call(replace(limits.resolve(), max_input_tokens=950_000), terms)
+        resolve_per_call(replace(limits.resolve(), max_input_tokens=990_000), terms)
 
 
 def test_an_empty_flag_is_refused_and_an_empty_variable_stays_unset():
@@ -165,7 +167,7 @@ def test_the_adapter_sends_the_effort_by_default_and_the_hint_when_overridden():
     lens, fake = model(reply(completion("ok")))
     lens.turn(request())
     body = sent(fake)
-    assert body["max_tokens"] == 64_000
+    assert body["max_tokens"] == 16_000
     assert body["reasoning"] == {"effort": "medium"}
 
     priced = reply(catalog(internal_reasoning="0.00002"))
@@ -233,7 +235,24 @@ def test_the_loop_records_an_input_cap_as_its_own_cause():
     assert outcome.limit_hit.observed == "400"
     parsed = parse_status(status_line(synthesize([lens_result(outcome)])))
     assert parsed is not None
-    assert parsed["limit_stop"] == outcome.limit_hit.as_dict()
+    assert parsed["limit_stop"] == {
+        "lens": lens_result(outcome).lens,
+        **outcome.limit_hit.as_dict(),
+    }
+
+
+def test_the_status_line_names_the_lens_that_hit_the_limit():
+    """Issue #668: the status line's `limit_stop` carries the name of the
+    lens whose result held the limit, not only the limit's own fields. The
+    second lens hit the limit and the first did not, so a mutant that
+    names the first lens in the review, or drops the `lens` key, fails."""
+    stop = hit("max_turns", "8", "9")
+    quiet = scoped("quiet-lens", ["a.py"])
+    stopped = scoped("stopped-lens", ["a.py"])
+    stopped = replace(stopped, outcome=replace(stopped.outcome, limit_hit=stop))
+    parsed = parse_status(status_line(synthesize([quiet, stopped])))
+    assert parsed is not None
+    assert parsed["limit_stop"] == {"lens": "stopped-lens", **stop.as_dict()}
 
 
 def test_a_limit_hit_round_trips_through_the_ledger(tmp_path):
@@ -428,13 +447,18 @@ def test_the_reasoning_hint_is_capped_outside_anthropic():
     )
     resolved = AgenticLimits().resolve()
     call = resolve_per_call(resolved, deepseek)
-    assert call.max_output_tokens == 64_000
-    assert call.reasoning_max_tokens == 8_192
+    assert call.max_output_tokens == 16_000
+    assert call.reasoning_max_tokens == 8_000
+    # The 8,192 cap only binds above a 16,384 output, so exercise it with
+    # an explicit output override (which the ceiling does not clamp).
+    large = replace(resolved, max_output_tokens=64_000)
+    assert resolve_per_call(large, deepseek).reasoning_max_tokens == 8_192
     # A small output cap leaves the hint at half of it.
     small = replace(resolved, max_output_tokens=10_000)
     assert resolve_per_call(small, deepseek).reasoning_max_tokens == 5_000
     sonnet = parse_model_terms(catalog(), MODEL_ID)
-    assert resolve_per_call(resolved, sonnet).reasoning_max_tokens == 32_000
+    assert resolve_per_call(resolved, sonnet).reasoning_max_tokens == 8_000
+    assert resolve_per_call(large, sonnet).reasoning_max_tokens == 32_000
     overridden = replace(resolved, reasoning_max_tokens=2000)
     assert resolve_per_call(overridden, deepseek).reasoning_max_tokens == 2000
 
@@ -477,7 +501,7 @@ def test_a_per_call_override_must_be_a_positive_int_the_model_can_hold():
             replace(base, max_output_tokens=100, reasoning_max_tokens=0), terms
         )
     with pytest.raises(LimitRefused, match="max_input_tokens"):
-        resolve_per_call(replace(base, max_input_tokens=950_000), terms)
+        resolve_per_call(replace(base, max_input_tokens=990_000), terms)
     tight = replace(terms, context_length=64_000, max_completion_tokens=64_000)
     # The completion limit fills the context. The default leaves a quarter
     # of it for output so the call still has input room.
@@ -605,7 +629,7 @@ def test_a_length_stop_is_the_output_cap_and_not_a_model_error():
     assert Cause.MODEL_ERROR not in outcome.causes
     assert outcome.limit_hit is not None
     assert outcome.limit_hit.limit == "max_output_tokens"
-    assert outcome.limit_hit.configured == "64000"
+    assert outcome.limit_hit.configured == "16000"
     assert outcome.limit_hit.observed == "finish_reason=length"
 
 
@@ -668,15 +692,38 @@ def test_the_default_output_cap_leaves_input_room_when_completion_fills_the_cont
         reply(completion("ok")), reply(completion("ok")), zdr=reply(rows)
     )
     lens.turn(request())
-    assert sent(fake)["max_tokens"] == 65_536
-    assert default_output_tokens(262_144, 235_929) == 65_536
+    assert sent(fake)["max_tokens"] == 16_000
+    # The quarter (65_536) is above the 16_000 ceiling, so the ceiling wins.
+    assert default_output_tokens(262_144, 235_929) == 16_000
     # Sonnet 5.5's completion limit is 128_000 on a 1_000_000 context,
-    # which is under a quarter, so the default stays 128_000.
-    assert default_output_tokens(1_000_000, 128_000) == 128_000
+    # which is under a quarter, but the ceiling still holds the default.
+    assert default_output_tokens(1_000_000, 128_000) == 16_000
 
     lens.per_call = replace(AgenticLimits().resolve(), max_output_tokens=100_000)
     lens.turn(request())
     assert json.loads(fake.chat_requests()[-1][3])["max_tokens"] == 100_000
+
+
+def test_the_default_output_ceiling_clamps_only_the_default():
+    """The 16_000 ceiling holds the unset default and nothing else. A
+    mutant that drops the `min` returns the quarter or completion limit
+    (65_536, 128_000); a mutant that clamps an explicit value too fails
+    the override rows."""
+    assert default_output_tokens(1_000_000, 128_000) == 16_000
+    assert default_output_tokens(262_144, 235_929) == 16_000
+    # Below the ceiling the existing rules still decide: a small context
+    # keeps its quarter, a small completion limit stays itself.
+    assert default_output_tokens(16_384, 8_192) == 4_096
+    assert default_output_tokens(1_000_000, 2_000) == 2_000
+    terms = parse_model_terms(catalog(), MODEL_ID)
+    base = AgenticLimits().resolve()
+    assert resolve_per_call(base, terms).max_output_tokens == 16_000
+    # An explicit value above the ceiling, up to the completion limit, is
+    # kept as given.
+    explicit = replace(base, max_output_tokens=64_000)
+    assert resolve_per_call(explicit, terms).max_output_tokens == 64_000
+    env = load_agentic_limits({"ATLAS_MAX_OUTPUT_TOKENS": "50000"}).resolve()
+    assert resolve_per_call(env, terms).max_output_tokens == 50_000
 
 
 def test_a_run_records_whether_zdr_was_required_and_whether_caching_was_enabled():
@@ -879,6 +926,25 @@ def test_a_ledger_line_from_before_the_page_mask_record_reads_as_none(tmp_path):
     assert _outcome_from(old).page_masks == ""
     with pytest.raises(TypeError, match="page_masks"):
         _outcome_from({**data, "page_masks": 2})
+
+
+def test_the_setup_failed_flag_round_trips_through_the_ledger():
+    """D1203: the flag is ledger state, so a restarted controller's draft
+    still banners the lens; a line from before the flag reads as not
+    failed, and a value that is not a boolean is refused."""
+    from atlas_reviewer.attestation import (
+        AttemptOutcome,
+        Attestation,
+        _outcome_from,
+        _outcome_json,
+    )
+
+    data = _outcome_json(AttemptOutcome(Attestation.ATTESTED, setup_failed=True), str)
+    assert _outcome_from(data).setup_failed is True
+    old = {k: v for k, v in data.items() if k != "setup_failed"}
+    assert _outcome_from(old).setup_failed is False
+    with pytest.raises(TypeError, match="setup_failed"):
+        _outcome_from({**data, "setup_failed": 1})
 
 
 def test_the_diff_prefix_note_round_trips_through_the_ledger(tmp_path):

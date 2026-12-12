@@ -181,6 +181,13 @@ def ci_block(
             )
         )
     )
+    if collected.accepted_gaps:
+        # Named, not failed (issue #1013): the offline fixture says these
+        # logs are expired for good, so the lenses read that they are
+        # absent, and no omission is raised for them.
+        text += "\n\n## Accepted fixture gaps\n\n" + "\n".join(
+            f"- {gap}" for gap in collected.accepted_gaps
+        )
     # The one controller-written line in the block: which head SHA this
     # evidence was gathered at (D25's tag), so the block cannot be read
     # against another commit later in the same conversation.

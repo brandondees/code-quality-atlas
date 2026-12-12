@@ -261,6 +261,14 @@ says so when it moved the value. The upper bound is the higher of the
 operator's longest wall (`ATLAS_REVIEW_WALL_MAX_S`) and the wall the
 review would have had without the line.
 
+The grounding pass, which runs the repo's declared CI commands before the
+lenses, has a time budget of 10 minutes by default. A line starting
+`review_grounding_budget_seconds:` followed by a whole number of seconds
+from 1 to 3600 sets it for this repo; a command the remaining budget
+cannot fit at its full per-command allowance is named in the review, not
+run. It is read from the same merge base, so a pull request cannot raise
+its own budget.
+
 The model a review runs on is chosen by tier, and a repo names a tier,
 never a model. The operator sets up to three: fast, standard and strong.
 A line starting `review_model_tier:` followed by one of those three
@@ -278,7 +286,9 @@ tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 
-review_strong_paths: fixtures/**   # this repo's own setting; not a default for copies
+```text
+# review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
+```
 
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
 
@@ -322,7 +332,10 @@ The execution tools (`run_tests`, `mutate`) need a pytest-capable
 interpreter, and a fresh runner image ships none. This file may declare a
 **setup spec** — a `review_setup_commands:` line, a comma-separated list
 of commands, each one program token plus optional fixed argument tokens,
-where the program token may be the `{python}` placeholder — that the
+where the program token may be the `{python}` placeholder (the resolved
+interpreter, also valid as an argument) or `{uv}` (the image's uv, program
+position only), for example `{uv} pip install --python {python} -r
+requirements.txt` — that the
 runner executes **before** the review phase, with egress still allowed so
 installs reach their indexes. The network is then turned off: deny-all is
 set and read back exactly, and a behavioral egress check proves it held,
@@ -340,8 +353,23 @@ the first command runs, so a relative `-r requirements.txt` resolves; a
 named file the default branch does not hold, or one over the read
 bound, leaves no setup phase with the note that says so.
 
+A `review_verify_commands:` line names the commands that **prove the
+environment works** once it is built (`{python} -m pytest --collect-only
+-q`, `{python} -m ruff --version`): the setup commands' grammar and
+placeholders, the same default-branch read, the same fail-open rule. No
+review runs them yet. The owner-side validator does: `python -m
+atlas_reviewer.env_validate` builds the environment the way a runner does
+(each setup command from a directory holding only the declared files),
+then runs every verify command from the repo root, and exits non-zero
+when any of them fails, so a broken spec shows up in your own CI before a
+review meets it. It reads the checkout it is given, not the default
+branch, so a pull request that changes the spec can be checked before it
+merges, and it stops on an unusable line instead of ignoring it.
+`templates/review-env-validate.yml` is a workflow that runs it.
+
 review_setup_commands: {python} -m pip install --no-user -r requirements.txt   # this repo's own setting; not a default for copies
 review_setup_files: requirements.txt   # this repo's own setting; not a default for copies
+review_verify_commands: {python} -m pytest --collect-only -q tests, {python} -m ruff --version, {python} -m mypy --version   # this repo's own setting; not a default for copies
 
 ## Scope discipline
 

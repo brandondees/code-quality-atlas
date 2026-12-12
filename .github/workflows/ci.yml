@@ -1079,6 +1079,20 @@ jobs:
         # resolve without any network.
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
         run: python -m pytest atlas_settings/tests -q --cov=atlas_settings
+      - name: review environment validation (REVIEW.md)
+        # This repo's own use of the owner-side validator (D1208): build
+        # the environment REVIEW.md's setup spec declares into a fresh,
+        # empty venv the way a review runner does, then run its
+        # review_verify_commands:. A fresh venv, not this job's
+        # interpreter, so a spec that only works because the step above
+        # already installed everything fails here. --require turns an
+        # undeclared spec into a failure too. REVIEW.md is in the
+        # `python` filter, so a spec-only PR still reaches this step.
+        if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
+        run: |
+          python -m venv "$RUNNER_TEMP/review-env"
+          python -m atlas_reviewer.env_validate --repo-root . \
+            --python "$RUNNER_TEMP/review-env/bin/python" --require
 
   reviewer-tests:
     # The reviewer service's suite gets its own job instead of queueing the
@@ -1252,6 +1266,57 @@ jobs:
           name: reviewer-coverage-${{ matrix.shard }}
           path: coverage-shard-${{ matrix.shard }}.coverage
           if-no-files-found: error
+
+  reviewer-queue-postgres:
+    # The review queue's Postgres backend (D1225): the queue-touching
+    # reviewer tests run again with every `Board(path)` kept in a real
+    # Postgres row (atlas_reviewer/tests/conftest.py's `_queue_backend`
+    # fixture, keyed on ATLAS_TEST_DATABASE_URL), plus the store's own
+    # tests that need a server. The file list is every test module that
+    # opens a Board, found at run time so a new one is covered without an
+    # edit here. Same trigger as `reviewer-tests`; coverage is that job's.
+    needs: changes
+    if: >-
+      needs.changes.outputs.already_passed != 'true' &&
+      (github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.reviewer == 'true' ||
+      needs.changes.outputs.requirements == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        # postgres:16.11-alpine, pinned by digest like the actions.
+        image: postgres@sha256:4327b9fd295502f326f44153a1045a7170ddbfffed1c3829798328556cfd09e2
+        env:
+          POSTGRES_USER: atlas
+          POSTGRES_PASSWORD: atlas
+          POSTGRES_DB: atlas
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U atlas"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+      - run: pip install --require-hashes --ignore-installed -r requirements.txt
+      - name: reviewer queue tests on Postgres
+        env:
+          ATLAS_TEST_DATABASE_URL: postgresql://atlas:atlas@127.0.0.1:5432/atlas
+        run: |
+          mapfile -t files < <(grep -l "Board(" atlas_reviewer/tests/test_*.py)
+          python -m pytest -q -n auto -p no:cacheprovider \
+            atlas_reviewer/tests/test_service_pg.py \
+            atlas_reviewer/tests/test_service_dispatch.py "${files[@]}"
 
   reviewer-coverage:
     # Combines the `reviewer-tests` shards' coverage data files and
@@ -1491,7 +1556,7 @@ jobs:
     # counts as passing -- the skipped-means-passing semantics that
     # preserves #339's per-step gating at job granularity (a docs-only PR
     # skips the Python jobs and the gate still goes green).
-    needs: [changes, lint, tests, reviewer-tests, reviewer-coverage, liveness-shards, liveness, sweep-plan-pins]
+    needs: [changes, lint, tests, reviewer-tests, reviewer-queue-postgres, reviewer-coverage, liveness-shards, liveness, sweep-plan-pins]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1506,12 +1571,13 @@ jobs:
           needs.lint.result == 'failure' || needs.lint.result == 'cancelled' ||
           needs.tests.result == 'failure' || needs.tests.result == 'cancelled' ||
           needs.reviewer-tests.result == 'failure' || needs.reviewer-tests.result == 'cancelled' ||
+          needs.reviewer-queue-postgres.result == 'failure' || needs.reviewer-queue-postgres.result == 'cancelled' ||
           needs.reviewer-coverage.result == 'failure' || needs.reviewer-coverage.result == 'cancelled' ||
           needs.liveness-shards.result != 'success' ||
           needs.liveness.result == 'failure' || needs.liveness.result == 'cancelled' ||
           needs.sweep-plan-pins.result == 'failure' || needs.sweep-plan-pins.result == 'cancelled'
         run: |
-          echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
+          echo "::error::gate failed: changes=${{ needs.changes.result }} lint=${{ needs.lint.result }} tests=${{ needs.tests.result }} reviewer-tests=${{ needs.reviewer-tests.result }} reviewer-queue-postgres=${{ needs.reviewer-queue-postgres.result }} reviewer-coverage=${{ needs.reviewer-coverage.result }} liveness-shards=${{ needs.liveness-shards.result }} liveness=${{ needs.liveness.result }} sweep-plan-pins=${{ needs.sweep-plan-pins.result }}"
           exit 1
       - name: Materialize the pass-marker file
         # The restack-skip marker's write side (the read side is the

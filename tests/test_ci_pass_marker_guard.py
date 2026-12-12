@@ -35,7 +35,14 @@ SKIP_ARM = "needs.changes.outputs.already_passed != 'true'"
 # job from silently opting out of the skip -- or, worse, from inheriting a
 # malformed one.
 SKIP_JOBS = frozenset(
-    {"lint", "tests", "reviewer-tests", "liveness", "sweep-plan-pins"}
+    {
+        "lint",
+        "tests",
+        "reviewer-tests",
+        "reviewer-queue-postgres",
+        "liveness",
+        "sweep-plan-pins",
+    }
 )
 
 

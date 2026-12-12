@@ -1142,6 +1142,201 @@ def test_the_excerpt_is_bounded_and_backs_out_of_a_split_token():
     assert blank.body_excerpt == ""
 
 
+def test_the_scan_is_bounded_before_it_reaches_the_scrubber(monkeypatch):
+    """Issue #1048: `body_excerpt` bounds the work *before* `redact()`
+    ever runs, not just at the final `ERROR_BODY_CHARS` cut -- the
+    scrubber never sees more than `_EXCERPT_SCAN_BYTES` worth of decoded
+    text, however large the transport let the body through (up to the
+    50 MiB default). Spies on `redact` directly (round-1 review of
+    #1191: the prior version of this test passed with the fix reverted,
+    since the final cut alone already bounds the *output*; this pins
+    the *input* to the scrubber instead, which the final cut cannot)."""
+    from atlas_reviewer import ports
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    seen_lengths: list[int] = []
+    real_redact = ports.redact
+
+    def spy(text, *args, **kwargs):
+        seen_lengths.append(len(text))
+        return real_redact(text, *args, **kwargs)
+
+    monkeypatch.setattr(ports, "redact", spy)
+    body = b"g " * (_EXCERPT_SCAN_BYTES * 10)
+    key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert seen_lengths
+    assert all(n <= _EXCERPT_SCAN_BYTES for n in seen_lengths)
+
+
+def test_a_credential_straddling_the_scan_window_still_cannot_leak():
+    """Round-1 review of #1191 (Major, correctness/security): a credential
+    the scrubber knows, positioned to start just before the scan window's
+    own boundary and run past it, used to slip through. The padding is
+    whitespace, not a token character, so it flattens away entirely and
+    the window-cut credential fragment is the whole visible text -- short
+    enough to hit `body_excerpt`'s early `len(text) <= ERROR_BODY_CHARS`
+    return, which sits *before* the final cut's own backout and so never
+    exercised it. The window-boundary backout added in this round covers
+    exactly this path: the fragment is dropped before `redact()` ever
+    sees it, the same no-fragment-survives guarantee
+    `test_the_cut_backs_out_of_a_credential_the_scrubber_knows` pins for
+    the final 200-character cut."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - 14)
+    body = padding + b"sk-or-v1-" + b"a" * 2000
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert "sk-or-v1" not in error.body_excerpt
+    assert "aaaa" not in error.body_excerpt
+
+
+def test_a_window_ending_on_a_clean_boundary_keeps_its_final_word():
+    """Round-2 review nit on #1191: the window-boundary backout used to
+    fire whenever the body was longer than the window, even when the
+    window's own last byte already ended a complete word (a space, not a
+    token character) -- dropping a final word that was never actually
+    cut. The window's last kept byte is a space right after `TAIL`, so
+    nothing straddles the boundary, mirroring the final cut's own 'ends
+    on a boundary' case below."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - 5)
+    body = padding + b"TAIL" + b" " + b"garbage " * 1000
+    assert len(padding + b"TAIL" + b" ") == _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert error.body_excerpt == "TAIL"
+
+
+def test_a_run_ending_exactly_at_the_window_also_keeps_its_final_word():
+    """Round-1 review nit on #1193: the sibling of the case above, with
+    the two checked bytes swapped -- the window's own last kept byte
+    ends a complete word on its own (non-space, `TAIL`'s `L`), and the
+    first byte the window *drops* is the one that's whitespace. Pins
+    that the guard needs both edges to be non-space, not either one:
+    an `or` in place of the `and` passes the sibling test above but
+    fails this one -- checked directly against the live code before
+    settling on `and`, not just asserted in prose."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - 4)
+    body = padding + b"TAIL" + b" " + b"garbage " * 1000
+    assert len(padding + b"TAIL") == _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert error.body_excerpt == "TAIL"
+
+
+def test_an_assignment_value_straddling_the_window_still_cannot_leak():
+    """CodeRabbit finding on #1193 (Major, security): `_TOKEN_TAIL`'s
+    charset doesn't cover every character an assignment-shaped value
+    allows (`redact._ASSIGNMENT`/`_LOOSE_VALUE` permit `!` and other
+    punctuation `_TOKEN_TAIL` excludes). The window cut used to land on
+    `password=abc!defgh` right after the `c`, see a non-`_TOKEN_TAIL`
+    `!` as the first dropped byte, wrongly call that a clean boundary,
+    and ship `password=abc` -- too short for `_ASSIGNMENT`'s own
+    8-character minimum to catch, and raw. The fix drops the whole
+    straddling non-whitespace run, not just a `_TOKEN_TAIL`-shaped one."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES
+
+    padding = b" " * (_EXCERPT_SCAN_BYTES - len(b"password=abc"))
+    body = padding + b"password=abc!defgh"
+    assert len(padding + b"password=abc") == _EXCERPT_SCAN_BYTES
+    error = key_refusal_or_boundary(500, "OpenRouter HTTP 500 for https://x", body=body)
+    assert "password=abc" not in error.body_excerpt
+    assert "abc" not in error.body_excerpt
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'password="correct horse battery staple xyzzy"',
+        "secret: 'correct horse battery staple xyzzy'",
+        '{"api_key": "correct horse battery staple xyzzy"}',
+    ],
+)
+def test_a_quoted_multi_word_value_split_by_the_scan_window_cannot_leak(value):
+    """Issue #1048, quoted-secret follow-up: the scan window can end
+    inside a quoted value with spaces. The scrubber redacts the whole
+    `password="correct horse ..."` but has no shape for its cut-off
+    prefix, and backing out only the last word left `password="correct`
+    in the excerpt. A leading run of whitespace (flattened away) puts the
+    value inside the first 200 characters, and the window is slid across
+    every offset of the value. Kills the mutant that drops the
+    open-quoted-value backout (only `_NON_SPACE_TAIL` runs)."""
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES, body_excerpt
+
+    for offset in range(len(value) + 1):
+        body = (
+            (" " * (_EXCERPT_SCAN_BYTES - offset)).encode() + value.encode() + b" tail"
+        )
+        excerpt = body_excerpt(body)
+        for word in ("correct", "horse", "battery", "staple", "xyzzy"):
+            assert word not in excerpt, (offset, excerpt)
+
+
+def test_the_open_value_backout_drops_a_quoted_key_and_stays_linear():
+    """Round-1 review of #1197: the key before an open value goes with
+    it, quotes included (`{"api_key": "correct horse` leaves `{`), and the
+    key search is bounded so a hostile long word-class run before an
+    opener cannot make it quadratic (`'a' * 8000 + '!="correct'` takes
+    ~0.6 s unbounded). Kills the mutants that leave the key's quotes
+    behind and that search the whole text."""
+    import time
+
+    from atlas_reviewer.ports import _drop_open_quoted_value
+
+    assert _drop_open_quoted_value('x {"api_key": "correct horse') == "x {"
+    assert _drop_open_quoted_value("secret: 'correct horse") == ""
+    assert _drop_open_quoted_value('password="correct horse') == ""
+    hostile = "a" * 8000 + '!="correct horse'
+    started = time.perf_counter()
+    _drop_open_quoted_value(hostile)
+    assert time.perf_counter() - started < 0.1
+
+
+def test_the_key_recovery_never_reuses_a_closing_quote_or_cuts_a_credential():
+    """Round-2 review of #1197. (1) The closing quote of a previous value
+    (`token="abc"password="open`) is not a key quote: the earlier value
+    keeps its closing quote. (2) A run longer than the key window before
+    an opener may be a credential, not a key: `Bearer` plus 140 token
+    characters before `: "open value` was cut to its last 128 characters,
+    leaving a prefix shorter than the scrubber's minimum, so the run stays
+    whole for the scrubber and only the opener and value go. Kills the
+    mutants that let a key quote follow a word character and that drop the
+    window-edge match."""
+    from atlas_reviewer.ports import (
+        _EXCERPT_SCAN_BYTES,
+        _drop_open_quoted_value,
+        body_excerpt,
+    )
+
+    assert (
+        _drop_open_quoted_value('token="abcdefghijklmnop"password="cont')
+        == 'token="abcdefghijklmnop"'
+    )
+    prefix = b"Bearer " + b"a" * 140 + b': "open value '
+    body = b" " * (_EXCERPT_SCAN_BYTES - len(prefix)) + prefix + b'continued"'
+    excerpt = body_excerpt(body)
+    assert "aaaa" not in excerpt
+
+
+def test_a_closed_quoted_value_and_prose_apostrophes_survive_the_window_cut():
+    """The open-quote backout drops only a value still open at the
+    window's end: a closed value stays (redacted by the scrubber as
+    usual) and a prose apostrophe never opens one, so ordinary text
+    before the window edge is kept. Kills a mutant that drops everything
+    from the first quote of any kind."""
+    from atlas_reviewer.ports import _EXCERPT_SCAN_BYTES, body_excerpt
+
+    head = b'it\'s fine, status="ok" '
+    body = head + b" " * (_EXCERPT_SCAN_BYTES - len(head) - 5) + b"tail1 tail2"
+    assert body_excerpt(body).startswith('it\'s fine, status="ok"')
+
+
 def test_a_retryable_status_keeps_the_excerpt_through_its_reraise():
     """Fix round 1 on #1044: a retryable status (408, 429, the 5xx) used
     to discard the body outright -- `_attempts` re-raises the last error
@@ -2510,8 +2705,9 @@ def test_a_null_max_prompt_tokens_is_no_ceiling_on_either_path():
     # rates are the max price (#695).
     assert sent["provider"]["max_price"] == {"prompt": 2.0, "completion": 10.0}
     call = resolve_per_call(AgenticLimits().resolve(), terms)
-    assert call.max_output_tokens == 128_000
-    assert call.max_input_tokens == 1_000_000 - 128_000
+    # The 128_000 completion limit is held to the 16_000 default ceiling.
+    assert call.max_output_tokens == 16_000
+    assert call.max_input_tokens == 1_000_000 - 16_000
     lens = OpenRouterLensModel(adapter)
     lens.per_call = AgenticLimits().resolve()
     lens.turn(request())
@@ -2817,3 +3013,107 @@ def test_install_limits_refuses_to_recap_a_budget_that_already_ran():
     assert refused.budget.refusals
     with pytest.raises(BoundaryError, match="it is not replaced"):
         refused.install_limits(step)
+
+
+def test_pinned_sampling_reaches_the_request_body():
+    """A completion called with `sampling` carries each named parameter
+    on the chat request. A mutant that drops `payload.update(sampling)`
+    sends neither."""
+    params = zdr_payload(parameters=["reasoning", "max_tokens", "temperature", "top_p"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    provider(fake).complete(SMALL, sampling={"temperature": 0, "top_p": 0.95})
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert sent["temperature"] == 0
+    assert sent["top_p"] == 0.95
+
+
+def test_a_completion_without_sampling_sends_no_sampling_parameters():
+    fake = OpenRouterFake(reply(completion()))
+    provider(fake).complete(SMALL)
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert "temperature" not in sent and "top_p" not in sent
+
+
+def test_pinned_sampling_the_route_cannot_take_refuses_before_any_request():
+    """An endpoint that does not list `top_p` refuses the call, records
+    the refusal and sends no chat request. A mutant that drops the
+    supported check sends the request without the parameter or lets the
+    router decide."""
+    params = zdr_payload(parameters=["reasoning", "max_tokens", "temperature"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    adapter = provider(fake)
+    with pytest.raises(BoundaryError, match="top_p"):
+        adapter.complete(SMALL, sampling={"temperature": 0, "top_p": 0.95})
+    assert fake.chat_requests() == []
+    assert any("top_p" in refusal for refusal in adapter.budget.refusals)
+
+
+def test_a_per_call_output_cap_is_the_max_tokens_sent_and_the_reservation_priced():
+    """`max_output_tokens` replaces the budget's cap for that call: the
+    request carries it as `max_tokens`, the reasoning hint stays below it,
+    and the reservation is the default call's reservation less the
+    output-rate difference. A mutant that sends the cap but prices the
+    budget's own fails the reservation assertion; one that drops the
+    override leaves `max_tokens` at 24,000."""
+    default_fake = OpenRouterFake(reply(completion()))
+    default = provider(default_fake)
+    default.complete(SMALL)
+    capped_fake = OpenRouterFake(reply(completion()))
+    capped = provider(capped_fake)
+    capped.complete(SMALL, max_output_tokens=3000)
+    sent = json.loads(capped_fake.chat_requests()[0][3])
+    assert sent["max_tokens"] == 3000
+    assert sent["reasoning"]["max_tokens"] < 3000
+    terms, _ = capped.load_terms()
+    rate = max(terms.completion_rate, terms.reasoning_rate)
+    assert (
+        default.budget.calls[0].reserved_usd - capped.budget.calls[0].reserved_usd
+        == (24_000 - 3000) * rate
+    )
+    assert capped.budget.limits.max_output_tokens == 24_000
+
+
+def test_a_per_call_output_cap_above_the_route_limit_refuses_before_any_request():
+    """A cap over the route's completion limit refuses and records the
+    refusal without a chat request. A mutant that checks the budget's own
+    cap instead of the call's sends it."""
+    fake = OpenRouterFake(
+        reply(completion()), zdr=reply(zdr_payload(max_completion_tokens=8_192))
+    )
+    adapter = provider(fake, max_output_tokens=6_000, reasoning_max_tokens=3_000)
+    with pytest.raises(BudgetRefusedError, match="completion limit"):
+        adapter.complete(SMALL, max_output_tokens=9_000)
+    assert fake.chat_requests() == []
+    assert adapter.budget.refusals
+
+
+def test_reasoning_off_sends_reasoning_disabled_in_place_of_the_hint():
+    """`reasoning_off` puts `reasoning: {"enabled": false}` on the request
+    and no token hint or `exclude`. A mutant that ignores the flag sends
+    the usual hint object."""
+    fake = OpenRouterFake(reply(completion()))
+    provider(fake).complete(SMALL, reasoning_off=True)
+    sent = json.loads(fake.chat_requests()[0][3])
+    assert sent["reasoning"] == {"enabled": False}
+
+
+def test_reasoning_off_on_a_route_that_does_not_list_reasoning_refuses():
+    """A route whose rows omit `reasoning` cannot be told to stop thinking,
+    so the call refuses before any request and records it. A mutant that
+    skips the check sends a request with no reasoning control at all."""
+    params = zdr_payload(parameters=["max_tokens"])
+    fake = OpenRouterFake(reply(completion()), zdr=reply(params))
+    adapter = provider(fake)
+    with pytest.raises(BoundaryError, match="thinking cannot be turned off"):
+        adapter.complete(SMALL, reasoning_off=True)
+    assert fake.chat_requests() == []
+    assert any("reasoning" in refusal for refusal in adapter.budget.refusals)
+
+
+def test_a_per_call_output_cap_below_two_refuses():
+    """The reasoning hint needs room under the cap, so a cap under 2
+    refuses rather than building invalid limits."""
+    fake = OpenRouterFake(reply(completion()))
+    with pytest.raises(BudgetRefusedError, match="below 2"):
+        provider(fake).complete(SMALL, max_output_tokens=1)
+    assert fake.chat_requests() == []

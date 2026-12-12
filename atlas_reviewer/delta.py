@@ -218,10 +218,11 @@ def parse_prior_line(line: str) -> tuple[str, Finding] | None:
     token cannot be a location is refused rather than guessed, so a
     garbled line is named and carried as raw text, never mis-parsed.
     A carried finding is reconstructed defect-introduced (it set the
-    earlier review's verdict once), with no fix or evidence text,
-    because the record stores neither. None when the line is not that
-    shape; the caller carries it as raw text and names it, never drops
-    it."""
+    earlier review's verdict once), with no fix, evidence or confidence,
+    because the record stores none of the three (issue #907: this
+    compact line was never widened to carry it). None when the line is
+    not that shape; the caller carries it as raw text and names it,
+    never drops it."""
     parts = line.split(" ", 2)
     if len(parts) != 3:
         return None

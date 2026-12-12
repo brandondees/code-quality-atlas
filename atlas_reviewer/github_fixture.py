@@ -6,7 +6,10 @@ Layout: `pull.json`, `pull.diff`, `pull-commits.json`,
 as GitHub serves them), `check-runs.json` (the runs at every commit;
 `list_check_runs` serves those at one SHA), `workflow-runs.json` (every run
 listed under the head branch's name; `list_workflow_runs_at` serves those at one SHA),
-`jobs-<run_id>.json`, `job-log-<job_id>.txt`, `artifacts-<run_id>.json`,
+`jobs-<run_id>.json`, `job-log-<job_id>.txt` (a log GitHub has expired
+and cannot restore is named in `known-absent-logs.json`, an array of job
+ids: its absence then raises `KnownAbsentError`, an accepted gap; an
+absent log not named there is still a 404), `artifacts-<run_id>.json`,
 `artifact-<id>/` (a directory zipped on read, as GitHub serves artifacts),
 `issue-<n>.json`, `compare.json`, `repository.json` (the repository object;
 its `default_branch` is what the default-branch reads resolve), any
@@ -38,6 +41,7 @@ from pathlib import Path
 from atlas_reviewer.ports import (
     BoundaryError,
     Json,
+    KnownAbsentError,
     Listing,
     NotFoundError,
     ResponseTooLargeError,
@@ -147,8 +151,32 @@ class FixtureGitHub:
 
     def get_job_logs(self, repo: str, job_id: int, max_bytes: int) -> bytes:
         self.calls.append(("get_job_logs", repo, str(job_id)))
-        data = self._file(f"job-log-{job_id}.txt").read_bytes()
+        name = f"job-log-{job_id}.txt"
+        if not (self._root / name).is_file() and job_id in self._known_absent_logs():
+            raise KnownAbsentError(f"fixture {name} is a known-expired log")
+        data = self._file(name).read_bytes()
         return self._capped(data, max_bytes, f"job log {job_id}")
+
+    def _known_absent_logs(self) -> frozenset[int]:
+        """The job ids `known-absent-logs.json` names; none when the
+        fixture ships no such file. A file that is not an array of
+        integers is a `BoundaryError`, so a malformed manifest hides no
+        gap."""
+        path = self._root / "known-absent-logs.json"
+        if not path.is_file():
+            return frozenset()
+        try:
+            ids = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise BoundaryError("fixture known-absent-logs.json is not JSON") from exc
+        if not isinstance(ids, list) or not all(
+            type(i) is int
+            for i in ids  # bool is an int subclass
+        ):
+            raise BoundaryError(
+                "fixture known-absent-logs.json is not an array of job ids"
+            )
+        return frozenset(ids)
 
     def download_artifact(self, repo: str, artifact_id: int, max_bytes: int) -> bytes:
         self.calls.append(("download_artifact", repo, str(artifact_id)))

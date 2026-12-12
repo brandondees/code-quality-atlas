@@ -202,7 +202,7 @@ def test_a_lens_key_names_one_body_on_one_head(fields):
 # ------------------------------------------------------------- ledger
 
 
-def finding(evidence="return sum(xs)"):
+def finding(evidence="return sum(xs)", confidence=None):
     return Finding(
         LineRange("calc.py", 2, 2),
         Severity.MAJOR,
@@ -212,6 +212,7 @@ def finding(evidence="return sum(xs)"):
         "sums without rounding",
         "round",
         evidence,
+        confidence=confidence,
     )
 
 
@@ -269,6 +270,74 @@ def test_a_timed_out_commands_names_ride_the_ledger_both_ways(tmp_path):
     (attempt,) = ledger(tmp_path).attempts(KEY)
     assert attempt == Attempt(1, timed)
     assert attempt.outcome.timed_out_tools == ("run_tests",)
+
+
+def test_a_findings_confidence_rides_the_ledger_both_ways(tmp_path):
+    """issue #907: a finding's `confidence` is written and read back
+    through the ledger exactly as attested, the same shape the
+    #940 timeout-tools round trip (above) proved for that field."""
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    confident = outcome(
+        findings=(CheckedFinding(finding(confidence=0.75), QuoteSource.HEAD),)
+    )
+    book.finish(KEY, 1, confident, scrub=str)
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert attempt == Attempt(1, confident)
+    (checked,) = attempt.outcome.findings
+    assert checked.finding.confidence == 0.75
+
+
+def test_a_findings_unknown_confidence_round_trips_as_none(tmp_path):
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    unknown = outcome(
+        findings=(CheckedFinding(finding(confidence=None), QuoteSource.HEAD),)
+    )
+    book.finish(KEY, 1, unknown, scrub=str)
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    (checked,) = attempt.outcome.findings
+    assert checked.finding.confidence is None
+
+
+def test_a_ledger_line_from_before_confidence_existed_has_none(tmp_path):
+    """A record a pre-#907 controller wrote has no `confidence` key on
+    its finding at all -- not even a null -- and still reads back as
+    unknown, the same convention `timed_out_tools` and `unread` use
+    above for their own pre-existing fields."""
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(KEY, 1, outcome(), scrub=str)
+    lines = book.path.read_text().splitlines()
+    finished = json.loads(lines[-1])
+    for item in finished["outcome"]["findings"]:
+        del item["confidence"]
+    lines[-1] = json.dumps(finished)
+    book.path.write_text("\n".join(lines) + "\n")
+    (attempt,) = ledger(tmp_path).attempts(KEY)
+    assert all(c.finding.confidence is None for c in attempt.outcome.findings)
+
+
+def test_a_ledger_line_with_an_out_of_range_confidence_is_unknown_not_abandoned(
+    tmp_path,
+):
+    """A damaged or hand-edited ledger value outside `[0, 1]` degrades to
+    unknown, like the lens contract's own parser -- it is not treated as
+    a torn record, unlike a bad `unread` list above, because confidence
+    never gates correctness."""
+    book = ledger(tmp_path)
+    book.start(KEY, 1)
+    book.finish(KEY, 1, outcome(), scrub=str)
+    lines = book.path.read_text().splitlines()
+    finished = json.loads(lines[-1])
+    finished["outcome"]["findings"][0]["confidence"] = 7
+    lines[-1] = json.dumps(finished)
+    book.path.write_text("\n".join(lines) + "\n")
+    again = ledger(tmp_path)
+    (attempt,) = again.attempts(KEY)
+    assert attempt.outcome is not ABANDONED
+    assert attempt.outcome.findings[0].finding.confidence is None
+    assert again.damaged == 0
 
 
 def test_a_ledger_line_from_before_the_timeout_field_has_no_timed_out_tools(tmp_path):

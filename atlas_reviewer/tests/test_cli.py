@@ -1191,6 +1191,36 @@ def test_probe_runner_fails_when_one_runner_among_several_is_unusable(
     assert api.live_names() == ()
 
 
+def test_probe_runner_names_every_failed_sibling_on_stderr(tmp_path):
+    """Issue #928: a concurrent probe where creates are refused raises one
+    runner's error with a note naming the siblings. The CLI writes
+    `str(exc)`, which leaves notes out, so a handler that dropped the
+    notes would print only the one refusal and fail the count lines here."""
+    lock = threading.Lock()
+    created = []
+
+    class OnlyFirstCreateLands(FakeSprites):
+        def create(self, name):
+            with lock:
+                created.append(name)
+                landed = len(created) == 1
+            if not landed:
+                raise RefusedError("Sprites HTTP 409: refused")
+            super().create(name)
+
+    api = OnlyFirstCreateLands()
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(
+        ["--state-dir", str(tmp_path), "probe-runner", "--concurrency", "3"],
+        env={}, out=out, err=err, sprites_factory=lambda env: api,
+    )  # fmt: skip
+    assert code != cli.EXIT_OK
+    text = err.getvalue()
+    assert "2 of 3 concurrent probe runners failed" in text
+    assert "1 passed" in text
+    assert api.live_names() == ()
+
+
 def test_probe_runner_exits_nonzero_when_the_upload_round_trip_fails(
     tmp_path, monkeypatch
 ):
@@ -5111,6 +5141,51 @@ def test_the_run_files_clean_count_is_per_lens_not_per_entry():
     assert payload["lenses_clean"] == 2
 
 
+def test_the_run_files_findings_carry_the_lens_confidence():
+    """issue #907: the benchmark export (`eval-run`'s run file) carries
+    each verified finding's own confidence, known or unknown, so #886
+    can score precision/recall by threshold."""
+    from atlas_reviewer.coordinator import AgenticReview, Verdict
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+
+    def minted(finding_id: str, confidence: float | None) -> MintedFinding:
+        return MintedFinding(
+            id=finding_id,
+            lens="reviewing-test-quality",
+            finding=Finding(
+                LineRange("a.py", 3, 3),
+                Severity.MINOR,
+                Valence.DEFECT,
+                Route.ENG,
+                Attribution.INTRODUCED,
+                "off by one",
+                "fix it",
+                evidence="the line",
+                confidence=confidence,
+            ),
+            verified=True,
+            source="head",
+        )
+
+    review = AgenticReview(
+        (),
+        (minted("L1-F1", 0.8), minted("L1-F2", None)),
+        Verdict.APPROVE,
+    )
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    confidences = [f["confidence"] for f in payload["findings"]]
+    assert confidences == [0.8, None]
+
+
 def test_eval_run_usage_log_writes_one_line_per_model_call(tmp_path, monkeypatch):
     """`eval-run --usage-log` records each settled lens model call: one
     JSON line per call naming the lens that made it, and the lens's
@@ -6085,6 +6160,59 @@ def test_the_fleet_shares_the_runners_ledger_instance():
     assert fleet.ledger is ledger
 
 
+def test_the_reviews_own_call_hands_the_fleet_the_runners_ledger(tmp_path, monkeypatch):
+    """Through the review command's own call into `review_lenses`, the
+    fleet it is handed holds the very ledger object passed as its
+    `runner_ledger`. A mutant that builds the fleet from a second
+    `_runner_ledger(...)` call (or passes it no ledger) leaves two
+    instances on one runners.ledger file, each with its own lock."""
+    from atlas_reviewer.openrouter import OpenRouterProvider
+
+    class Live(OpenRouterProvider):
+        def preflight(self):
+            return None
+
+        def complete(self, prompt):
+            return '{"lenses": ["reviewing-test-quality"]}'
+
+    class Reached(Exception):
+        pass
+
+    captured = {}
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        raise Reached
+
+    monkeypatch.setattr(cli, "review_lenses", spy)
+    monkeypatch.setattr(
+        cli, "AppInstallationTokens",
+        lambda transport, clock, **kw: type("T", (), {"secrets": lambda self: ()})(),
+    )  # fmt: skip
+    monkeypatch.setattr(
+        cli, "GitHubClient", lambda transport, t: FixtureGitHub(FIXTURE)
+    )
+    out, err = io.StringIO(), io.StringIO()
+    with pytest.raises(Reached):
+        cli.main(
+            ["--state-dir", str(tmp_path), "agentic-review", "--event", EVENT,
+             "--provider", "openrouter", "--allow-live-inference",
+             "--depth", "review", "--pool-size", "1", "--max-calls", "2",
+             "--max-turns", "2", "--reservation-usd", "0.50"],
+            env={
+                **APP_ENV,
+                cli.ENV_OPENROUTER_KEY: "sk-or-v1-x",
+                "ATLAS_SPRITES_BACKEND": "sprites2",
+                "ATLAS_SPRITES2_TOKEN": "t2",
+            },
+            out=out, err=err,
+            sprites_factory=scripted_sprites,
+            openrouter_factory=lambda key, limits: Live(object(), key, limits=limits),
+        )  # fmt: skip
+    assert captured["fleet"] is not None, err.getvalue()
+    assert captured["fleet"].ledger is captured["runner_ledger"]
+
+
 def test_the_fleet_is_built_only_for_the_backend_that_forks():
     """The fork-based review runs on the backend that has the operation:
     a `sprites2` selection builds the fleet over that adapter, and any
@@ -6167,3 +6295,52 @@ def test_a_price_ratio_too_large_to_round_leaves_the_dollars_unscaled():
     )
     assert factor == Decimal(1)
     assert "could not be compared" in note
+
+
+_COLLECTOR_HEADER = "Bearer collector-token-0123456789"
+
+
+def test_dry_run_wiring_scrubs_the_collector_header_value():
+    """`_dry_run_wiring` hands the invocation's credentials redactor to the
+    deps, so a collector header value reaches no draft or lens text. A
+    mutant that builds a bare `Redactor()` there leaves the value in."""
+    env = {"ATLAS_OTEL_HEADERS": f"authorization={_COLLECTOR_HEADER}"}
+    wiring = cli._dry_run_wiring(
+        SimpleNamespace(fixtures=str(FIXTURE)),
+        Path(EVENT),
+        cli.OfflineProvider(),
+        cli.Telemetry(FakeClock()),
+        cli._Credentials(env),
+    )
+    text = f"sent {_COLLECTOR_HEADER} and collector-token-0123456789"
+    assert "collector-token-0123456789" not in wiring.deps.redactor(text).text
+
+
+def test_agentic_dry_run_redactor_carries_the_collector_header_value(
+    tmp_path, monkeypatch
+):
+    """The agentic dry run builds the redactor its per-lens scrubbers
+    inherit from the invocation's credentials, so the header value is a
+    known secret there. A mutant restoring `Redactor()` on that branch
+    fails this."""
+    seen = []
+    real = cli.SkillBundleHarness
+
+    def spy(provider, bundle, redactor):
+        seen.append(redactor)
+        return real(provider, bundle, redactor)
+
+    monkeypatch.setattr(cli, "SkillBundleHarness", spy)
+    cli.main(
+        [
+            "--state-dir", str(tmp_path), "agentic-review", "--dry-run",
+            "--event", EVENT, "--depth", "triage", "--pool-size", "1",
+            "--out", str(tmp_path / "draft.md"),
+        ],
+        env={"ATLAS_OTEL_HEADERS": f"authorization={_COLLECTOR_HEADER}"},
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )  # fmt: skip
+    assert seen
+    scrubbed = seen[0]("x collector-token-0123456789").text
+    assert "collector-token-0123456789" not in scrubbed

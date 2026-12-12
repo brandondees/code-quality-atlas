@@ -127,6 +127,11 @@ class Sprites2Client(SpritesClient):
     # wakefulness mechanism.
     wakefulness = WAKEFULNESS_LEASE
     delete_settle_rechecks = DELETE_SETTLE_RECHECKS
+    # The beta's network policy filters names, not addresses: a raw IP
+    # connects under deny-all (the 2026-12-10 probes, D1217). So every
+    # runner on this backend also takes the in-guest lockdown, which
+    # removes the guest's routes out and its user's sudo.
+    guest_lockdown = True
 
     def __init__(
         self,

@@ -14,7 +14,7 @@ trusted machine, with a token scoped to the Fly org `personal`.
 
 | File | Role |
 | --- | --- |
-| [`fly.service.toml`](../fly.service.toml) | App `atlas-reviewer-service`, HTTP on 8080, `auto_stop_machines = "off"`, `auto_start_machines = false`, one `shared-cpu-1x` Machine with 1024 MB, and a 1 GB volume at `/data` for the queue and the post ledger |
+| [`fly.service.toml`](../fly.service.toml) | App `atlas-reviewer-service`, HTTP on 8080, `auto_stop_machines = "off"`, `auto_start_machines = false`, one `shared-cpu-1x` Machine with 2048 MB (since 2026-12-11, D1220), and a 1 GB volume at `/data` for the queue and the post ledger |
 | [`docker-entrypoint.sh`](docker-entrypoint.sh) | `serve` runs `python -m atlas_reviewer.service`. Any other argument stays the one-off CLI |
 | [`Dockerfile`](../Dockerfile) | The same image as the one-off controller. It does not publish a port by itself |
 
@@ -27,8 +27,15 @@ one-off app.
 Fly's pricing page (https://fly.io/docs/about/pricing, read 2026-11-12)
 prices Machines in `iad` and `ewr` as its lowest regions, for 30 days of
 continuous runtime. `shared-cpu-1x` with 1 GB of RAM is $6.70 per 30 days.
-This Machine is `shared-cpu-1x` with 1024 MB, the same memory as the
-one-off review Machine, so that row is the compute cost while it stays up.
+When this was written the Machine was `shared-cpu-1x` with 1024 MB, the
+same memory as the one-off review Machine, so that row was the compute
+cost while it stayed up.
+**Update (2026-12-11):** the Machine runs with 2048 MB since a review
+child was OOM-killed at 830 MB (D1220). Fly's pricing page
+(https://fly.io/pricing.md, read 2026-12-11) lists `shared-cpu-1x` with
+256 MB at $2.19 per month and extra RAM at $6.00 per GB per month, so
+2048 MB is about $12.69 per month of compute. `fly.service.toml`'s `[[vm]]`
+says 2048 MB so a deploy keeps that size rather than reverting it.
 A stopped Machine is billed $0.15 per GB of its root filesystem per month.
 This image's root filesystem size is not measured here. The queue volume
 is 1 GB, which that page prices at $0.15 per GB per month, so $0.15 per
@@ -74,6 +81,10 @@ ATLAS_REVIEW_REQUEST_LOGINS=
 ATLAS_OTEL_ENDPOINT=
 ATLAS_OTEL_HEADERS=
 ATLAS_OTEL_EXPORT_BODIES=
+# The periodic self-test (default every 21600 s, first run 120 s after
+# boot; 0 turns it off). See "The periodic self-test" below.
+ATLAS_SELF_TEST_INTERVAL_S=
+ATLAS_SELF_TEST_FIRST_DELAY_S=
 ```
 
 `ATLAS_GITHUB_WEBHOOK_SECRET` is new. It is the App webhook secret, at
@@ -270,11 +281,72 @@ in `iad` when one does not exist yet (Fly's configuration reference,
 is `ATLAS_REVIEWER_STATE_DIR`. The image starts as root. The entrypoint
 chowns that directory to uid 10001 and continues as that user, so a fresh
 root-owned volume does not need a manual chown. `kill_signal` is `SIGINT`
-and `kill_timeout` is `120s`. A review child is signalled SIGTERM and the
-parent waits 90 seconds, the 60 second Sprite cleanup budget plus one 30
-second Sprites call, before SIGKILL. The extra 30 seconds is the parent
-exiting after that wait. A shorter `kill_timeout` kills the process while
-the Sprite is still being destroyed.
+and `kill_timeout` is `300s`, Fly's maximum (Fly's configuration
+reference, `kill_timeout`, read 2026-12-10). The stop first drains
+(#1142): no new review or post is claimed, deliveries are still queued on
+the volume, and the review in flight gets up to 180 seconds to finish.
+A review still running after that is cancelled: its child is signalled
+SIGTERM and the parent waits 90 seconds, the 60 second Sprite cleanup
+budget plus one 30 second Sprites call, before SIGKILL. The last 30
+seconds is the parent exiting after that wait. A shorter `kill_timeout`
+kills the process while the Sprite is still being destroyed.
+
+### Deploying while a review runs (#1142)
+
+A review takes longer than any stop can wait, so the deploy itself waits
+first. `fly.service.toml`'s `release_command` runs `wait-idle` on a
+temporary Machine with the new image, before the running Machine is
+replaced. It polls `https://atlas-reviewer-service.fly.dev/status` every
+15 seconds until nothing is running or posting, then lets the release go
+on. `flyp deploy` therefore can sit for up to 30 minutes on a busy
+service; its output shows `wait-idle: busy (...)` while it waits.
+
+`wait-idle` never fails a deploy. After 30 minutes of back-to-back
+reviews, or when `/status` cannot be read (a release from before #1142
+has none and answers 404), it lets the release go on, and the stop drain
+above is the fallback. A queued review is not "busy": it is on the
+volume and runs after the restart.
+
+`/status` is unauthenticated and carries counts and the self-test's fixed
+labels only:
+
+```text
+{"draining": false, "idle": true, "post_pending": 0, "posting": 0, "queued": 0, "running": 0,
+ "self_test": {"at": "2026-12-10T20:00:00Z", "egress": "held", "model": "ok", "ok": true, "runner": "completed", "state": "ok"}}
+```
+
+Read it by hand before a deploy that must not wait, or that should not
+start until a review is done:
+`curl -s https://atlas-reviewer-service.fly.dev/status`.
+
+### The periodic self-test
+
+`/health` says the process is up; it does not say a review could run. The
+service therefore runs `probe-runner --sequence self-test` as a child,
+120 seconds after boot and then every 6 hours. It does not start while a
+review is running or posting, and retries 5 minutes later; a review that
+arrives while a self-test runs still proceeds. The child creates
+one disposable Sprite through the review's own provisioning, flips it to
+deny-all, reads the policy back, runs the behavioral egress check on it,
+destroys it, and then reads the model key's status and the route's
+endpoint list, which bills nothing.
+
+`/status`'s `self_test` shows the last result: `state` is `never-run`,
+`ok`, `failed` or `off`; a failure carries its `failure` label (the same
+vocabulary as a lens that did not run, D1213, plus `timeout`,
+`no-result`, `exit-code` and `launch-failed`) and the failing `step`.
+`egress` is `held`, `unverified` or `not run`; `model` is `ok`,
+`skipped` (no `ATLAS_OPENROUTER_API_KEY`), `refused` or `unreachable`.
+An `ok` with `model: skipped` checked the Sprite and the lockdown only,
+not the model route. A service stop terminates a self-test in flight, and
+the child destroys its Sprite as a review child does.
+Each run is also one `self-test result` line in the service log, an
+error line when it failed. While a self-test runs, `idle` is false, so a
+deploy waits for its Sprite to be destroyed. Its runner ledger is
+`/data/self-test/runners.ledger`.
+
+Run the same check by hand from a trusted machine with
+`python -m atlas_reviewer --state-dir /tmp/selftest probe-runner --sequence self-test`.
 
 After that, restarts keep the queue and the post
 ledger. The queue refuses a new job when 2,000 active jobs (`queued`, `running`, `post_pending`, `posting`) belong to other pull requests. A newer head of a pull request that already has an active job takes that slot. Replacing a job that is still `running` or `posting` can leave the count at 2,000 plus those superseded jobs, and that extra is at most the worker concurrency. The dedupe list keeps every pull request's current head, so it
@@ -357,9 +429,15 @@ read-token mint requests all five, so an installation whose App is
 missing any of them fails every mint at review start and no review
 posts.
 
-`ATLAS_REVIEW_REPOS` defaults to that repository. Leave it unset until a
-second repository is an explicit decision. One installation id cannot
-cover a repository on another account.
+`ATLAS_REVIEW_REPOS` defaults to that repository, and `fly.service.toml`
+now sets it to `brandondees/code-quality-atlas` and
+`brandondees/gentle-ember`. One installation id cannot cover a repository
+on another account. The installation must cover **every** repository on
+the allowlist **before** the value is deployed: the read and posting
+token mints each name the whole allowlist, so GitHub can refuse the
+request for all of them when one is not covered, and every review fails
+until the installation or the allowlist is corrected. Add a repository to
+the installation first, then to `ATLAS_REVIEW_REPOS`, then deploy.
 
 ## What a delivery does
 
@@ -547,12 +625,12 @@ create a Sprite the sweep already missed. In the App's webhook settings,
 turn the webhook off, or unsubscribe **Pull requests**.
 
 Stop the Machine only after that, and let it drain. The stop below sends
-SIGINT. `--timeout 120` is the number of seconds Fly waits before
+SIGINT. `--timeout 300` is the number of seconds Fly waits before
 SIGKILL, the same number as `kill_timeout`. It does not make flyctl
 wait. Without `--wait-timeout`, flyctl returns when the stop API
 accepts the request, and the Machine can still be running. A sweep
 then can meet a review that is still creating a Sprite.
-`--wait-timeout 120s` is what blocks until the Machine's state is
+`--wait-timeout 330s` is what blocks until the Machine's state is
 `stopped`. If that wait expires, flyctl exits with an error that the
 machine did not stop within the wait timeout, and the script below
 does not sweep. Check `flyp machine status <id> --app "$APP"` and run
@@ -560,10 +638,21 @@ the same stop again. Sweep only after a stop that includes
 `--wait-timeout` exits 0.
 
 A plain `python -m atlas_reviewer sweep` reads `runners.ledger` in its
-state directory. The service does not write `/data/runners.ledger`. Each
-review writes its ledger under `/data/runs/<repo>-<pr>-<sha>/state/`, and
-that directory is removed when the job ends, so the plain sweep finds
-nothing. The per-PR round log (D74) lives at
+state directory. Each review writes its ledger under
+`/data/runs/<repo>-<pr>-<sha>/state/`, and that directory is removed
+when the job ends. Before removing it, the service appends any record
+still in that ledger -- a runner the review could not verify gone -- to
+`/data/runners.ledger`, backend annotation included, and logs a
+`runners left` line in `/data/service.jsonl` naming them. Every name
+there belongs to a job that has ended, so once the webhook is off and the
+queue has drained, and before the stop below, destroy them on the Machine:
+`fly ssh console --app "$APP" -C "python -m atlas_reviewer --state-dir /data sweep --force-live"`.
+The carry and the sweep share no lock, so a record carried while the
+sweep rewrites the file can be dropped from it. Check for that: if
+`service.jsonl` has a `runners left` line newer than the sweep's start,
+sweep each name on it with `--runner`. A run directory whose ledger could not
+be carried is kept, with a `runner ledger not carried` line, and its
+own `state/` holds the record. The per-PR round log (D74) lives at
 `/data/rounds/<repo>-<pr>.jsonl`, outside the run directory, and stays
 when the job ends.
 
@@ -587,7 +676,7 @@ Sprite is still billable. Run that name again. Destroy the app only after
 those lines say verified absent.
 
 ```sh
-if ! flyp machine stop <id> --app "$APP" --signal SIGINT --timeout 120 --wait-timeout 120s
+if ! flyp machine stop <id> --app "$APP" --signal SIGINT --timeout 300 --wait-timeout 330s
 then
   echo "atlas-reviewer: the Machine did not reach stopped; do not sweep" >&2
   exit 1
