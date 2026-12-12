@@ -4489,6 +4489,50 @@ def test_a_silent_sweep_chunk_is_retried_once_and_the_other_mutants_still_run(
     assert rule.calls == 4  # the silent chunk ran twice; its peers once each
 
 
+def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monkeypatch):
+    """D1244: a group's mutant chunks run side by side, up to
+    `SWEEP_PARALLEL`, and their verdicts come back in the group's own
+    order. The stand-in chunk waits on a barrier only all three chunks
+    together can pass, so a serial sweep would break it."""
+    import threading
+
+    from atlas_reviewer import bridge as bridge_module
+
+    barrier = threading.Barrier(3, timeout=10)
+    real = bridge_module.Bridge._sweep_spec
+
+    def together(self, group, spec, limits, budget_s, started, clock):
+        barrier.wait()
+        return real(self, group, spec, limits, budget_s, started, clock)
+
+    monkeypatch.setattr(bridge_module.Bridge, "_sweep_spec", together)
+    assert bridge_module.SWEEP_PARALLEL >= 3
+    sprites = _sweep_sprites("atlas-baseline:calc.py:0:\n", "atlas-sweep:0:0:\n")
+    results = []
+
+    def body(bridge):
+        plan = bridge.sweep_plan(CALC_TWO_GUARD_DIFF)
+        results.append((plan, bridge.sweep(plan, clock=FakeClock())))
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees({**SUITE, "calc.py": TWO_GUARD_CALC}),
+        body,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-parallel",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    ((plan, verdicts),) = results
+    assert [verdict.spec for verdict in verdicts] == list(plan)
+    assert all(verdict.outcome == "survived" for verdict in verdicts)
+
+
 class AlwaysSilentForOneSpecRule:
     """A mutant chunk whose exec goes silent on every attempt -- the
     command hangs, the marker never comes -- identified by the edit argv

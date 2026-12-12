@@ -41,6 +41,8 @@ import re
 import tarfile
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -2340,6 +2342,12 @@ SWEEP_RUN_BOUND_S = 180
 # remainder cannot start is inconclusive, named, never an unbounded exec.
 SWEEP_BUDGET_S = 5.0 * SWEEP_RUN_BOUND_S
 SWEEP_TAG = "atlas-sweep"
+# The mutant chunks of one sweep group that run at once (D1244). Each
+# chunk is its own detached exec with its own copy, so the guest runs
+# them side by side; the serial pass spent about 13 s a mutant, one
+# after another, while every lens waited on its verdicts. Four keeps a
+# group's scoped pytest runs within a shared-CPU Sprite's cores.
+SWEEP_PARALLEL = 4
 _BASELINE_TAG = "atlas-baseline"
 # One sweep chunk's wall (the #958 slice): the sweep runs one exec per
 # chunk -- the group's baseline, then one per mutant -- so an exec whose
@@ -2635,23 +2643,7 @@ class Bridge:
                     for spec in group.specs
                 )
                 continue
-            for spec in group.specs:
-                remaining = budget_s - (clock.monotonic() - started)
-                if remaining < SWEEP_SPEC_CHUNK_BUDGET_S:
-                    out.append(
-                        SweepVerdict(
-                            spec,
-                            "inconclusive",
-                            note=(
-                                "the sweep's remaining wall budget could not "
-                                "fit this mutant's run"
-                            ),
-                        )
-                    )
-                    continue
-                out.append(
-                    self._sweep_spec(group, spec, limits, budget_s, started, clock)
-                )
+            out.extend(self._sweep_group(group, limits, budget_s, started, clock))
         verdicts = tuple(
             _with_cut_note(verdict, groups_by_spec[verdict.spec])
             if verdict.spec in groups_by_spec
@@ -2660,6 +2652,50 @@ class Bridge:
         )
         self._sweep_cache[key] = verdicts
         return verdicts
+
+    def _sweep_group(
+        self,
+        group: SweepGroup,
+        limits: ToolLimits,
+        budget_s: float,
+        started: float,
+        clock: Clock,
+    ) -> list[SweepVerdict]:
+        """The group's mutant chunks, up to `SWEEP_PARALLEL` at a time
+        (D1244), their verdicts in the group's own order. Each chunk
+        already builds its copy under its own per-exec scratch root and
+        capture files (issue #1001), so chunks running at once share only
+        the read-only staged repository; the staged tree is restaged
+        between groups, never inside one, so no chunk's copy can be taken
+        from a tree another group's run left behind. Each chunk checks
+        the pass's wall when it starts, as the serial loop did: a chunk
+        the remainder cannot fit is the named inconclusive verdict."""
+
+        def one(spec: SweepSpec) -> SweepVerdict:
+            remaining = budget_s - (clock.monotonic() - started)
+            if remaining < SWEEP_SPEC_CHUNK_BUDGET_S:
+                return SweepVerdict(
+                    spec,
+                    "inconclusive",
+                    note=(
+                        "the sweep's remaining wall budget could not "
+                        "fit this mutant's run"
+                    ),
+                )
+            return self._sweep_spec(group, spec, limits, budget_s, started, clock)
+
+        if SWEEP_PARALLEL <= 1 or len(group.specs) <= 1:
+            return [one(spec) for spec in group.specs]
+        with ThreadPoolExecutor(
+            max_workers=min(SWEEP_PARALLEL, len(group.specs)),
+            thread_name_prefix="atlas-sweep",
+        ) as pool:
+            # Each chunk runs in a copy of the caller's context, so its
+            # exec spans stay under the review's trace.
+            futures = [
+                pool.submit(copy_context().run, one, spec) for spec in group.specs
+            ]
+            return [future.result() for future in futures]
 
     def _sweep_baseline(
         self,
