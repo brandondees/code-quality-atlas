@@ -127,11 +127,31 @@ def test_the_scaler_starts_nothing_when_the_running_workers_cover_the_runs():
     assert _scaler(transport, lambda: 0).wake() == 0
 
 
-def test_a_full_pool_names_the_runs_left_waiting():
+def test_a_full_pool_names_the_runs_left_waiting_once_per_change():
     transport = _Transport(_machines("started", "stopped", "destroyed"))
     lines: list[str] = []
-    assert _scaler(transport, lambda: 4, lines=lines).wake() == 1
+    clock = _Clock()
+    need = [4]
+    scaler = _scaler(transport, lambda: need[0], clock=clock, lines=lines)
+    assert scaler.wake() == 1
     assert "4 review run(s) need a worker and the pool has 3 Machine(s)" in lines[0]
+    transport.machines = _machines("started", "started", "destroyed")
+    shortfall = [line for line in lines if "need a worker" in line]
+    for step in (1, 2):  # still short by the same runs: no new line
+        clock.now = step * sp.MIN_INTERVAL_S
+        scaler.wake()
+    assert [line for line in lines if "need a worker" in line] == shortfall
+    need[0] = 5  # the shortfall changed: named again
+    clock.now = 3 * sp.MIN_INTERVAL_S
+    scaler.wake()
+    assert "5 review run(s)" in lines[-1]
+    need[0] = 1  # covered: nothing to say, and a later shortfall is new
+    clock.now = 4 * sp.MIN_INTERVAL_S
+    scaler.wake()
+    need[0] = 5
+    clock.now = 5 * sp.MIN_INTERVAL_S
+    scaler.wake()
+    assert sum("5 review run(s)" in line for line in lines) == 2
 
 
 def test_a_failed_start_is_logged_and_the_rest_still_start():
@@ -192,6 +212,43 @@ def test_a_wake_while_another_looks_leaves_it_to_that_one():
     assert scaler.wake() == 0  # returns at once instead of queueing
     release.set()
     first.join(5)
+
+
+def test_a_nudge_looks_on_its_own_thread_and_never_twice_at_once():
+    entered, release = threading.Event(), threading.Event()
+    callers = []
+
+    def slow_demand():
+        callers.append(threading.current_thread().name)
+        entered.set()
+        release.wait(5)
+        return 0
+
+    clock = _Clock()
+    scaler = _scaler(_Transport(), slow_demand, clock=clock)
+    scaler.nudge()  # returns at once
+    assert entered.wait(5)
+    scaler.nudge()  # a look is running: no second thread
+    release.set()
+    scaler._thread.join(5)
+    assert callers == ["atlas-pool-scaler"]
+    scaler.nudge()  # inside the interval: nothing starts
+    assert not scaler._thread.is_alive() and callers == ["atlas-pool-scaler"]
+    clock.now = sp.MIN_INTERVAL_S
+    scaler.nudge()
+    scaler._thread.join(5)
+    assert len(callers) == 2
+
+
+def test_the_token_never_goes_over_plain_http_off_the_private_network():
+    for base in (
+        "http://api.example",
+        "ftp://x.internal",
+        "http://evil.internal.example",
+    ):
+        with pytest.raises(ValueError, match="must be https"):
+            sp.MachinesApi(base, "w", "t", transport=_Transport())
+    sp.MachinesApi("http://_api.internal:4280", "w", "t", transport=_Transport())
 
 
 def test_the_scaler_comes_from_the_environment():

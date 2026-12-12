@@ -186,8 +186,8 @@ The workers are stopped Machines in their own app
 [`deploy-workers.md`](deploy-workers.md)), and the service starts them
 (`service_pool.py`). With `ATLAS_WORKER_APP` and
 `ATLAS_WORKER_FLY_TOKEN` set, it looks at the pool after each submit and
-on each poll while a run is still queued, at most once every five
-seconds. It starts one stopped Machine for each run that needs a worker
+on each poll while a run is still queued, on a thread of its own so
+the run's poll never waits on it, at most once every five seconds. It starts one stopped Machine for each run that needs a worker
 (queued, or claimed under a live lease) beyond the Machines already
 running. A worker that idles for a minute exits and stays stopped
 (restart policy `never`), so scaling in needs no call. A start that

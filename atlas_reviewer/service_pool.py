@@ -25,7 +25,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from atlas_reviewer.http import BoundaryError, Transport, UrllibTransport
 
@@ -61,6 +61,16 @@ class MachinesApi:
         transport: Transport | None = None,
         timeout_s: float = API_TIMEOUT_S,
     ) -> None:
+        parts = urlsplit(base_url)
+        # The token goes on every call: plain http only to Fly's private
+        # API address (`http://_api.internal:4280`), which travels inside
+        # the organisation's WireGuard network.
+        if parts.scheme != "https" and not (
+            parts.scheme == "http" and (parts.hostname or "").endswith(".internal")
+        ):
+            raise ValueError(
+                f"{MACHINES_API_ENV} must be https, or http to a .internal host"
+            )
         self._base = f"{base_url.rstrip('/')}/v1/apps/{quote(app, safe='')}"
         self._headers = {
             "Authorization": f"Bearer {token}",
@@ -125,6 +135,24 @@ class PoolScaler:
         self._min_interval_s = min_interval_s
         self._lock = threading.Lock()
         self._last: float | None = None
+        self._short: tuple[int, int] | None = None
+        self._thread_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def nudge(self) -> None:
+        """`wake` on a background thread, so the caller (a run's poll
+        loop) never waits on the Machines API. A nudge while a look is
+        running, or inside the interval, starts nothing."""
+        with self._thread_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            last = self._last
+            if last is not None and self._clock() - last < self._min_interval_s:
+                return
+            self._thread = threading.Thread(
+                target=self.wake, name="atlas-pool-scaler", daemon=True
+            )
+            self._thread.start()
 
     def wake(self) -> int:
         """Look at the pool, at most once per ``min_interval_s``, and
@@ -154,11 +182,15 @@ class PoolScaler:
         running = sum(1 for _, state in machines if state in RUNNING_STATES)
         stopped = [mid for mid, state in machines if state in STARTABLE_STATES]
         want = max(0, need - running)
-        if want > len(stopped):
+        short = (need, len(machines)) if want > len(stopped) else None
+        if short is not None and short != self._short:
+            # Once per change, not once per look: a saturated pool is
+            # looked at every few seconds for as long as runs wait.
             self._log(
                 f"atlas-reviewer: {need} review run(s) need a worker and the"
                 f" pool has {len(machines)} Machine(s); the rest wait"
             )
+        self._short = short
         started = 0
         for machine_id in stopped[:want]:
             try:
@@ -193,5 +225,5 @@ def pool_from_env(
             " Machines"
         )
     base = env.get(MACHINES_API_ENV, "").strip() or DEFAULT_MACHINES_API
-    api = MachinesApi(base, app, token, transport=transport)
+    api = MachinesApi(base, app, token, transport=transport)  # may raise ValueError
     return PoolScaler(api, demand, log=log)

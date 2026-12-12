@@ -662,9 +662,10 @@ class RemoteRunner:
         self._resolver = resolver
         self._registry = registry
         self._token_source = token_source
-        # The pool scaler (`service_pool.PoolScaler.wake`): called after a
-        # submit and on each poll that finds the run still queued. It
-        # throttles itself and never raises.
+        # The pool scaler (`service_pool.PoolScaler.nudge`): called after
+        # a submit and on each poll that finds the run still queued. It
+        # returns at once (the look runs on its own thread), throttles
+        # itself, and never raises.
         self._wake = wake
         self._listener: Any = None
         self._log = log

@@ -3534,7 +3534,7 @@ def _remote_runner(
         # The installation token is minted again when the worker asks,
         # so its hour starts with the child, not at submit.
         token_source=lambda event: _read_token(env, event)[0],
-        wake=None if scaler is None else scaler.wake,
+        wake=None if scaler is None else scaler.nudge,
     )
     try:
         runner.attach_listener(start_inputs_server(registry, port))

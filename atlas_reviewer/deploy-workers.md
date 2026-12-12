@@ -72,7 +72,9 @@ after a clean exit keeps it running, and billing.
    ```
 
    `ATLAS_MACHINES_API` overrides the API base
-   (`https://api.machines.dev` by default).
+   (`https://api.machines.dev` by default). It must be https, or plain
+   http only to a `.internal` host such as Fly's private
+   `http://_api.internal:4280`: the token goes on every call.
 
 ## Turning it on
 
