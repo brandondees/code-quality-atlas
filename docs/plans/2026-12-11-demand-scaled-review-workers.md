@@ -294,7 +294,7 @@ thread's post step does today.
    run's token, tenant credentials, limits and funding choice on a
    private listener, keyed by the run's submit token, so the earlier
    refusals are lifted.
-4. **The pool scaler and `fly.workers.toml`**, with the runbook.
+4. **The pool scaler and `fly.workers.toml`**, with the runbook. Built as D1238.
 5. **Production**, on Brandon's OK: create the Developer cluster and the
    worker app, set the switch, and watch one review end to end.
 6. **Shrink the coordinator** (§5, slice 4).
