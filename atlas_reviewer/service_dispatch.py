@@ -103,6 +103,15 @@ POLL_S = 2.0
 # How long a worker with nothing to claim keeps polling before it exits
 # and its Machine stops (plan §7.3).
 IDLE_EXIT_S = 60.0
+# How long a worker keeps trying when every claim fails (the database is
+# unreachable) before it gives up with a failure exit. A failed claim is
+# not an empty queue, so it never counts toward IDLE_EXIT_S.
+CLAIM_FAIL_EXIT_S = 300.0
+# How often a worker looks at the run's Sprite ledger between renewals.
+# The child records a Sprite's name before it creates it; a new record
+# is sent within this long rather than at the next renewal, so a worker
+# that dies right after a create has most likely already sent it.
+LEDGER_CHECK_S = 1.0
 # How long a queued run may wait for a worker before the coordinator
 # gives it up, on top of the review's own deadline.
 CLAIM_WAIT_S = 600.0
@@ -262,7 +271,10 @@ class PgDispatch:
 
     # coordinator side
 
-    def submit(self, event: PrEvent, round_log: bytes) -> int:
+    def submit(self, event: PrEvent, round_log: bytes, token: str) -> int:
+        """A new queued run. ``token`` is the caller's own id for it, so a
+        submit whose reply was lost can still be found and cancelled
+        (`cancel_token`)."""
         with self._session("submit a review run") as cur:
             # Finished rows are kept a day for the record, then dropped,
             # and so is a claimed row nothing has renewed for a day: its
@@ -274,9 +286,9 @@ class PgDispatch:
                 (DONE, ABANDONED, CLAIMED),
             )
             cur.execute(
-                "INSERT INTO atlas_runs (event, round_log) VALUES (%s::jsonb, %s)"
-                " RETURNING id",
-                (json.dumps(event_to_json(event)), round_log),
+                "INSERT INTO atlas_runs (token, event, round_log)"
+                " VALUES (%s, %s::jsonb, %s) RETURNING id",
+                (token, json.dumps(event_to_json(event)), round_log),
             )
             return int(cur.fetchone()[0])
 
@@ -310,6 +322,16 @@ class PgDispatch:
                 " state = CASE WHEN state = %s THEN %s ELSE state END"
                 " WHERE id = %s",
                 (QUEUED, ABANDONED, run_id),
+            )
+
+    def cancel_token(self, token: str) -> None:
+        """`cancel` for a run known only by its submit token."""
+        with self._session("cancel a review run") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET cancel = true, updated_at = now(),"
+                " state = CASE WHEN state = %s THEN %s ELSE state END"
+                " WHERE token = %s",
+                (QUEUED, ABANDONED, token),
             )
 
     def abandon(self, run_id: int) -> bool:
@@ -352,15 +374,26 @@ class PgDispatch:
     # worker side
 
     def claim(self, worker: str, lease_s: float = LEASE_S) -> Claim | None:
+        """The oldest queued run, unless another run of the same head is
+        still held under a live lease: after a coordinator restart the
+        old run is cancelled but its worker stops only at its next
+        renewal, and the re-queued run must not start a second review
+        beside it."""
         with self._session("claim a review run") as cur:
             cur.execute(
                 "UPDATE atlas_runs SET state = %s, worker = %s, lease_id = %s,"
                 " lease_until = now() + %s * interval '1 second',"
                 " updated_at = now()"
-                " WHERE id = (SELECT id FROM atlas_runs WHERE state = %s"
-                " AND NOT cancel ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)"
+                " WHERE id = (SELECT r.id FROM atlas_runs r"
+                " WHERE r.state = %s AND NOT r.cancel AND NOT EXISTS ("
+                " SELECT 1 FROM atlas_runs o WHERE o.state = %s"
+                " AND o.lease_until >= now()"
+                " AND o.event->>'repo' = r.event->>'repo'"
+                " AND o.event->>'pr_number' = r.event->>'pr_number'"
+                " AND o.event->>'head_sha' = r.event->>'head_sha')"
+                " ORDER BY r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED)"
                 " RETURNING id, lease_id, event, round_log",
-                (CLAIMED, worker, uuid.uuid4().hex, lease_s, QUEUED),
+                (CLAIMED, worker, uuid.uuid4().hex, lease_s, QUEUED, CLAIMED),
             )
             row = cur.fetchone()
         if row is None:
@@ -462,7 +495,8 @@ class FileTail:
                 self._sent = 0
         self._mark: tuple[int, int | None] = (self._sent, self._ino)
 
-    def take(self, limit: int = CHUNK_BYTES) -> Chunk | None:
+    def take(self, limit: int | None = None) -> Chunk | None:
+        limit = CHUNK_BYTES if limit is None else limit
         self._mark = (self._sent, self._ino)
         try:
             stat = os.stat(self.path)
@@ -499,7 +533,7 @@ class FileTail:
         return stat.st_ino != self._ino or stat.st_size != self._sent
 
 
-def take_chunks(tails: Sequence[FileTail], limit: int = CHUNK_BYTES) -> list[Chunk]:
+def take_chunks(tails: Sequence[FileTail], limit: int | None = None) -> list[Chunk]:
     return [chunk for tail in tails if (chunk := tail.take(limit)) is not None]
 
 
@@ -578,9 +612,19 @@ class RemoteRunner:
         self._poll_s = poll_s
         self._clock = clock
         self._sleep = sleeper
+        self._recovered = False
+        self._recover_lock = threading.Lock()
 
     def recover(self) -> int:
-        return self._store.abandon_open()
+        """Abandon what an earlier coordinator left open (`abandon_open`).
+        Every submit waits for this to have succeeded once, so a run the
+        earlier process left queued is never claimable beside this
+        process's own re-run of it, even when the database was down at
+        boot."""
+        with self._recover_lock:
+            left = self._store.abandon_open()
+            self._recovered = True
+            return left
 
     def __call__(self, event: PrEvent, cancel: threading.Event) -> ReviewRun:
         mirror = RunMirror(self._state_root, event)
@@ -593,29 +637,45 @@ class RemoteRunner:
             return ReviewRun(
                 False, error=f"could not read the round log: {type(exc).__name__}"
             )
+        token = uuid.uuid4().hex
         try:
-            run_id = self._store.submit(event, round_log)
+            if not self._recovered:
+                self.recover()
+            run_id = self._store.submit(event, round_log, token)
         except DispatchError as exc:
+            # The insert may have committed with its reply lost: cancel it
+            # by its token, so no worker runs a review nobody waits for.
+            self._stop_worker(token=token)
             return ReviewRun(False, error=f"could not dispatch the review: {exc}")
         try:
             return self._wait(run_id, mirror, cancel)
-        except DispatchError as exc:
-            # This thread gives the run up, so its worker must stop too:
-            # a run left uncancelled goes on spending on a review the
+        except (DispatchError, OSError) as exc:
+            # This thread gives the run up (its store reads failed, or its
+            # run directory cannot be written), so its worker must stop
+            # too: a run left uncancelled goes on spending on a review the
             # queue already counts as failed.
             self._stop_worker(run_id)
+            if isinstance(exc, OSError):
+                return ReviewRun(
+                    False,
+                    error=f"could not write the review's files: {type(exc).__name__}",
+                )
             return ReviewRun(False, error=f"the review run was lost: {exc}")
 
-    def _stop_worker(self, run_id: int) -> None:
+    def _stop_worker(self, run_id: int | None = None, *, token: str = "") -> None:
         """Ask a run's worker to stop, once more, after this thread gave
         the run up. A cancel that does not land is logged: that worker
         runs to the end of its review, and its row is purged a day after
         its last renewal."""
         try:
-            self._store.cancel(run_id)
+            if run_id is None:
+                self._store.cancel_token(token)
+            else:
+                self._store.cancel(run_id)
         except DispatchError as exc:
+            name = f"review run {run_id}" if run_id is not None else "a review run"
             self._log(
-                f"atlas-reviewer: the cancel of review run {run_id} did not"
+                f"atlas-reviewer: the cancel of {name} did not"
                 f" land ({exc}); its worker may run the review to the end"
             )
 
@@ -623,20 +683,26 @@ class RemoteRunner:
         self, run_id: int, mirror: RunMirror, cancel: threading.Event
     ) -> ReviewRun:
         started = self._clock()
+        until = started + self._wait_s
         seq = 0
         cancelled = False
         while True:
             if cancel.is_set() and not cancelled:
-                self._retrying(lambda: self._store.cancel(run_id))
+                self._retrying(lambda: self._store.cancel(run_id), until)
                 cancelled = True
-            state = self._retrying(partial(self._store.poll, run_id, seq))
+            state = self._retrying(partial(self._store.poll, run_id, seq), until)
             for seq, chunk in state.chunks:
                 mirror.apply(chunk)
             if len(state.chunks) == POLL_CHUNKS:
                 continue
             if state.state == DONE:
                 run = run_from_json(state.result)
-                self._retrying(lambda: self._store.forget(run_id))
+                try:
+                    self._store.forget(run_id)
+                except DispatchError as exc:
+                    # The result is already read; the row is left for the
+                    # day-old purge rather than costing the review its post.
+                    self._log(f"atlas-reviewer: review run {run_id} not dropped: {exc}")
                 if cancelled and not run.ok:
                     return ReviewRun(
                         False, error="superseded", sprites_failures=run.sprites_failures
@@ -660,18 +726,21 @@ class RemoteRunner:
                 return ReviewRun(False, error="review deadline")
             self._sleep(self._poll_s)
 
-    def _retrying(self, call: Callable[[], Any]) -> Any:
+    def _retrying(self, call: Callable[[], Any], until: float) -> Any:
         """A store call, retried through a short outage: the run goes on
-        on the worker whether or not this thread can read it."""
-        last: DispatchError | None = None
-        for attempt in range(5):
+        on the worker whether or not this thread can read it. The waits
+        between attempts stop at ``until``, the run's own deadline, and
+        there is none after the last attempt."""
+        attempts = 5
+        for attempt in range(attempts):
             try:
                 return call()
-            except DispatchError as exc:
-                last = exc
-                self._sleep(min(30.0, self._poll_s * (2**attempt)))
-        assert last is not None
-        raise last
+            except DispatchError:
+                left = until - self._clock()
+                if attempt == attempts - 1 or left <= 0:
+                    raise
+                self._sleep(min(30.0, self._poll_s * (2**attempt), left))
+        raise AssertionError("unreachable")  # pragma: no cover
 
 
 # -- the worker side --------------------------------------------------------------
@@ -687,6 +756,7 @@ def serve_worker(
     worker: str,
     stop: threading.Event | None = None,
     idle_exit_s: float = IDLE_EXIT_S,
+    fail_exit_s: float = CLAIM_FAIL_EXIT_S,
     poll_s: float = POLL_S,
     renew_s: float = RENEW_S,
     lease_s: float = LEASE_S,
@@ -696,15 +766,28 @@ def serve_worker(
 ) -> int:
     """Claim and run reviews until none has been claimable for
     ``idle_exit_s`` (or ``stop`` is set), then return 0 so the Machine
-    stops."""
+    stops. A failed claim is not an empty queue: only answered claims
+    count toward idle, and claims that fail for ``fail_exit_s`` on end
+    end the worker with 1."""
     stop = stop or threading.Event()
     idle_since = clock()
+    failing_since: float | None = None
     while not stop.is_set():
         try:
             claim = store.claim(worker, lease_s)
         except DispatchError as exc:
             log(f"atlas-reviewer worker: {exc}")
-            claim = None
+            now = clock()
+            failing_since = now if failing_since is None else failing_since
+            if now - failing_since >= fail_exit_s:
+                log("atlas-reviewer worker: the run store is unreachable, exiting")
+                return 1
+            sleeper(poll_s)
+            continue
+        if failing_since is not None:
+            # Idle time counts again from the first answered claim.
+            failing_since = None
+            idle_since = clock()
         if claim is None:
             if clock() - idle_since >= idle_exit_s:
                 log("atlas-reviewer worker: idle, exiting")
@@ -720,6 +803,7 @@ def serve_worker(
             stop=stop,
             renew_s=renew_s,
             lease_s=lease_s,
+            clock=clock,
             sleeper=sleeper,
             log=log,
         )
@@ -736,26 +820,38 @@ def run_claimed(
     stop: threading.Event,
     renew_s: float = RENEW_S,
     lease_s: float = LEASE_S,
+    clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
 ) -> None:
     """Run one claimed review: the child in a thread, the lease renewed
-    and the files streamed back while it runs, then the result."""
+    and the files streamed back while it runs, then the result. A run
+    that cannot be set up on this disk is a failed review, and the
+    worker goes on to the next claim."""
     event = claim.event
     directory = run_dir(state_root, event)
     round_log = round_log_path(state_root, event)
-    # A worker's disk holds only the run in hand: a directory left by an
-    # earlier run of the same head on this Machine is not this run's.
-    shutil.rmtree(directory, ignore_errors=True)
-    make_private_dirs(directory)
-    make_private_dirs(round_log.parent)
-    fd = os.open(round_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(claim.round_log)
     tails = [
         FileTail(directory / name, name) for name in RUN_FILES if name != ROUND_LOG
     ]
+    try:
+        # A worker's disk holds only the run in hand: a directory left by
+        # an earlier run of the same head on this Machine is not this run's.
+        shutil.rmtree(directory, ignore_errors=True)
+        make_private_dirs(directory)
+        make_private_dirs(round_log.parent)
+        fd = os.open(round_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(claim.round_log)
+    except OSError as exc:
+        failed = ReviewRun(
+            False, error=f"the worker could not set up the run: {type(exc).__name__}"
+        )
+        _finish(store, claim, failed, [], sleeper=sleeper, log=log)
+        _clean(directory, round_log)
+        return
     tails.append(FileTail(round_log, ROUND_LOG, sent=len(claim.round_log)))
+    ledger = next(tail for tail in tails if tail.name == f"state/{RUNNER_LEDGER}")
     cancel = threading.Event()
     outcome: list[ReviewRun] = []
 
@@ -770,12 +866,18 @@ def run_claimed(
     )
     thread.start()
     lost = False
+    renewed = clock()
     while thread.is_alive():
-        thread.join(renew_s)
+        thread.join(min(LEDGER_CHECK_S, renew_s))
         if stop.is_set():
             cancel.set()
         if not thread.is_alive():
             break
+        # A new Sprite record goes at once; the rest waits for the
+        # renewal it rides on.
+        if clock() - renewed < renew_s and not ledger.pending:
+            continue
+        renewed = clock()
         try:
             if store.renew(claim, take_chunks(tails), lease_s):
                 cancel.set()
@@ -795,6 +897,10 @@ def run_claimed(
         run = dataclasses.replace(run, error=WORKER_STOPPED)
     if not lost:
         _finish(store, claim, run, tails, sleeper=sleeper, log=log)
+    _clean(directory, round_log)
+
+
+def _clean(directory: Path, round_log: Path) -> None:
     shutil.rmtree(directory, ignore_errors=True)
     try:
         round_log.unlink()
@@ -813,13 +919,22 @@ def _finish(
 ) -> None:
     """Send what is left of the files, then the result with the last
     chunk. Earlier slices go as renewals, so the result's transaction
-    stays one chunk per file."""
+    stays one chunk per file. A file that still has bytes to send but
+    yields none (it cannot be opened) ends the sending: the result goes
+    without the rest of that file, named in the log, rather than the
+    worker renewing a finished run for ever."""
     result = run_to_json(run)
     for attempt in range(6):
         try:
             while True:
                 chunks = take_chunks(tails)
-                if not any(tail.pending for tail in tails):
+                stuck = [tail.name for tail in tails if tail.pending]
+                if not chunks or not stuck:
+                    if stuck:
+                        log(
+                            f"atlas-reviewer worker: run {claim.run_id} finishes"
+                            f" without the rest of {', '.join(stuck)}"
+                        )
                     store.finish(claim, result, chunks)
                     return
                 store.renew(claim, chunks)

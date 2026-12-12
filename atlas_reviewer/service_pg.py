@@ -79,6 +79,7 @@ MIGRATIONS: tuple[tuple[int, str | tuple[str, ...]], ...] = (
             """
             CREATE TABLE IF NOT EXISTS atlas_runs (
                 id bigserial PRIMARY KEY,
+                token text UNIQUE,
                 event jsonb NOT NULL,
                 round_log bytea NOT NULL,
                 state text NOT NULL DEFAULT 'queued',

@@ -27,6 +27,18 @@ needs_db = pytest.mark.skipif(not DSN, reason="ATLAS_TEST_DATABASE_URL is not se
 EVENT = PrEvent("octo/repo", 7, "a" * 40, delta_from="b" * 40, rerun=3)
 
 
+def _event(n: int) -> PrEvent:
+    """Another head of the pull request: runs of one head wait on each other."""
+    return PrEvent("octo/repo", 7, f"{n:040x}")
+
+
+_tokens = iter(range(10**9))
+
+
+def _token() -> str:
+    return f"t{next(_tokens)}"
+
+
 def _report(**overrides) -> ReviewReport:
     fields = {
         "lenses_run": ("lens-a",),
@@ -55,6 +67,7 @@ class FakeDispatch:
         self.next_seq = 1
         self.now = 0.0
         self.fail: list[str] = []
+        self.calls: list[tuple[str, tuple[tuple[str, int], ...]]] = []
         self.lock = threading.Lock()
 
     def _maybe_fail(self, what: str) -> None:
@@ -62,12 +75,13 @@ class FakeDispatch:
             self.fail.remove(what)
             raise sd.DispatchError(f"could not {what}")
 
-    def submit(self, event, round_log):
+    def submit(self, event, round_log, token):
         with self.lock:
             self._maybe_fail("submit")
             run_id = self.next_id
             self.next_id += 1
             self.rows[run_id] = {
+                "token": token,
                 "event": json.loads(json.dumps(sd.event_to_json(event))),
                 "round_log": bytes(round_log),
                 "state": sd.QUEUED,
@@ -98,6 +112,12 @@ class FakeDispatch:
             row["cancel"] = True
             if row["state"] == sd.QUEUED:
                 row["state"] = sd.ABANDONED
+
+    def cancel_token(self, token):
+        self._maybe_fail("cancel_token")
+        for run_id, row in list(self.rows.items()):
+            if row["token"] == token:
+                self.cancel(run_id)
 
     def abandon(self, run_id):
         with self.lock:
@@ -131,8 +151,18 @@ class FakeDispatch:
     def claim(self, worker, lease_s=sd.LEASE_S):
         with self.lock:
             self._maybe_fail("claim")
+            held = {
+                (r["event"]["repo"], r["event"]["pr_number"], r["event"]["head_sha"])
+                for r in self.rows.values()
+                if r["state"] == sd.CLAIMED and r["lease_until"] >= self.now
+            }
             for run_id, row in sorted(self.rows.items()):
-                if row["state"] == sd.QUEUED and not row["cancel"]:
+                head = (
+                    row["event"]["repo"],
+                    row["event"]["pr_number"],
+                    row["event"]["head_sha"],
+                )
+                if row["state"] == sd.QUEUED and not row["cancel"] and head not in held:
                     row["state"] = sd.CLAIMED
                     row["lease_id"] = f"lease-{run_id}"
                     row["lease_until"] = self.now + lease_s
@@ -167,6 +197,7 @@ class FakeDispatch:
             row = self._held(claim, live=True)
             row["lease_until"] = self.now + lease_s
             self._store(claim.run_id, chunks)
+            self.calls.append(("renew", tuple((c.name, c.offset) for c in chunks)))
             return row["cancel"]
 
     def finish(self, claim, result, chunks):
@@ -176,16 +207,38 @@ class FakeDispatch:
             row["state"] = sd.DONE
             row["result"] = json.loads(json.dumps(result))
             self._store(claim.run_id, chunks)
+            self.calls.append(("finish", tuple((c.name, c.offset) for c in chunks)))
 
     def close(self):
         pass
 
 
+# One schema per xdist worker: the CI job runs this module in parallel
+# against one database, and a run one test queued must not be claimed or
+# cleared by another.
+SCHEMA = f"dispatch_{os.environ.get('PYTEST_XDIST_WORKER', 'main')}"
+
+
+def _isolated(dsn):
+    from atlas_reviewer.service_pg import connect
+
+    conn = connect(dsn)
+    cur = conn.cursor()
+    cur.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
+    cur.execute(f"SET search_path TO {SCHEMA}")
+    conn.commit()
+    return conn
+
+
+def _pg() -> sd.PgDispatch:
+    return sd.PgDispatch(DSN, connector=_isolated)
+
+
 class PgTestDispatch(sd.PgDispatch):
-    """A real store whose tables start empty."""
+    """A real store, in this worker's schema, whose tables start empty."""
 
     def __init__(self) -> None:
-        super().__init__(DSN)
+        super().__init__(DSN, connector=_isolated)
         with self._session("reset") as cur:
             cur.execute("DELETE FROM atlas_runs")
 
@@ -596,9 +649,9 @@ def test_an_abandoned_run_without_a_cancel_reads_as_a_lost_worker(tmp_path):
 
 
 def test_recover_abandons_what_an_earlier_process_left(tmp_path, store):
-    store.submit(EVENT, b"")
-    store.submit(EVENT, b"")
-    third = store.submit(EVENT, b"")
+    store.submit(_event(1), b"", _token())
+    store.submit(_event(2), b"", _token())
+    third = store.submit(_event(3), b"", _token())
     live = store.claim("w1")
     dead = store.claim("w2", lease_s=-1)
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=60)
@@ -646,7 +699,7 @@ def test_a_claim_error_is_logged_and_retried(tmp_path):
 
 
 def _claimed(store, root):
-    store.submit(EVENT, b"r\n")
+    store.submit(EVENT, b"r\n", _token())
     return store.claim("w1")
 
 
@@ -750,6 +803,16 @@ def test_finish_streams_a_large_file_in_slices(tmp_path, monkeypatch):
         mirror.apply(chunk)
     assert (run_dir(tmp_path / "c", EVENT) / "draft.md").read_bytes() == b"0123456789"
     assert store.rows[claim.run_id]["state"] == sd.DONE
+    drafts = [
+        (op, offset)
+        for op, sent in store.calls
+        for name, offset in sent
+        if name == "draft.md"
+    ]
+    # Slices before the last go out as renewals; the result comes last.
+    assert [offset for _, offset in drafts] == [0, 4, 8]
+    assert drafts[:2] == [("renew", 0), ("renew", 4)]
+    assert store.calls[-1][0] == "finish"
 
 
 def test_a_finish_after_the_run_was_given_up_is_dropped(tmp_path):
@@ -865,10 +928,10 @@ def test_worker_main_runs_until_idle(monkeypatch, tmp_path):
 @needs_db
 def test_two_workers_never_claim_the_same_run():
     store = PgTestDispatch()
-    other = sd.PgDispatch(DSN)
+    other = _pg()
     try:
-        store.submit(EVENT, b"")
-        store.submit(EVENT, b"")
+        store.submit(_event(1), b"", _token())
+        store.submit(_event(2), b"", _token())
         first, second = store.claim("w1"), other.claim("w2")
         assert {first.run_id, second.run_id} == {first.run_id, first.run_id + 1}
         assert store.claim("w1") is None
@@ -881,7 +944,7 @@ def test_two_workers_never_claim_the_same_run():
 def test_a_lapsed_lease_cannot_renew_and_can_be_abandoned():
     store = PgTestDispatch()
     try:
-        run_id = store.submit(EVENT, b"log")
+        run_id = store.submit(EVENT, b"log", _token())
         claim = store.claim("w1", lease_s=-1)
         assert claim.round_log == b"log"
         assert store.poll(run_id, 0).lapsed
@@ -1057,9 +1120,10 @@ EVENT_JSON = sd.event_to_json(EVENT)
 
 def test_sql_submit_purges_old_rows_and_returns_the_id():
     store, conn = _scripted(None, (41,))
-    assert store.submit(EVENT, b"log") == 41
+    assert store.submit(EVENT, b"log", "tok") == 41
     assert "DELETE FROM atlas_runs" in conn.queries[-2][0]
-    assert conn.queries[-1][1][1] == b"log"
+    assert conn.queries[-1][1][0] == "tok"
+    assert conn.queries[-1][1][2] == b"log"
 
 
 def test_sql_poll_reads_state_and_chunks():
@@ -1099,8 +1163,10 @@ def test_sql_claim_renew_finish():
 
 
 def test_sql_cancel_abandon_forget():
-    store, conn = _scripted(None, (1,), None, [(1,), (2,)], None)
+    store, conn = _scripted(None, None, (1,), None, [(1,), (2,)], None)
     store.cancel(3)
+    store.cancel_token("tok")
+    assert conn.queries[-1][1][-1] == "tok"
     assert store.abandon(3) is True
     assert store.abandon(3) is False
     assert store.abandon_open() == 1
@@ -1222,9 +1288,9 @@ def test_the_image_entrypoint_runs_the_worker():
 def test_the_purge_drops_a_claimed_run_nothing_renewed_for_a_day():
     store = PgTestDispatch()
     try:
-        stale = store.submit(EVENT, b"")
+        stale = store.submit(_event(1), b"", _token())
         store.claim("w1")
-        live = store.submit(EVENT, b"")
+        live = store.submit(_event(2), b"", _token())
         store.claim("w2")
         with store._session("age a row") as cur:
             cur.execute(
@@ -1232,9 +1298,265 @@ def test_the_purge_drops_a_claimed_run_nothing_renewed_for_a_day():
                 " WHERE id = %s",
                 (stale,),
             )
-        store.submit(EVENT, b"")
+        store.submit(_event(3), b"", _token())
         with pytest.raises(sd.DispatchError, match="gone"):
             store.poll(stale, 0)
         assert store.poll(live, 0).state == sd.CLAIMED
     finally:
         store.close()
+
+
+# -- round 2 (CodeRabbit on #1230) ------------------------------------------------------
+
+
+def test_a_second_run_of_a_held_head_waits_for_the_first(store):
+    store.submit(EVENT, b"", _token())
+    second = store.submit(EVENT, b"", _token())
+    other = store.submit(_event(9), b"", _token())
+    first = store.claim("w1")
+    # The restart case: the first run is cancelled but still held.
+    store.cancel(first.run_id)
+    assert store.claim("w2").run_id == other
+    assert store.claim("w2") is None
+    store.finish(first, {"ok": False}, [])
+    assert store.claim("w2").run_id == second
+
+
+def test_submits_wait_for_the_boot_recovery_to_succeed(tmp_path):
+    store = FakeDispatch()
+    store.submit(EVENT, b"", "left-by-the-last-process")
+    calls = []
+    real = store.abandon_open
+
+    def abandon_open():
+        calls.append(1)
+        if len(calls) == 1:
+            raise sd.DispatchError("could not abandon open review runs")
+        return real()
+
+    store.abandon_open = abandon_open
+    runner = sd.RemoteRunner(
+        store, tmp_path, deadline_s=60, poll_s=0, sleeper=lambda s: None
+    )
+    run = runner(EVENT, threading.Event())
+    assert run.error.startswith("could not dispatch the review")
+    assert store.rows[1]["state"] == sd.QUEUED  # nothing was submitted
+    assert len(store.rows) == 1
+
+    def sleeper(seconds):
+        claim = store.claim("w1")
+        if claim is not None:
+            store.finish(claim, sd.run_to_json(ReviewRun(False, error="x")), [])
+
+    runner._sleep = sleeper
+    assert runner(EVENT, threading.Event()).error == "x"
+    assert store.rows[1]["state"] == sd.ABANDONED
+    assert len(calls) == 2
+
+
+def test_a_submit_whose_reply_was_lost_is_cancelled_by_its_token(tmp_path):
+    store = FakeDispatch()
+    real = store.submit
+
+    def submit(event, round_log, token):
+        real(event, round_log, token)
+        raise sd.DispatchError("could not submit a review run")
+
+    store.submit = submit
+    runner = sd.RemoteRunner(store, tmp_path, deadline_s=60)
+    assert runner(EVENT, threading.Event()).error.startswith("could not dispatch")
+    assert store.rows[1]["state"] == sd.ABANDONED
+    assert store.claim("w1") is None
+
+
+def test_a_lost_token_cancel_is_logged(tmp_path):
+    store = FakeDispatch()
+    store.fail = ["submit", "cancel_token"]
+    lines: list[str] = []
+    runner = sd.RemoteRunner(store, tmp_path, deadline_s=60, log=lines.append)
+    runner(EVENT, threading.Event())
+    assert "the cancel of a review run did not land" in lines[0]
+
+
+def test_a_mirror_that_cannot_write_stops_the_worker(tmp_path, monkeypatch):
+    store = FakeDispatch()
+
+    def apply(self, chunk):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(sd.RunMirror, "apply", apply)
+
+    def sleeper(seconds):
+        claim = store.claim("w1")
+        if claim is not None:
+            store.renew(claim, [sd.Chunk("draft.md", 0, b"x")])
+
+    runner = sd.RemoteRunner(store, tmp_path, deadline_s=60, poll_s=1, sleeper=sleeper)
+    run = runner(EVENT, threading.Event())
+    assert run.error == "could not write the review's files: OSError"
+    assert store.rows[1]["cancel"]
+
+
+def test_a_failed_drop_still_returns_the_review(tmp_path):
+    store = FakeDispatch()
+    lines: list[str] = []
+
+    def forget(run_id):
+        raise sd.DispatchError("could not drop a review run")
+
+    store.forget = forget
+
+    def sleeper(seconds):
+        claim = store.claim("w1")
+        if claim is not None:
+            store.finish(claim, sd.run_to_json(ReviewRun(True, _report())), [])
+
+    runner = sd.RemoteRunner(
+        store, tmp_path, deadline_s=60, poll_s=1, sleeper=sleeper, log=lines.append
+    )
+    assert runner(EVENT, threading.Event()) == ReviewRun(True, _report())
+    assert "review run 1 not dropped" in lines[0]
+
+
+def test_retries_stop_at_the_deadline_and_never_sleep_after_the_last(tmp_path):
+    store = FakeDispatch()
+    store.fail = ["poll"] * 5
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleeper(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=10,
+        claim_wait_s=0,
+        poll_s=8,
+        clock=lambda: now[0],
+        sleeper=sleeper,
+    )
+    runner(EVENT, threading.Event())
+    assert sleeps == [8, 2]
+    store.fail = ["poll"] * 5
+    sleeps.clear()
+    now[0] = 0.0
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=10**6,
+        poll_s=1,
+        clock=lambda: now[0],
+        sleeper=sleeper,
+    )
+    runner(EVENT, threading.Event())
+    assert sleeps == [1, 2, 4, 8]
+
+
+def test_failed_claims_are_not_idle_and_end_the_worker_with_a_failure(tmp_path):
+    store = FakeDispatch()
+    store.fail = ["claim"] * 100
+    ticks = iter(range(0, 10_000, 10))
+    lines: list[str] = []
+    code = sd.serve_worker(
+        store,
+        _writing_runner(),
+        tmp_path,
+        worker="w1",
+        idle_exit_s=5,
+        fail_exit_s=100,
+        clock=lambda: next(ticks),
+        sleeper=lambda s: None,
+        log=lines.append,
+    )
+    assert code == 1
+    assert lines[-1].endswith("unreachable, exiting")
+
+
+def test_idle_counts_again_from_the_first_answered_claim(tmp_path):
+    store = FakeDispatch()
+    store.fail = ["claim"] * 3
+    ticks = iter(range(0, 10_000, 10))
+    lines: list[str] = []
+    code = sd.serve_worker(
+        store,
+        _writing_runner(),
+        tmp_path,
+        worker="w1",
+        idle_exit_s=25,
+        fail_exit_s=1000,
+        clock=lambda: next(ticks),
+        sleeper=lambda s: None,
+        log=lines.append,
+    )
+    assert code == 0
+    assert lines[-1] == "atlas-reviewer worker: idle, exiting"
+    assert sum("could not claim" in line for line in lines) == 3
+
+
+def test_a_run_that_cannot_be_set_up_fails_and_the_worker_goes_on(tmp_path):
+    store = FakeDispatch()
+    # A file where the round-log directory must go.
+    (tmp_path / "rounds").write_bytes(b"")
+    claim = _claimed(store, tmp_path)
+    ran: list[bool] = []
+    sd.run_claimed(
+        store,
+        lambda event, cancel: ran.append(True) or ReviewRun(True, _report()),
+        tmp_path,
+        claim,
+        stop=threading.Event(),
+        log=lambda line: None,
+    )
+    assert not ran
+    assert store.rows[claim.run_id]["result"]["error"].startswith(
+        "the worker could not set up the run"
+    )
+
+
+def test_a_new_sprite_record_is_sent_before_the_renewal_is_due(tmp_path):
+    store = FakeDispatch()
+    sd_state["worker"] = tmp_path
+    claim = _claimed(store, tmp_path)
+    seen = threading.Event()
+
+    def block(cancel):
+        for _ in range(200):
+            if any(
+                name == f"state/{RUNNER_LEDGER}"
+                for op, sent in store.calls
+                if op == "renew"
+                for name, _ in sent
+            ):
+                seen.set()
+                return
+            time.sleep(0.01)
+
+    sd.run_claimed(
+        store,
+        _writing_runner(block=block),
+        tmp_path,
+        claim,
+        stop=threading.Event(),
+        renew_s=3600,
+        log=lambda line: None,
+    )
+    assert seen.is_set()
+
+
+def test_a_file_that_cannot_be_read_does_not_hold_the_result(tmp_path, monkeypatch):
+    store = FakeDispatch()
+    claim = _claimed(store, tmp_path)
+    lines: list[str] = []
+
+    def runner(event, cancel):
+        (run_dir(tmp_path, event) / "draft.md").write_bytes(b"x")
+        monkeypatch.setattr(sd.FileTail, "take", lambda self, limit=None: None)
+        return ReviewRun(True, _report())
+
+    sd.run_claimed(
+        store, runner, tmp_path, claim, stop=threading.Event(), log=lines.append
+    )
+    assert store.rows[claim.run_id]["state"] == sd.DONE
+    assert "finishes without the rest of draft.md" in lines[-1]
