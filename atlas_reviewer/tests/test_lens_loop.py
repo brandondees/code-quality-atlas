@@ -6278,7 +6278,7 @@ def test_evidence_still_running_at_the_bound_is_not_awaited_further():
     bound expires lands nothing, and the attempt keeps its answer."""
     pending = [_DeferredEvidence("grounding pass", lambda: False, lambda wait: "")]
     started = time.monotonic()
-    assert _await_evidence(pending, 0.05) is None
+    assert _await_evidence(pending, 0.05, FakeClock()) is None
     assert pending == []
     assert time.monotonic() - started < 5
 

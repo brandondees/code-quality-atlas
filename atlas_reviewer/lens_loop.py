@@ -3268,9 +3268,10 @@ def _pending_evidence_note(deferred: Sequence[_DeferredEvidence]) -> str:
     """The first turn's note that some of the review's tool evidence is
     still being gathered on another runner (D1242)."""
     what = " and the ".join(item.what for item in deferred)
+    verb = "are" if len(deferred) > 1 else "is"
     return (
-        f"\n\nThe review's {what} is still running on a separate runner. "
-        "Its evidence will be added to this conversation as soon as it "
+        f"\n\nThe review's {what} {verb} still running on a separate runner. "
+        "The evidence will be added to this conversation as soon as it "
         "lands. Start reviewing now; your final answer must account for "
         "that evidence, and an answer given before it lands is handed "
         "back once with the evidence to revise."
@@ -3292,16 +3293,18 @@ def _land_ready_evidence(
     _append_user(messages, EVIDENCE_LANDED_LEAD + "\n\n" + _landed_text(ready))
 
 
-def _await_evidence(deferred: list[_DeferredEvidence], wait_s: float) -> str | None:
+def _await_evidence(
+    deferred: list[_DeferredEvidence], wait_s: float, clock: Clock
+) -> str | None:
     """Wait up to `wait_s` in all for every deferred pre-pass -- each
     render blocks on its memo's own bounded wait -- then clear the list
     and return the landed evidence; None when one is still running at the
     bound: the review's wall is spent, so there is no turn left to
     revise in."""
-    deadline = time.monotonic() + wait_s
+    deadline = clock.monotonic() + wait_s
     texts: list[str] = []
     for item in deferred:
-        text = item.text(max(deadline - time.monotonic(), 0.0))
+        text = item.text(max(deadline - clock.monotonic(), 0.0))
         if not item.ready():
             deferred.clear()
             return None
@@ -3421,7 +3424,7 @@ def _revise_with_evidence(
     gives back to the lens's own wall (the lens sat idle), and whether a
     revision turn was queued."""
     waited_from = clock.monotonic()
-    landed = _await_evidence(deferred, wait_s)
+    landed = _await_evidence(deferred, wait_s, clock)
     waited = clock.monotonic() - waited_from
     if landed is None:
         return waited, False
