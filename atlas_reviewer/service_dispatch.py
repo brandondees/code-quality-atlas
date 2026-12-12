@@ -112,6 +112,9 @@ CLAIM_FAIL_EXIT_S = 300.0
 # is sent within this long rather than at the next renewal, so a worker
 # that dies right after a create has most likely already sent it.
 LEDGER_CHECK_S = 1.0
+# After a failed renewal, how long a pending Sprite record waits before
+# the next early attempt (a due renewal still goes on time).
+RENEW_RETRY_S = 5.0
 # How long a queued run may wait for a worker before the coordinator
 # gives it up, on top of the review's own deadline.
 CLAIM_WAIT_S = 600.0
@@ -622,6 +625,10 @@ class RemoteRunner:
         process's own re-run of it, even when the database was down at
         boot."""
         with self._recover_lock:
+            # Two threads can both see the flag unset and queue here; the
+            # second must not abandon the run the first just submitted.
+            if self._recovered:
+                return 0
             left = self._store.abandon_open()
             self._recovered = True
             return left
@@ -724,7 +731,8 @@ class RemoteRunner:
             if waited >= self._wait_s:
                 self._stop_worker(run_id)
                 return ReviewRun(False, error="review deadline")
-            self._sleep(self._poll_s)
+            # The last poll falls at the deadline, never after it.
+            self._sleep(min(self._poll_s, max(0.0, until - self._clock())))
 
     def _retrying(self, call: Callable[[], Any], until: float) -> Any:
         """A store call, retried through a short outage: the run goes on
@@ -870,6 +878,7 @@ def run_claimed(
     thread.start()
     lost = False
     renewed = clock()
+    retry_at = 0.0
     while thread.is_alive():
         thread.join(min(LEDGER_CHECK_S, renew_s))
         if stop.is_set():
@@ -878,7 +887,10 @@ def run_claimed(
             break
         # A new Sprite record goes at once; the rest waits for the
         # renewal it rides on.
-        if clock() - renewed < renew_s and not ledger.pending:
+        # After a failed renewal a pending record waits RENEW_RETRY_S, so
+        # a store outage is not retried (and reconnected) every second.
+        early = ledger.pending and clock() >= retry_at
+        if clock() - renewed < renew_s and not early:
             continue
         renewed = clock()
         try:
@@ -892,6 +904,7 @@ def run_claimed(
             # The lease outlasts several missed renewals; the chunks not
             # sent are read again next time from the same offsets.
             log(f"atlas-reviewer worker: {exc}")
+            retry_at = clock() + RENEW_RETRY_S
             for tail in tails:
                 tail.rewind()
     thread.join()

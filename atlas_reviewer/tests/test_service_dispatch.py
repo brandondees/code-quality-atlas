@@ -1322,6 +1322,70 @@ def test_a_second_run_of_a_held_head_waits_for_the_first(store):
     assert store.claim("w2").run_id == second
 
 
+def test_recovery_runs_once_when_two_threads_ask_for_it(tmp_path):
+    """Round-3 review of #1230: a thread queued on the recovery lock
+    must not abandon the run the first thread submitted after it."""
+    store = FakeDispatch()
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+    real = store.abandon_open
+
+    def abandon_open():
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+        return real()
+
+    store.abandon_open = abandon_open
+    runner = sd.RemoteRunner(store, tmp_path, deadline_s=60)
+    first = threading.Thread(target=runner.recover)
+    first.start()
+    assert entered.wait(5)
+    second = threading.Thread(target=runner.recover)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert calls == [1]
+    assert runner.recover() == 0
+    assert calls == [1]
+
+
+def test_the_last_poll_falls_at_the_deadline(tmp_path):
+    store = FakeDispatch()
+    now = [0.0]
+    sleeps: list[float] = []
+    polls: list[float] = []
+    real = store.poll
+
+    def poll(run_id, after):
+        polls.append(now[0])
+        return real(run_id, after)
+
+    def sleeper(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+        store.claim("w1")  # claimed and never finished
+
+    store.poll = poll
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=9,
+        claim_wait_s=1,  # 10 s in all; claimed at the first sleep
+        poll_s=8,
+        clock=lambda: now[0],
+        sleeper=sleeper,
+    )
+    runner.recover()
+    run = runner(EVENT, threading.Event())
+    assert run.error == "review deadline"
+    assert sleeps == [8, 2]
+    assert polls == [0.0, 8.0, 10.0]
+
+
 def test_submits_wait_for_the_boot_recovery_to_succeed(tmp_path):
     store = FakeDispatch()
     store.submit(EVENT, b"", "left-by-the-last-process")
@@ -1545,6 +1609,33 @@ def test_a_new_sprite_record_is_sent_before_the_renewal_is_due(tmp_path):
         log=lambda line: None,
     )
     assert seen.is_set()
+
+
+def test_a_failed_renewal_holds_back_the_next_early_send(tmp_path, monkeypatch):
+    """Round-3 review of #1230: during a store outage a pending Sprite
+    record must not retry the renewal (and reconnect) every second."""
+    monkeypatch.setattr(sd, "LEDGER_CHECK_S", 0.01)
+    monkeypatch.setattr(sd, "RENEW_RETRY_S", 3600.0)
+    store = FakeDispatch()
+    sd_state["worker"] = tmp_path
+    claim = _claimed(store, tmp_path)
+    attempts: list[int] = []
+
+    def renew(claim, chunks, lease_s):
+        attempts.append(1)
+        raise sd.DispatchError("could not renew")
+
+    monkeypatch.setattr(store, "renew", renew)
+    sd.run_claimed(
+        store,
+        _writing_runner(block=lambda cancel: time.sleep(0.3)),
+        tmp_path,
+        claim,
+        stop=threading.Event(),
+        renew_s=3600,
+        log=lambda line: None,
+    )
+    assert len(attempts) == 1
 
 
 def test_a_file_that_cannot_be_read_does_not_hold_the_result(tmp_path, monkeypatch):
