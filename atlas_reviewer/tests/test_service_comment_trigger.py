@@ -505,6 +505,27 @@ def test_a_reviewed_head_remembered_only_as_seen_is_queued_again(tmp_path):
     assert (SHA_B, JobState.QUEUED, 13) in _jobs(board)
 
 
+def test_a_comment_after_a_failed_re_review_queues_the_head_again(tmp_path):
+    """A re-review leaves the done review's key in the seen set; when
+    that re-review fails, the next comment must retry the head, not be
+    dropped as a duplicate (PR #1093, 2026-12-12)."""
+    config = _config(tmp_path)
+    board = Board(tmp_path / "queue.json")
+    reader = _reader()
+    _deliver(config, board, _comment_body(comment_id=10), head_reader=reader)
+    _reviewed(board)
+    _deliver(config, board, _comment_body(comment_id=11), head_reader=reader)
+    _reviewed(board, JobState.FAILED)
+    assert _jobs(board) == [(SHA_B, JobState.FAILED, 11)]
+    again = _deliver(config, board, _comment_body(comment_id=12), head_reader=reader)
+    assert again.body == b"queued\n"
+    assert _jobs(board) == [(SHA_B, JobState.QUEUED, 12)]
+    replay = _deliver(config, board, _comment_body(comment_id=12), head_reader=reader)
+    assert replay.body == b"duplicate\n"
+    reloaded = Board(tmp_path / "queue.json")
+    assert _jobs(reloaded) == [(SHA_B, JobState.QUEUED, 12)]
+
+
 def test_a_redelivered_comment_does_not_review_the_head_again(tmp_path):
     """The comment that queued the review, and the comment that queued
     the re-review, are each acted on once."""
