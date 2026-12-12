@@ -28,6 +28,7 @@ named — but never cut: it goes in whole or is reported not run (#1054).
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
@@ -65,6 +66,9 @@ SUBJECT_CHARS = 200
 # `marker_for`). Kept as a literal here: conversation assembly does not
 # import the poster.
 SERVICE_POST_MARKER = "<!-- atlas-service-post: "
+# The error and partial posts' marker (`service_post.error_marker_for`):
+# the same prefix, the key, then ` error -->`. Keys hold no spaces.
+_ERROR_POST = re.compile(re.escape(SERVICE_POST_MARKER) + r"\S+ error -->")
 _BOT_SUFFIX = "[bot]"
 FOLDED_NOTE = (
     "> (An earlier review posted by this reviewer service, folded to its "
@@ -118,6 +122,8 @@ class Conversation:
     remarks_shown: int
     remarks_total: int
     inner_redactions: int = 0
+    # Service posts folded before any total budget cut, so a folded post
+    # the budget then drops is still counted.
     folded: int = 0
 
 
@@ -398,11 +404,15 @@ class _Prepared:
 def is_service_post(remark: Remark) -> bool:
     """A review this service posted: a review (not a comment) whose body
     carries the post marker, by a `[bot]` login. REST never gives a
-    person a `[bot]` login, so a person pasting the marker is not folded."""
+    person a `[bot]` login, so a person pasting the marker is not folded.
+    An error or partial post (its marker ends ` error -->`) is not one:
+    it is short, it is never folded, and it never stands in for the
+    newest review."""
     return (
         remark.source_id.startswith("review:")
         and remark.author.endswith(_BOT_SUFFIX)
         and SERVICE_POST_MARKER in remark.body
+        and _ERROR_POST.search(remark.body) is None
     )
 
 
@@ -413,9 +423,10 @@ def _prepare_remarks(
     ordered = tuple(sorted(remarks, key=lambda r: (r.at == "", r.at, r.source_id)))
     posts = [i for i, r in enumerate(ordered) if is_service_post(r)]
     folded = frozenset(posts[:-1])
+    # A folded post's body is never shown; its slot holds an empty text.
+    no_body = redactor("")
     bodies = tuple(
-        redactor("") if i in folded else redactor(r.body, cap)
-        for i, r in enumerate(ordered)
+        no_body if i in folded else redactor(r.body, cap) for i, r in enumerate(ordered)
     )
     blocks = tuple(
         _folded(r) if i in folded else _remark(r, b)

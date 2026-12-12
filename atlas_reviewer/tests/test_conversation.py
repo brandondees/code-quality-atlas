@@ -225,6 +225,19 @@ def test_the_fold_marker_is_the_posters_own():
     assert service_post.marker_for("k").startswith(SERVICE_POST_MARKER)
 
 
+def test_an_error_post_neither_folds_nor_counts_as_the_newest():
+    """An error or partial post carries the error marker: the last real
+    review before it stays whole, and the short error post stays as is."""
+    from atlas_reviewer import service_post
+
+    error = f"{service_post.error_marker_for('r#1#abc')}\nrefused"
+    c = build(remarks=[post(1), post(2), post(3, body=error)])
+    assert c.folded == 1
+    assert "finding 1 " not in c.text.text
+    assert "finding 2 " * 500 in c.text.text
+    assert error.splitlines()[1] in c.text.text
+
+
 def test_one_service_post_is_never_folded():
     c = build(remarks=[post(1)])
     assert c.folded == 0
