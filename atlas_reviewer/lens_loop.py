@@ -1428,6 +1428,38 @@ def diff_prefix_for(
     )
 
 
+def context_prefix_for(
+    job: LensJob, limits: Limits, model: LensModel
+) -> SharedPrefix | None:
+    """The shared block an attempt still starts with when the diff pages
+    (D1239): the paged path's shared system text -- the paged
+    instructions, the fence rule and the Finding contract, no lens name
+    or body -- and the first turn's review-stable context, with an empty
+    diff. Every lens of a review that pages sends this block
+    byte-identically, so the cache-write barrier makes one write of it and
+    the rest read it, as on the diff-prefix path. Before this, a paged
+    review sent the lens body first and the review-wide context after it,
+    so no two lenses shared a prefix: #1093's 2026-12-12 strong-tier run
+    wrote the same ~172K-token PR conversation 31 times, $21.08 of its
+    $23.27.
+
+    None when the review turned the shared prefix off
+    (`diff_prefix_share` 0), the job has no shared context to share, or
+    the model names no input room -- the same gate the diff prefix has,
+    so a model the loop cannot size keeps the paged layout whole. It
+    attests nothing: the diff still pages through `diff_file`, and the
+    caller keeps its coverage bookkeeping on the paged path."""
+    if not limits.diff_prefix_share or not job.shared_context:
+        return None
+    if input_room_tokens(model) is None:
+        return None
+    return SharedPrefix(
+        "\n\n".join((INSTRUCTIONS, fence_rule(job.nonce), job.contract)),
+        "",
+        job.shared_context,
+    )
+
+
 def input_room_tokens(model: LensModel) -> int | None:
     """The input room the model names, or None when it cannot say: the
     model's resolved per-call input cap, in tokens. The loop budgets the
@@ -3140,7 +3172,11 @@ def run_attempt(
     possible committed secret a tool result
     reports (location and pattern, never the value) is appended to `secrets`."""
     limits = spend.limits
-    prefix, prefix_note = diff_prefix_for(job, limits, model)
+    diff_prefix, prefix_note = diff_prefix_for(job, limits, model)
+    # A diff that pages still shares the review-wide context (D1239):
+    # `prefix` is the block the request opens with and the barrier keys
+    # on, `diff_prefix` alone says the diff arrived whole in it.
+    prefix = diff_prefix or context_prefix_for(job, limits, model)
     system = (
         lens_skill(job.lens, job.body, retry_of)
         if prefix is not None
@@ -3195,9 +3231,9 @@ def run_attempt(
             }
         ),
         secrets=[] if secrets is None else secrets,
-        prefixed=prefix is not None,
+        prefixed=diff_prefix is not None,
         prefix_note=prefix_note,
-        read_source=prefix is not None,
+        read_source=diff_prefix is not None,
         setup_failed=bridge.setup_failed,
     )
     retry_request: TurnRequest | None = None

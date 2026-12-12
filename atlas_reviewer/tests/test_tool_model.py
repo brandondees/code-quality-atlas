@@ -1893,6 +1893,24 @@ def test_a_context_free_prefix_keeps_the_breakpoint_on_the_diff_part():
     assert len(parts) == 3
 
 
+def test_a_paged_reviews_context_block_sends_no_empty_diff_part():
+    """D1239: a context-only prefix (the diff pages) sends the context as
+    the first part, breakpoint on it, and no empty diff part -- an empty
+    text part is refused upstream."""
+    lens, fake = model(reply(completion("ok")))
+    request = prefixed_request(context="shared context")
+    assert request.prefix is not None
+    lens.turn(replace(request, prefix=replace(request.prefix, diff="")))
+    parts = sent(fake)["messages"][1]["content"]
+    assert parts[0] == {
+        "type": "text",
+        "text": "shared context",
+        "cache_control": {"type": "ephemeral"},
+    }
+    assert all(part["text"] for part in parts)
+    assert parts[1]["text"] == lens_skill(LENS, BODY)
+
+
 def test_the_prefix_priced_turn_still_bounds_the_input_from_the_meter():
     """The prefix rides the same pricing path: the byte-bound first turn
     counts the prefix's bytes, and a later turn's bound is the reported

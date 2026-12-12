@@ -695,7 +695,12 @@ def _messages(request: TurnRequest, caching: bool) -> list[dict[str, Any]]:
 def _prefixed_messages(request: TurnRequest, caching: bool) -> list[dict[str, Any]]:
     prefix = request.prefix
     assert prefix is not None
-    parts: list[dict[str, Any]] = [{"type": "text", "text": prefix.diff}]
+    # A paged review's prefix holds the context alone (D1239): an empty
+    # text part is refused upstream, so the diff part is sent only when
+    # there is a diff.
+    parts: list[dict[str, Any]] = (
+        [{"type": "text", "text": prefix.diff}] if prefix.diff else []
+    )
     if prefix.context:
         # The first turn's review-stable half rides behind the same
         # breakpoint as the diff (speed item 4); the breakpoint sits on
