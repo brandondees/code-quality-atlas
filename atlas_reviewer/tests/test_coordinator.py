@@ -9552,9 +9552,9 @@ def test_the_round_record_names_the_commands_that_were_slow():
     each command the bound killed or the review skipped for being slow,
     the skipped subset, and the commands that ran or that CI backed. A
     scoped run's result carries the rewritten line, and the key is still
-    the plan's. A command not run for another reason (the runner ended)
-    lands in no list. No outcome, a failed pass, or results that do not
-    line up with the plan record None."""
+    the plan's. No outcome, a failed pass, the fallback a runner that
+    ended leaves, or results that do not line up with the plan record
+    None."""
     from atlas_reviewer.coordinator import GROUNDING_RUNNER_ENDED, _grounding_slow
     from atlas_reviewer.grounding import (
         TIMED_OUT_NOTE,
@@ -9570,18 +9570,17 @@ def test_the_round_record_names_the_commands_that_were_slow():
         return GroundingCommand("test", line, "pytest", ".github/workflows/ci.yml")
 
     killed, skipped, clean = command("pytest a"), command("pytest b"), command("ruff .")
-    backed, ended = command("mypy"), command("pytest c")
+    backed = command("mypy")
     scoped = GroundingCommand(
         "lint", "ruff -- calc.py", "ruff", ".github/workflows/ci.yml"
     )
     outcome = GroundingOutcome(
-        GroundingPlan((killed, skipped, clean, backed, ended)),
+        GroundingPlan((killed, skipped, clean, backed)),
         (
             GroundingResult(killed, note=TIMED_OUT_NOTE),
             GroundingResult(skipped, note=SKIPPED_SLOW_LEAD + "2 reviews"),
             GroundingResult(scoped, exit=0),
             GroundingResult(backed, via="ci / gate"),
-            GroundingResult(ended, note=GROUNDING_RUNNER_ENDED),
         ),
     )
     k = command_key
@@ -9590,6 +9589,19 @@ def test_the_round_record_names_the_commands_that_were_slow():
         (k(skipped),),
         (k(clean), k(backed)),
     )
+    # The preflight's fallback, kept when the runner ended before the
+    # pass ran: its skip and CI-backed rows are display, not a pass, so
+    # the round records nothing -- no skip counted, no streak ended.
+    ended = command("pytest c")
+    fallback = GroundingOutcome(
+        GroundingPlan((skipped, backed, ended)),
+        (
+            GroundingResult(skipped, note=SKIPPED_SLOW_LEAD + "2 reviews"),
+            GroundingResult(backed, via="ci / gate"),
+            GroundingResult(ended, note=GROUNDING_RUNNER_ENDED),
+        ),
+    )
+    assert _grounding_slow(fallback) == (None, (), ())
     assert "pytest" not in "".join(_grounding_slow(outcome)[0] or ())
     assert _grounding_slow(None) == (None, (), ())
     assert _grounding_slow(GroundingOutcome(GroundingPlan(()), failure="lost")) == (

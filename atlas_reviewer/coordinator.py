@@ -4847,11 +4847,19 @@ def _grounding_slow(
     identity): the commands the per-command bound killed or the review
     skipped for being slow, the skipped subset, and the commands that
     ran to an exit or that CI backed. None when no pass outcome was kept,
-    the pass itself failed, or its results do not line up with its plan:
-    such a round says nothing about any command's pace."""
+    the pass itself failed, the background runner ended before the pass
+    ran (the kept outcome is the preflight's fallback), or its results do
+    not line up with its plan: such a round says nothing about any
+    command's pace."""
     if grounding is None or grounding.failure:
         return None, (), ()
-    if len(grounding.plan.commands) != len(grounding.results):
+    if len(grounding.plan.commands) != len(grounding.results) or any(
+        result.note == GROUNDING_RUNNER_ENDED for result in grounding.results
+    ):
+        # A runner that ended before the pass ran leaves the preflight's
+        # fallback: its skipped and CI-backed results are display, not a
+        # pass, so the round neither advances a skip count nor ends a
+        # streak (round-1 review of #1244).
         return None, (), ()
     pairs = zip(grounding.plan.commands, grounding.results, strict=True)
     slow: list[str] = []
