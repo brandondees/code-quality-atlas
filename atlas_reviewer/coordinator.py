@@ -170,6 +170,7 @@ from atlas_reviewer.grounding import (
     GroundingPlan,
     GroundingResult,
     ci_backed_results,
+    command_key,
     grounding_coverage_lines,
     grounding_plan,
     merge_grounding_results,
@@ -4839,27 +4840,36 @@ def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock 
 
 def _grounding_slow(
     grounding: GroundingOutcome | None,
-) -> tuple[tuple[str, ...] | None, tuple[str, ...]]:
-    """The round record's slow-command fields (D1244): every command the
-    pass's per-command bound killed or that the review skipped for being
-    slow, and the skipped subset. None when no pass outcome was kept, or
-    the pass itself failed: such a round says nothing about any
-    command's pace, so it neither extends nor ends a streak."""
+) -> tuple[tuple[str, ...] | None, tuple[str, ...], tuple[str, ...]]:
+    """The round record's slow-command fields (D1244), by `command_key` of
+    each declared command as the plan parsed it (a scoped run's result
+    carries the rewritten line; the plan's own command is the stable
+    identity): the commands the per-command bound killed or the review
+    skipped for being slow, the skipped subset, and the commands that
+    ran to an exit or that CI backed. None when no pass outcome was kept,
+    the pass itself failed, or its results do not line up with its plan:
+    such a round says nothing about any command's pace."""
     if grounding is None or grounding.failure:
-        return None, ()
-    timed_out = [
-        result.command.command
-        for result in grounding.results
-        if result.note == TIMED_OUT_NOTE
-    ]
-    skipped = [
-        result.command.command
-        for result in grounding.results
-        if result.note.startswith(SKIPPED_SLOW_LEAD)
-    ]
+        return None, (), ()
+    if len(grounding.plan.commands) != len(grounding.results):
+        return None, (), ()
+    pairs = zip(grounding.plan.commands, grounding.results, strict=True)
+    slow: list[str] = []
+    skipped: list[str] = []
+    ran: list[str] = []
+    for command, result in pairs:
+        key = command_key(command)
+        if result.note == TIMED_OUT_NOTE:
+            slow.append(key)
+        elif result.note.startswith(SKIPPED_SLOW_LEAD):
+            slow.append(key)
+            skipped.append(key)
+        elif result.ran or result.via:
+            ran.append(key)
     return (
-        tuple(dict.fromkeys([*timed_out, *skipped])),
+        tuple(dict.fromkeys(slow)),
         tuple(dict.fromkeys(skipped)),
+        tuple(dict.fromkeys(ran)),
     )
 
 
@@ -5511,7 +5521,7 @@ def _round_record(
         if decision.reuse and not decision.gained_findings
     }
     stop = _first_limit_stop(review)
-    slow, skipped = _grounding_slow(review.grounding)
+    slow, skipped, ran = _grounding_slow(review.grounding)
     record = fit_record(
         RoundRecord(
             event.repo,
@@ -5528,6 +5538,7 @@ def _round_record(
             evidence_digest=evidence_digest or "",
             grounding_slow=slow,
             grounding_skipped=skipped,
+            grounding_ran=ran,
         )
     )
     if review.carried_omitted:

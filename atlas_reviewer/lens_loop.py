@@ -2870,7 +2870,7 @@ class SharedGrounding:
     lenses: frozenset[str] = frozenset()
     budget_s: float | None = None
     # The commands this review skips for timing out in its earlier
-    # rounds (D1244), command line -> not-run note; every pass of the
+    # rounds (D1244), `command_key` -> not-run note; every pass of the
     # review applies it, whichever runner runs the pass.
     slow: Mapping[str, str] = field(default_factory=dict)
     _background: bool = False

@@ -4493,7 +4493,9 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
     """D1244: a group's mutant chunks run side by side, up to
     `SWEEP_PARALLEL`, and their verdicts come back in the group's own
     order. The stand-in chunk waits on a barrier only all three chunks
-    together can pass, so a serial sweep would break it."""
+    together can pass, so a serial sweep would break it, and the first
+    chunk finishes after a later one, so the order is the plan's and
+    not the completion order."""
     import threading
 
     from atlas_reviewer import bridge as bridge_module
@@ -4501,9 +4503,18 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
     barrier = threading.Barrier(3, timeout=10)
     real = bridge_module.Bridge._sweep_spec
 
+    first = threading.Event()
+
     def together(self, group, spec, limits, budget_s, started, clock):
         barrier.wait()
-        return real(self, group, spec, limits, budget_s, started, clock)
+        # The group's first chunk finishes last: it waits until a later
+        # one has returned, so order by completion would put it last.
+        if spec == group.specs[0]:
+            assert first.wait(timeout=10)
+            return real(self, group, spec, limits, budget_s, started, clock)
+        verdict = real(self, group, spec, limits, budget_s, started, clock)
+        first.set()
+        return verdict
 
     monkeypatch.setattr(bridge_module.Bridge, "_sweep_spec", together)
     assert bridge_module.SWEEP_PARALLEL >= 3

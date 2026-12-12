@@ -707,7 +707,9 @@ SUITE = "python -m pytest tests/ -q"
 
 
 def test_the_slow_command_fields_round_trip_and_an_old_line_reads_as_none():
-    stored = record(grounding_slow=(SUITE,), grounding_skipped=(SUITE,))
+    stored = record(
+        grounding_slow=(SUITE,), grounding_skipped=(SUITE,), grounding_ran=("lint",)
+    )
     assert _parse(json.dumps(_dump(stored))) == stored
     old = _dump(record())
     assert "grounding_slow" not in old
@@ -716,15 +718,22 @@ def test_the_slow_command_fields_round_trip_and_an_old_line_reads_as_none():
     assert _parse(json.dumps(_dump(ran_clean))).grounding_slow == ()
 
 
-def test_a_damaged_slow_command_list_reads_as_absent_and_keeps_the_record():
-    data = _dump(record())
-    data["grounding_slow"] = [1, 2]
-    data["grounding_skipped"] = [SUITE]
+@pytest.mark.parametrize(
+    "damaged", ["grounding_slow", "grounding_skipped", "grounding_ran"]
+)
+def test_a_damaged_slow_command_list_reads_as_absent_and_keeps_the_record(damaged):
+    """Any one damaged list drops all three, so a damaged skip list can
+    never turn a skipped round into timeout evidence."""
+    data = _dump(
+        record(grounding_slow=(SUITE,), grounding_skipped=(SUITE,), grounding_ran=())
+    )
+    data[damaged] = [1, 2]
     parsed = _parse(json.dumps(data))
     assert parsed is not None
     assert parsed.findings == record().findings
     assert parsed.grounding_slow is None
     assert parsed.grounding_skipped == ()
+    assert parsed.grounding_ran == ()
 
 
 def test_a_record_cut_to_fit_keeps_its_slow_commands():
@@ -740,7 +749,8 @@ def test_a_record_cut_to_fit_keeps_its_slow_commands():
 
 
 def _rounds(*marks: str | None) -> list[RoundRecord]:
-    """Rounds oldest first: "T" timed out, "S" skipped, "" ran clean, None
+    """Rounds oldest first: "T" timed out, "S" skipped, "R" ran to an
+    exit, "-" recorded a pass that did not run it (runner ended), None
     recorded no pass."""
     out = []
     for mark in marks:
@@ -749,8 +759,9 @@ def _rounds(*marks: str | None) -> list[RoundRecord]:
         else:
             out.append(
                 record(
-                    grounding_slow=(SUITE,) if mark else (),
+                    grounding_slow=(SUITE,) if mark in ("T", "S") else (),
                     grounding_skipped=(SUITE,) if mark == "S" else (),
+                    grounding_ran=(SUITE,) if mark == "R" else (),
                 )
             )
     return out
@@ -758,7 +769,7 @@ def _rounds(*marks: str | None) -> list[RoundRecord]:
 
 def test_one_timeout_is_not_enough_to_skip():
     assert rounds.slow_commands(_rounds("T")) == {}
-    assert rounds.slow_commands(_rounds("T", "", "T")) == {}
+    assert rounds.slow_commands(_rounds("T", "R", "T")) == {}
 
 
 def test_two_timeouts_in_a_row_skip_the_command_with_a_named_note():
@@ -773,7 +784,14 @@ def test_a_round_with_no_pass_neither_extends_nor_breaks_the_streak():
 
 
 def test_a_clean_run_ends_the_streak():
-    assert rounds.slow_commands(_rounds("T", "T", "")) == {}
+    assert rounds.slow_commands(_rounds("T", "T", "R")) == {}
+
+
+def test_a_pass_that_did_not_run_the_command_neither_ends_nor_extends_it():
+    """A round whose runner ended before the command ran says nothing
+    about its pace: the streak passes over it."""
+    assert list(rounds.slow_commands(_rounds("T", "-", "T"))) == [SUITE]
+    assert rounds.slow_commands(_rounds("T", "-")) == {}
 
 
 def test_the_command_runs_again_after_the_retry_count_of_skips():

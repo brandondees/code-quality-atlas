@@ -9536,48 +9536,72 @@ def test_a_command_skipped_for_being_slow_needs_no_runner():
     twice is skipped, so when it is the only command left the review
     provisions no grounding runner for it."""
     from atlas_reviewer.coordinator import _grounding_preflight
+    from atlas_reviewer.grounding import GroundingCommand, command_key
 
-    slow = {"ruff check .": "skipped: it timed out in the last 2 reviews"}
+    # The key is the workflow's own line, before ruff's scoping rewrite.
+    key = command_key(
+        GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
+    )
+    slow = {key: "skipped: it timed out in the last 2 reviews"}
     assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, slow) is None
     assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, {}) is not None
 
 
 def test_the_round_record_names_the_commands_that_were_slow():
-    """D1244: the record keeps each command the bound killed or the
-    review skipped for being slow, and the skipped subset; a review with
-    no pass outcome, or whose pass failed, records None so it neither
-    extends nor ends a streak."""
-    from atlas_reviewer.coordinator import _grounding_slow
+    """D1244: the record keeps, by opaque key of the plan's own command,
+    each command the bound killed or the review skipped for being slow,
+    the skipped subset, and the commands that ran or that CI backed. A
+    scoped run's result carries the rewritten line, and the key is still
+    the plan's. A command not run for another reason (the runner ended)
+    lands in no list. No outcome, a failed pass, or results that do not
+    line up with the plan record None."""
+    from atlas_reviewer.coordinator import GROUNDING_RUNNER_ENDED, _grounding_slow
     from atlas_reviewer.grounding import (
         TIMED_OUT_NOTE,
         GroundingCommand,
         GroundingOutcome,
         GroundingPlan,
         GroundingResult,
+        command_key,
     )
     from atlas_reviewer.rounds import SKIPPED_SLOW_LEAD
 
     def command(line: str) -> GroundingCommand:
         return GroundingCommand("test", line, "pytest", ".github/workflows/ci.yml")
 
-    killed, skipped, clean = command("pytest a"), command("pytest b"), command("ruff")
+    killed, skipped, clean = command("pytest a"), command("pytest b"), command("ruff .")
+    backed, ended = command("mypy"), command("pytest c")
+    scoped = GroundingCommand(
+        "lint", "ruff -- calc.py", "ruff", ".github/workflows/ci.yml"
+    )
     outcome = GroundingOutcome(
-        GroundingPlan((killed, skipped, clean)),
+        GroundingPlan((killed, skipped, clean, backed, ended)),
         (
             GroundingResult(killed, note=TIMED_OUT_NOTE),
             GroundingResult(skipped, note=SKIPPED_SLOW_LEAD + "2 reviews"),
-            GroundingResult(clean, exit=0),
+            GroundingResult(scoped, exit=0),
+            GroundingResult(backed, via="ci / gate"),
+            GroundingResult(ended, note=GROUNDING_RUNNER_ENDED),
         ),
     )
-    assert _grounding_slow(outcome) == (("pytest a", "pytest b"), ("pytest b",))
-    assert _grounding_slow(None) == (None, ())
+    k = command_key
+    assert _grounding_slow(outcome) == (
+        (k(killed), k(skipped)),
+        (k(skipped),),
+        (k(clean), k(backed)),
+    )
+    assert "pytest" not in "".join(_grounding_slow(outcome)[0] or ())
+    assert _grounding_slow(None) == (None, (), ())
     assert _grounding_slow(GroundingOutcome(GroundingPlan(()), failure="lost")) == (
         None,
         (),
+        (),
     )
-    assert _grounding_slow(
-        GroundingOutcome(GroundingPlan((clean,)), (GroundingResult(clean, exit=0),))
-    ) == ((), ())
+    assert _grounding_slow(GroundingOutcome(GroundingPlan((clean, killed)), ())) == (
+        None,
+        (),
+        (),
+    )
 
 
 def test_the_review_reads_its_slow_commands_from_this_pull_requests_rounds(tmp_path):
