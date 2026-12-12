@@ -1,0 +1,53 @@
+# Review workers (D1230, plan §7.3). A third app beside the controller in
+# fly.toml and the webhook service in fly.service.toml, from the same
+# image. Each Machine runs `atlas-reviewer worker`: it claims review runs
+# the service hands out through Postgres (ATLAS_REVIEW_DISPATCH=postgres
+# on the service), and exits after a minute with nothing to claim.
+# The service starts stopped Machines when runs wait (service_pool.py).
+# Runbook: atlas_reviewer/deploy-workers.md
+
+app = "atlas-reviewer-workers"
+primary_region = "iad"
+# A stop gives the running review time to cancel and clean up its
+# Sprites, as on the service (#1142). The worker passes the stop to its
+# review, which then fails with a named reason rather than vanishing.
+kill_signal = "SIGINT"
+kill_timeout = "300s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[processes]
+  worker = "worker"
+
+# `never`: a worker that exits idle must leave its Machine stopped, where
+# it bills only its root filesystem. Any policy that restarts after a
+# clean exit would keep an idle Machine running, and billing, for ever.
+[[restart]]
+  policy = "never"
+  processes = ["worker"]
+
+[env]
+  # The run's files live here only while the worker holds the run; the
+  # service keeps the copy that counts (D1230), so no volume.
+  ATLAS_REVIEWER_STATE_DIR = "/home/atlas/state"
+  # The run inputs listener on the service, over Fly's private network
+  # (D1232). Not in the service's [http_service], so nothing public
+  # reaches it.
+  ATLAS_COORDINATOR_URL = "http://atlas-reviewer-service.internal:8081"
+  # The model route, as on the service: the worker's child reads these,
+  # and the service's own values do not reach it (fly.service.toml).
+  ATLAS_MODEL_STRONG = "anthropic/claude-sonnet-5.5"
+  ATLAS_MODEL_STRONG_WALL_FACTOR = "2"
+
+# No [http_service] and no [[services]]: a worker takes no inbound
+# traffic. It reaches out to Postgres, the service's private port,
+# Sprites and the model provider.
+
+# 2 CPUs: a worker runs one review child at a time, and the child's
+# lens fan-out is CPU-bound between model calls. 2048 MB as on the
+# service: a child was OOM-killed at 830 MB on 1024 MB (D1220).
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "2048mb"
+  processes = ["worker"]

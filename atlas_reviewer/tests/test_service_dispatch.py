@@ -1036,6 +1036,15 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     # The listener answers only while the run's lease is live (D1232).
     assert runner._registry._held == runner._store.held
     assert "run inputs served on port 8081" in lines[0]
+    assert "worker pool scaler is off" in lines[1]
+    assert runner._wake is None
+    pooled = {**env, "ATLAS_WORKER_APP": "w", "ATLAS_WORKER_FLY_TOKEN": "t"}
+    runner = _remote(service, tmp_path, pooled)
+    assert runner._wake is not None and runner._wake.__self__.__class__.__name__ == (
+        "PoolScaler"
+    )
+    with pytest.raises(service.ServiceError, match="ATLAS_WORKER_FLY_TOKEN"):
+        _remote(service, tmp_path, {**env, "ATLAS_WORKER_APP": "w"})
     with pytest.raises(service.ServiceError, match="8080"):
         _remote(service, tmp_path, {**env, "ATLAS_JOB_INPUTS_PORT": "8080"})
 
@@ -1070,7 +1079,8 @@ def test_remote_runner_abandons_earlier_runs_at_boot(
         service, tmp_path, {"DATABASE_URL": "postgresql://u@db/x"}, lines.append
     )
     assert isinstance(runner, sd.RemoteRunner)
-    rest = lines[1:]
+    # After the inputs port and the scaler-off line.
+    rest = lines[2:]
     assert (rest[0] if rest else None) is None if logged is None else logged in rest[0]
 
 
@@ -1698,6 +1708,31 @@ def test_a_file_that_cannot_be_read_does_not_hold_the_result(tmp_path, monkeypat
 # -- the run inputs (D1232) ------------------------------------------------------------
 
 
+def test_the_runner_wakes_the_pool_while_its_run_waits(tmp_path):
+    store = FakeDispatch()
+    wakes: list[int] = []
+    polls = [0]
+
+    def sleeper(seconds):
+        polls[0] += 1
+        if polls[0] == 3:
+            claim = store.claim("w1")
+            store.finish(claim, sd.run_to_json(ReviewRun(True)), [])
+
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=60,
+        poll_s=0,
+        sleeper=sleeper,
+        wake=lambda: wakes.append(polls[0]),
+    )
+    runner.recover()
+    assert runner(EVENT, threading.Event()).ok
+    # Once at submit, then on each poll that found the run still queued.
+    assert wakes == [0, 0, 1, 2]
+
+
 def test_a_run_whose_inputs_fail_is_never_submitted(tmp_path):
     from atlas_reviewer.service_jobinputs import JobRegistry
 
@@ -1951,6 +1986,26 @@ def test_a_claim_carries_the_runs_submit_token():
         store.submit(EVENT, b"", token)
         claim = store.claim("w1")
         assert claim is not None and claim.token == token
+    finally:
+        store.close()
+
+
+@needs_db
+def test_demand_counts_the_runs_that_need_a_worker():
+    EVENT2 = PrEvent("octo/repo", 7, "e" * 40)
+    EVENT3 = PrEvent("octo/repo", 7, "f" * 40)
+    store = PgTestDispatch()
+    try:
+        assert store.demand() == 0
+        store.submit(EVENT, b"", _token())
+        store.submit(EVENT2, b"", _token())
+        cancelled = store.submit(EVENT3, b"", _token())
+        store.cancel(cancelled)  # abandoned at once: needs no worker
+        assert store.demand() == 2
+        claim = store.claim("w1")
+        assert claim is not None and store.demand() == 2  # claimed, still needs one
+        store.finish(claim, sd.run_to_json(ReviewRun(True)), [])
+        assert store.demand() == 1
     finally:
         store.close()
 
