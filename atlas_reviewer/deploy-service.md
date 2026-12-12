@@ -520,7 +520,8 @@ repository, from a requester the repository's requester policy admits
 (issue #1052: the `review_requesters:` line of the default-branch
 `REVIEW.md`, defaulting to the repository's owner or the one login
 `ATLAS_REVIEW_COMMAND_LOGIN` names), whose trimmed body is exactly
-`/atlas review`, queues the usual review of the pull request's current
+`/atlas review` (or that command followed only by the footer Claude Code
+appends to its comments, issue #1241), queues the usual review of the pull request's current
 head — the queue's dedupe and the head-change policy decide from there
 as a `pull_request` delivery's would, with one difference (issue #1112):
 a comment on a current head whose review has already finished queues

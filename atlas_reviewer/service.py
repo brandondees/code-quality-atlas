@@ -14,7 +14,8 @@ One ``issue_comment`` delivery is more than acknowledged: a ``created``
 comment on an open, non-draft pull request in an allowlisted repository,
 posted by the repository's owner (or the one login
 ``ATLAS_REVIEW_COMMAND_LOGIN`` names), whose trimmed body is exactly
-``/atlas review``, queues the usual review of the pull request's current
+``/atlas review`` (or that command followed only by the Claude Code
+footer, issue #1241), queues the usual review of the pull request's current
 head -- the one review the service runs on request (D105).
 """
 
