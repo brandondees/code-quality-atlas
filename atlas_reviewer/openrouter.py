@@ -1335,6 +1335,55 @@ class OpenRouterProvider:
             )
         return _json_object(resp.body, safe_url(url), PricingUnknownError)
 
+    def decide_noul(
+        self,
+        *,
+        model_id: str,
+        provider: str,
+        state: str,
+        instructions: str,
+        max_prompt_per_million: Decimal,
+    ) -> NoulDecision:
+        """One yes/no question to a decision model through OpenRouter's
+        decisions endpoint (D1245, the sweep-order shadow). The route keeps
+        the completion path's pins: one provider slug in `only`, no
+        fallbacks, `zdr: true`, `data_collection: deny`, and a prompt
+        `max_price`. The answer counts only from the pinned provider, with
+        a reported cost and `is_byok` explicitly false (D25's rule);
+        anything else raises `BoundaryError`, which the caller reads as
+        "not answered"."""
+        body = {
+            "model": model_id,
+            "state": state,
+            "questions": {"q": {"type": "noul", "instructions": instructions}},
+            "provider": {
+                "only": [provider],
+                "allow_fallbacks": False,
+                "data_collection": "deny",
+                "zdr": True,
+                "max_price": {
+                    "prompt": _per_million(
+                        max_prompt_per_million / Decimal(1_000_000),
+                        "the decision model's prompt price cap",
+                    )
+                },
+            },
+        }
+        url = decisions_url(self._api_url)
+        resp = self._transport.request(
+            "POST",
+            url,
+            self._headers(authed=True, json_body=True),
+            json.dumps(body).encode(),
+            DECISION_TIMEOUT_S,
+            max_bytes=DECISION_MAX_BYTES,
+        )
+        if resp.status != 200:
+            raise BoundaryError(f"OpenRouter HTTP {resp.status} for {safe_url(url)}")
+        return parse_noul_decision(
+            _json_object(resp.body, safe_url(url), BoundaryError), provider
+        )
+
 
 def _retry_wait(header: str | None, attempt: int) -> float:
     """Seconds before the next attempt: a numeric Retry-After, capped, else
@@ -1626,3 +1675,73 @@ def _upstream_cost(raw: Any, *, null_is_absent: bool) -> Decimal | None:
 
 def _shown(raw: Any) -> str:
     return f"{raw!r:.200}"
+
+
+# The decisions endpoint (D1245): one small JSON answer per call, so a short
+# socket timeout and a tight body cap.
+DECISION_TIMEOUT_S = 30.0
+DECISION_MAX_BYTES = 64 * 1024
+
+
+def decisions_url(api_url: str) -> str:
+    """OpenRouter's decisions endpoint sits beside the versioned API, at
+    `/api/alpha/decisions` (https://openrouter.ai/docs/guides/features/decisions,
+    fetched 2026-12-12), so it is derived from the configured `/api/v1`
+    base rather than appended to it."""
+    base = api_url.rstrip("/")
+    if not base.endswith("/v1"):
+        raise BoundaryError(f"the API base {safe_url(base)} does not end in /v1")
+    return f"{base[: -len('/v1')]}/alpha/decisions"
+
+
+@dataclass(frozen=True)
+class NoulDecision:
+    """A decision model's yes/no answer: `probability` in [0, 1], and the
+    cost OpenRouter charged for the call."""
+
+    probability: float
+    cost: Decimal
+
+
+def parse_noul_decision(data: Json, provider: str) -> NoulDecision:
+    """The answer to the single question `q`, accepted only when the
+    serving provider is the pinned one (by name, case-insensitively: the
+    response names `TypeSafe` for the `typesafe` slug), the usage reports
+    a cost, and `is_byok` is exactly false. A refusal, a missing answer or
+    a probability outside [0, 1] is "not answered"."""
+    served = data.get("provider")
+    if not isinstance(served, str) or served.lower() != provider.split("/")[0].lower():
+        raise BoundaryError(f"the decision came from {served!r}, not {provider!r}")
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        raise BoundaryError("the decision carries no usage")
+    reason = _no_byok_reason(usage)
+    if reason is not None:
+        raise BoundaryError(f"refused decision: {reason}")
+    cost = usage.get("cost")
+    if (
+        isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or not math.isfinite(cost)
+        or cost < 0
+    ):
+        raise BoundaryError("the decision reports no cost")
+    billed = Decimal(str(cost))
+
+    def unanswered(message: str) -> BoundaryError:
+        # The call was billed even though its answer is unusable: the
+        # caller books `reported_cost` against its ceiling.
+        error = BoundaryError(message)
+        error.reported_cost = billed
+        return error
+
+    answers = data.get("answers")
+    answer = answers.get("q") if isinstance(answers, dict) else None
+    if not isinstance(answer, dict) or answer.get("type") != "noul":
+        raise unanswered("the decision model did not answer the question")
+    value = answer.get("noul")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise unanswered("the decision's answer is not a probability")
+    if not 0.0 <= float(value) <= 1.0:
+        raise unanswered("the decision's probability is outside [0, 1]")
+    return NoulDecision(float(value), billed)

@@ -115,6 +115,8 @@ from atlas_reviewer.bridge import (
     SWEEP_CAP,
     Bridge,
     BridgeSecret,
+    SweepSpec,
+    SweepVerdict,
     run_bridge,
     session_for_diff,
     sweep_specs,
@@ -296,6 +298,21 @@ from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.sprite_gate import (
     SpriteQueueExhausted,
     review_gate,
+)
+from atlas_reviewer.sweep_order import (
+    INSTRUCTIONS as SWEEP_ORDER_INSTRUCTIONS,
+)
+from atlas_reviewer.sweep_order import (
+    MAX_PROMPT_PER_MILLION as SWEEP_ORDER_MAX_PROMPT,
+)
+from atlas_reviewer.sweep_order import (
+    SCORE_WAIT_S,
+    Decide,
+    OrderConfig,
+    Scored,
+    order_config,
+    shadow_fields,
+    start_scoring,
 )
 from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
@@ -1492,6 +1509,7 @@ def _start_background_sweep(
     spend: Spend,
     changed: frozenset[str],
     unpack: UnpackLimits = DEFAULT_UNPACK,
+    order: tuple[OrderConfig, Decide] | None = None,
 ) -> None:
     """The review's mutant sweep, off the lenses' critical path (speed
     item 1, 2026-12-07): a dedicated runner created through the same
@@ -1540,6 +1558,7 @@ def _start_background_sweep(
     if telemetry is not None:
         telemetry.record("mutant sweep", "background start", {"specs": len(specs)})
     deadline_s = max(deadline - clock.monotonic(), 0.0)
+    scoring = _start_shadow_scoring(order, specs, files, diff, note, telemetry)
 
     def body(bridge: Bridge) -> str:
         try:
@@ -1550,7 +1569,13 @@ def _start_background_sweep(
             )
         except (BoundaryError, StreamTimeoutError):
             verdicts = None
-        shared_sweep.complete(specs, verdicts)
+        # D1245's shadow: recorded from scores computed alongside the
+        # sweep, before the verdicts release the lenses, so the review span
+        # is still open; bounded by SCORE_WAIT_S and never applied.
+        try:
+            _record_sweep_order(order, scoring, specs, verdicts, note, telemetry)
+        finally:
+            shared_sweep.complete(specs, verdicts)
         if telemetry is not None:
             telemetry.record(
                 "mutant sweep",
@@ -1613,6 +1638,104 @@ def _start_background_sweep(
             shared_sweep.finish_background()
 
     _start_sweep_thread(run, shared_sweep, telemetry, spend)
+
+
+def _shadow_failed(exc: BaseException, note: Any, telemetry: Telemetry | None) -> None:
+    """Mark a failed sweep-order shadow on the span too, so a week of shadow
+    data shows the reviews it is missing (scores not ready in time, or a
+    failure) rather than silently leaving them out."""
+    if note is not None:
+        note.set("atlas.sweep_order.error", repr(exc))
+    if telemetry is not None:
+        telemetry.record(
+            "sweep order", "shadow failed", {"error": repr(exc)}, status=ERROR
+        )
+
+
+def _start_shadow_scoring(
+    order: tuple[OrderConfig, Decide] | None,
+    specs: Sequence[SweepSpec],
+    files: Mapping[str, bytes],
+    diff: str,
+    note: Any,
+    telemetry: Telemetry | None,
+) -> Future[tuple[tuple[Scored, ...], float]] | None:
+    """Start D1245's shadow scoring. A thread that cannot start costs the
+    shadow, never the sweep: it is marked failed and the sweep runs on."""
+    try:
+        return start_scoring(order, specs, files, diff)
+    except RuntimeError as exc:
+        _shadow_failed(exc, note, telemetry)
+        return None
+
+
+def _record_sweep_order(
+    order: tuple[OrderConfig, Decide] | None,
+    scoring: Future[tuple[tuple[Scored, ...], float]] | None,
+    specs: Sequence[SweepSpec],
+    verdicts: Sequence[SweepVerdict] | None,
+    note: Any,
+    telemetry: Telemetry | None,
+) -> None:
+    """Record the sweep-order shadow's fields on the review span and in the
+    telemetry. Nothing is recorded when the shadow is off or the sweep left
+    no verdicts. Scores not ready within `SCORE_WAIT_S`, or any failure, are
+    recorded as a failed shadow: it is measurement only."""
+    if order is None or scoring is None or verdicts is None:
+        return
+    try:
+        scores, elapsed_s = scoring.result(timeout=SCORE_WAIT_S)
+        fields = shadow_fields(specs, verdicts, scores, order[0], elapsed_s)
+    except Exception as exc:  # noqa: BLE001 - measurement only, never fatal
+        _shadow_failed(exc, note, telemetry)
+        return
+    if note is not None:
+        for key, value in fields.items():
+            note.set(key, value)
+    if telemetry is not None:
+        telemetry.record("sweep order", "shadow", dict(fields))
+
+
+def sweep_order_for(
+    model: LensModel, telemetry: Telemetry | None = None
+) -> tuple[OrderConfig, Decide] | None:
+    """The sweep-order shadow's settings and its decision call (D1245),
+    or None when the shadow is off, misconfigured, or the review does not
+    run on the operator's own OpenRouter credits: an installation's own
+    endpoint or a BYOK-funded key never pays for the shadow."""
+    try:
+        config = order_config(os.environ)
+    except ValueError as exc:
+        # A typo in the settings must not read as a deliberate "off": it is
+        # named on the span and in the telemetry, and the shadow stays off.
+        note = current_review()
+        if note is not None:
+            note.set("atlas.sweep_order.error", f"misconfigured: {exc}")
+        if telemetry is not None:
+            telemetry.record(
+                "sweep order", "misconfigured", {"error": str(exc)}, status=ERROR
+            )
+        return None
+    provider = getattr(model, "provider", None)
+    if (
+        config is None
+        or endpoint_class(model) != "operator"
+        or not isinstance(provider, OpenRouterProvider)
+        or provider.byok_source
+    ):
+        return None
+
+    def decide(state: str) -> tuple[float, Decimal]:
+        answer = provider.decide_noul(
+            model_id=config.model,
+            provider=config.provider,
+            state=state,
+            instructions=SWEEP_ORDER_INSTRUCTIONS,
+            max_prompt_per_million=SWEEP_ORDER_MAX_PROMPT,
+        )
+        return answer.probability, answer.cost
+
+    return config, decide
 
 
 GROUNDING_RUNNER_ENDED = (
@@ -2003,6 +2126,7 @@ def _review_lenses(
         spend=spend,
         changed=changed,
         unpack=unpack,
+        order=sweep_order_for(model, telemetry),
     )
     if names:
         # A delta review that reuses every lens has no reader for the
