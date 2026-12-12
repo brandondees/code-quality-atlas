@@ -1326,7 +1326,9 @@ class SharedPrefix:
     last of them, then the lens skill and the per-lens first turn, so the
     first session writes the block and the rest read it at the cache-read
     price. Empty `context` -- a job built before the split -- keeps the
-    breakpoint on the diff part alone."""
+    breakpoint on the diff part alone. Empty `diff` is a paged review's
+    context-only prefix (D1239): the context alone is shared, and the
+    prefix attests no diff coverage."""
 
     system: str
     diff: str
@@ -1334,7 +1336,8 @@ class SharedPrefix:
 
     @property
     def bytes(self) -> int:
-        """The diff block's UTF-8 size, the number the prefix decision
+        """The diff block's UTF-8 size (none for a context-only prefix,
+        which carries no diff), the number the prefix decision
         compares against the model's token room. One token encodes at
         least one byte, so bytes are an upper bound on the block's tokens:
         a block that fits by bytes fits by tokens. The shared context is
@@ -2094,6 +2097,9 @@ class _Progress:
     repair_sent: bool = False
     head_reads: set[str] = field(default_factory=set)
     nudges: list[str] = field(default_factory=list)
+    # The accepted answer a landed-evidence revision turn was asked to
+    # revise (D1242): the fallback when the revision fails judgment.
+    evidence_hold: AttemptOutcome | None = None
     # The guarded-exec timeouts the timeout policy notes instead of
     # holding the lens partial (Brandon's Nov 26 decision): a bash
     # command or a probe that ran past its own clock. The tool names,
@@ -2664,6 +2670,13 @@ class SharedSweep:
         """Whether a background runner owns this review's sweep."""
         return self._background_done is not None
 
+    @property
+    def background_ready(self) -> bool:
+        """Whether the background runner has finished, without waiting
+        (D1242): False when no background owns the sweep."""
+        done = self._background_done
+        return done is not None and done.is_set()
+
     def complete(
         self, specs: Sequence[SweepSpec], verdicts: Sequence[SweepVerdict] | None
     ) -> None:
@@ -2818,6 +2831,13 @@ GROUNDING_WAIT_EXPIRED = (
 )
 """The failure a `SharedGrounding` waiter reads when its wait expires."""
 
+GROUNDING_RUNNER_LOST = (
+    "the review's grounding runner ended before the pass finished, so no "
+    "tool evidence reached this lens"
+)
+"""The failure every lens reads when the background grounding runner
+(D1242) ends without an outcome."""
+
 
 @dataclass
 class SharedGrounding:
@@ -2848,6 +2868,7 @@ class SharedGrounding:
     _entry: _GroundingEntry | None = None
     lenses: frozenset[str] = frozenset()
     budget_s: float | None = None
+    _background: bool = False
 
     def outcome(
         self,
@@ -2882,6 +2903,54 @@ class SharedGrounding:
             )
         assert entry.outcome is not None
         return entry.outcome
+
+    def claim_background(self) -> bool:
+        """Reserve the review's pass for a background runner (D1242):
+        True for the caller that will run it, so no lens runs the pass on
+        its own runner and every lens reads the background's outcome.
+        Claimed once, before any lens starts; False when the pass is
+        already claimed or running."""
+        with self._lock:
+            if self._entry is not None:
+                return False
+            self._entry = _GroundingEntry(threading.Event(), None)
+            self._background = True
+            return True
+
+    @property
+    def background_claimed(self) -> bool:
+        """Whether a background runner owns this review's pass."""
+        return self._background
+
+    def ready(self) -> bool:
+        """Whether the review's pass has finished, without waiting."""
+        with self._lock:
+            return self._entry is not None and self._entry.done.is_set()
+
+    def complete(self, outcome: GroundingOutcome) -> None:
+        """The background runner's outcome, and the signal its readers
+        wait on. A second completion is ignored: the first is what every
+        lens already read."""
+        with self._lock:
+            entry = self._entry
+            if entry is None or entry.done.is_set():
+                return
+            entry.outcome = outcome
+            entry.done.set()
+
+    def finish_background(self, fallback: GroundingOutcome | None = None) -> None:
+        """The background runner is done without an outcome -- a refused
+        create, a runner that failed before the pass, a thread that never
+        started -- so the readers stop waiting and read `fallback` (the
+        CI-backed results with the rest named as not run), or the named
+        failure when there is none. Idempotent after `complete`."""
+        self.complete(
+            fallback
+            if fallback is not None
+            else GroundingOutcome(
+                GroundingPlan((), ()), (), failure=GROUNDING_RUNNER_LOST
+            )
+        )
 
     def stored(self) -> GroundingOutcome | None:
         """The outcome once the pass has finished, or None while it has
@@ -2927,6 +2996,98 @@ def _note_grounding_split(
         )
 
 
+def grounding_pass(
+    bridge: Bridge,
+    diff: str,
+    changed: frozenset[str],
+    clock: Clock,
+    budget_s: float | None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+) -> GroundingOutcome:
+    """The grounding pass itself, on `bridge`: the declared commands the
+    head's CI runs did not back, run in the runner's disposable copies,
+    merged with the backed ones. The lens owner path and the review's
+    background grounding runner (D1242) both call it, so the outcome is
+    the same whichever runner ran it. A failed pass is a named outcome,
+    never a raise: evidence gathering never aborts what it serves."""
+    try:
+        plan = bridge.grounding_plan()
+        backing = ci_backing if ci_backing is not None else {}
+        # A late import: tracing imports this module's protocol types.
+        from atlas_reviewer.tracing import current_review
+
+        note = current_review()
+        # The gate reads the review's WHOLE diff, not the job's own
+        # changed set: on a continuation round the job's `changed` is
+        # the lens's narrowed assigned subset, and a narrowed scope
+        # must not reopen a gate the review's own diff holds shut.
+        touched = workflows_touched_in_diff(diff)
+        if touched:
+            # The plan parses the merge-base tree's workflows, and the
+            # backing comes from the head's own runs: a pull request
+            # that edits its workflows -- a dropped step, a
+            # `continue-on-error`, an `if:` skip, a `|| true` -- can
+            # make a declared command look green at the head when
+            # nobody ran it there. Fail closed: while a workflow file
+            # is in the diff, CI backs nothing and every declared
+            # command runs in the runner; the touched paths are named
+            # on the span (trace-only, issue #926).
+            backing = {}
+            if note is not None:
+                note.set(
+                    "atlas.grounding.workflows_edited",
+                    "; ".join(sorted(touched)),
+                )
+        backed, remaining = ci_backed_results(plan.commands, backing)
+        executed = (
+            scoped_results(
+                remaining,
+                changed,
+                lambda commands: bridge.grounding(
+                    commands,
+                    clock=clock,
+                    budget_s=budget_s,
+                ),
+                exists=lambda path: path in bridge.head_files(),
+            )
+            if remaining
+            else ()
+        )
+        results = merge_grounding_results(plan.commands, backed, executed)
+        if note is not None:
+            swallowed = [
+                command.command
+                for command in plan.commands
+                if command.failure_swallowed
+            ]
+            if swallowed:
+                # Commands marked as swallowing failure -- the
+                # construct and shell rules the parse applies -- back
+                # nothing and rerun; the span names them (trace-only,
+                # issue #926), beside the backed and rerun lists.
+                note.set("atlas.grounding.swallowed", "; ".join(swallowed))
+            step_gated = [
+                command.command for command in plan.commands if command.step_skipped
+            ]
+            if step_gated:
+                # Commands whose step carries an `if:` or runs under a
+                # `shell:` other than bash or sh -- the two causes
+                # `GroundingCommand.step_skipped` merges -- back
+                # nothing either; they get their own list so a trace
+                # can tell them from the swallowed ones (trace-only,
+                # issue #1092).
+                note.set("atlas.grounding.step_gated", "; ".join(step_gated))
+        _note_grounding_split(note, backed, executed)
+    except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
+        # A boundary error, a lost runner, or anything else the pass
+        # did not expect is the pass's failure, not the lens's crash:
+        # the owner stores it and every waiting lens reads the named
+        # failure instead of tripping over a missing outcome
+        # (round-1 review of #871).
+        return GroundingOutcome(GroundingPlan((), ()), (), failure=str(exc))
+    return GroundingOutcome(plan, results)
+
+
 def _grounding_evidence(
     bridge: Bridge,
     job: LensJob,
@@ -2942,8 +3103,10 @@ def _grounding_evidence(
     them and its line in the block saying which it ran over, each
     family's output tail routed to the lens that owns the family, the
     other lenses reading the command and exit only. `run_attempt`
-    calls this before its wall clock starts, so the pass's bounded run
-    never comes out of the lens's own wall; the review's shared memo
+    calls this before its wall clock starts -- or, when the review runs
+    the pass on its background runner, once the pass has landed (D1242)
+    -- so the pass's bounded run never comes out of the lens's own wall;
+    the review's shared memo
     makes it one pass per review, and a failed pass is named in the block
     rather than vanishing -- evidence gathering never aborts the lens it
     serves. A repo whose workflows declare nothing to run, whose files
@@ -2952,82 +3115,14 @@ def _grounding_evidence(
     the empty inventory."""
 
     def run() -> GroundingOutcome:
-        try:
-            plan = bridge.grounding_plan()
-            backing = ci_backing if ci_backing is not None else {}
-            # A late import: tracing imports this module's protocol types.
-            from atlas_reviewer.tracing import current_review
-
-            note = current_review()
-            # The gate reads the review's WHOLE diff, not the job's own
-            # changed set: on a continuation round the job's `changed` is
-            # the lens's narrowed assigned subset, and a narrowed scope
-            # must not reopen a gate the review's own diff holds shut.
-            touched = workflows_touched_in_diff(job.diff)
-            if touched:
-                # The plan parses the merge-base tree's workflows, and the
-                # backing comes from the head's own runs: a pull request
-                # that edits its workflows -- a dropped step, a
-                # `continue-on-error`, an `if:` skip, a `|| true` -- can
-                # make a declared command look green at the head when
-                # nobody ran it there. Fail closed: while a workflow file
-                # is in the diff, CI backs nothing and every declared
-                # command runs in the runner; the touched paths are named
-                # on the span (trace-only, issue #926).
-                backing = {}
-                if note is not None:
-                    note.set(
-                        "atlas.grounding.workflows_edited",
-                        "; ".join(sorted(touched)),
-                    )
-            backed, remaining = ci_backed_results(plan.commands, backing)
-            executed = (
-                scoped_results(
-                    remaining,
-                    job.changed,
-                    lambda commands: bridge.grounding(
-                        commands,
-                        clock=clock,
-                        budget_s=shared.budget_s if shared is not None else None,
-                    ),
-                    exists=lambda path: path in bridge.head_files(),
-                )
-                if remaining
-                else ()
-            )
-            results = merge_grounding_results(plan.commands, backed, executed)
-            if note is not None:
-                swallowed = [
-                    command.command
-                    for command in plan.commands
-                    if command.failure_swallowed
-                ]
-                if swallowed:
-                    # Commands marked as swallowing failure -- the
-                    # construct and shell rules the parse applies -- back
-                    # nothing and rerun; the span names them (trace-only,
-                    # issue #926), beside the backed and rerun lists.
-                    note.set("atlas.grounding.swallowed", "; ".join(swallowed))
-                step_gated = [
-                    command.command for command in plan.commands if command.step_skipped
-                ]
-                if step_gated:
-                    # Commands whose step carries an `if:` or runs under a
-                    # `shell:` other than bash or sh -- the two causes
-                    # `GroundingCommand.step_skipped` merges -- back
-                    # nothing either; they get their own list so a trace
-                    # can tell them from the swallowed ones (trace-only,
-                    # issue #1092).
-                    note.set("atlas.grounding.step_gated", "; ".join(step_gated))
-            _note_grounding_split(note, backed, executed)
-        except Exception as exc:  # noqa: BLE001 - evidence gathering never aborts the lens
-            # A boundary error, a lost runner, or anything else the pass
-            # did not expect is the pass's failure, not the lens's crash:
-            # the owner stores it and every waiting lens reads the named
-            # failure instead of tripping over a missing outcome
-            # (round-1 review of #871).
-            return GroundingOutcome(GroundingPlan((), ()), (), failure=str(exc))
-        return GroundingOutcome(plan, results)
+        return grounding_pass(
+            bridge,
+            job.diff,
+            job.changed,
+            clock,
+            shared.budget_s if shared is not None else None,
+            ci_backing,
+        )
 
     outcome = run() if shared is None else shared.outcome(run, wait_s)
     if (
@@ -3078,8 +3173,9 @@ def _sweep_evidence(
     uses, the verdicts fenced as one tool-evidence block appended to the
     first turn. Empty when the lens is not in the sweep's set or the diff
     carries no changed condition to sweep. `run_attempt` calls this
-    before its wall clock starts, so the sweep's bounded pass never comes
-    out of the lens's own wall; the verdicts are memoized on the bridge,
+    before its wall clock starts -- or, behind a background sweep, once
+    the sweep has landed (D1242) -- so the sweep's bounded pass never
+    comes out of the lens's own wall; the verdicts are memoized on the bridge,
     so a retry attempt reads them instead of re-running the mutants; and
     a failed sweep degrades to no evidence -- evidence gathering never
     aborts the lens it serves. When `shared` is the review's memo, the
@@ -3147,6 +3243,296 @@ def _sweep_evidence(
     return "\n\n" + fence(UntrustedBlock("tool-evidence", RepoText(text)), job.nonce)
 
 
+@dataclass(frozen=True)
+class _DeferredEvidence:
+    """One pre-pass a background runner is still running for this
+    attempt (D1242): `what` names it in the pending note, `ready` answers
+    without waiting, and `text` renders its evidence block, waiting up to
+    the seconds it is given."""
+
+    what: str
+    ready: Callable[[], bool]
+    text: Callable[[float], str]
+
+
+EVIDENCE_LANDED_LEAD = (
+    "The tool evidence this review was still gathering has landed; "
+    "read it with the tool results above."
+)
+"""The opening line of the user turn that carries background evidence
+into a conversation between tool turns (D1242). It is controller text,
+and the dry-run lens script reads it to tell landed evidence from a
+nudge."""
+
+_REVISE_WITH_EVIDENCE = (
+    "The tool evidence this review was still gathering when you answered "
+    "has now landed (below). Check your answer against it: keep the "
+    "findings it does not contradict, drop or correct the ones it does, "
+    "and add any it proves. Then reply again with your complete final "
+    "answer -- exactly one JSON object in the shape the Finding contract "
+    "defines, and nothing else."
+)
+
+
+def _pending_evidence_note(deferred: Sequence[_DeferredEvidence]) -> str:
+    """The first turn's note that some of the review's tool evidence is
+    still being gathered on another runner (D1242)."""
+    what = " and the ".join(item.what for item in deferred)
+    verb = "are" if len(deferred) > 1 else "is"
+    return (
+        f"\n\nThe review's {what} {verb} still running on a separate runner. "
+        "The evidence will be added to this conversation as soon as it "
+        "lands. Start reviewing now; your final answer must account for "
+        "that evidence, and an answer given before it lands is handed "
+        "back once with the evidence to revise."
+    )
+
+
+def _land_ready_evidence(
+    deferred: list[_DeferredEvidence], messages: list[Message]
+) -> None:
+    """Move every deferred pre-pass that has finished into the
+    conversation, as user text after the last turn (D1242). A pass with
+    nothing to report still lands, as a line saying so, so the model is
+    not left waiting for evidence that will never come."""
+    ready = [item for item in deferred if item.ready()]
+    if not ready:
+        return
+    for item in ready:
+        deferred.remove(item)
+    _append_user(messages, EVIDENCE_LANDED_LEAD + "\n\n" + _landed_text(ready))
+
+
+def _await_evidence(
+    deferred: list[_DeferredEvidence], wait_s: float, clock: Clock
+) -> str | None:
+    """Wait up to `wait_s` in all for every deferred pre-pass -- each
+    render blocks on its memo's own bounded wait -- then clear the list
+    and return the landed evidence; None when one is still running at the
+    bound: the review's wall is spent, so there is no turn left to
+    revise in."""
+    deadline = clock.monotonic() + wait_s
+    texts: list[str] = []
+    for item in deferred:
+        text = item.text(max(deadline - clock.monotonic(), 0.0))
+        if not item.ready():
+            deferred.clear()
+            return None
+        texts.append(text)
+    items = list(deferred)
+    deferred.clear()
+    return _joined_evidence(items, texts)
+
+
+def _landed_text(items: Sequence[_DeferredEvidence]) -> str:
+    return _joined_evidence(items, [item.text(0.0) for item in items])
+
+
+def _joined_evidence(items: Sequence[_DeferredEvidence], texts: Sequence[str]) -> str:
+    """The landed blocks, each pass with nothing to report named on its
+    own line, so a lens told to expect both passes hears about each."""
+    parts = [
+        text.lstrip("\n")
+        if text
+        else f"The review's {item.what} finished with no tool evidence to report."
+        for item, text in zip(items, texts, strict=True)
+    ]
+    return "\n\n".join(parts)
+
+
+def _may_revise(p: _Progress) -> bool:
+    """Whether a final answer may be handed back for the landed evidence:
+    not on a finalize turn a limit or the spent bridge asked for, whose
+    reply is the one the attempt has room for."""
+    return not (p.finalizing or p.input_held or p.reserve_hit is not None)
+
+
+def _append_user(messages: list[Message], text: str) -> None:
+    """User text after the conversation's last turn: joined onto a user
+    turn still waiting to be sent, so two never sit back to back."""
+    if messages and isinstance(messages[-1], UserText):
+        messages[-1] = UserText(messages[-1].text + "\n\n" + text)
+    else:
+        messages.append(UserText(text))
+
+
+def _pre_pass_evidence(
+    bridge: Bridge,
+    job: LensJob,
+    clock: Clock,
+    review_deadline: float,
+    shared_grounding: SharedGrounding | None,
+    shared_sweep: SharedSweep | None,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+) -> tuple[str, str, list[_DeferredEvidence]]:
+    """The two pre-passes' evidence for the first turn -- the grounding
+    block and the sweep block -- and the passes still running on the
+    review's background runners, deferred (D1242)."""
+    deferred: list[_DeferredEvidence] = []
+    grounding_text = ""
+    if (
+        shared_grounding is not None
+        and shared_grounding.background_claimed
+        and not shared_grounding.ready()
+    ):
+        deferred.append(
+            _DeferredEvidence(
+                "grounding pass",
+                shared_grounding.ready,
+                lambda wait_s: _grounding_evidence(
+                    bridge, job, clock, shared_grounding, wait_s, ci_backing
+                ),
+            )
+        )
+    else:
+        grounding_text = _grounding_evidence(
+            bridge,
+            job,
+            clock,
+            shared_grounding,
+            max(review_deadline - clock.monotonic(), 0.0),
+            ci_backing,
+        )
+    sweep_text = ""
+    if (
+        shared_sweep is not None
+        and shared_sweep.background_claimed
+        and not shared_sweep.background_ready
+        and job.lens in sweep_lenses(os.environ)
+    ):
+        deferred.append(
+            _DeferredEvidence(
+                "mutant sweep",
+                lambda: shared_sweep.background_ready,
+                lambda wait_s: _sweep_evidence(
+                    bridge, job, clock, shared_sweep, wait_s
+                ),
+            )
+        )
+    else:
+        sweep_text = _sweep_evidence(
+            bridge,
+            job,
+            clock,
+            shared_sweep,
+            max(review_deadline - clock.monotonic(), 0.0),
+        )
+    return grounding_text, sweep_text, deferred
+
+
+EVIDENCE_REVISE_MARGIN_S = 60.0
+"""The room a final answer's evidence wait leaves before the review's
+deadline when the model names no request timeout (D1242): enough for the
+revision turn and for the lens to return and settle inside its runner's
+wall, so the wait never runs the runner out."""
+
+
+def _revise_room(model: LensModel) -> float:
+    """The seconds a revision turn needs before the review deadline: one
+    full request timeout when the model names one, else the margin."""
+    timeout_s = getattr(model, "timeout_s", None)
+    return float(timeout_s) if timeout_s else EVIDENCE_REVISE_MARGIN_S
+
+
+def _calls_left(spend: Spend) -> bool:
+    """Whether the review's call cap still has room for one more call.
+    Other lenses share the cap, so a caller checks again after a wait."""
+    return spend.counted_calls < spend.limits.max_calls
+
+
+def _revise_with_evidence(
+    done: AttemptOutcome,
+    before: set[Cause],
+    text: str,
+    deferred: list[_DeferredEvidence],
+    p: _Progress,
+    messages: list[Message],
+    review_deadline: float,
+    clock: Clock,
+    spend: Spend,
+    model: LensModel,
+) -> tuple[float, bool]:
+    """A final answer that came before the review's background evidence
+    landed (D1242): wait for it, then hand it over with one turn to revise
+    the answer. The wait leaves one revision turn's room before the
+    review's deadline, so the lens can still return and settle inside its
+    runner's wall; when the evidence misses that bound, or the review's
+    call cap has no call left for the revision, the accepted answer
+    stands. The judged answer is held -- for a stop before the revision,
+    and as the fallback when the revision itself is refused -- so the
+    revision can only replace it with an answer that passes judgment.
+    Returns the seconds waited, which the caller gives back to the lens's
+    own wall (the lens sat idle), and whether a revision turn was
+    queued."""
+    if not _calls_left(spend):
+        deferred.clear()
+        return 0.0, False
+    waited_from = clock.monotonic()
+    room = review_deadline - waited_from - _revise_room(model)
+    landed = _await_evidence(deferred, max(room, 0.0), clock)
+    waited = clock.monotonic() - waited_from
+    fits = review_deadline - clock.monotonic() >= _revise_room(model)
+    if landed is None or not fits or not _calls_left(spend):
+        deferred.clear()
+        return waited, False
+    p.causes.clear()
+    p.causes |= before
+    p.nudges.append("evidence-landed")
+    note_nudge("evidence-landed")
+    p.held_outcome = done
+    p.held_placed = False
+    p.evidence_hold = done
+    messages += [
+        AssistantText(text),
+        UserText(_REVISE_WITH_EVIDENCE + "\n\n" + landed),
+    ]
+    return waited, True
+
+
+def _judge_final(
+    job: LensJob,
+    text: str,
+    p: _Progress,
+    messages: list[Message],
+    limits: Limits,
+    deferred: list[_DeferredEvidence],
+    review_deadline: float,
+    clock: Clock,
+    spend: Spend,
+    model: LensModel,
+) -> tuple[AttemptOutcome | None, float]:
+    """A final reply judged (`_accept_or_repair`), and when it would be
+    accepted while the review's background evidence is still running,
+    handed back with that evidence once it lands (D1242). A revision that
+    fails judgment -- a reply for another lens, an unattested one --
+    gives way to the answer it was asked to revise, which had passed.
+    Returns the outcome -- None while a follow-up turn is queued -- and
+    the seconds spent waiting for the evidence."""
+    before = set(p.causes)
+    done = _accept_or_repair(job, text, p, messages, limits)
+    if done is not None and p.evidence_hold is not None:
+        held, p.evidence_hold = p.evidence_hold, None
+        if done.attestation is not Attestation.ATTESTED:
+            return (
+                _held_with(
+                    held,
+                    p,
+                    detail=(
+                        "the landed-evidence revision was refused "
+                        f"({done.attestation.value}); the answer it revised stands"
+                    ),
+                ),
+                0.0,
+            )
+    if done is None or not deferred or not _may_revise(p):
+        return done, 0.0
+    waited, revising = _revise_with_evidence(
+        done, before, text, deferred, p, messages, review_deadline, clock,
+        spend, model,
+    )  # fmt: skip
+    return (None if revising else done), waited
+
+
 def run_attempt(
     job: LensJob,
     bridge: Bridge,
@@ -3184,28 +3570,21 @@ def run_attempt(
     )
     if not check_delivery(system, job.lens, job.digest):
         return AttemptOutcome(Attestation.NOT_DELIVERED)
-    # Both pre-passes run before the wall clock starts: their seconds are
-    # the controller's evidence gathering, not this lens's wall. The
-    # grounding pass runs first (the protocol runs the repo's own tooling
+    # Both pre-passes are the controller's evidence gathering, not this
+    # lens's wall. A pass the review runs on its own background runner
+    # (D1242) is not waited for: the lens starts now, and the evidence
+    # joins the conversation when it lands -- before the final answer is
+    # accepted. A pass this lens's own runner would run, or one already
+    # finished, is read here, before the wall clock starts, as before:
+    # the grounding pass first (the protocol runs the repo's own tooling
     # before any lens); the review's shared memos make each one pass per
     # review; each wait is bounded by the wall the review has left *at
     # that call* -- the sweep's bound is recomputed after the grounding
     # pass returns, because the pass can spend minutes of it.
-    grounding_text = _grounding_evidence(
-        bridge,
-        job,
-        clock,
-        shared_grounding,
-        max(review_deadline - clock.monotonic(), 0.0),
-        ci_backing,
-    )
-    sweep_text = _sweep_evidence(
-        bridge,
-        job,
-        clock,
-        shared_sweep,
-        max(review_deadline - clock.monotonic(), 0.0),
-    )
+    grounding_text, sweep_text, deferred = _pre_pass_evidence(
+        bridge, job, clock, review_deadline,
+        shared_grounding, shared_sweep, ci_backing,
+    )  # fmt: skip
     attempt_start = clock.monotonic()
     lens_deadline = min(review_deadline, attempt_start + limits.lens_wall_s)
     # On the shared-prefix path the first turn's review-stable half rides
@@ -3217,6 +3596,7 @@ def run_attempt(
         (job.files_listing if rides_prefix else job.first_turn)
         + grounding_text
         + sweep_text
+        + (_pending_evidence_note(deferred) if deferred else "")
     )
     messages: list[Message] = [UserText(first_turn_text)]
     tools = tool_schemas()
@@ -3253,6 +3633,7 @@ def run_attempt(
         if stopped is not None:
             return _finish(stopped, p)
         if retry_request is None:
+            _land_ready_evidence(deferred, messages)
             _mask_read_pages(p, limits, messages, model, frame)
             _hold_back_for_input(p, limits, messages, model, frame)
             _hold_back_finalize(p, limits, messages, clock, model, spend, clocks)
@@ -3326,7 +3707,18 @@ def run_attempt(
         p.sent_messages = len(request.messages)
         _mark_held_placed(p, reply)
         if isinstance(reply, FinalReply):
-            done = _accept_or_repair(job, reply.text, p, messages, limits)
+            done, waited = _judge_final(
+                job, reply.text, p, messages, limits, deferred,
+                review_deadline, clock, spend, model,
+            )  # fmt: skip
+            # The seconds a final answer waited for the review's
+            # background evidence go back to the lens's own wall: the
+            # lens sat idle through them (D1242).
+            attempt_start += waited
+            lens_deadline = min(review_deadline, lens_deadline + waited)
+            clocks = _AttemptClocks(
+                attempt_start, review_started, lens_deadline, review_deadline
+            )
             if done is not None:
                 return _finish(done, p)
             continue

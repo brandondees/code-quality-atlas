@@ -79,6 +79,7 @@ from atlas_reviewer.delta import (
 )
 from atlas_reviewer.lens_contract import ContractError, parse_reply
 from atlas_reviewer.lens_loop import (
+    EVIDENCE_LANDED_LEAD,
     AssistantCalls,
     FinalReply,
     ModelTurn,
@@ -717,8 +718,14 @@ def _is_merge(messages: tuple[object, ...]) -> bool:
 def _after_first_turn(messages: tuple[object, ...]) -> bool:
     """Whether the turn to answer is a controller nudge rather than tool
     results: any UserText after the first turn is one (the repair turn,
-    the unread list, or finalize now)."""
-    return len(messages) > 1 and isinstance(messages[-1], UserText)
+    the unread list, or finalize now). Background evidence that landed
+    between tool turns (D1242) is not a nudge: it opens with the
+    controller's own lead, and the scenario keeps reading."""
+    return (
+        len(messages) > 1
+        and isinstance(messages[-1], UserText)
+        and not messages[-1].text.startswith(EVIDENCE_LANDED_LEAD)
+    )
 
 
 def _markers(system: str) -> tuple[str, str]:
