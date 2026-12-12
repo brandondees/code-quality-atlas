@@ -2145,11 +2145,15 @@ def _continuation_rounds(
                 continue
             if _continuation_blocked(runs, lens, fleet, telemetry):
                 continue
-            handed[lens] = (paths, at)
             batch.append((lens, paths, at))
         batch = _within_reservation(batch, spend, telemetry, names)
         if not batch:
             break
+        # Recorded only for the continuations that start: a lens the
+        # reservation deferred has not been handed anything yet, so a
+        # later round with room may still hand it the same files.
+        for lens, paths, at in batch:
+            handed[lens] = (paths, at)
         runs = _run_round(
             runs, batch, run, resolved.pool_size, telemetry, names, spend, changed,
             funding_source,

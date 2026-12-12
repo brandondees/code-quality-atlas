@@ -5762,6 +5762,35 @@ def test_a_trimmed_round_keeps_the_higher_ranked_continuation():
     assert skipped.fields["lenses"] == "a-lens"
 
 
+def test_a_continuation_the_reservation_deferred_runs_in_a_later_round(tmp_path):
+    """A lens the room deferred was not handed its continuation, so the
+    next round, with room again, hands it the same files. Calls reserve
+    $0.10 and settle at $0.02: after the two first-wave lenses $0.17 of
+    $0.29 is left (room for one), and after the kept continuation $0.13
+    (room for the deferred one)."""
+
+    def first_wave():
+        return ScriptedLensModel(
+            [tools(("diff_file", {"path": "calc.py"})), _acknowledge, _acknowledge]
+        )
+
+    def continuation():
+        return ScriptedLensModel(
+            [tools(("diff_file", {"path": "config/keys.py"})), _acknowledge]
+        )
+
+    models = [first_wave(), first_wave(), continuation(), continuation()]
+    result, _ = _lenses(
+        tmp_path, [LENS, OTHER], models[0], models=models,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal("0.29"),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS, OTHER, LENS, OTHER]
+
+
 def test_a_continuation_the_reservation_still_covers_runs(tmp_path):
     """The same review with room for the continuation's calls runs it."""
     model = ScriptedLensModel(
