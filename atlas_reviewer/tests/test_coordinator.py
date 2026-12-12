@@ -5736,6 +5736,117 @@ def test_the_continuation_rounds_stop_at_max_continuations(tmp_path, monkeypatch
     assert not result.coverage_complete
 
 
+def test_a_continuation_the_reservations_room_cannot_start_is_not_started(tmp_path):
+    """Each continuation's first call needs the first lens call's worst
+    case reserved. With the room left under that, no continuation round
+    starts -- no runner, no refused first call recorded as an attempt
+    with 0 turns -- and the unread file stays on the entry that ran."""
+    from atlas_reviewer.telemetry import Telemetry
+
+    # Each call reserves its $0.10 worst case and settles at $0.02: the
+    # three first-wave calls fit a $0.15 reservation, and leave $0.09 --
+    # under one more call's worst case.
+    model = ScriptedLensModel(
+        [tools(("diff_file", {"path": "calc.py"})), final(), final()]
+    )
+    telemetry = Telemetry(FakeClock())
+    result, sprites = _lenses(
+        tmp_path, [LENS], model,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal("0.15"),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+        telemetry=telemetry,
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS]
+    assert not result.coverage_complete
+    assert len([c for c in sprites.calls if c[0] == "create"]) == 1
+    (skipped,) = [
+        e for e in telemetry.events
+        if e.step == "skipped: the reservation's room is spent"
+    ]  # fmt: skip
+    assert skipped.fields["lenses"] == LENS
+    assert skipped.fields["first_call_worst_usd"] == "0.10"
+
+
+def test_a_trimmed_round_keeps_the_higher_ranked_continuation():
+    """Room for one of two continuations keeps the lens the first wave
+    ranked first, not the alphabetically first one the hand-off lists
+    first, and the skip event names the other."""
+    from atlas_reviewer.coordinator import _within_reservation
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import Telemetry
+
+    spend = Spend(
+        replace(
+            LIMITS, reservation_usd=Decimal("0.15"),
+            explicit=frozenset({"reservation_usd"}),
+        ).resolve()
+    )  # fmt: skip
+    spend.note_first_worst(Decimal("0.10"))
+    batch = [
+        ("a-lens", frozenset({"x.py"}), ()),
+        ("z-lens", frozenset({"x.py"}), ()),
+    ]
+    telemetry = Telemetry(FakeClock())
+    kept = _within_reservation(batch, spend, telemetry, ("z-lens", "a-lens"))
+    assert [lens for lens, _, _ in kept] == ["z-lens"]
+    (skipped,) = telemetry.events
+    assert skipped.fields["lenses"] == "a-lens"
+
+
+def test_a_continuation_the_reservation_deferred_runs_in_a_later_round(tmp_path):
+    """A lens the room deferred was not handed its continuation, so the
+    next round, with room again, hands it the same files. Calls reserve
+    $0.10 and settle at $0.02: after the two first-wave lenses $0.17 of
+    $0.29 is left (room for one), and after the kept continuation $0.13
+    (room for the deferred one)."""
+
+    def first_wave():
+        return ScriptedLensModel(
+            [tools(("diff_file", {"path": "calc.py"})), _acknowledge, _acknowledge]
+        )
+
+    def continuation():
+        return ScriptedLensModel(
+            [tools(("diff_file", {"path": "config/keys.py"})), _acknowledge]
+        )
+
+    models = [first_wave(), first_wave(), continuation(), continuation()]
+    result, _ = _lenses(
+        tmp_path, [LENS, OTHER], models[0], models=models,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal("0.29"),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS, OTHER, LENS, OTHER]
+
+
+def test_a_continuation_the_reservation_still_covers_runs(tmp_path):
+    """The same review with room for the continuation's calls runs it."""
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            final(),
+            final(),
+            tools(("diff_file", {"path": "config/keys.py"})),
+            final(),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path, [LENS], model,
+        limits=replace(
+            LIMITS,
+            reservation_usd=Decimal(5),
+            explicit=frozenset({"reservation_usd"}),
+        ),
+    )  # fmt: skip
+    assert [lens.lens for lens in result.lenses] == [LENS, LENS]
+
+
 def test_the_draft_names_the_picker_fallback_and_the_names_it_did_not_run():
     review = replace(
         synthesize([scoped(LENS, ["a.py"])]),
