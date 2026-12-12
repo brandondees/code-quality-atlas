@@ -85,6 +85,7 @@ from atlas_reviewer.bridge_staging import (
     stage_copy_steps,
     stage_script,
     upload_history_bundle,
+    withhold_for_setup,
 )
 from atlas_reviewer.diffs import risk_tier, split_files
 from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
@@ -2988,8 +2989,11 @@ class Bridge:
     def setup_failed(self) -> bool:
         """The runner's declared setup failed and the run went on without
         it (D1203): every attempt this bridge serves ran without the test
-        environment, and its outcome says so."""
-        return bool(self.session.setup_failure)
+        environment, and its outcome says so. A lens forked from a prepared
+        base whose setup failed counts too: its own session ran no setup
+        phase, and the failure reaches it as the adopted staging's
+        `environment_gap`."""
+        return bool(self.session.setup_failure or self.staged.environment_gap)
 
     def begin_attempt(self, lens: str, number: int) -> None:
         """Start one attempt's budget (#693): the call and output counters
@@ -4093,16 +4097,10 @@ def run_bridge(
             # The repo's declared setup failed and the run continued
             # (D1203): the test interpreter is withheld by name, so a half
             # built environment cannot produce evidence that reads as a
-            # real test result.
-            staged = replace(
-                staged,
-                pytest=None,
-                environment_gap=(
-                    "the repo's declared setup did not complete, so the "
-                    "test environment was not built and the test tools are "
-                    f"unavailable on this review: {session.setup_failure}"
-                ),
-            )
+            # real test result. A fork's own session ran no setup phase;
+            # the base's failure arrives already applied to the staging
+            # it adopted (`withhold_for_setup` in the fleet's prepare).
+            staged = withhold_for_setup(staged, session.setup_failure)
             telemetry.record(
                 "bridge staging", "test interpreter withheld",
                 {"reason": "setup failed"}, status=ERROR,

@@ -105,14 +105,77 @@ def test_python_may_be_an_argument_and_uv_is_a_program_only_placeholder():
 
 
 def test_the_uv_placeholder_runs_the_images_uv_by_absolute_path_and_python_resolves():
-    from atlas_reviewer.interpreter import UV_PATH, TrustedPython
+    from atlas_reviewer.interpreter import UV_PATHS, TrustedPython
     from atlas_reviewer.runner import setup_command_script
 
     script = setup_command_script(
         ("{uv}", "pip", "install", "--python", "{python}", "six"),
         TrustedPython("/.sprite/x/bin/python3", "3.13.17"),
     )
-    assert f"{UV_PATH} pip install --python /.sprite/x/bin/python3 six" in script
+    assert '"$atlas_uv" pip install --python /.sprite/x/bin/python3 six' in script
+    # Both image layouts' uv, by absolute path, the rebuilt image's first.
+    assert script.index(UV_PATHS[0]) < script.index(UV_PATHS[1])
+    assert UV_PATHS == ("/usr/local/bin/uv", "/.sprite/bin/uv")
+
+
+def _run_setup_script(script):
+    import subprocess
+
+    return subprocess.run(
+        ["sh", "-c", script + "; echo after=$?"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_uv_placeholder_takes_the_first_executable_location(tmp_path, monkeypatch):
+    from atlas_reviewer import runner
+    from atlas_reviewer.interpreter import TrustedPython
+
+    fake = tmp_path / "uv"
+    fake.write_text('#!/bin/sh\necho "fake uv: $*"\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(runner, "UV_PATHS", (str(tmp_path / "absent"), str(fake)))
+    script = runner.setup_command_script(
+        ("{uv}", "pip", "install", "six"),
+        TrustedPython("/usr/bin/python3", "3.14.4"),
+        str(tmp_path / "neutral"),
+    )
+    done = _run_setup_script(script)
+    assert "fake uv: pip install six" in done.stdout
+    assert "after=0" in done.stdout
+
+
+def test_no_uv_at_any_location_fails_the_command_with_127_naming_them(
+    tmp_path, monkeypatch
+):
+    from atlas_reviewer import runner
+    from atlas_reviewer.interpreter import TrustedPython
+
+    absent = (str(tmp_path / "a"), str(tmp_path / "b"))
+    monkeypatch.setattr(runner, "UV_PATHS", absent)
+    script = runner.setup_command_script(
+        ("{uv}", "pip", "install", "six"),
+        TrustedPython("/usr/bin/python3", "3.14.4"),
+        str(tmp_path / "neutral"),
+    )
+    done = _run_setup_script(script)
+    # Only the command's own subshell ends: the exec wrapper's exit marker,
+    # stood in for by the trailing echo, still runs and reads 127.
+    assert "after=127" in done.stdout
+    assert f"no uv at any of: {absent[0]} {absent[1]}" in done.stderr
+
+
+def test_a_command_without_uv_gets_no_preamble():
+    from atlas_reviewer.interpreter import TrustedPython
+    from atlas_reviewer.runner import setup_command_script
+
+    script = setup_command_script(
+        ("{python}", "-m", "pip", "install", "six"),
+        TrustedPython("/usr/bin/python3", "3.14.4"),
+    )
+    assert "atlas_uv" not in script
 
 
 # The fail-open note, verbatim: the key, the condition, and the default

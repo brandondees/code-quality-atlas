@@ -40,7 +40,8 @@ Each item is read from the code or the docs, at `main` on 2026-12-10.
   commands and the default-branch files they need. `{python}` is bound
   to the interpreter the runner resolved itself, and may also appear as
   an argument. `{uv}` is bound to the image's uv by absolute path
-  (`/.sprite/bin/uv`) and is allowed only as the program token
+  (the first executable of `/usr/local/bin/uv` and `/.sprite/bin/uv`,
+  D1235) and is allowed only as the program token
   (`interpreter.py`, `runner.py:setup_command_script`, `REVIEW.md`).
 - **It runs fresh, per lens, every review.** `_setup_phase` resolves an
   interpreter, uploads the declared files, runs each command with egress
@@ -82,6 +83,15 @@ cause visible to the owner at validation time, and a CI-derived source
 (§3.1) runs the owner's own steps instead of relying on the sandbox's
 python. Whether the archive carrier can serve repos that are not
 venv-shaped is Q4.
+
+The cause, found 2026-12-12 (D1235): the Sprites 2 image was rebuilt on
+2026-12-11 (Ubuntu 26.04) and installs its languages with mise. A fresh
+runner has no `/.sprite/languages` tree and no `/.sprite/bin/uv`; its
+Python with pip is `/usr/local/share/mise/installs/python/3.14.8/bin/python3`
+and its uv is `/usr/local/bin/uv`. The resolve step only knew the pyenv
+and system shapes, so it could only answer for `/usr/bin/python3`, which
+has no pip. The probe that reproduced it is `probe-runner --sequence
+setup-timing` run on the service machine, the same path a review takes.
 
 ## 3. The environment, as a thing with a definition
 

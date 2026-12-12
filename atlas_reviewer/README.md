@@ -3078,11 +3078,15 @@ belongs to the PR. So no tool runs a shim or a bare `python3`:
 1. After the tool check and **before the upload** (no PR byte is in the
    Sprite yet), one exec in an empty directory (`/tmp/atlas-neutral`) runs
    each `/.sprite/languages/python/pyenv/versions/*/bin/python3`, then
-   `/usr/bin/python3`, with `-I -c` to print its own version.
+   each `/usr/local/share/mise/installs/python/X.Y.Z/bin/python3` (the
+   Sprites 2 image rebuilt on 2026-12-11 installs Python with mise, not
+   pyenv), then `/usr/bin/python3`, with `-I -c` to print its own version.
 2. The controller accepts only answers whose path is exactly one of those
-   two shapes (a version-directory name must start with a letter or digit,
-   so `..` is refused) with a strict `x.y.z` version, and picks the newest
-   pyenv version, else the system one (`interpreter.choose_python`). The
+   shapes (a pyenv version-directory name must start with a letter or
+   digit, so `..` is refused; a mise directory must be a numeric `X.Y.Z`,
+   so its `3`, `3.14` and `latest` symlinks are not candidates) with a
+   strict `x.y.z` version, and picks the newest pyenv or mise version,
+   else the system one (`interpreter.choose_python`). The
    choice is an `interpreter` telemetry event with its path and version.
 3. Python tools substitute that path, shell-quoted, for `{python}`, and run
    it with `-I`: isolated mode ignores `PYTHON*` variables and the user site

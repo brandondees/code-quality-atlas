@@ -75,6 +75,7 @@ from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
     CreateRefusedError,
     DeadlineExceededError,
+    SetupSpec,
     event_runner_name,
     lens_runner_name,
 )
@@ -4579,6 +4580,39 @@ def test_a_fleet_review_forks_every_lens_from_one_prepared_base(tmp_path):
     assert set(writes) == {base_used}, writes
     # The review's own end is what deletes the base.
     assert not any(name.startswith(base_name) for name in sprites.live_names())
+
+
+def test_a_forked_lens_inherits_the_bases_tolerated_setup_failure(tmp_path):
+    """The base runs the repo's setup phase; a fork runs none of its own.
+    When the base's setup failed and the run went on (D1203), every lens
+    forked from it ran without the test environment, so each outcome says
+    so and the staging it adopted withholds the test interpreter by name.
+    #1093's first wave (2026-12-12) reported `setup_failed: 0` on all 15
+    forked lenses while its continuations, on their own runners, reported
+    1 for the same failure."""
+    from atlas_reviewer.fleet import ReviewFleet
+
+    api = LocalSprites()
+    fleet = ReviewFleet(
+        api, MemoryLedger(), clock=FakeClock(),
+        base_name=_sprite_name("fleet-setup"),
+    )  # fmt: skip
+    models = [ScriptedLensModel([READ_ALL, _acknowledge]) for _ in PLAN]
+    try:
+        result, sprites = _lenses(
+            tmp_path, PLAN, models[0], models=models,
+            limits=replace(LIMITS, pool_size=len(PLAN)),
+            library=StubLibrary(PLAN_BODIES), sprites=api, fleet=fleet,
+            setup=SetupSpec((("false",),), tolerate_failure=True),
+        )  # fmt: skip
+    finally:
+        fleet.dispose()
+    assert len([c for c in sprites.calls if c[0] == "fork"]) == len(PLAN)
+    outcomes = [lens.outcome for lens in result.lenses]
+    assert outcomes and all(o is not None and o.setup_failed for o in outcomes)
+    staged = fleet._staged
+    assert staged is not None and staged.pytest is None
+    assert "setup command 1 failed" in staged.environment_gap
 
 
 def test_a_forked_lens_carries_the_history_bundle(tmp_path, monkeypatch):

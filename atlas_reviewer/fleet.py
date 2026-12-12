@@ -34,6 +34,7 @@ from atlas_reviewer.bridge_staging import (
     Staged,
     UnpackLimits,
     stage,
+    withhold_for_setup,
 )
 from atlas_reviewer.domain import RunnerReport
 from atlas_reviewer.ports import Clock, RunnerLedger, SpritesApi, context_target
@@ -377,6 +378,13 @@ class ReviewFleet:
                 history_bundle=history_bundle,
                 history_base=history_base,
             )  # fmt: skip
+            failure = Session(run).setup_failure
+            if failure:
+                # The base's declared setup failed and the run went on
+                # (D1203): every fork adopts this staging and runs no
+                # setup phase of its own, so the withheld interpreter and
+                # its named reason ride the staging into each lens.
+                staged = withhold_for_setup(staged, failure)
             self._staged = staged
             # On Sprites 2 a checkpoint carries the guest's services and
             # automations into every fork's boot, ahead of its lockdown:
