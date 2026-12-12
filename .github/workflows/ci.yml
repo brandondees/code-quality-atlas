@@ -1315,7 +1315,8 @@ jobs:
         run: |
           mapfile -t files < <(grep -l "Board(" atlas_reviewer/tests/test_*.py)
           python -m pytest -q -n auto -p no:cacheprovider \
-            atlas_reviewer/tests/test_service_pg.py "${files[@]}"
+            atlas_reviewer/tests/test_service_pg.py \
+            atlas_reviewer/tests/test_service_dispatch.py "${files[@]}"
 
   reviewer-coverage:
     # Combines the `reviewer-tests` shards' coverage data files and

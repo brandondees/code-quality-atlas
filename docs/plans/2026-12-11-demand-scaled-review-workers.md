@@ -1,11 +1,15 @@
 # Plan: scale the reviewer out with demand
 
 **Status: proposed 2026-12-11. Slices 0-2 (§5) are built and merged
-as #1221 (D1221), #1222 (D1222), #1223 (D1223); none is deployed yet. Q1 is
+as #1221 (D1221), #1222 (D1222), #1223 (D1223), and deployed on
+2026-12-11 (release v50). Q1 is
 answered: Brandon chose shape B, a worker pool with an external queue
 (2026-12-11). §7 is that design. Q2 is answered: the Managed Postgres
 Developer plan (2026-12-11). §7.5 slice 1 is merged as #1225 (D1225),
-switched off. Slices 2 and 3 were merged into one on 2026-12-11 (§7.2).**
+switched off. Slices 2 and 3 were merged into one on 2026-12-11 (§7.2).
+The Developer cluster exists and is attached (2026-12-11), with both
+switches still off. Slice 3's worker loop is D1230, switched off; its
+token endpoint is next.**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -272,7 +276,15 @@ thread's post step does today.
 2. *(Folded into slice 3, see §7.2.)*
 3. **The worker loop and the token endpoint**, runnable locally against
    a local Postgres: per-job claims with leases, the round-log hand-off,
-   the spend hand-back and the Postgres Sprite ledger.
+   the spend hand-back and the Postgres Sprite ledger. The worker loop is
+   D1230: one leased `atlas_runs` row per review, with the run's files
+   (draft, events, stderr, Sprite ledger, round log) streamed back into
+   the coordinator's run directory. That carries the spend (the draft's
+   cost line and the progress records) and the Sprite ledger through the
+   coordinator's existing readers, so no separate Postgres ledger is
+   needed. The token endpoint is still to come; until then
+   `ATLAS_REVIEW_DISPATCH=postgres` is refused with the installation
+   store or funding sources configured.
 4. **The pool scaler and `fly.workers.toml`**, with the runbook.
 5. **Production**, on Brandon's OK: create the Developer cluster and the
    worker app, set the switch, and watch one review end to end.

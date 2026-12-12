@@ -1,0 +1,842 @@
+# SPDX-License-Identifier: MIT
+"""Review runs handed to worker Machines through Postgres (D1230, plan
+§7.5 slice 3).
+
+With ``ATLAS_REVIEW_DISPATCH=postgres`` the coordinator's worker threads
+do not start the review child themselves. :class:`RemoteRunner` -- the
+same ``(event, cancel) -> ReviewRun`` callable ``make_runner`` returns --
+writes one ``atlas_runs`` row for the review and waits on it, and a
+worker process (``atlas-reviewer worker``, :func:`serve_worker`) claims
+the row, runs the ordinary review child through ``make_runner`` on its
+own disk, and writes the result back. Everything after the run -- the
+queue, the spend, the post -- stays on the coordinator, unchanged.
+
+The coordinator reads more of a run than its result: the head-change
+decision reads the child's progress while it runs, the post reads the
+draft, the spend backfill reads the progress of a crashed attempt, and
+the Sprite ledger is carried off the run directory when it is dropped.
+So the worker streams the run's files back as appended chunks while the
+child runs (``atlas_run_chunks``), and the coordinator writes them into
+its own run directory as they arrive. Its run directory stays the
+faithful record every reader already uses, and a runner a worker could
+not verify gone reaches the coordinator's ledger through the same
+``carry_runner_ledger`` path as a local run -- even when the worker's
+Machine is gone, since the chunk landed before the run ended.
+
+A claim is a lease. The worker renews it while the child runs; a lease
+that lapses (the worker's Machine died) ends the review as failed on the
+coordinator, as a crashed child does today. It is not handed to a second
+worker: a second run would create a second set of Sprites and pay for
+the review twice, and the queue's own failure handling already decides
+what happens to a failed head. A coordinator that starts abandons every
+run a previous process left open, because its queue re-runs those jobs.
+
+Not yet here (plan §7.5): the per-job token endpoint, so a worker that
+holds no GitHub App key can still read the pull request, and the tenant
+and funding credentials it would carry. Until then a worker mints its
+read token from its own environment, and the coordinator refuses this
+dispatch mode when a funding selector or the installation store is
+configured (`service.py`).
+
+The rows hold the event, the round log and the run files, which is what
+the coordinator's volume holds for a local run: the child's stderr is
+not scrubbed on either. The connection string is never logged.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import shutil
+import signal
+import socket
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from atlas_reviewer.domain import InvalidEventError, PrEvent
+from atlas_reviewer.ledger import RUNNER_LEDGER, make_private_dirs
+from atlas_reviewer.service_pg import (
+    DATABASE_URL_ENV,
+    Connect,
+    _close_quietly,
+    _Connection,
+    _Cursor,
+    _transaction,
+    connect,
+    migrate,
+)
+from atlas_reviewer.service_run import (
+    ReviewReport,
+    ReviewRun,
+    RunConfig,
+    make_runner,
+    round_log_path,
+    run_dir,
+    service_deadline,
+    service_mode,
+)
+
+DISPATCH_ENV = "ATLAS_REVIEW_DISPATCH"
+DISPATCHES = ("local", "postgres")
+
+QUEUED = "queued"
+CLAIMED = "claimed"
+DONE = "done"
+ABANDONED = "abandoned"
+
+# A worker renews its lease every RENEW_S; a lease lapses LEASE_S after
+# the last renewal, so a worker can miss five renewals (a Developer
+# cluster waking, a slow network) before its run is given up.
+LEASE_S = 90.0
+RENEW_S = 15.0
+# How often a waiting coordinator thread reads its run's row.
+POLL_S = 2.0
+# How long a worker with nothing to claim keeps polling before it exits
+# and its Machine stops (plan §7.3).
+IDLE_EXIT_S = 60.0
+# How long a queued run may wait for a worker before the coordinator
+# gives it up, on top of the review's own deadline.
+CLAIM_WAIT_S = 600.0
+# The most of one file a single renewal carries; the rest goes with the
+# next one, so a large events file cannot make one row huge.
+CHUNK_BYTES = 512 * 1024
+# Chunks one poll reads at most.
+POLL_CHUNKS = 200
+
+ROUND_LOG = "@round-log"
+# The run files the worker streams back, relative to the run directory.
+# An APPEND file keeps what the coordinator's copy already held from an
+# earlier attempt of the same head (the events trail, stderr and the
+# ledger are append-only there too); a REPLACE file is the worker's
+# whole file.
+APPEND_FILES = ("events.jsonl", "stderr.txt", f"state/{RUNNER_LEDGER}")
+REPLACE_FILES = ("draft.md", "events.jsonl.1", ROUND_LOG)
+RUN_FILES = APPEND_FILES + REPLACE_FILES
+
+WORKER_STOPPED = "the review worker was stopped"
+WORKER_LOST = "the review worker stopped answering"
+NO_WORKER = "no review worker claimed the review"
+
+
+class DispatchError(RuntimeError):
+    """The dispatch store could not be read or written."""
+
+
+class LeaseLost(DispatchError):
+    """The worker no longer holds the run: it lapsed, or was abandoned."""
+
+
+@dataclass(frozen=True)
+class Chunk:
+    name: str
+    offset: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Claim:
+    run_id: int
+    lease_id: str
+    event: PrEvent
+    round_log: bytes
+
+
+@dataclass(frozen=True)
+class RunState:
+    state: str
+    lapsed: bool
+    result: object
+    chunks: tuple[tuple[int, Chunk], ...]
+
+
+def dispatch_from_env(env: Mapping[str, str]) -> str:
+    """``local`` (the default) or ``postgres``; anything else is an error."""
+    value = (env.get(DISPATCH_ENV) or "local").strip().lower()
+    if value not in DISPATCHES:
+        raise ValueError(f"{DISPATCH_ENV} must be one of {', '.join(DISPATCHES)}")
+    return value
+
+
+# -- the codecs ---------------------------------------------------------------
+
+
+def event_to_json(event: PrEvent) -> dict[str, object]:
+    return {
+        "repo": event.repo,
+        "pr_number": event.pr_number,
+        "head_sha": event.head_sha,
+        "delta_from": event.delta_from,
+        "rerun": event.rerun,
+    }
+
+
+def event_from_json(raw: object) -> PrEvent:
+    if not isinstance(raw, dict):
+        raise DispatchError("a run's event is not an object")
+    try:
+        return PrEvent(
+            repo=raw.get("repo", ""),
+            pr_number=raw.get("pr_number", 0),
+            head_sha=raw.get("head_sha", ""),
+            delta_from=raw.get("delta_from", "") or "",
+            rerun=raw.get("rerun", 0),
+        )
+    except InvalidEventError as exc:
+        raise DispatchError(f"a run's event is invalid: {exc}") from exc
+
+
+def run_to_json(run: ReviewRun) -> dict[str, object]:
+    report = None if run.report is None else dataclasses.asdict(run.report)
+    return {
+        "ok": run.ok,
+        "report": report,
+        "error": run.error,
+        "sprites_failures": [dict(item) for item in run.sprites_failures],
+        "stderr_tail": run.stderr_tail,
+        "events_trail": [dict(item) for item in run.events_trail],
+    }
+
+
+def _tupled(value: object) -> Any:
+    return tuple(value) if isinstance(value, list) else value
+
+
+def run_from_json(raw: object) -> ReviewRun:
+    """The worker's result. Anything that does not decode is a failed
+    review, never a post."""
+    if not isinstance(raw, dict):
+        return ReviewRun(False, error="the review worker's result is not an object")
+    try:
+        report_raw = raw.get("report")
+        report = None
+        if report_raw is not None:
+            if not isinstance(report_raw, dict):
+                raise TypeError("report is not an object")
+            names = {field.name for field in dataclasses.fields(ReviewReport)}
+            unknown = set(report_raw) - names
+            if unknown:
+                raise TypeError(f"unknown report fields {sorted(unknown)}")
+            report = ReviewReport(
+                **{key: _tupled(value) for key, value in report_raw.items()}
+            )
+        ok = raw.get("ok")
+        if not isinstance(ok, bool):
+            raise TypeError("ok is not a boolean")
+        return ReviewRun(
+            ok,
+            report,
+            error=str(raw.get("error", "")),
+            sprites_failures=tuple(raw.get("sprites_failures") or ()),
+            stderr_tail=str(raw.get("stderr_tail", "")),
+            events_trail=tuple(raw.get("events_trail") or ()),
+        )
+    except (TypeError, ValueError) as exc:
+        return ReviewRun(
+            False, error=f"the review worker's result did not decode: {exc}"
+        )
+
+
+# -- the store ------------------------------------------------------------------
+
+
+class PgDispatch:
+    """The ``atlas_runs`` rows, over one connection shared under a lock
+    (the coordinator's worker threads all wait through one store)."""
+
+    def __init__(self, dsn: str, *, connector: Connect | None = None) -> None:
+        if not dsn:
+            raise DispatchError(f"{DISPATCH_ENV}=postgres needs {DATABASE_URL_ENV}")
+        self._dsn = dsn
+        self._connector = connector
+        self._conn: _Connection | None = None
+        self._lock = threading.Lock()
+
+    # coordinator side
+
+    def submit(self, event: PrEvent, round_log: bytes) -> int:
+        with self._session("submit a review run") as cur:
+            # Finished rows are kept a day for the record, then dropped.
+            cur.execute(
+                "DELETE FROM atlas_runs WHERE state IN (%s, %s)"
+                " AND updated_at < now() - interval '1 day'",
+                (DONE, ABANDONED),
+            )
+            cur.execute(
+                "INSERT INTO atlas_runs (event, round_log) VALUES (%s::jsonb, %s)"
+                " RETURNING id",
+                (json.dumps(event_to_json(event)), round_log),
+            )
+            return int(cur.fetchone()[0])
+
+    def poll(self, run_id: int, after: int) -> RunState:
+        with self._session("read a review run") as cur:
+            cur.execute(
+                "SELECT state, lease_until < now(), result FROM atlas_runs"
+                " WHERE id = %s",
+                (run_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise DispatchError(f"review run {run_id} is gone")
+            cur.execute(
+                "SELECT seq, name, at_offset, data FROM atlas_run_chunks"
+                " WHERE run_id = %s AND seq > %s ORDER BY seq LIMIT %s",
+                (run_id, after, POLL_CHUNKS),
+            )
+            chunks = tuple(
+                (int(seq), Chunk(str(name), int(offset), bytes(data)))
+                for seq, name, offset, data in cur.fetchall()
+            )
+        return RunState(str(row[0]), bool(row[1]), row[2], chunks)
+
+    def cancel(self, run_id: int) -> None:
+        """Ask the worker to stop; a run no worker has claimed yet is
+        abandoned at once."""
+        with self._session("cancel a review run") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET cancel = true, updated_at = now(),"
+                " state = CASE WHEN state = %s THEN %s ELSE state END"
+                " WHERE id = %s",
+                (QUEUED, ABANDONED, run_id),
+            )
+
+    def abandon(self, run_id: int) -> bool:
+        """Give up a run that is still queued or whose lease lapsed. False
+        when the run moved on first (a worker claimed or finished it)."""
+        with self._session("abandon a review run") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET state = %s, cancel = true, updated_at = now()"
+                " WHERE id = %s AND (state = %s"
+                " OR (state = %s AND lease_until < now()))",
+                (ABANDONED, run_id, QUEUED, CLAIMED),
+            )
+            return bool(cur.rowcount == 1)
+
+    def abandon_open(self) -> int:
+        """At coordinator start: every run a previous process left open.
+        Its queue re-runs those jobs, so a worker still on one is told to
+        stop."""
+        with self._session("abandon open review runs") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET cancel = true, updated_at = now(),"
+                " state = CASE WHEN state = %s THEN %s ELSE state END"
+                " WHERE state IN (%s, %s)",
+                (QUEUED, ABANDONED, QUEUED, CLAIMED),
+            )
+            return int(cur.rowcount)
+
+    def forget(self, run_id: int) -> None:
+        with self._session("drop a review run") as cur:
+            cur.execute("DELETE FROM atlas_runs WHERE id = %s", (run_id,))
+
+    # worker side
+
+    def claim(self, worker: str, lease_s: float = LEASE_S) -> Claim | None:
+        with self._session("claim a review run") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET state = %s, worker = %s, lease_id = %s,"
+                " lease_until = now() + %s * interval '1 second',"
+                " updated_at = now()"
+                " WHERE id = (SELECT id FROM atlas_runs WHERE state = %s"
+                " AND NOT cancel ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)"
+                " RETURNING id, lease_id, event, round_log",
+                (CLAIMED, worker, uuid.uuid4().hex, lease_s, QUEUED),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return Claim(int(row[0]), str(row[1]), event_from_json(row[2]), bytes(row[3]))
+
+    def renew(
+        self, claim: Claim, chunks: Sequence[Chunk], lease_s: float = LEASE_S
+    ) -> bool:
+        """Extend the lease and store ``chunks``, in one transaction.
+        Returns whether the coordinator asked the run to stop."""
+        with self._session("renew a review run") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET lease_until = now() + %s * interval '1 second',"
+                " updated_at = now()"
+                " WHERE id = %s AND lease_id = %s AND state = %s"
+                " AND lease_until >= now() RETURNING cancel",
+                (lease_s, claim.run_id, claim.lease_id, CLAIMED),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise LeaseLost(f"review run {claim.run_id} is no longer held")
+            self._store_chunks(cur, claim.run_id, chunks)
+            return bool(row[0])
+
+    def finish(
+        self, claim: Claim, result: Mapping[str, object], chunks: Sequence[Chunk]
+    ) -> None:
+        """The last chunks and the result, in one transaction. A lapsed
+        lease the coordinator has not given up yet still finishes:
+        finishing beats failing."""
+        with self._session("finish a review run") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET state = %s, result = %s::jsonb,"
+                " lease_until = NULL, updated_at = now()"
+                " WHERE id = %s AND lease_id = %s AND state = %s RETURNING id",
+                (DONE, json.dumps(result), claim.run_id, claim.lease_id, CLAIMED),
+            )
+            if cur.fetchone() is None:
+                raise LeaseLost(f"review run {claim.run_id} is no longer held")
+            self._store_chunks(cur, claim.run_id, chunks)
+
+    @staticmethod
+    def _store_chunks(cur: _Cursor, run_id: int, chunks: Sequence[Chunk]) -> None:
+        for chunk in chunks:
+            cur.execute(
+                "INSERT INTO atlas_run_chunks (run_id, name, at_offset, data)"
+                " VALUES (%s, %s, %s, %s)",
+                (run_id, chunk.name, chunk.offset, chunk.data),
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop()
+
+    @contextmanager
+    def _session(self, what: str) -> Iterator[Any]:
+        with self._lock:
+            try:
+                if self._conn is None:
+                    conn = (self._connector or connect)(self._dsn)
+                    try:
+                        migrate(conn)
+                    except Exception:
+                        _close_quietly(conn)
+                        raise
+                    self._conn = conn
+                with _transaction(self._conn) as cur:
+                    yield cur
+            except DispatchError:
+                raise
+            except Exception as exc:
+                self._drop()
+                raise DispatchError(f"could not {what}: {type(exc).__name__}") from exc
+
+    def _drop(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            _close_quietly(conn)
+
+
+# -- the files --------------------------------------------------------------------
+
+
+class FileTail:
+    """What of one file has not been sent yet. A file replaced or cut
+    short (a rotation, a rewrite) is sent again from its start, as a
+    chunk at offset 0."""
+
+    def __init__(self, path: Path, name: str, *, sent: int = 0) -> None:
+        self.path = path
+        self.name = name
+        self._sent = sent
+        self._ino: int | None = None
+        if sent:
+            try:
+                self._ino = os.stat(path).st_ino
+            except OSError:
+                self._sent = 0
+        self._mark: tuple[int, int | None] = (self._sent, self._ino)
+
+    def take(self, limit: int = CHUNK_BYTES) -> Chunk | None:
+        self._mark = (self._sent, self._ino)
+        try:
+            stat = os.stat(self.path)
+        except OSError:
+            return None
+        reset = (self._ino is not None and stat.st_ino != self._ino) or (
+            stat.st_size < self._sent
+        )
+        if reset:
+            self._sent = 0
+        self._ino = stat.st_ino
+        if stat.st_size == self._sent and not reset:
+            return None
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(self._sent)
+                data = handle.read(min(limit, stat.st_size - self._sent))
+        except OSError:
+            return None
+        chunk = Chunk(self.name, self._sent, data)
+        self._sent += len(data)
+        return chunk
+
+    def rewind(self) -> None:
+        """Undo the last `take`: its chunk was not stored."""
+        self._sent, self._ino = self._mark
+
+    @property
+    def pending(self) -> bool:
+        try:
+            stat = os.stat(self.path)
+        except OSError:
+            return False
+        return stat.st_ino != self._ino or stat.st_size != self._sent
+
+
+def take_chunks(tails: Sequence[FileTail], limit: int = CHUNK_BYTES) -> list[Chunk]:
+    return [chunk for tail in tails if (chunk := tail.take(limit)) is not None]
+
+
+class RunMirror:
+    """The coordinator's copy of one remote run's files. An APPEND file
+    keeps what the local copy held before this run; the worker's offsets
+    count from there."""
+
+    def __init__(self, state_root: Path, event: PrEvent) -> None:
+        self._dir = run_dir(state_root, event)
+        self._round_log = round_log_path(state_root, event)
+        self._bases: dict[str, int] = {}
+        for name in APPEND_FILES:
+            try:
+                self._bases[name] = os.stat(self._dir / name).st_size
+            except OSError:
+                self._bases[name] = 0
+
+    def path(self, name: str) -> Path:
+        if name == ROUND_LOG:
+            return self._round_log
+        if name not in RUN_FILES:
+            raise DispatchError(
+                f"a worker sent a file this run does not keep: {name!r}"
+            )
+        return self._dir / name
+
+    def apply(self, chunk: Chunk) -> None:
+        path = self.path(chunk.name)
+        if chunk.offset < 0:
+            raise DispatchError(f"a worker sent a negative offset for {chunk.name!r}")
+        at = self._bases.get(chunk.name, 0) + chunk.offset
+        make_private_dirs(path.parent)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            if chunk.offset == 0:
+                os.ftruncate(fd, at)
+            os.lseek(fd, at, os.SEEK_SET)
+            view = memoryview(chunk.data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+
+
+# -- the coordinator side ---------------------------------------------------------
+
+
+class RemoteRunner:
+    """``make_runner``'s callable, run by a worker Machine instead of a
+    child of this process (see the module docstring)."""
+
+    def __init__(
+        self,
+        store: PgDispatch,
+        state_root: Path,
+        *,
+        deadline_s: float,
+        claim_wait_s: float = CLAIM_WAIT_S,
+        poll_s: float = POLL_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._store = store
+        self._state_root = state_root
+        self._wait_s = deadline_s + claim_wait_s
+        self._claim_wait_s = claim_wait_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._sleep = sleeper
+
+    def recover(self) -> int:
+        return self._store.abandon_open()
+
+    def __call__(self, event: PrEvent, cancel: threading.Event) -> ReviewRun:
+        mirror = RunMirror(self._state_root, event)
+        make_private_dirs(run_dir(self._state_root, event))
+        try:
+            round_log = mirror.path(ROUND_LOG).read_bytes()
+        except FileNotFoundError:
+            round_log = b""
+        except OSError as exc:
+            return ReviewRun(
+                False, error=f"could not read the round log: {type(exc).__name__}"
+            )
+        try:
+            run_id = self._store.submit(event, round_log)
+        except DispatchError as exc:
+            return ReviewRun(False, error=f"could not dispatch the review: {exc}")
+        try:
+            return self._wait(run_id, mirror, cancel)
+        except DispatchError as exc:
+            return ReviewRun(False, error=f"the review run was lost: {exc}")
+
+    def _wait(
+        self, run_id: int, mirror: RunMirror, cancel: threading.Event
+    ) -> ReviewRun:
+        started = self._clock()
+        seq = 0
+        cancelled = False
+        while True:
+            if cancel.is_set() and not cancelled:
+                self._retrying(lambda: self._store.cancel(run_id))
+                cancelled = True
+            state = self._retrying(partial(self._store.poll, run_id, seq))
+            for seq, chunk in state.chunks:
+                mirror.apply(chunk)
+            if len(state.chunks) == POLL_CHUNKS:
+                continue
+            if state.state == DONE:
+                run = run_from_json(state.result)
+                self._retrying(lambda: self._store.forget(run_id))
+                if cancelled and not run.ok:
+                    return ReviewRun(
+                        False, error="superseded", sprites_failures=run.sprites_failures
+                    )
+                return run
+            if state.state == ABANDONED:
+                return ReviewRun(
+                    False, error="superseded" if cancelled else WORKER_LOST
+                )
+            waited = self._clock() - started
+            if state.state == CLAIMED and state.lapsed:
+                if self._store.abandon(run_id):
+                    return ReviewRun(False, error=WORKER_LOST)
+                continue
+            if state.state == QUEUED and waited >= self._claim_wait_s:
+                if self._store.abandon(run_id):
+                    return ReviewRun(False, error=NO_WORKER)
+                continue
+            if waited >= self._wait_s:
+                self._retrying(lambda: self._store.cancel(run_id))
+                return ReviewRun(False, error="review deadline")
+            self._sleep(self._poll_s)
+
+    def _retrying(self, call: Callable[[], Any]) -> Any:
+        """A store call, retried through a short outage: the run goes on
+        on the worker whether or not this thread can read it."""
+        last: DispatchError | None = None
+        for attempt in range(5):
+            try:
+                return call()
+            except DispatchError as exc:
+                last = exc
+                self._sleep(min(30.0, self._poll_s * (2**attempt)))
+        assert last is not None
+        raise last
+
+
+# -- the worker side --------------------------------------------------------------
+
+Runner = Callable[[PrEvent, threading.Event], ReviewRun]
+
+
+def serve_worker(
+    store: PgDispatch,
+    runner: Runner,
+    state_root: Path,
+    *,
+    worker: str,
+    stop: threading.Event | None = None,
+    idle_exit_s: float = IDLE_EXIT_S,
+    poll_s: float = POLL_S,
+    renew_s: float = RENEW_S,
+    lease_s: float = LEASE_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleeper: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
+) -> int:
+    """Claim and run reviews until none has been claimable for
+    ``idle_exit_s`` (or ``stop`` is set), then return 0 so the Machine
+    stops."""
+    stop = stop or threading.Event()
+    idle_since = clock()
+    while not stop.is_set():
+        try:
+            claim = store.claim(worker, lease_s)
+        except DispatchError as exc:
+            log(f"atlas-reviewer worker: {exc}")
+            claim = None
+        if claim is None:
+            if clock() - idle_since >= idle_exit_s:
+                log("atlas-reviewer worker: idle, exiting")
+                return 0
+            sleeper(poll_s)
+            continue
+        log(f"atlas-reviewer worker: claimed run {claim.run_id}")
+        run_claimed(
+            store,
+            runner,
+            state_root,
+            claim,
+            stop=stop,
+            renew_s=renew_s,
+            lease_s=lease_s,
+            sleeper=sleeper,
+            log=log,
+        )
+        idle_since = clock()
+    return 0
+
+
+def run_claimed(
+    store: PgDispatch,
+    runner: Runner,
+    state_root: Path,
+    claim: Claim,
+    *,
+    stop: threading.Event,
+    renew_s: float = RENEW_S,
+    lease_s: float = LEASE_S,
+    sleeper: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
+) -> None:
+    """Run one claimed review: the child in a thread, the lease renewed
+    and the files streamed back while it runs, then the result."""
+    event = claim.event
+    directory = run_dir(state_root, event)
+    round_log = round_log_path(state_root, event)
+    # A worker's disk holds only the run in hand: a directory left by an
+    # earlier run of the same head on this Machine is not this run's.
+    shutil.rmtree(directory, ignore_errors=True)
+    make_private_dirs(directory)
+    make_private_dirs(round_log.parent)
+    fd = os.open(round_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(claim.round_log)
+    tails = [
+        FileTail(directory / name, name) for name in RUN_FILES if name != ROUND_LOG
+    ]
+    tails.append(FileTail(round_log, ROUND_LOG, sent=len(claim.round_log)))
+    cancel = threading.Event()
+    outcome: list[ReviewRun] = []
+
+    def child() -> None:
+        try:
+            outcome.append(runner(event, cancel))
+        except Exception as exc:  # noqa: BLE001 - a runner bug is a failed review
+            outcome.append(ReviewRun(False, error=f"{type(exc).__name__}: {exc}"))
+
+    thread = threading.Thread(
+        target=child, name=f"atlas-run-{claim.run_id}", daemon=True
+    )
+    thread.start()
+    lost = False
+    while thread.is_alive():
+        thread.join(renew_s)
+        if stop.is_set():
+            cancel.set()
+        if not thread.is_alive():
+            break
+        try:
+            if store.renew(claim, take_chunks(tails), lease_s):
+                cancel.set()
+        except LeaseLost as exc:
+            log(f"atlas-reviewer worker: {exc}; stopping the review")
+            cancel.set()
+            lost = True
+        except DispatchError as exc:
+            # The lease outlasts several missed renewals; the chunks not
+            # sent are read again next time from the same offsets.
+            log(f"atlas-reviewer worker: {exc}")
+            for tail in tails:
+                tail.rewind()
+    thread.join()
+    run = outcome[0] if outcome else ReviewRun(False, error="the review did not return")
+    if stop.is_set() and not run.ok:
+        run = dataclasses.replace(run, error=WORKER_STOPPED)
+    if not lost:
+        _finish(store, claim, run, tails, sleeper=sleeper, log=log)
+    shutil.rmtree(directory, ignore_errors=True)
+    try:
+        round_log.unlink()
+    except OSError:
+        pass
+
+
+def _finish(
+    store: PgDispatch,
+    claim: Claim,
+    run: ReviewRun,
+    tails: Sequence[FileTail],
+    *,
+    sleeper: Callable[[float], None],
+    log: Callable[[str], None],
+) -> None:
+    """Send what is left of the files, then the result with the last
+    chunk. Earlier slices go as renewals, so the result's transaction
+    stays one chunk per file."""
+    result = run_to_json(run)
+    for attempt in range(6):
+        try:
+            while True:
+                chunks = take_chunks(tails)
+                if not any(tail.pending for tail in tails):
+                    store.finish(claim, result, chunks)
+                    return
+                store.renew(claim, chunks)
+        except LeaseLost as exc:
+            log(f"atlas-reviewer worker: {exc}; the result is dropped")
+            return
+        except DispatchError as exc:
+            log(f"atlas-reviewer worker: {exc}")
+            for tail in tails:
+                tail.rewind()
+            sleeper(min(30.0, 2.0 * (2**attempt)))
+    log(f"atlas-reviewer worker: could not finish run {claim.run_id}")
+
+
+def worker_name(env: Mapping[str, str]) -> str:
+    return env.get("FLY_MACHINE_ID") or f"{socket.gethostname()}-{os.getpid()}"
+
+
+def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
+    """``atlas-reviewer worker``: claim and run reviews until idle."""
+    del argv
+    env = os.environ if env is None else env
+    try:
+        mode = service_mode(env)
+        deadline = service_deadline(env, mode=mode)
+        state = Path(env.get("ATLAS_REVIEWER_STATE_DIR", ".atlas-reviewer-state"))
+        runner = make_runner(
+            RunConfig(
+                env.get("ATLAS_SERVICE_PROVIDER", "openrouter"),
+                env.get("ATLAS_ALLOW_LIVE_INFERENCE", "") == "1",
+                state,
+                mode,
+            ),
+            env,
+            deadline_s=deadline,
+        )
+        store = PgDispatch(env.get(DATABASE_URL_ENV, ""))
+    except (ValueError, DispatchError) as exc:
+        print(f"atlas-reviewer worker: {exc}", file=sys.stderr)
+        return 2
+    stop = threading.Event()
+
+    def on_signal(signum: int, frame: object) -> None:
+        del signum, frame
+        stop.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    try:
+        return serve_worker(store, runner, state, worker=worker_name(env), stop=stop)
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -55,7 +55,9 @@ STATEMENT_TIMEOUT_MS = 15_000
 # boot together apply each migration once.
 _MIGRATION_LOCK = 0x41544C4153  # "ATLAS"
 
-MIGRATIONS: tuple[tuple[int, str], ...] = (
+# A migration is one statement or a tuple of them: pg8000 sends each
+# statement as its own prepared query, which holds one command.
+MIGRATIONS: tuple[tuple[int, str | tuple[str, ...]], ...] = (
     (
         1,
         """
@@ -67,6 +69,43 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
             updated_at timestamptz NOT NULL DEFAULT now()
         )
         """,
+    ),
+    (
+        # The remote review runs (D1230, `service_dispatch`): one row per
+        # review the coordinator hands to a worker, and the run files the
+        # worker streams back, in order, as appended chunks.
+        2,
+        (
+            """
+            CREATE TABLE IF NOT EXISTS atlas_runs (
+                id bigserial PRIMARY KEY,
+                event jsonb NOT NULL,
+                round_log bytea NOT NULL,
+                state text NOT NULL DEFAULT 'queued',
+                worker text NOT NULL DEFAULT '',
+                lease_id text NOT NULL DEFAULT '',
+                lease_until timestamptz,
+                cancel boolean NOT NULL DEFAULT false,
+                result jsonb,
+                created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now()
+            )
+            """,
+            (
+                "CREATE INDEX IF NOT EXISTS atlas_runs_queued"
+                " ON atlas_runs (id) WHERE state = 'queued'"
+            ),
+            """
+            CREATE TABLE IF NOT EXISTS atlas_run_chunks (
+                run_id bigint NOT NULL REFERENCES atlas_runs (id) ON DELETE CASCADE,
+                seq bigserial,
+                name text NOT NULL,
+                at_offset bigint NOT NULL,
+                data bytea NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            )
+            """,
+        ),
     ),
 )
 
@@ -178,7 +217,8 @@ def migrate(conn: _Connection) -> tuple[int, ...]:
         for version, sql in MIGRATIONS:
             if version <= current:
                 continue
-            cur.execute(sql)
+            for statement in (sql,) if isinstance(sql, str) else sql:
+                cur.execute(statement)
             cur.execute("INSERT INTO atlas_schema (version) VALUES (%s)", (version,))
             applied.append(version)
     return tuple(applied)

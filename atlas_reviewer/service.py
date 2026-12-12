@@ -149,6 +149,13 @@ from atlas_reviewer.service_admit import (
     valid_app_slug,
     valid_login,
 )
+from atlas_reviewer.service_dispatch import (
+    DISPATCH_ENV,
+    DispatchError,
+    PgDispatch,
+    RemoteRunner,
+    dispatch_from_env,
+)
 from atlas_reviewer.service_inbox import (
     Entry,
     Inbox,
@@ -381,6 +388,10 @@ class ServiceConfig:
     # volume, the default) or "postgres" (ATLAS_QUEUE_BACKEND=postgres,
     # with DATABASE_URL).
     queue_backend: str = "file"
+    # Where reviews run (D1230): "local" (a child of this process, the
+    # default) or "postgres" (ATLAS_REVIEW_DISPATCH=postgres: a worker
+    # Machine claims the run through DATABASE_URL, `service_dispatch`).
+    dispatch: str = "local"
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -3428,6 +3439,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         self_test_first_delay_s=self_test_delay,
         inbox=inbox_from_env(env),
         queue_backend=_queue_backend(env, inbox=inbox_from_env(env)),
+        dispatch=_dispatch(env),
     )
 
 
@@ -3462,6 +3474,60 @@ def _queue_backend(env: Mapping[str, str], *, inbox: bool = True) -> str:
     if backend == "postgres" and not inbox:
         raise ServiceError(f"{BACKEND_ENV}=postgres needs {INBOX_ENV} on")
     return backend
+
+
+def _dispatch(env: Mapping[str, str]) -> str:
+    """``ATLAS_REVIEW_DISPATCH``: ``local`` (unset) or ``postgres``, which
+    also needs ``DATABASE_URL``. Anything else stops the boot."""
+    try:
+        dispatch = dispatch_from_env(env)
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from exc
+    if dispatch == "postgres" and not env.get(DATABASE_URL_ENV, "").strip():
+        raise ServiceError(f"{DISPATCH_ENV}=postgres needs {DATABASE_URL_ENV}")
+    return dispatch
+
+
+def _remote_runner(
+    config: ServiceConfig,
+    env: Mapping[str, str],
+    store: InstallationStore,
+    deadline_s: float,
+    log: Callable[[str], None],
+) -> RemoteRunner:
+    """The worker-dispatched runner (D1230). Refused while a review could
+    need credentials only this process holds: a worker has no way yet to
+    get the installation's tenant key or review limits, or an operator
+    funding choice made at claim time (the per-job token endpoint, plan
+    §7.5 slice 3, comes next)."""
+    if store.configured or store.broken_reason:
+        # A broken store counts: the local runner fails every review on
+        # it rather than fall back to the operator key, and a worker
+        # could not tell.
+        raise ServiceError(
+            f"{DISPATCH_ENV}=postgres cannot serve an installation store yet:"
+            " a worker cannot get its credentials or limits"
+        )
+    if load_funding_sources(env) is not None:
+        raise ServiceError(
+            f"{DISPATCH_ENV}=postgres cannot serve funding sources yet:"
+            " a worker cannot get the key chosen at claim time"
+        )
+    runner = RemoteRunner(
+        PgDispatch(env.get(DATABASE_URL_ENV, "").strip()),
+        config.state_dir,
+        deadline_s=deadline_s,
+    )
+    try:
+        left = runner.recover()
+    except DispatchError as exc:
+        log(f"atlas-reviewer: could not abandon earlier review runs: {exc}")
+    else:
+        if left:
+            log(
+                f"atlas-reviewer: abandoned {left} review run(s) an earlier process left open"
+            )
+    return runner
 
 
 def open_board(config: ServiceConfig, env: Mapping[str, str]) -> Board:
@@ -3716,6 +3782,38 @@ def _log_value(value: object) -> object:
     return value
 
 
+def _default_runner(
+    config: ServiceConfig,
+    env: Mapping[str, str],
+    store: InstallationStore,
+    tenant_source: Callable[[], TenantCredentials | None],
+    run_secrets: RunSecrets,
+    log: Callable[[str], None],
+) -> Runner:
+    """The review runner the config names: a child of this process, or a
+    worker Machine through Postgres (D1230)."""
+    deadline = (
+        config.deadline_s
+        if config.deadline_s is not None
+        else service_deadline(env, mode=config.mode)
+    )
+    if config.dispatch == "postgres":
+        return _remote_runner(config, env, store, deadline, log)
+    return make_runner(
+        RunConfig(
+            config.provider,
+            config.allow_live_inference,
+            config.state_dir,
+            config.mode,
+        ),
+        env,
+        deadline_s=deadline,
+        tenant_source=tenant_source,
+        tenant_secrets=run_secrets,
+        limits_source=_installation_limits_source(store, env),
+    )
+
+
 def serve(
     config: ServiceConfig,
     env: Mapping[str, str],
@@ -3789,23 +3887,8 @@ def serve(
             sink=_LoggingSink(sink, log),
         )
         if runner is None:
-            deadline = (
-                config.deadline_s
-                if config.deadline_s is not None
-                else service_deadline(env, mode=config.mode)
-            )
-            runner = make_runner(
-                RunConfig(
-                    config.provider,
-                    config.allow_live_inference,
-                    config.state_dir,
-                    config.mode,
-                ),
-                env,
-                deadline_s=deadline,
-                tenant_source=tenant_source,
-                tenant_secrets=run_secrets,
-                limits_source=_installation_limits_source(store, env),
+            runner = _default_runner(
+                config, env, store, tenant_source, run_secrets, log
             )
         posting_publisher = _post_config_publisher(
             publisher, post_config_fetcher, telemetry
@@ -4638,7 +4721,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         )
     except KeyboardInterrupt:
         return 0
-    except QueueError as exc:
+    except (QueueError, ServiceError) as exc:
         print(f"atlas-reviewer: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:

@@ -25,6 +25,12 @@ if [ "${1:-}" = "serve" ]; then
   shift
   exec python -m atlas_reviewer.service "$@"
 fi
+# `worker` claims review runs the service hands out through Postgres
+# (D1230, ATLAS_REVIEW_DISPATCH=postgres) and exits when idle.
+if [ "${1:-}" = "worker" ]; then
+  shift
+  exec python -m atlas_reviewer.service_dispatch "$@"
+fi
 # `wait-idle` is the service app's release_command (#1142): it holds the
 # deploy until the running release has no review in flight.
 if [ "${1:-}" = "wait-idle" ]; then
