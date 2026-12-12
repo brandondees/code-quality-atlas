@@ -45,6 +45,7 @@ not scrubbed on either. The connection string is never logged.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import os
@@ -63,7 +64,16 @@ from pathlib import Path
 from typing import Any
 
 from atlas_reviewer.domain import InvalidEventError, PrEvent
+from atlas_reviewer.funding import active_choice
 from atlas_reviewer.ledger import RUNNER_LEDGER, make_private_dirs
+from atlas_reviewer.service_jobinputs import (
+    COORDINATOR_URL_ENV,
+    JobInputs,
+    JobInputsError,
+    JobRegistry,
+    Resolver,
+    fetch_inputs,
+)
 from atlas_reviewer.service_pg import (
     DATABASE_URL_ENV,
     Connect,
@@ -78,6 +88,7 @@ from atlas_reviewer.service_run import (
     ReviewReport,
     ReviewRun,
     RunConfig,
+    RunSecrets,
     make_runner,
     round_log_path,
     run_dir,
@@ -160,6 +171,9 @@ class Claim:
     lease_id: str
     event: PrEvent
     round_log: bytes
+    # The run's submit token: what the worker shows the coordinator to
+    # get the run's inputs (D1232).
+    token: str = ""
 
 
 @dataclass(frozen=True)
@@ -395,13 +409,19 @@ class PgDispatch:
                 " AND o.event->>'pr_number' = r.event->>'pr_number'"
                 " AND o.event->>'head_sha' = r.event->>'head_sha')"
                 " ORDER BY r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED)"
-                " RETURNING id, lease_id, event, round_log",
+                " RETURNING id, lease_id, event, round_log, token",
                 (CLAIMED, worker, uuid.uuid4().hex, lease_s, QUEUED, CLAIMED),
             )
             row = cur.fetchone()
         if row is None:
             return None
-        return Claim(int(row[0]), str(row[1]), event_from_json(row[2]), bytes(row[3]))
+        return Claim(
+            int(row[0]),
+            str(row[1]),
+            event_from_json(row[2]),
+            bytes(row[3]),
+            str(row[4] or ""),
+        )
 
     def renew(
         self, claim: Claim, chunks: Sequence[Chunk], lease_s: float = LEASE_S
@@ -606,9 +626,15 @@ class RemoteRunner:
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
+        resolver: Resolver | None = None,
+        registry: JobRegistry | None = None,
     ) -> None:
+        if (resolver is None) != (registry is None):
+            raise ValueError("a resolver and a registry go together")
         self._store = store
         self._state_root = state_root
+        self._resolver = resolver
+        self._registry = registry
         self._log = log
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
@@ -645,6 +671,28 @@ class RemoteRunner:
                 False, error=f"could not read the round log: {type(exc).__name__}"
             )
         token = uuid.uuid4().hex
+        if self._resolver is not None and self._registry is not None:
+            # Resolved here, in the queue's worker thread, at the moment a
+            # local run would resolve them: the funding choice made at
+            # claim time lives in this thread's context (D1232).
+            inputs = self._resolver(event, active_choice.get())
+            if isinstance(inputs, str):
+                return ReviewRun(False, error=inputs)
+            self._registry.put(token, inputs)
+        try:
+            return self._dispatch(event, cancel, mirror, round_log, token)
+        finally:
+            if self._registry is not None:
+                self._registry.drop(token)
+
+    def _dispatch(
+        self,
+        event: PrEvent,
+        cancel: threading.Event,
+        mirror: RunMirror,
+        round_log: bytes,
+        token: str,
+    ) -> ReviewRun:
         try:
             if not self._recovered:
                 self.recover()
@@ -757,6 +805,9 @@ class RemoteRunner:
 # -- the worker side --------------------------------------------------------------
 
 Runner = Callable[[PrEvent, threading.Event], ReviewRun]
+current_token: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "atlas_run_token", default=""
+)
 
 
 def serve_worker(
@@ -867,6 +918,10 @@ def run_claimed(
     outcome: list[ReviewRun] = []
 
     def child() -> None:
+        # The runner learns which run it serves from this context, set in
+        # its own thread: `main`'s runner shows the token to the
+        # coordinator for the run's inputs (D1232).
+        current_token.set(claim.token)
         try:
             outcome.append(runner(event, cancel))
         except Exception as exc:  # noqa: BLE001 - a runner bug is a failed review
@@ -969,6 +1024,57 @@ def worker_name(env: Mapping[str, str]) -> str:
     return env.get("FLY_MACHINE_ID") or f"{socket.gethostname()}-{os.getpid()}"
 
 
+def worker_runner(
+    config: RunConfig,
+    env: Mapping[str, str],
+    coordinator: str,
+    *,
+    deadline_s: float,
+    fetch: Callable[[str, str], JobInputs] = fetch_inputs,
+    attempts: int = 3,
+    sleeper: Callable[[float], None] = time.sleep,
+    **runner_kwargs: Any,
+) -> Runner:
+    """The worker's runner: the ordinary child, with the run's token,
+    tenant credentials, limits and funding choice as the coordinator
+    resolved them for this run (D1232), never from this Machine's own
+    environment. A run whose inputs cannot be had is a failed review."""
+    secrets = RunSecrets()
+
+    def run(event: PrEvent, cancel: threading.Event) -> ReviewRun:
+        token = current_token.get()
+        inputs: JobInputs | None = None
+        error = "the run has no token"
+        for attempt in range(attempts if token else 0):
+            try:
+                inputs = fetch(coordinator, token)
+                break
+            except JobInputsError as exc:
+                error = str(exc)
+                if attempt < attempts - 1:
+                    sleeper(2.0 * (attempt + 1))
+        if inputs is None:
+            return ReviewRun(False, error=f"the worker has no run inputs: {error}")
+        got = inputs
+        child = make_runner(
+            config,
+            env,
+            deadline_s=deadline_s,
+            read_token=lambda _env, _event: (got.token, ""),
+            tenant_source=lambda: got.tenant,
+            tenant_secrets=secrets,
+            limits_source=lambda: got.installation,
+            **runner_kwargs,
+        )
+        pinned = active_choice.set(got.funding)
+        try:
+            return child(event, cancel)
+        finally:
+            active_choice.reset(pinned)
+
+    return run
+
+
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     """``atlas-reviewer worker``: claim and run reviews until idle."""
     del argv
@@ -977,7 +1083,13 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         mode = service_mode(env)
         deadline = service_deadline(env, mode=mode)
         state = Path(env.get("ATLAS_REVIEWER_STATE_DIR", ".atlas-reviewer-state"))
-        runner = make_runner(
+        coordinator = env.get(COORDINATOR_URL_ENV, "").strip()
+        if not coordinator:
+            raise ValueError(
+                f"{COORDINATOR_URL_ENV} is required: a worker gets each run's"
+                " token, credentials and limits from the coordinator"
+            )
+        runner = worker_runner(
             RunConfig(
                 env.get("ATLAS_SERVICE_PROVIDER", "openrouter"),
                 env.get("ATLAS_ALLOW_LIVE_INFERENCE", "") == "1",
@@ -985,6 +1097,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
                 mode,
             ),
             env,
+            coordinator,
             deadline_s=deadline,
         )
         store = PgDispatch(env.get(DATABASE_URL_ENV, ""))

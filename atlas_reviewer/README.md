@@ -160,13 +160,19 @@ as the deploy keeps it. A cancel that cannot be written is logged, and a
 row nothing has renewed for a day is purged at the next submit. A worker exits after 60 seconds
 with nothing to claim.
 
-The worker mints its own read token, so for now it needs the App key in
-its own environment, and the service refuses this mode when the
-installation store or `ATLAS_FUNDING_SOURCES` is configured: a worker
-cannot yet get the tenant key, the installation's limits or the key
-chosen at claim time. The per-job token endpoint that lifts both comes
-next (plan §7.5, slice 3). Any other value of `ATLAS_REVIEW_DISPATCH`,
-or `postgres` without `DATABASE_URL`, stops the boot.
+A worker holds no credentials of its own (D1232). The service resolves
+each run's read token, tenant credentials, review limits and funding
+choice in the worker thread, at the point a local run would, and serves
+them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
+8080). That port is not in `fly.service.toml`'s services, so on Fly
+only Machines on the organisation's private network can reach it. The
+worker reads the run's random submit token from its claim, asks
+`ATLAS_COORDINATOR_URL` (for example
+`http://atlas-reviewer-service.internal:8081`) once, and runs the child
+on the answer. A worker without `ATLAS_COORDINATOR_URL` does not start,
+and a run whose inputs cannot be had is a failed review. Any other value
+of `ATLAS_REVIEW_DISPATCH`, or `postgres` without `DATABASE_URL`, stops
+the boot.
 
 ### The comment trigger: a review on request
 
@@ -3903,6 +3909,7 @@ D41 records the 2026-11-12 probe that did.
 | `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
+| `service_jobinputs.py` | the run inputs a worker gets from the coordinator (D1232): the resolver, the registry keyed by run token, the private `POST /inputs` listener and the worker's fetch | the coordinator's second port (`ATLAS_JOB_INPUTS_PORT`, default 8081) |
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |

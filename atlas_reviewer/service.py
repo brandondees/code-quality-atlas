@@ -3492,33 +3492,50 @@ def _remote_runner(
     config: ServiceConfig,
     env: Mapping[str, str],
     store: InstallationStore,
+    tenant_source: Callable[[], TenantCredentials | None],
+    run_secrets: RunSecrets,
     deadline_s: float,
     log: Callable[[str], None],
 ) -> RemoteRunner:
-    """The worker-dispatched runner (D1230). Refused while a review could
-    need credentials only this process holds: a worker has no way yet to
-    get the installation's tenant key or review limits, or an operator
-    funding choice made at claim time (the per-job token endpoint, plan
-    §7.5 slice 3, comes next)."""
-    if store.configured or store.broken_reason:
-        # A broken store counts: the local runner fails every review on
-        # it rather than fall back to the operator key, and a worker
-        # could not tell.
-        raise ServiceError(
-            f"{DISPATCH_ENV}=postgres cannot serve an installation store yet:"
-            " a worker cannot get its credentials or limits"
-        )
-    if load_funding_sources(env) is not None:
-        raise ServiceError(
-            f"{DISPATCH_ENV}=postgres cannot serve funding sources yet:"
-            " a worker cannot get the key chosen at claim time"
-        )
+    """The worker-dispatched runner (D1230). Each run's token, tenant
+    credentials, limits and funding choice are resolved here, in the
+    queue's worker thread, and served to the worker that claims the run
+    on the private inputs listener (D1232)."""
+    from atlas_reviewer.service_jobinputs import (
+        JobRegistry,
+        inputs_port,
+        make_resolver,
+        start_inputs_server,
+    )
+    from atlas_reviewer.service_run import _read_token
+
+    try:
+        port = inputs_port(env)
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from None
+    registry = JobRegistry()
+    resolver = make_resolver(
+        env,
+        read_token=_read_token,
+        tenant_source=tenant_source,
+        limits_source=_installation_limits_source(store, env),
+        register_secret=run_secrets.register,
+    )
     runner = RemoteRunner(
         PgDispatch(env.get(DATABASE_URL_ENV, "").strip()),
         config.state_dir,
         deadline_s=deadline_s,
         log=log,
+        resolver=resolver,
+        registry=registry,
     )
+    try:
+        start_inputs_server(registry, port)
+    except OSError as exc:
+        raise ServiceError(
+            f"could not open the run-inputs listener on port {port}: {exc}"
+        ) from None
+    log(f"atlas-reviewer: run inputs served on port {port}")
     try:
         left = runner.recover()
     except DispatchError as exc:
@@ -3799,7 +3816,9 @@ def _default_runner(
         else service_deadline(env, mode=config.mode)
     )
     if config.dispatch == "postgres":
-        return _remote_runner(config, env, store, deadline, log)
+        return _remote_runner(
+            config, env, store, tenant_source, run_secrets, deadline, log
+        )
     return make_runner(
         RunConfig(
             config.provider,
