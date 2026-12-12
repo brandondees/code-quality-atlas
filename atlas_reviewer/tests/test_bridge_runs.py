@@ -4533,6 +4533,32 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
     assert all(verdict.outcome == "survived" for verdict in verdicts)
 
 
+def test_a_raise_from_one_chunk_stops_the_queued_chunks(monkeypatch):
+    """D1244, round-1 review of #1244: a raise a chunk does not absorb
+    -- the run's deadline -- cancels the chunks still queued behind the
+    pool's workers, as the serial loop stopped at it, and surfaces."""
+    import time
+    from types import SimpleNamespace
+
+    from atlas_reviewer import bridge as bridge_module
+
+    started: list[int] = []
+
+    def raising(group, spec, limits, budget_s, started_at, clock):
+        started.append(spec)
+        time.sleep(0.05)
+        raise RuntimeError("deadline")
+
+    monkeypatch.setattr(bridge_module, "SWEEP_PARALLEL", 2)
+    fake = SimpleNamespace(_sweep_spec=raising)
+    group = SimpleNamespace(specs=list(range(40)))
+    with pytest.raises(RuntimeError, match="deadline"):
+        bridge_module.Bridge._sweep_group(fake, group, None, 1e9, 0.0, FakeClock())
+    # Only the chunks the two workers had already taken ran; the rest of
+    # the 40 were cancelled while queued.
+    assert len(started) < 10
+
+
 class AlwaysSilentForOneSpecRule:
     """A mutant chunk whose exec goes silent on every attempt -- the
     command hangs, the marker never comes -- identified by the edit argv

@@ -2695,7 +2695,14 @@ class Bridge:
             futures = [
                 pool.submit(copy_context().run, one, spec) for spec in group.specs
             ]
-            return [future.result() for future in futures]
+            try:
+                return [future.result() for future in futures]
+            except BaseException:
+                # A raise the chunk does not absorb (the run's deadline)
+                # stops the chunks still queued, as the serial loop
+                # stopped at it; the running ones finish their exec.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
 
     def _sweep_baseline(
         self,
