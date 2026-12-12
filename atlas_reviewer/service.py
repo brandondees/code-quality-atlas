@@ -3507,13 +3507,15 @@ def _remote_runner(
         make_resolver,
         start_inputs_server,
     )
+    from atlas_reviewer.service_pool import pool_from_env
     from atlas_reviewer.service_run import _read_token
 
+    dispatch = PgDispatch(env.get(DATABASE_URL_ENV, "").strip())
     try:
         port = inputs_port(env)
+        scaler = pool_from_env(env, dispatch.demand, log=log)
     except ValueError as exc:
         raise ServiceError(str(exc)) from None
-    dispatch = PgDispatch(env.get(DATABASE_URL_ENV, "").strip())
     registry = JobRegistry(held=dispatch.held)
     resolver = make_resolver(
         env,
@@ -3532,6 +3534,7 @@ def _remote_runner(
         # The installation token is minted again when the worker asks,
         # so its hour starts with the child, not at submit.
         token_source=lambda event: _read_token(env, event)[0],
+        wake=None if scaler is None else scaler.nudge,
     )
     try:
         runner.attach_listener(start_inputs_server(registry, port))
@@ -3540,6 +3543,14 @@ def _remote_runner(
             f"could not open the run-inputs listener on port {port}: {exc}"
         ) from None
     log(f"atlas-reviewer: run inputs served on port {port}")
+    if scaler is None:
+        # A gap named at boot: runs wait for a worker something else
+        # starts, and fail at the claim wait when none does.
+        log(
+            "atlas-reviewer: the worker pool scaler is off"
+            " (ATLAS_WORKER_APP is unset): worker Machines must be started"
+            " some other way"
+        )
     try:
         left = runner.recover()
     except DispatchError as exc:

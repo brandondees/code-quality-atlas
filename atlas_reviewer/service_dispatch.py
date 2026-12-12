@@ -352,6 +352,17 @@ class PgDispatch:
                 (QUEUED, ABANDONED, token),
             )
 
+    def demand(self) -> int:
+        """How many runs need a worker now: queued and not cancelled, or
+        claimed under a live lease (the pool scaler, plan §7.4)."""
+        with self._session("count review runs") as cur:
+            cur.execute(
+                "SELECT count(*) FROM atlas_runs WHERE (state = %s AND NOT cancel)"
+                " OR (state = %s AND lease_until >= now())",
+                (QUEUED, CLAIMED),
+            )
+            return int(cur.fetchone()[0])
+
     def held(self, token: str) -> bool:
         """Whether the run with this submit token is claimed now, under a
         live lease, and not cancelled: the only time its worker may read
@@ -642,6 +653,7 @@ class RemoteRunner:
         resolver: Resolver | None = None,
         registry: JobRegistry | None = None,
         token_source: Callable[[PrEvent], str] | None = None,
+        wake: Callable[[], object] | None = None,
     ) -> None:
         if (resolver is None) != (registry is None):
             raise ValueError("a resolver and a registry go together")
@@ -650,6 +662,11 @@ class RemoteRunner:
         self._resolver = resolver
         self._registry = registry
         self._token_source = token_source
+        # The pool scaler (`service_pool.PoolScaler.nudge`): called after
+        # a submit and on each poll that finds the run still queued. It
+        # returns at once (the look runs on its own thread), throttles
+        # itself, and never raises.
+        self._wake = wake
         self._listener: Any = None
         self._log = log
         self._wait_s = deadline_s + claim_wait_s
@@ -727,6 +744,8 @@ class RemoteRunner:
             if not self._recovered:
                 self.recover()
             run_id = self._store.submit(event, round_log, token)
+            if self._wake is not None:
+                self._wake()
         except DispatchError as exc:
             # The insert may have committed with its reply lost: cancel it
             # by its token, so no worker runs a review nobody waits for.
@@ -806,6 +825,10 @@ class RemoteRunner:
                 if self._store.abandon(run_id):
                     return ReviewRun(False, error=NO_WORKER)
                 continue
+            if state.state == QUEUED and self._wake is not None:
+                # A start that failed, or a worker that exited idle just
+                # before this run arrived: look at the pool again.
+                self._wake()
             if waited >= self._wait_s:
                 self._stop_worker(run_id)
                 return ReviewRun(False, error="review deadline")

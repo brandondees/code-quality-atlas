@@ -181,6 +181,21 @@ and a run whose inputs cannot be had is a failed review. Any other value
 of `ATLAS_REVIEW_DISPATCH`, or `postgres` without `DATABASE_URL`, stops
 the boot.
 
+The workers are stopped Machines in their own app
+([`fly.workers.toml`](../fly.workers.toml), runbook
+[`deploy-workers.md`](deploy-workers.md)), and the service starts them
+(`service_pool.py`). With `ATLAS_WORKER_APP` and
+`ATLAS_WORKER_FLY_TOKEN` set, it looks at the pool after each submit and
+on each poll while a run is still queued, on a thread of its own so
+the run's poll never waits on it, at most once every five seconds. It starts one stopped Machine for each run that needs a worker
+(queued, or claimed under a live lease) beyond the Machines already
+running. A worker that idles for a minute exits and stays stopped
+(restart policy `never`), so scaling in needs no call. A start that
+fails is logged and tried at the next look. Without `ATLAS_WORKER_APP`,
+the boot log says the scaler is off, and a run nothing claims fails at
+the claim wait as before. Setting the app without its token stops
+the boot.
+
 ### The comment trigger: a review on request
 
 One `issue_comment` delivery is more than acknowledged. A `created`
@@ -3921,6 +3936,7 @@ D41 records the 2026-11-12 probe that did.
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
 | `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
 | `service_jobinputs.py` | the run inputs a worker gets from the coordinator (D1232): the resolver, the registry keyed by run token, the private `POST /inputs` listener and the worker's fetch | the coordinator's second port (`ATLAS_JOB_INPUTS_PORT`, default 8081) |
+| `service_pool.py` | the worker pool scaler (plan §7.4): starts stopped worker Machines through the Machines API while runs wait for one | `ATLAS_WORKER_APP`, `ATLAS_WORKER_FLY_TOKEN`, `ATLAS_MACHINES_API` |
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |

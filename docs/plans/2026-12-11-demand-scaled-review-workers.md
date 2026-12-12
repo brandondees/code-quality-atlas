@@ -10,7 +10,10 @@ switched off. Slices 2 and 3 were merged into one on 2026-12-11 (§7.2).
 The Developer cluster exists and is attached (2026-12-11), with both
 switches still off. Slice 3 is done: the worker loop is D1230 and the
 per-job inputs listener (the "token endpoint") is D1232, both switched
-off. Slice 4 (the pool scaler) is next.**
+off. Slice 4 is built: the pool scaler (`service_pool.py`),
+`fly.workers.toml` and the runbook `atlas_reviewer/deploy-workers.md`,
+inert until the worker app exists. Slice 5 (production) needs
+Brandon's OK.**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -291,7 +294,7 @@ thread's post step does today.
    run's token, tenant credentials, limits and funding choice on a
    private listener, keyed by the run's submit token, so the earlier
    refusals are lifted.
-4. **The pool scaler and `fly.workers.toml`**, with the runbook.
+4. **The pool scaler and `fly.workers.toml`**, with the runbook. Built as D1238.
 5. **Production**, on Brandon's OK: create the Developer cluster and the
    worker app, set the switch, and watch one review end to end.
 6. **Shrink the coordinator** (§5, slice 4).
