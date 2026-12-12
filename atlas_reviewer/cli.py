@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Operator entry point: `python -m atlas_reviewer
-{review,agentic-review,sweep,eval,eval-parity,eval-bench,bench-fetch,bench-probe,probe-runner}`.
+{review,agentic-review,sweep,eval,eval-parity,eval-bench,bench-export-reviewbench,bench-fetch,bench-probe,probe-runner}`.
 
 `review --dry-run` needs no credentials and no network: GitHub is a fixture
 directory, the runner is the in-memory fake, the provider is offline.
@@ -192,7 +192,7 @@ from atlas_reviewer.ledger import (
     make_private_dirs,
     single_review_lock,
 )
-from atlas_reviewer.lens_contract import LineRange
+from atlas_reviewer.lens_contract import LineRange, finding_message
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
     FinalReply,
@@ -284,6 +284,8 @@ from atlas_reviewer.review_wide import (
     pick_ceiling,
     pick_wall,
 )
+from atlas_reviewer.reviewbench import load_manifest as reviewbench_manifest
+from atlas_reviewer.reviewbench import write_exports as reviewbench_write
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
@@ -3434,6 +3436,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="score one dataset version only (default: every version the rows carry)",
     )
     bench.set_defaults(handler=_cmd_eval_bench)
+    export = sub.add_parser(
+        "bench-export-reviewbench",
+        help="write recorded runs as ReviewBench judging input "
+        "(offline; the benchmark's own CLI does the judging)",
+    )
+    export.add_argument(
+        "--runs",
+        required=True,
+        help="directory of recorded run JSON files, the eval-run run file's shape",
+    )
+    export.add_argument(
+        "--manifest",
+        required=True,
+        help="the benchmark's corpus/manifest.json; runs are matched to "
+        "its pull requests by head commit",
+    )
+    export.add_argument(
+        "--agent",
+        required=True,
+        help="the reviewer's name, written as agent and producer",
+    )
+    export.add_argument(
+        "--out",
+        required=True,
+        help="directory to write one judging-input JSON file per run",
+    )
+    export.set_defaults(handler=_cmd_bench_export_reviewbench)
     fetch = sub.add_parser(
         "bench-fetch",
         help="fetch one AACR-Bench version into a scratch directory, "
@@ -3927,6 +3956,23 @@ def _cmd_eval_parity(args: argparse.Namespace, run: _Run) -> int:
         raise UsageError(str(exc)) from exc
     run.out.write(json.dumps(report, indent=2) + "\n")
     return EXIT_OK if report["gate_pass"] else 1
+
+
+def _cmd_bench_export_reviewbench(args: argparse.Namespace, run: _Run) -> int:
+    """Write recorded runs as ReviewBench judging input.
+
+    Offline and score-free: each run becomes one file in the
+    benchmark's judging-input format, and a summary naming every
+    finding left out (and why) is printed as JSON. The benchmark's own
+    judging CLI scores the files."""
+    try:
+        pulls = reviewbench_manifest(Path(args.manifest))
+        recorded = load_runs(Path(args.runs))
+        summary = reviewbench_write(recorded, pulls, args.agent, Path(args.out))
+    except EvalFormatError as exc:
+        raise UsageError(str(exc)) from exc
+    print(json.dumps(summary, indent=2), file=run.out)
+    return 0
 
 
 def _cmd_eval_bench(args: argparse.Namespace, run: _Run) -> int:
@@ -5417,6 +5463,11 @@ def _run_file_from(
             # never read back to change the verdict or what gets
             # posted -- it's #886's benchmark scoring input.
             "confidence": minted.finding.confidence,
+            # The finding's own prose: what is wrong, then the fix. An
+            # external benchmark's judge matches review comments by what
+            # they say, and the quote above is source lines, not a
+            # comment; the span grader never reads this.
+            "message": finding_message(minted.finding),
         }
         if isinstance(location, LineRange):
             finding["line"] = location.start

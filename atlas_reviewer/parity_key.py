@@ -128,6 +128,13 @@ class CitedFinding:
     `None` when the run file omitted it or recorded it before the field
     existed (issue #907). The grader never reads it; it rides along for
     #886's precision/recall-by-threshold scoring."""
+    message: str | None = None
+    """What the finding says is wrong and what to do about it -- the
+    lens's own `finding` and `fix` prose -- or `None` when the run file
+    was recorded before the field existed. The span grader never reads
+    it; an external benchmark's judge does, because a benchmark judge
+    compares review comments, and the quoted evidence is source lines,
+    not a comment."""
 
 
 @dataclass(frozen=True)
@@ -811,6 +818,7 @@ _CANDIDATE_KEYS = frozenset(
         "end_line",
         "lens",
         "confidence",
+        "message",
     }
 )
 
@@ -911,6 +919,8 @@ def _candidate(value: object, name: str) -> CitedFinding:
     lens_value = body.get("lens")
     lens = None if lens_value is None else _text(lens_value, f"{name} lens")
     confidence = _optional_confidence(body, "confidence", name)
+    message_value = body.get("message")
+    message = None if message_value is None else _text(message_value, f"{name} message")
     return CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
@@ -920,6 +930,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
         end,
         lens,
         confidence,
+        message,
     )
 
 

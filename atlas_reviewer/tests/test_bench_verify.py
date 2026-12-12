@@ -719,3 +719,41 @@ def test_the_report_carries_the_vendor_section_beside_the_own_score(
     assert payload["vendor_metric"]["file_semantic_recall_rate"] == 0.5
     bare = bench_score.report(scored, dataset_version="v1", dataset_revision="rev")
     assert "vendor_metric" not in bare
+
+
+def test_the_judge_reads_the_findings_prose_not_its_quoted_source():
+    """A benchmark judge compares review comments. A run file that
+    records a finding's prose sends that prose; the quoted evidence is
+    source lines, and sent as the comment it matched nothing it should."""
+    from atlas_reviewer.parity_key import CitedFinding
+
+    rows = [_row(note="unused function", from_line=3, to_line=3)]
+    generated = [
+        CitedFinding(
+            "app.py",
+            "def unused_func(flag):",
+            "minor",
+            True,
+            3,
+            3,
+            "lens",
+            message="unused_func is never called. Fix: delete it.",
+        )
+    ]
+    judge = bench_judge.ScriptedJudge(
+        {"unused_func is never called. Fix: delete it.": (1,)}
+    )
+    metric = bench_judge.vendor_metric(rows, generated, judge)
+    assert metric["matched_generated_notes"] == 1
+    assert judge.calls == [("app.py", "unused_func is never called. Fix: delete it.")]
+
+
+def test_a_run_file_from_before_the_message_field_still_sends_its_quote():
+    from atlas_reviewer.parity_key import CitedFinding
+
+    rows = [_row(note="unused function", from_line=3, to_line=3)]
+    generated = [CitedFinding("app.py", "the quote", "minor", True, 3, 3, "lens")]
+    judge = bench_judge.ScriptedJudge({"the quote": (1,)})
+    metric = bench_judge.vendor_metric(rows, generated, judge)
+    assert metric["generated_notes"] == 1
+    assert metric["matched_generated_notes"] == 1

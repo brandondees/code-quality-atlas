@@ -277,7 +277,7 @@ def test_probe_runs_the_review_the_score_the_judge_and_the_verify_offline(
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
     judge_script = tmp_path / "judge.json"
     judge_script.write_text(
-        json.dumps({"discount = round(gross * discount_pct / 100)": [1]}),
+        json.dumps({_FINDING_MESSAGE: [1]}),
         encoding="utf-8",
     )
     verify_script = tmp_path / "verify.json"
@@ -1385,6 +1385,16 @@ def test_probe_says_snapshot_build_cannot_shrink_an_over_cap_tree(tmp_path):
     assert not (tmp_path / "probe" / "report.json").exists()
 
 
+# The scripted review's one finding as the judge reads it: the run
+# file's `message`, the finding's prose then its fix -- never its quote.
+_FINDING_MESSAGE = (
+    "each line's discount is rounded on its own before the line totals are "
+    "summed, so a multi-item cart can settle up to a cent per line away from "
+    "the same cart discounted once on its aggregate. Fix: accumulate the "
+    "gross and the unrounded discounts across the cart and round once at the end"
+)
+
+
 def _live_probe_harness(tmp_path):
     """The offline end-to-end probe's fixture, shared by the live-command
     tests: rows, a scripted judge and verify, and a fixture that passes
@@ -1394,7 +1404,7 @@ def _live_probe_harness(tmp_path):
     (rows / "v1.json").write_text(json.dumps(_ROWS), encoding="utf-8")
     judge_script = tmp_path / "judge.json"
     judge_script.write_text(
-        json.dumps({"discount = round(gross * discount_pct / 100)": [1]}),
+        json.dumps({_FINDING_MESSAGE: [1]}),
         encoding="utf-8",
     )
     verify_script = tmp_path / "verify.json"

@@ -268,6 +268,15 @@ def _reference_groups(
     return references
 
 
+def raw_note(finding: CitedFinding) -> str:
+    """The generated comment the judge reads: the finding's own prose
+    when the run file recorded it, else -- a run file from before the
+    field existed -- its quoted evidence. The vendor's judge compares
+    review comments with review comments; quoted source lines are not
+    one, so a quote-only note can match nothing it should."""
+    return finding.message if finding.message is not None else finding.quote
+
+
 def _generated_entries(
     generated: Sequence[CitedFinding],
 ) -> list[tuple[str, str, str, CitedFinding]]:
@@ -277,7 +286,7 @@ def _generated_entries(
     with reference comments."""
     entries: list[tuple[str, str, str, CitedFinding]] = []
     for finding in generated:
-        note = strip_thinking_tags(finding.quote)
+        note = strip_thinking_tags(raw_note(finding))
         if not note or not finding.path:
             continue
         lines = _lines_field(finding.line, finding.end_line)
@@ -331,9 +340,10 @@ def vendor_metric(
     and the report's), and a caller that wants the vendor's number to
     cover a filtered sample passes the filtered rows. Our own
     span-graded score is where the labels act; the report carries the
-    two numbers side by side. A generated finding's note is its quoted
-    evidence (the run file's own text), and its lines the span the
-    finding carries.
+    two numbers side by side. A generated finding's note is its own
+    prose (the run file's `message`: what is wrong, then the fix), its
+    quoted evidence only for a run file recorded before that field
+    existed, and its lines the span the finding carries.
 
     The denominators are the vendor's own reading: `generated_notes`
     counts every raw non-empty note -- before the `<details>` cleaning,
@@ -383,7 +393,7 @@ def vendor_metric(
     # note counts, before the cleaning and whatever its path -- the
     # comments that match nothing are in the precision denominator, not
     # silently dropped from it.
-    generated_notes = sum(1 for finding in generated if finding.quote)
+    generated_notes = sum(1 for finding in generated if raw_note(finding))
     expected_notes = sum(len(entries) for entries in references.values())
     precision = _rate(matched_generated, generated_notes)
     recall = _rate(len(covered), expected_notes)

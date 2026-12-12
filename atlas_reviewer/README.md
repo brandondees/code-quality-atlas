@@ -2009,6 +2009,42 @@ real money. The checked-in fixture slice under `fixtures/aacr/` carries
 its own license and attribution notes; the repository snapshots dataset
 is licensed separately and is never checked in.
 
+Every run file finding carries `message`: the lens's own finding then
+its fix, the prose a review comment would say. The vendor judge reads
+`message` as the generated comment. A run file recorded before the field
+existed has none, and the judge falls back to the quoted evidence --
+source lines, which a comment-matching judge can match only by accident,
+so vendor-metric figures from such run files understate the review.
+
+### ReviewBench (second benchmark)
+
+`bench-export-reviewbench` writes recorded runs as
+[ReviewBench](https://github.com/review-bench/ReviewBench)'s judging
+input, one JSON file per run, and prints a summary naming every finding
+it left out and why: not verified, no line span (the format requires
+one), or no `message`. A run is matched to its benchmark pull request by
+head commit in the benchmark's own `corpus/manifest.json`, since the run
+file records the head but not the repository or base. The command only
+converts: scoring is the benchmark's own judging CLI, run from a
+ReviewBench checkout with the operator's judge key. Offline numbers are
+for development only; the benchmark publishes only runs it executed
+itself.
+
+```sh
+python -m atlas_reviewer bench-export-reviewbench --runs /tmp/runs \
+  --manifest ReviewBench/corpus/manifest.json --agent code-quality-atlas \
+  --out /tmp/rb-findings
+# then, in the ReviewBench checkout (operator's key, real spend):
+npm run judge -- --candidate /tmp/rb-findings --provider PROVIDER \
+  --model MODEL --output /tmp/rb-scoring/results.json
+```
+
+The benchmark's loader merges every file that names the same pull
+request, so judge one repetition per directory. Its answers are public
+(the golden set, and the upstream pull requests' own review comments),
+so build each fixture with `snapshot-build --cut-before-first-remark`
+as for AACR-Bench.
+
 ## OpenTelemetry
 
 Agentic reviews emit OpenInference spans when `ATLAS_OTEL_ENDPOINT` is
