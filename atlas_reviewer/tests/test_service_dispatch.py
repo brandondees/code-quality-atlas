@@ -1439,6 +1439,8 @@ def test_retries_stop_at_the_deadline_and_never_sleep_after_the_last(tmp_path):
     )
     runner(EVENT, threading.Event())
     assert sleeps == [8, 2]
+    # The wait that reached the deadline ends the retries: no third poll.
+    assert store.fail == ["poll"] * 3
     store.fail = ["poll"] * 5
     sleeps.clear()
     now[0] = 0.0

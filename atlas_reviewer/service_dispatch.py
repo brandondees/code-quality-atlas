@@ -730,7 +730,8 @@ class RemoteRunner:
         """A store call, retried through a short outage: the run goes on
         on the worker whether or not this thread can read it. The waits
         between attempts stop at ``until``, the run's own deadline, and
-        there is none after the last attempt."""
+        there is none after the last attempt. A wait that reaches
+        ``until`` ends the retries: no call starts after the deadline."""
         attempts = 5
         for attempt in range(attempts):
             try:
@@ -740,6 +741,8 @@ class RemoteRunner:
                 if attempt == attempts - 1 or left <= 0:
                     raise
                 self._sleep(min(30.0, self._poll_s * (2**attempt), left))
+                if self._clock() >= until:
+                    raise
         raise AssertionError("unreachable")  # pragma: no cover
 
 
