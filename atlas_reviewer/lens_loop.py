@@ -2097,6 +2097,9 @@ class _Progress:
     repair_sent: bool = False
     head_reads: set[str] = field(default_factory=set)
     nudges: list[str] = field(default_factory=list)
+    # The accepted answer a landed-evidence revision turn was asked to
+    # revise (D1242): the fallback when the revision fails judgment.
+    evidence_hold: AttemptOutcome | None = None
     # The guarded-exec timeouts the timeout policy notes instead of
     # holding the lens partial (Brandon's Nov 26 decision): a bash
     # command or a probe that ran past its own clock. The tool names,
@@ -2935,12 +2938,19 @@ class SharedGrounding:
             entry.outcome = outcome
             entry.done.set()
 
-    def finish_background(self, failure: str = GROUNDING_RUNNER_LOST) -> None:
+    def finish_background(self, fallback: GroundingOutcome | None = None) -> None:
         """The background runner is done without an outcome -- a refused
         create, a runner that failed before the pass, a thread that never
-        started -- so the readers stop waiting and read the named failure
-        instead. Idempotent after `complete`."""
-        self.complete(GroundingOutcome(GroundingPlan((), ()), (), failure=failure))
+        started -- so the readers stop waiting and read `fallback` (the
+        CI-backed results with the rest named as not run), or the named
+        failure when there is none. Idempotent after `complete`."""
+        self.complete(
+            fallback
+            if fallback is not None
+            else GroundingOutcome(
+                GroundingPlan((), ()), (), failure=GROUNDING_RUNNER_LOST
+            )
+        )
 
     def stored(self) -> GroundingOutcome | None:
         """The outcome once the pass has finished, or None while it has
@@ -3319,11 +3329,15 @@ def _landed_text(items: Sequence[_DeferredEvidence]) -> str:
 
 
 def _joined_evidence(items: Sequence[_DeferredEvidence], texts: Sequence[str]) -> str:
-    body = "".join(texts)
-    if body:
-        return body.lstrip("\n")
-    what = " and the ".join(item.what for item in items)
-    return f"The review's {what} finished with no tool evidence to report."
+    """The landed blocks, each pass with nothing to report named on its
+    own line, so a lens told to expect both passes hears about each."""
+    parts = [
+        text.lstrip("\n")
+        if text
+        else f"The review's {item.what} finished with no tool evidence to report."
+        for item, text in zip(items, texts, strict=True)
+    ]
+    return "\n\n".join(parts)
 
 
 def _may_revise(p: _Progress) -> bool:
@@ -3406,6 +3420,26 @@ def _pre_pass_evidence(
     return grounding_text, sweep_text, deferred
 
 
+EVIDENCE_REVISE_MARGIN_S = 60.0
+"""The room a final answer's evidence wait leaves before the review's
+deadline when the model names no request timeout (D1242): enough for the
+revision turn and for the lens to return and settle inside its runner's
+wall, so the wait never runs the runner out."""
+
+
+def _revise_room(model: LensModel) -> float:
+    """The seconds a revision turn needs before the review deadline: one
+    full request timeout when the model names one, else the margin."""
+    timeout_s = getattr(model, "timeout_s", None)
+    return float(timeout_s) if timeout_s else EVIDENCE_REVISE_MARGIN_S
+
+
+def _calls_left(spend: Spend) -> bool:
+    """Whether the review's call cap still has room for one more call.
+    Other lenses share the cap, so a caller checks again after a wait."""
+    return spend.counted_calls < spend.limits.max_calls
+
+
 def _revise_with_evidence(
     done: AttemptOutcome,
     before: set[Cause],
@@ -3413,20 +3447,32 @@ def _revise_with_evidence(
     deferred: list[_DeferredEvidence],
     p: _Progress,
     messages: list[Message],
-    wait_s: float,
+    review_deadline: float,
     clock: Clock,
+    spend: Spend,
+    model: LensModel,
 ) -> tuple[float, bool]:
     """A final answer that came before the review's background evidence
-    landed (D1242): wait for it -- bounded by `wait_s`, the review's
-    remaining wall -- then hand it over with one turn to revise the
-    answer. The judged answer is held, so a stop before the revision
-    keeps its findings. Returns the seconds waited, which the caller
-    gives back to the lens's own wall (the lens sat idle), and whether a
-    revision turn was queued."""
+    landed (D1242): wait for it, then hand it over with one turn to revise
+    the answer. The wait leaves one revision turn's room before the
+    review's deadline, so the lens can still return and settle inside its
+    runner's wall; when the evidence misses that bound, or the review's
+    call cap has no call left for the revision, the accepted answer
+    stands. The judged answer is held -- for a stop before the revision,
+    and as the fallback when the revision itself is refused -- so the
+    revision can only replace it with an answer that passes judgment.
+    Returns the seconds waited, which the caller gives back to the lens's
+    own wall (the lens sat idle), and whether a revision turn was
+    queued."""
+    if not _calls_left(spend):
+        deferred.clear()
+        return 0.0, False
     waited_from = clock.monotonic()
-    landed = _await_evidence(deferred, wait_s, clock)
+    room = review_deadline - waited_from - _revise_room(model)
+    landed = _await_evidence(deferred, max(room, 0.0), clock)
     waited = clock.monotonic() - waited_from
-    if landed is None:
+    if landed is None or not _calls_left(spend):
+        deferred.clear()
         return waited, False
     p.causes.clear()
     p.causes |= before
@@ -3434,6 +3480,7 @@ def _revise_with_evidence(
     note_nudge("evidence-landed")
     p.held_outcome = done
     p.held_placed = False
+    p.evidence_hold = done
     messages += [
         AssistantText(text),
         UserText(_REVISE_WITH_EVIDENCE + "\n\n" + landed),
@@ -3448,21 +3495,40 @@ def _judge_final(
     messages: list[Message],
     limits: Limits,
     deferred: list[_DeferredEvidence],
-    wait_s: float,
+    review_deadline: float,
     clock: Clock,
+    spend: Spend,
+    model: LensModel,
 ) -> tuple[AttemptOutcome | None, float]:
     """A final reply judged (`_accept_or_repair`), and when it would be
     accepted while the review's background evidence is still running,
-    handed back with that evidence once it lands (D1242). Returns the
-    outcome -- None while a follow-up turn is queued -- and the seconds
-    spent waiting for the evidence."""
+    handed back with that evidence once it lands (D1242). A revision that
+    fails judgment -- a reply for another lens, an unattested one --
+    gives way to the answer it was asked to revise, which had passed.
+    Returns the outcome -- None while a follow-up turn is queued -- and
+    the seconds spent waiting for the evidence."""
     before = set(p.causes)
     done = _accept_or_repair(job, text, p, messages, limits)
+    if done is not None and p.evidence_hold is not None:
+        held, p.evidence_hold = p.evidence_hold, None
+        if done.attestation is not Attestation.ATTESTED:
+            return (
+                _held_with(
+                    held,
+                    p,
+                    detail=(
+                        "the landed-evidence revision was refused "
+                        f"({done.attestation.value}); the answer it revised stands"
+                    ),
+                ),
+                0.0,
+            )
     if done is None or not deferred or not _may_revise(p):
         return done, 0.0
     waited, revising = _revise_with_evidence(
-        done, before, text, deferred, p, messages, wait_s, clock
-    )
+        done, before, text, deferred, p, messages, review_deadline, clock,
+        spend, model,
+    )  # fmt: skip
     return (None if revising else done), waited
 
 
@@ -3642,7 +3708,7 @@ def run_attempt(
         if isinstance(reply, FinalReply):
             done, waited = _judge_final(
                 job, reply.text, p, messages, limits, deferred,
-                max(review_deadline - clock.monotonic(), 0.0), clock,
+                review_deadline, clock, spend, model,
             )  # fmt: skip
             # The seconds a final answer waited for the review's
             # background evidence go back to the lens's own wall: the

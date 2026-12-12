@@ -6293,3 +6293,59 @@ def test_landed_evidence_joins_a_queued_user_turn():
     assert len(messages) == 3 and pending == []
     assert messages[-1].text.startswith("nudge\n\n" + EVIDENCE_LANDED_LEAD)
     assert "mutant sweep finished with no tool evidence" in messages[-1].text
+
+
+def test_a_revision_that_fails_judgment_keeps_the_accepted_answer(tmp_path):
+    """D1242: the landed-evidence turn may only replace the accepted
+    answer with one that passes judgment -- a revision for another lens
+    is refused, and the answer it was asked to revise stands."""
+    share = SharedGrounding()
+    assert share.claim_background()
+    timer = threading.Timer(0.2, share.complete, args=(_background_outcome(),))
+
+    def answer_while_the_pass_runs(request):
+        timer.start()
+        return final()
+
+    model = ScriptedLensModel(
+        [READ_ALL, answer_while_the_pass_runs, final(lens="some-other-lens")]
+    )
+    try:
+        outcome, *_ = attempt(tmp_path, [], model=model, shared_grounding=share)
+    finally:
+        timer.cancel()
+    assert "evidence-landed" in outcome.nudges
+    assert outcome.attestation is Attestation.ATTESTED
+
+
+def test_no_revision_is_queued_without_a_call_left():
+    """D1242: a final answer that beats the evidence when the review's
+    call cap is spent is kept as it is -- a revision turn would only be
+    refused by the cap and mark the accepted answer partial."""
+    from types import SimpleNamespace
+
+    from atlas_reviewer.lens_loop import _revise_with_evidence
+
+    spent = SimpleNamespace(counted_calls=4, limits=SimpleNamespace(max_calls=4))
+    pending = [_DeferredEvidence("grounding pass", lambda: True, lambda wait: "x")]
+    messages: list = []
+    p = _Progress(changed=CHANGED)
+    waited, revising = _revise_with_evidence(
+        AttemptOutcome(Attestation.ATTESTED), set(), "{}", pending, p, messages,
+        600.0, FakeClock(), spent, ScriptedLensModel([]),
+    )  # fmt: skip
+    assert (waited, revising) == (0.0, False)
+    assert pending == [] and messages == []
+
+
+def test_each_empty_pass_is_named_beside_one_with_evidence():
+    """A lens told to expect both passes hears about each: a pass with
+    nothing to report is named even when the other landed a block."""
+    messages = [UserText("first")]
+    pending = [
+        _DeferredEvidence("grounding pass", lambda: True, lambda wait: "\n\nBLOCK"),
+        _DeferredEvidence("mutant sweep", lambda: True, lambda wait: ""),
+    ]
+    _land_ready_evidence(pending, messages)
+    assert "BLOCK" in messages[-1].text
+    assert "mutant sweep finished with no tool evidence" in messages[-1].text

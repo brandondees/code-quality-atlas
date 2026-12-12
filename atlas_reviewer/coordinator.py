@@ -167,9 +167,12 @@ from atlas_reviewer.funding import noted_funding_source
 from atlas_reviewer.grounding import (
     GroundingOutcome,
     GroundingPlan,
+    GroundingResult,
     ci_backed_results,
     grounding_coverage_lines,
     grounding_plan,
+    merge_grounding_results,
+    scope_commands,
     workflows_touched_in_diff,
 )
 from atlas_reviewer.head_change import (
@@ -1607,25 +1610,44 @@ def _start_background_sweep(
     _start_sweep_thread(run, shared_sweep, telemetry, spend)
 
 
-def _grounding_needs_a_runner(
+GROUNDING_RUNNER_ENDED = (
+    "not run: the review's grounding runner ended before this command ran"
+)
+
+
+def _grounding_preflight(
     diff: str,
     trees: SourceTrees,
+    changed: frozenset[str],
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
-) -> bool:
-    """Whether the review's grounding pass has a command to run on a
-    runner: a declared command the head's CI runs do not back. The plan
-    is parsed from the controller's own copy of the merge-base tree --
-    the same bytes the bridge parses -- and a diff that touches a
-    workflow backs nothing, as the pass itself rules. A pass with nothing
-    to run needs no background runner: every lens renders its block from
-    the plan at once."""
+) -> GroundingOutcome | None:
+    """Whether the review's grounding pass has work for a runner (D1242):
+    a declared command the head's CI runs do not back and that the pass's
+    own scoping would actually run over the changed files. None when it
+    has none -- every lens renders its block from the plan at once, on
+    the owner path, with the not-run reasons the scoping names. Otherwise
+    the outcome the review keeps if the background runner ends without
+    one: the CI-backed results as they stand and each command the runner
+    would have run named as not run. The plan is parsed from the
+    controller's own copy of the merge-base tree -- the same bytes the
+    bridge parses -- and a diff that touches a workflow backs nothing, as
+    the pass itself rules."""
     try:
         plan = grounding_plan(tree_files(trees.base))
+        head = tree_files(trees.head)
     except (tarfile.TarError, OSError, EOFError):
-        return False
+        return None
     backing = {} if workflows_touched_in_diff(diff) else (ci_backing or {})
-    _, remaining = ci_backed_results(plan.commands, backing)
-    return bool(remaining)
+    backed, remaining = ci_backed_results(plan.commands, backing)
+    scoped = scope_commands(remaining, changed, exists=lambda path: path in head)
+    if not any(command.scope is not None for command in scoped):
+        return None
+    not_run = tuple(
+        GroundingResult(command, note=GROUNDING_RUNNER_ENDED) for command in remaining
+    )
+    return GroundingOutcome(
+        plan, merge_grounding_results(plan.commands, backed, not_run)
+    )
 
 
 def _start_background_grounding(
@@ -1668,9 +1690,10 @@ def _start_background_grounding(
     keep the owner path. A runner that never produced an outcome -- a
     refused create, a failed staging, a lost thread -- finishes the memo
     with a named failure, so no lens waits on a pass nobody will run."""
-    if spend.halted or not _grounding_needs_a_runner(diff, trees, ci_backing):
+    if spend.halted:
         return
-    if not shared_grounding.claim_background():
+    fallback = _grounding_preflight(diff, trees, changed, ci_backing)
+    if fallback is None or not shared_grounding.claim_background():
         return
     if telemetry is not None:
         telemetry.record("grounding", "background start", {})
@@ -1734,10 +1757,10 @@ def _start_background_grounding(
         finally:
             # Idempotent after `complete`: a runner that ended before the
             # body ran is what this names.
-            shared_grounding.finish_background()
+            shared_grounding.finish_background(fallback)
 
     if spend.halted:
-        shared_grounding.finish_background()
+        shared_grounding.finish_background(fallback)
         return
     context = copy_context()
     thread = threading.Thread(
@@ -1746,7 +1769,7 @@ def _start_background_grounding(
     try:
         thread.start()
     except BaseException as exc:  # noqa: BLE001 - the thread never started
-        shared_grounding.finish_background()
+        shared_grounding.finish_background(fallback)
         if telemetry is not None:
             telemetry.record(
                 "grounding", "background failed", {"error": str(exc)}, status=ERROR
@@ -1963,30 +1986,33 @@ def _review_lenses(
         changed=changed,
         unpack=unpack,
     )
-    _start_background_grounding(
-        event,
-        diff,
-        trees,
-        shared_grounding,
-        sprites=sprites,
-        runner_ledger=runner_ledger,
-        redactor=redactor,
-        clock=clock,
-        telemetry=telemetry,
-        deadline=lens_deadline,
-        gate=gate,
-        create_retries=resolved.create_retries,
-        bridge_root=bridge_root,
-        setup=runner_setup,
-        python_candidates=python_candidates,
-        toolchain=toolchain,
-        toolchain_root=toolchain_root,
-        spend=spend,
-        changed=changed,
-        ci_backing=ci_backing,
-        fleet=fleet if names else None,
-        unpack=unpack,
-    )
+    if names:
+        # A delta review that reuses every lens has no reader for the
+        # pass: no runner is provisioned for it.
+        _start_background_grounding(
+            event,
+            diff,
+            trees,
+            shared_grounding,
+            sprites=sprites,
+            runner_ledger=runner_ledger,
+            redactor=redactor,
+            clock=clock,
+            telemetry=telemetry,
+            deadline=lens_deadline,
+            gate=gate,
+            create_retries=resolved.create_retries,
+            bridge_root=bridge_root,
+            setup=runner_setup,
+            python_candidates=python_candidates,
+            toolchain=toolchain,
+            toolchain_root=toolchain_root,
+            spend=spend,
+            changed=changed,
+            ci_backing=ci_backing,
+            fleet=fleet,
+            unpack=unpack,
+        )
     first_provisions = _FirstProvisions()
 
     def run(

@@ -8929,8 +8929,17 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     the_diff, the_trees = _sweep_diff_and_trees()
     # Two replies: a final answer that beats the sweep is handed back once
     # with the landed verdicts (D1242).
-    model = ScriptedLensModel([final(), final()])
-    _result, sprites = _lenses(
+    model = ScriptedLensModel(
+        [
+            tools(
+                ("diff_file", {"path": "calc.py"}),
+                ("diff_file", {"path": "test_calc.py"}),
+            ),
+            final(),
+            final(),
+        ]
+    )
+    result, sprites = _lenses(
         tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
         python_candidates=(sys.executable,),
     )  # fmt: skip
@@ -8982,6 +8991,7 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     )
     assert "The controller swept the diff's changed conditions" in seen
     assert "calc.py:2 negate-condition" in seen
+    assert result.lenses[0].outcome.attestation is Attestation.ATTESTED
 
 
 def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
@@ -9494,21 +9504,31 @@ def _workflow_trees():
     )
 
 
-def test_the_grounding_pass_needs_a_runner_only_for_commands_ci_did_not_back():
+def test_the_grounding_pass_needs_a_runner_only_for_commands_it_would_run():
     """D1242's gate: the background runner is provisioned only when the
-    merge-base tree's workflows declare a command the head's CI runs do
-    not back. No workflow, or every command backed, needs no runner."""
-    from atlas_reviewer.coordinator import _grounding_needs_a_runner
+    merge-base workflows declare a command the head's CI runs do not back
+    and the pass's scoping would run it over the changed files. No
+    workflow, every command backed, or no changed file the tool covers
+    needs no runner. When a runner is needed, the fallback outcome keeps
+    the backed results and names the rest as not run."""
+    from atlas_reviewer.coordinator import GROUNDING_RUNNER_ENDED, _grounding_preflight
     from atlas_reviewer.domain import Conclusion
 
-    assert not _grounding_needs_a_runner(DIFF, trees(), None)
-    assert _grounding_needs_a_runner(DIFF, _workflow_trees(), None)
+    assert _grounding_preflight(DIFF, trees(), CHANGED, None) is None
+    fallback = _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None)
+    assert fallback is not None
+    assert [result.note for result in fallback.results] == [GROUNDING_RUNNER_ENDED]
     backed = {
         (".github/workflows/ci.yml", ".github/workflows/ci.yml / gate"): (
             Conclusion.SUCCESS
         )
     }
-    assert not _grounding_needs_a_runner(DIFF, _workflow_trees(), backed)
+    assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, backed) is None
+    # Only a non-Python file changed: ruff's scoping has nothing to run.
+    assert (
+        _grounding_preflight(DIFF, _workflow_trees(), frozenset({"README.md"}), None)
+        is None
+    )
 
 
 def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
@@ -9546,10 +9566,15 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
     _result, sprites = _lenses(tmp_path, [LENS], model, the_trees=_workflow_trees())
     base = lens_runner_name(EVENT, "grounding")
     deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and not any(
-        call[0] == "delete" and call[1].startswith(base) for call in sprites.calls
-    ):
+
+    def deleted() -> bool:
+        return any(
+            call[0] == "delete" and call[1].startswith(base) for call in sprites.calls
+        )
+
+    while time.monotonic() < deadline and not deleted():
         time.sleep(0.05)
+    assert deleted(), sprites.calls
     created = [call[1] for call in sprites.calls if call[0] == "create"]
     assert len([name for name in created if name.startswith(base)]) == 1, created
     assert ran_on == ["background"]
