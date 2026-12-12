@@ -8994,6 +8994,63 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     assert result.lenses[0].outcome.attestation is Attestation.ATTESTED
 
 
+@pytest.mark.parametrize("broken", ["start", "record"])
+def test_a_broken_sweep_order_shadow_never_costs_the_lenses_their_verdicts(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: str,
+):
+    """D1245's shadow is measurement only: a scorer thread that cannot
+    start, or a recorder that raises, still lets the sweep run and its
+    verdicts reach the sweep lens."""
+    import sys
+
+    from atlas_reviewer.sweep_order import OrderConfig
+
+    monkeypatch.setattr(
+        "atlas_reviewer.coordinator.sweep_order_for",
+        lambda *_args, **_kwargs: (
+            OrderConfig("t/j", "t", 2),
+            lambda _state: (0.5, Decimal(0)),
+        ),
+    )
+
+    def refuse(*_args, **_kwargs):
+        if broken == "start":
+            raise RuntimeError("can't start new thread")
+        raise OSError("telemetry disk full")
+
+    target = "start_scoring" if broken == "start" else "_record_sweep_order"
+    monkeypatch.setattr(f"atlas_reviewer.coordinator.{target}", refuse)
+    the_diff, the_trees = _sweep_diff_and_trees()
+    model = ScriptedLensModel(
+        [
+            tools(
+                ("diff_file", {"path": "calc.py"}),
+                ("diff_file", {"path": "test_calc.py"}),
+            ),
+            final(),
+            final(),
+        ]
+    )
+    _result, sprites = _lenses(
+        tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
+        python_candidates=(sys.executable,),
+    )  # fmt: skip
+    sweep_base = lens_runner_name(EVENT, "mutant-sweep")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not any(
+        call[0] == "delete" and call[1].startswith(sweep_base) for call in sprites.calls
+    ):
+        time.sleep(0.05)
+    seen = "\n".join(
+        message.text
+        for message in model.requests[-1].messages
+        if isinstance(message, UserText)
+    )
+    assert "calc.py:2 negate-condition" in seen
+
+
 def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,

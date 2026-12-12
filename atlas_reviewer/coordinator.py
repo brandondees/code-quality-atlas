@@ -1558,7 +1558,7 @@ def _start_background_sweep(
     if telemetry is not None:
         telemetry.record("mutant sweep", "background start", {"specs": len(specs)})
     deadline_s = max(deadline - clock.monotonic(), 0.0)
-    scoring = start_scoring(order, specs, files, diff)
+    scoring = _start_shadow_scoring(order, specs, files, diff, note, telemetry)
 
     def body(bridge: Bridge) -> str:
         try:
@@ -1572,8 +1572,10 @@ def _start_background_sweep(
         # D1245's shadow: recorded from scores computed alongside the
         # sweep, before the verdicts release the lenses, so the review span
         # is still open; bounded by SCORE_WAIT_S and never applied.
-        _record_sweep_order(order, scoring, specs, verdicts, note, telemetry)
-        shared_sweep.complete(specs, verdicts)
+        try:
+            _record_sweep_order(order, scoring, specs, verdicts, note, telemetry)
+        finally:
+            shared_sweep.complete(specs, verdicts)
         if telemetry is not None:
             telemetry.record(
                 "mutant sweep",
@@ -1638,6 +1640,35 @@ def _start_background_sweep(
     _start_sweep_thread(run, shared_sweep, telemetry, spend)
 
 
+def _shadow_failed(exc: BaseException, note: Any, telemetry: Telemetry | None) -> None:
+    """Mark a failed sweep-order shadow on the span too, so a week of shadow
+    data shows the reviews it is missing (scores not ready in time, or a
+    failure) rather than silently leaving them out."""
+    if note is not None:
+        note.set("atlas.sweep_order.error", repr(exc))
+    if telemetry is not None:
+        telemetry.record(
+            "sweep order", "shadow failed", {"error": repr(exc)}, status=ERROR
+        )
+
+
+def _start_shadow_scoring(
+    order: tuple[OrderConfig, Decide] | None,
+    specs: Sequence[SweepSpec],
+    files: Mapping[str, bytes],
+    diff: str,
+    note: Any,
+    telemetry: Telemetry | None,
+) -> Future[tuple[tuple[Scored, ...], float]] | None:
+    """Start D1245's shadow scoring. A thread that cannot start costs the
+    shadow, never the sweep: it is marked failed and the sweep runs on."""
+    try:
+        return start_scoring(order, specs, files, diff)
+    except RuntimeError as exc:
+        _shadow_failed(exc, note, telemetry)
+        return None
+
+
 def _record_sweep_order(
     order: tuple[OrderConfig, Decide] | None,
     scoring: Future[tuple[tuple[Scored, ...], float]] | None,
@@ -1656,15 +1687,7 @@ def _record_sweep_order(
         scores, elapsed_s = scoring.result(timeout=SCORE_WAIT_S)
         fields = shadow_fields(specs, verdicts, scores, order[0], elapsed_s)
     except Exception as exc:  # noqa: BLE001 - measurement only, never fatal
-        # Marked on the span too, so a week of shadow data shows the reviews
-        # it is missing (scores not ready in time, or a failure) rather than
-        # silently leaving them out.
-        if note is not None:
-            note.set("atlas.sweep_order.error", repr(exc))
-        if telemetry is not None:
-            telemetry.record(
-                "sweep order", "shadow failed", {"error": repr(exc)}, status=ERROR
-            )
+        _shadow_failed(exc, note, telemetry)
         return
     if note is not None:
         for key, value in fields.items():

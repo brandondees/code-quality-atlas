@@ -1719,15 +1719,29 @@ def parse_noul_decision(data: Json, provider: str) -> NoulDecision:
     if reason is not None:
         raise BoundaryError(f"refused decision: {reason}")
     cost = usage.get("cost")
-    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
+    if (
+        isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or not math.isfinite(cost)
+        or cost < 0
+    ):
         raise BoundaryError("the decision reports no cost")
+    billed = Decimal(str(cost))
+
+    def unanswered(message: str) -> BoundaryError:
+        # The call was billed even though its answer is unusable: the
+        # caller books `reported_cost` against its ceiling.
+        error = BoundaryError(message)
+        error.reported_cost = billed
+        return error
+
     answers = data.get("answers")
     answer = answers.get("q") if isinstance(answers, dict) else None
     if not isinstance(answer, dict) or answer.get("type") != "noul":
-        raise BoundaryError("the decision model did not answer the question")
+        raise unanswered("the decision model did not answer the question")
     value = answer.get("noul")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise BoundaryError("the decision's answer is not a probability")
+        raise unanswered("the decision's answer is not a probability")
     if not 0.0 <= float(value) <= 1.0:
-        raise BoundaryError("the decision's probability is outside [0, 1]")
-    return NoulDecision(float(value), Decimal(str(cost)))
+        raise unanswered("the decision's probability is outside [0, 1]")
+    return NoulDecision(float(value), billed)

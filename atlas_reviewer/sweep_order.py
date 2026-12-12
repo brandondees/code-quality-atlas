@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from atlas_reviewer.bridge import SweepSpec, SweepVerdict, _splice
+from atlas_reviewer.budget import valid_cost
 from atlas_reviewer.ports import BoundaryError
 
 MODEL_ENV = "ATLAS_SWEEP_ORDER_MODEL"
@@ -143,8 +144,15 @@ def score_specs(
                 return Scored(None, Decimal(0))
         try:
             probability, cost = decide(spec_state(specs[index], contents, diff))
-        except BoundaryError:
-            return Scored(None, Decimal(0))
+        except BoundaryError as exc:
+            # An unusable answer can still have been billed: its reported
+            # cost counts toward the ceiling and the recorded spend.
+            billed = exc.reported_cost
+            if not valid_cost(billed):
+                return Scored(None, Decimal(0))
+            with lock:
+                spent[0] += billed
+            return Scored(None, billed)
         with lock:
             spent[0] += cost
         return Scored(probability, cost)

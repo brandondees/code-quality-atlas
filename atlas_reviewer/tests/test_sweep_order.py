@@ -95,6 +95,8 @@ def test_a_non_200_decision_is_not_an_answer():
         (answer(is_byok=True), "is_byok is true"),
         ({**answer(), "usage": {"cost": 0.1}}, "no is_byok"),
         (answer(cost=None), "no cost"),
+        (answer(cost=float("inf")), "no cost"),
+        (answer(cost=float("nan")), "no cost"),
         (answer(kind="refusal"), "did not answer"),
         (answer(p=1.5), "outside"),
         (answer(p=True), "not a probability"),
@@ -103,6 +105,15 @@ def test_a_non_200_decision_is_not_an_answer():
 def test_an_off_route_or_malformed_decision_is_refused(body, match):
     with pytest.raises(BoundaryError, match=match):
         parse_noul_decision(body, "typesafe")
+
+
+def test_a_billed_but_unusable_answer_reports_its_cost():
+    with pytest.raises(BoundaryError) as refused:
+        parse_noul_decision(answer(kind="refusal", cost=0.002), "typesafe")
+    assert refused.value.reported_cost == Decimal("0.002")
+    with pytest.raises(BoundaryError) as off_route:
+        parse_noul_decision(answer(provider="OpenAI"), "typesafe")
+    assert off_route.value.reported_cost is None
 
 
 def test_the_decisions_url_sits_beside_v1():
@@ -179,6 +190,22 @@ def test_scoring_leaves_failed_calls_unscored_and_stops_at_the_ceiling():
         SPECS, {"m.py": SOURCE}, DIFF, lambda _: (0.5, Decimal(1)), ceiling=Decimal(1)
     )
     assert sum(s.probability is not None for s in parallel) <= len(SPECS)
+
+
+def test_a_billed_failure_counts_toward_the_ceiling():
+    def billed_refusal(_state):
+        error = BoundaryError("no answer")
+        error.reported_cost = Decimal(1)
+        raise error
+
+    scores = score_specs(
+        SPECS, {"m.py": SOURCE}, DIFF, billed_refusal, ceiling=Decimal(1), workers=1
+    )
+    assert [(s.probability, s.cost) for s in scores] == [
+        (None, Decimal(1)),
+        (None, Decimal(0)),
+        (None, Decimal(0)),
+    ]
 
 
 def test_the_model_order_breaks_ties_by_the_heuristic_and_puts_unscored_last():
