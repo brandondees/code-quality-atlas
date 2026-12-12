@@ -2147,7 +2147,7 @@ def _continuation_rounds(
                 continue
             handed[lens] = (paths, at)
             batch.append((lens, paths, at))
-        batch = _within_reservation(batch, spend, telemetry)
+        batch = _within_reservation(batch, spend, telemetry, names)
         if not batch:
             break
         runs = _run_round(
@@ -2169,14 +2169,21 @@ def _within_reservation(
     batch: list[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]],
     spend: Spend,
     telemetry: Telemetry | None,
+    names: Sequence[str] = (),
 ) -> list[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]]:
     """The round's continuations the reservation's room can still start,
-    in hand-off order (the review's lens ranking). Each continuation's
+    the highest-ranked first: a trimmed round keeps the lenses in the
+    first wave's order (`names`, the review's ranking), not the hand-off
+    order, which is alphabetical (`_pending_by_lens`) and would cut the
+    same alphabetical tail D1215 found the wall cutting. Each continuation's
     first call carries the shared diff prefix, so the review's first lens
     call's worst case (`Spend.first_worst`, issue #959) is what one needs
     reserved before it can say anything; a round starts no more than the
     room left covers. Nothing is in flight between rounds, so the room is
-    the reservation less what has settled.
+    the reservation less what has settled. The worst case is a floor, not
+    a bound: a hand-off adds input, and a round's continuations run side
+    by side on the same room, so a first call can still be refused
+    mid-round -- this keeps the rounds the room cannot start at all.
 
     Before this, #1093's 2026-12-12 run started 16 continuations late in
     its $25 reservation: 5 of them got a fresh Sprite and the setup
@@ -2191,6 +2198,8 @@ def _within_reservation(
     fits = max(0, int(room // worst))
     if fits >= len(batch):
         return batch
+    rank = {lens: at for at, lens in enumerate(names)}
+    batch = sorted(batch, key=lambda item: rank.get(item[0], len(rank)))
     if telemetry is not None:
         telemetry.record(
             "continuation",

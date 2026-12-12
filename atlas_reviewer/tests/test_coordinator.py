@@ -5736,6 +5736,32 @@ def test_a_continuation_the_reservations_room_cannot_start_is_not_started(tmp_pa
     assert skipped.fields["first_call_worst_usd"] == "0.10"
 
 
+def test_a_trimmed_round_keeps_the_higher_ranked_continuation():
+    """Room for one of two continuations keeps the lens the first wave
+    ranked first, not the alphabetically first one the hand-off lists
+    first, and the skip event names the other."""
+    from atlas_reviewer.coordinator import _within_reservation
+    from atlas_reviewer.lens_loop import Spend
+    from atlas_reviewer.telemetry import Telemetry
+
+    spend = Spend(
+        replace(
+            LIMITS, reservation_usd=Decimal("0.15"),
+            explicit=frozenset({"reservation_usd"}),
+        ).resolve()
+    )  # fmt: skip
+    spend.note_first_worst(Decimal("0.10"))
+    batch = [
+        ("a-lens", frozenset({"x.py"}), ()),
+        ("z-lens", frozenset({"x.py"}), ()),
+    ]
+    telemetry = Telemetry(FakeClock())
+    kept = _within_reservation(batch, spend, telemetry, ("z-lens", "a-lens"))
+    assert [lens for lens, _, _ in kept] == ["z-lens"]
+    (skipped,) = telemetry.events
+    assert skipped.fields["lenses"] == "a-lens"
+
+
 def test_a_continuation_the_reservation_still_covers_runs(tmp_path):
     """The same review with room for the continuation's calls runs it."""
     model = ScriptedLensModel(
