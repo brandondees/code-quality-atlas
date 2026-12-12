@@ -201,7 +201,8 @@ the boot.
 One `issue_comment` delivery is more than acknowledged. A `created`
 comment on an open, non-draft pull request in an allowlisted repository,
 posted by the repository's owner, whose trimmed body is exactly
-`/atlas review`, queues the usual review of the pull request's **current
+`/atlas review` (or that command followed only by the footer Claude Code
+appends to its comments, issue #1241), queues the usual review of the pull request's **current
 head** (D105). A comment on a head whose review has already finished
 reviews that head again, in full, and posts a second review beside the
 first (issue #1112); a comment while a review of the head is still in
