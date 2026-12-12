@@ -264,11 +264,14 @@ class PgDispatch:
 
     def submit(self, event: PrEvent, round_log: bytes) -> int:
         with self._session("submit a review run") as cur:
-            # Finished rows are kept a day for the record, then dropped.
+            # Finished rows are kept a day for the record, then dropped,
+            # and so is a claimed row nothing has renewed for a day: its
+            # worker died after a cancel or an abandon_open, when no
+            # coordinator thread was left waiting to give it up.
             cur.execute(
-                "DELETE FROM atlas_runs WHERE state IN (%s, %s)"
+                "DELETE FROM atlas_runs WHERE state IN (%s, %s, %s)"
                 " AND updated_at < now() - interval '1 day'",
-                (DONE, ABANDONED),
+                (DONE, ABANDONED, CLAIMED),
             )
             cur.execute(
                 "INSERT INTO atlas_runs (event, round_log) VALUES (%s::jsonb, %s)"
@@ -324,11 +327,19 @@ class PgDispatch:
     def abandon_open(self) -> int:
         """At coordinator start: every run a previous process left open.
         Its queue re-runs those jobs, so a worker still on one is told to
-        stop."""
+        stop, and a run that is queued or whose lease has lapsed (its
+        worker is gone) is abandoned outright.
+
+        This cancels *every* open run, so it is only safe with a single
+        coordinator, which is the design (plan §3): a second one starting
+        beside a live one (an overlapping deploy) would cancel the live
+        one's runs. `fly.service.toml` deploys with `--ha=false` and a
+        single Machine for that reason."""
         with self._session("abandon open review runs") as cur:
             cur.execute(
                 "UPDATE atlas_runs SET cancel = true, updated_at = now(),"
-                " state = CASE WHEN state = %s THEN %s ELSE state END"
+                " state = CASE WHEN state = %s OR lease_until < now()"
+                " THEN %s ELSE state END"
                 " WHERE state IN (%s, %s)",
                 (QUEUED, ABANDONED, QUEUED, CLAIMED),
             )
@@ -524,6 +535,12 @@ class RunMirror:
         make_private_dirs(path.parent)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
         try:
+            # Chunks arrive in order with no gaps, so one past the end of
+            # the local copy is a worker bug, not a sparse file to make.
+            if chunk.offset and at > os.fstat(fd).st_size:
+                raise DispatchError(
+                    f"a worker sent {chunk.name!r} past the end of the copy"
+                )
             if chunk.offset == 0:
                 os.ftruncate(fd, at)
             os.lseek(fd, at, os.SEEK_SET)
@@ -551,9 +568,11 @@ class RemoteRunner:
         poll_s: float = POLL_S,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     ) -> None:
         self._store = store
         self._state_root = state_root
+        self._log = log
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
         self._poll_s = poll_s
@@ -581,7 +600,24 @@ class RemoteRunner:
         try:
             return self._wait(run_id, mirror, cancel)
         except DispatchError as exc:
+            # This thread gives the run up, so its worker must stop too:
+            # a run left uncancelled goes on spending on a review the
+            # queue already counts as failed.
+            self._stop_worker(run_id)
             return ReviewRun(False, error=f"the review run was lost: {exc}")
+
+    def _stop_worker(self, run_id: int) -> None:
+        """Ask a run's worker to stop, once more, after this thread gave
+        the run up. A cancel that does not land is logged: that worker
+        runs to the end of its review, and its row is purged a day after
+        its last renewal."""
+        try:
+            self._store.cancel(run_id)
+        except DispatchError as exc:
+            self._log(
+                f"atlas-reviewer: the cancel of review run {run_id} did not"
+                f" land ({exc}); its worker may run the review to the end"
+            )
 
     def _wait(
         self, run_id: int, mirror: RunMirror, cancel: threading.Event
@@ -620,7 +656,7 @@ class RemoteRunner:
                     return ReviewRun(False, error=NO_WORKER)
                 continue
             if waited >= self._wait_s:
-                self._retrying(lambda: self._store.cancel(run_id))
+                self._stop_worker(run_id)
                 return ReviewRun(False, error="review deadline")
             self._sleep(self._poll_s)
 

@@ -3517,6 +3517,7 @@ def _remote_runner(
         PgDispatch(env.get(DATABASE_URL_ENV, "").strip()),
         config.state_dir,
         deadline_s=deadline_s,
+        log=log,
     )
     try:
         left = runner.recover()

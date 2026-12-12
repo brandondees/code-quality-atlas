@@ -116,7 +116,10 @@ class FakeDispatch:
                 if row["state"] in (sd.QUEUED, sd.CLAIMED):
                     count += 1
                     row["cancel"] = True
-                    if row["state"] == sd.QUEUED:
+                    lapsed = (
+                        row["lease_until"] is not None and row["lease_until"] < self.now
+                    )
+                    if row["state"] == sd.QUEUED or lapsed:
                         row["state"] = sd.ABANDONED
             return count
 
@@ -331,6 +334,15 @@ def test_mirror_refuses_a_file_it_does_not_keep(tmp_path, chunk):
         sd.RunMirror(tmp_path, EVENT).apply(chunk)
 
 
+def test_mirror_refuses_a_chunk_past_the_end_of_its_copy(tmp_path):
+    mirror = sd.RunMirror(tmp_path, EVENT)
+    mirror.apply(sd.Chunk("draft.md", 0, b"ab"))
+    mirror.apply(sd.Chunk("draft.md", 2, b"c"))
+    with pytest.raises(sd.DispatchError, match="past the end"):
+        mirror.apply(sd.Chunk("draft.md", 10**9, b"x"))
+    assert (run_dir(tmp_path, EVENT) / "draft.md").read_bytes() == b"abc"
+
+
 # -- the coordinator and the worker, end to end -----------------------------------------
 
 
@@ -491,6 +503,64 @@ def test_a_store_outage_is_retried_then_named(tmp_path):
     assert run.error.startswith("the review run was lost")
 
 
+def test_a_lost_run_still_tells_its_worker_to_stop(tmp_path):
+    store = FakeDispatch()
+    lines: list[str] = []
+    store.fail = ["poll"] * 5
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=60,
+        poll_s=0,
+        sleeper=lambda s: None,
+        log=lines.append,
+    )
+    assert runner(EVENT, threading.Event()).error.startswith("the review run was lost")
+    assert store.rows[1]["cancel"]
+    assert lines == []
+
+
+def test_a_cancel_that_does_not_land_is_logged(tmp_path):
+    store = FakeDispatch()
+    lines: list[str] = []
+
+    def cancel(run_id):
+        raise sd.DispatchError("could not cancel a review run")
+
+    store.cancel = cancel
+    store.fail = ["poll"] * 5
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=60,
+        poll_s=0,
+        sleeper=lambda s: None,
+        log=lines.append,
+    )
+    runner(EVENT, threading.Event())
+    assert "the cancel of review run 1 did not land" in lines[0]
+    store = FakeDispatch()
+    store.cancel = cancel
+    ticks = iter(range(0, 100_000, 50))
+
+    def sleeper(seconds):
+        if store.rows[1]["state"] == sd.QUEUED:
+            store.claim("w1", lease_s=10**9)
+
+    runner = sd.RemoteRunner(
+        store,
+        tmp_path,
+        deadline_s=100,
+        claim_wait_s=100,
+        poll_s=1,
+        clock=lambda: next(ticks),
+        sleeper=sleeper,
+        log=lines.append,
+    )
+    assert runner(EVENT, threading.Event()).error == "review deadline"
+    assert "review run 1 did not land" in lines[1]
+
+
 def test_a_brief_outage_does_not_lose_the_run(tmp_path):
     store = FakeDispatch()
     store.fail = ["poll", "poll"]
@@ -527,12 +597,17 @@ def test_an_abandoned_run_without_a_cancel_reads_as_a_lost_worker(tmp_path):
 
 def test_recover_abandons_what_an_earlier_process_left(tmp_path, store):
     store.submit(EVENT, b"")
-    second = store.submit(EVENT, b"")
-    claim = store.claim("w1")
+    store.submit(EVENT, b"")
+    third = store.submit(EVENT, b"")
+    live = store.claim("w1")
+    dead = store.claim("w2", lease_s=-1)
     runner = sd.RemoteRunner(store, tmp_path, deadline_s=60)
-    assert runner.recover() == 2
-    assert store.renew(claim, []) is True
-    assert store.poll(second, 0).state == sd.ABANDONED
+    assert runner.recover() == 3
+    # A live worker is told to stop; a dead one's run is given up.
+    assert store.renew(live, []) is True
+    assert store.poll(live.run_id, 0).state == sd.CLAIMED
+    assert store.poll(dead.run_id, 0).state == sd.ABANDONED
+    assert store.poll(third, 0).state == sd.ABANDONED
 
 
 def test_the_worker_exits_when_idle(store, tmp_path):
@@ -641,6 +716,8 @@ def test_a_failed_renewal_resends_the_same_bytes(tmp_path):
         renew_s=0.01,
         log=lambda line: None,
     )
+    round_log_path(tmp_path / "c", EVENT).parent.mkdir(parents=True)
+    round_log_path(tmp_path / "c", EVENT).write_bytes(b"r\n")
     mirror = sd.RunMirror(tmp_path / "c", EVENT)
     for _, _, chunk in store.chunks:
         mirror.apply(chunk)
@@ -666,6 +743,8 @@ def test_finish_streams_a_large_file_in_slices(tmp_path, monkeypatch):
         sleeper=lambda s: None,
         log=lambda line: None,
     )
+    round_log_path(tmp_path / "c", EVENT).parent.mkdir(parents=True)
+    round_log_path(tmp_path / "c", EVENT).write_bytes(b"r\n")
     mirror = sd.RunMirror(tmp_path / "c", EVENT)
     for _, _, chunk in store.chunks:
         mirror.apply(chunk)
@@ -1137,3 +1216,25 @@ def test_the_image_entrypoint_runs_the_worker():
     )
     assert 'if [ "${1:-}" = "worker" ]; then' in text
     assert "exec python -m atlas_reviewer.service_dispatch" in text
+
+
+@needs_db
+def test_the_purge_drops_a_claimed_run_nothing_renewed_for_a_day():
+    store = PgTestDispatch()
+    try:
+        stale = store.submit(EVENT, b"")
+        store.claim("w1")
+        live = store.submit(EVENT, b"")
+        store.claim("w2")
+        with store._session("age a row") as cur:
+            cur.execute(
+                "UPDATE atlas_runs SET updated_at = now() - interval '2 days'"
+                " WHERE id = %s",
+                (stale,),
+            )
+        store.submit(EVENT, b"")
+        with pytest.raises(sd.DispatchError, match="gone"):
+            store.poll(stale, 0)
+        assert store.poll(live, 0).state == sd.CLAIMED
+    finally:
+        store.close()
