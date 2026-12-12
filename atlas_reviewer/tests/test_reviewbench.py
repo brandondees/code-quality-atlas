@@ -241,14 +241,86 @@ def test_the_command_writes_one_file_per_run_and_names_the_skips(tmp_path):
         err=stderr,
     )
     assert code == 0, stderr.getvalue()
-    assert sorted(p.name for p in out.iterdir()) == [
-        "example-org_example-app_7-aaaaaaaa.r1.json",
-        "example-org_example-app_7-aaaaaaaa.r2.json",
+    # One directory per repetition: the benchmark's loader merges every
+    # file in a directory that names the same pull request.
+    assert sorted(str(p.relative_to(out)) for p in out.rglob("*.json")) == [
+        "r1/example-org_example-app_7-aaaaaaaa.json",
+        "r2/example-org_example-app_7-aaaaaaaa.json",
     ]
     summary = json.loads(stdout.getvalue())
     assert summary["exported"] == 2
     assert summary["skipped"] == 1
-    assert [len(load_runs(runs))] == [2]
+
+
+def test_two_repos_pull_requests_with_one_number_export_apart(tmp_path):
+    """A benchmark spans many repositories, so pull request numbers
+    collide; runs are told apart by head, where `load_runs` would refuse
+    the pair as a repeated repetition."""
+    other = "c" * 40
+    manifest = _manifest(
+        tmp_path,
+        [
+            {"repo": REPO, "pr_number": 7, "base": BASE, "head": HEAD},
+            {
+                "repo": "https://github.com/other-org/other-app",
+                "pr_number": 7,
+                "base": BASE,
+                "head": other,
+            },
+        ],
+    )
+    runs = tmp_path / "runs"
+    _run(runs, [_finding()])
+    (runs / "run-1.json").rename(runs / "a.json")
+    _run(runs, [_finding()], head_sha=other)
+    (runs / "run-1.json").rename(runs / "b.json")
+    with pytest.raises(EvalFormatError, match="repeats repetition"):
+        load_runs(runs)
+    out = tmp_path / "out"
+    stderr = io.StringIO()
+    code = cli.main(
+        [
+            "bench-export-reviewbench",
+            "--runs",
+            str(runs),
+            "--manifest",
+            str(manifest),
+            "--agent",
+            "atlas",
+            "--out",
+            str(out),
+        ],
+        out=io.StringIO(),
+        err=stderr,
+    )
+    assert code == 0, stderr.getvalue()
+    assert sorted(p.name for p in (out / "r1").iterdir()) == [
+        "example-org_example-app_7-aaaaaaaa.json",
+        "other-org_other-app_7-cccccccc.json",
+    ]
+
+
+def test_two_runs_of_one_head_and_repetition_are_refused(tmp_path):
+    from atlas_reviewer.reviewbench import load_run_files, write_exports
+
+    pulls = load_manifest(_manifest(tmp_path))
+    runs = tmp_path / "runs"
+    _run(runs, [])
+    (runs / "run-1.json").rename(runs / "a.json")
+    _run(runs, [])
+    with pytest.raises(EvalFormatError, match="both repetition 1"):
+        write_exports(load_run_files(runs), pulls, "atlas", tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_runs_path_that_is_missing_or_empty_is_refused(tmp_path):
+    from atlas_reviewer.reviewbench import load_run_files
+
+    with pytest.raises(EvalFormatError, match="not a directory"):
+        load_run_files(tmp_path / "missing")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(EvalFormatError, match="no JSON files"):
+        load_run_files(tmp_path / "empty")
 
 
 def test_the_command_refuses_a_bad_manifest_as_a_usage_error(tmp_path):

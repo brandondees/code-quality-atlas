@@ -285,6 +285,7 @@ from atlas_reviewer.review_wide import (
     pick_wall,
 )
 from atlas_reviewer.reviewbench import load_manifest as reviewbench_manifest
+from atlas_reviewer.reviewbench import load_run_files as reviewbench_runs
 from atlas_reviewer.reviewbench import write_exports as reviewbench_write
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
@@ -3460,7 +3461,8 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--out",
         required=True,
-        help="directory to write one judging-input JSON file per run",
+        help="directory to write one judging-input JSON file per run, "
+        "under one r<N>/ directory per repetition",
     )
     export.set_defaults(handler=_cmd_bench_export_reviewbench)
     fetch = sub.add_parser(
@@ -3967,7 +3969,7 @@ def _cmd_bench_export_reviewbench(args: argparse.Namespace, run: _Run) -> int:
     judging CLI scores the files."""
     try:
         pulls = reviewbench_manifest(Path(args.manifest))
-        recorded = load_runs(Path(args.runs))
+        recorded = reviewbench_runs(Path(args.runs))
         summary = reviewbench_write(recorded, pulls, args.agent, Path(args.out))
     except EvalFormatError as exc:
         raise UsageError(str(exc)) from exc

@@ -2035,12 +2035,15 @@ python -m atlas_reviewer bench-export-reviewbench --runs /tmp/runs \
   --manifest ReviewBench/corpus/manifest.json --agent code-quality-atlas \
   --out /tmp/rb-findings
 # then, in the ReviewBench checkout (operator's key, real spend):
-npm run judge -- --candidate /tmp/rb-findings --provider PROVIDER \
+npm run judge -- --candidate /tmp/rb-findings/r1 --provider PROVIDER \
   --model MODEL --output /tmp/rb-scoring/results.json
 ```
 
-The benchmark's loader merges every file that names the same pull
-request, so judge one repetition per directory. Its answers are public
+Each repetition is written to its own directory, `OUT/r<N>/`, because
+the benchmark's loader merges every file in a directory that names the
+same pull request: judge `OUT/r1`, `OUT/r2` and so on separately. Runs
+are told apart by head commit, so two benchmark pull requests from
+different repositories may share a number. Its answers are public
 (the golden set, and the upstream pull requests' own review comments),
 so build each fixture with `snapshot-build --cut-before-first-remark`
 as for AACR-Bench.

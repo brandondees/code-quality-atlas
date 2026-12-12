@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from atlas_reviewer.eval_harness import EvalFormatError
-from atlas_reviewer.parity_key import CitedFinding, ParityRun
+from atlas_reviewer.parity_key import CitedFinding, ParityRun, load_run
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _AGENT = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
@@ -64,6 +64,23 @@ class Export:
     pull: CorpusPull
     document: dict[str, Any]
     skipped: tuple[dict[str, Any], ...]
+
+
+def load_run_files(path: Path) -> tuple[ParityRun, ...]:
+    """Every ``*.json`` run file in ``path``, in name order, each parsed
+    by the run file's own loader. Unlike `parity_key.load_runs`, two
+    runs may share a pull request number and repetition: a benchmark
+    spans many repositories, whose pull request numbers collide, so a
+    run is told apart by its head commit, at export."""
+    if not path.is_dir():
+        raise EvalFormatError(f"runs are not a directory: {path}")
+    try:
+        files = sorted(item for item in path.iterdir() if item.suffix == ".json")
+    except OSError as exc:
+        raise EvalFormatError(f"runs {path}: {exc}") from exc
+    if not files:
+        raise EvalFormatError(f"runs have no JSON files: {path}")
+    return tuple(load_run(item) for item in files)
 
 
 def load_manifest(path: Path) -> dict[str, CorpusPull]:
@@ -113,11 +130,11 @@ def export_run(run: ParityRun, pulls: Mapping[str, CorpusPull], agent: str) -> E
     findings: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for index, finding in enumerate(run.findings):
-        line, message = finding.line, finding.message
-        reason = _skip_reason(finding)
-        if reason is not None or line is None or message is None:
-            skipped.append({"finding": index, "path": finding.path, "reason": reason})
+        carried = _carried(finding)
+        if isinstance(carried, str):
+            skipped.append({"finding": index, "path": finding.path, "reason": carried})
             continue
+        line, message = carried
         findings.append(
             {
                 "file": finding.path.removeprefix("./"),
@@ -159,19 +176,30 @@ def write_exports(
     agent: str,
     out: Path,
 ) -> dict[str, Any]:
-    """Every run exported into ``out``, one file per run, and a summary.
+    """Every run exported under ``out``, one file per run, and a summary.
 
-    Two runs of one pull request are written to separate files (the
-    run's repetition is in the name); the benchmark's loader combines
-    findings across files that name the same pull request, so pass one
-    repetition per judging directory when the repetitions are meant to
-    be scored apart. The summary names every finding left out."""
+    Each repetition gets its own directory, ``out/r<N>/``: the
+    benchmark's loader combines findings across every file in a
+    directory that names the same pull request, so one directory is one
+    repetition to judge. Two runs of one pull request and repetition
+    are refused, because the second would overwrite the first. The
+    summary names every finding left out."""
     exports = [export_run(run, pulls, agent) for run in runs]
-    out.mkdir(parents=True, exist_ok=True)
+    seen: dict[tuple[str, int], str] = {}
+    for run, export in zip(runs, exports, strict=True):
+        slot = (export.pull.head, run.repetition)
+        if slot in seen:
+            raise EvalFormatError(
+                f"{run.name} and {seen[slot]} are both repetition "
+                f"{run.repetition} of head {export.pull.head}"
+            )
+        seen[slot] = run.name
     files: list[dict[str, Any]] = []
     exported = skipped = 0
     for run, export in zip(runs, exports, strict=True):
-        name = f"{export.pull.key}.r{run.repetition}.json"
+        directory = out / f"r{run.repetition}"
+        directory.mkdir(parents=True, exist_ok=True)
+        name = f"r{run.repetition}/{export.pull.key}.json"
         (out / name).write_text(
             json.dumps(export.document, indent=2) + "\n", encoding="utf-8"
         )
@@ -194,14 +222,16 @@ def write_exports(
     }
 
 
-def _skip_reason(finding: CitedFinding) -> str | None:
+def _carried(finding: CitedFinding) -> tuple[int, str] | str:
+    """The finding's line and message when the format can carry it,
+    else the reason it cannot."""
     if not finding.verified:
         return "not verified"
     if finding.line is None:
         return "no line span (the format requires one)"
     if finding.message is None:
         return "no message (a run file recorded before findings carried their prose)"
-    return None
+    return finding.line, finding.message
 
 
 def _pull(value: object, name: str) -> CorpusPull:
