@@ -134,6 +134,7 @@ def test_a_network_call_without_a_timeout_is_flagged(call: str) -> None:
         "urlopen(url, **options)",
         "urlopen(*args)",
         "client.get(url)",
+        "loop.create_connection(factory, host, port)",
     ],
 )
 def test_a_timeout_in_any_form_satisfies_the_call_rule(call: str) -> None:
@@ -214,6 +215,27 @@ def test_an_unguarded_digit_check_is_flagged(condition: str) -> None:
 )
 def test_a_guarded_or_unrelated_check_is_fine(condition: str) -> None:
     assert _codes(f"ok = {condition}") == []
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "raw.isdigit() or raw.isascii()",
+        "not raw.isascii() and raw.isdigit()",
+        "raw.isascii() or raw.isdigit()",
+        "not (raw.isascii() or raw.isdigit())",
+    ],
+)
+def test_an_isascii_call_that_does_not_guard_the_check_is_flagged(
+    condition: str,
+) -> None:
+    assert _codes(f"ok = {condition}") == [(1, "CQA006")]
+
+
+def test_a_longer_chain_keeps_its_guard() -> None:
+    source = "bad = not raw or len(raw) > 9 or not raw.isascii() or not raw.isdigit()"
+    assert _codes(source) == []
+    assert _codes("ok = raw and raw.isascii() and raw.isdigit()") == []
 
 
 def test_the_guard_must_name_the_same_value() -> None:

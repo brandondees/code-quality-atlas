@@ -21,8 +21,8 @@ current tree:
   operand (`assert x or True`) or a bare truthy constant.
 - CQA005: two adjacent `except` handlers of one `try` with the same body
   and binding, which belong in one handler catching a tuple.
-- CQA006: `str.isdigit()` / `str.isnumeric()` with no `isascii()` guard on
-  the same value in the same condition: both are true for '²' or '½',
+- CQA006: `str.isdigit()` / `str.isnumeric()` not held together with
+  `isascii()` on the same value (`and`, or its `not ... or not` form): both are true for '²' or '½',
   which `int()` rejects, so the check a boundary relies on lets a crash
   through.
 
@@ -225,6 +225,14 @@ def _calls_without_timeout(tree: ast.AST) -> Iterator[tuple[int, str, str]]:
         name = _base_name(node.func)
         if name not in _TIMEOUT_POSITION:
             continue
+        if (
+            name == "create_connection"
+            and isinstance(node.func, ast.Attribute)
+            and _base_name(node.func.value) != "socket"
+        ):
+            # asyncio's `loop.create_connection(factory, host, port)`
+            # takes no timeout; only the socket module's call is tabled.
+            continue
         if any(kw.arg in ("timeout", None) for kw in node.keywords):
             continue
         position = _TIMEOUT_POSITION[name]
@@ -303,10 +311,7 @@ def _unguarded_digit_checks(
         receiver = node.func.value
         if isinstance(receiver, ast.Constant):
             continue
-        top: ast.AST = node
-        while isinstance(parents.get(top), ast.BoolOp | ast.UnaryOp):
-            top = parents[top]
-        if _has_isascii(top, ast.dump(receiver)):
+        if _guarded_by_isascii(node, ast.dump(receiver), parents):
             continue
         yield (
             node.lineno,
@@ -319,13 +324,45 @@ def _unguarded_digit_checks(
         )
 
 
-def _has_isascii(root: ast.AST, receiver: str) -> bool:
-    return any(
+def _guarded_by_isascii(
+    check: ast.Call, receiver: str, parents: dict[ast.AST, ast.AST]
+) -> bool:
+    """Whether the condition holds the digit check only together with
+    `isascii()` on the same value: `x.isascii() and x.isdigit()` (inside
+    any `not`), or its De Morgan form `not x.isascii() or not
+    x.isdigit()`. Climbing `and`/`or`/`not`, a positive check is guarded
+    by a positive `isascii()` sibling of an `and`, and a negated check by
+    a negated `isascii()` sibling of an `or`; any other `isascii()` call
+    (`x.isdigit() or x.isascii()`) guards nothing."""
+    node: ast.AST = check
+    positive = True
+    while True:
+        parent = parents.get(node)
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            positive = not positive
+        elif isinstance(parent, ast.BoolOp):
+            want_and = isinstance(parent.op, ast.And)
+            if want_and == positive and any(
+                _is_isascii(sibling, receiver, negated=not positive)
+                for sibling in parent.values
+                if sibling is not node
+            ):
+                return True
+        else:
+            return False
+        node = parent
+
+
+def _is_isascii(node: ast.expr, receiver: str, *, negated: bool) -> bool:
+    if negated:
+        if not (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)):
+            return False
+        node = node.operand
+    return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "isascii"
         and ast.dump(node.func.value) == receiver
-        for node in ast.walk(root)
     )
 
 
