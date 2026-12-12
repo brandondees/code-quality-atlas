@@ -231,7 +231,7 @@ def build_conversation(
     """`pull.body` must have been parsed with `budget.body_chars`.
 
     Every review this service posted except the newest is folded to its
-    heading and `FOLDED_NOTE` (D1246): each round's post is tens of
+    heading and `FOLDED_NOTE` (D1248): each round's post is tens of
     thousands of characters, the round log already carries its findings,
     and a re-review that carries them all crosses the pinned model's
     long-prompt price step. People's remarks are never folded."""

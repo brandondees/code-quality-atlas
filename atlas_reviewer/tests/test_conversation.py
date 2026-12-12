@@ -173,7 +173,7 @@ def test_the_default_budget_keeps_every_remark_and_the_whole_body():
 
 
 def post(n, author="code-quality-atlas[bot]", body=None, at=None):
-    """A review the service posted (D1246): marker in the body."""
+    """A review the service posted (D1248): marker in the body."""
     text = (
         body
         if body is not None
@@ -189,7 +189,7 @@ def post(n, author="code-quality-atlas[bot]", body=None, at=None):
 
 
 def test_every_service_post_but_the_newest_is_folded_to_its_heading():
-    """D1246: earlier rounds' posts fold; the newest stays whole, and so
+    """D1248: earlier rounds' posts fold; the newest stays whole, and so
     does every person's remark, whatever its size (revert-check: folding
     none, or folding the newest, fails here)."""
     remarks = [post(1), remark(2, "human " * 400), post(3), post(4)]
