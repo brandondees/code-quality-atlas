@@ -24,7 +24,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from atlas_reviewer.bridge_args import Rev
@@ -36,6 +36,7 @@ from atlas_reviewer.guest_unpack import (
 )
 from atlas_reviewer.interpreter import (
     CANDIDATE_BOUND_S,
+    MISE_PYTHON_GLOB,
     PYENV_VERSIONS,
     SYSTEM_PYTHON,
     TrustedPython,
@@ -70,10 +71,11 @@ SCRATCH_WORK = "work"
 COLLECT_TAG = "atlas-collect"
 _SHA = re.compile(r"[0-9a-f]{40}")
 # The pythons the pytest probe asks about, in pick order: the pyenv
-# versions (the guest shell expands the glob), then the system one. The
-# same trusted shapes `interpreter` accepts; a caller may name further
-# literal candidates (the tests point it at this machine's venv).
-PYTEST_CANDIDATES = (f"{PYENV_VERSIONS}/*/bin/python3", SYSTEM_PYTHON)
+# versions, then the mise installs (the guest shell expands the globs),
+# then the system one. The same trusted shapes `interpreter` accepts; a
+# caller may name further literal candidates (the tests point it at this
+# machine's venv).
+PYTEST_CANDIDATES = (f"{PYENV_VERSIONS}/*/bin/python3", MISE_PYTHON_GLOB, SYSTEM_PYTHON)
 PYTEST_TAG = "atlas-pytest"
 SHIM_TAG = "atlas-shim"
 _PYTEST_RE = re.compile(
@@ -309,6 +311,23 @@ def ancestor_search_steps(root: str) -> str:
         f"chmod o+x {quoted} 2>/dev/null; "
         f'd="$(dirname {quoted})"; until [ "$d" = / ] || [ "$d" = . ]; do '
         'chmod o+x "$d" 2>/dev/null; d="$(dirname "$d")"; done'
+    )
+
+
+def withhold_for_setup(staged: Staged, failure: str) -> Staged:
+    """`staged` with the test interpreter withheld because the repo's
+    declared setup failed (D1203): `pytest` cleared and the reason named
+    as the `environment_gap` the execution tools refuse by. Applied on
+    the runner whose setup failed -- a per-lens runner, or the prepared
+    base, whose staging every fork adopts."""
+    return replace(
+        staged,
+        pytest=None,
+        environment_gap=(
+            "the repo's declared setup did not complete, so the "
+            "test environment was not built and the test tools are "
+            f"unavailable on this review: {failure}"
+        ),
     )
 
 

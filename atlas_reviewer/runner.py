@@ -116,7 +116,7 @@ from atlas_reviewer.interpreter import (
     NEUTRAL_DIR,
     PYTHON_PLACEHOLDER,
     SYSTEM_PYTHON,
-    UV_PATH,
+    UV_PATHS,
     UV_PLACEHOLDER,
     DiagnosticSpec,
     TrustedPython,
@@ -3279,11 +3279,29 @@ def setup_command_script(
     under its own `timeout -k` bound. The tokens are the repo's
     default-branch `REVIEW.md` grammar's output, so quoting is
     belt-and-braces, not the containment guarantee."""
-    resolved = {PYTHON_PLACEHOLDER: python.quoted, UV_PLACEHOLDER: shlex.quote(UV_PATH)}
+    resolved = {PYTHON_PLACEHOLDER: python.quoted, UV_PLACEHOLDER: '"$atlas_uv"'}
     argv = [resolved.get(token) or shlex.quote(token) for token in command]
+    run = bounded(" ".join(argv), SETUP_BOUND_S)
+    if UV_PLACEHOLDER in command:
+        run = f"( {uv_preamble()}{run} )"
     return (
         f"mkdir -p {shlex.quote(neutral_dir)} && cd {shlex.quote(neutral_dir)} && "
-        + bounded(" ".join(argv), SETUP_BOUND_S)
+        + run
+    )
+
+
+def uv_preamble() -> str:
+    """Binds `atlas_uv` to the first executable of the image's known uv
+    locations (`UV_PATHS`, absolute and controller-named, never a PATH
+    lookup), or ends the command's subshell with exit 127 naming every
+    location tried, so a missing uv reads as such rather than as `not
+    found` on one stale path."""
+    tried = " ".join(shlex.quote(p) for p in UV_PATHS)
+    return (
+        f"atlas_uv=; for u in {tried}; do "
+        'if [ -x "$u" ]; then atlas_uv="$u"; break; fi; done; '
+        f'if [ -z "$atlas_uv" ]; then echo "no uv at any of: {" ".join(UV_PATHS)}" >&2; '
+        "exit 127; fi; "
     )
 
 
