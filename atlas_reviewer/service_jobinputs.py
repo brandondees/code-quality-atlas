@@ -393,8 +393,10 @@ def inputs_port(env: Mapping[str, str]) -> int:
     raw = env.get(JOB_INPUTS_PORT_ENV, "").strip()
     if not raw:
         return DEFAULT_JOB_INPUTS_PORT
-    # ASCII digits only: str.isdigit() also passes "²", which int() refuses.
-    port = int(raw) if raw.isascii() and raw.isdigit() else 0
+    # ASCII digits only: str.isdigit() also passes "²", which int()
+    # refuses; and at most five, so int() never meets its digit limit.
+    ok = raw.isascii() and raw.isdigit() and len(raw) <= 5
+    port = int(raw) if ok else 0
     if not 1 <= port <= 65535 or port == 8080:
         raise ValueError(
             f"{JOB_INPUTS_PORT_ENV} must be a port other than 8080, the public one"

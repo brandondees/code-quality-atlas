@@ -220,6 +220,6 @@ def test_fetch_failures_are_job_input_errors():
 def test_the_inputs_port_is_never_the_public_one():
     assert ji.inputs_port({}) == 8081
     assert ji.inputs_port({ji.JOB_INPUTS_PORT_ENV: " 9000 "}) == 9000
-    for bad in ("8080", "0", "70000", "x", "\u00b2", "\u0663"):
+    for bad in ("8080", "0", "70000", "x", "\u00b2", "\u0663", "9" * 5000):
         with pytest.raises(ValueError, match="other than 8080"):
             ji.inputs_port({ji.JOB_INPUTS_PORT_ENV: bad})
