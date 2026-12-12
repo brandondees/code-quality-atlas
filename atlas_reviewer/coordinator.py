@@ -2147,6 +2147,9 @@ def _continuation_rounds(
                 continue
             handed[lens] = (paths, at)
             batch.append((lens, paths, at))
+        batch = _within_reservation(batch, spend, telemetry)
+        if not batch:
+            break
         runs = _run_round(
             runs, batch, run, resolved.pool_size, telemetry, names, spend, changed,
             funding_source,
@@ -2160,6 +2163,45 @@ def _continuation_rounds(
         if not before - _pending_pairs(after, _resume_by_lens(ended)):
             break
     return runs
+
+
+def _within_reservation(
+    batch: list[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]],
+    spend: Spend,
+    telemetry: Telemetry | None,
+) -> list[tuple[str, frozenset[str], tuple[tuple[str, int], ...]]]:
+    """The round's continuations the reservation's room can still start,
+    in hand-off order (the review's lens ranking). Each continuation's
+    first call carries the shared diff prefix, so the review's first lens
+    call's worst case (`Spend.first_worst`, issue #959) is what one needs
+    reserved before it can say anything; a round starts no more than the
+    room left covers. Nothing is in flight between rounds, so the room is
+    the reservation less what has settled.
+
+    Before this, #1093's 2026-12-12 run started 16 continuations late in
+    its $25 reservation: 5 of them got a fresh Sprite and the setup
+    phase, then had their first call refused, and ended with 0 turns
+    recorded as "body delivered; no final reply". A continuation
+    left out here keeps its files unread on the entry that did run, which
+    the draft already reports, and the skip is its own event."""
+    worst = spend.first_worst
+    if worst is None or worst <= 0 or not batch:
+        return batch
+    room = spend.left()
+    fits = max(0, int(room // worst))
+    if fits >= len(batch):
+        return batch
+    if telemetry is not None:
+        telemetry.record(
+            "continuation",
+            "skipped: the reservation's room is spent",
+            {
+                "lenses": ",".join(lens for lens, _, _ in batch[fits:]),
+                "left_usd": str(room),
+                "first_call_worst_usd": str(worst),
+            },
+        )
+    return batch[:fits]
 
 
 def _run_round(
