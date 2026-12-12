@@ -134,6 +134,40 @@ boot. `DATABASE_URL` is scrubbed from the service log and is not passed
 to the review child. Switching backends does not copy the queue: switch
 while it is empty.
 
+### Where reviews run: here or on a worker (D1230)
+
+By default each review is a child process of the service. With
+`ATLAS_REVIEW_DISPATCH=postgres` the service's worker threads hand each
+review to a separate worker process instead, through the database
+`DATABASE_URL` names: a thread writes one `atlas_runs` row and waits on
+it, and `atlas-reviewer worker` (`python -m
+atlas_reviewer.service_dispatch`) claims the row, runs the same review
+child on its own disk, and writes the result back. The queue, the
+budgets and the post stay on the service. While the child runs, the
+worker streams the run's files (the draft, the events trail, stderr, the
+run's Sprite ledger and the pull request's round log) back as chunks,
+and the service writes them into its own run directory, so everything
+that reads a run directory today reads the same files.
+
+A claim is a lease the worker renews every 15 seconds and that lapses 90
+seconds after the last renewal. A lapsed lease fails the review (it is
+not handed to a second worker, which would create a second set of
+Sprites), a run no worker claims within 10 minutes fails too, and a
+cancel (a newer head, a stop) reaches the worker at its next renewal. A
+service that starts tells every run an earlier process left open to stop,
+because its queue re-runs those jobs; that assumes one service Machine,
+as the deploy keeps it. A cancel that cannot be written is logged, and a
+row nothing has renewed for a day is purged at the next submit. A worker exits after 60 seconds
+with nothing to claim.
+
+The worker mints its own read token, so for now it needs the App key in
+its own environment, and the service refuses this mode when the
+installation store or `ATLAS_FUNDING_SOURCES` is configured: a worker
+cannot yet get the tenant key, the installation's limits or the key
+chosen at claim time. The per-job token endpoint that lifts both comes
+next (plan §7.5, slice 3). Any other value of `ATLAS_REVIEW_DISPATCH`,
+or `postgres` without `DATABASE_URL`, stops the boot.
+
 ### The comment trigger: a review on request
 
 One `issue_comment` delivery is more than acknowledged. A `created`
@@ -3868,6 +3902,7 @@ D41 records the 2026-11-12 probe that did.
 | `service_inbox.py` | keep a verified delivery on the volume and admit it on the intake thread, with retries (D1222) | the inbox directory |
 | `service_redeliver.py` | at boot, ask GitHub to redeliver deliveries that failed while the service was down (D1223) | `redelivered.json` |
 | `service_pg.py` | the Postgres queue store behind `ATLAS_QUEUE_BACKEND=postgres` and its schema migrations (D1225) | the `atlas_queue` and `atlas_schema` tables |
+| `service_dispatch.py` | review runs handed to worker processes through Postgres behind `ATLAS_REVIEW_DISPATCH=postgres` (D1230): the coordinator's `RemoteRunner`, the worker loop, and the run files streamed back as chunks | the `atlas_runs` and `atlas_run_chunks` tables |
 | `service_queue.py` | dedupe by repo, PR and head SHA; supersede a moved head; hold a kept head back as the pull request's pending follow-up (#702) | the queue file |
 | `service_run.py` | one queued commit through the service mode's command (`agentic-review` by default, `review` in oneshot mode; D70), with the per-pull-request `--round-log` the agentic child takes (D74); the finding-line classifier and the severity-floor partition the post applies (S3) | the review child |
 | `service_post.py` | one COMMENT review, idempotent; no other event can be sent; the repo's post settings (S3) lower only — a severity floor that holds below-floor preference-tier findings out of the Findings section, named, and a brief body that keeps the findings, the coverage note and the stops | GitHub |
