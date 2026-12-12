@@ -60,7 +60,6 @@ PYTHON_PLACEHOLDER = "{python}"
 # command takes the first of these that is executable, in this order.
 UV_PLACEHOLDER = "{uv}"
 UV_PATHS = ("/usr/local/bin/uv", "/.sprite/bin/uv")
-UV_PATH = UV_PATHS[0]
 PYTHON_TAG = "atlas-python"
 DIAG_TAG = "atlas-diag"
 _VERSION = r"(\d+)\.(\d+)\.(\d+)"
