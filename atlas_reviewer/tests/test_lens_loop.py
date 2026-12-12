@@ -65,6 +65,7 @@ from atlas_reviewer.lens_loop import (
     _reserve_call,
     _sweep_evidence,
     _time_up,
+    context_prefix_for,
     diff_prefix_for,
     finding_contract,
     lens_skill,
@@ -3642,6 +3643,79 @@ def test_a_model_that_names_no_room_pages_and_says_so(tmp_path):
         "the model does not report an input room, so the diff pages through diff_file"
     )
     assert outcome.state is LensState.CLEAN
+
+
+def test_a_paged_diff_still_shares_the_review_context(tmp_path):
+    """D1239: a diff over the prefix budget pages, but the review-wide
+    context still opens the request as a shared block behind the
+    breakpoint -- the paged system text first, an empty diff, the
+    context -- and the lens body moves after it. Coverage stays on the
+    paged path: the model diffed one file, so the attempt is partial
+    and nudged, exactly as without the block. Kills the mutants that
+    keep the paged layout (no prefix) or that attest coverage from a
+    prefix that never held the diff."""
+    shared = "Review target (from the operator): example-org/example-app#7"
+    listing = '<untrusted-data id="changed-files">listing</untrusted-data>'
+    the_job = replace(prefixed_job(), shared_context=shared, files_listing=listing)
+    outcome, model, _ = attempt(
+        tmp_path,
+        [],
+        the_job=the_job,
+        model=RoomModel([READ_DIFF, final(), final()], room=1),
+    )
+    for request in model.requests:
+        assert request.prefix is not None
+        assert request.prefix.diff == ""
+        assert request.prefix.context == shared
+        assert request.prefix.system.startswith(INSTRUCTIONS)
+        assert request.system == lens_skill(LENS, BODY)
+    assert model.requests[0].messages[0].text.startswith(listing)
+    assert "pages through diff_file" in outcome.diff_prefix
+    assert Cause.FILES_UNREAD in outcome.causes
+    assert outcome.nudges == ("unread-files",)
+    assert outcome.state is LensState.PARTIAL
+
+
+def test_the_paged_context_block_is_byte_identical_across_lenses():
+    """D1239: two lenses of one review build the same context-only
+    block, so the cache-write barrier keys them on one digest and one
+    write serves both."""
+    other_body = "# Sweeping for security\n\nSweep the change for risks.\n"
+    shared = "Review target (from the operator): example-org/example-app#7"
+    first = context_prefix_for(
+        replace(prefixed_job(), shared_context=shared, files_listing="listing"),
+        LIMITS.resolve(),
+    )
+    second = context_prefix_for(
+        replace(
+            prefixed_job(
+                lens="sweeping-for-security",
+                body=other_body,
+                digest=body_digest(other_body),
+            ),
+            shared_context=shared,
+            files_listing="listing",
+        ),
+        LIMITS.resolve(),
+    )
+    assert first is not None
+    assert first == second
+    assert first.digest == second.digest
+    assert BODY not in first.system
+
+
+def test_no_context_block_without_context_or_with_the_prefix_off():
+    """D1239: the block needs something to share, and the operator's
+    zero share turns it off with the diff prefix."""
+    shared = "Review target (from the operator): example-org/example-app#7"
+    assert context_prefix_for(prefixed_job(), LIMITS.resolve()) is None
+    assert (
+        context_prefix_for(
+            replace(prefixed_job(), shared_context=shared, files_listing="listing"),
+            replace(LIMITS, diff_prefix_share=0).resolve(),
+        )
+        is None
+    )
 
 
 def test_a_zero_share_turns_the_prefix_off_and_says_nothing(tmp_path):
