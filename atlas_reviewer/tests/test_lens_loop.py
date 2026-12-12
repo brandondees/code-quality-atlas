@@ -3685,6 +3685,7 @@ def test_the_paged_context_block_is_byte_identical_across_lenses():
     first = context_prefix_for(
         replace(prefixed_job(), shared_context=shared, files_listing="listing"),
         LIMITS.resolve(),
+        RoomModel([]),
     )
     second = context_prefix_for(
         replace(
@@ -3697,6 +3698,7 @@ def test_the_paged_context_block_is_byte_identical_across_lenses():
             files_listing="listing",
         ),
         LIMITS.resolve(),
+        RoomModel([]),
     )
     assert first is not None
     assert first == second
@@ -3706,13 +3708,22 @@ def test_the_paged_context_block_is_byte_identical_across_lenses():
 
 def test_no_context_block_without_context_or_with_the_prefix_off():
     """D1239: the block needs something to share, and the operator's
-    zero share turns it off with the diff prefix."""
+    zero share turns it off with the diff prefix; a model that names no
+    input room keeps the paged layout whole, as the diff prefix does."""
     shared = "Review target (from the operator): example-org/example-app#7"
-    assert context_prefix_for(prefixed_job(), LIMITS.resolve()) is None
+    with_context = replace(
+        prefixed_job(), shared_context=shared, files_listing="listing"
+    )
+    assert context_prefix_for(prefixed_job(), LIMITS.resolve(), RoomModel([])) is None
+    assert (
+        context_prefix_for(with_context, LIMITS.resolve(), ScriptedLensModel([]))
+        is None
+    )
     assert (
         context_prefix_for(
             replace(prefixed_job(), shared_context=shared, files_listing="listing"),
             replace(LIMITS, diff_prefix_share=0).resolve(),
+            RoomModel([]),
         )
         is None
     )
