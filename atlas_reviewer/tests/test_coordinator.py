@@ -9616,6 +9616,70 @@ def test_the_round_record_names_the_commands_that_were_slow():
     )
 
 
+def test_a_scoped_command_that_times_out_twice_is_skipped_on_the_next_pass():
+    """D1244 round trip, round-1 review of #1244: ruff's run is scoped to
+    the changed file, so its timed-out result carries the rewritten line.
+    Two such rounds, recorded the way the review records them, still skip
+    the workflow's own `ruff check .` on the next pass."""
+    from atlas_reviewer.coordinator import _grounding_slow
+    from atlas_reviewer.grounding import (
+        TIMED_OUT_NOTE,
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.lens_loop import grounding_pass
+    from atlas_reviewer.rounds import RoundRecord, slow_commands
+
+    lint = GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
+
+    class Bridge:
+        def __init__(self) -> None:
+            self.runs: list[list[str]] = []
+
+        def grounding_plan(self):
+            return GroundingPlan((lint,))
+
+        def head_files(self):
+            return {"calc.py": b"x = 1\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(
+                GroundingResult(command, note=TIMED_OUT_NOTE) for command in commands
+            )
+
+    rounds = []
+    for _ in range(2):
+        bridge = Bridge()
+        outcome = grounding_pass(
+            bridge, DIFF, frozenset({"calc.py"}), FakeClock(), None, None, {}
+        )
+        assert bridge.runs and bridge.runs[0] != ["ruff check ."]  # scoped
+        slow, skipped, ran = _grounding_slow(outcome)
+        rounds.append(
+            RoundRecord(
+                EVENT.repo,
+                EVENT.pr_number,
+                HEAD,
+                LENS,
+                "COMMENT",
+                (),
+                False,
+                grounding_slow=slow,
+                grounding_skipped=skipped,
+                grounding_ran=ran,
+            )
+        )
+    bridge = Bridge()
+    outcome = grounding_pass(
+        bridge, DIFF, frozenset({"calc.py"}), FakeClock(), None, None,
+        slow_commands(rounds),
+    )  # fmt: skip
+    assert bridge.runs == []
+    assert outcome.results[0].note.startswith("skipped: it timed out")
+
+
 def test_the_review_reads_its_slow_commands_from_this_pull_requests_rounds(tmp_path):
     """D1244: the skip list comes from this pull request's own earlier
     rounds; another pull request's rounds in the same file do not count."""

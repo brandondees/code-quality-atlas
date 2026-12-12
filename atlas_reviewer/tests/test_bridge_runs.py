@@ -4497,6 +4497,7 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
     chunk finishes after a later one, so the order is the plan's and
     not the completion order."""
     import threading
+    import time
 
     from atlas_reviewer import bridge as bridge_module
 
@@ -4511,6 +4512,9 @@ def test_a_groups_mutant_chunks_run_at_once_and_keep_their_order(tmp_path, monke
         # one has returned, so order by completion would put it last.
         if spec == group.specs[0]:
             assert first.wait(timeout=10)
+            # The later chunk's future is marked done right after its
+            # call returns; the pause keeps this one finishing after it.
+            time.sleep(0.2)
             return real(self, group, spec, limits, budget_s, started, clock)
         verdict = real(self, group, spec, limits, budget_s, started, clock)
         first.set()
