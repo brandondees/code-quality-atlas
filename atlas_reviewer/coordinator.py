@@ -1569,6 +1569,10 @@ def _start_background_sweep(
             )
         except (BoundaryError, StreamTimeoutError):
             verdicts = None
+        # D1245's shadow: recorded from scores computed alongside the
+        # sweep, before the verdicts release the lenses, so the review span
+        # is still open; bounded by SCORE_WAIT_S and never applied.
+        _record_sweep_order(order, scoring, specs, verdicts, note, telemetry)
         shared_sweep.complete(specs, verdicts)
         if telemetry is not None:
             telemetry.record(
@@ -1576,9 +1580,6 @@ def _start_background_sweep(
                 "background done",
                 {"verdicts": "none" if verdicts is None else len(verdicts)},
             )
-        # D1245's shadow: recorded once the lenses already hold the
-        # verdicts, from scores computed alongside the sweep; never applied.
-        _record_sweep_order(order, scoring, specs, verdicts, note, telemetry)
         return "the mutant sweep finished"
 
     def run() -> None:
@@ -1655,6 +1656,11 @@ def _record_sweep_order(
         scores, elapsed_s = scoring.result(timeout=SCORE_WAIT_S)
         fields = shadow_fields(specs, verdicts, scores, order[0], elapsed_s)
     except Exception as exc:  # noqa: BLE001 - measurement only, never fatal
+        # Marked on the span too, so a week of shadow data shows the reviews
+        # it is missing (scores not ready in time, or a failure) rather than
+        # silently leaving them out.
+        if note is not None:
+            note.set("atlas.sweep_order.error", repr(exc))
         if telemetry is not None:
             telemetry.record(
                 "sweep order", "shadow failed", {"error": repr(exc)}, status=ERROR
@@ -1667,14 +1673,25 @@ def _record_sweep_order(
         telemetry.record("sweep order", "shadow", dict(fields))
 
 
-def sweep_order_for(model: LensModel) -> tuple[OrderConfig, Decide] | None:
+def sweep_order_for(
+    model: LensModel, telemetry: Telemetry | None = None
+) -> tuple[OrderConfig, Decide] | None:
     """The sweep-order shadow's settings and its decision call (D1245),
     or None when the shadow is off, misconfigured, or the review does not
     run on the operator's own OpenRouter credits: an installation's own
     endpoint or a BYOK-funded key never pays for the shadow."""
     try:
         config = order_config(os.environ)
-    except ValueError:
+    except ValueError as exc:
+        # A typo in the settings must not read as a deliberate "off": it is
+        # named on the span and in the telemetry, and the shadow stays off.
+        note = current_review()
+        if note is not None:
+            note.set("atlas.sweep_order.error", f"misconfigured: {exc}")
+        if telemetry is not None:
+            telemetry.record(
+                "sweep order", "misconfigured", {"error": str(exc)}, status=ERROR
+            )
         return None
     provider = getattr(model, "provider", None)
     if (
@@ -2086,7 +2103,7 @@ def _review_lenses(
         spend=spend,
         changed=changed,
         unpack=unpack,
-        order=sweep_order_for(model),
+        order=sweep_order_for(model, telemetry),
     )
     if names:
         # A delta review that reuses every lens has no reader for the

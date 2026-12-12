@@ -175,6 +175,10 @@ def test_scoring_leaves_failed_calls_unscored_and_stops_at_the_ceiling():
         workers=1,
     )
     assert [s.probability for s in capped] == [0.5, None, None]
+    parallel = score_specs(
+        SPECS, {"m.py": SOURCE}, DIFF, lambda _: (0.5, Decimal(1)), ceiling=Decimal(1)
+    )
+    assert sum(s.probability is not None for s in parallel) <= len(SPECS)
 
 
 def test_the_model_order_breaks_ties_by_the_heuristic_and_puts_unscored_last():
@@ -236,7 +240,8 @@ class Telemetry:
         self.records.append((phase, step, fields, kwargs.get("status")))
 
 
-def test_the_recorder_sets_the_span_fields_and_swallows_failures():
+def test_the_recorder_sets_the_span_fields_and_swallows_failures(monkeypatch):
+    monkeypatch.setattr(coordinator, "SCORE_WAIT_S", 0.01)
     from concurrent.futures import Future
 
     order = (OrderConfig("t/j", "t", 1), lambda _: (0.4, Decimal(0)))
@@ -253,8 +258,13 @@ def test_the_recorder_sets_the_span_fields_and_swallows_failures():
     failed.set_exception(RuntimeError("boom"))
     note, telemetry = Note(), Telemetry()
     coordinator._record_sweep_order(order, failed, SPECS[:1], (), note, telemetry)
-    assert note.fields == {}
+    assert note.fields == {"atlas.sweep_order.error": "RuntimeError('boom')"}
     assert telemetry.records[0][1] == "shadow failed"
+
+    late: Future = Future()
+    note = Note()
+    coordinator._record_sweep_order(order, late, SPECS[:1], (), note, None)
+    assert "TimeoutError" in note.fields["atlas.sweep_order.error"]
 
     note = Note()
     coordinator._record_sweep_order(order, done, SPECS[:1], None, note, None)
@@ -279,4 +289,7 @@ def test_the_shadow_runs_only_on_the_operators_own_credits(monkeypatch):
     tenant = SimpleNamespace(provider=SimpleNamespace(name="tenant-endpoint:x"))
     assert coordinator.sweep_order_for(tenant) is None
     monkeypatch.setenv(KEEP_ENV, "0")
-    assert coordinator.sweep_order_for(operator_model()) is None
+    telemetry = Telemetry()
+    assert coordinator.sweep_order_for(operator_model(), telemetry) is None
+    assert telemetry.records[0][:2] == ("sweep order", "misconfigured")
+    assert "ATLAS_SWEEP_ORDER_KEEP" in telemetry.records[0][2]["error"]

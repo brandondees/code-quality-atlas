@@ -8,8 +8,9 @@ ranks the parity key's surviving mutants far higher than the heuristic does,
 so the sweep could run half the specs and keep them. This module measures
 that on real reviews before anything is cut: while the background sweep runs
 every spec as before, each spec is scored on a thread of its own ("worth
-running early?"); once the sweep has handed its verdicts to the lenses, the
-review span records how many surviving mutants
+running early?"); when the sweep's verdicts are in, just before they are
+handed to the lenses (while the review span is still open), the review
+span records how many surviving mutants
 the model's top `keep` would have kept against the heuristic's own top
 `keep`. Nothing it computes reaches a lens, the sweep, or the draft.
 
@@ -24,6 +25,7 @@ spend ceiling is reached.
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -45,9 +47,11 @@ STATE_CHARS = 16_000
 MAX_PROMPT_PER_MILLION = Decimal("0.10")
 SHADOW_CEILING_USD = Decimal("0.05")
 WORKERS = 8
-# How long the recorder waits for scores the sweep outran: the sweep has
-# already handed its verdicts to the lenses, so this only bounds a thread.
-SCORE_WAIT_S = 60.0
+# How long the recorder waits for scores the sweep outran. It waits before
+# the sweep releases its verdicts (so the review span is still open), so
+# this bounds the delay the shadow can add to the sweep lenses. Scoring 24
+# specs took about 1 s in the Dec 12 eval; sweeps take minutes.
+SCORE_WAIT_S = 5.0
 
 INSTRUCTIONS = (
     "A mutation tester will apply the mutation below and run the tests. Is "
@@ -125,28 +129,28 @@ def score_specs(
     ceiling: Decimal = SHADOW_CEILING_USD,
     workers: int = WORKERS,
 ) -> tuple[Scored, ...]:
-    """Score every spec, `workers` at a time. A failed call leaves that
-    spec unscored; once the spend reaches `ceiling`, the remaining specs
-    are left unscored rather than sent."""
-    spent = Decimal(0)
-    results: list[Scored] = [Scored(None, Decimal(0))] * len(specs)
-    for start in range(0, len(specs), workers):
-        if spent >= ceiling:
-            break
-        batch = list(range(start, min(start + workers, len(specs))))
+    """Score every spec, up to `workers` at a time. A failed call leaves
+    that spec unscored. Each call checks the spend so far before it is
+    sent, and once that reaches `ceiling` the remaining specs are left
+    unscored: the total can pass the ceiling only by the calls already in
+    flight (at most `workers - 1`, each a fraction of a cent)."""
+    spent = [Decimal(0)]
+    lock = threading.Lock()
 
-        def one(index: int) -> Scored:
-            try:
-                probability, cost = decide(spec_state(specs[index], contents, diff))
-            except BoundaryError:
+    def one(index: int) -> Scored:
+        with lock:
+            if spent[0] >= ceiling:
                 return Scored(None, Decimal(0))
-            return Scored(probability, cost)
+        try:
+            probability, cost = decide(spec_state(specs[index], contents, diff))
+        except BoundaryError:
+            return Scored(None, Decimal(0))
+        with lock:
+            spent[0] += cost
+        return Scored(probability, cost)
 
-        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-            for index, scored in zip(batch, pool.map(one, batch), strict=True):
-                results[index] = scored
-                spent += scored.cost
-    return tuple(results)
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(specs)))) as pool:
+        return tuple(pool.map(one, range(len(specs))))
 
 
 def model_order(scores: Sequence[Scored]) -> tuple[int, ...]:
