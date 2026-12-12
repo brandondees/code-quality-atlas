@@ -286,7 +286,9 @@ tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 
-review_strong_paths: fixtures/**   # this repo's own setting; not a default for copies
+```text
+# review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
+```
 
 review_ceiling_usd: 25   # this repo's own setting; not a default for copies
 
