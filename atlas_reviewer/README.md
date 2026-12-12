@@ -2013,8 +2013,9 @@ Every run file finding carries `message`: the lens's own finding then
 its fix, the prose a review comment would say. The vendor judge reads
 `message` as the generated comment. A run file recorded before the field
 existed has none, and the judge falls back to the quoted evidence --
-source lines, which a comment-matching judge can match only by accident,
-so vendor-metric figures from such run files understate the review.
+source lines rather than a comment. Vendor-metric figures computed from
+quotes are not comparable with figures computed from `message`; which
+way the difference goes has not been measured.
 
 ### ReviewBench (second benchmark)
 

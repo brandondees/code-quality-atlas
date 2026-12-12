@@ -48,6 +48,7 @@ def _finding(**over: object) -> dict[str, object]:
         "lens": "tracing-correctness-and-invariants",
         "confidence": None,
         "message": "The flag is returned unchecked. Fix: check it.",
+        "source": "head",
     }
     finding.update(over)
     return finding
@@ -136,15 +137,19 @@ def test_findings_the_format_cannot_carry_are_named_not_exported(tmp_path):
         _finding(line=None, end_line=None),
         old,
         _finding(verified=False),
+        _finding(source="removed lines"),
+        _finding(source=None),
         _finding(),
     ]
     run = load_run(_run(tmp_path / "runs", findings))
     export = export_run(run, pulls, "atlas")
-    assert len(export.document["findings"]) == 1
+    # A run file from before `source` existed exports as before.
+    assert len(export.document["findings"]) == 2
     assert [(item["finding"], item["reason"]) for item in export.skipped] == [
         (0, "no line span (the format requires one)"),
         (1, "no message (a run file recorded before findings carried their prose)"),
         (2, "not verified"),
+        (3, "quoted removed lines (the span is on the base side, not head)"),
     ]
 
 
@@ -346,3 +351,23 @@ def test_the_command_refuses_a_bad_manifest_as_a_usage_error(tmp_path):
     )
     assert code == cli.EXIT_USAGE
     assert "corpus manifest" in stderr.getvalue()
+
+
+def test_a_repetition_directory_already_holding_a_file_is_refused(tmp_path):
+    """The judge reads every file in a directory, so a file left from an
+    earlier export would be judged beside the fresh ones."""
+    from atlas_reviewer.reviewbench import load_run_files, write_exports
+
+    pulls = load_manifest(_manifest(tmp_path))
+    runs = tmp_path / "runs"
+    _run(runs, [_finding()])
+    out = tmp_path / "out"
+    (out / "r1").mkdir(parents=True)
+    (out / "r1" / "stale.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(EvalFormatError, match="not empty"):
+        write_exports(load_run_files(runs), pulls, "atlas", out)
+    assert [p.name for p in (out / "r1").iterdir()] == ["stale.json"]
+    # An empty repetition directory is fine.
+    (out / "r1" / "stale.json").unlink()
+    write_exports(load_run_files(runs), pulls, "atlas", out)
+    assert len(list((out / "r1").iterdir())) == 1

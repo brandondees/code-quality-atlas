@@ -5186,6 +5186,7 @@ def test_the_run_files_findings_carry_the_lens_confidence():
     assert confidences == [0.8, None]
     # The finding's own prose rides along too: a benchmark judge reads
     # it as the review comment, where the quote is source lines.
+    assert [f["source"] for f in payload["findings"]] == ["head", "head"]
     assert [f["message"] for f in payload["findings"]] == [
         "off by one. Fix: fix it",
         "off by one. Fix: fix it",

@@ -15,7 +15,9 @@ pull request by head commit in the benchmark's own corpus manifest,
 since the run file records the head but not the repository or base.
 Only verified findings are exported, one entry per finding. A finding
 the format cannot carry is not exported and is named with its reason:
-no line span (the format requires one), or no message (a run file
+no line span (the format requires one), a quote verified on removed
+lines (its span is on the base side, and the format's spans are head
+lines), or no message (a run file
 recorded before the run file carried the finding's prose -- its quote
 is source lines, and a judge reading source lines as a comment would
 grade the export, not the review). Nothing is scored here, and the
@@ -34,6 +36,7 @@ from typing import Any
 
 from atlas_reviewer.eval_harness import EvalFormatError
 from atlas_reviewer.parity_key import CitedFinding, ParityRun, load_run
+from atlas_reviewer.quotes import QuoteSource
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _AGENT = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
@@ -182,8 +185,11 @@ def write_exports(
     benchmark's loader combines findings across every file in a
     directory that names the same pull request, so one directory is one
     repetition to judge. Two runs of one pull request and repetition
-    are refused, because the second would overwrite the first. The
-    summary names every finding left out."""
+    are refused, because the second would overwrite the first, and so
+    is a repetition directory that already holds anything, because the
+    judge would read a stale file beside the fresh ones. Nothing is
+    written when either refusal fires. The summary names every finding
+    left out."""
     exports = [export_run(run, pulls, agent) for run in runs]
     seen: dict[tuple[str, int], str] = {}
     for run, export in zip(runs, exports, strict=True):
@@ -194,6 +200,14 @@ def write_exports(
                 f"{run.repetition} of head {export.pull.head}"
             )
         seen[slot] = run.name
+    for repetition in sorted({run.repetition for run in runs}):
+        directory = out / f"r{repetition}"
+        if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+            raise EvalFormatError(
+                f"{directory} is not empty: the judge reads every file in "
+                "it, so a file left from an earlier export would be judged "
+                "with this one; export into a fresh --out"
+            )
     files: list[dict[str, Any]] = []
     exported = skipped = 0
     for run, export in zip(runs, exports, strict=True):
@@ -229,6 +243,8 @@ def _carried(finding: CitedFinding) -> tuple[int, str] | str:
         return "not verified"
     if finding.line is None:
         return "no line span (the format requires one)"
+    if finding.source == QuoteSource.REMOVED.value:
+        return "quoted removed lines (the span is on the base side, not head)"
     if finding.message is None:
         return "no message (a run file recorded before findings carried their prose)"
     return finding.line, finding.message

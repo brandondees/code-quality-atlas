@@ -135,6 +135,11 @@ class CitedFinding:
     it; an external benchmark's judge does, because a benchmark judge
     compares review comments, and the quoted evidence is source lines,
     not a comment."""
+    source: str | None = None
+    """Where the finding's quote verified -- `quotes.QuoteSource`'s
+    value, such as "head" or "removed lines" -- or `None` when the run
+    file was recorded before the field existed. A removed-lines quote
+    cites the base side, so its span does not name head lines."""
 
 
 @dataclass(frozen=True)
@@ -819,6 +824,7 @@ _CANDIDATE_KEYS = frozenset(
         "lens",
         "confidence",
         "message",
+        "source",
     }
 )
 
@@ -921,6 +927,8 @@ def _candidate(value: object, name: str) -> CitedFinding:
     confidence = _optional_confidence(body, "confidence", name)
     message_value = body.get("message")
     message = None if message_value is None else _text(message_value, f"{name} message")
+    source_value = body.get("source")
+    source = None if source_value is None else _text(source_value, f"{name} source")
     return CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
@@ -931,6 +939,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
         lens,
         confidence,
         message,
+        source,
     )
 
 

@@ -5470,6 +5470,10 @@ def _run_file_from(
             # they say, and the quote above is source lines, not a
             # comment; the span grader never reads this.
             "message": finding_message(minted.finding),
+            # Where the quote verified (`quotes.QuoteSource`'s value): a
+            # removed-lines quote cites the base side, so a benchmark that
+            # reads spans as head lines must not take it as one.
+            "source": minted.source,
         }
         if isinstance(location, LineRange):
             finding["line"] = location.start
