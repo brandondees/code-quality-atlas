@@ -8,8 +8,9 @@ answered: Brandon chose shape B, a worker pool with an external queue
 Developer plan (2026-12-11). §7.5 slice 1 is merged as #1225 (D1225),
 switched off. Slices 2 and 3 were merged into one on 2026-12-11 (§7.2).
 The Developer cluster exists and is attached (2026-12-11), with both
-switches still off. Slice 3's worker loop is D1230, switched off; its
-token endpoint is next.**
+switches still off. Slice 3 is done: the worker loop is D1230 and the
+per-job inputs listener (the "token endpoint") is D1232, both switched
+off. Slice 4 (the pool scaler) is next.**
 
 Brandon asked on 2026-12-11 for "a way to do horizontal scaling based on
 demand", after three incidents on the webhook service in one day.
@@ -286,9 +287,10 @@ thread's post step does today.
    the coordinator's run directory. That carries the spend (the draft's
    cost line and the progress records) and the Sprite ledger through the
    coordinator's existing readers, so no separate Postgres ledger is
-   needed. The token endpoint is still to come; until then
-   `ATLAS_REVIEW_DISPATCH=postgres` is refused with the installation
-   store or funding sources configured.
+   needed. The token endpoint is D1232: the coordinator serves each
+   run's token, tenant credentials, limits and funding choice on a
+   private listener, keyed by the run's submit token, so the earlier
+   refusals are lifted.
 4. **The pool scaler and `fly.workers.toml`**, with the runbook.
 5. **Production**, on Brandon's OK: create the Developer cluster and the
    worker app, set the switch, and watch one review end to end.
