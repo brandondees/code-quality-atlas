@@ -9531,6 +9531,183 @@ def test_the_grounding_pass_needs_a_runner_only_for_commands_it_would_run():
     )
 
 
+def test_a_command_skipped_for_being_slow_needs_no_runner():
+    """D1244: a command this pull request's earlier rounds saw time out
+    twice is skipped, so when it is the only command left the review
+    provisions no grounding runner for it."""
+    from atlas_reviewer.coordinator import _grounding_preflight
+    from atlas_reviewer.grounding import GroundingCommand, command_key
+
+    # The key is the workflow's own line, before ruff's scoping rewrite.
+    key = command_key(
+        GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
+    )
+    slow = {key: "skipped: it timed out in the last 2 reviews"}
+    assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, slow) is None
+    assert _grounding_preflight(DIFF, _workflow_trees(), CHANGED, None, {}) is not None
+
+
+def test_the_round_record_names_the_commands_that_were_slow():
+    """D1244: the record keeps, by opaque key of the plan's own command,
+    each command the bound killed or the review skipped for being slow,
+    the skipped subset, and the commands that ran or that CI backed. A
+    scoped run's result carries the rewritten line, and the key is still
+    the plan's. No outcome, a failed pass, the fallback a runner that
+    ended leaves, or results that do not line up with the plan record
+    None."""
+    from atlas_reviewer.coordinator import GROUNDING_RUNNER_ENDED, _grounding_slow
+    from atlas_reviewer.grounding import (
+        TIMED_OUT_NOTE,
+        GroundingCommand,
+        GroundingOutcome,
+        GroundingPlan,
+        GroundingResult,
+        command_key,
+    )
+    from atlas_reviewer.rounds import SKIPPED_SLOW_LEAD
+
+    def command(line: str) -> GroundingCommand:
+        return GroundingCommand("test", line, "pytest", ".github/workflows/ci.yml")
+
+    killed, skipped, clean = command("pytest a"), command("pytest b"), command("ruff .")
+    backed = command("mypy")
+    scoped = GroundingCommand(
+        "lint", "ruff -- calc.py", "ruff", ".github/workflows/ci.yml"
+    )
+    outcome = GroundingOutcome(
+        GroundingPlan((killed, skipped, clean, backed)),
+        (
+            GroundingResult(killed, note=TIMED_OUT_NOTE),
+            GroundingResult(skipped, note=SKIPPED_SLOW_LEAD + "2 reviews"),
+            GroundingResult(scoped, exit=0),
+            GroundingResult(backed, via="ci / gate"),
+        ),
+    )
+    k = command_key
+    assert _grounding_slow(outcome) == (
+        (k(killed), k(skipped)),
+        (k(skipped),),
+        (k(clean), k(backed)),
+    )
+    # The preflight's fallback, kept when the runner ended before the
+    # pass ran: its skip and CI-backed rows are display, not a pass, so
+    # the round records nothing -- no skip counted, no streak ended.
+    ended = command("pytest c")
+    fallback = GroundingOutcome(
+        GroundingPlan((skipped, backed, ended)),
+        (
+            GroundingResult(skipped, note=SKIPPED_SLOW_LEAD + "2 reviews"),
+            GroundingResult(backed, via="ci / gate"),
+            GroundingResult(ended, note=GROUNDING_RUNNER_ENDED),
+        ),
+    )
+    assert _grounding_slow(fallback) == (None, (), ())
+    assert "pytest" not in "".join(_grounding_slow(outcome)[0] or ())
+    assert _grounding_slow(None) == (None, (), ())
+    assert _grounding_slow(GroundingOutcome(GroundingPlan(()), failure="lost")) == (
+        None,
+        (),
+        (),
+    )
+    assert _grounding_slow(GroundingOutcome(GroundingPlan((clean, killed)), ())) == (
+        None,
+        (),
+        (),
+    )
+
+
+def test_a_scoped_command_that_times_out_twice_is_skipped_on_the_next_pass():
+    """D1244 round trip, round-1 review of #1244: ruff's run is scoped to
+    the changed file, so its timed-out result carries the rewritten line.
+    Two such rounds, recorded the way the review records them, still skip
+    the workflow's own `ruff check .` on the next pass."""
+    from atlas_reviewer.coordinator import _grounding_slow
+    from atlas_reviewer.grounding import (
+        TIMED_OUT_NOTE,
+        GroundingCommand,
+        GroundingPlan,
+        GroundingResult,
+    )
+    from atlas_reviewer.lens_loop import grounding_pass
+    from atlas_reviewer.rounds import RoundRecord, slow_commands
+
+    lint = GroundingCommand("lint", "ruff check .", "ruff", ".github/workflows/ci.yml")
+
+    class Bridge:
+        def __init__(self) -> None:
+            self.runs: list[list[str]] = []
+
+        def grounding_plan(self):
+            return GroundingPlan((lint,))
+
+        def head_files(self):
+            return {"calc.py": b"x = 1\n"}
+
+        def grounding(self, commands, *, clock, budget_s=None):
+            self.runs.append([command.command for command in commands])
+            return tuple(
+                GroundingResult(command, note=TIMED_OUT_NOTE) for command in commands
+            )
+
+    rounds = []
+    for _ in range(2):
+        bridge = Bridge()
+        outcome = grounding_pass(
+            bridge, DIFF, frozenset({"calc.py"}), FakeClock(), None, None, {}
+        )
+        assert bridge.runs and bridge.runs[0] != ["ruff check ."]  # scoped
+        slow, skipped, ran = _grounding_slow(outcome)
+        rounds.append(
+            RoundRecord(
+                EVENT.repo,
+                EVENT.pr_number,
+                HEAD,
+                LENS,
+                "COMMENT",
+                (),
+                False,
+                grounding_slow=slow,
+                grounding_skipped=skipped,
+                grounding_ran=ran,
+            )
+        )
+    bridge = Bridge()
+    outcome = grounding_pass(
+        bridge, DIFF, frozenset({"calc.py"}), FakeClock(), None, None,
+        slow_commands(rounds),
+    )  # fmt: skip
+    assert bridge.runs == []
+    assert outcome.results[0].note.startswith("skipped: it timed out")
+
+
+def test_the_review_reads_its_slow_commands_from_this_pull_requests_rounds(tmp_path):
+    """D1244: the skip list comes from this pull request's own earlier
+    rounds; another pull request's rounds in the same file do not count."""
+    from atlas_reviewer.coordinator import _review_context
+    from atlas_reviewer.redact import Redactor
+    from atlas_reviewer.rounds import RoundLog, RoundRecord
+
+    def _slow_grounding(log, event):
+        return _review_context(event, (), (), log, 16_384, Redactor())[3]
+
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    event = EVENT
+
+    def round_of(pr: int) -> RoundRecord:
+        return RoundRecord(
+            event.repo, pr, HEAD, "lens", "COMMENT", (), False,
+            grounding_slow=("ruff check .",),
+        )  # fmt: skip
+
+    log.append(round_of(event.pr_number + 1))
+    log.append(round_of(event.pr_number + 1))
+    assert _slow_grounding(log, event) == {}
+    log.append(round_of(event.pr_number))
+    log.append(round_of(event.pr_number))
+    assert list(_slow_grounding(log, event)) == ["ruff check ."]
+    assert _slow_grounding(None, event) == {}
+
+
 def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -9553,7 +9730,7 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
         "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
     )
 
-    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing):
+    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing, slow):
         ran_on.append("background")
         return GroundingOutcome(
             GroundingPlan((command,)),

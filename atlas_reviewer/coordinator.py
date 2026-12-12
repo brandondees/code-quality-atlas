@@ -165,14 +165,17 @@ from atlas_reviewer.findings import MintedFinding
 from atlas_reviewer.fleet import ReviewFleet
 from atlas_reviewer.funding import noted_funding_source
 from atlas_reviewer.grounding import (
+    TIMED_OUT_NOTE,
     GroundingOutcome,
     GroundingPlan,
     GroundingResult,
     ci_backed_results,
+    command_key,
     grounding_coverage_lines,
     grounding_plan,
     merge_grounding_results,
     scope_commands,
+    skip_slow,
     workflows_touched_in_diff,
 )
 from atlas_reviewer.head_change import (
@@ -268,6 +271,7 @@ from atlas_reviewer.review_wide import (
 from atlas_reviewer.rounds import (
     PRIOR_ROUND_CHARS,
     RECORD_CHARS,
+    SKIPPED_SLOW_LEAD,
     SOURCE,
     RoundLog,
     RoundRecord,
@@ -275,6 +279,7 @@ from atlas_reviewer.rounds import (
     fit_record,
     prior_blocks,
     records_for,
+    slow_commands,
 )
 from atlas_reviewer.runner import (
     DEFAULT_CREATE_RETRIES,
@@ -1006,7 +1011,7 @@ def review_lens(
         raise ValueError("the model's per-call limits differ from this review's limits")
 
     def one(active: ReviewTrace) -> AgenticReview:
-        blocks, omissions, other_pull_requests = _review_context(
+        blocks, omissions, other_pull_requests, _slow = _review_context(
             event, context, context_omissions, round_log, prior_chars, redactor
         )
         ran = _traced_lens(
@@ -1620,6 +1625,7 @@ def _grounding_preflight(
     trees: SourceTrees,
     changed: frozenset[str],
     ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+    slow: Mapping[str, str] | None = None,
 ) -> GroundingOutcome | None:
     """Whether the review's grounding pass has work for a runner (D1242):
     a declared command the head's CI runs do not back and that the pass's
@@ -1639,6 +1645,8 @@ def _grounding_preflight(
         return None
     backing = {} if workflows_touched_in_diff(diff) else (ci_backing or {})
     backed, remaining = ci_backed_results(plan.commands, backing)
+    # The commands the pass skips for being slow (D1244) need no runner.
+    skipped, remaining = skip_slow(remaining, slow or {})
     scoped = scope_commands(remaining, changed, exists=lambda path: path in head)
     if not any(command.scope is not None for command in scoped):
         return None
@@ -1646,7 +1654,7 @@ def _grounding_preflight(
         GroundingResult(command, note=GROUNDING_RUNNER_ENDED) for command in remaining
     )
     return GroundingOutcome(
-        plan, merge_grounding_results(plan.commands, backed, not_run)
+        plan, merge_grounding_results(plan.commands, {**backed, **skipped}, not_run)
     )
 
 
@@ -1692,7 +1700,9 @@ def _start_background_grounding(
     with a named failure, so no lens waits on a pass nobody will run."""
     if spend.halted:
         return
-    fallback = _grounding_preflight(diff, trees, changed, ci_backing)
+    fallback = _grounding_preflight(
+        diff, trees, changed, ci_backing, shared_grounding.slow
+    )
     if fallback is None or not shared_grounding.claim_background():
         return
     if telemetry is not None:
@@ -1700,7 +1710,13 @@ def _start_background_grounding(
 
     def body(bridge: Bridge) -> str:
         outcome = grounding_pass(
-            bridge, diff, changed, clock, shared_grounding.budget_s, ci_backing
+            bridge,
+            diff,
+            changed,
+            clock,
+            shared_grounding.budget_s,
+            ci_backing,
+            shared_grounding.slow,
         )
         shared_grounding.complete(outcome)
         if telemetry is not None:
@@ -1861,7 +1877,7 @@ def _review_lenses(
     funding = noted_funding_source()
     files = split_files(diff)
     changed = frozenset(f.path for f in files)
-    blocks, omissions, other_pull_requests = _review_context(
+    blocks, omissions, other_pull_requests, slow = _review_context(
         event, context, context_omissions, round_log, prior_chars, redactor
     )
     # One fence nonce per review (D65): the shared diff prefix fences the
@@ -1958,7 +1974,9 @@ def _review_lenses(
     # pool's lenses and their continuations.
     shared_sweep = SharedSweep()
     shared_grounding = SharedGrounding(
-        lenses=frozenset(names), budget_s=grounding_budget_s
+        lenses=frozenset(names),
+        budget_s=grounding_budget_s,
+        slow=slow,
     )
     # The prompt-cache write barrier (speed item 4): the review's one
     # barrier, so the lenses' identical first calls converge on one write.
@@ -4820,6 +4838,49 @@ def _priors_block(round_log: RoundLog | None, event: PrEvent) -> UntrustedBlock 
     )
 
 
+def _grounding_slow(
+    grounding: GroundingOutcome | None,
+) -> tuple[tuple[str, ...] | None, tuple[str, ...], tuple[str, ...]]:
+    """The round record's slow-command fields (D1244), by `command_key` of
+    each declared command as the plan parsed it (a scoped run's result
+    carries the rewritten line; the plan's own command is the stable
+    identity): the commands the per-command bound killed or the review
+    skipped for being slow, the skipped subset, and the commands that
+    ran to an exit or that CI backed. None when no pass outcome was kept,
+    the pass itself failed, the background runner ended before the pass
+    ran (the kept outcome is the preflight's fallback), or its results do
+    not line up with its plan: such a round says nothing about any
+    command's pace."""
+    if grounding is None or grounding.failure:
+        return None, (), ()
+    if len(grounding.plan.commands) != len(grounding.results) or any(
+        result.note == GROUNDING_RUNNER_ENDED for result in grounding.results
+    ):
+        # A runner that ended before the pass ran leaves the preflight's
+        # fallback: its skipped and CI-backed results are display, not a
+        # pass, so the round neither advances a skip count nor ends a
+        # streak (round-1 review of #1244).
+        return None, (), ()
+    pairs = zip(grounding.plan.commands, grounding.results, strict=True)
+    slow: list[str] = []
+    skipped: list[str] = []
+    ran: list[str] = []
+    for command, result in pairs:
+        key = command_key(command)
+        if result.note == TIMED_OUT_NOTE:
+            slow.append(key)
+        elif result.note.startswith(SKIPPED_SLOW_LEAD):
+            slow.append(key)
+            skipped.append(key)
+        elif result.ran or result.via:
+            ran.append(key)
+    return (
+        tuple(dict.fromkeys(slow)),
+        tuple(dict.fromkeys(skipped)),
+        tuple(dict.fromkeys(ran)),
+    )
+
+
 def _reassess_reused_lens(
     event: PrEvent,
     decision: LensDecision,
@@ -5305,15 +5366,20 @@ def _review_context(
     round_log: RoundLog | None,
     prior_chars: int,
     redactor: Redactor,
-) -> tuple[tuple[UntrustedBlock, ...], tuple[Omission, ...], int]:
+) -> tuple[tuple[UntrustedBlock, ...], tuple[Omission, ...], int, dict[str, str]]:
     """Caller context, then prior rounds for this pull request.
 
     The third value is how many records belonged to another pull
-    request. The changed-file list is not built here. `first_turn`
+    request. The fourth is the grounding commands this review skips for
+    timing out in this pull request's earlier rounds (D1244), each with
+    its not-run note: read from the same one read of the log, and empty
+    with no log or an unreadable one, so the pass then runs every
+    command. The changed-file list is not built here. `first_turn`
     always appends every file in the current diff after these blocks."""
     blocks = list(context)
     omissions = list(context_omissions)
     dropped_other = 0
+    slow: dict[str, str] = {}
     if round_log is not None:
         loaded = round_log.read()
         # Other pull requests in the same file are counted and are not
@@ -5353,7 +5419,8 @@ def _review_context(
         )
         blocks = [*prior, *blocks]
         omissions.extend(prior_omissions)
-    return tuple(blocks), tuple(omissions), dropped_other
+        slow = slow_commands(mine)
+    return tuple(blocks), tuple(omissions), dropped_other, slow
 
 
 def _record_round(
@@ -5462,6 +5529,7 @@ def _round_record(
         if decision.reuse and not decision.gained_findings
     }
     stop = _first_limit_stop(review)
+    slow, skipped, ran = _grounding_slow(review.grounding)
     record = fit_record(
         RoundRecord(
             event.repo,
@@ -5476,6 +5544,9 @@ def _round_record(
             attributions=attributions,
             clean_lenses=tuple(name for name in lens.split(", ") if name in clean),
             evidence_digest=evidence_digest or "",
+            grounding_slow=slow,
+            grounding_skipped=skipped,
+            grounding_ran=ran,
         )
     )
     if review.carried_omitted:

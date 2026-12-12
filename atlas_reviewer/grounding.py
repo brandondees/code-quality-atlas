@@ -28,6 +28,7 @@ coverage lines, never a silent pass."""
 from __future__ import annotations
 
 import enum
+import hashlib
 import re
 import shlex
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -438,6 +439,34 @@ def ci_backed_results(
         else:
             remaining.append(command)
     return backed, tuple(remaining)
+
+
+TIMED_OUT_NOTE = "timed out"
+"""The not-run note of a command the per-command bound killed."""
+
+
+def command_key(command: GroundingCommand) -> str:
+    """The opaque key a round record stores for a declared command
+    (D1244): a digest of the workflow's own line, as the plan parsed it
+    and before any scoping rewrite, so the key is stable across rounds
+    and no workflow text -- an env value among it -- reaches the log."""
+    return hashlib.sha256(command.command.encode("utf-8")).hexdigest()[:16]
+
+
+def skip_slow(
+    remaining: Sequence[GroundingCommand],
+    slow: Mapping[str, str],
+) -> tuple[dict[GroundingCommand, GroundingResult], tuple[GroundingCommand, ...]]:
+    """The commands left to run split into the ones the review skips for
+    timing out in its earlier rounds (D1244) -- each a not-run result
+    with `slow`'s note, keyed by the command line as the workflow writes
+    it, by `command_key` -- and the rest, still to run, in order."""
+    skipped = {
+        command: GroundingResult(command, note=slow[command_key(command)])
+        for command in remaining
+        if command_key(command) in slow
+    }
+    return skipped, tuple(command for command in remaining if command not in skipped)
 
 
 def merge_grounding_results(

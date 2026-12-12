@@ -108,6 +108,23 @@ class RoundRecord:
     # compares its own digest against it: a moved digest is newer
     # evidence, and a reused lens earns its bounded re-assessment.
     evidence_digest: str = ""
+    # The grounding commands this round's pass did not finish for being
+    # slow (D1244): each command's opaque key (`grounding.command_key`, a
+    # digest of the workflow's own line, so no workflow text -- an env
+    # value among it -- lands in the log) that the per-command bound
+    # killed or that this round skipped for having been killed before.
+    # None when the round recorded no pass -- a record from before the
+    # field, a review whose pass never ran or failed, or a damaged list;
+    # empty when the pass ran and nothing was slow.
+    grounding_slow: tuple[str, ...] | None = None
+    # The subset of `grounding_slow` this round skipped without running.
+    grounding_skipped: tuple[str, ...] = ()
+    # The keys of the commands this round's pass ran to an exit, or whose
+    # CI run at the head backed them: proof of pace that ends a command's
+    # slow streak. A command in neither list (not run for another reason:
+    # the runner ended, the wall was spent, scoping left it nothing)
+    # says nothing about its pace either way.
+    grounding_ran: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -268,6 +285,63 @@ def records_for(
     return mine, len(records) - len(mine)
 
 
+SLOW_STREAK = 2
+"""Rounds in a row a grounding command must have timed out in before the
+next round skips it (D1244): one timeout can be a cold cache or a busy
+host, two in a row is the command's own pace."""
+
+SLOW_RETRY_AFTER = 3
+"""Rounds in a row a slow command is skipped before a round runs it
+again (D1244), so a suite that got faster -- or a bound that grew --
+earns its evidence back instead of staying skipped for good."""
+
+
+SKIPPED_SLOW_LEAD = "skipped: it timed out in the last "
+"""How a skipped-for-slowness not-run note begins; the round record reads
+it to tell a skip from a timeout."""
+
+
+def slow_commands(records: Sequence[RoundRecord]) -> dict[str, str]:
+    """The grounding commands the next round should skip, by command key,
+    each with the not-run note that says why (D1244). `records` are one
+    pull request's rounds in log order. Walking back from the newest
+    round that recorded a pass, a command's run of slow rounds goes on
+    while each round lists it as slow, ends at a round that ran it to an
+    exit (or had CI back it), and passes over a round that did neither --
+    a runner that ended, a spent wall -- since that round says nothing
+    about the command's pace. A command is skipped when its run holds at
+    least `SLOW_STREAK` timeouts, unless its newest `SLOW_RETRY_AFTER`
+    slow rounds all skipped it: then it runs again."""
+    informative = [r for r in reversed(records) if r.grounding_slow is not None]
+    candidates = dict.fromkeys(
+        key for record in informative for key in record.grounding_slow or ()
+    )
+    skip: dict[str, str] = {}
+    for command in candidates:
+        timeouts = 0
+        leading_skips = 0
+        counting_skips = True
+        for record in informative:
+            assert record.grounding_slow is not None
+            if command not in record.grounding_slow:
+                if command in record.grounding_ran:
+                    break
+                continue
+            if command in record.grounding_skipped:
+                if counting_skips:
+                    leading_skips += 1
+            else:
+                counting_skips = False
+                timeouts += 1
+        if timeouts >= SLOW_STREAK and leading_skips < SLOW_RETRY_AFTER:
+            skip[command] = (
+                f"{SKIPPED_SLOW_LEAD}{timeouts} reviews of this "
+                "pull request that ran it, so this review did not wait for it "
+                f"again (it runs again after {SLOW_RETRY_AFTER} skips)"
+            )
+    return skip
+
+
 def fit_record(record: RoundRecord) -> RoundRecord:
     """Keep the finding lines only when the stored JSON fits.
 
@@ -306,6 +380,9 @@ def fit_record(record: RoundRecord) -> RoundRecord:
         (),
         trimmed.clean_lenses,
         trimmed.evidence_digest,
+        trimmed.grounding_slow,
+        trimmed.grounding_skipped,
+        trimmed.grounding_ran,
     )
 
 
@@ -438,6 +515,15 @@ def _dump(record: RoundRecord) -> dict[str, object]:
             if not record.evidence_digest
             else {"evidence_digest": record.evidence_digest}
         ),
+        **(
+            {}
+            if record.grounding_slow is None
+            else {
+                "grounding_slow": list(record.grounding_slow),
+                "grounding_skipped": list(record.grounding_skipped),
+                "grounding_ran": list(record.grounding_ran),
+            }
+        ),
     }
 
 
@@ -494,6 +580,16 @@ def _parse(line: str) -> RoundRecord | None:
     digest = data.get("evidence_digest", "")
     if not isinstance(digest, str):
         digest = ""
+    # Like `clean_lenses`, damaged slow-command lists read as absent --
+    # all three together, so a damaged skip or ran list can never turn a
+    # round into timeout evidence or into proof of pace: the lists only
+    # ever skip work, so losing them re-runs a command, while refusing
+    # the record would lose its findings.
+    slow = _strings(data.get("grounding_slow"))
+    skipped = _strings(data.get("grounding_skipped", []))
+    ran = _strings(data.get("grounding_ran", []))
+    if slow is None or skipped is None or ran is None:
+        slow, skipped, ran = None, (), ()
     return RoundRecord(
         data["repo"],
         pr,
@@ -508,7 +604,17 @@ def _parse(line: str) -> RoundRecord | None:
         tuple(attributions),
         clean_lenses,
         digest,
+        slow,
+        skipped,
+        ran,
     )
+
+
+def _strings(raw: object) -> tuple[str, ...] | None:
+    """`raw` as a tuple of strings, or None when it is not a list of them."""
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return tuple(raw)
+    return None
 
 
 def _owner(line: str) -> UnreadableLine | None:
