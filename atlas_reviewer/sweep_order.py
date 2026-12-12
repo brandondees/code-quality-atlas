@@ -81,7 +81,7 @@ def order_config(env: Mapping[str, str]) -> OrderConfig | None:
         raise ValueError(f"{MODEL_ENV} must be an author/slug model id")
     provider = env.get(PROVIDER_ENV, "").strip() or model.split("/", 1)[0]
     raw_keep = env.get(KEEP_ENV, "").strip() or str(DEFAULT_KEEP)
-    if not raw_keep.isdigit() or int(raw_keep) < 1:
+    if not (raw_keep.isascii() and raw_keep.isdigit()) or int(raw_keep) < 1:
         raise ValueError(f"{KEEP_ENV} must be a positive whole number")
     return OrderConfig(model, provider, int(raw_keep))
 

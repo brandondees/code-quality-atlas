@@ -162,6 +162,8 @@ def test_unparseable_mint_responses_are_refused(raw):
     "kwargs,match",
     [
         ({"app_id": "abc"}, "numeric"),
+        # str.isdigit() alone passes a superscript digit (D1246, CQA006).
+        ({"app_id": "\u00b2"}, "numeric"),
         ({"installation_id": 0}, "positive"),
         ({"permissions": {"contents": "write"}}, "only read"),
     ],

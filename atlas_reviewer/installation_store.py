@@ -753,8 +753,6 @@ def store_root(state_dir: Path) -> Path:
 def _has_records(root: Path) -> bool:
     try:
         return any(path.is_file() for path in root.iterdir())
-    except (FileNotFoundError, NotADirectoryError):
-        return False
     except OSError:
         return False
 

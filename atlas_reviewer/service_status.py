@@ -663,7 +663,11 @@ class StatusPublisher:
         page_url: str | None = (
             f"{base}/commits/{quote(sha, safe='')}/check-runs?per_page=100"
         )
-        app_id = int(self._app_id) if self._app_id.isdigit() else None
+        app_id = (
+            int(self._app_id)
+            if self._app_id.isascii() and self._app_id.isdigit()
+            else None
+        )
         newest: _CheckRun | None = None
         pages = 0
         while page_url is not None and pages < _MAX_STATUS_PAGES:
@@ -934,7 +938,7 @@ def status_publisher_from_env(
     tier's token source is minted on first use and degrades the publisher
     to the comment path when the App does not grant ``checks: write``."""
     app_id = _required(env, "ATLAS_GITHUB_APP_ID")
-    if not app_id.isdigit():
+    if not (app_id.isascii() and app_id.isdigit()):
         # The check-run tier matches its own runs by the App's numeric id;
         # a client id (`Iv1...`) would silently drop that match and adopt
         # another App's run.

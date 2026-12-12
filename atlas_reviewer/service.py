@@ -4312,7 +4312,11 @@ def _read_client(
     app_id = env.get("ATLAS_GITHUB_APP_ID", "")
     private_key = env.get(APP_KEY_ENV, "")
     installation = env.get("ATLAS_GITHUB_INSTALLATION_ID", "")
-    if not app_id or not private_key or not installation.isdigit():
+    if (
+        not app_id
+        or not private_key
+        or not (installation.isascii() and installation.isdigit())
+    ):
         return None, (
             "the App credentials (ATLAS_GITHUB_APP_ID, "
             "ATLAS_GITHUB_APP_PRIVATE_KEY, ATLAS_GITHUB_INSTALLATION_ID) are "
@@ -4683,7 +4687,7 @@ def _redeliverer(config: ServiceConfig, env: Mapping[str, str]) -> Redeliverer |
         return None
     app_id = env.get("ATLAS_GITHUB_APP_ID", "")
     private_key = env.get(APP_KEY_ENV, "")
-    if not app_id.isdigit() or not private_key:
+    if not (app_id.isascii() and app_id.isdigit()) or not private_key:
         return None
     key = normalize_pem_key(private_key)
     return Redeliverer(
@@ -4766,10 +4770,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         )
     except KeyboardInterrupt:
         return 0
-    except (QueueError, ServiceError) as exc:
-        print(f"atlas-reviewer: {exc}", file=sys.stderr)
-        return 2
-    except OSError as exc:
+    except (QueueError, ServiceError, OSError) as exc:
         print(f"atlas-reviewer: {exc}", file=sys.stderr)
         return 2
 

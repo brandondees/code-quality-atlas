@@ -1314,7 +1314,7 @@ def _parse_key(item: object) -> tuple[str, int, str] | None:
         return None
     repo, sep, rest = item.partition("#")
     pr, sep2, sha = rest.partition("#")
-    if not sep or not sep2 or not pr.isdigit():
+    if not sep or not sep2 or not (pr.isascii() and pr.isdigit()):
         return None
     try:
         event = PrEvent(repo, int(pr), sha)

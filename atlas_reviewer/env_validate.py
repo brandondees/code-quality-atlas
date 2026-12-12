@@ -289,9 +289,8 @@ def _run_one(
 ) -> CommandResult:
     bound = substitute(argv, python, uv)
     if bound is None:
-        return CommandResult(
-            phase, argv, None, 0.0, "", "names {uv}, and no uv was found or given"
-        )
+        missing = "names {uv}, and no uv was found or given"  # noqa: RUF027
+        return CommandResult(phase, argv, None, 0.0, "", missing)
     started = time.monotonic()
     code, tail, note = commands.run(bound, cwd=cwd)
     return CommandResult(phase, argv, code, time.monotonic() - started, tail, note)

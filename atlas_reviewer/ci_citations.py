@@ -236,7 +236,7 @@ def citations(body: str, commits: Sequence[PrCommit]) -> tuple[Citation, ...]:
             # of this PR's lineage" line would cost the section the
             # trustworthiness it exists for. The run-id patterns cite the
             # digits that are run ids; the rest are not read as ids here.
-            if sha.isdigit():
+            if sha.isascii() and sha.isdigit():
                 continue
             add_sha(sha, sha in claimed, where)
     return tuple(shas[key] if kind == "sha" else runs[int(key)] for kind, key in order)
@@ -256,7 +256,7 @@ def run_ids_held(items: Iterable[EvidenceItem]) -> frozenset[int]:
         if kind not in (SourceKind.CHECK_RUN, SourceKind.WORKFLOW_RUN):
             continue
         _, _, raw = item.provenance.source_id.partition(":")
-        if raw.isdigit():
+        if raw.isascii() and raw.isdigit():
             held.add(int(raw))
     return frozenset(held)
 

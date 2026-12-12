@@ -543,7 +543,7 @@ def _run_seal(tmp_path, *, services, automations=(), **env):
     assert _SWEEP in _SEAL_SOURCE
     source = (
         _SEAL_SOURCE.replace(_SWEEP, "pass")
-        .replace("{env!r}", repr(str(cli)))
+        .replace("{env!r}", repr(str(cli)))  # noqa: RUF027
         .replace("{tag!r}", repr(SEAL_TAG))
     )
     done = subprocess.run(

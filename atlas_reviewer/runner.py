@@ -3183,7 +3183,7 @@ def seal_script(env: str = SPRITE_ENV) -> str:
     """The seal (D1217) as one shell line: the system Python, isolated,
     running the controller's own source with the guest CLI's path and
     the tag filled in."""
-    source = _SEAL_SOURCE.replace("{env!r}", repr(env)).replace(
+    source = _SEAL_SOURCE.replace("{env!r}", repr(env)).replace(  # noqa: RUF027
         "{tag!r}", repr(SEAL_TAG)
     )
     return f"{SYSTEM_PYTHON} -I -c {shlex.quote(source)}"
