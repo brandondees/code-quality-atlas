@@ -214,7 +214,13 @@ class Board:
                 return Enqueue.DUPLICATE
             if request_id and self._reviewed(key):
                 return self._enqueue_again(event, at, request_id, superseded)
-            if key in self._seen:
+            if key in self._seen and not (request_id and self._failed(key)):
+                # A comment on a failed head outranks the seen set: a
+                # re-review that failed left its head in both (#1112 puts
+                # the done review's key there), and the comment must be
+                # able to retry it. Any other delivery of such a head
+                # stays a duplicate: it carries no rerun identity, so it
+                # would take the review that already posted.
                 return Enqueue.DUPLICATE
             if (
                 self._pending.get((event.repo, event.pr_number), ("",))[0]
@@ -255,6 +261,11 @@ class Board:
             # is at most the worker concurrency.
             if active >= self._max_remembered and not replaces:
                 return Enqueue.FULL
+            if failed_job is not None and failed_job.event.rerun and request_id:
+                # Retrying a failed re-review: the new comment names it,
+                # so its post and check run do not take the identity of
+                # the review that already posted on this head.
+                event = replace(event, rerun=request_id)
             inherited = delta_from or self._queued_delta_from(event)
             asked = self._reruns.get(head_key)
             if request_id:
@@ -270,6 +281,11 @@ class Board:
                 superseded.extend(settled)
             self._cv.notify()
             return Enqueue.QUEUED
+
+    def _failed(self, key: tuple[str, int, str]) -> bool:
+        return any(
+            job.key() == key and job.state is JobState.FAILED for job in self._jobs
+        )
 
     def _reviewed(self, key: tuple[str, int, str]) -> bool:
         """Whether this head is the pull request's current head and its
