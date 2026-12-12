@@ -663,7 +663,7 @@ jobs:
         run: ruff format --check .
       - name: lint (ruff preview rules)
         if: needs.changes.outputs.python == 'true' || needs.changes.outputs.requirements == 'true'
-        # Preview-only rules that past reviews kept finding by hand (D1246):
+        # Preview-only rules that past reviews kept finding by hand (D1247):
         # RUF027, a `{name}` template missing its f prefix. Its own step
         # because `--preview` in the main config would also change stable
         # rules' behavior; `--select` replaces the configured rule set, so

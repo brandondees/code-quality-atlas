@@ -59,7 +59,7 @@ extend-exclude = ["*.md"]
 #   it, and manufactures false "unused" verdicts.
 extend-select = ["C901", "B904", "RUF100"]
 # CQA codes belong to this repo's own pattern checks (tooling/pattern_checks.py,
-# D1246), which read `# noqa: CQA00N` the way ruff reads its own codes; marked
+# D1247), which read `# noqa: CQA00N` the way ruff reads its own codes; marked
 # external so RUF100 doesn't call those markers unused.
 external = ["CQA", "RUF027"]
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The deterministic pattern checks (tooling/pattern_checks.py, D1246):
+"""The deterministic pattern checks (tooling/pattern_checks.py, D1247):
 each rule's hit and its near-miss, the noqa marker, the CLI, and the gate
 that keeps every tracked Python file clean, so a pattern the review lenses
 used to find by hand fails CI instead."""

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # tooling/pattern_checks.py
 """Deterministic checks for problem patterns the review lenses kept finding
-by hand (D1246). A study of 851 past service findings on this repo (the
+by hand (D1247). A study of 851 past service findings on this repo (the
 cost/speed track's decision-model notes, `decision-eval/phase2/RESULTS.md`,
 X5) found about a fifth catchable by a fixed rule. The two largest classes
 already became tests in #1184 (append-only logs edited in place, committed
