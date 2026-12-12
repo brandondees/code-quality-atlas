@@ -28,6 +28,7 @@ named — but never cut: it goes in whole or is reported not run (#1054).
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
@@ -61,6 +62,20 @@ from atlas_reviewer.redact import (
 
 COMMIT_CHARS = 8_192
 SUBJECT_CHARS = 200
+# The marker every review this service posts carries (service_post's
+# `marker_for`). Kept as a literal here: conversation assembly does not
+# import the poster.
+SERVICE_POST_MARKER = "<!-- atlas-service-post: "
+# The error and partial posts' marker (`service_post.error_marker_for`):
+# the same prefix, the key, then ` error -->`. Keys hold no spaces.
+_ERROR_POST = re.compile(re.escape(SERVICE_POST_MARKER) + r"\S+ error -->")
+_BOT_SUFFIX = "[bot]"
+FOLDED_NOTE = (
+    "> (An earlier review posted by this reviewer service, folded to its "
+    "heading to keep the prompt small. The newest such review is shown "
+    "whole; earlier rounds' findings are in the prior-rounds block when "
+    "the round log holds them.)"
+)
 MAX_LISTED_IDS = 20
 SOURCE = "pull request conversation"
 
@@ -107,6 +122,9 @@ class Conversation:
     remarks_shown: int
     remarks_total: int
     inner_redactions: int = 0
+    # Service posts folded before any total budget cut, so a folded post
+    # the budget then drops is still counted.
+    folded: int = 0
 
 
 Fetch = Callable[[GitHubReader, PrEvent], Listing]
@@ -216,7 +234,13 @@ def build_conversation(
     redactor: Redactor,
     budget: ConversationBudget,
 ) -> Conversation:
-    """`pull.body` must have been parsed with `budget.body_chars`."""
+    """`pull.body` must have been parsed with `budget.body_chars`.
+
+    Every review this service posted except the newest is folded to its
+    heading and `FOLDED_NOTE` (D1248): each round's post is tens of
+    thousands of characters, the round log already carries its findings,
+    and a re-review that carries them all crosses the pinned model's
+    long-prompt price step. People's remarks are never folded."""
     subjects = _commit_section(commits, head_sha, redactor, budget.commit_chars)
     fixed = "\n\n".join((_header(pull), _body(pull.body), subjects.text))
     prepared = _prepare_remarks(remarks, redactor, budget.remark_chars)
@@ -234,6 +258,7 @@ def build_conversation(
         len(shown.blocks),
         len(remarks),
         subjects.redactions + shown.redactions,
+        prepared.folded,
     )
 
 
@@ -373,6 +398,22 @@ class _Prepared:
     ordered: tuple[Remark, ...]
     bodies: tuple[RedactedText, ...]
     blocks: tuple[str, ...]
+    folded: int = 0
+
+
+def is_service_post(remark: Remark) -> bool:
+    """A review this service posted: a review (not a comment) whose body
+    carries the post marker, by a `[bot]` login. REST never gives a
+    person a `[bot]` login, so a person pasting the marker is not folded.
+    An error or partial post (its marker ends ` error -->`) is not one:
+    it is short, it is never folded, and it never stands in for the
+    newest review."""
+    return (
+        remark.source_id.startswith("review:")
+        and remark.author.endswith(_BOT_SUFFIX)
+        and SERVICE_POST_MARKER in remark.body
+        and _ERROR_POST.search(remark.body) is None
+    )
 
 
 def _prepare_remarks(
@@ -380,9 +421,25 @@ def _prepare_remarks(
 ) -> _Prepared:
     """A pending review has no time yet; it is the newest remark there is."""
     ordered = tuple(sorted(remarks, key=lambda r: (r.at == "", r.at, r.source_id)))
-    bodies = tuple(redactor(r.body, cap) for r in ordered)
-    blocks = tuple(_remark(r, b) for r, b in zip(ordered, bodies, strict=True))
-    return _Prepared(ordered, bodies, blocks)
+    posts = [i for i, r in enumerate(ordered) if is_service_post(r)]
+    folded = frozenset(posts[:-1])
+    # A folded post's body is never shown; its slot holds an empty text.
+    no_body = redactor("")
+    bodies = tuple(
+        no_body if i in folded else redactor(r.body, cap) for i, r in enumerate(ordered)
+    )
+    blocks = tuple(
+        _folded(r) if i in folded else _remark(r, b)
+        for i, (r, b) in enumerate(zip(ordered, bodies, strict=True))
+    )
+    return _Prepared(ordered, bodies, blocks, len(folded))
+
+
+def _folded(remark: Remark) -> str:
+    return (
+        f"### {remark.source_id} by {quote_untrusted(remark.author, scrub=str)} at "
+        f"{remark.at or 'an unreported time'}\n{remark.context}\n{FOLDED_NOTE}"
+    )
 
 
 def _remark_section(
