@@ -6349,3 +6349,26 @@ def test_each_empty_pass_is_named_beside_one_with_evidence():
     _land_ready_evidence(pending, messages)
     assert "BLOCK" in messages[-1].text
     assert "mutant sweep finished with no tool evidence" in messages[-1].text
+
+
+def test_no_revision_is_queued_when_it_cannot_fit_before_the_deadline():
+    """D1242: evidence that is already in when the answer arrives still
+    earns no revision when one request timeout no longer fits before the
+    review's deadline -- the accepted answer stands, so the lens returns
+    inside its runner's wall."""
+    from types import SimpleNamespace
+
+    from atlas_reviewer.lens_loop import EVIDENCE_REVISE_MARGIN_S, _revise_with_evidence
+
+    room = SimpleNamespace(counted_calls=0, limits=SimpleNamespace(max_calls=4))
+    pending = [_DeferredEvidence("grounding pass", lambda: True, lambda wait: "x")]
+    messages: list = []
+    p = _Progress(changed=CHANGED)
+    clock = FakeClock()
+    _waited, revising = _revise_with_evidence(
+        AttemptOutcome(Attestation.ATTESTED), set(), "{}", pending, p, messages,
+        clock.monotonic() + EVIDENCE_REVISE_MARGIN_S / 2, clock, room,
+        ScriptedLensModel([]),
+    )  # fmt: skip
+    assert revising is False
+    assert pending == [] and messages == []

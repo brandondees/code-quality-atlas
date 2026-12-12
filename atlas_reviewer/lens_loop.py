@@ -3471,7 +3471,8 @@ def _revise_with_evidence(
     room = review_deadline - waited_from - _revise_room(model)
     landed = _await_evidence(deferred, max(room, 0.0), clock)
     waited = clock.monotonic() - waited_from
-    if landed is None or not _calls_left(spend):
+    fits = review_deadline - clock.monotonic() >= _revise_room(model)
+    if landed is None or not fits or not _calls_left(spend):
         deferred.clear()
         return waited, False
     p.causes.clear()
