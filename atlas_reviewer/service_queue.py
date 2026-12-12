@@ -214,11 +214,13 @@ class Board:
                 return Enqueue.DUPLICATE
             if request_id and self._reviewed(key):
                 return self._enqueue_again(event, at, request_id, superseded)
-            if key in self._seen and not self._failed(key):
-                # A failed job outranks the seen set: a re-review that
-                # failed left its head in both (#1112 puts the done
-                # review's key there), and the failure must stay
-                # retryable rather than read as a finished review.
+            if key in self._seen and not (request_id and self._failed(key)):
+                # A comment on a failed head outranks the seen set: a
+                # re-review that failed left its head in both (#1112 puts
+                # the done review's key there), and the comment must be
+                # able to retry it. Any other delivery of such a head
+                # stays a duplicate: it carries no rerun identity, so it
+                # would take the review that already posted.
                 return Enqueue.DUPLICATE
             if (
                 self._pending.get((event.repo, event.pr_number), ("",))[0]
