@@ -665,8 +665,8 @@ class RemoteRunner:
     def _stop_worker(self, run_id: int | None = None, *, token: str = "") -> None:
         """Ask a run's worker to stop, once more, after this thread gave
         the run up. A cancel that does not land is logged: that worker
-        runs to the end of its review, and its row is purged a day after
-        its last renewal."""
+        runs to the end of its review, and its row is purged by the first
+        submit made a day or more after its last renewal."""
         try:
             if run_id is None:
                 self._store.cancel_token(token)

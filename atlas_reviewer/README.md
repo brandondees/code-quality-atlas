@@ -157,7 +157,7 @@ cancel (a newer head, a stop) reaches the worker at its next renewal. A
 service that starts tells every run an earlier process left open to stop,
 because its queue re-runs those jobs; that assumes one service Machine,
 as the deploy keeps it. A cancel that cannot be written is logged, and a
-row nothing has renewed for a day is purged. A worker exits after 60 seconds
+row nothing has renewed for a day is purged at the next submit. A worker exits after 60 seconds
 with nothing to claim.
 
 The worker mints its own read token, so for now it needs the App key in
