@@ -8913,7 +8913,8 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     """Speed item 1 (2026-12-07): the sweep starts on its own background
     runner as soon as a Sprite is ready -- concurrent with the first
     wave's grounding and model work -- and the sweep lens's first turn
-    reads the background's verdicts through the shared memo. The review
+    reads the background's verdicts through the shared memo -- in its
+    first turn or landed later, before its final answer stands. The review
     creates the lens's runner and the sweep's, and no others; every sweep
     chunk's exec -- the baseline's and the mutants' alike -- names the
     sweep's runner, so the lens's own runner runs no sweep chunk; and the
@@ -8926,7 +8927,9 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     import sys
 
     the_diff, the_trees = _sweep_diff_and_trees()
-    model = ScriptedLensModel([final()])
+    # Two replies: a final answer that beats the sweep is handed back once
+    # with the landed verdicts (D1242).
+    model = ScriptedLensModel([final(), final()])
     _result, sprites = _lenses(
         tmp_path, [LENS], model, diff=the_diff, the_trees=the_trees,
         python_candidates=(sys.executable,),
@@ -8968,12 +8971,17 @@ def test_the_review_starts_the_mutant_sweep_on_its_own_background_runner(
     assert any("atlas-baseline" in call[2] for call in sweep_execs)
     assert any("atlas-sweep:" in call[2] for call in sweep_execs)
     assert all(call[1].startswith(sweep_base) for call in sweep_execs)
-    # The lens's first turn carries the background's verdicts.
-    assert (
-        "The controller swept the diff's changed conditions"
-        in model.requests[0].messages[0].text
+    # The lens's conversation carries the background's verdicts: in its
+    # first turn when the sweep had already finished, else landed later --
+    # at the latest with the revision turn its early final answer earns
+    # (D1242).
+    seen = "\n".join(
+        message.text
+        for message in model.requests[-1].messages
+        if isinstance(message, UserText)
     )
-    assert "calc.py:2 negate-condition" in model.requests[0].messages[0].text
+    assert "The controller swept the diff's changed conditions" in seen
+    assert "calc.py:2 negate-condition" in seen
 
 
 def test_a_sweep_runner_that_never_runs_the_body_releases_the_waiters(
@@ -9462,3 +9470,93 @@ def test_a_lens_whose_setup_failed_is_counted_and_bannered():
     assert draft.index(banner) < draft.index("## Lens coverage")
     plain = synthesize([LensResult("other-lens", 1, DIGEST, clean, attempts=1)])
     assert "NO TOOL EVIDENCE" not in render_draft(plain, Redactor())
+
+
+_LINT_WORKFLOW = {
+    ".github/workflows/ci.yml": (
+        b"jobs:\n  gate:\n    steps:\n"
+        b"      - uses: actions/checkout@v4\n"
+        b"      - run: ruff check .\n"
+    )
+}
+
+
+def _workflow_trees():
+    from atlas_reviewer.bridge_staging import SourceTrees
+
+    from .agentic import BASE_FILES, HEAD_FILES
+
+    return SourceTrees(
+        source_tarball({**BASE_FILES, **_LINT_WORKFLOW}, TOP),
+        source_tarball({**HEAD_FILES, **_LINT_WORKFLOW}, TOP),
+        OLD,
+        HEAD,
+    )
+
+
+def test_the_grounding_pass_needs_a_runner_only_for_commands_ci_did_not_back():
+    """D1242's gate: the background runner is provisioned only when the
+    merge-base tree's workflows declare a command the head's CI runs do
+    not back. No workflow, or every command backed, needs no runner."""
+    from atlas_reviewer.coordinator import _grounding_needs_a_runner
+    from atlas_reviewer.domain import Conclusion
+
+    assert not _grounding_needs_a_runner(DIFF, trees(), None)
+    assert _grounding_needs_a_runner(DIFF, _workflow_trees(), None)
+    backed = {
+        (".github/workflows/ci.yml", ".github/workflows/ci.yml / gate"): (
+            Conclusion.SUCCESS
+        )
+    }
+    assert not _grounding_needs_a_runner(DIFF, _workflow_trees(), backed)
+
+
+def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """D1242: a review whose workflows declare a command to run starts
+    the grounding pass on a dedicated runner of its own, and the lens
+    reads the pass's outcome through the shared memo -- the lens's own
+    runner runs no grounding pass. The test waits for the grounding
+    runner's destroy, so the daemon thread does not outlive the
+    fixture."""
+    from atlas_reviewer import coordinator as coordinator_module
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingOutcome,
+        GroundingPlan,
+        GroundingResult,
+    )
+
+    ran_on: list[str] = []
+    command = GroundingCommand(
+        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+    )
+
+    def recorded_pass(bridge, diff, changed, clock, budget_s, ci_backing):
+        ran_on.append("background")
+        return GroundingOutcome(
+            GroundingPlan((command,)),
+            (GroundingResult(command, exit=1, tail="F401 unused"),),
+        )
+
+    monkeypatch.setattr(coordinator_module, "grounding_pass", recorded_pass)
+    monkeypatch.setenv("ATLAS_SWEEP_LENSES", "")
+    model = ScriptedLensModel([READ_ALL, final(), final(), final()])
+    _result, sprites = _lenses(tmp_path, [LENS], model, the_trees=_workflow_trees())
+    base = lens_runner_name(EVENT, "grounding")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not any(
+        call[0] == "delete" and call[1].startswith(base) for call in sprites.calls
+    ):
+        time.sleep(0.05)
+    created = [call[1] for call in sprites.calls if call[0] == "create"]
+    assert len([name for name in created if name.startswith(base)]) == 1, created
+    assert ran_on == ["background"]
+    seen = "\n".join(
+        message.text
+        for request in model.requests
+        for message in request.messages
+        if isinstance(message, UserText)
+    )
+    assert "ruff check" in seen and "exit 1" in seen

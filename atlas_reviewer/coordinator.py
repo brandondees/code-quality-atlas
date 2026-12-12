@@ -167,7 +167,10 @@ from atlas_reviewer.funding import noted_funding_source
 from atlas_reviewer.grounding import (
     GroundingOutcome,
     GroundingPlan,
+    ci_backed_results,
     grounding_coverage_lines,
+    grounding_plan,
+    workflows_touched_in_diff,
 )
 from atlas_reviewer.head_change import (
     FIELD_CALLS,
@@ -209,6 +212,7 @@ from atlas_reviewer.lens_loop import (
     _Reserved,
     dollar_fence_note,
     finding_contract,
+    grounding_pass,
     retry_reasons,
     run_attempt,
     spend_for_picker,
@@ -1603,6 +1607,152 @@ def _start_background_sweep(
     _start_sweep_thread(run, shared_sweep, telemetry, spend)
 
 
+def _grounding_needs_a_runner(
+    diff: str,
+    trees: SourceTrees,
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+) -> bool:
+    """Whether the review's grounding pass has a command to run on a
+    runner: a declared command the head's CI runs do not back. The plan
+    is parsed from the controller's own copy of the merge-base tree --
+    the same bytes the bridge parses -- and a diff that touches a
+    workflow backs nothing, as the pass itself rules. A pass with nothing
+    to run needs no background runner: every lens renders its block from
+    the plan at once."""
+    try:
+        plan = grounding_plan(tree_files(trees.base))
+    except (tarfile.TarError, OSError, EOFError):
+        return False
+    backing = {} if workflows_touched_in_diff(diff) else (ci_backing or {})
+    _, remaining = ci_backed_results(plan.commands, backing)
+    return bool(remaining)
+
+
+def _start_background_grounding(
+    event: PrEvent,
+    diff: str,
+    trees: SourceTrees,
+    shared_grounding: SharedGrounding,
+    *,
+    sprites: SpritesApi,
+    runner_ledger: RunnerLedger,
+    redactor: Redactor,
+    clock: Clock,
+    telemetry: Telemetry | None,
+    deadline: float,
+    gate: threading.Semaphore | None,
+    create_retries: int,
+    bridge_root: str,
+    setup: SetupSpec | None,
+    python_candidates: Sequence[str] | None,
+    toolchain: ToolchainArchive | None,
+    toolchain_root: str,
+    spend: Spend,
+    changed: frozenset[str],
+    ci_backing: Mapping[tuple[str, str], Conclusion] | None,
+    fleet: ReviewFleet | None,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
+) -> None:
+    """The review's grounding pass, off the lenses' critical path (D1242):
+    a dedicated runner -- forked from the review's prepared base when the
+    review runs one, so the repo's setup is not paid twice, else its own
+    Sprite through the same create gate as the lenses' -- runs the pass
+    in a background thread, and every lens starts at once and reads the
+    outcome through the shared memo when it lands. The old path ran the
+    pass on the first lens's own runner while every other lens waited
+    for it before its first model call: minutes of idle lenses on a repo
+    whose test suite is slow.
+
+    Nothing starts when the pass has no command to run on a runner, or
+    the review was called off: the memo stays unclaimed and the lenses
+    keep the owner path. A runner that never produced an outcome -- a
+    refused create, a failed staging, a lost thread -- finishes the memo
+    with a named failure, so no lens waits on a pass nobody will run."""
+    if spend.halted or not _grounding_needs_a_runner(diff, trees, ci_backing):
+        return
+    if not shared_grounding.claim_background():
+        return
+    if telemetry is not None:
+        telemetry.record("grounding", "background start", {})
+
+    def body(bridge: Bridge) -> str:
+        outcome = grounding_pass(
+            bridge, diff, changed, clock, shared_grounding.budget_s, ci_backing
+        )
+        shared_grounding.complete(outcome)
+        if telemetry is not None:
+            telemetry.record(
+                "grounding",
+                "background done",
+                {"results": len(outcome.results), "failed": bool(outcome.failure)},
+            )
+        return "the grounding pass finished"
+
+    def run() -> None:
+        try:
+            prepared = fleet.base() if fleet is not None else None
+            common: dict[str, Any] = {
+                "redactor": redactor,
+                "changed": changed,
+                "name": lens_runner_name(event, "grounding"),
+                "deadline_s": max(deadline - clock.monotonic(), 0.0),
+                "clock": clock,
+                "telemetry": telemetry,
+                "root": f"{bridge_root}-grounding",
+                "create_gate": gate,
+                "create_retries": create_retries,
+                "unpack": unpack,
+            }
+            if prepared is not None:
+                report = run_bridge(
+                    sprites, runner_ledger, trees, body,
+                    fork_from=(prepared.name, prepared.checkpoint_id),
+                    prepared_staged=prepared.staged,
+                    **common,
+                )  # fmt: skip
+            else:
+                report = run_bridge(
+                    sprites, runner_ledger, trees, body,
+                    setup=setup,
+                    python_candidates=python_candidates,
+                    toolchain=toolchain,
+                    toolchain_root=toolchain_root,
+                    **common,
+                )  # fmt: skip
+            if telemetry is not None and report.status is not RunnerStatus.COMPLETED:
+                telemetry.record(
+                    "grounding",
+                    "background failed",
+                    {"status": report.status.value},
+                    status=ERROR,
+                )
+        except BaseException as exc:  # noqa: BLE001 - the thread is never joined
+            if telemetry is not None:
+                telemetry.record(
+                    "grounding", "background failed", {"error": str(exc)}, status=ERROR
+                )
+        finally:
+            # Idempotent after `complete`: a runner that ended before the
+            # body ran is what this names.
+            shared_grounding.finish_background()
+
+    if spend.halted:
+        shared_grounding.finish_background()
+        return
+    context = copy_context()
+    thread = threading.Thread(
+        target=context.run, args=(run,), daemon=True, name="atlas-grounding"
+    )
+    try:
+        thread.start()
+    except BaseException as exc:  # noqa: BLE001 - the thread never started
+        shared_grounding.finish_background()
+        if telemetry is not None:
+            telemetry.record(
+                "grounding", "background failed", {"error": str(exc)}, status=ERROR
+            )
+
+
 def _start_sweep_thread(
     run: Callable[[], None],
     shared_sweep: SharedSweep,
@@ -1811,6 +1961,30 @@ def _review_lenses(
         toolchain_root=toolchain_root,
         spend=spend,
         changed=changed,
+        unpack=unpack,
+    )
+    _start_background_grounding(
+        event,
+        diff,
+        trees,
+        shared_grounding,
+        sprites=sprites,
+        runner_ledger=runner_ledger,
+        redactor=redactor,
+        clock=clock,
+        telemetry=telemetry,
+        deadline=lens_deadline,
+        gate=gate,
+        create_retries=resolved.create_retries,
+        bridge_root=bridge_root,
+        setup=runner_setup,
+        python_candidates=python_candidates,
+        toolchain=toolchain,
+        toolchain_root=toolchain_root,
+        spend=spend,
+        changed=changed,
+        ci_backing=ci_backing,
+        fleet=fleet if names else None,
         unpack=unpack,
     )
     first_provisions = _FirstProvisions()

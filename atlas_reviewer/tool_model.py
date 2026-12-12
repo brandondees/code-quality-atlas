@@ -673,8 +673,9 @@ def _messages(request: TurnRequest, caching: bool) -> list[dict[str, Any]]:
     unchanged, fence included.
 
     With a shared prefix, the request opens with the prefix's system text,
-    then one user message whose first parts are the fenced whole diff and
-    the prefix's shared context -- the first turn's review-stable half
+    then one user message whose first parts are the fenced whole diff,
+    when the prefix holds one, and the prefix's shared context -- the
+    first turn's review-stable half
     (speed item 4) -- with the explicit `cache_control` breakpoint on the
     last of them when the route takes one, then the lens skill and the
     first turn as further parts of that same message, so the shared block

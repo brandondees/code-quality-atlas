@@ -35,6 +35,8 @@ from atlas_reviewer.lens_loop import (
     CALL_RETRY_BACKOFF_S,
     CONTRACT_HEADING,
     DIFF_PREFIX_LABEL,
+    EVIDENCE_LANDED_LEAD,
+    GROUNDING_RUNNER_LOST,
     GROUNDING_WAIT_EXPIRED,
     HALTED_CALL,
     INSTRUCTIONS,
@@ -55,9 +57,12 @@ from atlas_reviewer.lens_loop import (
     ToolResults,
     TurnRequest,
     UserText,
+    _await_evidence,
     _cache_write_claim,
+    _DeferredEvidence,
     _DiffPages,
     _grounding_evidence,
+    _land_ready_evidence,
     _new_findings,
     _Progress,
     _quote_repair_nudge,
@@ -6153,3 +6158,138 @@ def test_an_attempt_on_a_runner_whose_setup_failed_says_so():
         )  # fmt: skip
         assert Cause.MODEL_ERROR in outcome.causes
         assert outcome.setup_failed is flagged
+
+
+def _background_outcome():
+    """A finished grounding outcome, as the review's background runner
+    would store it: one lint command that exited 1."""
+    from atlas_reviewer.grounding import (
+        GroundingCommand,
+        GroundingOutcome,
+        GroundingResult,
+    )
+
+    command = GroundingCommand(
+        "lint", "ruff check .", "ruff", ".github/workflows/ci.yml"
+    )
+    return GroundingOutcome(
+        GroundingPlan((command,)),
+        (GroundingResult(command, exit=1, tail="F401 unused"),),
+    )
+
+
+def test_a_lens_starts_before_the_background_grounding_pass_finishes(tmp_path):
+    """D1242: with the review's grounding pass on its own background
+    runner, a lens does not wait for it -- its first model call goes out
+    while the pass runs, the first turn says the evidence is coming, and
+    the evidence joins the conversation, under the controller's own lead,
+    as soon as it lands between tool turns. An answer given after it
+    landed is accepted as usual: no revision turn."""
+    share = SharedGrounding()
+    assert share.claim_background()
+
+    def read_then_land(request):
+        # The pass finishes while the lens's first tool turn runs.
+        share.complete(_background_outcome())
+        return READ_ALL
+
+    model = ScriptedLensModel([read_then_land, final()])
+    outcome, *_ = attempt(tmp_path, [], model=model, shared_grounding=share)
+    assert outcome.attestation is Attestation.ATTESTED
+    first = model.requests[0].messages[0].text
+    assert "grounding pass is still running on a separate runner" in first
+    assert "F401 unused" not in first
+    landed = model.requests[1].messages[-1]
+    assert isinstance(landed, UserText)
+    assert landed.text.startswith(EVIDENCE_LANDED_LEAD)
+    assert "ruff check" in landed.text and "exit 1" in landed.text
+    assert "evidence-landed" not in outcome.nudges
+    assert len(model.requests) == 2
+
+
+def test_an_answer_before_the_background_evidence_lands_is_revised_with_it(
+    tmp_path,
+):
+    """D1242: a final answer that beats the background grounding pass is
+    not accepted yet -- the attempt waits for the pass, bounded by the
+    review's wall, then hands the answer back once with the evidence to
+    revise; the revised answer is the one that stands."""
+    share = SharedGrounding()
+    assert share.claim_background()
+    timer = threading.Timer(0.2, share.complete, args=(_background_outcome(),))
+
+    def answer_while_the_pass_runs(request):
+        # The pass lands only after this answer: the timer starts here.
+        timer.start()
+        return final()
+
+    model = ScriptedLensModel([READ_ALL, answer_while_the_pass_runs, final()])
+    try:
+        outcome, *_ = attempt(tmp_path, [], model=model, shared_grounding=share)
+    finally:
+        timer.cancel()
+    assert outcome.attestation is Attestation.ATTESTED
+    assert "evidence-landed" in outcome.nudges
+    revise = model.requests[2].messages
+    assert isinstance(revise[-2], AssistantText)
+    assert isinstance(revise[-1], UserText)
+    assert revise[-1].text.startswith("The tool evidence this review was still")
+    assert "ruff check" in revise[-1].text and "exit 1" in revise[-1].text
+
+
+def test_a_finished_background_pass_reaches_the_first_turn(tmp_path):
+    """A background pass that finished before the lens started is read
+    into the first turn, exactly as the owner path's block: nothing is
+    deferred and no pending note is sent."""
+    share = SharedGrounding()
+    assert share.claim_background()
+    share.complete(_background_outcome())
+    model = ScriptedLensModel([READ_ALL, final()])
+    outcome, *_ = attempt(tmp_path, [], model=model, shared_grounding=share)
+    assert outcome.attestation is Attestation.ATTESTED
+    first = model.requests[0].messages[0].text
+    assert "ruff check" in first and "exit 1" in first
+    assert "still running on a separate runner" not in first
+
+
+def test_the_background_grounding_claim_and_its_failure():
+    """The memo's background claim (D1242): claimed once, before any
+    lens; a runner that ends without an outcome finishes the memo with a
+    named failure, so no reader waits on it; a later completion is
+    ignored, because the readers already read the first."""
+    share = SharedGrounding()
+    assert share.claim_background()
+    assert not share.claim_background()
+    assert share.background_claimed and not share.ready()
+    share.finish_background()
+    assert share.ready()
+    stored = share.stored()
+    assert stored is not None and stored.failure == GROUNDING_RUNNER_LOST
+    share.complete(_background_outcome())
+    assert share.stored() is stored
+    # A memo whose owner lens already holds the pass cannot be claimed.
+    owned = SharedGrounding()
+    owned.outcome(_background_outcome, 0)
+    assert not owned.claim_background()
+
+
+def test_evidence_still_running_at_the_bound_is_not_awaited_further():
+    """The final answer's wait is bounded: a pass still running when the
+    bound expires lands nothing, and the attempt keeps its answer."""
+    pending = [_DeferredEvidence("grounding pass", lambda: False, lambda wait: "")]
+    started = time.monotonic()
+    assert _await_evidence(pending, 0.05) is None
+    assert pending == []
+    assert time.monotonic() - started < 5
+
+
+def test_landed_evidence_joins_a_queued_user_turn():
+    """Evidence that lands while a controller turn is queued joins that
+    turn instead of sitting beside it, so two user turns never go back
+    to back; a pass with nothing to report still says so."""
+    messages = [UserText("first"), AssistantText("{}"), UserText("nudge")]
+    pending = [_DeferredEvidence("mutant sweep", lambda: True, lambda wait: "")]
+    _land_ready_evidence(pending, messages)
+    assert len(messages) == 3 and pending == []
+    assert messages[-1].text.startswith("nudge\n\n" + EVIDENCE_LANDED_LEAD)
+    assert "mutant sweep finished with no tool evidence" in messages[-1].text
