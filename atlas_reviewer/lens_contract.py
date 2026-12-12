@@ -188,6 +188,18 @@ class Finding:
         )
 
 
+def finding_message(finding: Finding) -> str:
+    """The finding as a reviewer's comment would say it: what is wrong,
+    then the fix. A benchmark judge matches review comments by their
+    prose, so this is what an exported finding carries as its message."""
+    text = finding.finding.strip()
+    fix = finding.fix.strip()
+    if not fix:
+        return text
+    stop = "" if text.endswith((".", "!", "?")) else "."
+    return f"{text}{stop} Fix: {fix}"
+
+
 @dataclass(frozen=True)
 class LensReply:
     lens: str

@@ -5184,6 +5184,13 @@ def test_the_run_files_findings_carry_the_lens_confidence():
     payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
     confidences = [f["confidence"] for f in payload["findings"]]
     assert confidences == [0.8, None]
+    # The finding's own prose rides along too: a benchmark judge reads
+    # it as the review comment, where the quote is source lines.
+    assert [f["source"] for f in payload["findings"]] == ["head", "head"]
+    assert [f["message"] for f in payload["findings"]] == [
+        "off by one. Fix: fix it",
+        "off by one. Fix: fix it",
+    ]
 
 
 def test_eval_run_usage_log_writes_one_line_per_model_call(tmp_path, monkeypatch):
