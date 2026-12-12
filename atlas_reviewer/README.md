@@ -160,16 +160,23 @@ as the deploy keeps it. A cancel that cannot be written is logged, and a
 row nothing has renewed for a day is purged at the next submit. A worker exits after 60 seconds
 with nothing to claim.
 
-A worker holds no credentials of its own (D1232). The service resolves
-each run's read token, tenant credentials, review limits and funding
-choice in the worker thread, at the point a local run would, and serves
-them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
+A worker holds no per-run credentials of its own (D1232): no App key
+and no model key. It still needs `DATABASE_URL`, to claim runs, and the
+Sprites token its runner uses (`ATLAS_SPRITES_TOKEN` or
+`ATLAS_SPRITES2_TOKEN`). The service resolves each run's read token,
+tenant credentials, review limits and funding choice (or, with no named
+funding source, its own model key) in the worker thread, at the point a
+local run would, and serves them on a second listener (`ATLAS_JOB_INPUTS_PORT`, default 8081, never
 8080). That port is not in `fly.service.toml`'s services, so on Fly
 only Machines on the organisation's private network can reach it. The
 worker reads the run's random submit token from its claim, asks
 `ATLAS_COORDINATOR_URL` (for example
 `http://atlas-reviewer-service.internal:8081`) once, and runs the child
-on the answer. A worker without `ATLAS_COORDINATOR_URL` does not start,
+on the answer. The listener answers a token only while its run is
+claimed under a live lease and not cancelled, and mints the read token
+again at that moment, so its hour starts with the child. The submit
+token sits in the run's row, so read access to `atlas_runs` is part of
+the credential boundary. A worker without `ATLAS_COORDINATOR_URL` does not start,
 and a run whose inputs cannot be had is a failed review. Any other value
 of `ATLAS_REVIEW_DISPATCH`, or `postgres` without `DATABASE_URL`, stops
 the boot.

@@ -85,6 +85,7 @@ from atlas_reviewer.service_pg import (
     migrate,
 )
 from atlas_reviewer.service_run import (
+    MODEL_KEY_ENV,
     ReviewReport,
     ReviewRun,
     RunConfig,
@@ -350,6 +351,18 @@ class PgDispatch:
                 " WHERE token = %s",
                 (QUEUED, ABANDONED, token),
             )
+
+    def held(self, token: str) -> bool:
+        """Whether the run with this submit token is claimed now, under a
+        live lease, and not cancelled: the only time its worker may read
+        the run's inputs (D1232)."""
+        with self._session("check a review run's lease") as cur:
+            cur.execute(
+                "SELECT 1 FROM atlas_runs WHERE token = %s AND state = %s"
+                " AND NOT cancel AND lease_until >= now()",
+                (token, CLAIMED),
+            )
+            return cur.fetchone() is not None
 
     def abandon(self, run_id: int) -> bool:
         """Give up a run that is still queued or whose lease lapsed. False
@@ -628,6 +641,7 @@ class RemoteRunner:
         log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
         resolver: Resolver | None = None,
         registry: JobRegistry | None = None,
+        token_source: Callable[[PrEvent], str] | None = None,
     ) -> None:
         if (resolver is None) != (registry is None):
             raise ValueError("a resolver and a registry go together")
@@ -635,6 +649,8 @@ class RemoteRunner:
         self._state_root = state_root
         self._resolver = resolver
         self._registry = registry
+        self._token_source = token_source
+        self._listener: Any = None
         self._log = log
         self._wait_s = deadline_s + claim_wait_s
         self._claim_wait_s = claim_wait_s
@@ -643,6 +659,18 @@ class RemoteRunner:
         self._sleep = sleeper
         self._recovered = False
         self._recover_lock = threading.Lock()
+
+    def attach_listener(self, listener: Any) -> None:
+        """The inputs listener serving this runner's registry, closed by
+        `close`."""
+        self._listener = listener
+
+    def close(self) -> None:
+        """Stop the inputs listener, when one is attached."""
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            listener.shutdown()
+            listener.server_close()
 
     def recover(self) -> int:
         """Abandon what an earlier coordinator left open (`abandon_open`).
@@ -678,7 +706,9 @@ class RemoteRunner:
             inputs = self._resolver(event, active_choice.get())
             if isinstance(inputs, str):
                 return ReviewRun(False, error=inputs)
-            self._registry.put(token, inputs)
+            source = self._token_source
+            refresh = None if source is None else partial(source, event)
+            self._registry.put(token, inputs, refresh)
         try:
             return self._dispatch(event, cancel, mirror, round_log, token)
         finally:
@@ -1032,7 +1062,7 @@ def worker_runner(
     deadline_s: float,
     fetch: Callable[[str, str], JobInputs] = fetch_inputs,
     attempts: int = 3,
-    sleeper: Callable[[float], None] = time.sleep,
+    sleeper: Callable[[float], Any] | None = None,
     **runner_kwargs: Any,
 ) -> Runner:
     """The worker's runner: the ordinary child, with the run's token,
@@ -1045,20 +1075,32 @@ def worker_runner(
         token = current_token.get()
         inputs: JobInputs | None = None
         error = "the run has no token"
+        # A cancel (the coordinator gave the run up, or the lease is
+        # lost) ends the asking: no new attempt, no child started.
+        wait = sleeper if sleeper is not None else cancel.wait
         for attempt in range(attempts if token else 0):
+            if cancel.is_set():
+                break
             try:
                 inputs = fetch(coordinator, token)
                 break
             except JobInputsError as exc:
                 error = str(exc)
                 if attempt < attempts - 1:
-                    sleeper(2.0 * (attempt + 1))
+                    wait(2.0 * (attempt + 1))
+        if cancel.is_set():
+            return ReviewRun(False, error="cancelled before the review started")
         if inputs is None:
             return ReviewRun(False, error=f"the worker has no run inputs: {error}")
         got = inputs
+        run_env = env
+        if got.operator_key:
+            # The coordinator's own key for an operator run with no named
+            # source, as a local child would inherit it.
+            run_env = {**env, MODEL_KEY_ENV: got.operator_key}
         child = make_runner(
             config,
-            env,
+            run_env,
             deadline_s=deadline_s,
             read_token=lambda _env, _event: (got.token, ""),
             tenant_source=lambda: got.tenant,

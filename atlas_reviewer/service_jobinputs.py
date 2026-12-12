@@ -13,7 +13,17 @@ run at once still finds them), and serves them on a listener that is not the pub
 the organisation's private network, never through the proxy). The
 worker reads the run's token from its claim, asks once, and hands the
 answer to the ordinary runner. Neither the Machine's config nor the
-database row ever holds a credential.
+database row holds the installation token or a model key. The row does
+hold the submit token, and that token is what unlocks them here, so
+read access to `atlas_runs` is part of the credential boundary: the
+listener answers a token only while its run is claimed under a live
+lease and not cancelled (`JobRegistry`'s ``held`` check), so a token
+read from a finished, cancelled or lapsed row unlocks nothing.
+
+The installation token is minted again when the worker asks
+(``refresh``), so its hour starts at the child's start, not at submit:
+a run that waited for a worker does not lose that wait off the token's
+life. A refresh that fails keeps the token minted at submit.
 
 The answer carries secrets. Nothing here logs it, and `JobInputs` does
 not repr its keys.
@@ -21,7 +31,9 @@ not repr its keys.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -31,7 +43,12 @@ from typing import Any
 
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.funding import FundingChoice
-from atlas_reviewer.http import BoundaryError, Transport, UrllibTransport
+from atlas_reviewer.http import (
+    BoundaryError,
+    StreamingTransport,
+    StreamWindow,
+    UrllibStreamingTransport,
+)
 from atlas_reviewer.installation_store import InstallationStoreError, TenantCredentials
 from atlas_reviewer.review_wide import InstallationLimits
 
@@ -55,6 +72,11 @@ class JobInputs:
     tenant: TenantCredentials | None = None
     funding: FundingChoice | None = None
     installation: InstallationLimits = field(default_factory=InstallationLimits)
+    # The coordinator's own model key, for an operator run with no named
+    # funding source: the local child inherits it from the parent's
+    # environment, and a worker holds no model key of its own. Empty on
+    # a tenant run and on a funded run (the choice carries its key).
+    operator_key: str = field(default="", repr=False)
 
 
 def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
@@ -81,6 +103,7 @@ def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
             "wall_s": limits.wall_s,
             "tier_floor": limits.tier_floor,
         },
+        "operator_key": inputs.operator_key,
     }
 
 
@@ -93,6 +116,9 @@ def inputs_from_json(raw: object) -> JobInputs:
         token = raw.get("token", "")
         if not isinstance(token, str):
             raise TypeError("token")
+        operator_key = raw.get("operator_key", "")
+        if not isinstance(operator_key, str):
+            raise TypeError("operator_key")
         tenant = _tenant(raw.get("tenant"))
         funding = _funding(raw.get("funding"))
         installation = _limits(raw.get("installation"))
@@ -105,7 +131,7 @@ def inputs_from_json(raw: object) -> JobInputs:
         raise JobInputsError(
             "the coordinator sent malformed run inputs (a number)"
         ) from None
-    return JobInputs(token, tenant, funding, installation)
+    return JobInputs(token, tenant, funding, installation, operator_key)
 
 
 def _text(raw: dict[str, Any], name: str) -> str:
@@ -164,10 +190,16 @@ def _limits(raw: object) -> InstallationLimits:
         raise TypeError("wall_s")
     if floor is not None and not isinstance(floor, str):
         raise TypeError("tier_floor")
+    wall_s: float | None = None
+    if wall is not None:
+        try:
+            wall_s = float(wall)
+        except OverflowError:
+            raise TypeError("wall_s") from None
+        if not math.isfinite(wall_s) or wall_s < 0:
+            raise TypeError("wall_s")
     return InstallationLimits(
-        None if ceiling is None else Decimal(ceiling),
-        None if wall is None else float(wall),
-        floor,
+        None if ceiling is None else Decimal(ceiling), wall_s, floor
     )
 
 
@@ -181,11 +213,16 @@ def make_resolver(
     tenant_source: Callable[[], TenantCredentials | None] | None = None,
     limits_source: Callable[[], InstallationLimits] | None = None,
     register_secret: Callable[[str], None] | None = None,
+    operator_key_env: str = "ATLAS_OPENROUTER_API_KEY",
 ) -> Resolver:
     """Resolve a run's inputs the way `make_runner` does at run start:
     a store that cannot be read, or a token that cannot be minted, is
     the review's failure, named, and never a fallback to the operator
-    key. Returns the inputs or the error string."""
+    key. Returns the inputs or the error string.
+
+    An operator run with no funding choice carries the coordinator's
+    own model key (``operator_key_env``), which a local child inherits;
+    a tenant run and a funded run never do."""
 
     def resolve(event: PrEvent, funding: FundingChoice | None) -> JobInputs | str:
         tenant: TenantCredentials | None = None
@@ -208,25 +245,49 @@ def make_resolver(
         token, error = read_token(env, event)
         if error:
             return error
-        return JobInputs(token, tenant, None if tenant is not None else funding, limits)
+        if tenant is not None:
+            return JobInputs(token, tenant, None, limits)
+        operator_key = "" if funding is not None else env.get(operator_key_env, "")
+        return JobInputs(token, None, funding, limits, operator_key)
 
     return resolve
+
+
+@dataclass(frozen=True)
+class _Entry:
+    inputs: JobInputs
+    refresh: Callable[[], str] | None
 
 
 class JobRegistry:
     """The inputs of the runs this coordinator is waiting on, keyed by
     each run's random submit token: only a holder of the token (a worker
-    that claimed the row) can read them."""
+    that claimed the row) can read them.
 
-    def __init__(self) -> None:
+    ``held(token)`` says whether the token's run is claimed now, under a
+    live lease, and not cancelled; the registry answers only then, so
+    the token stops working at the lease's end, at the cancel, or at the
+    result, even before the coordinator's waiting thread drops it. A
+    check that fails (the database is down) is a refusal: the worker
+    asks again. Without ``held`` (tests), the registry alone decides."""
+
+    def __init__(self, held: Callable[[str], bool] | None = None) -> None:
         self._lock = threading.Lock()
-        self._runs: dict[str, JobInputs] = {}
+        self._runs: dict[str, _Entry] = {}
+        self._held = held
 
-    def put(self, token: str, inputs: JobInputs) -> None:
+    def put(
+        self,
+        token: str,
+        inputs: JobInputs,
+        refresh: Callable[[], str] | None = None,
+    ) -> None:
+        """``refresh`` mints the run's installation token again at the
+        worker's ask; empty or raising keeps the one in ``inputs``."""
         if len(token) < 32:
             raise ValueError("a run token must be at least 32 characters")
         with self._lock:
-            self._runs[token] = inputs
+            self._runs[token] = _Entry(inputs, refresh)
 
     def drop(self, token: str) -> None:
         with self._lock:
@@ -236,14 +297,32 @@ class JobRegistry:
         if len(token) < 32:
             return None
         with self._lock:
-            return self._runs.get(token)
+            entry = self._runs.get(token)
+        if entry is None:
+            return None
+        if self._held is not None:
+            try:
+                if not self._held(token):
+                    return None
+            except Exception:  # noqa: BLE001 - an unanswerable check refuses
+                return None
+        inputs = entry.inputs
+        if entry.refresh is not None and inputs.token:
+            try:
+                fresh = entry.refresh()
+            except Exception:  # noqa: BLE001 - the submit-time token stands
+                fresh = ""
+            if fresh:
+                inputs = dataclasses.replace(inputs, token=fresh)
+        return inputs
 
 
 def handle_inputs(
     registry: JobRegistry, method: str, path: str, authorization: str
 ) -> tuple[int, bytes]:
-    """One request to the inputs listener. Every refusal is the same 404,
-    so the listener does not say which runs it holds."""
+    """One request to the inputs listener. Every refusal of a GET or a
+    POST is the same 404, so the listener does not say which runs it
+    holds."""
     if method != "POST" or path != INPUTS_PATH:
         return 404, b"not found\n"
     scheme, _, token = authorization.partition(" ")
@@ -260,10 +339,10 @@ class _InputsHandler(BaseHTTPRequestHandler):
     # A peer that connects and sends nothing must not hold a thread.
     timeout = FETCH_TIMEOUT_S
 
-    def do_POST(self) -> None:
+    def _answer(self, method: str) -> None:
         status, body = handle_inputs(
             self.server.registry,
-            "POST",
+            method,
             self.path,
             self.headers.get("Authorization", ""),
         )
@@ -276,10 +355,11 @@ class _InputsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self) -> None:
+        self._answer("POST")
+
     def do_GET(self) -> None:
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self._answer("GET")
 
     def log_message(self, format: str, *args: Any) -> None:
         # The default writes every request line to stderr; the path holds
@@ -313,32 +393,37 @@ def inputs_port(env: Mapping[str, str]) -> int:
     raw = env.get(JOB_INPUTS_PORT_ENV, "").strip()
     if not raw:
         return DEFAULT_JOB_INPUTS_PORT
-    if not raw.isdigit() or not 1 <= int(raw) <= 65535 or int(raw) == 8080:
+    # ASCII digits only: str.isdigit() also passes "²", which int() refuses.
+    port = int(raw) if raw.isascii() and raw.isdigit() else 0
+    if not 1 <= port <= 65535 or port == 8080:
         raise ValueError(
             f"{JOB_INPUTS_PORT_ENV} must be a port other than 8080, the public one"
         )
-    return int(raw)
+    return port
 
 
 def fetch_inputs(
     base_url: str,
     token: str,
     *,
-    transport: Transport | None = None,
+    transport: StreamingTransport | None = None,
     timeout_s: float = FETCH_TIMEOUT_S,
 ) -> JobInputs:
-    """Ask the coordinator for a run's inputs. Raises `JobInputsError`."""
-    http = transport or UrllibTransport(
+    """Ask the coordinator for a run's inputs. Raises `JobInputsError`.
+
+    ``timeout_s`` bounds the whole exchange, not each read: a peer that
+    trickles bytes cannot hold the worker past it."""
+    http = transport or UrllibStreamingTransport(
         max_bytes=FETCH_MAX_BYTES, allowed_schemes=frozenset({"http", "https"})
     )
     url = f"{base_url.rstrip('/')}{INPUTS_PATH}"
     try:
-        resp = http.request(
+        resp = http.stream(
             "POST",
             url,
             {"Authorization": f"Bearer {token}", "Content-Length": "0"},
             b"",
-            timeout_s,
+            StreamWindow(total_s=timeout_s),
         )
     except BoundaryError as exc:
         raise JobInputsError(f"could not reach the coordinator: {exc}") from None

@@ -3513,7 +3513,8 @@ def _remote_runner(
         port = inputs_port(env)
     except ValueError as exc:
         raise ServiceError(str(exc)) from None
-    registry = JobRegistry()
+    dispatch = PgDispatch(env.get(DATABASE_URL_ENV, "").strip())
+    registry = JobRegistry(held=dispatch.held)
     resolver = make_resolver(
         env,
         read_token=_read_token,
@@ -3522,15 +3523,18 @@ def _remote_runner(
         register_secret=run_secrets.register,
     )
     runner = RemoteRunner(
-        PgDispatch(env.get(DATABASE_URL_ENV, "").strip()),
+        dispatch,
         config.state_dir,
         deadline_s=deadline_s,
         log=log,
         resolver=resolver,
         registry=registry,
+        # The installation token is minted again when the worker asks,
+        # so its hour starts with the child, not at submit.
+        token_source=lambda event: _read_token(env, event)[0],
     )
     try:
-        start_inputs_server(registry, port)
+        runner.attach_listener(start_inputs_server(registry, port))
     except OSError as exc:
         raise ServiceError(
             f"could not open the run-inputs listener on port {port}: {exc}"
@@ -3898,6 +3902,7 @@ def serve(
         known_secrets=_service_secrets(config, env),
         sources=(*secret_sources, run_secrets),
     )
+    built: Runner | None = None
     sink = JsonlSink(config.state_dir / "service.jsonl", max_bytes=_SERVICE_LOG_BYTES)
     sink.__enter__()
     try:
@@ -3907,7 +3912,7 @@ def serve(
             sink=_LoggingSink(sink, log),
         )
         if runner is None:
-            runner = _default_runner(
+            runner = built = _default_runner(
                 config, env, store, tenant_source, run_secrets, log
             )
         posting_publisher = _post_config_publisher(
@@ -4050,8 +4055,16 @@ def serve(
             _stop_intake(intake)
             self_test.stop()
     finally:
+        _close_runner(built)
         sink.__exit__(None, None, None)
     return 0
+
+
+def _close_runner(runner: Runner | None) -> None:
+    """The run-inputs listener a postgres-dispatched runner opened
+    (D1232) closes with the service, on every exit after it opened."""
+    if isinstance(runner, RemoteRunner):
+        runner.close()
 
 
 def _intake(

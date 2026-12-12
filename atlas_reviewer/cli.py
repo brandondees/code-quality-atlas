@@ -821,9 +821,11 @@ def _attestation_ledger_path(
 class _FixedToken:
     """A token the parent already minted. It cannot mint another.
 
-    GitHub installation tokens last one hour. The service stops the child
-    at 1,200 seconds, which is inside that hour, so this token is not
-    refreshed."""
+    GitHub installation tokens last one hour. The parent mints this one
+    as the child starts (a postgres-dispatched run's coordinator mints it
+    again when the worker asks for the run's inputs, D1232), so a child
+    whose wall stays inside that hour never needs another; one whose
+    wall runs past it is not refreshed, and its late reads are refused."""
 
     def __init__(self, token: str) -> None:
         self._token = token

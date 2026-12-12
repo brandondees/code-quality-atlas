@@ -1033,6 +1033,8 @@ def test_remote_runner_serves_run_inputs_on_its_own_port(tmp_path, monkeypatch):
     assert isinstance(runner, sd.RemoteRunner)
     assert started and started[0][1] == 8081
     assert runner._registry is started[0][0]
+    # The listener answers only while the run's lease is live (D1232).
+    assert runner._registry._held == runner._store.held
     assert "run inputs served on port 8081" in lines[0]
     with pytest.raises(service.ServiceError, match="8080"):
         _remote(service, tmp_path, {**env, "ATLAS_JOB_INPUTS_PORT": "8080"})
@@ -1742,6 +1744,7 @@ def test_a_claimed_run_can_read_its_inputs_until_the_wait_ends(tmp_path):
         sleeper=sleeper,
         resolver=resolver,
         registry=registry,
+        token_source=lambda event: f"ghs_fresh_{event.pr_number}",
     )
     runner.recover()
     pinned = active_choice.set("the claim-time choice")  # type: ignore[arg-type]
@@ -1749,7 +1752,11 @@ def test_a_claimed_run_can_read_its_inputs_until_the_wait_ends(tmp_path):
         assert runner(EVENT, threading.Event()).error == "x"
     finally:
         active_choice.reset(pinned)
-    assert seen == {"funding": "the claim-time choice", "answer": JobInputs("ghs_tok")}
+    # The read token is minted again at the worker's ask, for this event.
+    assert seen == {
+        "funding": "the claim-time choice",
+        "answer": JobInputs(f"ghs_fresh_{EVENT.pr_number}"),
+    }
     assert registry._runs == {}
 
 
@@ -1815,6 +1822,112 @@ def test_a_worker_without_its_run_inputs_fails_the_review(monkeypatch):
     )
 
 
+def test_a_cancelled_run_stops_asking_and_never_starts_the_child(monkeypatch):
+    from atlas_reviewer.service_jobinputs import JobInputs, JobInputsError
+
+    started = []
+    monkeypatch.setattr(
+        sd, "make_runner", lambda config, env, **kw: started.append(1) or None
+    )
+    cancel = threading.Event()
+    asked = []
+
+    def fetch(url, token):
+        asked.append(token)
+        cancel.set()  # the lease is lost while the first ask is out
+        raise JobInputsError("could not reach the coordinator: down")
+
+    # No sleeper: the wait between attempts is the cancel event's own.
+    runner = sd.worker_runner(None, {}, "http://c", deadline_s=60, fetch=fetch)
+    sd.current_token.set("t" * 32)
+    assert runner(EVENT, cancel).error == "cancelled before the review started"
+    assert asked == ["t" * 32] and not started
+
+    def fetched(url, token):
+        asked.append(token)
+        cancel.set()
+        return JobInputs("ghs_tok")
+
+    asked.clear()
+    cancel.clear()
+    runner = sd.worker_runner(None, {}, "http://c", deadline_s=60, fetch=fetched)
+    assert runner(EVENT, cancel).error == "cancelled before the review started"
+    assert len(asked) == 1 and not started
+    # Already cancelled: no ask at all.
+    asked.clear()
+    assert runner(EVENT, cancel).error == "cancelled before the review started"
+    assert asked == []
+
+
+def test_an_operator_run_carries_the_coordinators_default_key(monkeypatch):
+    from atlas_reviewer.service_jobinputs import JobInputs
+
+    envs = []
+
+    def make_runner(config, env, **kwargs):
+        envs.append(dict(env))
+        return lambda event, cancel: ReviewRun(False, error="x")
+
+    monkeypatch.setattr(sd, "make_runner", make_runner)
+    sd.current_token.set("t" * 32)
+    worker_env = {"ATLAS_SPRITES2_TOKEN": "s2"}
+    for sent, key in (
+        (JobInputs("ghs", operator_key="op-key"), "op-key"),
+        (JobInputs("ghs"), None),
+    ):
+        runner = sd.worker_runner(
+            None,
+            worker_env,
+            "http://c",
+            deadline_s=60,
+            fetch=lambda u, t, sent=sent: sent,
+        )
+        runner(EVENT, threading.Event())
+        assert envs[-1].get("ATLAS_OPENROUTER_API_KEY") == key
+        assert envs[-1]["ATLAS_SPRITES2_TOKEN"] == "s2"
+    assert "ATLAS_OPENROUTER_API_KEY" not in worker_env
+
+
+def test_the_runner_closes_its_inputs_listener():
+    closed = []
+
+    class Listener:
+        def shutdown(self):
+            closed.append("shutdown")
+
+        def server_close(self):
+            closed.append("close")
+
+    runner = sd.RemoteRunner(FakeDispatch(), Path("."), deadline_s=60)
+    runner.close()  # nothing attached
+    runner.attach_listener(Listener())
+    runner.close()
+    runner.close()  # once only
+    assert closed == ["shutdown", "close"]
+
+
+def test_serve_closes_the_inputs_listener_on_exit(tmp_path, monkeypatch):
+    from atlas_reviewer import service
+    from atlas_reviewer.service import ServiceConfig, serve
+
+    closed = []
+    built = sd.RemoteRunner(FakeDispatch(), tmp_path, deadline_s=60)
+    monkeypatch.setattr(built, "close", lambda: closed.append(1))
+    monkeypatch.setattr(service, "_default_runner", lambda *a, **k: built)
+    monkeypatch.setattr(
+        service.ReviewServer, "serve_forever", lambda self, poll_interval=0.5: None
+    )
+    config = ServiceConfig(
+        secret="s" * 16,
+        allowlist=frozenset({"o/r"}),
+        state_dir=tmp_path,
+        host="127.0.0.1",
+        port=0,
+    )
+    assert serve(config, {}, log=lambda line: None) == 0
+    assert closed == [1]
+
+
 def test_the_claimed_runs_token_reaches_the_runner(tmp_path):
     store = FakeDispatch()
     sd_state["worker"] = tmp_path
@@ -1838,5 +1951,36 @@ def test_a_claim_carries_the_runs_submit_token():
         store.submit(EVENT, b"", token)
         claim = store.claim("w1")
         assert claim is not None and claim.token == token
+    finally:
+        store.close()
+
+
+@needs_db
+def test_a_token_is_held_only_while_its_lease_is_live():
+    # Three heads, so no run waits behind another's live lease.
+    EVENT2 = PrEvent("octo/repo", 7, "c" * 40)
+    EVENT3 = PrEvent("octo/repo", 7, "d" * 40)
+    store = PgTestDispatch()
+    try:
+        token = _token()
+        run_id = store.submit(EVENT, b"", token)
+        assert not store.held(token)  # queued, not claimed
+        claim = store.claim("w1")
+        assert claim is not None and store.held(token)
+        assert not store.held(_token())
+        store.cancel(run_id)
+        assert not store.held(token)
+        token2 = _token()
+        store.submit(EVENT2, b"", token2)
+        claim2 = store.claim("w1", lease_s=0.01)
+        assert claim2 is not None
+        time.sleep(0.05)
+        assert not store.held(token2)  # lapsed
+        token3 = _token()
+        store.submit(EVENT3, b"", token3)
+        claim3 = store.claim("w1")
+        assert claim3 is not None
+        store.finish(claim3, sd.run_to_json(ReviewRun(True)), [])
+        assert not store.held(token3)  # done
     finally:
         store.close()

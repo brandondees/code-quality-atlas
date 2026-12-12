@@ -26,11 +26,13 @@ def test_inputs_round_trip_through_json():
     for inputs in (
         ji.JobInputs("ghs_x", TENANT, None, LIMITS),
         ji.JobInputs("", None, FUNDING, InstallationLimits()),
+        ji.JobInputs("", None, None, LIMITS, "operator-env-key"),
     ):
         assert ji.inputs_from_json(ji.inputs_to_json(inputs)) == inputs
     assert ji.inputs_from_json({}) == ji.JobInputs()
     assert "ghs_x" not in repr(ji.JobInputs("ghs_x"))
     assert "tenant-secret-key" not in repr(ji.JobInputs("", TENANT))
+    assert "op-key" not in repr(ji.JobInputs(operator_key="op-key"))
 
 
 @pytest.mark.parametrize(
@@ -49,6 +51,11 @@ def test_inputs_round_trip_through_json():
         ({"installation": "x"}, "installation"),
         ({"installation": {"ceiling": 1}}, "ceiling"),
         ({"installation": {"wall_s": True}}, "wall_s"),
+        # Past float's range: float() raises OverflowError, not a value.
+        ({"installation": {"wall_s": 10**309}}, "wall_s"),
+        ({"installation": {"wall_s": float("inf")}}, "wall_s"),
+        ({"installation": {"wall_s": -1}}, "wall_s"),
+        ({"operator_key": 3}, "operator_key"),
         ({"installation": {"tier_floor": 2}}, "tier_floor"),
     ],
 )
@@ -95,8 +102,19 @@ def test_the_resolver_keeps_the_tenant_and_operator_paths_apart():
     # A tenant run never carries the operator's funding choice.
     assert resolve(EVENT, FUNDING) == ji.JobInputs("ghs_tok", TENANT, None, LIMITS)
     assert registered == ["tenant-secret-key"]
-    operator = ji.make_resolver({}, read_token=lambda env, event: ("", ""))
+    env = {"ATLAS_OPENROUTER_API_KEY": "operator-env-key"}
+    operator = ji.make_resolver(env, read_token=lambda env, event: ("", ""))
+    # A funded run carries the choice's key and never the default one.
     assert operator(EVENT, FUNDING) == ji.JobInputs("", None, FUNDING)
+    # With no named source the default key travels, as a local child
+    # inherits it from the parent.
+    assert operator(EVENT, None) == ji.JobInputs(
+        "", None, None, InstallationLimits(), "operator-env-key"
+    )
+    tenant = ji.make_resolver(
+        env, read_token=lambda env, event: ("", ""), tenant_source=lambda: TENANT
+    )
+    assert tenant(EVENT, None).operator_key == ""
 
 
 def test_the_registry_answers_only_the_runs_token():
@@ -109,6 +127,31 @@ def test_the_registry_answers_only_the_runs_token():
     assert registry.answer("") is None
     registry.drop(TOKEN)
     assert registry.answer(TOKEN) is None
+
+
+def test_the_registry_answers_only_while_the_run_is_held():
+    held = {TOKEN: True}
+    registry = ji.JobRegistry(held=lambda token: held[token])
+    registry.put(TOKEN, ji.JobInputs("ghs_tok"))
+    assert registry.answer(TOKEN) == ji.JobInputs("ghs_tok")
+    held[TOKEN] = False  # finished, cancelled, or lapsed
+    assert registry.answer(TOKEN) is None
+    down = ji.JobRegistry(held=_raise(RuntimeError("db down")))
+    down.put(TOKEN, ji.JobInputs("ghs_tok"))
+    assert down.answer(TOKEN) is None
+
+
+def test_the_registry_mints_the_read_token_again_at_the_ask():
+    registry = ji.JobRegistry()
+    registry.put(TOKEN, ji.JobInputs("ghs_submit", None, FUNDING), lambda: "ghs_fresh")
+    assert registry.answer(TOKEN) == ji.JobInputs("ghs_fresh", None, FUNDING)
+    # A refresh that fails or mints nothing keeps the submit-time token.
+    for refresh in (lambda: "", _raise(RuntimeError("no mint"))):
+        registry.put(TOKEN, ji.JobInputs("ghs_submit"), refresh)
+        assert registry.answer(TOKEN) == ji.JobInputs("ghs_submit")
+    # A run that never had a token does not get one at the ask.
+    registry.put(TOKEN, ji.JobInputs(""), lambda: "ghs_fresh")
+    assert registry.answer(TOKEN) == ji.JobInputs("")
 
 
 @pytest.mark.parametrize(
@@ -142,6 +185,7 @@ def test_the_listener_serves_a_worker_end_to_end():
         with pytest.raises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(f"{url}/inputs", timeout=5)  # a GET
         assert caught.value.code == 404
+        assert caught.value.read() == b"not found\n"
     finally:
         server.shutdown()
         server.server_close()
@@ -153,8 +197,8 @@ class _Transport:
         self.error = error
         self.calls = []
 
-    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
-        self.calls.append((method, url, dict(headers)))
+    def stream(self, method, url, headers, body, window, max_bytes=None):
+        self.calls.append((method, url, dict(headers), window))
         if self.error is not None:
             raise self.error
         return self.response
@@ -166,6 +210,8 @@ def test_fetch_failures_are_job_input_errors():
         ji.fetch_inputs("http://c:8081/", TOKEN, transport=down)
     assert down.calls[0][1] == "http://c:8081/inputs"
     assert down.calls[0][2]["Authorization"] == f"Bearer {TOKEN}"
+    # One deadline for the whole exchange, not one per read.
+    assert down.calls[0][3] == ji.StreamWindow(total_s=ji.FETCH_TIMEOUT_S)
     garbled = _Transport(HttpResponse(200, {}, b"not json"))
     with pytest.raises(ji.JobInputsError, match="not JSON"):
         ji.fetch_inputs("http://c:8081", TOKEN, transport=garbled)
@@ -174,6 +220,6 @@ def test_fetch_failures_are_job_input_errors():
 def test_the_inputs_port_is_never_the_public_one():
     assert ji.inputs_port({}) == 8081
     assert ji.inputs_port({ji.JOB_INPUTS_PORT_ENV: " 9000 "}) == 9000
-    for bad in ("8080", "0", "70000", "x"):
+    for bad in ("8080", "0", "70000", "x", "\u00b2", "\u0663"):
         with pytest.raises(ValueError, match="other than 8080"):
             ji.inputs_port({ji.JOB_INPUTS_PORT_ENV: bad})
