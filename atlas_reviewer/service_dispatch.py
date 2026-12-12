@@ -172,8 +172,8 @@ class Claim:
     event: PrEvent
     round_log: bytes
     # The run's submit token: what the worker shows the coordinator to
-    # get the run's inputs (D1232).
-    token: str = ""
+    # get the run's inputs (D1232). A bearer credential: never repr'd.
+    token: str = dataclasses.field(default="", repr=False)
 
 
 @dataclass(frozen=True)

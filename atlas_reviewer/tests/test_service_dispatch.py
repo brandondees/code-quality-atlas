@@ -1827,6 +1827,7 @@ def test_the_claimed_runs_token_reaches_the_runner(tmp_path):
 
     sd.run_claimed(store, runner, tmp_path, claim, stop=threading.Event())
     assert seen == [claim.token] and claim.token
+    assert claim.token not in repr(claim)
 
 
 @needs_db

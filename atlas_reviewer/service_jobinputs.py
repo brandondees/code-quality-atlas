@@ -257,6 +257,8 @@ def handle_inputs(
 
 class _InputsHandler(BaseHTTPRequestHandler):
     server: InputsServer
+    # A peer that connects and sends nothing must not hold a thread.
+    timeout = FETCH_TIMEOUT_S
 
     def do_POST(self) -> None:
         status, body = handle_inputs(
