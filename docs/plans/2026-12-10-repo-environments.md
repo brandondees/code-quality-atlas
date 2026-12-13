@@ -6,7 +6,8 @@ the service, CI first, and the non-fatal failure policy (§5) lands first,
 as D1203. Q2 answered the same day: explicit commands plus verify
 first (D1208, which adds `review_verify_commands:` and the owner-side
 validator). Q4 answered 2026-12-13: generalize the archive now, for
-any language (D1265; §9 has the design). Q5 stays open. Of the rest, §5's
+any language (D1265; §9 has the design). Q5 answered the same day:
+service dependencies are in scope (§9.4). Of the rest, §5's
 first slice and the CI half of validation (§4) are built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive
 diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
@@ -305,6 +306,44 @@ setup phase is what production runs today.
    verify gate decides whether an archive is used. The storage choice
    and the deploy both need Brandon's OK.
 
-Q5 decides only what verify commands and the evidence set may assume
-after setup (offline or with services). The slices above don't depend
-on it.
+### 9.4 Q5 answered: service dependencies are in
+
+Brandon chose "include service dependencies" on 2026-12-13, over
+offline-after-setup only and over package installs only. A repo's
+integration tests that need a database or a cache count as dev
+tooling in the first version.
+
+1. **Declared services.** A `review_services:` key lists commands that
+   start long-running processes (`postgres -D ...`, `redis-server
+   --port 6379`), in the setup command grammar. Their binaries come
+   from the setup or the archive like any other tool. The services
+   join the spec identity.
+2. **Started after the flip, inside the runner.** Services start once
+   per runner, after the deny-all flip and the egress proof, and
+   before the first lens tool runs. They bind loopback only. Deny-all
+   and the in-guest lockdown both leave loopback working, so a test
+   reaches `localhost:5432` and nothing else changes. A service runs
+   as the same unprivileged user the lens tools do, so it gets no
+   more reach than they already have: the policy is set through the
+   Sprites API, and the lockdown's sudo grant only deletes routes
+   (D1217).
+3. **Ready means a verify command passed.** Each service declares no
+   health protocol of its own. Readiness is the spec's verify
+   commands, run after the services start (`pg_isready`, a test that
+   connects). §4's validation and the D1208 validator run the same
+   order: setup, start the services, then verify.
+4. **Bounded, and stopped with the runner.** Services count against
+   the runner's memory limit (`runner.MEMORY_LIMIT_MB`, 1024 today).
+   A spec whose services push the lenses' tools over it shows up as
+   a failing verify, not a killed review. Any raise of the limit is
+   its own decision. The runner is destroyed after the review, which
+   stops every service. No state outlives a runner.
+5. **Data seeding is the repo's own business.** A migration or seed
+   step is a setup or verify command like any other. The service
+   provides no fixture mechanism.
+
+This adds a fourth slice after §9.3's three: services on the setup
+phase path (`review_services:`, start after the flip, verify after
+start, the validator's order). It depends on slice 1's checkout-path
+setup, because a service's data directory usually lives under a
+declared output.
