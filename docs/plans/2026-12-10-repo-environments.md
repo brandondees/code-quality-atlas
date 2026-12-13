@@ -5,8 +5,9 @@
 the service, CI first, and the non-fatal failure policy (§5) lands first,
 as D1203. Q2 answered the same day: explicit commands plus verify
 first (D1208, which adds `review_verify_commands:` and the owner-side
-validator). Q4 and Q5 stay open. Of the rest, §5's first slice and the
-CI half of validation (§4) are built.**
+validator). Q4 answered 2026-12-13: generalize the archive now, for
+any language (§9 has the design). Q5 stays open. Of the rest, §5's
+first slice and the CI half of validation (§4) are built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive
 diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
 `REVIEW.md` setup line failed inside the review sandbox. The open
@@ -216,7 +217,93 @@ review is an anomaly, not an owner error, and stays a loud failure.
 3. The CI template for owner-side validation, and the default-branch
    check.
 4. CI-derived sources, with the unsupported-step policy decided first.
-5. Generalize the archive carrier beyond a venv.
+5. Generalize the archive carrier beyond a venv (Q4 answered; §9 has
+   the design and its slices).
 
 Each is its own PR. None of it is queued until the questions above are
 answered.
+
+## 9. Q4 answered: a carrier for any language
+
+Brandon chose "generalize the archive now" on 2026-12-13, over keeping
+it Python-only until a real non-Python repo asks.
+
+### 9.1 What the code does today
+
+- **The archive is venv-shaped end to end.** `bake_toolchain`
+  scaffolds a venv named `atlas-toolchain` and binds `{python}` to its
+  interpreter. The manifest's only payload fields are
+  `base_interpreter` and `venv_path`. The runner extracts the payload to
+  `/opt/atlas-toolchain` and checks the guest's `readlink -f` of its
+  `bin/python3` against the recorded base (`runner._toolchain_phase`).
+- **Only the CLI path reads an archive.** `cli._toolchain_wiring`
+  reads one file named by `ATLAS_TOOLCHAIN_ARCHIVE` per process. The
+  webhook service never configures one, so every service review takes
+  the setup phase, once per lens.
+- **Neither path carries a working-directory output into the
+  checkout.** The setup phase runs from a neutral directory holding
+  only the declared files, before any checkout exists. A `pip install`
+  lands in the interpreter's own prefix, so Python works. An `npm ci`
+  leaves `node_modules` in that neutral directory, where the
+  checkout's tools never look, and the same goes for `bundle install
+  --path vendor/bundle` or a `cargo build` `target/`.
+
+So "generalize the carrier" is two problems: say which outputs a
+setup produces, and place them where the checkout's tools find them.
+The second applies to the setup phase as much as the archive, and the
+setup phase is what production runs today.
+
+### 9.2 The design
+
+1. **Declared outputs.** A new `review_setup_outputs:` key lists the
+   paths a setup leaves that the tools need. Each path is either
+   relative to the checkout (`node_modules`, `vendor/bundle`) or to
+   the runner's home (`~/.cargo`, `~/.m2`). Paths follow the
+   `review_setup_files:` grammar (no absolute paths, no `..`), with
+   `~/` as the only extra spelling. The outputs join the spec
+   identity. With no such line, today's behavior holds exactly: a
+   Python setup's installs land in the interpreter's prefix.
+2. **Setup runs where the review will look.** The setup working
+   directory becomes the checkout's own path, holding only the
+   declared files, with `HOME` set to the runner's home. The source
+   unpack then merges the PR's files into that directory instead of
+   creating it fresh, so the outputs stay where they were made. A
+   path a tool embeds at install time is the path the review sees,
+   and nothing is relocated.
+3. **Format 2 manifest.** The manifest lists its payload roots, each
+   a kind (`toolchain`, `checkout` or `home`) and a relative path.
+   A `python` block (`base_interpreter`, `venv_path`) appears only
+   when a venv root does, and the interpreter check runs only then.
+   Format 1 archives still parse, read as one `toolchain` root with a
+   `python` block. The parse holds every root to the same
+   no-traversal, single-top-level rules it holds today.
+4. **The bake runs on a setup Sprite.** A setup Sprite uses the
+   review image at the review paths, so its outputs match by
+   construction. The CLI's trusted-host bake stays as it is, for
+   Python archives only, where the interpreter check already covers
+   the host mismatch.
+5. **Size.** The 48 MiB cap fits a venv. A `node_modules` or a Rust
+   `target/` often won't fit. The cap becomes a named limit the
+   format 2 manifest is checked against, and any raise is a
+   decision of its own, recorded with the measured sizes that
+   justify it.
+
+### 9.3 Slices, in order
+
+1. **Outputs on the setup phase.** Add the `review_setup_outputs:`
+   parse and identity, run the setup in the checkout path with `HOME`
+   set, and merge the source unpack into that directory. Mirror the
+   same order in `env_validate`. This alone lets a Node or Ruby repo
+   get tool evidence in production, with no archive involved.
+2. **Format 2 archives.** Add the manifest roots, the parse, the
+   multi-root extract (format 1 still read), and the bake on a setup
+   Sprite from the CLI.
+3. **The service's own archive.** Add a per-repo store keyed by
+   identity, baked when the default branch's identity has no archive.
+   Until it exists, reviews take slice 1's setup phase, and §4's
+   verify gate decides whether an archive is used. The storage choice
+   and the deploy both need Brandon's OK.
+
+Q5 decides only what verify commands and the evidence set may assume
+after setup (offline or with services). The slices above don't depend
+on it.
