@@ -292,13 +292,22 @@ setup phase is what production runs today.
    copies in §9.1 rule out). Setup still runs in its neutral
    directory. Before the deny-all flip, the runner moves each
    checkout-relative output to a fixed outputs root, so a fork of a
-   prepared base finds it at the same path. Each execution copy then
-   gets a symlink at each output's path, pointing into that root.
-   Home-relative outputs need no step: setup and the tools share
-   `HOME=/tmp`. If the PR tracks a file at or under an output's path,
-   linking would hide the PR's file, so that call refuses and names
-   the path, the way a call is refused today when the environment
-   didn't build.
+   prepared base finds it at the same path. The root is owned by the
+   runner's root user and not writable by the non-root user the tests
+   run as. Each execution copy then gets its own hard-linked tree of
+   each output at the output's path (`cp -al`, or a full copy when the
+   root and the copy are on different filesystems), not one symlink
+   into the root. Two things follow. A relative symlink inside an
+   output, such as npm's workspace link
+   `node_modules/@s/foo -> ../../packages/foo`, resolves inside the
+   copy, against the PR's own package. And what a run writes stays in
+   its own copy: it cannot change the shared files in place and it
+   cannot add to the root, so a baseline run's writes never reach the
+   mutant's copy. Home-relative outputs need no step: setup and the
+   tools share `HOME=/tmp`. If the PR tracks a file at or under an
+   output's path, placing the output would hide the PR's file, so that
+   call refuses and names the path, the way a call is refused today
+   when the environment didn't build.
 3. **Format 2 manifest.** The manifest lists its payload roots, each
    a kind (`toolchain`, `checkout` or `home`) and a relative path.
    A `python` block (`base_interpreter`, `venv_path`) appears only
