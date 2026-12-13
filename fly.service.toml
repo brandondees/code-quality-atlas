@@ -48,6 +48,10 @@ kill_timeout = "300s"
   # The strong model is slower, so its derived wall may grow by up to 2x
   # (D1177), under ATLAS_REVIEW_WALL_MAX_S.
   ATLAS_MODEL_STRONG_WALL_FACTOR = "2"
+  # One second-look turn per lens (D1252): an accepted answer goes back
+  # once to trace callers and callees. On since 2026-12-13 on Brandon's
+  # card, after the routine-framing A/B (D1255). "0" turns it off.
+  ATLAS_SECOND_LOOKS = "1"
 
 [http_service]
   internal_port = 8080
