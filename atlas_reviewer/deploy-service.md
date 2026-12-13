@@ -342,7 +342,11 @@ catch-up, and by hand from the Actions tab. It runs
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the
-  next hourly run tries again; it never cuts a review short.
+  next hourly run tries again rather than cut a review short. It looks
+  for a started worker once more just before replacing the workers.
+  Nothing stops the service from handing out a new review while the
+  deploy itself runs (a minute or two), so a review that starts in that
+  window can still be interrupted.
 - deploys the workers, then the service, each with `--image-label
   main-<sha8>`.
 - checks that every worker carries the new image, and that the service
@@ -350,7 +354,9 @@ catch-up, and by hand from the Actions tab. It runs
   answering 200 three times in a row. A service Machine left stopped is
   started once first.
 - on any failure, deploys both apps' previous images again, with the fly
-  configs of the commits they came from, and fails the run.
+  configs of the commits they came from, and fails the run. The service
+  goes back first; the workers wait up to 40 minutes for a review that
+  started on a new worker, then are replaced anyway.
 
 Only one deploy runs at a time (the workflow's `reviewer-deploy`
 concurrency group). **Start a deploy with the workflow, not `fly deploy`**,

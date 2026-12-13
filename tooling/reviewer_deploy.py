@@ -21,7 +21,9 @@ rest of what a safe deploy needs:
 3. **Drain.** The deploy starts only once the service's `/status` says
    `idle` and no worker Machine is running. A service that stays busy
    past the wait is not interrupted: the run ends as `deferred`, and the
-   next catch-up tries again. A service whose status cannot be read has
+   next catch-up tries again. Nothing fences new claims, so the workers
+   are checked once more right before they are replaced; a review that
+   starts during the worker deploy itself can still be cut short. A service whose status cannot be read has
    no review to lose, so the deploy goes on (as `wait-idle` does).
 4. **Workers, then service.** Workers first, so a review that starts in
    the gap runs on a new worker and the service's own `release_command`
@@ -417,9 +419,7 @@ def wait_idle(
             failures = 0
         # A worker Machine that is started holds a review whatever the
         # service says, or whether it answers at all.
-        running = [
-            m for m, st, _, _ in fly.state(WORKERS_APP).machines if st == "started"
-        ]
+        running = started_workers(fly)
         if body is None and failures >= _STATUS_READ_ATTEMPTS and not running:
             report.log(
                 f"the service's status is unreadable ({error}) and no worker runs; deploying"
@@ -441,6 +441,21 @@ def wait_idle(
         if waits.clock() >= deadline:
             return False
         waits.sleep(waits.poll_s)
+
+
+def started_workers(fly: Fly) -> list[str]:
+    return [m for m, st, _, _ in fly.state(WORKERS_APP).machines if st == "started"]
+
+
+def wait_workers_idle(fly: Fly, waits: Waits, report: Report) -> bool:
+    """Wait until no worker Machine is started; False if the wait ran out."""
+    deadline = waits.clock() + waits.idle_s
+    while started := started_workers(fly):
+        if waits.clock() >= deadline:
+            return False
+        report.log(f"waiting for {len(started)} running worker(s)")
+        waits.sleep(waits.poll_s)
+    return True
 
 
 def verify_workers(fly: Fly, label: str, report: Report) -> bool:
@@ -500,15 +515,23 @@ def rollback(
 ) -> bool:
     """Put each app back on its earlier image, with the fly config that
     image was released with (`configs`), and verify both; True if both
-    verify. A failure on one app never stops the other's attempt."""
+    verify. A failure on one app never stops the other's attempt.
+
+    The service goes first, since it is what takes webhooks. Before the
+    workers are replaced, a review that started on a new worker meanwhile
+    gets up to the idle wait to finish; after that the workers are
+    replaced anyway, since new workers beside an old service is the worse
+    state."""
     ok = True
-    for app in (WORKERS_APP, SERVICE_APP):
+    for app in (SERVICE_APP, WORKERS_APP):
         image = before[app].image()
         if not image:
             report.log(f"{app}: no single earlier image to roll back to")
             ok = False
             continue
         try:
+            if app == WORKERS_APP and not wait_workers_idle(fly, waits, report):
+                report.log("a worker is still running a review; replacing it anyway")
             if fly.state(app).image() == image:
                 continue
             report.log(f"{app}: rolling back to {image}")
@@ -596,6 +619,13 @@ def deploy_target(
         return 0
     with tempfile.TemporaryDirectory(prefix="reviewer-deploy-") as workdir:
         configs = earlier_configs(before, git, Path(workdir), report)
+        # No claim fence exists, so look once more right before the
+        # replacement: a worker the pool started since the idle check holds
+        # a review. The window that remains is the deploy itself.
+        if started_workers(fly):
+            report.outcome = "deferred: reviews kept running"
+            report.log("a worker started after the idle check; trying again later")
+            return 0
         try:
             report.log(f"deploying {label} to {WORKERS_APP}")
             fly.deploy(WORKERS_APP, WORKERS_CONFIG, label=label)

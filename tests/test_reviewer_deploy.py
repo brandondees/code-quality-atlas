@@ -397,6 +397,70 @@ def test_unreadable_status_still_waits_for_a_running_worker() -> None:
     assert any("status unreadable, workers started 1" in line for line in report.lines)
 
 
+def test_a_worker_started_after_the_idle_check_defers() -> None:
+    world = World()
+    real = world._git
+
+    def claim_after_idle(args: list[str]) -> str:
+        # Reading the earlier configs happens after the idle check; the
+        # pool starts a worker in that gap.
+        if args[0] == "show":
+            world.machines[WRK][0]["state"] = "started"
+        return real(args)
+
+    world._git = claim_after_idle  # type: ignore[method-assign]
+    code, report = go(world)
+    assert (code, report.outcome) == (0, "deferred: reviews kept running")
+    assert any("started after the idle check" in line for line in report.lines)
+    assert world.deploys() == []
+
+
+def test_worker_rollback_waits_for_a_review_on_a_new_worker() -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    checks = {"n": 0}
+    real = world._fly
+
+    def worker_busy_for_a_while(args: list[str]) -> str:
+        if (
+            args[:2] == ["machine", "list"]
+            and WRK in args
+            and any(ref.startswith("registry") for _, ref in world.deploys())
+        ):
+            checks["n"] += 1
+            world.machines[WRK][0]["state"] = (
+                "started" if checks["n"] < 3 else "stopped"
+            )
+        return real(args)
+
+    world._fly = worker_busy_for_a_while  # type: ignore[method-assign]
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    assert any("waiting for 1 running worker" in line for line in report.lines)
+    assert world.deploys()[-1] == (WRK, image(WRK, OLD))
+
+
+def test_worker_rollback_goes_ahead_after_the_wait() -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    real = world._fly
+
+    def worker_stuck(args: list[str]) -> str:
+        if (
+            args[:2] == ["machine", "list"]
+            and WRK in args
+            and any(ref.startswith("registry") for _, ref in world.deploys())
+        ):
+            world.machines[WRK][0]["state"] = "started"
+        return real(args)
+
+    world._fly = worker_stuck  # type: ignore[method-assign]
+    code, report = go(world, idle_s=30, poll_s=15)
+    assert code == 1
+    assert any("replacing it anyway" in line for line in report.lines)
+    assert world.deploys()[-1] == (WRK, image(WRK, OLD))
+
+
 # --- verifying and rolling back ---------------------------------------------------
 
 
@@ -414,7 +478,7 @@ def test_service_that_stays_stopped_is_rolled_back() -> None:
     world.start_fixes = False
     code, report = go(world)
     assert code == 1
-    assert world.deploys()[-2:] == [(WRK, image(WRK, OLD)), (SVC, image(SVC, OLD))]
+    assert world.deploys()[-2:] == [(SVC, image(SVC, OLD)), (WRK, image(WRK, OLD))]
     # The rollback's own verify finds the old Machine still stopped.
     assert report.outcome == "failed: rollback incomplete"
 
@@ -430,8 +494,8 @@ def test_unhealthy_service_rolls_both_apps_back() -> None:
     assert world.deploys() == [
         (WRK, "main-bbbbbbbb"),
         (SVC, "main-bbbbbbbb"),
-        (WRK, image(WRK, OLD)),
         (SVC, image(SVC, OLD)),
+        (WRK, image(WRK, OLD)),
     ]
     assert {m["image"] for m in world.machines[SVC]} == {image(SVC, OLD)}
 
