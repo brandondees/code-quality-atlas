@@ -242,7 +242,7 @@ same COMMENT-event review surface the posting token already serves.
 When the App may not post a review at all -- the posting mint is refused
 with a non-rate-limited 403, 404 or 422, the minted token comes back
 without `pull_requests: write`, or the review endpoints answer a
-non-rate-limited 403 -- the review is not retried (DPOSTREF). It is
+non-rate-limited 403 -- the review is not retried (D1262). It is
 published instead as a completed, neutral check run named
 `atlas-reviewer review` carrying the review's own body, when the App
 grants `checks: write`; else as an `atlas-reviewer/review` commit status

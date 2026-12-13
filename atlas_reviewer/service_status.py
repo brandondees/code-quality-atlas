@@ -140,7 +140,7 @@ CREDENTIALS_REFUSED = "credentials-refused"
 FUNDING_UNAVAILABLE = "funding-unavailable"
 POST_FAILED = "post-failed"
 # The review finished and the App may not post it: the posting token was
-# refused `pull_requests: write` (DPOSTREF). The fallback channels' outcome
+# refused `pull_requests: write` (D1262). The fallback channels' outcome
 # is the service log's; this sentence names only the refusal.
 POST_REFUSED = "post-refused"
 KILLED = "killed"

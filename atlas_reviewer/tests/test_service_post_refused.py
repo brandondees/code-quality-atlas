@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""A review the App may not post degrades instead of failing (DPOSTREF):
+"""A review the App may not post degrades instead of failing (D1262):
 the refusal is not retried, the review goes to a check run or a commit
 status where the App still may, and the service log keeps the gap -- and
 the findings, when no channel took them."""
@@ -350,7 +350,7 @@ def test_a_fallback_that_raises_does_not_crash_the_worker(tmp_path):
 
 def test_a_real_poster_with_a_read_only_grant_degrades_end_to_end(tmp_path):
     """The live shape: the posting mint comes back read-only, the checks
-    mint is served. Before DPOSTREF this job sat POST_PENDING for five
+    mint is served. Before D1262 this job sat POST_PENDING for five
     retries and then failed with the review lost."""
     github = GitHub(
         mint=(

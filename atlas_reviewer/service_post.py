@@ -167,7 +167,7 @@ _ATTEMPT_DEADLINE_S = 45.0
 # the body-only retry.
 _OPTIONAL_READS_BUDGET_S = 15.0
 # The fallback channels a review takes when the App may not post it
-# (DPOSTREF). The check run is its own, named apart from the status
+# (D1262). The check run is its own, named apart from the status
 # layer's `atlas-reviewer` run, because that module posts fixed text only
 # and this one carries the review. GitHub's OpenAPI description caps a
 # check run's output `summary` and `text` at 65535 "characters", a unit
@@ -1002,7 +1002,7 @@ class ReviewPoster:
         # only these reads. None shares the posting token (the tests'
         # direct constructions).
         self._diff_tokens = diff_tokens or tokens
-        # The fallback channels' own mints (DPOSTREF): `checks: write` and
+        # The fallback channels' own mints (D1262): `checks: write` and
         # `statuses: write`, each asked for only when the App refused the
         # posting token, and each its own token so the posting token's
         # scope stays pull_requests only. None skips that channel.
@@ -1403,7 +1403,7 @@ class ReviewPoster:
     def publish_fallback(
         self, event: PrEvent, report: ReviewReport
     ) -> tuple[tuple[str, ...], str]:
-        """Publish a review the App may not post (DPOSTREF): first as a
+        """Publish a review the App may not post (D1262): first as a
         completed, neutral check run carrying the same scrubbed body the
         review would have had, and, when that is refused too, as a commit
         status naming the outcome in one fixed sentence. Returns the
@@ -1642,7 +1642,7 @@ def _mint(source: TokenSource) -> str:
     token minted without the write, or a mint the installation refuses
     (`_MINT_REFUSALS`, not rate-limited), is `PostPermissionRefused` --
     the App may not post here, and the worker publishes the review
-    elsewhere (DPOSTREF); a bad credential is `PostAuthError`; a rate
+    elsewhere (D1262); a bad credential is `PostAuthError`; a rate
     limit waits."""
     try:
         return source.token()
@@ -1845,7 +1845,7 @@ def publisher_from_env(
         repositories=repository_names(allowlist),
     )
     sources = (*sources, diff_tokens.secrets)
-    # The fallback channels' mints (DPOSTREF), used only when the App
+    # The fallback channels' mints (D1262), used only when the App
     # refuses the posting token. An App that grants neither write refuses
     # these too, and the worker then keeps the review in the service log.
     check_tokens = AppInstallationTokens(
