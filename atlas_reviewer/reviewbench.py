@@ -48,9 +48,11 @@ from atlas_reviewer.quotes import MIN_FRAGMENT_CHARS, QuoteSource, read_sources
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _AGENT = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
+_REPO = re.compile(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+
+
 # What a run's head files are, for whole-file findings: path -> lines.
 HeadFiles = Mapping[str, tuple[str, ...]]
-_REPO = re.compile(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 
 
 @dataclass(frozen=True)
@@ -251,7 +253,7 @@ def write_exports(
     findings their span; without it they are left out."""
     exports = [
         export_run(
-            run, pulls, agent, None if heads is None else heads.get(run.head_sha, {})
+            run, pulls, agent, None if heads is None else heads.get(run.head_sha)
         )
         for run in runs
     ]
@@ -316,7 +318,10 @@ def _carried(
     if not _whole_file(finding):
         return "no line span (the format requires one)"
     if head is None:
-        return "whole-file finding with no head files to span (pass --fixtures)"
+        return (
+            "whole-file finding with no head files to span "
+            "(no --fixtures, or no fixture for this run's head)"
+        )
     lines = head.get(finding.path.removeprefix("./"))
     if not lines:
         return "whole-file finding on a file that is not in the head tree, or is empty"

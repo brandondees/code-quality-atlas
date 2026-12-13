@@ -451,7 +451,8 @@ def test_without_head_files_a_whole_file_finding_is_named_not_exported(tmp_path)
     export = export_run(run, pulls, "atlas")
     assert export.document["findings"] == []
     assert export.skipped[0]["reason"] == (
-        "whole-file finding with no head files to span (pass --fixtures)"
+        "whole-file finding with no head files to span "
+        "(no --fixtures, or no fixture for this run's head)"
     )
 
 
@@ -530,3 +531,32 @@ def test_a_live_openrouter_run_file_records_the_default_model(args, env, expecte
 
     model = cli._run_file_model(argparse.Namespace(**args), env)
     assert model == (MODEL_ID if expected is None else expected)
+
+
+def test_a_run_with_no_fixture_says_so_rather_than_blaming_the_file(tmp_path):
+    manifest = _manifest(tmp_path)
+    runs = tmp_path / "runs"
+    _run(runs, [_whole(quote="return value")])
+    fixtures = tmp_path / "fx"
+    _fixture(fixtures / "other", {"src/app.py": _APP}, head="c" * 40)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-export-reviewbench",
+            "--runs",
+            str(runs),
+            "--manifest",
+            str(manifest),
+            "--agent",
+            "code-quality-atlas",
+            "--out",
+            str(tmp_path / "out"),
+            "--fixtures",
+            str(fixtures),
+        ],
+        out=stdout,
+        err=stderr,
+    )
+    assert code == 0, stderr.getvalue()
+    skipped = json.loads(stdout.getvalue())["runs"][0]["skipped"]
+    assert skipped[0]["reason"].endswith("no fixture for this run's head)")
