@@ -329,6 +329,18 @@ def test_unreadable_status_does_not_block() -> None:
     assert report.outcome == "deployed main-bbbbbbbb"
 
 
+def test_unreadable_status_still_waits_for_a_running_worker() -> None:
+    def broken(url: str) -> dict:
+        raise OSError("down")
+
+    world = World()
+    world.machines[WRK][0]["state"] = "started"
+    code, report = go(world, status=broken, idle_s=60, poll_s=15)
+    assert (code, report.outcome) == (0, "deferred: reviews kept running")
+    assert world.deploys() == []
+    assert any("status unreadable, workers started 1" in line for line in report.lines)
+
+
 # --- verifying and rolling back ---------------------------------------------------
 
 
@@ -574,3 +586,12 @@ def test_workflow_tokens_reach_only_the_deploy_step() -> None:
     steps = _workflow()["jobs"]["deploy"]["steps"]
     holders = [s.get("name") for s in steps if "secrets." in json.dumps(s)]
     assert holders == ["Deploy"]
+
+
+def test_workflow_deploys_only_commits_on_main() -> None:
+    steps = _workflow()["jobs"]["deploy"]["steps"]
+    choose = next(s for s in steps if s.get("name") == "Choose the commit")["run"]
+    assert "compare/main...$sha" in choose
+    check = choose.index("compare/main...")
+    # The main check comes before the commit is ever chosen.
+    assert check < choose.index('echo "sha=$sha"')

@@ -77,10 +77,18 @@ jobs:
           else
             sha="$(gh api "repos/$REPO/commits/main" --jq .sha)"
           fi
+          # Only a commit on main: a manual run's sha could name a branch
+          # commit, whose own tooling would then run with the deploy tokens.
+          on_main="$(gh api "repos/$REPO/compare/main...$sha" --jq .status)"
+          if [ "$on_main" != "identical" ] && [ "$on_main" != "behind" ]; then
+            echo "$sha is not on main ($on_main); not deploying." >> "$GITHUB_STEP_SUMMARY"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # CI's aggregate job must have passed on this exact commit (the
           # workflow_run trigger already says so; the other two need the check).
           gate="$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=gate&per_page=100" \
-            --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.completed_at) | last | .conclusion // "none"')"
+            --jq '[.check_runs[] | select(.app.slug == "github-actions")] | max_by(.id) | .conclusion // "none"')"
           if [ "$gate" != "success" ]; then
             echo "CI's gate is '$gate' on $sha; not deploying." >> "$GITHUB_STEP_SUMMARY"
             echo "sha=" >> "$GITHUB_OUTPUT"

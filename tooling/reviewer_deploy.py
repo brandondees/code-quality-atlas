@@ -374,39 +374,47 @@ def wait_idle(
     failures = 0
     last = ""
     while True:
+        body: dict[str, object] | None
         try:
             body = status(f"{SERVICE_URL}/status")
         except Exception as exc:  # noqa: BLE001 -- every read failure counts the same
             failures += 1
-            if failures >= _STATUS_READ_ATTEMPTS:
-                report.log(
-                    f"the service's status is unreadable ({type(exc).__name__}); deploying"
-                )
-                return True
             body = None
+            error = type(exc).__name__
         else:
             failures = 0
+        # A worker Machine that is started holds a review whatever the
+        # service says, or whether it answers at all.
         running = [
             m for m, st, _, _ in fly.state(WORKERS_APP).machines if st == "started"
         ]
+        if body is None and failures >= _STATUS_READ_ATTEMPTS and not running:
+            report.log(
+                f"the service's status is unreadable ({error}) and no worker runs; deploying"
+            )
+            return True
+        if body is not None and body.get("idle") is True and not running:
+            report.log("the service is idle and no worker is running")
+            return True
         if body is not None:
-            idle = body.get("idle") is True and not running
-            if idle:
-                report.log("the service is idle and no worker is running")
-                return True
             summary = (
                 f"running {body.get('running', '?')}, posting {body.get('posting', '?')},"
                 f" workers started {len(running)}"
             )
-            if summary != last:
-                report.log(f"busy ({summary}); waiting")
-                last = summary
+        else:
+            summary = f"status unreadable, workers started {len(running)}"
+        if summary != last:
+            report.log(f"busy ({summary}); waiting")
+            last = summary
         if waits.clock() >= deadline:
             return False
         waits.sleep(waits.poll_s)
 
 
 def verify_workers(fly: Fly, label: str, report: Report) -> bool:
+    """Every worker Machine carries `label` and none failed. A worker is
+    stopped between reviews and has no checks (it serves nothing), so
+    `stopped` is its healthy state; the service starts one per run."""
     state = fly.state(WORKERS_APP)
     bad = [
         (m, st, image)
@@ -487,6 +495,9 @@ def _rollback(
         except DeployError as exc:
             report.log(f"{app}: the rollback deploy failed: {exc}")
             ok = False
+    workers_label = (before[WORKERS_APP].image() or "").rpartition(":")[2]
+    if workers_label:
+        ok = verify_workers(fly, workers_label, report) and ok
     label = (before[SERVICE_APP].image() or "").rpartition(":")[2]
     if label:
         ok = verify_service(fly, label, waits, report, health) and ok
