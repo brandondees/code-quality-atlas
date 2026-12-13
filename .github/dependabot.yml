@@ -15,10 +15,14 @@ updates:
     schedule:
       interval: "weekly"
     # The Dockerfile's base image is pinned to the 3.12.x Python line on
-    # purpose (test_fly_deploy.py::test_image_is_pinned_python_312_slim_...)
+    # purpose (test_fly_deploy.py::
+    # test_image_is_pinned_python_312_slim_installed_with_hashes_as_non_root)
     # to match the only Python version the CI matrix tests against (see
-    # CLAUDE.md). A major-version bump (e.g. 3.12 -> 3.15) always fails
-    # that test, so don't propose one.
+    # CLAUDE.md). Dependabot reads the image tag's leading "3" as the
+    # semver major component, so 3.12 -> 3.15 is a semver-MINOR bump, not
+    # major (round-1 review on #1263 caught this) -- ignore both so only
+    # patch releases within 3.12.x are proposed.
     ignore:
       - dependency-name: "python"
-        update-types: ["version-update:semver-major"]
+        update-types:
+          ["version-update:semver-major", "version-update:semver-minor"]
