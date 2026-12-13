@@ -226,9 +226,10 @@ class AttemptOutcome:
     # `unread-files`, `no-progress`, `duplicate-calls` (D58),
     # `quote-repair` (D64), `session-limit` (issue #693), and the limits'
     # finalize reserve (issue #906): `turn-cap`, `lens-clock`,
-    # `review-clock`, `reservation`; and `zero-call` (D1028), the one
-    # turn a final reply from a call-less attempt earns. Controller
-    # labels, not model text.
+    # `review-clock`, `reservation`; `zero-call` (D1028), the one
+    # turn a final reply from a call-less attempt earns; and
+    # `second-look` (D1252), the operator-enabled turn an accepted answer
+    # earns. Controller labels, not model text.
     nudges: tuple[str, ...] = ()
     # The shared diff prefix's decision for this attempt (D65), controller
     # text: that the prefix was inlined and at what size, or why the diff

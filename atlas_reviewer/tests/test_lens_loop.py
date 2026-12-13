@@ -6422,3 +6422,95 @@ def test_no_revision_is_queued_when_it_cannot_fit_before_the_deadline():
     )  # fmt: skip
     assert revising is False
     assert pending == [] and messages == []
+
+
+SECOND_LOOK = replace(LIMITS, second_looks=1)
+SECOND_FINDING = finding(
+    location="config/keys.py:1",
+    evidence=f'TOKEN = "{TOKEN}"',
+    finding="a live token is committed",
+    fix="load it from the environment",
+)
+
+
+def test_second_looks_are_off_by_default(tmp_path):
+    """D1252: the turn is the operator's to turn on; unset, an accepted
+    answer stands as it did."""
+    outcome, model, _ = attempt(tmp_path, [READ_ALL, final(finding())])
+    assert outcome.nudges == ()
+    assert len(model.requests) == 2
+
+
+def test_a_second_look_merges_new_findings_with_the_first_answers(tmp_path):
+    """D1252: an accepted answer earns one more turn, and the reply's
+    new findings join the first answer's, which the lens need not repeat."""
+    outcome, model, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), READ_ALL, final(SECOND_FINDING)],
+        limits=SECOND_LOOK,
+    )
+    assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ("second-look",)
+    assert sorted(
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ) == [
+        "calc.py:2",
+        "config/keys.py:1",
+    ]
+    ask = model.requests[2].messages[-1]
+    assert isinstance(ask, UserText)
+    assert ask.text.startswith("You reported 1 finding.")
+    assert "do not repeat them" in ask.text
+    # The first answer stays in the conversation as the lens's own reply.
+    assert isinstance(model.requests[2].messages[-2], AssistantText)
+
+
+def test_a_second_look_is_taken_once_and_an_empty_reply_keeps_the_first(tmp_path):
+    outcome, model, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), final()],
+        limits=SECOND_LOOK,
+    )
+    assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ("second-look",)
+    assert [
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ] == ["calc.py:2"]
+    assert len(model.requests) == 3
+    assert model.requests[2].messages[-1].text.startswith("You reported 1 finding.")
+
+
+def test_a_refused_second_look_reply_leaves_the_first_answer_standing(tmp_path):
+    """A reply for another lens never attests: it adds nothing, and the
+    answer that earned the turn stands with its findings."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), final(SECOND_FINDING, lens="other-lens")],
+        limits=SECOND_LOOK,
+    )
+    assert [
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ] == ["calc.py:2"]
+
+
+def test_a_second_look_on_a_clean_answer_says_none_were_reported(tmp_path):
+    outcome, model, _ = attempt(
+        tmp_path, [READ_ALL, final(), final(SECOND_FINDING)], limits=SECOND_LOOK
+    )
+    assert model.requests[2].messages[-1].text.startswith("You reported no findings.")
+    assert [
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ] == ["config/keys.py:1"]
+
+
+@pytest.mark.parametrize("raw", ["2", "-1", "x"])
+def test_second_looks_outside_zero_or_one_are_refused(raw):
+    from atlas_reviewer.agentic_config import load_agentic_limits
+
+    with pytest.raises(ValueError, match="second_looks"):
+        load_agentic_limits({"ATLAS_SECOND_LOOKS": raw})
+    assert load_agentic_limits({"ATLAS_SECOND_LOOKS": "1"}).second_looks == 1

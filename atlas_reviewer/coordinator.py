@@ -6984,6 +6984,8 @@ def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
         # The zero-call nudge fires at most once per attempt, so no
         # count is carried: the label names the turn the ledger records.
         parts.append("a zero-call nudge turn")
+    if "second-look" in o.nudges:
+        parts.append("a second-look turn")
     corrections = sum(1 for c in o.findings if c.source is QuoteSource.HEAD_NEAR)
     if corrections:
         parts.append(f"{corrections} citation(s) corrected within the window")

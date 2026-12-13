@@ -11,7 +11,9 @@ shared diff prefix may take; 0 turns the shared prefix off.
 diff pages are replaced by a controller note; 0 never masks. The
 quote-repair bound and the quote-checker window (D64) are bounded here
 too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
-`ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8. The reasoning
+`ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8.
+`ATLAS_SECOND_LOOKS` (D1252) is 0 or 1 second-look turns per lens
+attempt, default 0. The reasoning
 the request asks for is parsed here too: `ATLAS_REASONING_EFFORT` is
 `low`, `medium` or `high` (default `medium`), and an explicit
 `ATLAS_REASONING_MAX_TOKENS` sends the token hint instead. D68 adds the
@@ -55,6 +57,7 @@ ENV = {
     "duplicate_calls": "ATLAS_DUPLICATE_CALLS",
     "quote_repairs": "ATLAS_QUOTE_REPAIRS",
     "quote_tolerance": "ATLAS_QUOTE_TOLERANCE",
+    "second_looks": "ATLAS_SECOND_LOOKS",
     "max_input_tokens": "ATLAS_MAX_INPUT_TOKENS",
     "max_output_tokens": "ATLAS_MAX_OUTPUT_TOKENS",
     "reasoning_max_tokens": "ATLAS_REASONING_MAX_TOKENS",
@@ -133,6 +136,8 @@ def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
         return replace(limits, quote_repairs=_bounded_int(name, raw, 3))
     if name == "quote_tolerance":
         return replace(limits, quote_tolerance=_bounded_int(name, raw, 8))
+    if name == "second_looks":
+        return replace(limits, second_looks=_bounded_int(name, raw, 1))
     if name == "reasoning_effort":
         return replace(limits, reasoning_effort=_reasoning_effort(name, raw))
     if name == "create_retries":

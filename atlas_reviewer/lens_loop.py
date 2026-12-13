@@ -389,6 +389,8 @@ class Limits:
     per_lens_calls: int | None = None
     per_lens_usd: Decimal | None = None
     review_ceiling_usd: Decimal | None = None
+    # D1252's second-look turn: how many a lens attempt earns (0 or 1).
+    second_looks: int = 0
 
 
 @dataclass(frozen=True)
@@ -456,6 +458,7 @@ class AgenticLimits:
     create_concurrency: int = DEFAULT_CREATE_CONCURRENCY
     quote_repairs: int = DEFAULT_QUOTE_REPAIRS
     quote_tolerance: int = DEFAULT_QUOTE_TOLERANCE
+    second_looks: int = 0
     per_lens_calls: int | None = None
     per_lens_usd: Decimal | None = None
     review_ceiling_usd: Decimal | None = None
@@ -640,7 +643,7 @@ def _check_quote_limits(limits: Limits) -> None:
     each; a value past the bound is the runaway the guard exists to
     prevent. A non-int -- a float passes `in range(...)` -- is refused
     here, before it can break the window search mid-review."""
-    for name, hi in (("quote_repairs", 3), ("quote_tolerance", 8)):
+    for name, hi in (("quote_repairs", 3), ("quote_tolerance", 8), ("second_looks", 1)):
         value = getattr(limits, name)
         if (
             isinstance(value, bool)
@@ -2122,6 +2125,11 @@ class _Progress:
     # applies. Set only by `_accept_or_repair`; a finalize or stop turn
     # never earns it.
     zero_call_nudged: bool = False
+    # D1252's second look: how many second-look turns this attempt has
+    # taken, and the reply that earned the pending one, whose verified
+    # findings merge into the answer to it (as a quote repair's do).
+    second_looks_used: int = 0
+    second_look_hold: AttemptOutcome | None = None
     # The no-progress detector's window (D58, D66): consecutive turns that
     # brought the lens nothing new, counted by the same rule on the paged
     # and the shared-prefix path. A turn with new content -- a successful
@@ -3542,6 +3550,9 @@ def _judge_final(
                 ),
                 0.0,
             )
+    if done is not None and _earns_second_look(done, p, limits):
+        _queue_second_look(done, text, p, before, messages)
+        return None, 0.0
     if done is None or not deferred or not _may_revise(p):
         return done, 0.0
     waited, revising = _revise_with_evidence(
@@ -4921,6 +4932,7 @@ def _accept_or_repair(
             outcome = _held_with(
                 held, p, outcome.causes, outcome.detail or outcome.attestation.value
             )
+    outcome = _after_second_look(outcome, p)
     if outcome.findings:
         # The newest finding-bearing judgment is the evidence a later stop
         # returns, across any follow-up turns (review round 4, probe E).
@@ -5149,6 +5161,84 @@ def resume_lines(unread: Sequence[str], resume: Sequence[tuple[str, int]]) -> st
     unread page starts, 0 for a file not started."""
     at = dict(resume)
     return "\n".join(f"offset {at.get(path, 0)}: {path}" for path in unread)
+
+
+def _earns_second_look(outcome: AttemptOutcome, p: _Progress, limits: Limits) -> bool:
+    """Whether an accepted answer gets D1252's second-look turn: the
+    operator turned it on (`second_looks`), this attempt has not had it,
+    the answer attested, and no stop is asking the lens to finish (a
+    finalize turn, the limits' held-back reserve, or a reply the input
+    cap held)."""
+    return (
+        p.second_looks_used < limits.second_looks
+        and outcome.attestation is Attestation.ATTESTED
+        and not p.finalizing
+        and not p.input_held
+        and p.reserve_hit is None
+    )
+
+
+def _after_second_look(outcome: AttemptOutcome, p: _Progress) -> AttemptOutcome:
+    """The reply to a pending second-look turn (D1252), folded with the
+    answer that earned it: an attested reply's verified findings merge
+    with the first answer's through the quote repair's merge (D61), so
+    the lens need not repeat them. A reply that never attested adds
+    nothing, and the first answer's judgment stands with that reply's
+    causes folded on. Any other reply passes through unchanged."""
+    held, p.second_look_hold = p.second_look_hold, None
+    if held is None:
+        return outcome
+    if outcome.attestation is Attestation.ATTESTED:
+        return replace(
+            outcome,
+            findings=_merged_findings((Attempt(1, held), Attempt(2, outcome))),
+        )
+    return _held_with(
+        held, p, outcome.causes, outcome.detail or outcome.attestation.value
+    )
+
+
+def _queue_second_look(
+    outcome: AttemptOutcome,
+    text: str,
+    p: _Progress,
+    before: set[Cause],
+    messages: list[Message],
+) -> None:
+    """D1252: an accepted answer gets one more turn before it stands,
+    asking the lens to check the callers and callees of each changed hunk
+    for defects in its remit it has not reported. The answer is held, so
+    a stop before the turn is answered keeps its findings, and it merges
+    into the reply (`_after_second_look`)."""
+    p.causes.clear()
+    p.causes |= before
+    p.second_looks_used += 1
+    p.nudges.append("second-look")
+    note_nudge("second-look")
+    p.held_outcome = outcome
+    p.held_placed = False
+    p.second_look_hold = outcome
+    messages += [AssistantText(text), UserText(_second_look_nudge(outcome))]
+
+
+def _second_look_nudge(outcome: AttemptOutcome) -> str:
+    """The second-look turn's ask (D1252). Controller text only: the
+    count is the controller's own, and the model's findings are not
+    reflected back (they stay in the conversation as its own reply)."""
+    reported = len(outcome.findings)
+    told = (
+        f"You reported {reported} finding{'s' if reported != 1 else ''}."
+        if reported
+        else "You reported no findings."
+    )
+    return (
+        f"{told} Before this answer stands, take a second look. For each "
+        "changed hunk, read the code that calls it and the code it calls, "
+        "and check the boundary values and failure paths your lens names. "
+        "Then reply in the same format with only the new findings, or "
+        "with none if you find nothing more. Findings you already "
+        "reported are kept; do not repeat them."
+    )
 
 
 def _zero_call_nudge() -> str:
