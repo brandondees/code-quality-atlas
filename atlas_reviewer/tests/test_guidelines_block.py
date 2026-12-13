@@ -642,6 +642,20 @@ def test_the_fence_markup_is_charged_against_the_shared_room():
     )
 
 
+def test_the_first_block_reserves_its_own_fence_before_the_fit_check():
+    """CodeRabbit on #1255: a lone block whose text fills the room
+    exactly would overrun it by its wrapper, so the fence is reserved
+    before the fit check, the first block included."""
+    source = _Files({CLAUDE_MD: b"c" * 400})
+    (only,), _ = _blocks(source)
+    size = len(only.content.text.encode("utf-8"))
+    blocks, omissions = _blocks(source, size)
+    assert blocks == ()
+    assert "CLAUDE.md guidelines block" in omissions[0].detail
+    blocks, omissions = _blocks(source, size + FENCE_OVERHEAD)
+    assert [b.label for b in blocks] == ["claude-md"] and omissions == ()
+
+
 def test_an_unresolvable_branch_names_every_file_once():
     blocks, omissions = _blocks(_Files({}, branch=BoundaryError("HTTP 502")))
     assert blocks == ()

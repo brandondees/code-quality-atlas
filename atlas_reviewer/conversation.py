@@ -612,17 +612,18 @@ def guidelines_blocks(
         notes += read_notes
         if raw is None or raw in delivered:
             continue
-        block, fit_notes = _file_block(path, raw, left)
+        # The fence markup around the block (its tags, label and nonce)
+        # is reserved before the fit check, so no block -- the first one
+        # included -- overruns the room by its wrapper.
+        fit = None if left is None else left - FENCE_OVERHEAD
+        block, fit_notes = _file_block(path, raw, fit)
         notes += fit_notes
         if block is None:
             continue
         blocks.append(block)
         delivered.append(raw)
-        if left is not None:
-            # The fence markup around the block (its tags, label and
-            # nonce) is counted too, so three blocks cannot together
-            # overrun the room by their wrappers.
-            left -= len(block.content.text.encode("utf-8")) + FENCE_OVERHEAD
+        if fit is not None:
+            left = fit - len(block.content.text.encode("utf-8"))
     return tuple(blocks), tuple(notes)
 
 

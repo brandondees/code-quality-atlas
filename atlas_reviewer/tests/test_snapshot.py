@@ -735,6 +735,12 @@ def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
         lambda: _MissingGuidanceReader(_guidance_routes(spec_repo, base, head)),
     )
     out = tmp_path / "fixture"
+    # A rebuild into a directory holding an earlier build's guidance
+    # files removes them, so replay never serves a copy the manifest
+    # calls absent (CodeRabbit on #1255).
+    out.mkdir()
+    for stale in ("REVIEW.md", "agents-md.txt", "CLAUDE.md"):
+        (out / stale).write_bytes(b"stale guidance")
     out_io, out_err = io.StringIO(), io.StringIO()
     code = cli.main(
         _snapshot_build_argv(spec_repo, head, base, out, tmp_path / "seed"),
@@ -745,6 +751,7 @@ def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
     assert code == cli.EXIT_OK, out_err.getvalue()
     assert not (out / "REVIEW.md").exists()
     assert not (out / "agents-md.txt").exists()
+    assert not (out / "CLAUDE.md").exists()
     manifest = json.loads((out / "snapshot.json").read_text())
     assert manifest["absent"] == ["REVIEW.md", "AGENTS.md", "CLAUDE.md"]
     # The replayed review reads its absence through the fixture's own
