@@ -6,7 +6,7 @@ the service, CI first, and the non-fatal failure policy (§5) lands first,
 as D1203. Q2 answered the same day: explicit commands plus verify
 first (D1208, which adds `review_verify_commands:` and the owner-side
 validator). Q4 answered 2026-12-13: generalize the archive now, for
-any language (§9 has the design). Q5 stays open. Of the rest, §5's
+any language (D1265; §9 has the design). Q5 stays open. Of the rest, §5's
 first slice and the CI half of validation (§4) are built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive
 diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
@@ -83,7 +83,7 @@ unknown. This plan does not need it: a validated environment makes the
 cause visible to the owner at validation time, and a CI-derived source
 (§3.1) runs the owner's own steps instead of relying on the sandbox's
 python. Whether the archive carrier can serve repos that are not
-venv-shaped is Q4.
+venv-shaped was Q4; §9 has the answer and its design.
 
 The cause, found 2026-12-12 (D1235): the Sprites 2 image was rebuilt on
 2026-12-11 (Ubuntu 26.04) and installs its languages with mise. A fresh
@@ -220,8 +220,9 @@ review is an anomaly, not an owner error, and stays a loud failure.
 5. Generalize the archive carrier beyond a venv (Q4 answered; §9 has
    the design and its slices).
 
-Each is its own PR. None of it is queued until the questions above are
-answered.
+Each is its own PR. An item is queued once the question it depends on is
+answered: items 1 to 3 and 5 are, and item 4 waits on its own
+unsupported-step policy.
 
 ## 9. Q4 answered: a carrier for any language
 
