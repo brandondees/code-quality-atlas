@@ -153,6 +153,7 @@ from atlas_reviewer.attestation import (
     Cause,
     CheckedFinding,
     ToolUse,
+    _finding_key,
     _merged_findings,
     check_acknowledgement,
     check_delivery,
@@ -2130,6 +2131,10 @@ class _Progress:
     # findings merge into the answer to it (as a quote repair's do).
     second_looks_used: int = 0
     second_look_hold: AttemptOutcome | None = None
+    # Like `quote_repair_pending`: the second-look turn is recorded in
+    # `nudges` only once its call is placed, so a refused reservation does
+    # not report a turn that never reached the model.
+    second_look_pending: bool = False
     # The no-progress detector's window (D58, D66): consecutive turns that
     # brought the lens nothing new, counted by the same rule on the paged
     # and the shared-prefix path. A turn with new content -- a successful
@@ -4855,6 +4860,26 @@ def _reads_source(result: BridgeResult, changed: frozenset[str]) -> bool:
     return bool(at_head and args["path"] in changed)
 
 
+def _refused_reply_hold(
+    job: LensJob, text: str, p: _Progress, limits: Limits
+) -> AttemptOutcome:
+    """The judgment held while D44's repair turn for a contract-refused
+    reply is pending. When the refused reply answered a quote repair
+    (D64) or a second look (D1252), the reply that earned that turn
+    stays the attempt's held evidence, with the contract refusal folded
+    in, so a stop before the contract repair is sent returns its
+    findings, not an empty unparsed hold. Otherwise the refused reply's
+    own judgment is held, and its causes are not this attempt's."""
+    earned = p.quote_hold or p.second_look_hold
+    if earned is not None:
+        return _held_with(earned, p, (Cause.UNPARSED,), _unparsed_detail(text))
+    before = set(p.causes)
+    held = _final(job, text, p, limits)
+    p.causes.clear()
+    p.causes |= before
+    return held
+
+
 def _accept_or_repair(
     job: LensJob, text: str, p: _Progress, messages: list[Message], limits: Limits
 ) -> AttemptOutcome | None:
@@ -4882,21 +4907,7 @@ def _accept_or_repair(
     however the repair ends (D64)."""
     repaired = _repair(text, p)
     if repaired is not None:
-        if p.quote_hold is not None:
-            # The quote repair's reply broke the finding contract (D44
-            # repairs it once). The pre-repair reply's attested judgment
-            # stays the attempt's held evidence: keep it, with the
-            # contract refusal folded in, so a stop before the contract
-            # repair is sent returns the held findings, not an empty
-            # unparsed hold (D64).
-            p.held_outcome = _held_with(
-                p.quote_hold, p, (Cause.UNPARSED,), _unparsed_detail(text)
-            )
-        else:
-            before = set(p.causes)
-            p.held_outcome = _final(job, text, p, limits)
-            p.causes.clear()
-            p.causes |= before
+        p.held_outcome = _refused_reply_hold(job, text, p, limits)
         p.held_placed = False
         # D44's shape: a refused reply is not judged into this attempt's
         # causes; its own judgment is held for a stop before the repair
@@ -5094,6 +5105,9 @@ def _flush_pending_repair(p: _Progress) -> None:
     if p.quote_repair_pending:
         p.quote_repair_pending = False
         p.nudges.append("quote-repair")
+    if p.second_look_pending:
+        p.second_look_pending = False
+        p.nudges.append("second-look")
 
 
 def _alias_sentence() -> str:
@@ -5216,13 +5230,44 @@ def _after_second_look(outcome: AttemptOutcome, p: _Progress) -> AttemptOutcome:
     if held is None:
         return outcome
     if outcome.attestation is Attestation.ATTESTED:
+        # The ask was for new findings only, so everything the first
+        # answer carried stands: its findings (verified or not), the
+        # findings its parse dropped, and its causes.
+        both = "; ".join(d for d in (held.detail, outcome.detail) if d)
         return replace(
             outcome,
-            findings=_merged_findings((Attempt(1, held), Attempt(2, outcome))),
+            findings=_second_look_findings(held, outcome),
+            dropped=held.dropped + outcome.dropped,
+            causes=frozenset(held.causes) | frozenset(outcome.causes),
+            detail=both,
         )
-    return _held_with(
-        held, p, outcome.causes, outcome.detail or outcome.attestation.value
+    return replace(
+        _held_with(
+            held, p, outcome.causes, outcome.detail or outcome.attestation.value
+        ),
+        test_runs=p.runs_executed,
+        mutants_survived=p.mutants_survived,
     )
+
+
+def _second_look_findings(
+    held: AttemptOutcome, reply: AttemptOutcome
+) -> tuple[CheckedFinding, ...]:
+    """The first answer's findings, then each of the reply's that does
+    not restate one at the same citation. Where the reply restates a
+    finding the first answer could not verify and verifies it, the
+    verified copy replaces it."""
+    merged = list(held.findings)
+    for checked in reply.findings:
+        key = _finding_key(checked.finding)
+        for i, kept in enumerate(merged):
+            if _finding_key(kept.finding) == key:
+                if checked.verified and not kept.verified:
+                    merged[i] = checked
+                break
+        else:
+            merged.append(checked)
+    return tuple(merged)
 
 
 def _queue_second_look(
@@ -5240,7 +5285,7 @@ def _queue_second_look(
     p.causes.clear()
     p.causes |= before
     p.second_looks_used += 1
-    p.nudges.append("second-look")
+    p.second_look_pending = True
     note_nudge("second-look")
     p.held_outcome = outcome
     p.held_placed = False

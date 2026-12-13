@@ -6571,6 +6571,79 @@ def test_a_second_look_still_fits_one_turn_under_the_cap(tmp_path):
     assert len(model.requests) == 3
 
 
+def test_a_second_look_keeps_the_first_answers_dropped_findings(tmp_path):
+    """CodeRabbit round 2: the ask was for new findings only, so an empty
+    reply does not clear a finding the first answer's parse dropped; it
+    still reaches the coverage gate."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding(), finding(severity="urgent")), final()],
+        limits=SECOND_LOOK,
+    )
+    assert outcome.nudges == ("second-look",)
+    assert len(outcome.dropped) == 1
+
+
+def test_a_contract_refused_second_look_reply_keeps_the_first_answer(tmp_path):
+    """CodeRabbit round 2: a second-look reply outside the finding
+    contract holds the answer that earned the turn, so the cap that stops
+    the contract repair returns its findings, with the refusal folded in."""
+    outcome, _, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), final(text="not a reply")],
+        limits=replace(SECOND_LOOK, max_turns=3, max_calls=10),
+    )
+    assert [
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ] == ["calc.py:2"]
+    assert Cause.UNPARSED in outcome.causes
+
+
+def test_a_refused_second_look_reply_keeps_the_attempts_run_counts(tmp_path):
+    """CodeRabbit round 2: a test run the second look made still counts
+    when its reply is refused and the first answer stands."""
+    source, the_job = exec_source(CALC_ROUND)
+    outcome, _, _ = attempt(
+        tmp_path,
+        [
+            READ_ALL,
+            tools(("run_tests", {})),
+            final(finding()),
+            tools(("run_tests", {})),
+            final(SECOND_FINDING, lens="other-lens"),
+        ],
+        the_job=the_job, source=source, pytest_candidates=(sys.executable,),
+        limits=SECOND_LOOK,
+    )  # fmt: skip
+    assert outcome.nudges == ("second-look",)
+    assert outcome.test_runs == 2
+
+
+def test_a_second_look_whose_call_is_refused_is_not_reported(tmp_path):
+    """CodeRabbit round 2: the turn is recorded only when its call is
+    placed, so a reservation refused after it was queued (here, another
+    lens halted the review) does not report a second-look turn."""
+    spend = Spend(SECOND_LOOK.resolve())
+
+    def answer_then_halt(request):
+        spend.halt("another lens stopped the review")
+        return final(finding())
+
+    outcome, model, _ = attempt(
+        tmp_path,
+        [READ_ALL, answer_then_halt, final(SECOND_FINDING)],
+        limits=SECOND_LOOK,
+        spend=spend,
+    )
+    assert len(model.requests) == 2
+    assert "second-look" not in outcome.nudges
+    assert [
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ] == ["calc.py:2"]
+
+
 @pytest.mark.parametrize("raw", ["2", "-1", "x"])
 def test_second_looks_outside_zero_or_one_are_refused(raw):
     from atlas_reviewer.agentic_config import load_agentic_limits
