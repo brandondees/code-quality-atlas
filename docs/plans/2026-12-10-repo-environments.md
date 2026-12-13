@@ -5,8 +5,10 @@
 the service, CI first, and the non-fatal failure policy (§5) lands first,
 as D1203. Q2 answered the same day: explicit commands plus verify
 first (D1208, which adds `review_verify_commands:` and the owner-side
-validator). Q4 and Q5 stay open. Of the rest, §5's first slice and the
-CI half of validation (§4) are built.**
+validator). Q4 answered 2026-12-13: generalize the archive now, for
+any language (D1265; §9 has the design). Q5 answered the same day:
+service dependencies are in scope (§9.4). Of the rest, §5's
+first slice and the CI half of validation (§4) are built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive
 diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
 `REVIEW.md` setup line failed inside the review sandbox. The open
@@ -82,7 +84,7 @@ unknown. This plan does not need it: a validated environment makes the
 cause visible to the owner at validation time, and a CI-derived source
 (§3.1) runs the owner's own steps instead of relying on the sandbox's
 python. Whether the archive carrier can serve repos that are not
-venv-shaped is Q4.
+venv-shaped was Q4; §9 has the answer and its design.
 
 The cause, found 2026-12-12 (D1235): the Sprites 2 image was rebuilt on
 2026-12-11 (Ubuntu 26.04) and installs its languages with mise. A fresh
@@ -216,7 +218,158 @@ review is an anomaly, not an owner error, and stays a loud failure.
 3. The CI template for owner-side validation, and the default-branch
    check.
 4. CI-derived sources, with the unsupported-step policy decided first.
-5. Generalize the archive carrier beyond a venv.
+5. Generalize the archive carrier beyond a venv (Q4 answered; §9 has
+   the design and its slices).
 
-Each is its own PR. None of it is queued until the questions above are
-answered.
+Each is its own PR. An item is queued once the question it depends on is
+answered: items 1 to 3 and 5 are, and item 4 waits on its own
+unsupported-step policy.
+
+## 9. Q4 answered: a carrier for any language
+
+Brandon chose "generalize the archive now" on 2026-12-13, over keeping
+it Python-only until a real non-Python repo asks.
+
+### 9.1 What the code does today
+
+- **The archive is venv-shaped end to end.** `bake_toolchain`
+  scaffolds a venv named `atlas-toolchain` and binds `{python}` to its
+  interpreter. The manifest's only payload fields are
+  `base_interpreter` and `venv_path`. The runner extracts the payload to
+  `/opt/atlas-toolchain` and checks the guest's `readlink -f` of its
+  `bin/python3` against the recorded base (`runner._toolchain_phase`).
+- **Only the CLI path reads an archive.** `cli._toolchain_wiring`
+  reads one file named by `ATLAS_TOOLCHAIN_ARCHIVE` per process. The
+  webhook service never configures one, so every service review takes
+  the setup phase, once per lens.
+- **Neither path carries a working-directory output into the
+  checkout.** The setup phase runs from a neutral directory holding
+  only the declared files, before any checkout exists. A `pip install`
+  lands in the interpreter's own prefix, so Python works. An `npm ci`
+  leaves `node_modules` in that neutral directory, where the
+  checkout's tools never look, and the same goes for `bundle install
+  --path vendor/bundle` or a `cargo build` `target/`.
+
+So "generalize the carrier" is two problems: say which outputs a
+setup produces, and place them where the checkout's tools find them.
+The second applies to the setup phase as much as the archive, and the
+setup phase is what production runs today.
+
+### 9.2 The design
+
+1. **Declared outputs.** A new `review_setup_outputs:` key lists the
+   paths a setup leaves that the tools need. Each path is either
+   relative to the checkout (`node_modules`, `vendor/bundle`) or to
+   the runner's home (`~/.cargo`, `~/.m2`). Paths follow the
+   `review_setup_files:` grammar (no absolute paths, no `..`), with
+   `~/` as the only extra spelling. The outputs join the spec
+   identity. With no such line, today's behavior holds exactly: a
+   Python setup's installs land in the interpreter's prefix.
+2. **Setup runs where the review will look.** The setup working
+   directory becomes the checkout's own path, holding only the
+   declared files, with `HOME` set to the runner's home. The source
+   unpack then merges the PR's files into that directory instead of
+   creating it fresh, so the outputs stay where they were made. A
+   path a tool embeds at install time is the path the review sees,
+   and nothing is relocated. Two cases the merge must settle:
+   - *A declared setup file the PR deletes.* The setup files come
+     from the default branch, so the merge removes every declared
+     setup file the PR's tree does not carry. The checkout's file set
+     then matches the PR, and the outputs are untouched.
+   - *A PR file under a declared output path* (a tracked file inside
+     `node_modules`). The PR's file can't be shown without
+     overwriting the output, and the output can't be kept without
+     hiding the PR's file. So the review treats its environment as
+     `failing`: it runs without tool evidence under the §5 banner
+     (D1203), and the note names the colliding path.
+3. **Format 2 manifest.** The manifest lists its payload roots, each
+   a kind (`toolchain`, `checkout` or `home`) and a relative path.
+   A `python` block (`base_interpreter`, `venv_path`) appears only
+   when a venv root does, and the interpreter check runs only then.
+   Format 1 archives still parse, read as one `toolchain` root with a
+   `python` block. The parse holds every root to the same
+   no-traversal, single-top-level rules it holds today.
+4. **The bake runs on a setup Sprite.** A setup Sprite uses the
+   review image at the review paths, so its outputs match by
+   construction. The CLI's trusted-host bake stays as it is, for
+   Python archives only, where the interpreter check already covers
+   the host mismatch.
+5. **Size.** The 48 MiB cap fits a venv. A `node_modules` or a Rust
+   `target/` often won't fit. The cap becomes a named limit the
+   format 2 manifest is checked against, and any raise is a
+   decision of its own, recorded with the measured sizes that
+   justify it.
+
+### 9.3 Slices, in order
+
+1. **Outputs on the setup phase.** Add the `review_setup_outputs:`
+   parse and identity, run the setup in the checkout path with `HOME`
+   set, and merge the source unpack into that directory (with §9.2's
+   deletion and collision rules). Widen the command argument grammar
+   to accept relative paths with `/` (still no leading `/` and no
+   `..`), since `bundle install --path vendor/bundle` and similar
+   commands need it and today's grammar refuses `/` in arguments.
+   Mirror all of it in `env_validate`. This alone lets a Node or Ruby
+   repo get tool evidence in production, with no archive involved.
+2. **Format 2 archives.** Add the manifest roots, the parse, the
+   multi-root extract (format 1 still read), and the bake on a setup
+   Sprite from the CLI.
+3. **The service's own archive.** Add a per-repo store keyed by
+   identity, baked when the default branch's identity has no archive.
+   Until it exists, reviews take slice 1's setup phase, and §4's
+   verify gate decides whether an archive is used. The storage choice
+   and the deploy both need Brandon's OK.
+
+### 9.4 Q5 answered: service dependencies are in
+
+Brandon chose "include service dependencies" on 2026-12-13, over
+offline-after-setup only and over package installs only. A repo's
+integration tests that need a database or a cache count as dev
+tooling in the first version.
+
+1. **Declared services.** A `review_services:` key lists commands that
+   start long-running processes (`postgres -D ...`, `redis-server
+   --port 6379`), in the setup command grammar. Their binaries come
+   from the setup or the archive like any other tool. The services
+   join the spec identity.
+2. **Started after the flip, inside the runner.** Services start once
+   per runner, after the deny-all flip and the egress proof, and
+   before the first lens tool runs. They bind loopback only. Deny-all
+   and the in-guest lockdown both leave loopback working, so a test
+   reaches `localhost:5432` and nothing else changes. A service runs
+   as the same unprivileged user the lens tools do, so it gets no
+   more reach than they already have: the policy is set through the
+   Sprites API, and the lockdown's sudo grant only deletes routes
+   (D1217).
+3. **Ready means a verify command passed.** Each service declares no
+   health protocol of its own. Readiness is the spec's verify
+   commands, run after the services start (`pg_isready`, a test that
+   connects). §4's validation and the D1208 validator run the same
+   order: setup, start the services, then verify.
+4. **Bounded, and stopped with the runner.** Services count against
+   the runner's memory limit (`runner.MEMORY_LIMIT_MB`, 1024 today).
+   Verify catches only an overrun that happens while verify runs. A
+   later one, a lens tool pushing a running service over the limit,
+   is caught by the runner: after each tool run it checks that every
+   declared service process is still alive. A dead service marks the
+   environment `failing` for the rest of the review, later tool calls
+   report the environment as unavailable, and the review's notes name
+   the service. That check covers service deaths only. If the kernel
+   kills the lens tool and the service survives, the overrun shows up
+   as that tool's own failed run, like a tool killed for any other
+   reason. Which process the kernel picks under the shared limit is
+   not established yet: slice 4 measures it on a Sprite before it
+   relies on either path. Any raise of the limit is its own decision. The runner is destroyed after the review, which
+   stops every service. No state outlives a runner.
+5. **Data seeding is the repo's own business.** Setup runs before
+   the services start, so a migration or seed that connects to one
+   can't be a setup command. Verify commands run in their declared
+   order after the services start, so a seed goes first in the
+   verify list, ahead of the checks that rely on it. The service
+   provides no fixture mechanism.
+
+This adds a fourth slice after §9.3's three: services on the setup
+phase path (`review_services:`, start after the flip, verify after
+start, the validator's order). It depends on slice 1's checkout-path
+setup, because a service's data directory usually lives under a
+declared output.
