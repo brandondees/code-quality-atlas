@@ -46,6 +46,7 @@ from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.attestation import AttemptLedger
+from atlas_reviewer.attribution import Attribution
 from atlas_reviewer.bench_fetch import (
     VERSIONS as AACR_VERSIONS,
 )
@@ -527,6 +528,7 @@ def _select_provider(
     openrouter: Callable[[str, CallLimits], OpenRouterProvider],
     telemetry: Telemetry,
     limits: CallLimits,
+    event: PrEvent | None = None,
 ) -> ModelProvider:
     if args.provider == "offline":
         return OfflineProvider()
@@ -563,6 +565,12 @@ def _select_provider(
             )
         )
         provider.byok_source = funding_byok(env)
+        attribution = Attribution.from_env(env, getattr(args, "command", ""))
+        if event is not None:
+            attribution = attribution.for_pull_request(
+                event.repo, event.pr_number, event.head_sha
+            )
+        provider.attribution = attribution
     telemetry.span("model preflight", "key status", provider.preflight)
     return provider
 
@@ -995,6 +1003,7 @@ def _cmd_review(args: argparse.Namespace, run: _Run) -> int:
             args.openrouter_factory,
             telemetry,
             CallLimits(max_calls=args.max_model_calls),
+            event,
         )
         if args.dry_run:
             wiring = _dry_run_wiring(
@@ -1417,7 +1426,12 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             bridge_root = str(Path(scratch) / "bridge")
         else:
             provider = _select_provider(
-                args, env, args.openrouter_factory, telemetry, _picker_limits(limits)
+                args,
+                env,
+                args.openrouter_factory,
+                telemetry,
+                _picker_limits(limits),
+                event,
             )
             if not isinstance(provider, (OpenRouterProvider, TenantEndpointProvider)):
                 raise UsageError(
@@ -3080,6 +3094,7 @@ def _self_test_model(
     try:
         provider = factory(key, CallLimits())
         provider.configure(model_route(env))
+        provider.attribution = Attribution.from_env(env, "self-test")
         telemetry.span("self-test", "model key status", provider.preflight)
         telemetry.span("self-test", "model route", provider.load_terms)
     except PricingUnknownError:
@@ -4717,6 +4732,7 @@ def _bench_provider(
             UrllibTransport(), key, limits=CallLimits(), model_id=model_id
         )
     provider.key_ceiling = _key_ceiling(args, run.env)
+    provider.attribution = Attribution.from_env(run.env, getattr(args, "command", ""))
     try:
         provider.preflight()
     except BoundaryError as exc:

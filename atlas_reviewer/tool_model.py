@@ -641,6 +641,7 @@ def _payload(
             exclude=False,
         )
     )
+    payload.update(provider.attribution.body_fields())
     return payload
 
 
