@@ -354,7 +354,12 @@ tooling in the first version.
    declared service process is still alive. A dead service marks the
    environment `failing` for the rest of the review, later tool calls
    report the environment as unavailable, and the review's notes name
-   the service. Any raise of the limit is its own decision. The runner is destroyed after the review, which
+   the service. That check covers service deaths only. If the kernel
+   kills the lens tool and the service survives, the overrun shows up
+   as that tool's own failed run, like a tool killed for any other
+   reason. Which process the kernel picks under the shared limit is
+   not established yet: slice 4 measures it on a Sprite before it
+   relies on either path. Any raise of the limit is its own decision. The runner is destroyed after the review, which
    stops every service. No state outlives a runner.
 5. **Data seeding is the repo's own business.** Setup runs before
    the services start, so a migration or seed that connects to one
