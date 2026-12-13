@@ -52,7 +52,10 @@ from atlas_reviewer.github_auth import (
     DIFF_READ_PERMISSIONS,
     POST_PERMISSIONS,
     POST_WRITABLE,
+    STATUS_CHECK_PERMISSIONS,
+    STATUS_CHECK_WRITABLE,
     AppInstallationTokens,
+    PermissionRefusedError,
     normalize_pem_key,
 )
 from atlas_reviewer.http import HttpResponse, Transport
@@ -87,6 +90,7 @@ from atlas_reviewer.service import (
     PostAuthError,
     PostHookMissing,
     PostNotCurrent,
+    PostPermissionRefused,
     PostRejected,
     RateLimited,
     before_send,
@@ -162,6 +166,33 @@ _ATTEMPT_DEADLINE_S = 45.0
 # The rest of the attempt deadline stays the review create's, including
 # the body-only retry.
 _OPTIONAL_READS_BUDGET_S = 15.0
+# The fallback channels a review takes when the App may not post it
+# (DPOSTREF). The check run is its own, named apart from the status
+# layer's `atlas-reviewer` run, because that module posts fixed text only
+# and this one carries the review. GitHub's OpenAPI description caps a
+# check run's output `summary` and `text` at 65535 "characters", a unit
+# its own tracker says may be bytes (github/rest-api-description#5399),
+# so the text is cut to that many UTF-8 bytes. The commit status
+# description is fixed text kept under 140 characters, the cap older REST
+# docs stated; the current docs say only "a short description".
+FALLBACK_CHECK_NAME = "atlas-reviewer review"
+FALLBACK_STATUS_CONTEXT = "atlas-reviewer/review"
+FALLBACK_CHANNEL_CHECK = "check run"
+FALLBACK_CHANNEL_STATUS = "commit status"
+_CHECK_TEXT_MAX = 65535
+_STATUS_DESCRIPTION_MAX = 140
+STATUS_WRITE_PERMISSIONS: Mapping[str, str] = {"statuses": "write"}
+STATUS_WRITE_WRITABLE = frozenset({"statuses"})
+_FALLBACK_SUMMARY = (
+    "The GitHub App is not allowed to post pull request reviews here (it "
+    "needs Pull requests: write), so this review is published as a check "
+    "run instead. It is advisory, like the review it stands in for."
+)
+# A mint GitHub answers with one of these, not rate-limited, means the
+# installation will not serve the posting token at all: 403 (refused or
+# suspended), 404 (no such installation for this App), 422 (a permission
+# or repository the installation was not granted).
+_MINT_REFUSALS = frozenset({403, 404, 422})
 # A rate-limit header longer than this is capped so one response cannot
 # stall the machine for hours.
 _MAX_RETRY_AFTER_S = 900.0
@@ -946,6 +977,8 @@ class ReviewPoster:
         bot_login: str = "",
         diff_tokens: TokenSource | None = None,
         state_dir: Path | None = None,
+        check_tokens: TokenSource | None = None,
+        status_tokens: TokenSource | None = None,
     ) -> None:
         self._transport = transport
         self._tokens = tokens
@@ -969,6 +1002,12 @@ class ReviewPoster:
         # only these reads. None shares the posting token (the tests'
         # direct constructions).
         self._diff_tokens = diff_tokens or tokens
+        # The fallback channels' own mints (DPOSTREF): `checks: write` and
+        # `statuses: write`, each asked for only when the App refused the
+        # posting token, and each its own token so the posting token's
+        # scope stays pull_requests only. None skips that channel.
+        self._check_tokens = check_tokens
+        self._status_tokens = status_tokens
         # One poster is shared by every worker. The attempt deadline is
         # per thread so one worker finishing cannot clear another's.
         self._attempt = threading.local()
@@ -1361,6 +1400,123 @@ class ReviewPoster:
             f"{event.pr_number}/reviews?per_page=100"
         )
 
+    def publish_fallback(
+        self, event: PrEvent, report: ReviewReport
+    ) -> tuple[tuple[str, ...], str]:
+        """Publish a review the App may not post (DPOSTREF): first as a
+        completed, neutral check run carrying the same scrubbed body the
+        review would have had, and, when that is refused too, as a commit
+        status naming the outcome in one fixed sentence. Returns the
+        channels that took it (one at most, or none) and what each refused
+        channel answered. It never raises and never retries: each refusal
+        is the installation's grant, and the worker logs the gap.
+
+        A channel already recorded in the post ledger for this head is not
+        written again, so a re-post of the same head after a restart does
+        not stack a second check run."""
+        key = post_key(event)
+        base = f"{key} error" if report.review_error else key
+        errors: list[str] = []
+        channels = (
+            (FALLBACK_CHANNEL_CHECK, self._check_tokens, self._fallback_check),
+            (FALLBACK_CHANNEL_STATUS, self._status_tokens, self._fallback_status),
+        )
+        for channel, tokens, write in channels:
+            if tokens is None:
+                continue
+            ledger_key = f"{base} fallback {channel}"
+            if self._ledger.seen(ledger_key) is not None:
+                return (channel,), "; ".join(errors)
+            try:
+                record_id = write(event, report, key, tokens)
+            except Exception as exc:  # noqa: BLE001 -- a refused channel tries the next one
+                errors.append(f"{channel}: {type(exc).__name__}: {exc}")
+                continue
+            try:
+                self._ledger.record(ledger_key, record_id)
+            except Exception as exc:  # noqa: BLE001 -- the channel already took the review
+                errors.append(f"{channel} ledger: {type(exc).__name__}: {exc}")
+            return (channel,), "; ".join(errors)
+        return (), "; ".join(errors)
+
+    def _fallback_check(
+        self, event: PrEvent, report: ReviewReport, key: str, tokens: TokenSource
+    ) -> int:
+        body = render_comment(
+            report, key, self._scrub, delta_from=event.delta_from, placements=None
+        )
+        encoded = body.encode("utf-8")
+        if len(encoded) > _CHECK_TEXT_MAX:
+            head = encoded[:_CHECK_TEXT_MAX].decode("utf-8", errors="ignore")
+            cut = head.rfind("\n")
+            body = head[:cut] if cut > 0 else head
+        payload = {
+            "name": FALLBACK_CHECK_NAME,
+            "head_sha": event.head_sha,
+            "status": "completed",
+            "conclusion": "neutral",
+            "output": {
+                "title": "Atlas review",
+                "summary": _FALLBACK_SUMMARY,
+                "text": body,
+            },
+        }
+        response = self._fallback_write(
+            tokens, f"{self._repo_url(event)}/check-runs", payload
+        )
+        return _created_id(response, "check run")
+
+    def _fallback_status(
+        self, event: PrEvent, report: ReviewReport, key: str, tokens: TokenSource
+    ) -> int:
+        if report.review_error:
+            head = "Atlas review skipped (model access unavailable)"
+        else:
+            count = len(report.findings)
+            head = f"Atlas review finished with {count} finding(s)"
+        description = (
+            f"{head}; the App may not post reviews here (needs Pull requests: write)"
+        )[:_STATUS_DESCRIPTION_MAX]
+        payload = {
+            "state": "success",
+            "context": FALLBACK_STATUS_CONTEXT,
+            "description": description,
+        }
+        response = self._fallback_write(
+            tokens,
+            f"{self._repo_url(event)}/statuses/{quote(event.head_sha, safe='')}",
+            payload,
+        )
+        return _created_id(response, "commit status")
+
+    def _fallback_write(
+        self, tokens: TokenSource, url: str, payload: Mapping[str, object]
+    ) -> HttpResponse:
+        """One fallback write, with a token the caller's channel minted.
+        Any refusal raises with the status code only: a response body is
+        never echoed into the log."""
+        token = tokens.token()
+        response = self._transport.request(
+            "POST",
+            url,
+            {
+                "Authorization": f"Bearer {token}",
+                "Accept": _JSON_ACCEPT,
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "code-quality-atlas-reviewer",
+                "Content-Type": "application/json",
+            },
+            json.dumps(payload).encode(),
+            self._timeout_s,
+        )
+        if not 200 <= response.status < 300:
+            raise BoundaryError(f"HTTP {response.status}")
+        return response
+
+    def _repo_url(self, event: PrEvent) -> str:
+        owner, name = event.repo.split("/", 1)
+        return f"{self._api_url}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+
     def remove_requested_reviewer(self, event: PrEvent, identity: str) -> bool:
         """Remove the pending review request a native trigger left
         (issue #1052): ``DELETE /repos/{repo}/pulls/{number}/requested_
@@ -1454,15 +1610,7 @@ class ReviewPoster:
         limit = getattr(source, "limit_timeout", None)
         if limit is not None and cap is not None:
             limit(cap)
-        try:
-            token = source.token()
-        except BoundaryError as exc:
-            response = getattr(exc, "response", None)
-            if isinstance(response, HttpResponse):
-                _raise_for_status(response, "GitHub App token mint")
-            if "HTTP 401" in str(exc):
-                raise PostAuthError(str(exc)) from None
-            raise
+        token = _mint(source)
         remaining = self._remaining()
         if remaining is not None and remaining <= 0:
             raise BoundaryError("post attempt deadline")
@@ -1489,6 +1637,30 @@ class ReviewPoster:
         )
 
 
+def _mint(source: TokenSource) -> str:
+    """The token, with a refused mint mapped to the worker's outcomes: a
+    token minted without the write, or a mint the installation refuses
+    (`_MINT_REFUSALS`, not rate-limited), is `PostPermissionRefused` --
+    the App may not post here, and the worker publishes the review
+    elsewhere (DPOSTREF); a bad credential is `PostAuthError`; a rate
+    limit waits."""
+    try:
+        return source.token()
+    except PermissionRefusedError as exc:
+        raise PostPermissionRefused(f"GitHub App token mint: {exc}") from None
+    except BoundaryError as exc:
+        response = getattr(exc, "response", None)
+        if isinstance(response, HttpResponse):
+            if response.status in _MINT_REFUSALS and not _rate_limited(response):
+                raise PostPermissionRefused(
+                    f"GitHub App token mint HTTP {response.status}"
+                ) from None
+            _raise_for_status(response, "GitHub App token mint")
+        if "HTTP 401" in str(exc):
+            raise PostAuthError(str(exc)) from None
+        raise
+
+
 def _raise_for_status(response: HttpResponse, what: str) -> None:
     if 200 <= response.status < 300:
         return
@@ -1503,8 +1675,12 @@ def _raise_for_status(response: HttpResponse, what: str) -> None:
         raise RateLimited(f"{what} HTTP {response.status}", wait)
     if response.status == 429 or (response.status == 403 and wait is not None):
         raise RateLimited(f"{what} HTTP {response.status}", wait or 0.0)
-    if response.status in {401, 403}:
-        raise PostAuthError(f"{what} HTTP {response.status}")
+    if response.status == 403:
+        # Not a rate limit (both shapes are handled above): GitHub refusing
+        # this token the endpoint, "Resource not accessible by integration".
+        raise PostPermissionRefused(f"{what} HTTP 403")
+    if response.status == 401:
+        raise PostAuthError(f"{what} HTTP 401")
     raise BoundaryError(f"{what} HTTP {response.status}")
 
 
@@ -1538,12 +1714,31 @@ def _retry_wait(response: HttpResponse) -> float | None:
     return None
 
 
+def _rate_limited(response: HttpResponse) -> bool:
+    """True when GitHub is asking the caller to wait rather than refusing:
+    a wait header with no budget left, a 429, or a secondary limit."""
+    return _retry_wait(response) is not None or (
+        response.status in {403, 429} and _secondary_limit(response)
+    )
+
+
 def _secondary_limit(response: HttpResponse) -> bool:
     try:
         text = response.body.decode("utf-8", errors="replace").lower()
     except (UnicodeError, AttributeError):
         return False
     return "secondary rate limit" in text
+
+
+def _created_id(response: HttpResponse, what: str) -> int:
+    try:
+        data = json.loads(response.body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise BoundaryError(f"GitHub {what} create returned non-JSON") from exc
+    value = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise BoundaryError(f"GitHub {what} create returned no id")
+    return value
 
 
 def _marked(item: object, marker: str, sha: str, bot_login: str) -> int | None:
@@ -1650,16 +1845,46 @@ def publisher_from_env(
         repositories=repository_names(allowlist),
     )
     sources = (*sources, diff_tokens.secrets)
+    # The fallback channels' mints (DPOSTREF), used only when the App
+    # refuses the posting token. An App that grants neither write refuses
+    # these too, and the worker then keeps the review in the service log.
+    check_tokens = AppInstallationTokens(
+        transport,
+        clock,
+        app_id=app_id,
+        private_key=private_key,
+        installation_id=int(installation),
+        permissions=STATUS_CHECK_PERMISSIONS,
+        writable=STATUS_CHECK_WRITABLE,
+        repositories=repository_names(allowlist),
+    )
+    status_tokens = AppInstallationTokens(
+        transport,
+        clock,
+        app_id=app_id,
+        private_key=private_key,
+        installation_id=int(installation),
+        permissions=STATUS_WRITE_PERMISSIONS,
+        writable=STATUS_WRITE_WRITABLE,
+        repositories=repository_names(allowlist),
+    )
+    sources = (*sources, check_tokens.secrets, status_tokens.secrets)
     redactor = Redactor(known_secrets=tuple(known), sources=sources)
     return ReviewPoster(
         transport,
         tokens,
         PostLedger(state_dir / "posted.json"),
         lambda text: redactor(text).text,
-        secrets=tokens.secrets,
+        secrets=lambda: (
+            *tokens.secrets(),
+            *check_tokens.secrets(),
+            *status_tokens.secrets(),
+        ),
         bot_login=f"{slug}[bot]",
         diff_tokens=diff_tokens,
         state_dir=state_dir,
+        check_tokens=check_tokens,
+        status_tokens=status_tokens,
     )
 
 
