@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -560,3 +561,16 @@ def test_a_run_with_no_fixture_says_so_rather_than_blaming_the_file(tmp_path):
     assert code == 0, stderr.getvalue()
     skipped = json.loads(stdout.getvalue())["runs"][0]["skipped"]
     assert skipped[0]["reason"].endswith("no fixture for this run's head)")
+
+
+def test_fixture_heads_read_at_the_given_limits(tmp_path):
+    from atlas_reviewer.reviewbench import load_fixture_heads
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+
+    run = load_run(_run(tmp_path / "runs", [_whole()]))
+    fixtures = tmp_path / "fx"
+    _fixture(fixtures / "mine", {"src/app.py": _APP})
+    assert HEAD in load_fixture_heads(fixtures, [run], DEFAULT_UNPACK)
+    tiny = replace(DEFAULT_UNPACK, max_archive_bytes=10)
+    with pytest.raises(EvalFormatError, match="refused"):
+        load_fixture_heads(fixtures, [run], tiny)

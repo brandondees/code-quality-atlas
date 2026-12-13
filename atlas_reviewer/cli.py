@@ -650,6 +650,9 @@ class _Run:
     # The off-route calls that sink's guard caught, one message each,
     # named after the run has written what it has.
     off_route: list[str] = field(default_factory=list)
+    # The model a tier switch (D1172) moved the live review to, for the
+    # run file; None when the configured model stood.
+    tier_model: str | None = None
 
 
 def _review_lock(
@@ -1484,6 +1487,8 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             tier_provider,
             installation.tier_floor,
         )
+        # A dry run has no provider, so its tier choice moved no model.
+        run.tier_model = None if tier_provider is None else tier.model
         # S7 (D88): the repo's proposed additions to the #734
         # execution-tool allow-list, read from the default-branch
         # REVIEW.md -- proposals that only ever become operator-approval
@@ -3968,13 +3973,18 @@ def _cmd_eval_parity(args: argparse.Namespace, run: _Run) -> int:
     return EXIT_OK if report["gate_pass"] else 1
 
 
-def _run_file_model(args: argparse.Namespace, env: Mapping[str, str]) -> str:
-    """The model a run file records: the one asked for, else the
-    environment's, else OpenRouter's default when the run went live
-    there (a live run once recorded "recorded-fixture", which mislabels
-    it), and "recorded-fixture" for a scripted or tenant run."""
+def _run_file_model(
+    args: argparse.Namespace, env: Mapping[str, str], tier_model: str | None = None
+) -> str:
+    """The model a run file records: the one asked for, else the model a
+    tier switch moved the live review to, else the environment's, else
+    OpenRouter's default when the run went live there (a live run once
+    recorded "recorded-fixture", which mislabels it), and
+    "recorded-fixture" for a scripted or tenant run."""
     if args.model:
         return str(args.model)
+    if tier_model:
+        return tier_model
     if env.get("ATLAS_MODEL"):
         return env["ATLAS_MODEL"]
     if getattr(args, "provider", None) == "openrouter" and getattr(
@@ -3997,7 +4007,9 @@ def _cmd_bench_export_reviewbench(args: argparse.Namespace, run: _Run) -> int:
         heads = (
             None
             if args.fixtures is None
-            else reviewbench_heads(Path(args.fixtures), recorded)
+            else reviewbench_heads(
+                Path(args.fixtures), recorded, _configured_source_limits(run.env)
+            )
         )
         summary = reviewbench_write(recorded, pulls, args.agent, Path(args.out), heads)
     except EvalFormatError as exc:
@@ -5702,7 +5714,7 @@ def _write_eval_run_file(
             file=run.err,
         )
         return
-    model = _run_file_model(args, run.env)
+    model = _run_file_model(args, run.env, run.tier_model)
     payload = _run_file_from(
         review,
         load_event(Path(args.event)),

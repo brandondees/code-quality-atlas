@@ -45,6 +45,7 @@ from typing import Any
 from atlas_reviewer.eval_harness import EvalFormatError
 from atlas_reviewer.parity_key import CitedFinding, ParityRun, load_run
 from atlas_reviewer.quotes import MIN_FRAGMENT_CHARS, QuoteSource, read_sources
+from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _AGENT = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
@@ -122,13 +123,17 @@ def load_manifest(path: Path) -> dict[str, CorpusPull]:
     return pulls
 
 
-def load_fixture_heads(path: Path, runs: Sequence[ParityRun]) -> dict[str, HeadFiles]:
+def load_fixture_heads(
+    path: Path, runs: Sequence[ParityRun], limits: UnpackLimits = DEFAULT_UNPACK
+) -> dict[str, HeadFiles]:
     """The head files each run's whole-file findings cite, keyed by head
     commit, read from the eval fixtures under ``path``: each fixture is a
     directory whose ``snapshot.json`` names its `head_sha` and whose
     ``source.tar.gz`` is the head tree. A run with no fixture, or no
     whole-file finding, gets no entry. The tree is read through the
-    quote checks' own fail-closed archive check."""
+    quote checks' own fail-closed archive check, at ``limits`` (the
+    run's configured source caps, so a fixture `eval-run` accepted is not
+    refused here at a default cap)."""
     if not path.is_dir():
         raise EvalFormatError(f"fixtures are not a directory: {path}")
     wanted: dict[str, set[str]] = {}
@@ -155,7 +160,7 @@ def load_fixture_heads(path: Path, runs: Sequence[ParityRun]) -> dict[str, HeadF
             tarball = (fixture / "source.tar.gz").read_bytes()
         except OSError as exc:
             raise EvalFormatError(f"fixture {fixture}: {exc}") from exc
-        sources = read_sources(tarball, "", wanted[head])
+        sources = read_sources(tarball, "", wanted[head], limits)
         if sources.unreadable:
             raise EvalFormatError(f"fixture {fixture}: {sources.unreadable}")
         heads[head] = sources.head
