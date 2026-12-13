@@ -293,11 +293,18 @@ setup phase is what production runs today.
    directory. Before the deny-all flip, the runner moves each
    checkout-relative output to a fixed outputs root, so a fork of a
    prepared base finds it at the same path. The root is owned by the
-   runner's root user and not writable by the non-root user the tests
-   run as. Each execution copy then gets its own hard-linked tree of
+   runner's root user, and the move strips group and other write bits
+   from everything under it, so no file there is writable by the
+   non-root user the tests run as, whatever mode the setup left. Each execution copy then gets its own hard-linked tree of
    each output at the output's path (`cp -al`, or a full copy when the
    root and the copy are on different filesystems), not one symlink
-   into the root. Two things follow. A relative symlink inside an
+   into the root. A hard link shares its file's inode, so a mode
+   change on the copy's link changes the root's file: the placement
+   runs after the copy's own `chmod -R a+rwX` in
+   `stage_copy_steps`, never before it, and nothing changes modes or
+   owners in the copy after it. Slice 1's tests pin that order and
+   check that the root's files are not writable by others. Two things
+   follow. A relative symlink inside an
    output, such as npm's workspace link
    `node_modules/@s/foo -> ../../packages/foo`, resolves inside the
    copy, against the PR's own package. And what a run writes stays in
