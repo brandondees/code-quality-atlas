@@ -740,7 +740,7 @@ a read-only installation token, `ATLAS_MODEL`, `ATLAS_MODEL_FAST`,
 `ATLAS_KEY_CEILING_USD`, the agentic limit variables (D68's per-lens
 knobs and `ATLAS_REVIEW_CEILING_USD` included; the one-shot command
 ignores them), `ATLAS_DEPLOY_ENV` and `FLY_APP_NAME` (the deployment its
-OpenRouter calls name, D1252), and the process basics.
+OpenRouter calls name, D1253), and the process basics.
 It does not receive the webhook secret, the App private key, or a Fly API
 token. Exit 0, 4 and 5 are finished
 reviews and are posted. Any other exit posts no review; the failure or

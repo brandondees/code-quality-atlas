@@ -290,7 +290,7 @@ def test_the_live_provider_uses_the_model_flag_and_one_provider(tmp_path):
         CallLimits(max_calls=3),
     )
     assert held["provider"].byok_source is True
-    # The deployment, the command and the event's pull request (D1252).
+    # The deployment, the command and the event's pull request (D1253).
     cli._select_provider(
         args,
         {**env, "FLY_APP_NAME": "atlas-reviewer-service"},

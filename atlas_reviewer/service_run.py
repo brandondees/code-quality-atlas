@@ -146,7 +146,7 @@ _CHILD_ALLOWED = frozenset(
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
         MODEL_KEY_ENV,
-        # Which deployment the review's OpenRouter calls name (D1252):
+        # Which deployment the review's OpenRouter calls name (D1253):
         # settings, not credentials.
         ENV_DEPLOY_ENV,
         FLY_APP_NAME,
