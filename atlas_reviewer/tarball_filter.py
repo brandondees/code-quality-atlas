@@ -17,6 +17,7 @@ is exactly the reported case: the bytes were dead weight either way.
 
 from __future__ import annotations
 
+import gzip
 import io
 import tarfile
 
@@ -57,7 +58,12 @@ def strip_unreviewable_binaries(data: bytes) -> bytes:
             if len(kept) == len(members):
                 return data
             out = io.BytesIO()
-            with tarfile.open(fileobj=out, mode="w:gz") as dst:
+            # mtime=0: the gzip header otherwise stamps the current second,
+            # so the same input repacked twice gave different bytes.
+            with (
+                gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz,
+                tarfile.open(fileobj=gz, mode="w") as dst,
+            ):
                 for member in kept:
                     extracted = src.extractfile(member) if member.isfile() else None
                     dst.addfile(member, extracted)

@@ -324,6 +324,81 @@ Read it by hand before a deploy that must not wait, or that should not
 start until a review is done:
 `curl -s https://atlas-reviewer-service.fly.dev/status`.
 
+### Automatic deploys (D1261)
+
+[`deploy-reviewer.yml`](../.github/workflows/deploy-reviewer.yml) deploys
+both reviewer apps after `ci` passes on a push to `main`, again hourly as a
+catch-up, and by hand from the Actions tab. It runs
+[`tooling/reviewer_deploy.py`](../tooling/reviewer_deploy.py), which:
+
+- deploys only a commit on `main` with a successful push run of `ci`.
+- deploys nothing when both apps already run the commit (it still checks
+  them healthy, and fails the run if not), when a newer commit is already
+  live, or when nothing the image is built from changed (the Dockerfile's
+  `COPY` sources, the Dockerfile, `.dockerignore` and the two fly
+  configs). `force` on a manual run skips only the last check. An app on
+  mixed images defers the run, forced or not, since there would be no one
+  image to roll back to: put it on one image by hand first.
+- waits out a release still in progress on either app (a hand deploy),
+  then waits until `/status` says `idle` and no worker Machine is
+  `started`. After 40 minutes of reviews it stops as `deferred` and the
+  next hourly run tries again rather than cut a review short. It looks
+  for a started worker once more just before replacing the workers.
+  Nothing stops the service from handing out a new review while the
+  deploy itself runs (a minute or two), so a review that starts in that
+  window can still be interrupted.
+- deploys the workers, then the service, each with `--image-label
+  main-<sha8>`.
+- checks that every worker carries the new image, and that the service
+  Machine is `started` on it with its checks passing and `/health`
+  answering 200 three times in a row. A service Machine left stopped is
+  started once first.
+- on any failure, deploys both apps' previous images again, with the fly
+  configs they were deployed with (read from Fly before the deploy, or
+  from the commit the image came from; with neither, the run defers),
+  and fails the run. The service
+  goes back first; the workers wait up to 40 minutes for a review that
+  started on a new worker, then are replaced anyway.
+
+Only one deploy runs at a time (the workflow's `reviewer-deploy`
+concurrency group). **Start a deploy with the workflow, not `fly deploy`**,
+so it takes the same turn:
+
+```sh
+gh api -X POST repos/brandondees/code-quality-atlas/actions/workflows/deploy-reviewer.yml/dispatches \
+  -f ref=main                                  # main's head
+# or: -f ref=main -f 'inputs[sha]=<full sha>' -f 'inputs[force]=true'
+```
+
+Each run's summary names its outcome: `deployed main-<sha8>`, `skipped:
+...`, `deferred: ...` or `failed: rolled back`.
+
+One-time setup, by the repository owner, from a machine logged in to both
+Fly and GitHub. The tokens go straight from `fly` into the secret and are
+never printed:
+
+```sh
+REPO=brandondees/code-quality-atlas
+# The environment, usable only from main: a dispatch from another branch
+# runs that branch's copy of the workflow, so the rule must live here.
+gh api -X PUT "repos/$REPO/environments/reviewer-production" \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST "repos/$REPO/environments/reviewer-production/deployment-branch-policies" \
+  -f name=main -f type=branch
+fly tokens create deploy -a atlas-reviewer-service -n gha-deploy -x 8760h \
+  | gh secret set FLY_DEPLOY_TOKEN_SERVICE --env reviewer-production -R "$REPO"
+fly tokens create deploy -a atlas-reviewer-workers -n gha-deploy -x 8760h \
+  | gh secret set FLY_DEPLOY_TOKEN_WORKERS --env reviewer-production -R "$REPO"
+```
+
+Until both secrets exist every run ends `skipped: no deploy token`. To stop
+the automatic runs without a code change, set the repository variable
+`REVIEWER_AUTODEPLOY` to `off` (`gh variable set REVIEWER_AUTODEPLOY --body
+off -R "$REPO"`); a manual run still works. The tokens expire after a year
+(`-x 8760h`): runs then fail at the first fly call, and the fix is the two
+`fly tokens create` lines again.
+
 ### The periodic self-test
 
 `/health` says the process is up; it does not say a review could run. The

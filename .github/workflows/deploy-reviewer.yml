@@ -1,0 +1,151 @@
+name: deploy-reviewer
+
+# Deploys the reviewer's Fly apps (atlas-reviewer-workers, then
+# atlas-reviewer-service) once CI has passed on main (D1261). The steps that
+# make a deploy safe -- skip when nothing the image is built from changed,
+# wait for running reviews, verify, roll back -- live in
+# tooling/reviewer_deploy.py; this file decides when it runs and on which
+# commit. Runbook: atlas_reviewer/deploy-service.md, "Automatic deploys".
+on:
+  # After CI finishes on a push to main. The job's `if:` keeps only a
+  # successful run of a push to this repository's main: a fork's pull
+  # request can carry a branch named main, and workflow_run fires for it too.
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  # Catch-up: a deploy deferred because reviews kept running, or a CI run
+  # cancelled by a newer push, is picked up within the hour.
+  schedule:
+    - cron: "17 * * * *"
+  # By hand, from the Actions tab or
+  # `gh api -X POST repos/<owner>/<repo>/actions/workflows/deploy-reviewer.yml/dispatches -f ref=main`.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit on main to deploy (default: main's head)"
+        required: false
+        default: ""
+      force:
+        description: "Deploy even when nothing the image is built from changed"
+        type: boolean
+        default: false
+
+# One deploy at a time, ever. A run that arrives while one deploys waits; a
+# newer arrival replaces a waiting one (GitHub keeps one pending run per
+# group), which is what we want: the newest commit is the one to deploy.
+concurrency:
+  group: reviewer-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    # The kill switch is the repository variable REVIEWER_AUTODEPLOY: `off`
+    # stops the automatic triggers; a manual dispatch still runs.
+    # github.ref is the ref the workflow file itself was read from: a
+    # dispatch from another branch runs that branch's copy of this file,
+    # which is why reviewer-production also carries a main-only
+    # deployment-branch rule (the runbook's setup).
+    if: >-
+      github.repository == 'brandondees/code-quality-atlas' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.REVIEWER_AUTODEPLOY != 'off' &&
+        (github.event_name == 'schedule' ||
+         (github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_repository.full_name == github.repository))))
+    runs-on: ubuntu-24.04
+    # Up to 30 min for a hand-started release, 40 for reviews, 35 for the
+    # service's own wait-idle, plus two builds.
+    timeout-minutes: 150
+    environment: reviewer-production
+    steps:
+      - name: Choose the commit
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_run" ]; then
+            sha="$RUN_SHA"
+          elif [ -n "${INPUT_SHA:-}" ]; then
+            sha="$(gh api "repos/$REPO/commits/$INPUT_SHA" --jq .sha)"
+          else
+            sha="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          fi
+          # Only a commit on main: a manual run's sha could name a branch
+          # commit, whose own tooling would then run with the deploy tokens.
+          on_main="$(gh api "repos/$REPO/compare/main...$sha" --jq .status)"
+          if [ "$on_main" != "identical" ] && [ "$on_main" != "behind" ]; then
+            echo "$sha is not on main ($on_main); not deploying." >> "$GITHUB_STEP_SUMMARY"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A successful `ci` run from the push of this exact commit (the
+          # workflow_run trigger already is one; the other two need the
+          # lookup). Not any `gate` check: the daily scheduled run's gate
+          # passes with the reviewer suites skipped, so it would vouch for
+          # a commit whose push run failed or was cancelled.
+          pushed="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&status=success&per_page=1" \
+            --jq .total_count)"
+          if [ "$pushed" = "0" ]; then
+            echo "No successful push CI run on $sha; not deploying." >> "$GITHUB_STEP_SUMMARY"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.target.outputs.sha != ''
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          # The whole history: the script compares the live commit with the
+          # target (ancestry, and what changed between them).
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.target.outputs.sha != ''
+        with:
+          python-version: "3.12"
+
+      - name: Install flyctl (pinned, checksum-verified)
+        if: steps.target.outputs.sha != ''
+        env:
+          FLYCTL_VERSION: "0.5.33"
+          FLYCTL_SHA256: "56468699d01cdc278ad5b6269e7f5f74bc0ab63863f96c4c1b8f0873881d6a57"
+        run: |
+          set -euo pipefail
+          url="https://github.com/superfly/flyctl/releases/download/v${FLYCTL_VERSION}/flyctl_${FLYCTL_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSL -o /tmp/flyctl.tgz "$url"
+          echo "${FLYCTL_SHA256}  /tmp/flyctl.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.fly/bin"
+          tar -xzf /tmp/flyctl.tgz -C "$HOME/.fly/bin" flyctl
+          echo "$HOME/.fly/bin" >> "$GITHUB_PATH"
+
+      - name: Deploy
+        if: steps.target.outputs.sha != ''
+        env:
+          FLY_DEPLOY_TOKEN_SERVICE: ${{ secrets.FLY_DEPLOY_TOKEN_SERVICE }}
+          FLY_DEPLOY_TOKEN_WORKERS: ${{ secrets.FLY_DEPLOY_TOKEN_WORKERS }}
+          SHA: ${{ steps.target.outputs.sha }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          # Commits from before D1261 have no deployer to run.
+          if [ ! -f tooling/reviewer_deploy.py ]; then
+            echo "$SHA predates automatic deploys (D1261); not deploying." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          args=(--sha "$SHA")
+          if [ "${FORCE:-false}" = "true" ]; then args+=(--force); fi
+          python -m tooling.reviewer_deploy "${args[@]}"

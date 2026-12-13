@@ -105,3 +105,16 @@ def test_an_unreadable_archive_is_returned_unchanged():
 def test_a_truncated_gzip_member_is_returned_unchanged():
     truncated = gzip.compress(b"short")[:4]
     assert strip_unreviewable_binaries(truncated) == truncated
+
+
+def test_repacking_is_deterministic_across_a_clock_tick(monkeypatch):
+    """The gzip header's mtime is pinned, so the same input repacks to the
+    same bytes even when the wall clock moves between calls (a CI failure
+    on #1261: two repacks a second apart differed in header byte 4)."""
+    import time
+
+    tarball = source_tarball({"app.py": b"print(1)\n", "logo.png": b"\x89PNG" * 100})
+    first = strip_unreviewable_binaries(tarball)
+    monkeypatch.setattr(time, "time", lambda: 2_000_000_000.0)
+    assert strip_unreviewable_binaries(tarball) == first
+    assert gzip.decompress(first)  # still a valid gzip stream
