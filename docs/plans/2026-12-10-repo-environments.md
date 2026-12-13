@@ -271,7 +271,17 @@ setup phase is what production runs today.
    unpack then merges the PR's files into that directory instead of
    creating it fresh, so the outputs stay where they were made. A
    path a tool embeds at install time is the path the review sees,
-   and nothing is relocated.
+   and nothing is relocated. Two cases the merge must settle:
+   - *A declared setup file the PR deletes.* The setup files come
+     from the default branch, so the merge removes every declared
+     setup file the PR's tree does not carry. The checkout's file set
+     then matches the PR, and the outputs are untouched.
+   - *A PR file under a declared output path* (a tracked file inside
+     `node_modules`). The PR's file can't be shown without
+     overwriting the output, and the output can't be kept without
+     hiding the PR's file. So the review treats its environment as
+     `failing`: it runs without tool evidence under the §5 banner
+     (D1203), and the note names the colliding path.
 3. **Format 2 manifest.** The manifest lists its payload roots, each
    a kind (`toolchain`, `checkout` or `home`) and a relative path.
    A `python` block (`base_interpreter`, `venv_path`) appears only
@@ -294,9 +304,13 @@ setup phase is what production runs today.
 
 1. **Outputs on the setup phase.** Add the `review_setup_outputs:`
    parse and identity, run the setup in the checkout path with `HOME`
-   set, and merge the source unpack into that directory. Mirror the
-   same order in `env_validate`. This alone lets a Node or Ruby repo
-   get tool evidence in production, with no archive involved.
+   set, and merge the source unpack into that directory (with §9.2's
+   deletion and collision rules). Widen the command argument grammar
+   to accept relative paths with `/` (still no leading `/` and no
+   `..`), since `bundle install --path vendor/bundle` and similar
+   commands need it and today's grammar refuses `/` in arguments.
+   Mirror all of it in `env_validate`. This alone lets a Node or Ruby
+   repo get tool evidence in production, with no archive involved.
 2. **Format 2 archives.** Add the manifest roots, the parse, the
    multi-root extract (format 1 still read), and the bake on a setup
    Sprite from the CLI.
@@ -334,12 +348,19 @@ tooling in the first version.
    order: setup, start the services, then verify.
 4. **Bounded, and stopped with the runner.** Services count against
    the runner's memory limit (`runner.MEMORY_LIMIT_MB`, 1024 today).
-   A spec whose services push the lenses' tools over it shows up as
-   a failing verify, not a killed review. Any raise of the limit is
-   its own decision. The runner is destroyed after the review, which
+   Verify catches only an overrun that happens while verify runs. A
+   later one, a lens tool pushing a running service over the limit,
+   is caught by the runner: after each tool run it checks that every
+   declared service process is still alive. A dead service marks the
+   environment `failing` for the rest of the review, later tool calls
+   report the environment as unavailable, and the review's notes name
+   the service. Any raise of the limit is its own decision. The runner is destroyed after the review, which
    stops every service. No state outlives a runner.
-5. **Data seeding is the repo's own business.** A migration or seed
-   step is a setup or verify command like any other. The service
+5. **Data seeding is the repo's own business.** Setup runs before
+   the services start, so a migration or seed that connects to one
+   can't be a setup command. Verify commands run in their declared
+   order after the services start, so a seed goes first in the
+   verify list, ahead of the checks that rely on it. The service
    provides no fixture mechanism.
 
 This adds a fourth slice after §9.3's three: services on the setup
