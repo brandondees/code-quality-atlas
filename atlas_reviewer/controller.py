@@ -200,7 +200,7 @@ def run_review(event: PrEvent, deps: Deps, config: ReviewConfig) -> ReviewOutcom
         config.ingest,
         collected,
     )
-    runner, tool_results = _run_tools(event, deps, config, collected)
+    runner, tool_results = _run_tools(event, deps, config, collected, telemetry)
     # A stop held across the final delete ends the review here, after
     # cleanup and before any further GitHub or model work.
     raise_if_stopped()
@@ -458,7 +458,11 @@ def _skip_runner(
 
 
 def _run_tools(
-    event: PrEvent, deps: Deps, config: ReviewConfig, collected: Collected
+    event: PrEvent,
+    deps: Deps,
+    config: ReviewConfig,
+    collected: Collected,
+    telemetry: Telemetry,
 ) -> tuple[RunnerReport, tuple[ToolResult, ...]]:
     try:
         tarball = deps.github.get_tarball(
@@ -469,9 +473,22 @@ def _run_tools(
             config, collected, f"could not fetch the head-SHA tarball: {exc}"
         )
     # Images, fonts, archives and other binaries no lens or tool can read
-    # as source count against the upload cap for nothing (#1234); drop
-    # them before the size check and the upload see the tarball at all.
+    # as source still cost upload bytes for nothing (#1234). The fetch
+    # above already bounds the raw tarball by this same cap (`_get`'s
+    # `max_bytes`), so a tree already over it never reaches here; this
+    # only shrinks what a tarball that was already going to be fetched
+    # then has to upload.
+    fetched_bytes = len(tarball)
     tarball = strip_unreviewable_binaries(tarball)
+    if len(tarball) != fetched_bytes:
+        # Recorded so a later skip/failure on this tarball's size can be
+        # traced back to what was dropped, rather than reading as an
+        # opaque REVIEW INCOMPLETE the way #1234 did.
+        telemetry.record(
+            "source archive",
+            "stripped unreviewable binaries",
+            {"fetched_bytes": fetched_bytes, "stripped_bytes": len(tarball)},
+        )
     if len(tarball) > config.unpack.max_archive_bytes:
         return _skip_runner(
             config,

@@ -8,10 +8,11 @@ not just the changed ones. A repo that commits large binaries (#1234's
 case: 47 PNG screenshots, ~20 MB) inflates that tarball by bytes no lens
 or tool can read as source, and the review runner failed outright on it
 (an opaque `runner-failed` with no findings) well under the configured
-archive-size cap, before any model call ran. Stripping those members
-before the size check and the upload shrinks the tarball for every
-review, not just ones that happen to hit a cap -- the bytes were dead
-weight regardless of the exact failure threshold.
+archive-size cap, before any model call ran. The fetch itself already
+refuses a raw tarball over that cap (`github_api.get_tarball`'s own read
+bound), so stripping can't rescue one of those -- it only shrinks what a
+tarball that was already going to be fetched then has to upload, which
+is exactly the reported case: the bytes were dead weight either way.
 """
 
 from __future__ import annotations
