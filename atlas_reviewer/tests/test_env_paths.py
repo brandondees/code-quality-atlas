@@ -319,3 +319,34 @@ def test_a_colliding_pr_tree_refuses_the_call_by_name(tmp_path):
     _outputs, run = results
     assert run.status is Status.UNAVAILABLE
     assert "declares as an output (node_modules)" in run.error.text
+
+
+def test_placement_runs_after_the_copys_chmod_so_the_root_keeps_its_modes():
+    """A hard link shares its inode: the copy's `chmod -R a+rwX` would
+    make the root's files writable if the placement ran first."""
+    from atlas_reviewer.bridge import ToolLimits, run_test_script
+    from atlas_reviewer.bridge_args import Call, Rev
+
+    staged = Staged(
+        "/r",
+        "/usr/bin/git",
+        {Rev.HEAD: "c" * 40},
+        shim_python=TrustedPython("/usr/bin/python3", "3.12.3"),
+        pytest=TrustedPython("/usr/bin/python3", "3.12.3"),
+        setup_outputs=("node_modules",),
+    )
+    script = run_test_script(staged, Call("run_tests", (("path", ""),)), ToolLimits(max_bytes=1000, timeout_s=60))
+    assert script.index("chmod -R a+rwX") < script.index("cp -al")
+    assert script.count("chmod") == 1
+
+
+def test_the_move_strips_write_bits_for_others(tmp_path):
+    neutral = tmp_path / "neutral"
+    (neutral / "node_modules").mkdir(parents=True)
+    loose = neutral / "node_modules" / "loose.js"
+    loose.write_text("x")
+    loose.chmod(0o666)
+    root = tmp_path / "outputs"
+    done = sh(relocate_outputs_script(str(neutral), ("node_modules",), str(root)))
+    assert done.returncode == 0, done.stderr
+    assert (root / "node_modules" / "loose.js").stat().st_mode & 0o022 == 0
