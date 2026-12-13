@@ -523,6 +523,16 @@ def test_the_command_spans_whole_file_findings_from_fixtures(tmp_path):
             {},
             "recorded-fixture",
         ),
+        (
+            {
+                "model": None,
+                "provider": "openrouter",
+                "allow_live_inference": True,
+                "tier": "t/strong",
+            },
+            {"ATLAS_MODEL": "m/env"},
+            "t/strong",
+        ),
     ],
 )
 def test_a_live_openrouter_run_file_records_the_default_model(args, env, expected):
@@ -530,7 +540,9 @@ def test_a_live_openrouter_run_file_records_the_default_model(args, env, expecte
 
     from atlas_reviewer.openrouter import MODEL_ID
 
-    model = cli._run_file_model(argparse.Namespace(**args), env)
+    options = dict(args)
+    tier = options.pop("tier", None)
+    model = cli._run_file_model(argparse.Namespace(**options), env, tier)
     assert model == (MODEL_ID if expected is None else expected)
 
 
