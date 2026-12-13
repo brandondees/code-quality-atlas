@@ -40,14 +40,19 @@ concurrency:
 
 permissions:
   contents: read
-  checks: read
+  actions: read
 
 jobs:
   deploy:
     # The kill switch is the repository variable REVIEWER_AUTODEPLOY: `off`
     # stops the automatic triggers; a manual dispatch still runs.
+    # github.ref is the ref the workflow file itself was read from: a
+    # dispatch from another branch runs that branch's copy of this file,
+    # which is why reviewer-production also carries a main-only
+    # deployment-branch rule (the runbook's setup).
     if: >-
       github.repository == 'brandondees/code-quality-atlas' &&
+      github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (vars.REVIEWER_AUTODEPLOY != 'off' &&
         (github.event_name == 'schedule' ||
@@ -85,12 +90,15 @@ jobs:
             echo "sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # CI's aggregate job must have passed on this exact commit (the
-          # workflow_run trigger already says so; the other two need the check).
-          gate="$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=gate&per_page=100" \
-            --jq '[.check_runs[] | select(.app.slug == "github-actions")] | max_by(.id) | .conclusion // "none"')"
-          if [ "$gate" != "success" ]; then
-            echo "CI's gate is '$gate' on $sha; not deploying." >> "$GITHUB_STEP_SUMMARY"
+          # A successful `ci` run from the push of this exact commit (the
+          # workflow_run trigger already is one; the other two need the
+          # lookup). Not any `gate` check: the daily scheduled run's gate
+          # passes with the reviewer suites skipped, so it would vouch for
+          # a commit whose push run failed or was cancelled.
+          pushed="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&status=success&per_page=1" \
+            --jq .total_count)"
+          if [ "$pushed" = "0" ]; then
+            echo "No successful push CI run on $sha; not deploying." >> "$GITHUB_STEP_SUMMARY"
             echo "sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -133,6 +141,11 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
+          # Commits from before D1261 have no deployer to run.
+          if [ ! -f tooling/reviewer_deploy.py ]; then
+            echo "$SHA predates automatic deploys (D1261); not deploying." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           args=(--sha "$SHA")
           if [ "${FORCE:-false}" = "true" ]; then args+=(--force); fi
           python -m tooling.reviewer_deploy "${args[@]}"

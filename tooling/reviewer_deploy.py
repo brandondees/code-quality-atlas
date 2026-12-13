@@ -8,10 +8,14 @@ concurrency group means two runs never overlap; this script adds the
 rest of what a safe deploy needs:
 
 1. **Decide.** The target is a commit, released under the image label
-   `main-<sha8>`. Nothing is deployed when both apps already run it, when
-   a newer commit is already live (a late run must never roll main
-   back), or when nothing the image is built from changed since the live
-   commit (the `COPY` sources in the Dockerfile and the two fly configs).
+   `main-<sha8>`. Nothing is deployed when both apps already run it (it
+   is still checked healthy, and a failure there fails the run), when a
+   newer commit is already live (a late run must never roll main back),
+   or when nothing the image is built from changed since the live commit
+   (the `COPY` sources in the Dockerfile, the Dockerfile, `.dockerignore`
+   and the two fly configs; `--force` waives only this last skip). An app
+   running mixed images has nothing single to roll back to, so the run
+   defers unless forced.
 2. **Lock.** A release still in progress on either app (a deploy started
    by hand, outside the workflow) is waited out.
 3. **Drain.** The deploy starts only once the service's `/status` says
@@ -28,7 +32,8 @@ rest of what a safe deploy needs:
    service Machine left stopped (seen 2026-12-12, after two deploys
    overlapped) is started once before the check counts as failed.
 6. **Roll back.** A failed deploy or check puts both apps back on the
-   images they ran before, verifies that, and fails the run.
+   images they ran before, with the fly configs of the commits those
+   images came from, verifies both, and fails the run.
 
 Exit 0: deployed, skipped or deferred (the summary says which). Exit 1:
 the deploy failed (rolled back or not; the log says). Exit 2: bad
@@ -49,6 +54,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -70,7 +76,8 @@ TOKEN_ENV = {
 }
 
 # Outside the Dockerfile's COPY lines, these change what a release runs.
-_EXTRA_IMAGE_INPUTS = ("Dockerfile", SERVICE_CONFIG, WORKERS_CONFIG)
+_EXTRA_IMAGE_INPUTS = ("Dockerfile", ".dockerignore", SERVICE_CONFIG, WORKERS_CONFIG)
+_ACTIVE_RELEASE_STATUSES = frozenset({"pending", "running", "in_progress", "started"})
 _LABEL_RE = re.compile(r":main-([0-9a-f]{8})$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -214,9 +221,13 @@ class Fly:
             ok = all(c.get("status") == "passing" for c in checks)
             image = (machine.get("config") or {}).get("image", "")
             rows.append((machine["id"], machine.get("state", ""), image, ok))
-        # Only the newest release: an old one left marked in progress must
-        # not hold every later deploy.
-        in_progress = bool(releases) and bool(releases[0].get("InProgress"))
+        # Only the newest release: an old one left in progress must not hold
+        # every later deploy. flyctl 0.5.33 leaves `InProgress` false (its
+        # query does not fetch it), so `Status` is what says a release runs.
+        newest = releases[0] if releases else {}
+        in_progress = bool(newest.get("InProgress")) or (
+            str(newest.get("Status", "")).lower() in _ACTIVE_RELEASE_STATUSES
+        )
         return AppState(app, tuple(sorted(rows)), in_progress)
 
     def deploy(
@@ -271,13 +282,27 @@ class Git:
         return True
 
     def changed(self, base: str, head: str) -> list[str]:
+        # -z: paths come out literally, with no C-style quoting of
+        # non-ASCII names, which would defeat the prefix match.
         out = self._run(
-            ["git", "diff", "--name-only", "--no-renames", base, head], None
+            ["git", "diff", "--name-only", "--no-renames", "-z", base, head], None
         )
-        return [line for line in out.splitlines() if line]
+        return [path for path in out.split("\0") if path]
+
+    def show(self, sha: str, path: str) -> str | None:
+        """`path` as it was at `sha`, or None."""
+        try:
+            return self._run(["git", "show", f"{sha}:{path}"], None)
+        except DeployError:
+            return None
 
 
 # --- the steps --------------------------------------------------------------------
+
+
+DEPLOY = "deploy"
+SKIP = "skip"
+LIVE = "live"
 
 
 def decide(
@@ -286,40 +311,47 @@ def decide(
     git: Git,
     patterns: Sequence[str],
     report: Report,
-) -> bool:
-    """Whether to deploy `target`; logs why not."""
+    *,
+    force: bool = False,
+) -> str:
+    """DEPLOY, SKIP (logged why), or LIVE: both apps already carry the
+    target, which the caller still checks is healthy. `force` waives
+    only the no-image-change skip, never the already-live or newer-live
+    guards."""
     label = label_for(target)
     live = {app: s.image() for app, s in states.items()}
     if all(image and image.endswith(":" + label) for image in live.values()):
-        report.outcome = "skipped: already live"
         report.log(f"both apps already run {label}")
-        return False
+        return LIVE
     service_sha8 = sha8_of(live[SERVICE_APP])
     service_sha = git.resolve(service_sha8) if service_sha8 else None
     if service_sha is None:
         report.log(
             f"the service's live commit is unknown ({live[SERVICE_APP]}); deploying"
         )
-        return True
+        return DEPLOY
     if service_sha != target and git.is_ancestor(target, service_sha):
         report.outcome = "skipped: a newer commit is live"
         report.log(f"{service_sha[:8]} is live and already contains {target[:8]}")
-        return False
+        return SKIP
     workers_sha8 = sha8_of(live[WORKERS_APP])
     if workers_sha8 != service_sha8:
         report.log(
             f"the workers run {live[WORKERS_APP]}, not the service's commit; deploying"
         )
-        return True
+        return DEPLOY
     hits = touches_image(git.changed(service_sha, target), patterns)
-    if not hits:
+    if not hits and not force:
         report.outcome = "skipped: no image changes"
         report.log(f"nothing the image is built from changed since {service_sha[:8]}")
-        return False
-    report.log(
-        f"{len(hits)} image input(s) changed since {service_sha[:8]}, e.g. {hits[0]}"
-    )
-    return True
+        return SKIP
+    if hits:
+        report.log(
+            f"{len(hits)} image input(s) changed since {service_sha[:8]}, e.g. {hits[0]}"
+        )
+    else:
+        report.log("no image input changed; deploying anyway (force)")
+    return DEPLOY
 
 
 def fetch_status(url: str) -> dict[str, object]:
@@ -461,47 +493,63 @@ def verify_service(
 def rollback(
     fly: Fly,
     before: dict[str, AppState],
+    configs: dict[str, str],
     waits: Waits,
     report: Report,
     health: Callable[[str], bool],
 ) -> bool:
-    """Put each app back on its earlier image; True if both verify."""
-    try:
-        return _rollback(fly, before, waits, report, health)
-    except DeployError as exc:
-        report.log(f"the rollback could not finish: {exc}")
-        return False
-
-
-def _rollback(
-    fly: Fly,
-    before: dict[str, AppState],
-    waits: Waits,
-    report: Report,
-    health: Callable[[str], bool],
-) -> bool:
+    """Put each app back on its earlier image, with the fly config that
+    image was released with (`configs`), and verify both; True if both
+    verify. A failure on one app never stops the other's attempt."""
     ok = True
-    for app, config in ((WORKERS_APP, WORKERS_CONFIG), (SERVICE_APP, SERVICE_CONFIG)):
+    for app in (WORKERS_APP, SERVICE_APP):
         image = before[app].image()
         if not image:
             report.log(f"{app}: no single earlier image to roll back to")
             ok = False
             continue
-        if fly.state(app).image() == image:
-            continue
-        report.log(f"{app}: rolling back to {image}")
         try:
-            fly.deploy(app, config, image=image)
+            if fly.state(app).image() == image:
+                continue
+            report.log(f"{app}: rolling back to {image}")
+            fly.deploy(app, configs[app], image=image)
         except DeployError as exc:
-            report.log(f"{app}: the rollback deploy failed: {exc}")
+            report.log(f"{app}: the rollback failed: {exc}")
             ok = False
-    workers_label = (before[WORKERS_APP].image() or "").rpartition(":")[2]
-    if workers_label:
-        ok = verify_workers(fly, workers_label, report) and ok
-    label = (before[SERVICE_APP].image() or "").rpartition(":")[2]
-    if label:
-        ok = verify_service(fly, label, waits, report, health) and ok
+    for app, check in (
+        (WORKERS_APP, lambda label: verify_workers(fly, label, report)),
+        (SERVICE_APP, lambda label: verify_service(fly, label, waits, report, health)),
+    ):
+        label = (before[app].image() or "").rpartition(":")[2]
+        if not label:
+            continue
+        try:
+            ok = check(label) and ok
+        except DeployError as exc:
+            report.log(f"{app}: the rollback could not be verified: {exc}")
+            ok = False
     return ok
+
+
+def earlier_configs(
+    before: dict[str, AppState], git: Git, workdir: Path, report: Report
+) -> dict[str, str]:
+    """Each app's fly config as of the commit it runs now, written under
+    `workdir`, so a rollback restores the old checks and settings with
+    the old image. Falls back to the target's config, and says so."""
+    configs = {}
+    for app, config in ((WORKERS_APP, WORKERS_CONFIG), (SERVICE_APP, SERVICE_CONFIG)):
+        sha8 = sha8_of(before[app].image())
+        sha = git.resolve(sha8) if sha8 else None
+        text = git.show(sha, config) if sha else None
+        if text is None:
+            report.log(f"{app}: no earlier {config} found; a rollback uses this one")
+            configs[app] = config
+            continue
+        path = workdir / f"{app}.toml"
+        path.write_text(text, encoding="utf-8")
+        configs[app] = str(path)
+    return configs
 
 
 def deploy_target(
@@ -521,28 +569,49 @@ def deploy_target(
         report.outcome = "deferred: another release is in progress"
         return 0
     before = {app: fly.state(app) for app in (SERVICE_APP, WORKERS_APP)}
-    if not force and not decide(target, before, git, patterns, report):
+    choice = decide(target, before, git, patterns, report, force=force)
+    if choice == SKIP:
+        return 0
+    if choice == LIVE:
+        # A run that failed and could not roll back leaves the target's
+        # tag live; the next run must not call that a success.
+        if verify_workers(fly, label, report) and verify_service(
+            fly, label, waits, report, health
+        ):
+            report.outcome = "skipped: already live"
+            return 0
+        report.outcome = "failed: the live release is unhealthy"
+        return 1
+    unrestorable = [app for app, st in before.items() if st.image() is None]
+    if unrestorable and not force:
+        report.outcome = "deferred: no single image to roll back to"
+        report.log(
+            f"{', '.join(unrestorable)} runs mixed or no images; a failed deploy"
+            " could not be undone. Fix it by hand, or dispatch with force."
+        )
         return 0
     if not wait_idle(fly, waits, report, status):
         report.outcome = "deferred: reviews kept running"
         report.log("reviews are still running; the next catch-up run tries again")
         return 0
-    try:
-        report.log(f"deploying {label} to {WORKERS_APP}")
-        fly.deploy(WORKERS_APP, WORKERS_CONFIG, label=label)
-        if not verify_workers(fly, label, report):
-            raise DeployError("the workers did not verify")
-        report.log(f"deploying {label} to {SERVICE_APP}")
-        fly.deploy(SERVICE_APP, SERVICE_CONFIG, label=label)
-        if not verify_service(fly, label, waits, report, health):
-            raise DeployError("the service did not verify")
-    except DeployError as exc:
-        report.log(f"deploy failed: {exc}")
-        restored = rollback(fly, before, waits, report, health)
-        report.outcome = (
-            "failed: rolled back" if restored else "failed: rollback incomplete"
-        )
-        return 1
+    with tempfile.TemporaryDirectory(prefix="reviewer-deploy-") as workdir:
+        configs = earlier_configs(before, git, Path(workdir), report)
+        try:
+            report.log(f"deploying {label} to {WORKERS_APP}")
+            fly.deploy(WORKERS_APP, WORKERS_CONFIG, label=label)
+            if not verify_workers(fly, label, report):
+                raise DeployError("the workers did not verify")
+            report.log(f"deploying {label} to {SERVICE_APP}")
+            fly.deploy(SERVICE_APP, SERVICE_CONFIG, label=label)
+            if not verify_service(fly, label, waits, report, health):
+                raise DeployError("the service did not verify")
+        except DeployError as exc:
+            report.log(f"deploy failed: {exc}")
+            restored = rollback(fly, before, configs, waits, report, health)
+            report.outcome = (
+                "failed: rolled back" if restored else "failed: rollback incomplete"
+            )
+            return 1
     report.outcome = f"deployed {label}"
     return 0
 

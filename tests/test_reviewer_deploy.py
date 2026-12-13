@@ -56,8 +56,11 @@ class World:
         self.calls: list[list[str]] = []
         self.tokens: list[str | None] = []
         self.fail_deploy: set[tuple[str, str]] = set()  # (app, label or image)
+        self.fail_deploy_after_change: set[tuple[str, str]] = set()
         self.after_deploy_state: dict[str, str] = {}  # app -> machine state
         self.start_fixes = True
+        self.configs_at = {OLD, NEW, NEWER}
+        self.deploy_configs: list[tuple[str, str, str]] = []  # app, ref, config text
 
     # -- runner -------------------------------------------------------------
     def __call__(self, argv: Sequence[str], env: dict[str, str] | None = None) -> str:
@@ -86,7 +89,13 @@ class World:
                 node = self.parents.get(node)
             raise rd.DeployError("not ancestor")
         if args[0] == "diff":
-            return "\n".join(self.changed) + "\n"
+            assert "-z" in args
+            return "".join(path + "\0" for path in self.changed)
+        if args[0] == "show":
+            sha, _, path = args[1].partition(":")
+            if sha in self.configs_at:
+                return f"# {path} at {sha[:8]}\n"
+            raise rd.DeployError("no such object")
         raise AssertionError(args)
 
     def _fly(self, args: list[str]) -> str:
@@ -108,8 +117,13 @@ class World:
                 ]
             )
         if args[0] == "releases":
+            # As flyctl 0.5.33 prints it: InProgress always false, Status live.
+            newest = "running" if self.in_progress[app] else "complete"
             return json.dumps(
-                [{"InProgress": self.in_progress[app]}, {"InProgress": True}]
+                [
+                    {"InProgress": False, "Status": newest},
+                    {"InProgress": False, "Status": "running"},
+                ]
             )
         if args[0] == "deploy":
             if "--image" in args:
@@ -119,6 +133,13 @@ class World:
                 label = args[args.index("--image-label") + 1]
                 new_image = f"registry.fly.io/{app}:{label}"
                 key = label
+            config = args[args.index("-c") + 1]
+            text = Path(config).read_text() if Path(config).is_absolute() else config
+            self.deploy_configs.append((app, key, text))
+            if (app, key) in self.fail_deploy_after_change:
+                for m in self.machines[app]:
+                    m["image"] = new_image
+                raise rd.DeployError("deploy exited 1 after replacing")
             if (app, key) in self.fail_deploy:
                 raise rd.DeployError("deploy exited 1")
             for m in self.machines[app]:
@@ -216,6 +237,7 @@ def test_image_inputs_read_every_copy_source() -> None:
         ("skills/checking-restraint/SKILL.md", False),
         ("docs/decisions/d1.md", False),
         ("fly.workers.toml", True),
+        (".dockerignore", True),
         ("requirements.txt", True),
     ],
 )
@@ -256,6 +278,40 @@ def test_skips_when_already_live() -> None:
     world = World(live=NEW)
     code, report = go(world)
     assert (code, report.outcome) == (0, "skipped: already live")
+    assert world.deploys() == []
+
+
+def test_already_live_but_unhealthy_is_a_failure_not_a_skip() -> None:
+    world = World(live=NEW)
+    world.machines[SVC][0]["state"] = "stopped"
+    world.start_fixes = False
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: the live release is unhealthy")
+    assert world.deploys() == []
+
+
+def test_already_live_and_stopped_is_started_and_counts_as_live() -> None:
+    world = World(live=NEW)
+    world.machines[SVC][0]["state"] = "stopped"
+    code, report = go(world)
+    assert (code, report.outcome) == (0, "skipped: already live")
+
+
+def test_force_keeps_the_live_and_newer_guards() -> None:
+    world = World(live=NEWER)
+    code, report = go(world, NEW, force=True)
+    assert (code, report.outcome) == (0, "skipped: a newer commit is live")
+    world = World(live=NEW)
+    code, report = go(world, NEW, force=True)
+    assert (code, report.outcome) == (0, "skipped: already live")
+    assert world.deploys() == []
+
+
+def test_mixed_worker_images_defer_unless_forced() -> None:
+    world = World()
+    world.machines[WRK][1]["image"] = image(WRK, NEWER)
+    code, report = go(world)
+    assert (code, report.outcome) == (0, "deferred: no single image to roll back to")
     assert world.deploys() == []
 
 
@@ -405,15 +461,67 @@ def test_worker_left_on_old_image_fails_verification() -> None:
     assert any("worker w1 is stopped on" in line for line in report.lines)
 
 
-def test_failed_rollback_deploy_is_reported() -> None:
+def test_service_deploy_failing_before_any_change_rolls_back_the_workers() -> None:
     world = World()
     world.fail_deploy.add((SVC, "main-bbbbbbbb"))
-    world.fail_deploy.add((SVC, image(SVC, OLD)))
-    world.machines[SVC][0]["image"] = image(SVC, OLD)
     code, report = go(world)
-    # The service deploy failed before changing anything, so only the
-    # workers move back; the service is still on OLD and verifies.
+    # The service is still on OLD, so only the workers move back.
     assert (code, report.outcome) == (1, "failed: rolled back")
+    assert world.deploys()[-1] == (WRK, image(WRK, OLD))
+
+
+def test_failed_rollback_deploy_is_reported() -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    world.fail_deploy.add((SVC, image(SVC, OLD)))
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: rollback incomplete")
+    assert (SVC, image(SVC, OLD)) in world.deploys()
+    assert any("rollback failed" in line for line in report.lines)
+
+
+def test_rollback_restores_the_earlier_fly_config() -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    go(world)
+    rollbacks = {
+        app: text
+        for app, ref, text in world.deploy_configs
+        if ref.startswith("registry")
+    }
+    assert rollbacks == {
+        WRK: f"# fly.workers.toml at {OLD[:8]}\n",
+        SVC: f"# fly.service.toml at {OLD[:8]}\n",
+    }
+
+
+def test_rollback_falls_back_to_the_target_config_when_none_is_found() -> None:
+    world = World()
+    world.configs_at = set()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    _code, report = go(world)
+    assert report.outcome == "failed: rolled back"
+    assert any("no earlier fly.service.toml" in line for line in report.lines)
+
+
+def test_service_rollback_still_runs_when_the_worker_read_fails() -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    fly, _git, w, report = make(world)
+    before = {app: fly.state(app) for app in (SVC, WRK)}
+    for m in world.machines[SVC]:
+        m["image"] = image(SVC, NEW)
+    real = fly.state
+
+    def flaky(app: str) -> rd.AppState:
+        if app == WRK:
+            raise rd.DeployError("api down")
+        return real(app)
+
+    fly.state = flaky  # type: ignore[method-assign]
+    configs = {WRK: rd.WORKERS_CONFIG, SVC: rd.SERVICE_CONFIG}
+    assert rd.rollback(fly, before, configs, w, report, HEALTHY) is False
+    assert world.deploys() == [(SVC, image(SVC, OLD))]
 
 
 def test_rollback_without_a_single_earlier_image() -> None:
@@ -434,7 +542,8 @@ def test_rollback_that_cannot_read_state() -> None:
 
     before = {app: fly.state(app) for app in (SVC, WRK)}
     fly.state = boom  # type: ignore[method-assign]
-    assert rd.rollback(fly, before, w, report, HEALTHY) is False
+    configs = {WRK: rd.WORKERS_CONFIG, SVC: rd.SERVICE_CONFIG}
+    assert rd.rollback(fly, before, configs, w, report, HEALTHY) is False
 
 
 def test_service_machine_on_another_image_fails_fast() -> None:
@@ -578,8 +687,25 @@ def test_workflow_only_deploys_this_repos_successful_main_pushes() -> None:
         "github.event.workflow_run.event == 'push'",
         "github.event.workflow_run.head_repository.full_name == github.repository",
         "vars.REVIEWER_AUTODEPLOY != 'off'",
+        "github.ref == 'refs/heads/main'",
     ):
         assert clause in cond
+
+
+def test_workflow_requires_a_successful_push_ci_run_not_any_gate() -> None:
+    steps = _workflow()["jobs"]["deploy"]["steps"]
+    choose = next(s for s in steps if s.get("name") == "Choose the commit")["run"]
+    assert (
+        "actions/workflows/ci.yml/runs?head_sha=$sha&event=push&status=success"
+        in choose
+    )
+    assert "check_name=gate" not in choose
+
+
+def test_workflow_refuses_targets_without_the_deployer() -> None:
+    steps = _workflow()["jobs"]["deploy"]["steps"]
+    deploy = next(s for s in steps if s.get("name") == "Deploy")["run"]
+    assert deploy.index("tooling/reviewer_deploy.py ]") < deploy.index("python -m")
 
 
 def test_workflow_tokens_reach_only_the_deploy_step() -> None:

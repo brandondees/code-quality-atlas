@@ -331,10 +331,14 @@ both reviewer apps after `ci` passes on a push to `main`, again hourly as a
 catch-up, and by hand from the Actions tab. It runs
 [`tooling/reviewer_deploy.py`](../tooling/reviewer_deploy.py), which:
 
-- deploys nothing when both apps already run the commit, when a newer
-  commit is already live, or when nothing the image is built from changed
-  (the Dockerfile's `COPY` sources, the Dockerfile and the two fly
-  configs). `force` on a manual run skips only the last check.
+- deploys only a commit on `main` with a successful push run of `ci`.
+- deploys nothing when both apps already run the commit (it still checks
+  them healthy, and fails the run if not), when a newer commit is already
+  live, or when nothing the image is built from changed (the Dockerfile's
+  `COPY` sources, the Dockerfile, `.dockerignore` and the two fly
+  configs). `force` on a manual run skips only the last check. An app on
+  mixed images defers the run unless forced, since there would be no one
+  image to roll back to.
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the
@@ -345,8 +349,8 @@ catch-up, and by hand from the Actions tab. It runs
   Machine is `started` on it with its checks passing and `/health`
   answering 200 three times in a row. A service Machine left stopped is
   started once first.
-- on any failure, deploys both apps' previous images again and fails the
-  run.
+- on any failure, deploys both apps' previous images again, with the fly
+  configs of the commits they came from, and fails the run.
 
 Only one deploy runs at a time (the workflow's `reviewer-deploy`
 concurrency group). **Start a deploy with the workflow, not `fly deploy`**,
@@ -367,7 +371,13 @@ never printed:
 
 ```sh
 REPO=brandondees/code-quality-atlas
-gh api -X PUT "repos/$REPO/environments/reviewer-production"
+# The environment, usable only from main: a dispatch from another branch
+# runs that branch's copy of the workflow, so the rule must live here.
+gh api -X PUT "repos/$REPO/environments/reviewer-production" \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST "repos/$REPO/environments/reviewer-production/deployment-branch-policies" \
+  -f name=main -f type=branch
 fly tokens create deploy -a atlas-reviewer-service -n gha-deploy -x 8760h \
   | gh secret set FLY_DEPLOY_TOKEN_SERVICE --env reviewer-production -R "$REPO"
 fly tokens create deploy -a atlas-reviewer-workers -n gha-deploy -x 8760h \
