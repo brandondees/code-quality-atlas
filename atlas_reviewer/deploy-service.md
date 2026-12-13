@@ -324,6 +324,63 @@ Read it by hand before a deploy that must not wait, or that should not
 start until a review is done:
 `curl -s https://atlas-reviewer-service.fly.dev/status`.
 
+### Automatic deploys (D1261)
+
+[`deploy-reviewer.yml`](../.github/workflows/deploy-reviewer.yml) deploys
+both reviewer apps after `ci` passes on a push to `main`, again hourly as a
+catch-up, and by hand from the Actions tab. It runs
+[`tooling/reviewer_deploy.py`](../tooling/reviewer_deploy.py), which:
+
+- deploys nothing when both apps already run the commit, when a newer
+  commit is already live, or when nothing the image is built from changed
+  (the Dockerfile's `COPY` sources, the Dockerfile and the two fly
+  configs). `force` on a manual run skips only the last check.
+- waits out a release still in progress on either app (a hand deploy),
+  then waits until `/status` says `idle` and no worker Machine is
+  `started`. After 40 minutes of reviews it stops as `deferred` and the
+  next hourly run tries again; it never cuts a review short.
+- deploys the workers, then the service, each with `--image-label
+  main-<sha8>`.
+- checks that every worker carries the new image, and that the service
+  Machine is `started` on it with its checks passing and `/health`
+  answering 200 three times in a row. A service Machine left stopped is
+  started once first.
+- on any failure, deploys both apps' previous images again and fails the
+  run.
+
+Only one deploy runs at a time (the workflow's `reviewer-deploy`
+concurrency group). **Start a deploy with the workflow, not `fly deploy`**,
+so it takes the same turn:
+
+```sh
+gh api -X POST repos/brandondees/code-quality-atlas/actions/workflows/deploy-reviewer.yml/dispatches \
+  -f ref=main                                  # main's head
+# or: -f ref=main -f 'inputs[sha]=<full sha>' -f 'inputs[force]=true'
+```
+
+Each run's summary names its outcome: `deployed main-<sha8>`, `skipped:
+...`, `deferred: ...` or `failed: rolled back`.
+
+One-time setup, by the repository owner, from a machine logged in to both
+Fly and GitHub. The tokens go straight from `fly` into the secret and are
+never printed:
+
+```sh
+REPO=brandondees/code-quality-atlas
+gh api -X PUT "repos/$REPO/environments/reviewer-production"
+fly tokens create deploy -a atlas-reviewer-service -n gha-deploy -x 8760h \
+  | gh secret set FLY_DEPLOY_TOKEN_SERVICE --env reviewer-production -R "$REPO"
+fly tokens create deploy -a atlas-reviewer-workers -n gha-deploy -x 8760h \
+  | gh secret set FLY_DEPLOY_TOKEN_WORKERS --env reviewer-production -R "$REPO"
+```
+
+Until both secrets exist every run ends `skipped: no deploy token`. To stop
+the automatic runs without a code change, set the repository variable
+`REVIEWER_AUTODEPLOY` to `off` (`gh variable set REVIEWER_AUTODEPLOY --body
+off -R "$REPO"`); a manual run still works. The tokens expire after a year
+(`-x 8760h`): runs then fail at the first fly call, and the fix is the two
+`fly tokens create` lines again.
+
 ### The periodic self-test
 
 `/health` says the process is up; it does not say a review could run. The

@@ -91,8 +91,11 @@ left open are abandoned at the next boot (D1230).
 
 ## Releasing a new image
 
-Workers run the image their Machines were last updated to. Deploy them
-with the service, so both speak the same run and input formats:
+Workers run the image their Machines were last updated to. The
+automatic deploy (D1261, [`deploy-service.md`](deploy-service.md),
+"Automatic deploys") releases them before the service on every image
+change, once no review is running. By hand, deploy them with the
+service, so both speak the same run and input formats:
 
 ```sh
 fly deploy -c fly.workers.toml --app atlas-reviewer-workers --ha=false --depot=false

@@ -1,0 +1,576 @@
+# SPDX-License-Identifier: MIT
+# tests/test_reviewer_deploy.py
+"""D1261: tooling/reviewer_deploy.py, the automatic reviewer deploy.
+
+The fly and git calls go through one fake runner that holds a small model
+of both apps (each Machine's state and image) and of the history, so each
+test states a situation and checks what the script did to it."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tooling import reviewer_deploy as rd
+
+ROOT = Path(__file__).resolve().parent.parent
+
+OLD = "a" * 40
+NEW = "b" * 40
+NEWER = "c" * 40
+SVC = rd.SERVICE_APP
+WRK = rd.WORKERS_APP
+
+
+def image(app: str, sha: str) -> str:
+    return f"registry.fly.io/{app}:main-{sha[:8]}"
+
+
+class World:
+    """Both apps and the history, as the fake fly and git see them."""
+
+    def __init__(self, live: str = OLD) -> None:
+        self.machines: dict[str, list[dict]] = {
+            SVC: [
+                {"id": "s1", "state": "started", "image": image(SVC, live), "ok": True}
+            ],
+            WRK: [
+                {
+                    "id": f"w{i}",
+                    "state": "stopped",
+                    "image": image(WRK, live),
+                    "ok": True,
+                }
+                for i in range(2)
+            ],
+        }
+        self.in_progress = {SVC: False, WRK: False}
+        # child -> parent; OLD <- NEW <- NEWER
+        self.parents = {NEW: OLD, NEWER: NEW}
+        self.changed: list[str] = ["atlas_reviewer/service.py"]
+        self.calls: list[list[str]] = []
+        self.tokens: list[str | None] = []
+        self.fail_deploy: set[tuple[str, str]] = set()  # (app, label or image)
+        self.after_deploy_state: dict[str, str] = {}  # app -> machine state
+        self.start_fixes = True
+
+    # -- runner -------------------------------------------------------------
+    def __call__(self, argv: Sequence[str], env: dict[str, str] | None = None) -> str:
+        argv = list(argv)
+        self.calls.append(argv)
+        self.tokens.append((env or {}).get("FLY_API_TOKEN"))
+        if argv[0] == "git":
+            return self._git(argv[1:])
+        return self._fly(argv[1:])
+
+    def _git(self, args: list[str]) -> str:
+        if args[0] == "rev-parse":
+            ref = args[-1].removesuffix("^{commit}")
+            if ref == "HEAD":
+                return NEW + "\n"
+            for sha in (OLD, NEW, NEWER):
+                if sha.startswith(ref):
+                    return sha + "\n"
+            raise rd.DeployError("unknown")
+        if args[0] == "merge-base":
+            older, newer = args[-2], args[-1]
+            node: str | None = newer
+            while node:
+                if node == older:
+                    return ""
+                node = self.parents.get(node)
+            raise rd.DeployError("not ancestor")
+        if args[0] == "diff":
+            return "\n".join(self.changed) + "\n"
+        raise AssertionError(args)
+
+    def _fly(self, args: list[str]) -> str:
+        app = (
+            args[args.index("-a") + 1]
+            if "-a" in args
+            else args[args.index("--app") + 1]
+        )
+        if args[:2] == ["machine", "list"]:
+            return json.dumps(
+                [
+                    {
+                        "id": m["id"],
+                        "state": m["state"],
+                        "config": {"image": m["image"]},
+                        "checks": [{"status": "passing" if m["ok"] else "critical"}],
+                    }
+                    for m in self.machines[app]
+                ]
+            )
+        if args[0] == "releases":
+            return json.dumps(
+                [{"InProgress": self.in_progress[app]}, {"InProgress": True}]
+            )
+        if args[0] == "deploy":
+            if "--image" in args:
+                new_image = args[args.index("--image") + 1]
+                key = new_image
+            else:
+                label = args[args.index("--image-label") + 1]
+                new_image = f"registry.fly.io/{app}:{label}"
+                key = label
+            if (app, key) in self.fail_deploy:
+                raise rd.DeployError("deploy exited 1")
+            for m in self.machines[app]:
+                m["image"] = new_image
+                if app in self.after_deploy_state and "--image-label" in args:
+                    m["state"] = self.after_deploy_state[app]
+            return ""
+        if args[:2] == ["machine", "start"]:
+            if self.start_fixes:
+                for m in self.machines[app]:
+                    if m["id"] == args[2]:
+                        m["state"] = "started"
+            return ""
+        raise AssertionError(args)
+
+    def deploys(self) -> list[tuple[str, str]]:
+        out = []
+        for c in self.calls:
+            if c[1:2] == ["deploy"]:
+                app = c[c.index("--app") + 1]
+                ref = (
+                    c[c.index("--image") + 1]
+                    if "--image" in c
+                    else c[c.index("--image-label") + 1]
+                )
+                out.append((app, ref))
+        return out
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        self.now += s
+
+
+def make(world: World, **waits: float) -> tuple[rd.Fly, rd.Git, rd.Waits, rd.Report]:
+    clock = Clock()
+    fly = rd.Fly(world, "flyctl", {SVC: "tok-svc", WRK: "tok-wrk"})
+    w = rd.Waits(clock=clock, sleep=clock.sleep, **waits)
+    return fly, rd.Git(world), w, rd.Report()
+
+
+PATTERNS = rd.image_inputs((ROOT / "Dockerfile").read_text(encoding="utf-8"))
+IDLE = lambda url: {"idle": True}
+HEALTHY = lambda url: True
+
+
+def go(
+    world: World,
+    target: str = NEW,
+    *,
+    status=IDLE,
+    health=HEALTHY,
+    force=False,
+    **waits,
+):
+    fly, git, w, report = make(world, **waits)
+    code = rd.deploy_target(
+        target, fly, git, PATTERNS, w, report, force=force, status=status, health=health
+    )
+    return code, report
+
+
+# --- image inputs -----------------------------------------------------------------
+
+
+def test_image_inputs_read_every_copy_source() -> None:
+    assert "atlas_reviewer/*.py" in PATTERNS
+    assert "collapsed/skills" in PATTERNS
+    assert "requirements.txt" in PATTERNS
+    assert {"Dockerfile", "fly.service.toml", "fly.workers.toml"} <= set(PATTERNS)
+    # A COPY's flags and destination are not sources.
+    assert rd.image_inputs("COPY --chown=1:1 a b /dst\n") == [
+        *rd._EXTRA_IMAGE_INPUTS,
+        "a",
+        "b",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "hit"),
+    [
+        ("atlas_reviewer/service.py", True),
+        ("atlas_reviewer/tests/test_service.py", False),
+        ("atlas_reviewer/deploy-service.md", False),
+        ("atlas_reviewer/docker-entrypoint.sh", True),
+        ("atlas_reviewer/fixtures/eval-references/x/y.json", True),
+        ("collapsed/skills/reviewing-a-change/SKILL.md", True),
+        ("skills/choosing-review-lenses/SKILL.md", True),
+        ("skills/checking-restraint/SKILL.md", False),
+        ("docs/decisions/d1.md", False),
+        ("fly.workers.toml", True),
+        ("requirements.txt", True),
+    ],
+)
+def test_touches_image(path: str, hit: bool) -> None:
+    assert bool(rd.touches_image([path], PATTERNS)) is hit
+
+
+def test_labels() -> None:
+    assert rd.label_for(NEW) == "main-bbbbbbbb"
+    assert rd.sha8_of(image(SVC, NEW)) == "bbbbbbbb"
+    assert rd.sha8_of("registry.fly.io/x:deployment-01ABC") is None
+    assert rd.sha8_of(None) is None
+
+
+# --- deciding ---------------------------------------------------------------------
+
+
+def test_deploys_workers_then_service_and_verifies() -> None:
+    world = World()
+    code, report = go(world)
+    assert code == 0
+    assert report.outcome == "deployed main-bbbbbbbb"
+    assert world.deploys() == [(WRK, "main-bbbbbbbb"), (SVC, "main-bbbbbbbb")]
+    # Each app's calls carry only that app's token.
+    for argv, token in zip(world.calls, world.tokens):
+        if argv[0] == "flyctl":
+            app = (
+                argv[argv.index("-a") + 1]
+                if "-a" in argv
+                else argv[argv.index("--app") + 1]
+            )
+            assert token == {SVC: "tok-svc", WRK: "tok-wrk"}[app]
+    deploy = next(c for c in world.calls if c[1:2] == ["deploy"])
+    assert {"--ha=false", "--depot=false", "--yes"} <= set(deploy)
+
+
+def test_skips_when_already_live() -> None:
+    world = World(live=NEW)
+    code, report = go(world)
+    assert (code, report.outcome) == (0, "skipped: already live")
+    assert world.deploys() == []
+
+
+def test_never_rolls_back_to_an_older_commit() -> None:
+    world = World(live=NEWER)
+    code, report = go(world, NEW)
+    assert (code, report.outcome) == (0, "skipped: a newer commit is live")
+    assert world.deploys() == []
+
+
+def test_skips_when_no_image_input_changed() -> None:
+    world = World()
+    world.changed = ["docs/open-questions.md", "atlas_reviewer/tests/test_x.py"]
+    code, report = go(world)
+    assert (code, report.outcome) == (0, "skipped: no image changes")
+    code, report = go(world, force=True)
+    assert report.outcome == "deployed main-bbbbbbbb"
+
+
+def test_unknown_live_commit_deploys() -> None:
+    world = World()
+    for m in world.machines[SVC]:
+        m["image"] = "registry.fly.io/atlas-reviewer-service:deployment-01XYZ"
+    world.changed = []
+    _code, report = go(world)
+    assert report.outcome == "deployed main-bbbbbbbb"
+
+
+def test_workers_behind_the_service_deploys_even_without_changes() -> None:
+    world = World(live=NEW)
+    for m in world.machines[WRK]:
+        m["image"] = image(WRK, OLD)
+    world.changed = []
+    _code, report = go(world)
+    assert report.outcome == "deployed main-bbbbbbbb"
+
+
+# --- locking and draining ---------------------------------------------------------
+
+
+def test_waits_out_a_release_in_progress_then_defers() -> None:
+    world = World()
+    world.in_progress[SVC] = True
+    code, report = go(world, lock_s=60, poll_s=15)
+    assert (code, report.outcome) == (0, "deferred: another release is in progress")
+    assert world.deploys() == []
+
+
+def test_waits_for_reviews_then_deploys() -> None:
+    world = World()
+    answers = iter([{"idle": False, "running": 1}] * 3 + [{"idle": True}])
+    _code, report = go(world, status=lambda url: next(answers))
+    assert report.outcome == "deployed main-bbbbbbbb"
+    assert any("busy (running 1" in line for line in report.lines)
+
+
+def test_a_running_worker_is_busy_even_when_status_says_idle() -> None:
+    world = World()
+    world.machines[WRK][0]["state"] = "started"
+    code, report = go(world, idle_s=60, poll_s=15)
+    assert (code, report.outcome) == (0, "deferred: reviews kept running")
+    assert world.deploys() == []
+
+
+def test_unreadable_status_does_not_block() -> None:
+    def broken(url: str) -> dict:
+        raise OSError("down")
+
+    world = World()
+    _code, report = go(world, status=broken)
+    assert report.outcome == "deployed main-bbbbbbbb"
+
+
+# --- verifying and rolling back ---------------------------------------------------
+
+
+def test_stopped_service_machine_is_started_once() -> None:
+    world = World()
+    world.after_deploy_state[SVC] = "stopped"
+    _code, report = go(world)
+    assert report.outcome == "deployed main-bbbbbbbb"
+    assert ["flyctl", "machine", "start", "s1", "-a", SVC] in world.calls
+
+
+def test_service_that_stays_stopped_is_rolled_back() -> None:
+    world = World()
+    world.after_deploy_state[SVC] = "stopped"
+    world.start_fixes = False
+    code, report = go(world)
+    assert code == 1
+    assert world.deploys()[-2:] == [(WRK, image(WRK, OLD)), (SVC, image(SVC, OLD))]
+    # The rollback's own verify finds the old Machine still stopped.
+    assert report.outcome == "failed: rollback incomplete"
+
+
+def test_unhealthy_service_rolls_both_apps_back() -> None:
+    world = World()
+
+    def old_image_only(url: str) -> bool:
+        return world.machines[SVC][0]["image"] == image(SVC, OLD)
+
+    code, report = go(world, health=old_image_only)
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    assert world.deploys() == [
+        (WRK, "main-bbbbbbbb"),
+        (SVC, "main-bbbbbbbb"),
+        (WRK, image(WRK, OLD)),
+        (SVC, image(SVC, OLD)),
+    ]
+    assert {m["image"] for m in world.machines[SVC]} == {image(SVC, OLD)}
+
+
+def test_failed_worker_deploy_never_touches_the_service() -> None:
+    world = World()
+    world.fail_deploy.add((WRK, "main-bbbbbbbb"))
+    code, report = go(world)
+    assert (code, report.outcome) == (1, "failed: rolled back")
+    assert all(app == WRK for app, _ in world.deploys())
+
+
+def test_worker_left_on_old_image_fails_verification() -> None:
+    world = World()
+
+    real = world._fly
+
+    def partial(args: list[str]) -> str:
+        out = real(args)
+        if args[0] == "deploy" and WRK in args and "--image-label" in args:
+            world.machines[WRK][1]["image"] = image(WRK, OLD)
+        return out
+
+    world._fly = partial  # type: ignore[method-assign]
+    code, report = go(world)
+    assert code == 1
+    assert any("worker w1 is stopped on" in line for line in report.lines)
+
+
+def test_failed_rollback_deploy_is_reported() -> None:
+    world = World()
+    world.fail_deploy.add((SVC, "main-bbbbbbbb"))
+    world.fail_deploy.add((SVC, image(SVC, OLD)))
+    world.machines[SVC][0]["image"] = image(SVC, OLD)
+    code, report = go(world)
+    # The service deploy failed before changing anything, so only the
+    # workers move back; the service is still on OLD and verifies.
+    assert (code, report.outcome) == (1, "failed: rolled back")
+
+
+def test_rollback_without_a_single_earlier_image() -> None:
+    world = World()
+    world.machines[WRK][1]["image"] = image(WRK, NEWER)
+    world.fail_deploy.add((SVC, "main-bbbbbbbb"))
+    _code, report = go(world, force=True)
+    assert report.outcome == "failed: rollback incomplete"
+
+
+def test_rollback_that_cannot_read_state() -> None:
+    world = World()
+    world.fail_deploy.add((SVC, "main-bbbbbbbb"))
+    fly, _git, w, report = make(world)
+
+    def boom(app: str) -> rd.AppState:
+        raise rd.DeployError("api down")
+
+    before = {app: fly.state(app) for app in (SVC, WRK)}
+    fly.state = boom  # type: ignore[method-assign]
+    assert rd.rollback(fly, before, w, report, HEALTHY) is False
+
+
+def test_service_machine_on_another_image_fails_fast() -> None:
+    world = World()
+    fly, _git, w, report = make(world)
+    assert rd.verify_service(fly, "main-bbbbbbbb", w, report, HEALTHY) is False
+
+
+def test_worker_app_with_no_machines_fails() -> None:
+    world = World()
+    world.machines[WRK] = []
+    fly, _git, _w, report = make(world)
+    assert rd.verify_workers(fly, "main-aaaaaaaa", report) is False
+
+
+# --- main -------------------------------------------------------------------------
+
+
+def test_main_without_tokens_skips(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.delenv("FLY_DEPLOY_TOKEN_SERVICE", raising=False)
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "x")
+    world = World()
+    assert rd.main(["--sha", NEW], runner=world) == 0
+    assert world.calls == []
+    assert "skipped: no deploy token" in summary.read_text()
+
+
+def test_main_refuses_a_short_sha() -> None:
+    with pytest.raises(SystemExit) as exc:
+        rd.main(["--sha", "abc123"])
+    assert exc.value.code == 2
+
+
+def test_main_refuses_a_checkout_at_another_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
+    assert rd.main(["--sha", NEWER], runner=World()) == 2
+
+
+def test_main_deploys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(rd, "fetch_status", IDLE)
+    monkeypatch.setattr(rd, "health_ok", HEALTHY)
+    monkeypatch.setattr(rd, "deploy_target", _deploy_target_with(rd.deploy_target))
+    world = World()
+    assert rd.main(["--sha", NEW], runner=world) == 0
+    assert world.deploys() == [(WRK, "main-bbbbbbbb"), (SVC, "main-bbbbbbbb")]
+
+
+def _deploy_target_with(real):
+    def wrapped(*args, **kwargs):
+        kwargs.setdefault("status", IDLE)
+        kwargs.setdefault("health", HEALTHY)
+        return real(*args, **kwargs)
+
+    return wrapped
+
+
+def test_main_reports_an_unreadable_live_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_SERVICE", "a")
+    monkeypatch.setenv("FLY_DEPLOY_TOKEN_WORKERS", "b")
+
+    def runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
+        if argv[0] == "git":
+            return NEW + "\n"
+        return "not json"
+
+    assert rd.main(["--sha", NEW], runner=runner) == 1
+
+
+def test_run_returns_stdout_and_raises_with_the_tail() -> None:
+    assert rd.run(["python3", "-c", "print('hi')"]).strip() == "hi"
+    with pytest.raises(rd.DeployError, match="exited 3"):
+        rd.run(["python3", "-c", "import sys; print('boom'); sys.exit(3)"], {"X": "1"})
+
+
+def test_git_against_this_repository() -> None:
+    git = rd.Git(rd.run)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=True,
+    ).stdout.strip()
+    assert git.resolve("HEAD") == head
+    assert git.resolve("no-such-ref-anywhere") is None
+    assert git.is_ancestor(head, head)
+    assert git.changed(head, head) == []
+
+
+def test_fly_binary_prefers_flyctl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tool = tmp_path / "fly"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert rd._fly_binary() == "fly"
+    monkeypatch.setenv("PATH", "")
+    assert rd._fly_binary() == "flyctl"
+
+
+def test_http_helpers_fail_closed() -> None:
+    assert rd.health_ok("http://127.0.0.1:9/health") is False
+    with pytest.raises(OSError):
+        rd.fetch_status("http://127.0.0.1:9/status")
+
+
+# --- the workflow -----------------------------------------------------------------
+
+
+def _workflow() -> dict:
+    return yaml.safe_load((ROOT / ".github/workflows/deploy-reviewer.yml").read_text())
+
+
+def test_workflow_never_overlaps_and_never_cancels_a_deploy() -> None:
+    wf = _workflow()
+    assert wf["concurrency"] == {
+        "group": "reviewer-deploy",
+        "cancel-in-progress": False,
+    }
+
+
+def test_workflow_only_deploys_this_repos_successful_main_pushes() -> None:
+    wf = _workflow()
+    on = wf[True]  # PyYAML reads the bare `on:` key as boolean True
+    assert on["workflow_run"]["workflows"] == ["ci"]
+    assert on["workflow_run"]["branches"] == ["main"]
+    cond = wf["jobs"]["deploy"]["if"]
+    for clause in (
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+        "vars.REVIEWER_AUTODEPLOY != 'off'",
+    ):
+        assert clause in cond
+
+
+def test_workflow_tokens_reach_only_the_deploy_step() -> None:
+    steps = _workflow()["jobs"]["deploy"]["steps"]
+    holders = [s.get("name") for s in steps if "secrets." in json.dumps(s)]
+    assert holders == ["Deploy"]
