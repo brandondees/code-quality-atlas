@@ -147,6 +147,7 @@ def _cut_fixture(
                 f"repos/{spec_repo}": {"default_branch": "main"},
                 f"repos/{spec_repo}/contents/REVIEW.md?ref=main": b"setup",
                 f"repos/{spec_repo}/contents/AGENTS.md?ref=main": b"guide",
+                f"repos/{spec_repo}/contents/CLAUDE.md?ref=main": b"claude guide",
                 f"repos/{spec_repo}/commits/": {"check_runs": []},
                 f"repos/{spec_repo}/actions/runs": {"workflow_runs": []},
                 f"repos/{spec_repo}/tarball/{head}": b"head tarball bytes",
