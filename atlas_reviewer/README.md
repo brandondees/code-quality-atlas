@@ -2042,7 +2042,14 @@ npm run judge -- --candidate /tmp/rb-findings/r1 --provider PROVIDER \
 
 Each repetition is written to its own directory, `OUT/r<N>/`, because
 the benchmark's loader merges every file in a directory that names the
-same pull request: judge `OUT/r1`, `OUT/r2` and so on separately. Runs
+same pull request: judge `OUT/r1`, `OUT/r2` and so on separately.
+With `--fixtures DIR` (the eval fixtures the runs reviewed, each with
+`snapshot.json` and `source.tar.gz`), a whole-file finding -- one a lens
+cited by path alone -- is exported with the head lines its quote names
+when the quote sits at exactly one place in the file, and otherwise with
+the whole file's span (D1250). Without it, such findings are left out
+as before. Findings on the pull request's description name no file and
+are always left out. Runs
 are told apart by head commit, so two benchmark pull requests from
 different repositories may share a number. Its answers are public
 (the golden set, and the upstream pull requests' own review comments),

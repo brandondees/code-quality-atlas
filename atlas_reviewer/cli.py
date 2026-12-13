@@ -284,6 +284,7 @@ from atlas_reviewer.review_wide import (
     pick_ceiling,
     pick_wall,
 )
+from atlas_reviewer.reviewbench import load_fixture_heads as reviewbench_heads
 from atlas_reviewer.reviewbench import load_manifest as reviewbench_manifest
 from atlas_reviewer.reviewbench import load_run_files as reviewbench_runs
 from atlas_reviewer.reviewbench import write_exports as reviewbench_write
@@ -3464,6 +3465,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="directory to write one judging-input JSON file per run, "
         "under one r<N>/ directory per repetition",
     )
+    export.add_argument(
+        "--fixtures",
+        help="directory of the eval fixtures the runs reviewed (each with "
+        "snapshot.json and source.tar.gz); whole-file findings are then "
+        "exported with their quote's head lines, or the whole file's span. "
+        "Without it they are left out",
+    )
     export.set_defaults(handler=_cmd_bench_export_reviewbench)
     fetch = sub.add_parser(
         "bench-fetch",
@@ -3960,6 +3968,22 @@ def _cmd_eval_parity(args: argparse.Namespace, run: _Run) -> int:
     return EXIT_OK if report["gate_pass"] else 1
 
 
+def _run_file_model(args: argparse.Namespace, env: Mapping[str, str]) -> str:
+    """The model a run file records: the one asked for, else the
+    environment's, else OpenRouter's default when the run went live
+    there (a live run once recorded "recorded-fixture", which mislabels
+    it), and "recorded-fixture" for a scripted or tenant run."""
+    if args.model:
+        return str(args.model)
+    if env.get("ATLAS_MODEL"):
+        return env["ATLAS_MODEL"]
+    if getattr(args, "provider", None) == "openrouter" and getattr(
+        args, "allow_live_inference", False
+    ):
+        return MODEL_ID
+    return "recorded-fixture"
+
+
 def _cmd_bench_export_reviewbench(args: argparse.Namespace, run: _Run) -> int:
     """Write recorded runs as ReviewBench judging input.
 
@@ -3970,7 +3994,12 @@ def _cmd_bench_export_reviewbench(args: argparse.Namespace, run: _Run) -> int:
     try:
         pulls = reviewbench_manifest(Path(args.manifest))
         recorded = reviewbench_runs(Path(args.runs))
-        summary = reviewbench_write(recorded, pulls, args.agent, Path(args.out))
+        heads = (
+            None
+            if args.fixtures is None
+            else reviewbench_heads(Path(args.fixtures), recorded)
+        )
+        summary = reviewbench_write(recorded, pulls, args.agent, Path(args.out), heads)
     except EvalFormatError as exc:
         raise UsageError(str(exc)) from exc
     print(json.dumps(summary, indent=2), file=run.out)
@@ -5673,7 +5702,7 @@ def _write_eval_run_file(
             file=run.err,
         )
         return
-    model = args.model or run.env.get("ATLAS_MODEL", "recorded-fixture")
+    model = _run_file_model(args, run.env)
     payload = _run_file_from(
         review,
         load_event(Path(args.event)),

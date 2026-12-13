@@ -23,6 +23,14 @@ is source lines, and a judge reading source lines as a comment would
 grade the export, not the review). Nothing is scored here, and the
 benchmark's judge is never re-implemented: the scores come from the
 benchmark's own CLI.
+
+A whole-file finding (one the lens cited by path alone) has no line
+span of its own. Given the head files (`--fixtures`, the eval fixtures
+the runs reviewed), it is exported with the head lines its quote
+names when the quote sits at exactly one place in the file, and
+otherwise with the whole file's span, so the judge reads its message
+against that file rather than never seeing it. A finding on the pull
+request's description names no file and is still left out.
 """
 
 from __future__ import annotations
@@ -36,10 +44,12 @@ from typing import Any
 
 from atlas_reviewer.eval_harness import EvalFormatError
 from atlas_reviewer.parity_key import CitedFinding, ParityRun, load_run
-from atlas_reviewer.quotes import QuoteSource
+from atlas_reviewer.quotes import MIN_FRAGMENT_CHARS, QuoteSource, read_sources
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _AGENT = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
+# What a run's head files are, for whole-file findings: path -> lines.
+HeadFiles = Mapping[str, tuple[str, ...]]
 _REPO = re.compile(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 
 
@@ -110,8 +120,55 @@ def load_manifest(path: Path) -> dict[str, CorpusPull]:
     return pulls
 
 
-def export_run(run: ParityRun, pulls: Mapping[str, CorpusPull], agent: str) -> Export:
-    """The run as one judging-input document.
+def load_fixture_heads(path: Path, runs: Sequence[ParityRun]) -> dict[str, HeadFiles]:
+    """The head files each run's whole-file findings cite, keyed by head
+    commit, read from the eval fixtures under ``path``: each fixture is a
+    directory whose ``snapshot.json`` names its `head_sha` and whose
+    ``source.tar.gz`` is the head tree. A run with no fixture, or no
+    whole-file finding, gets no entry. The tree is read through the
+    quote checks' own fail-closed archive check."""
+    if not path.is_dir():
+        raise EvalFormatError(f"fixtures are not a directory: {path}")
+    wanted: dict[str, set[str]] = {}
+    for run in runs:
+        paths = {f.path.removeprefix("./") for f in run.findings if _whole_file(f)}
+        if paths:
+            wanted.setdefault(run.head_sha, set()).update(paths)
+    heads: dict[str, HeadFiles] = {}
+    try:
+        fixtures = sorted(item for item in path.iterdir() if item.is_dir())
+    except OSError as exc:
+        raise EvalFormatError(f"fixtures {path}: {exc}") from exc
+    for fixture in fixtures:
+        try:
+            snapshot = json.loads(
+                (fixture / "snapshot.json").read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        head = snapshot.get("head_sha") if isinstance(snapshot, dict) else None
+        if not isinstance(head, str) or head not in wanted or head in heads:
+            continue
+        try:
+            tarball = (fixture / "source.tar.gz").read_bytes()
+        except OSError as exc:
+            raise EvalFormatError(f"fixture {fixture}: {exc}") from exc
+        sources = read_sources(tarball, "", wanted[head])
+        if sources.unreadable:
+            raise EvalFormatError(f"fixture {fixture}: {sources.unreadable}")
+        heads[head] = sources.head
+    return heads
+
+
+def export_run(
+    run: ParityRun,
+    pulls: Mapping[str, CorpusPull],
+    agent: str,
+    head: HeadFiles | None = None,
+) -> Export:
+    """The run as one judging-input document. ``head`` is the run's head
+    files, used to give whole-file findings a span; without it they are
+    left out.
 
     Refused when the agent name breaks the benchmark's naming rule or
     the run's head commit is not in the manifest."""
@@ -133,16 +190,16 @@ def export_run(run: ParityRun, pulls: Mapping[str, CorpusPull], agent: str) -> E
     findings: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for index, finding in enumerate(run.findings):
-        carried = _carried(finding)
+        carried = _carried(finding, head)
         if isinstance(carried, str):
             skipped.append({"finding": index, "path": finding.path, "reason": carried})
             continue
-        line, message = carried
+        start, end, message = carried
         findings.append(
             {
                 "file": finding.path.removeprefix("./"),
-                "start_line": line,
-                "end_line": finding.end_line or line,
+                "start_line": start,
+                "end_line": end,
                 "message": message,
                 "producer": agent,
             }
@@ -178,6 +235,7 @@ def write_exports(
     pulls: Mapping[str, CorpusPull],
     agent: str,
     out: Path,
+    heads: Mapping[str, HeadFiles] | None = None,
 ) -> dict[str, Any]:
     """Every run exported under ``out``, one file per run, and a summary.
 
@@ -189,8 +247,14 @@ def write_exports(
     is a repetition directory that already holds anything, because the
     judge would read a stale file beside the fresh ones. Nothing is
     written when either refusal fires. The summary names every finding
-    left out."""
-    exports = [export_run(run, pulls, agent) for run in runs]
+    left out. ``heads`` (from `load_fixture_heads`) gives whole-file
+    findings their span; without it they are left out."""
+    exports = [
+        export_run(
+            run, pulls, agent, None if heads is None else heads.get(run.head_sha, {})
+        )
+        for run in runs
+    ]
     seen: dict[tuple[str, int], str] = {}
     for run, export in zip(runs, exports, strict=True):
         slot = (export.pull.head, run.repetition)
@@ -236,18 +300,76 @@ def write_exports(
     }
 
 
-def _carried(finding: CitedFinding) -> tuple[int, str] | str:
-    """The finding's line and message when the format can carry it,
+def _carried(
+    finding: CitedFinding, head: HeadFiles | None
+) -> tuple[int, int, str] | str:
+    """The finding's head span and message when the format can carry it,
     else the reason it cannot."""
     if not finding.verified:
         return "not verified"
-    if finding.line is None:
-        return "no line span (the format requires one)"
-    if finding.source == QuoteSource.REMOVED.value:
-        return "quoted removed lines (the span is on the base side, not head)"
     if finding.message is None:
         return "no message (a run file recorded before findings carried their prose)"
-    return finding.line, finding.message
+    if finding.source == QuoteSource.REMOVED.value:
+        return "quoted removed lines (the span is on the base side, not head)"
+    if finding.line is not None:
+        return finding.line, finding.end_line or finding.line, finding.message
+    if not _whole_file(finding):
+        return "no line span (the format requires one)"
+    if head is None:
+        return "whole-file finding with no head files to span (pass --fixtures)"
+    lines = head.get(finding.path.removeprefix("./"))
+    if not lines:
+        return "whole-file finding on a file that is not in the head tree, or is empty"
+    span = _quote_span(finding.quote, lines) or (1, len(lines))
+    return span[0], span[1], finding.message
+
+
+def _whole_file(finding: CitedFinding) -> bool:
+    """A verified finding cited by path alone: no line, and not the pull
+    request's description, which names no file."""
+    return (
+        finding.verified
+        and finding.line is None
+        and finding.source == QuoteSource.NOT_NEEDED.value
+    )
+
+
+def _quote_span(quote: str | None, lines: tuple[str, ...]) -> tuple[int, int] | None:
+    """The 1-based head lines the quote names when it sits at exactly one
+    place, by the quote checks' whitespace collapse: a one-line quote as
+    a fragment of one line (at least `MIN_FRAGMENT_CHARS` non-space
+    characters, else the whole line), several lines as consecutive whole
+    lines. None when the quote is empty, absent, or ambiguous."""
+    wanted = [_squash(line) for line in (quote or "").split("\n")]
+    while wanted and not wanted[0]:
+        wanted.pop(0)
+    while wanted and not wanted[-1]:
+        wanted.pop()
+    if not wanted:
+        return None
+    squashed = [_squash(line) for line in lines]
+    if len(wanted) == 1:
+        fragment = wanted[0]
+        long_enough = len(fragment.replace(" ", "")) >= MIN_FRAGMENT_CHARS
+        hits = [
+            i
+            for i, line in enumerate(squashed)
+            if line == fragment or (long_enough and fragment in line)
+        ]
+    else:
+        size = len(wanted)
+        hits = [
+            i
+            for i in range(len(squashed) - size + 1)
+            if squashed[i : i + size] == wanted
+        ]
+    if len(hits) != 1:
+        return None
+    return hits[0] + 1, hits[0] + len(wanted)
+
+
+def _squash(line: str) -> str:
+    return " ".join(line.split())
 
 
 def _pull(value: object, name: str) -> CorpusPull:
