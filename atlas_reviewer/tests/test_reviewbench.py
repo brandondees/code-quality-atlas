@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -371,3 +372,217 @@ def test_a_repetition_directory_already_holding_a_file_is_refused(tmp_path):
     (out / "r1" / "stale.json").unlink()
     write_exports(load_run_files(runs), pulls, "atlas", out)
     assert len(list((out / "r1").iterdir())) == 1
+
+
+_APP = (
+    "import os\n\n\ndef flag():\n    value = os.environ.get('FLAG')\n    return value\n"
+)
+
+
+def _whole(**over: object) -> dict[str, object]:
+    return _finding(line=None, end_line=None, source="no line to quote", **over)
+
+
+def _fixture(directory: Path, files: dict[str, str], head: str = HEAD) -> Path:
+    import tarfile
+
+    directory.mkdir(parents=True)
+    (directory / "snapshot.json").write_text(
+        json.dumps({"head_sha": head}), encoding="utf-8"
+    )
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        # The archive check wants each parent directory as an earlier entry.
+        parents = {"example-app-aaaaaaa"}
+        for name in files:
+            parts = name.split("/")[:-1]
+            parents.update(
+                "/".join(["example-app-aaaaaaa", *parts[: i + 1]])
+                for i in range(len(parts))
+            )
+        for parent in sorted(parents):
+            entry = tarfile.TarInfo(parent)
+            entry.type = tarfile.DIRTYPE
+            archive.addfile(entry)
+        for name, text in files.items():
+            data = text.encode()
+            member = tarfile.TarInfo(f"example-app-aaaaaaa/{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    (directory / "source.tar.gz").write_bytes(buffer.getvalue())
+    return directory
+
+
+def test_a_whole_file_finding_takes_its_quotes_lines_or_the_whole_file(tmp_path):
+    from atlas_reviewer.reviewbench import load_fixture_heads
+
+    pulls = load_manifest(_manifest(tmp_path))
+    findings = [
+        _whole(quote="os.environ.get('FLAG')"),  # one fragment, one place
+        _whole(quote="def flag():\n    value = os.environ.get('FLAG')"),  # two lines
+        _whole(quote=""),  # nothing to place: the whole file
+        _whole(quote="not in the file at all"),
+        _whole(quote="value"),  # short and ambiguous: the whole file
+        _whole(path="gone.py", quote=""),
+        _finding(
+            line=None,
+            end_line=None,
+            source="pull-request body",
+            path="pull_request.body",
+        ),
+    ]
+    run = load_run(_run(tmp_path / "runs", findings))
+    heads = load_fixture_heads(
+        _fixture(tmp_path / "fx" / "one", {"src/app.py": _APP}).parent, [run]
+    )
+    export = export_run(run, pulls, "atlas", heads[HEAD])
+    spans = [
+        (item["start_line"], item["end_line"]) for item in export.document["findings"]
+    ]
+    assert spans == [(5, 5), (4, 5), (1, 6), (1, 6), (1, 6)]
+    assert [(item["finding"], item["reason"]) for item in export.skipped] == [
+        (5, "whole-file finding on a file that is not in the head tree, or is empty"),
+        (6, "no line span (the format requires one)"),
+    ]
+
+
+def test_without_head_files_a_whole_file_finding_is_named_not_exported(tmp_path):
+    pulls = load_manifest(_manifest(tmp_path))
+    run = load_run(_run(tmp_path / "runs", [_whole()]))
+    export = export_run(run, pulls, "atlas")
+    assert export.document["findings"] == []
+    assert export.skipped[0]["reason"] == (
+        "whole-file finding with no head files to span "
+        "(no --fixtures, or no fixture for this run's head)"
+    )
+
+
+def test_fixture_heads_skip_other_heads_and_refuse_a_bad_tree(tmp_path):
+    from atlas_reviewer.reviewbench import load_fixture_heads
+
+    run = load_run(_run(tmp_path / "runs", [_whole()]))
+    fixtures = tmp_path / "fx"
+    _fixture(fixtures / "other", {"src/app.py": "x\n"}, head="c" * 40)
+    (fixtures / "no-snapshot").mkdir()
+    assert load_fixture_heads(fixtures, [run]) == {}
+    broken = _fixture(fixtures / "mine", {"src/app.py": _APP})
+    (broken / "source.tar.gz").write_bytes(b"not a tarball")
+    with pytest.raises(EvalFormatError, match="mine"):
+        load_fixture_heads(fixtures, [run])
+    with pytest.raises(EvalFormatError, match="not a directory"):
+        load_fixture_heads(tmp_path / "missing", [run])
+
+
+def test_the_command_spans_whole_file_findings_from_fixtures(tmp_path):
+    manifest = _manifest(tmp_path)
+    runs = tmp_path / "runs"
+    _run(runs, [_finding(), _whole(quote="return value")])
+    fixtures = tmp_path / "fx"
+    _fixture(fixtures / "pr7", {"src/app.py": _APP})
+    out = tmp_path / "out"
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-export-reviewbench",
+            "--runs",
+            str(runs),
+            "--manifest",
+            str(manifest),
+            "--agent",
+            "code-quality-atlas",
+            "--out",
+            str(out),
+            "--fixtures",
+            str(fixtures),
+        ],
+        out=stdout,
+        err=stderr,
+    )
+    assert code == 0, stderr.getvalue()
+    summary = json.loads(stdout.getvalue())
+    assert (summary["exported"], summary["skipped"]) == (2, 0)
+    document = json.loads(
+        (out / "r1/example-org_example-app_7-aaaaaaaa.json").read_text()
+    )
+    assert document["findings"][1]["start_line"] == 6
+
+
+@pytest.mark.parametrize(
+    ("args", "env", "expected"),
+    [
+        ({"model": "anthropic/x", "provider": "openrouter"}, {}, "anthropic/x"),
+        ({"model": None, "provider": "openrouter"}, {"ATLAS_MODEL": "m/env"}, "m/env"),
+        (
+            {"model": None, "provider": "openrouter", "allow_live_inference": True},
+            {},
+            None,
+        ),
+        ({"model": None, "provider": "offline"}, {}, "recorded-fixture"),
+        (
+            {"model": None, "provider": "tenant", "allow_live_inference": True},
+            {},
+            "recorded-fixture",
+        ),
+        (
+            {
+                "model": None,
+                "provider": "openrouter",
+                "allow_live_inference": True,
+                "tier": "t/strong",
+            },
+            {"ATLAS_MODEL": "m/env"},
+            "t/strong",
+        ),
+    ],
+)
+def test_a_live_openrouter_run_file_records_the_default_model(args, env, expected):
+    import argparse
+
+    from atlas_reviewer.openrouter import MODEL_ID
+
+    options = dict(args)
+    tier = options.pop("tier", None)
+    model = cli._run_file_model(argparse.Namespace(**options), env, tier)
+    assert model == (MODEL_ID if expected is None else expected)
+
+
+def test_a_run_with_no_fixture_says_so_rather_than_blaming_the_file(tmp_path):
+    manifest = _manifest(tmp_path)
+    runs = tmp_path / "runs"
+    _run(runs, [_whole(quote="return value")])
+    fixtures = tmp_path / "fx"
+    _fixture(fixtures / "other", {"src/app.py": _APP}, head="c" * 40)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = cli.main(
+        [
+            "bench-export-reviewbench",
+            "--runs",
+            str(runs),
+            "--manifest",
+            str(manifest),
+            "--agent",
+            "code-quality-atlas",
+            "--out",
+            str(tmp_path / "out"),
+            "--fixtures",
+            str(fixtures),
+        ],
+        out=stdout,
+        err=stderr,
+    )
+    assert code == 0, stderr.getvalue()
+    skipped = json.loads(stdout.getvalue())["runs"][0]["skipped"]
+    assert skipped[0]["reason"].endswith("no fixture for this run's head)")
+
+
+def test_fixture_heads_read_at_the_given_limits(tmp_path):
+    from atlas_reviewer.reviewbench import load_fixture_heads
+    from atlas_reviewer.source_archive import DEFAULT_UNPACK
+
+    run = load_run(_run(tmp_path / "runs", [_whole()]))
+    fixtures = tmp_path / "fx"
+    _fixture(fixtures / "mine", {"src/app.py": _APP})
+    assert HEAD in load_fixture_heads(fixtures, [run], DEFAULT_UNPACK)
+    tiny = replace(DEFAULT_UNPACK, max_archive_bytes=10)
+    with pytest.raises(EvalFormatError, match="refused"):
+        load_fixture_heads(fixtures, [run], tiny)
