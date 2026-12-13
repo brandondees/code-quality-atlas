@@ -6696,3 +6696,12 @@ def test_the_framing_limit_picks_the_system_text(tmp_path):
     assert shared_system(CONTRACT, nonce=NONCE, framing="gated").startswith(
         GATED_PREFIX_INSTRUCTIONS
     )
+
+
+def test_the_routine_framing_keeps_review_md_policy_with_the_controller():
+    """Review round 1 of #1255: REVIEW.md's posting policy (floor, cap,
+    verdict) is the controller's, so a lens never drops a finding for it,
+    and the per-lens limits still bound "as many tool calls as needed"."""
+    flat = " ".join(PREFIX_INSTRUCTIONS.split())
+    assert "never drop or downgrade a finding because of it" in flat
+    assert "per-lens turn, call and dollar limits, which still hold" in flat

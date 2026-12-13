@@ -29,6 +29,7 @@ from atlas_reviewer.conversation import (
     _GUIDELINE_HEADER,
     AGENTS_MD,
     CLAUDE_MD,
+    FENCE_OVERHEAD,
     GUIDELINE_FILES,
     GUIDELINE_MAX_BYTES,
     GUIDELINES_LABEL,
@@ -623,6 +624,22 @@ def test_each_block_spends_the_room_the_earlier_ones_left():
     assert "CLAUDE.md guidelines block" in omissions[0].detail
     assert "not cut to fit" in omissions[0].detail
     assert sum(len(b.content.text.encode("utf-8")) for b in blocks) <= room
+
+
+def test_the_fence_markup_is_charged_against_the_shared_room():
+    """Review round 1 of #1255: each delivered block also spends the
+    fence's bytes, so a later block that fits by its text alone but not
+    with the earlier block's wrapper is left out and named."""
+    source = _Files({AGENTS_MD: b"a" * 400, CLAUDE_MD: b"c" * 400})
+    first, _ = _blocks(source)
+    sizes = [len(b.content.text.encode("utf-8")) for b in first]
+    room = sum(sizes) + FENCE_OVERHEAD // 2
+    blocks, omissions = _blocks(source, room)
+    assert [b.label for b in blocks] == ["agents-md"]
+    assert "CLAUDE.md guidelines block" in omissions[0].detail
+    assert len(fence(UntrustedBlock("review-md", RepoText("")), "0" * 16)) <= (
+        FENCE_OVERHEAD
+    )
 
 
 def test_an_unresolvable_branch_names_every_file_once():

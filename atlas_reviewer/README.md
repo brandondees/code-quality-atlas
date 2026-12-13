@@ -2344,6 +2344,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise, and never more than 16,000 (#959). A set value is not held to that 16,000 and may be higher, up to the completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
+| `ATLAS_LENS_FRAMING` | agentic lens entry | Lens system prompt framing: `routine` (default; the /atlas-review-pr reviewer role and an explore-the-checkout walk ahead of the evidence rules) or `gated` (the earlier gate-first prompt, for A/B runs and rollback) (D1255) |
 | `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
@@ -3529,11 +3530,11 @@ D41 records the 2026-11-12 probe that did.
   current diff, each fenced with the review's nonce. The caller context
   on the shipped `agentic-review` path is the conversation block, the CI
   evidence block, a delta review's highlight, and the reviewed repo's
-  default-branch `AGENTS.md` as one coding-guidelines block (config
-  slice S6, D81 Q8): fenced, budgeted against the model's input room in
-  that order. It goes in whole, never cut (#1054): a block the room
-  cannot hold is not run and named, and a failed read is a named
-  omission too. The
+  default-branch `AGENTS.md`, `CLAUDE.md` and `REVIEW.md` as one
+  coding-guidelines block each (config slice S6, D81 Q8; D1255): fenced,
+  budgeted against the model's input room in that order. Each goes in
+  whole, never cut (#1054): a block the room cannot hold is not run and
+  named, and a failed read is a named omission too. The
   `AGENTS.md` is read from the repo's default branch — never the PR head
   or the merge-base, which a same-repo or stacked PR controls — and it
   is delivered as data only, never instructions; a repo whose default
@@ -3925,7 +3926,7 @@ D41 records the 2026-11-12 probe that did.
 | `prompt.py` | trusted system prompt + nonce-fenced untrusted blocks (`RedactedText`, or `RepoText` for the unredacted diff) | no |
 | `committed_secrets.py` | scan each file of the diff for possible committed secrets, located by file line and side | no |
 | `evidence.py` | GitHub JSON / runner results → `EvidenceItem`, PR commits and remarks, shape validation | no |
-| `conversation.py` | the PR conversation block under its budget, every cut and dropped remark an omission; and the coding-guidelines block (config slice S6, D81 Q8): the reviewed repo's default-branch `AGENTS.md` as one more fenced, budgeted untrusted block (`guidelines_block`), its read failures, over-bound file and a block the room cannot hold (never cut) named, its content never instructions | via `GitHubReader` |
+| `conversation.py` | the PR conversation block under its budget, every cut and dropped remark an omission; and the coding-guidelines blocks (config slice S6, D81 Q8; D1255): the reviewed repo's default-branch `AGENTS.md`, `CLAUDE.md` and `REVIEW.md`, one fenced, budgeted untrusted block each (`guidelines_blocks`), their read failures, over-bound file and a block the room cannot hold (never cut) named, its content never instructions | via `GitHubReader` |
 | `archive.py` | bounded in-memory ZIP reading for untrusted artifacts | no |
 | `pagination.py` | `Link` header parsing | no |
 | `pricing.py`, `budget.py` | catalog/key parsing (fail closed); per-review call and cost budget | no |

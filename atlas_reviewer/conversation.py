@@ -537,6 +537,11 @@ GUIDELINE_FILES = (AGENTS_MD, CLAUDE_MD, REVIEW_MD)
 block one file until a decision adds one; D1255 adds CLAUDE.md and
 REVIEW.md's prose)."""
 
+FENCE_OVERHEAD = 128
+"""An upper bound on the bytes the nonce fence adds around one block
+(`prompt.fence`: the opening tag with its id and label, the closing tag,
+two newlines), charged against the shared room per delivered block."""
+
 _LABELS = {AGENTS_MD: "agents-md", CLAUDE_MD: "claude-md", REVIEW_MD: "review-md"}
 GUIDELINES_LABEL = _LABELS[AGENTS_MD]
 GUIDELINES_SOURCE = "coding guidelines"
@@ -614,7 +619,10 @@ def guidelines_blocks(
         blocks.append(block)
         delivered.append(raw)
         if left is not None:
-            left -= len(block.content.text.encode("utf-8"))
+            # The fence markup around the block (its tags, label and
+            # nonce) is counted too, so three blocks cannot together
+            # overrun the room by their wrappers.
+            left -= len(block.content.text.encode("utf-8")) + FENCE_OVERHEAD
     return tuple(blocks), tuple(notes)
 
 
