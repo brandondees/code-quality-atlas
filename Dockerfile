@@ -3,7 +3,7 @@
 # Docker-Content-Digest on 2026-11-10. The builder selects its own platform
 # from this list (linux/amd64 inside it is
 # sha256:0f086103b026048cc50cb5da25ec435c023c5241a83fc44daea593377abc61c4).
-FROM python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+FROM python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
