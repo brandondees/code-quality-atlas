@@ -60,6 +60,7 @@ class World:
         self.after_deploy_state: dict[str, str] = {}  # app -> machine state
         self.start_fixes = True
         self.configs_at = {OLD, NEW, NEWER}
+        self.config_save_fails = False
         self.deploy_configs: list[tuple[str, str, str]] = []  # app, ref, config text
 
     # -- runner -------------------------------------------------------------
@@ -126,26 +127,11 @@ class World:
                 ]
             )
         if args[0] == "deploy":
-            if "--image" in args:
-                new_image = args[args.index("--image") + 1]
-                key = new_image
-            else:
-                label = args[args.index("--image-label") + 1]
-                new_image = f"registry.fly.io/{app}:{label}"
-                key = label
-            config = args[args.index("-c") + 1]
-            text = Path(config).read_text() if Path(config).is_absolute() else config
-            self.deploy_configs.append((app, key, text))
-            if (app, key) in self.fail_deploy_after_change:
-                for m in self.machines[app]:
-                    m["image"] = new_image
-                raise rd.DeployError("deploy exited 1 after replacing")
-            if (app, key) in self.fail_deploy:
-                raise rd.DeployError("deploy exited 1")
-            for m in self.machines[app]:
-                m["image"] = new_image
-                if app in self.after_deploy_state and "--image-label" in args:
-                    m["state"] = self.after_deploy_state[app]
+            return self._deploy(app, args)
+        if args[:2] == ["config", "save"]:
+            if self.config_save_fails:
+                raise rd.DeployError("config save exited 1")
+            Path(args[args.index("-c") + 1]).write_text(f"# live {app} config\n")
             return ""
         if args[:2] == ["machine", "start"]:
             if self.start_fixes:
@@ -154,6 +140,29 @@ class World:
                         m["state"] = "started"
             return ""
         raise AssertionError(args)
+
+    def _deploy(self, app: str, args: list[str]) -> str:
+        if "--image" in args:
+            new_image = args[args.index("--image") + 1]
+            key = new_image
+        else:
+            label = args[args.index("--image-label") + 1]
+            new_image = f"registry.fly.io/{app}:{label}"
+            key = label
+        config = args[args.index("-c") + 1]
+        text = Path(config).read_text() if Path(config).is_absolute() else config
+        self.deploy_configs.append((app, key, text))
+        if (app, key) in self.fail_deploy_after_change:
+            for m in self.machines[app]:
+                m["image"] = new_image
+            raise rd.DeployError("deploy exited 1 after replacing")
+        if (app, key) in self.fail_deploy:
+            raise rd.DeployError("deploy exited 1")
+        for m in self.machines[app]:
+            m["image"] = new_image
+            if app in self.after_deploy_state and "--image-label" in args:
+                m["state"] = self.after_deploy_state[app]
+        return ""
 
     def deploys(self) -> list[tuple[str, str]]:
         out = []
@@ -399,16 +408,16 @@ def test_unreadable_status_still_waits_for_a_running_worker() -> None:
 
 def test_a_worker_started_after_the_idle_check_defers() -> None:
     world = World()
-    real = world._git
+    real = world._fly
 
     def claim_after_idle(args: list[str]) -> str:
-        # Reading the earlier configs happens after the idle check; the
+        # Saving the deployed configs happens after the idle check; the
         # pool starts a worker in that gap.
-        if args[0] == "show":
+        if args[:2] == ["config", "save"]:
             world.machines[WRK][0]["state"] = "started"
         return real(args)
 
-    world._git = claim_after_idle  # type: ignore[method-assign]
+    world._fly = claim_after_idle  # type: ignore[method-assign]
     code, report = go(world)
     assert (code, report.outcome) == (0, "deferred: reviews kept running")
     assert any("started after the idle check" in line for line in report.lines)
@@ -544,28 +553,47 @@ def test_failed_rollback_deploy_is_reported() -> None:
     assert any("rollback failed" in line for line in report.lines)
 
 
-def test_rollback_restores_the_earlier_fly_config() -> None:
-    world = World()
-    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
-    go(world)
-    rollbacks = {
+def _rollback_configs(world: World) -> dict[str, str]:
+    return {
         app: text
         for app, ref, text in world.deploy_configs
         if ref.startswith("registry")
     }
-    assert rollbacks == {
+
+
+def test_rollback_restores_the_deployed_fly_config() -> None:
+    world = World()
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    go(world)
+    assert _rollback_configs(world) == {
+        WRK: f"# live {WRK} config\n",
+        SVC: f"# live {SVC} config\n",
+    }
+
+
+def test_rollback_config_falls_back_to_the_live_commits_file() -> None:
+    world = World()
+    world.config_save_fails = True
+    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
+    _code, report = go(world)
+    assert report.outcome == "failed: rolled back"
+    assert _rollback_configs(world) == {
         WRK: f"# fly.workers.toml at {OLD[:8]}\n",
         SVC: f"# fly.service.toml at {OLD[:8]}\n",
     }
 
 
-def test_rollback_falls_back_to_the_target_config_when_none_is_found() -> None:
+def test_no_rollback_config_defers_unless_forced() -> None:
     world = World()
+    world.config_save_fails = True
     world.configs_at = set()
+    code, report = go(world)
+    assert (code, report.outcome) == (0, "deferred: no fly config to roll back to")
+    assert world.deploys() == []
     world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
-    _code, report = go(world)
+    code, report = go(world, force=True)
     assert report.outcome == "failed: rolled back"
-    assert any("no earlier fly.service.toml" in line for line in report.lines)
+    assert _rollback_configs(world) == {WRK: rd.WORKERS_CONFIG, SVC: rd.SERVICE_CONFIG}
 
 
 def test_service_rollback_still_runs_when_the_worker_read_fails() -> None:

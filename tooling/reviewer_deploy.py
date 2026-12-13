@@ -34,8 +34,10 @@ rest of what a safe deploy needs:
    service Machine left stopped (seen 2026-12-12, after two deploys
    overlapped) is started once before the check counts as failed.
 6. **Roll back.** A failed deploy or check puts both apps back on the
-   images they ran before, with the fly configs of the commits those
-   images came from, verifies both, and fails the run.
+   images they ran before, with the fly configs they were deployed
+   with (Fly's own copy, else the file at the live image's commit; with
+   neither the run defers before changing anything), verifies both, and
+   fails the run.
 
 Exit 0: deployed, skipped or deferred (the summary says which). Exit 1:
 the deploy failed (rolled back or not; the log says). Exit 2: bad
@@ -256,6 +258,16 @@ class Fly:
         elif label:
             args += ["--image-label", label]
         self._call(app, *args)
+
+    def save_config(self, app: str, path: Path) -> bool:
+        """Write the app's deployed configuration to `path`; False if fly
+        could not. `config save` needs the file to exist already."""
+        path.touch()
+        try:
+            self._call(app, "config", "save", "-a", app, "-c", str(path), "-y")
+        except DeployError:
+            return False
+        return path.stat().st_size > 0
 
     def start(self, app: str, machine_id: str) -> None:
         self._call(app, "machine", "start", machine_id, "-a", app)
@@ -555,21 +567,26 @@ def rollback(
 
 
 def earlier_configs(
-    before: dict[str, AppState], git: Git, workdir: Path, report: Report
-) -> dict[str, str]:
-    """Each app's fly config as of the commit it runs now, written under
-    `workdir`, so a rollback restores the old checks and settings with
-    the old image. Falls back to the target's config, and says so."""
+    fly: Fly, before: dict[str, AppState], git: Git, workdir: Path, report: Report
+) -> dict[str, str] | None:
+    """Each app's fly config as deployed now, written under `workdir`, so a
+    rollback restores the old checks and settings with the old image:
+    Fly's own copy (`fly config save`) first, else the file at the commit
+    the live image came from. None when an app has neither, since a
+    rollback with the target's config could reapply what broke it."""
     configs = {}
     for app, config in ((WORKERS_APP, WORKERS_CONFIG), (SERVICE_APP, SERVICE_CONFIG)):
+        path = workdir / f"{app}.toml"
+        if fly.save_config(app, path):
+            configs[app] = str(path)
+            continue
         sha8 = sha8_of(before[app].image())
         sha = git.resolve(sha8) if sha8 else None
         text = git.show(sha, config) if sha else None
         if text is None:
-            report.log(f"{app}: no earlier {config} found; a rollback uses this one")
-            configs[app] = config
-            continue
-        path = workdir / f"{app}.toml"
+            report.log(f"{app}: its deployed fly config could not be read")
+            return None
+        report.log(f"{app}: using {config} from {sha8} for a rollback")
         path.write_text(text, encoding="utf-8")
         configs[app] = str(path)
     return configs
@@ -618,7 +635,13 @@ def deploy_target(
         report.log("reviews are still running; the next catch-up run tries again")
         return 0
     with tempfile.TemporaryDirectory(prefix="reviewer-deploy-") as workdir:
-        configs = earlier_configs(before, git, Path(workdir), report)
+        configs = earlier_configs(fly, before, git, Path(workdir), report)
+        if configs is None and not force:
+            report.outcome = "deferred: no fly config to roll back to"
+            return 0
+        if configs is None:
+            report.log("force: a rollback would reuse the target's fly configs")
+            configs = {WORKERS_APP: WORKERS_CONFIG, SERVICE_APP: SERVICE_CONFIG}
         # No claim fence exists, so look once more right before the
         # replacement: a worker the pool started since the idle check holds
         # a review. The window that remains is the deploy itself.

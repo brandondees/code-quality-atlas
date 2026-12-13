@@ -354,7 +354,9 @@ catch-up, and by hand from the Actions tab. It runs
   answering 200 three times in a row. A service Machine left stopped is
   started once first.
 - on any failure, deploys both apps' previous images again, with the fly
-  configs of the commits they came from, and fails the run. The service
+  configs they were deployed with (read from Fly before the deploy, or
+  from the commit the image came from; with neither, the run defers),
+  and fails the run. The service
   goes back first; the workers wait up to 40 minutes for a review that
   started on a new worker, then are replaced anyway.
 
