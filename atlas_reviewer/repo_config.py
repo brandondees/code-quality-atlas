@@ -138,6 +138,16 @@ Today's keys:
   setup phase with the note that says so -- never a PR-named file, and
   nothing of the PR ever reaches the setup phase.
 
+- `review_setup_outputs:` (D1265) -- the paths a setup leaves that the
+  review's tools need: relative to the checkout (`node_modules`,
+  `vendor/bundle`), or to the runner's home with `~/` (`~/.cargo`).
+  When the line is present the setup runs in the checkout's own
+  directory, and the source unpack keeps the checkout outputs instead
+  of removing them with everything else. A setup argument token may
+  also carry a relative path with `/` (`--path vendor/bundle`), never
+  absolute and never traversing. Same read source and same fail-open
+  rule as the commands line.
+
 - `review_verify_commands:` (D1208) -- the commands that must exit 0
   inside the built environment for it to count as working (`{python} -m
   pytest --collect-only -q`). The setup commands' grammar and bounds, the
@@ -516,6 +526,25 @@ _MAX_SETUP_FILES = 4
 # default branch and uploaded into the runner's setup directory under
 # its own name.
 _SETUP_FILE_NAME = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+# A setup command's argument token (D1265): the S7 argument charset plus
+# `/`, so a relative path argument (`bundle install --path vendor/bundle`)
+# is expressible. A `/` brings path shapes the S7 grammar never had to
+# refuse, so a token with one must also be relative and traversal-free:
+# no leading `/`, and no empty, `.` or `..` segment (`_setup_arg_ok`).
+# The S7 proposal grammar itself is unchanged -- the setup commands come
+# only from the default branch, run before any PR content exists, and
+# are the owner's own words.
+_SETUP_ARG_TOKEN = re.compile(r"[A-Za-z0-9_.+/-]{1,120}")
+# `review_setup_outputs:` (D1265): the paths a setup leaves that the
+# review's tools need, relative to the checkout (`node_modules`,
+# `vendor/bundle`) or to the runner's home (`~/.cargo`). Each output is
+# kept through the source unpack instead of being removed with the
+# setup directory. The default branch's text, like every setup key.
+SETUP_OUTPUTS_LINE = re.compile(
+    r"^review_setup_outputs:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
+)
+HOME_OUTPUT_PREFIX = "~/"
+_MAX_SETUP_OUTPUTS = 4
 
 
 def _setup_files(raw: str | None) -> tuple[str, ...] | None:
@@ -577,9 +606,7 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
         # --python {python} ...`): the controller's own resolved path,
         # never a repo-named one.
         if not all(
-            token == _SETUP_PLACEHOLDER
-            or (_COMMAND_ARG_TOKEN.fullmatch(token) and token not in _TRAVERSAL_ARGS)
-            for token in args
+            token == _SETUP_PLACEHOLDER or _setup_arg_ok(token) for token in args
         ):
             return None
         if tuple(tokens) in commands:
@@ -588,6 +615,76 @@ def _setup_commands(raw: str | None) -> tuple[tuple[str, ...], ...] | None:
     if len(commands) > _MAX_SETUP_COMMANDS:
         return None
     return tuple(commands)
+
+
+def _setup_arg_ok(token: str) -> bool:
+    """Whether one setup argument token is in the setup grammar (D1265):
+    the charset, and when it carries a `/`, a relative path whose every
+    segment is a plain name -- no leading `/` (an absolute path), no
+    empty segment (`a//b`, a trailing `/`), and no `.` or `..` segment
+    (traversal). A token with no `/` keeps the S7 rule: the bare `.` and
+    `..` are refused."""
+    if not _SETUP_ARG_TOKEN.fullmatch(token) or token in _TRAVERSAL_ARGS:
+        return False
+    if "/" not in token:
+        return True
+    return all(part not in ("", ".", "..") for part in token.split("/"))
+
+
+def _relative_path_ok(path: str) -> bool:
+    """Whether `path` is a plain relative path: the declared-file
+    charset, no backslash, and every segment a plain name (no leading
+    `/`, no empty, `.` or `..` segment)."""
+    return bool(_SETUP_FILE_NAME.fullmatch(path)) and all(
+        part not in ("", ".", "..") for part in path.split("/")
+    )
+
+
+def _setup_outputs(raw: str | None) -> tuple[str, ...] | None:
+    """The comma-separated declared outputs of one `review_setup_outputs:`
+    line's value, or None when the value is unusable: empty, a path that
+    is absolute or traversal-shaped or outside the declared-file
+    charset, more outputs than the bound, the same output twice, or one
+    output inside another (the source unpack keeps each output whole, so
+    a nested pair would be kept twice). A path is relative to the
+    checkout, or to the runner's home when it starts with `~/`."""
+    if raw is None or not raw.strip():
+        return None
+    outputs: list[str] = []
+    for piece in raw.split(","):
+        name = piece.strip()
+        rest = name.removeprefix(HOME_OUTPUT_PREFIX)
+        if not rest or not _relative_path_ok(rest) or name in outputs:
+            return None
+        outputs.append(name)
+    if len(outputs) > _MAX_SETUP_OUTPUTS:
+        return None
+    for a in outputs:
+        for b in outputs:
+            if a != b and b.startswith(a + "/"):
+                return None
+    return tuple(outputs)
+
+
+def _unusable_setup_outputs_note(lines: int) -> str:
+    """The note for the offending `review_setup_outputs:` lines: the key,
+    the condition, the count, and the default that stands -- no setup
+    phase -- and never any rejected value."""
+    subject = (
+        "a review_setup_outputs: line it cannot use"
+        if lines == 1
+        else f"{lines} review_setup_outputs: lines it cannot use"
+    )
+    verb = "it is" if lines == 1 else "they are"
+    return (
+        f"the reviewed repo's default-branch {REVIEW_MD} carries {subject} "
+        "as the setup's declared outputs (a comma-separated list of at most "
+        f"{_MAX_SETUP_OUTPUTS} relative paths, `~/` for the runner's home, "
+        "none inside another, one line per key, with a "
+        f"review_setup_commands: line to produce them); {verb} ignored and "
+        "the runner runs no setup phase -- the execution tools stay as "
+        "unavailable as they were without one"
+    )
 
 
 def _unusable_setup_note(lines: int) -> str:
@@ -658,13 +755,18 @@ class SetupRead:
     commands: tuple[tuple[str, ...], ...]
     files: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    # The declared outputs (a `review_setup_outputs:` line, D1265): paths
+    # the setup leaves that the tools need, kept through the source
+    # unpack. Relative to the checkout, or to the runner's home with `~/`.
+    outputs: tuple[str, ...] = ()
 
 
 DEFAULT_SETUP = SetupRead((), (), ())
 
 
 def parse_setup_commands(text: str | None) -> SetupRead:
-    """The `review_setup_commands:` and `review_setup_files:` lines,
+    """The `review_setup_commands:`, `review_setup_files:` and
+    `review_setup_outputs:` lines,
     parsed from one `REVIEW.md` **text** -- the default-branch file the
     service fetches, never the merge-base tarball and never the PR head
     (the same read source the S7 proposals take: a PR that could carry
@@ -672,8 +774,8 @@ def parse_setup_commands(text: str | None) -> SetupRead:
     runner while egress is allowed). No file, or no line for either key,
     reads as no setup phase, silently, exactly as no request at all. A
     line that is present but unusable -- an empty or out-of-grammar
-    value, the key more than once, a declared files line with no commands
-    line to read them -- fails open to no setup: the whole spec is
+    value, the key more than once, a declared files or outputs line with
+    no commands line to go with it -- fails open to no setup: the whole spec is
     dropped and the note names the key, the condition and the default,
     never the rejected text. Fence-blind by design, exactly as the other
     known keys' parsers are."""
@@ -681,10 +783,13 @@ def parse_setup_commands(text: str | None) -> SetupRead:
         return DEFAULT_SETUP
     commands: tuple[tuple[str, ...], ...] | None = None
     files: tuple[str, ...] | None = None
+    outputs: tuple[str, ...] | None = None
     commands_unusable = False
     files_unusable = False
+    outputs_unusable = False
     commands_lines = 0
     files_lines = 0
+    outputs_lines = 0
     for line in text.splitlines():
         match = SETUP_COMMANDS_LINE.match(line)
         if match is not None:
@@ -703,16 +808,27 @@ def parse_setup_commands(text: str | None) -> SetupRead:
                 files_unusable = True
             else:
                 files = parsed_files
+            continue
+        match = SETUP_OUTPUTS_LINE.match(line)
+        if match is not None:
+            outputs_lines += 1
+            parsed_outputs = _setup_outputs(match.group(1))
+            if parsed_outputs is None or outputs is not None:
+                outputs_unusable = True
+            else:
+                outputs = parsed_outputs
     notes: list[str] = []
     if commands_unusable:
         notes.append(_unusable_setup_note(commands_lines))
     if files_unusable or (files is not None and commands is None):
         notes.append(_unusable_setup_files_note(files_lines))
+    if outputs_unusable or (outputs is not None and commands is None):
+        notes.append(_unusable_setup_outputs_note(outputs_lines))
     if notes:
         return SetupRead((), (), tuple(notes))
     if commands is None and files is None:
         return DEFAULT_SETUP
-    return SetupRead(commands or (), files or ())
+    return SetupRead(commands or (), files or (), (), outputs or ())
 
 
 # `review_verify_commands:` (D1208) -- the commands that must pass inside
@@ -1307,6 +1423,7 @@ _KNOWN_KEYS = frozenset(
         "review_test_commands",
         "review_setup_commands",
         "review_setup_files",
+        "review_setup_outputs",
         "review_verify_commands",
     }
 )
