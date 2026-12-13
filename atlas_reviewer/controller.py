@@ -93,6 +93,7 @@ from atlas_reviewer.runner import (
 )
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 from atlas_reviewer.stops import raise_if_stopped
+from atlas_reviewer.tarball_filter import strip_unreviewable_binaries
 from atlas_reviewer.telemetry import Telemetry
 from atlas_reviewer.verdict import (
     FileCoverage,
@@ -467,6 +468,10 @@ def _run_tools(
         return _skip_runner(
             config, collected, f"could not fetch the head-SHA tarball: {exc}"
         )
+    # Images, fonts, archives and other binaries no lens or tool can read
+    # as source count against the upload cap for nothing (#1234); drop
+    # them before the size check and the upload see the tarball at all.
+    tarball = strip_unreviewable_binaries(tarball)
     if len(tarball) > config.unpack.max_archive_bytes:
         return _skip_runner(
             config,

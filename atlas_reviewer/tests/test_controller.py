@@ -28,8 +28,17 @@ from atlas_reviewer.providers import OfflineProvider
 from atlas_reviewer.redact import Redactor
 from atlas_reviewer.runner import ToolSpec
 from atlas_reviewer.source_archive import UnpackLimits
+from atlas_reviewer.tarball_filter import strip_unreviewable_binaries
 
-from .helpers import FIXTURE, HEAD, OLD, FakeClock, StubLibrary, fake_token
+from .helpers import (
+    FIXTURE,
+    HEAD,
+    OLD,
+    FakeClock,
+    StubLibrary,
+    fake_token,
+    source_tarball,
+)
 
 EVENT = PrEvent("example-org/example-app", 42, HEAD)
 RUNNER = "cqa-rev-20261106-230000-abcdef"
@@ -353,6 +362,34 @@ def test_an_oversized_tarball_is_refused_at_the_fetch():
     assert s.sprites.calls == []
     assert "could not fetch the head-SHA tarball" in draft
     assert "exceeded 10 bytes" in draft
+
+
+def test_binary_members_are_stripped_before_the_archive_cap_is_checked():
+    """A tarball padded out by unreviewable binaries (#1234's screenshot
+    case) is stripped down before the size cap sees it, so a cap the raw
+    bytes would exceed -- but the stripped source underneath would not --
+    does not skip the runner."""
+    padded = source_tarball({"app.py": b"print(1)\n", "logo.png": b"\x89PNG" * 100_000})
+    stripped = strip_unreviewable_binaries(padded)
+    assert len(stripped) < len(
+        padded
+    )  # sanity: the fixture actually exercises stripping
+    cap = (
+        len(stripped) + len(padded)
+    ) // 2  # under the raw size, over the stripped one
+
+    class Padded(FixtureGitHub):
+        def get_tarball(self, repo, sha, max_bytes):
+            return padded
+
+    s = Setup(github=Padded(FIXTURE))
+    draft = s.run(tools=FULL_TOOLS, unpack=UnpackLimits(max_archive_bytes=cap))
+    assert "could not fetch the head-SHA tarball" not in draft
+    assert "runner skipped" not in draft
+    assert any(
+        call[0] == "write_file" and call[2] == "/tmp/atlas-source.tar.gz"
+        for call in s.sprites.calls
+    )
 
 
 def test_runner_failure_marks_every_unrun_tool_unknown():
