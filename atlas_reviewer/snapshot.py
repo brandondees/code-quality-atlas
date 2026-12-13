@@ -234,6 +234,7 @@ def write_snapshot(
     trees: dict[str, bytes],
     bundle: bytes,
     cut_before_first_remark: bool = False,
+    claude_md: bytes | None = None,
 ) -> SnapshotReport:
     """Assemble and write the fixture directory. `trees` maps the
     recorded tarball file names to the exact bytes GitHub serves for
@@ -311,15 +312,26 @@ def write_snapshot(
     # fixture's own 404 (FixtureGitHub.get_file's NotFoundError) and
     # treats it as the ordinary unconfigured repo: default settings, no
     # review_setup_files.
+    # An absent file is also removed from `out`, so a rebuild into the
+    # same directory never replays a stale copy the manifest calls absent.
     absent: list[str] = []
     if review_md is None:
         absent.append("REVIEW.md")
+        (out / "REVIEW.md").unlink(missing_ok=True)
     else:
         (out / "REVIEW.md").write_bytes(review_md)
     if agents_md is None:
         absent.append("AGENTS.md")
+        (out / "agents-md.txt").unlink(missing_ok=True)
     else:
         (out / "agents-md.txt").write_bytes(agents_md)
+    # D1255: the default-branch CLAUDE.md the guidelines blocks read, at
+    # the fixture root the fixture's `get_file` serves it from by name.
+    if claude_md is None:
+        absent.append("CLAUDE.md")
+        (out / "CLAUDE.md").unlink(missing_ok=True)
+    else:
+        (out / "CLAUDE.md").write_bytes(claude_md)
     # The default-branch files the setup spec's `review_setup_files:`
     # line declares (D98): the replayed setup phase fetches each from
     # the fixture root exactly as a live review fetches it from the
@@ -419,6 +431,7 @@ class FetchedSnapshot:
     setup_files: dict[str, bytes]
     head_tree: bytes
     base_tree: bytes
+    claude_md: bytes | None = None
 
 
 def _declared_setup_files(review_md: bytes) -> tuple[str, ...]:
@@ -457,6 +470,7 @@ def fetch_snapshot(spec: SnapshotSpec, reader: SnapshotReader) -> FetchedSnapsho
     default_branch = branch if isinstance(branch, str) and branch else "main"
     review_md = _default_branch_file(reader, spec.repo, default_branch, "REVIEW.md")
     agents_md = _default_branch_file(reader, spec.repo, default_branch, "AGENTS.md")
+    claude_md = _default_branch_file(reader, spec.repo, default_branch, "CLAUDE.md")
     setup_files: dict[str, bytes] = {}
     for name in _declared_setup_files(review_md or b""):
         try:
@@ -481,6 +495,7 @@ def fetch_snapshot(spec: SnapshotSpec, reader: SnapshotReader) -> FetchedSnapsho
         review_md=review_md,
         setup_files=setup_files,
         agents_md=agents_md,
+        claude_md=claude_md,
         head_tree=reader.raw(f"repos/{spec.repo}/tarball/{spec.head_sha}"),
         base_tree=reader.raw(f"repos/{spec.repo}/tarball/{spec.base_sha}"),
     )

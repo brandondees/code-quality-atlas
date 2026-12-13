@@ -1690,7 +1690,7 @@ def test_the_guidelines_block_takes_the_room_the_other_blocks_leave(
     fixtures = _agents_md_fixtures(tmp_path, "# Guidelines\n\nBe terse.\n")
     seen = {}
     real_fit = cli._input_room_chars
-    real_guidelines = cli.guidelines_block
+    real_guidelines = cli.guidelines_blocks
 
     def fit_spy(*args, **kwargs):
         seen["fit"] = real_fit(*args, **kwargs)
@@ -1701,7 +1701,7 @@ def test_the_guidelines_block_takes_the_room_the_other_blocks_leave(
         return real_guidelines(repo, github, scrub, room)
 
     monkeypatch.setattr(cli, "_input_room_chars", fit_spy)
-    monkeypatch.setattr(cli, "guidelines_block", guidelines_spy)
+    monkeypatch.setattr(cli, "guidelines_blocks", guidelines_spy)
     Recording.room = 120_000
     try:
         _code, _draft, _err = _run(
@@ -1741,7 +1741,7 @@ def test_the_guidelines_room_subtracts_the_delta_highlight(tmp_path, monkeypatch
     (fixtures / "agents-md.txt").write_text("# Guidelines\n\nBe terse.\n")
     seen = {}
     real_fit = cli._input_room_chars
-    real_guidelines = cli.guidelines_block
+    real_guidelines = cli.guidelines_blocks
 
     def fit_spy(*args, **kwargs):
         seen["fit"] = real_fit(*args, **kwargs)
@@ -1752,7 +1752,7 @@ def test_the_guidelines_room_subtracts_the_delta_highlight(tmp_path, monkeypatch
         return real_guidelines(repo, github, scrub, room)
 
     monkeypatch.setattr(cli, "_input_room_chars", fit_spy)
-    monkeypatch.setattr(cli, "guidelines_block", guidelines_spy)
+    monkeypatch.setattr(cli, "guidelines_blocks", guidelines_spy)
     Recording.room = 120_000
     try:
         _code, _draft, _err = _run(

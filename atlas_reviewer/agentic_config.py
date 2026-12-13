@@ -14,7 +14,8 @@ too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
 `ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8.
 `ATLAS_SECOND_LOOKS` (D1252) is 0 or 1 second-look turns per lens
 attempt, default 0. The reasoning
-the request asks for is parsed here too: `ATLAS_REASONING_EFFORT` is
+the request asks for is parsed here too: `ATLAS_LENS_FRAMING` (D1255)
+is `routine` (default) or `gated`, and `ATLAS_REASONING_EFFORT` is
 `low`, `medium` or `high` (default `medium`), and an explicit
 `ATLAS_REASONING_MAX_TOKENS` sends the token hint instead. D68 adds the
 three review-wide derivation knobs: `ATLAS_PER_LENS_CALLS` and
@@ -32,6 +33,7 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
 from atlas_reviewer.lens_loop import (
+    LENS_FRAMINGS,
     MAX_CALL_RETRIES,
     REASONING_EFFORTS,
     AgenticLimits,
@@ -72,6 +74,7 @@ ENV = {
     "review_ceiling_usd": "ATLAS_REVIEW_CEILING_USD",
     "call_retries": "ATLAS_CALL_RETRIES",
     "min_output_tokens": "ATLAS_MIN_OUTPUT_TOKENS",
+    "lens_framing": "ATLAS_LENS_FRAMING",
 }
 
 # The review-wide limits whose configured value wins over D68's
@@ -138,8 +141,8 @@ def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
         return replace(limits, quote_tolerance=_bounded_int(name, raw, 8))
     if name == "second_looks":
         return replace(limits, second_looks=_bounded_int(name, raw, 1))
-    if name == "reasoning_effort":
-        return replace(limits, reasoning_effort=_reasoning_effort(name, raw))
+    if name in ("reasoning_effort", "lens_framing"):
+        return _apply_choice(limits, name, raw)
     if name == "create_retries":
         return replace(limits, create_retries=_int_in_range(name, raw, 0, 24))
     if name == "create_concurrency":
@@ -149,6 +152,24 @@ def _apply(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
     if name == "page_mask_share":
         return replace(limits, page_mask_share=_share(name, raw))
     raise ValueError(f"unknown agentic limit {name}")  # pragma: no cover
+
+
+def _apply_choice(limits: AgenticLimits, name: str, raw: str) -> AgenticLimits:
+    """The closed-set limits, applied. Split from `_apply` so each stays
+    under the complexity gate."""
+    if name == "reasoning_effort":
+        return replace(limits, reasoning_effort=_reasoning_effort(name, raw))
+    return replace(limits, lens_framing=_lens_framing(name, raw))
+
+
+def _lens_framing(name: str, raw: str) -> str:
+    """D1255's closed set of lens prompt framings, refused by name."""
+    if raw not in LENS_FRAMINGS:
+        raise ValueError(
+            f"{name} must be one of {', '.join(LENS_FRAMINGS)}, not {raw!r} "
+            f"(set it with {ENV[name]})"
+        )
+    return raw
 
 
 def _reasoning_effort(name: str, raw: str) -> ReasoningEffort:

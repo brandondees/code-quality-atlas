@@ -17,6 +17,7 @@ before any file is whole and nothing is maskable yet.
 """
 
 import json
+import re
 from dataclasses import replace
 from decimal import Decimal
 
@@ -600,7 +601,9 @@ def test_an_attempt_that_fails_its_calls_after_a_mask_still_records_the_mask(tmp
         tmp_path, pr, NARROW, pages_per_turn=1, reader=FailsAfterAMask
     )
     assert Cause.MODEL_ERROR in outcome.causes
-    assert outcome.page_masks.startswith("3 read diff page(s)")
+    # The page count depends on the system prompt's size; the record is
+    # what this pins.
+    assert re.match(r"\d+ read diff page\(s\)", outcome.page_masks)
 
 
 # ------------------------------------------- a file larger than the window

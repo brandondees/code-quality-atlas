@@ -119,7 +119,7 @@ from atlas_reviewer.conversation import (
     ConversationBudget,
     build_conversation,
     fetch_remarks,
-    guidelines_block,
+    guidelines_blocks,
     picker_block,
     review_context,
 )
@@ -1703,19 +1703,20 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 highlight_bytes = (
                     len(highlight.content.text.encode("utf-8")) if highlight else 0
                 )
-                # The guidelines block (config slice S6, D81 Q8) takes the
+                # The guidelines blocks (config slice S6, D81 Q8; D1255) take the
                 # room the conversation, CI and delta blocks left, last in
                 # the first turn's budget order, so all four together
                 # cannot exceed the fit; the delta highlight, this review's
                 # own new material, is spent before the repo's standing
                 # guideline content is.
-                guidelines, guideline_omissions = guidelines_block(
+                guidelines, guideline_omissions = guidelines_blocks(
                     event.repo, github, scrub,
                     None if fit is None
                     else fit - conversation_bytes - ci_bytes - highlight_bytes,
                 )  # fmt: skip
-                context = tuple(
-                    b for b in (block, ci, highlight, guidelines) if b is not None
+                context = (
+                    *(b for b in (block, ci, highlight) if b is not None),
+                    *guidelines,
                 )
                 context_omissions = (
                     *context_omissions,
@@ -5100,6 +5101,7 @@ def _cmd_snapshot_build(args: argparse.Namespace, run: _Run) -> int:
             default_branch=data.default_branch,
             review_md=data.review_md,
             agents_md=data.agents_md,
+            claude_md=data.claude_md,
             setup_files=data.setup_files,
             trees={
                 "source.tar.gz": data.head_tree,

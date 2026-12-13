@@ -970,3 +970,14 @@ def test_the_diff_prefix_note_round_trips_through_the_ledger(tmp_path):
     book.finish(KEY, 1, outcome, scrub=str)
     (attempt,) = AttemptLedger(path, FakeClock()).attempts(KEY)
     assert attempt.outcome.diff_prefix == outcome.diff_prefix
+
+
+def test_the_lens_framing_defaults_to_the_routine_and_takes_gated():
+    """D1255: the routine framing is the default; `gated` restores the
+    earlier gate-first prompt; anything else is refused by name."""
+    assert load_agentic_limits({}).resolve().lens_framing == "routine"
+    gated = load_agentic_limits({"ATLAS_LENS_FRAMING": "gated"}).resolve()
+    assert gated.lens_framing == "gated"
+    with pytest.raises(ValueError) as refused:
+        load_agentic_limits({"ATLAS_LENS_FRAMING": "loose"})
+    assert "ATLAS_LENS_FRAMING" in str(refused.value)

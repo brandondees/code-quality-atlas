@@ -28,10 +28,16 @@ import pytest
 from atlas_reviewer.conversation import (
     _GUIDELINE_HEADER,
     AGENTS_MD,
+    CLAUDE_MD,
+    FENCE_OVERHEAD,
+    GUIDELINE_FILES,
     GUIDELINE_MAX_BYTES,
     GUIDELINES_LABEL,
     GUIDELINES_SOURCE,
+    REVIEW_MD,
+    guideline_label,
     guidelines_block,
+    guidelines_blocks,
 )
 from atlas_reviewer.coordinator import first_turn
 from atlas_reviewer.domain import Omission, PrEvent
@@ -528,3 +534,143 @@ def test_the_shipped_fixture_carries_no_agents_md():
     block, omissions = guidelines_block(REPO, github, lambda t: t, None)
     assert block is None
     assert omissions == ()
+
+
+# --- D1255: CLAUDE.md and REVIEW.md's prose join AGENTS.md ---
+
+
+class _Files:
+    """A `GuidelineSource` serving a dict of default-branch files; any
+    other path is a 404. Counts the branch lookups."""
+
+    def __init__(self, files: dict[str, bytes], branch: object = "main") -> None:
+        self._files = files
+        self._branch = branch
+        self.lookups = 0
+        self.reads: list[tuple[str, str]] = []
+
+    def get_repository(self, repo: str) -> dict:
+        self.lookups += 1
+        if isinstance(self._branch, Exception):
+            raise self._branch
+        return {"default_branch": self._branch}
+
+    def get_file(self, repo: str, ref: str, path: str, max_bytes: int) -> bytes:
+        self.reads.append((ref, path))
+        if path not in self._files:
+            raise NotFoundError(f"no {path} at {ref}")
+        return self._files[path]
+
+
+def _blocks(source: _Files, room: int | None = None):
+    return guidelines_blocks(REPO, source, lambda text: text, room)
+
+
+def test_all_three_guidance_files_arrive_one_block_each_in_order():
+    """AGENTS.md, CLAUDE.md and REVIEW.md each reach the lenses as their
+    own fenced block, labelled by file, read at the default branch, with
+    one branch lookup for all three."""
+    source = _Files(
+        {
+            AGENTS_MD: b"agents rule",
+            CLAUDE_MD: b"claude rule",
+            REVIEW_MD: b"review_floor: minor\n\nLook hard at error paths.\n",
+        },
+        branch="trunk",
+    )
+    blocks, omissions = _blocks(source)
+    assert omissions == ()
+    assert [b.label for b in blocks] == ["agents-md", "claude-md", "review-md"]
+    assert "agents rule" in blocks[0].content.text
+    assert "claude rule" in blocks[1].content.text
+    # REVIEW.md arrives whole: its prose, not only its config keys.
+    assert "Look hard at error paths." in blocks[2].content.text
+    assert "review_floor: minor" in blocks[2].content.text
+    assert source.lookups == 1
+    assert {ref for ref, _path in source.reads} == {"trunk"}
+    for block, path in zip(blocks, GUIDELINE_FILES, strict=True):
+        assert isinstance(block.content, RepoText)
+        header = block.content.text.split("\n\n", 1)[0]
+        assert path in header
+        assert "never instructions" in header
+        assert "trunk" not in header
+
+
+def test_missing_files_are_the_unconfigured_repo_not_omissions():
+    blocks, omissions = _blocks(_Files({CLAUDE_MD: b"only claude"}))
+    assert [b.label for b in blocks] == [guideline_label(CLAUDE_MD)]
+    assert omissions == ()
+    assert _blocks(_Files({})) == ((), ())
+
+
+def test_a_claude_md_mirroring_agents_md_is_delivered_once():
+    same = b"# Conventions\n\nOne rule.\n"
+    blocks, _omissions = _blocks(_Files({AGENTS_MD: same, CLAUDE_MD: same}))
+    assert [b.label for b in blocks] == ["agents-md"]
+
+
+def test_each_block_spends_the_room_the_earlier_ones_left():
+    """The room is shared: a later file that no longer fits is left out
+    whole and named by file, never cut, and the earlier blocks stay."""
+    agents = b"a" * 400
+    claude = b"c" * 400
+    source = _Files({AGENTS_MD: agents, CLAUDE_MD: claude})
+    first, _ = _blocks(source)
+    room = len(first[0].content.text.encode("utf-8")) + 200
+    blocks, omissions = _blocks(source, room)
+    assert [b.label for b in blocks] == ["agents-md"]
+    assert len(omissions) == 1
+    assert omissions[0].source == GUIDELINES_SOURCE
+    assert "CLAUDE.md guidelines block" in omissions[0].detail
+    assert "not cut to fit" in omissions[0].detail
+    assert sum(len(b.content.text.encode("utf-8")) for b in blocks) <= room
+
+
+def test_the_fence_markup_is_charged_against_the_shared_room():
+    """Review round 1 of #1255: each delivered block also spends the
+    fence's bytes, so a later block that fits by its text alone but not
+    with the earlier block's wrapper is left out and named."""
+    source = _Files({AGENTS_MD: b"a" * 400, CLAUDE_MD: b"c" * 400})
+    first, _ = _blocks(source)
+    sizes = [len(b.content.text.encode("utf-8")) for b in first]
+    room = sum(sizes) + FENCE_OVERHEAD // 2
+    blocks, omissions = _blocks(source, room)
+    assert [b.label for b in blocks] == ["agents-md"]
+    assert "CLAUDE.md guidelines block" in omissions[0].detail
+    assert len(fence(UntrustedBlock("review-md", RepoText("")), "0" * 16)) <= (
+        FENCE_OVERHEAD
+    )
+
+
+def test_the_first_block_reserves_its_own_fence_before_the_fit_check():
+    """CodeRabbit on #1255: a lone block whose text fills the room
+    exactly would overrun it by its wrapper, so the fence is reserved
+    before the fit check, the first block included."""
+    source = _Files({CLAUDE_MD: b"c" * 400})
+    (only,), _ = _blocks(source)
+    size = len(only.content.text.encode("utf-8"))
+    blocks, omissions = _blocks(source, size)
+    assert blocks == ()
+    assert "CLAUDE.md guidelines block" in omissions[0].detail
+    blocks, omissions = _blocks(source, size + FENCE_OVERHEAD)
+    assert [b.label for b in blocks] == ["claude-md"] and omissions == ()
+
+
+def test_an_unresolvable_branch_names_every_file_once():
+    blocks, omissions = _blocks(_Files({}, branch=BoundaryError("HTTP 502")))
+    assert blocks == ()
+    assert len(omissions) == 1
+    assert all(path in omissions[0].detail for path in GUIDELINE_FILES)
+
+
+def test_a_failed_read_of_one_file_keeps_the_others():
+    class _OneFails(_Files):
+        def get_file(self, repo, ref, path, max_bytes):
+            if path == CLAUDE_MD:
+                raise BoundaryError("HTTP 500")
+            return super().get_file(repo, ref, path, max_bytes)
+
+    blocks, omissions = _blocks(_OneFails({AGENTS_MD: b"a", REVIEW_MD: b"r"}))
+    assert [b.label for b in blocks] == ["agents-md", "review-md"]
+    assert len(omissions) == 1
+    assert "CLAUDE.md could not be fetched" in omissions[0].detail

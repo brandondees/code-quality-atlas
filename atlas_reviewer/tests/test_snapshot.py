@@ -600,6 +600,7 @@ def test_the_snapshot_build_command_writes_the_fixture_offline(tmp_path, monkeyp
                 f"repos/{spec_repo}": {"default_branch": "main"},
                 f"repos/{spec_repo}/contents/REVIEW.md?ref=main": b"setup",
                 f"repos/{spec_repo}/contents/AGENTS.md?ref=main": b"guide",
+                f"repos/{spec_repo}/contents/CLAUDE.md?ref=main": b"claude guide",
                 f"repos/{spec_repo}/commits/": {"check_runs": []},
                 f"repos/{spec_repo}/actions/runs": {"workflow_runs": []},
                 f"repos/{spec_repo}/tarball/{head}": b"head tarball bytes",
@@ -687,7 +688,7 @@ class _MissingGuidanceReader(_FakeRouteReader):
     def raw(self, path: str, *, accept: str | None = None) -> bytes:
         # GitHub answers a missing file with its own 404 before the fake
         # router's prefix matching could serve anything else.
-        if "REVIEW.md" in path or "AGENTS.md" in path:
+        if any(name in path for name in ("REVIEW.md", "AGENTS.md", "CLAUDE.md")):
             raise SnapshotFetchError(f"gh api {path}: Not Found (HTTP 404)", 404)
         return super().raw(path, accept=accept)
 
@@ -734,6 +735,12 @@ def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
         lambda: _MissingGuidanceReader(_guidance_routes(spec_repo, base, head)),
     )
     out = tmp_path / "fixture"
+    # A rebuild into a directory holding an earlier build's guidance
+    # files removes them, so replay never serves a copy the manifest
+    # calls absent (CodeRabbit on #1255).
+    out.mkdir()
+    for stale in ("REVIEW.md", "agents-md.txt", "CLAUDE.md"):
+        (out / stale).write_bytes(b"stale guidance")
     out_io, out_err = io.StringIO(), io.StringIO()
     code = cli.main(
         _snapshot_build_argv(spec_repo, head, base, out, tmp_path / "seed"),
@@ -744,8 +751,9 @@ def test_snapshot_build_tolerates_a_repo_without_the_guidance_files(
     assert code == cli.EXIT_OK, out_err.getvalue()
     assert not (out / "REVIEW.md").exists()
     assert not (out / "agents-md.txt").exists()
+    assert not (out / "CLAUDE.md").exists()
     manifest = json.loads((out / "snapshot.json").read_text())
-    assert manifest["absent"] == ["REVIEW.md", "AGENTS.md"]
+    assert manifest["absent"] == ["REVIEW.md", "AGENTS.md", "CLAUDE.md"]
     # The replayed review reads its absence through the fixture's own
     # 404 and takes the ordinary unconfigured repo: default settings, no
     # review_setup_files, no proposals, no guidelines block.
@@ -931,6 +939,7 @@ def test_a_timed_out_setup_file_read_fails_the_build_instead_of_thinning_it():
         b"review_setup_files: requirements-dev.txt\n"
     )
     routes["repos/o/r/contents/AGENTS.md?ref=main"] = b"guidance"
+    routes["repos/o/r/contents/CLAUDE.md?ref=main"] = b"claude guidance"
     with pytest.raises(SnapshotTimeoutError):
         fetch_snapshot(spec, _TimingOut(routes, "requirements-dev.txt"))
 
