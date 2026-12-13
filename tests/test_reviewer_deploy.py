@@ -316,12 +316,16 @@ def test_force_keeps_the_live_and_newer_guards() -> None:
     assert world.deploys() == []
 
 
-def test_mixed_worker_images_defer_unless_forced() -> None:
-    world = World()
-    world.machines[WRK][1]["image"] = image(WRK, NEWER)
-    code, report = go(world)
-    assert (code, report.outcome) == (0, "deferred: no single image to roll back to")
-    assert world.deploys() == []
+def test_mixed_worker_images_defer_even_when_forced() -> None:
+    for force in (False, True):
+        world = World()
+        world.machines[WRK][1]["image"] = image(WRK, NEWER)
+        code, report = go(world, force=force)
+        assert (code, report.outcome) == (
+            0,
+            "deferred: no single image to roll back to",
+        )
+        assert world.deploys() == []
 
 
 def test_never_rolls_back_to_an_older_commit() -> None:
@@ -583,17 +587,14 @@ def test_rollback_config_falls_back_to_the_live_commits_file() -> None:
     }
 
 
-def test_no_rollback_config_defers_unless_forced() -> None:
-    world = World()
-    world.config_save_fails = True
-    world.configs_at = set()
-    code, report = go(world)
-    assert (code, report.outcome) == (0, "deferred: no fly config to roll back to")
-    assert world.deploys() == []
-    world.fail_deploy_after_change.add((SVC, "main-bbbbbbbb"))
-    code, report = go(world, force=True)
-    assert report.outcome == "failed: rolled back"
-    assert _rollback_configs(world) == {WRK: rd.WORKERS_CONFIG, SVC: rd.SERVICE_CONFIG}
+def test_no_rollback_config_defers_even_when_forced() -> None:
+    for force in (False, True):
+        world = World()
+        world.config_save_fails = True
+        world.configs_at = set()
+        code, report = go(world, force=force)
+        assert (code, report.outcome) == (0, "deferred: no fly config to roll back to")
+        assert world.deploys() == []
 
 
 def test_service_rollback_still_runs_when_the_worker_read_fails() -> None:
@@ -616,12 +617,14 @@ def test_service_rollback_still_runs_when_the_worker_read_fails() -> None:
     assert world.deploys() == [(SVC, image(SVC, OLD))]
 
 
-def test_rollback_without_a_single_earlier_image() -> None:
+def test_rollback_reports_an_app_with_no_single_earlier_image() -> None:
     world = World()
-    world.machines[WRK][1]["image"] = image(WRK, NEWER)
-    world.fail_deploy.add((SVC, "main-bbbbbbbb"))
-    _code, report = go(world, force=True)
-    assert report.outcome == "failed: rollback incomplete"
+    fly, _git, w, report = make(world)
+    before = {app: fly.state(app) for app in (SVC, WRK)}
+    before[WRK] = rd.AppState(WRK, (), False)
+    configs = {WRK: rd.WORKERS_CONFIG, SVC: rd.SERVICE_CONFIG}
+    assert rd.rollback(fly, before, configs, w, report, HEALTHY) is False
+    assert any("no single earlier image" in line for line in report.lines)
 
 
 def test_rollback_that_cannot_read_state() -> None:
@@ -733,6 +736,37 @@ def test_git_against_this_repository() -> None:
     assert git.resolve("no-such-ref-anywhere") is None
     assert git.is_ancestor(head, head)
     assert git.changed(head, head) == []
+
+
+def test_changed_paths_survive_crlf_and_non_ascii_names(tmp_path: Path) -> None:
+    """Real git, real runner: `-z` output read as bytes keeps a `\r\n` or
+    a non-ASCII name exactly as committed."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "T")
+    (tmp_path / "base").write_text("x")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    names = ["dir/name\r\nwith-crlf.txt", "dir/café.json"]
+    (tmp_path / "dir").mkdir()
+    for name in names:
+        (tmp_path / name).write_text("y")
+    git("add", ".")
+    git("commit", "-qm", "paths")
+    head = git("rev-parse", "HEAD")
+
+    def runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
+        return rd.run(["git", "-C", str(tmp_path), *argv[1:]], env)
+
+    assert sorted(rd.Git(runner).changed(base, head)) == sorted(names)
+    assert rd.touches_image(names, ["dir"]) == names
 
 
 def test_fly_binary_prefers_flyctl(

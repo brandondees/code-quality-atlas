@@ -337,8 +337,8 @@ catch-up, and by hand from the Actions tab. It runs
   live, or when nothing the image is built from changed (the Dockerfile's
   `COPY` sources, the Dockerfile, `.dockerignore` and the two fly
   configs). `force` on a manual run skips only the last check. An app on
-  mixed images defers the run unless forced, since there would be no one
-  image to roll back to.
+  mixed images defers the run, forced or not, since there would be no one
+  image to roll back to: put it on one image by hand first.
 - waits out a release still in progress on either app (a hand deploy),
   then waits until `/status` says `idle` and no worker Machine is
   `started`. After 40 minutes of reviews it stops as `deferred` and the

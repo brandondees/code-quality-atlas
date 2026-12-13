@@ -15,7 +15,7 @@ rest of what a safe deploy needs:
    (the `COPY` sources in the Dockerfile, the Dockerfile, `.dockerignore`
    and the two fly configs; `--force` waives only this last skip). An app
    running mixed images has nothing single to roll back to, so the run
-   defers unless forced.
+   defers, forced or not.
 2. **Lock.** A release still in progress on either app (a deploy started
    by hand, outside the workflow) is waited out.
 3. **Drain.** The deploy starts only once the service's `/status` says
@@ -36,7 +36,8 @@ rest of what a safe deploy needs:
 6. **Roll back.** A failed deploy or check puts both apps back on the
    images they ran before, with the fly configs they were deployed
    with (Fly's own copy, else the file at the live image's commit; with
-   neither the run defers before changing anything), verifies both, and
+   neither the run defers before changing anything, forced or not),
+   verifies both, and
    fails the run.
 
 Exit 0: deployed, skipped or deferred (the summary says which). Exit 1:
@@ -134,15 +135,19 @@ def run(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
     """Run a command; its stdout. A non-zero exit is a DeployError that
     carries the command's last lines of output (never its environment)."""
     merged = {**os.environ, **env} if env else None
+    # Bytes, decoded without newline translation: text mode would turn a
+    # `\r\n` inside a path from `git diff -z` into `\n`.
     proc = subprocess.run(
-        list(argv), capture_output=True, text=True, env=merged, cwd=ROOT, check=False
+        list(argv), capture_output=True, env=merged, cwd=ROOT, check=False
     )
+    stdout = proc.stdout.decode("utf-8", "surrogateescape")
     if proc.returncode != 0:
-        tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-15:])
+        stderr = proc.stderr.decode("utf-8", "replace")
+        tail = "\n".join((stdout + stderr).strip().splitlines()[-15:])
         raise DeployError(
             f"`{' '.join(argv[:3])} ...` exited {proc.returncode}:\n{tail}"
         )
-    return proc.stdout
+    return stdout
 
 
 # --- what the image is built from -------------------------------------------------
@@ -623,11 +628,11 @@ def deploy_target(
         report.outcome = "failed: the live release is unhealthy"
         return 1
     unrestorable = [app for app, st in before.items() if st.image() is None]
-    if unrestorable and not force:
+    if unrestorable:
         report.outcome = "deferred: no single image to roll back to"
         report.log(
             f"{', '.join(unrestorable)} runs mixed or no images; a failed deploy"
-            " could not be undone. Fix it by hand, or dispatch with force."
+            " could not be undone. Put it on one image by hand first."
         )
         return 0
     if not wait_idle(fly, waits, report, status):
@@ -636,12 +641,9 @@ def deploy_target(
         return 0
     with tempfile.TemporaryDirectory(prefix="reviewer-deploy-") as workdir:
         configs = earlier_configs(fly, before, git, Path(workdir), report)
-        if configs is None and not force:
+        if configs is None:
             report.outcome = "deferred: no fly config to roll back to"
             return 0
-        if configs is None:
-            report.log("force: a rollback would reuse the target's fly configs")
-            configs = {WORKERS_APP: WORKERS_CONFIG, SERVICE_APP: SERVICE_CONFIG}
         # No claim fence exists, so look once more right before the
         # replacement: a worker the pool started since the idle check holds
         # a review. The window that remains is the deploy itself.
