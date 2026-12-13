@@ -239,6 +239,26 @@ next status update retries the tier. Granting `checks: write` on the App
 was accepted) keeps the check-run path up from the next service restart;
 no setting changes with it. The comment path needs nothing new: it is the
 same COMMENT-event review surface the posting token already serves.
+When the App may not post a review at all -- the posting mint is refused
+with a non-rate-limited 403, 404 or 422, the minted token comes back
+without `pull_requests: write`, or the review endpoints answer a
+non-rate-limited 403 -- the review is not retried (D1262). It is
+published instead as a completed, neutral check run named
+`atlas-reviewer review` carrying the review's own body, when the App
+grants `checks: write`; else as an `atlas-reviewer/review` commit status
+naming the finding count, when it grants `statuses: write`; else nowhere.
+Each of those is its own mint, asked for only after the refusal. The
+service log records a `review post refused` event naming the channel that
+took the review (or `none`) and what each refused channel answered, and
+carries the findings themselves unless the check run took them. Only a
+refusal (a refused mint, a token without the write, or a non-rate-limited
+403, 404 or 422) falls through to the next channel; a transient failure
+of the check run stops there, so the count-only commit status never
+stands in for a check run that could have carried the findings. The status
+check, when the App grants `checks: write`, says the review finished but
+could not be posted. A review a channel took settles done; one no channel
+took settles failed. A bad App key (a 401 mint) is not degraded: every
+channel's mint would fail alike.
 The service never resolves review threads (the stale-thread report is
 report-only, D99); resolving would take the GraphQL `resolveReviewThread`
 mutation, which an installation token holding only

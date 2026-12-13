@@ -2081,6 +2081,9 @@ def test_main_scrubs_the_child_secrets(tmp_path, monkeypatch):
             def remove_requested_reviewer(self, repo, number, identity):
                 return None
 
+            def publish_fallback(self, event, report):
+                return (), ""
+
         monkeypatch.setattr(
             post_mod, "publisher_from_env", lambda *args, **kwargs: _Poster()
         )
@@ -2556,6 +2559,9 @@ def test_a_corrupt_queue_exits_2(tmp_path, capsys, monkeypatch):
 
             def remove_requested_reviewer(self, repo, number, identity):
                 return None
+
+            def publish_fallback(self, event, report):
+                return (), ""
 
         monkeypatch.setattr(
             post_mod, "publisher_from_env", lambda *args, **kwargs: _Poster()

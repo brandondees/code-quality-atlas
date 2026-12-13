@@ -139,6 +139,10 @@ TENANT_REFUSED = "tenant-refused"
 CREDENTIALS_REFUSED = "credentials-refused"
 FUNDING_UNAVAILABLE = "funding-unavailable"
 POST_FAILED = "post-failed"
+# The review finished and the App may not post it: the posting token was
+# refused `pull_requests: write` (D1262). The fallback channels' outcome
+# is the service log's; this sentence names only the refusal.
+POST_REFUSED = "post-refused"
 KILLED = "killed"
 INTERNAL_ERROR = "internal-error"
 
@@ -359,6 +363,13 @@ _REASON_SENTENCES = {
         "The review of head `{sha12}` finished, but its advisory comment "
         "could not be posted. Nothing here is a judgment of this pull "
         "request."
+    ),
+    POST_REFUSED: (
+        "The review of head `{sha12}` finished, but the GitHub App is not "
+        "allowed to post reviews on this pull request (it needs Pull "
+        "requests: write). Where the App may, the findings are published "
+        "as a separate check run or commit status instead. Nothing here "
+        "is a judgment of this pull request."
     ),
     KILLED: (
         "The review of head `{sha12}` was killed by the host before it "

@@ -434,6 +434,9 @@ def test_main_hands_the_serve_the_posters_cleanup(tmp_path, monkeypatch):
         def remove_requested_reviewer(self, event, identity):
             return True
 
+        def publish_fallback(self, event, report):
+            return (), ""
+
     monkeypatch.setattr(service_mod, "serve", serve_stub)
     monkeypatch.setattr(post_mod, "publisher_from_env", lambda *a, **k: _Poster())
     import atlas_reviewer.service_status as status_mod
@@ -457,6 +460,9 @@ def test_main_hands_the_serve_the_posters_cleanup(tmp_path, monkeypatch):
     cleaner = seen.get("request_cleaner")
     assert cleaner is not None
     assert cleaner.__name__ == "remove_requested_reviewer"
+    fallback = seen.get("post_fallback")
+    assert fallback is not None
+    assert fallback.__name__ == "publish_fallback"
 
 
 def test_the_removal_fires_only_for_a_posted_head(tmp_path):

@@ -242,6 +242,16 @@ class PostAuthError(Exception):
     """GitHub refused the credential. Do not retry."""
 
 
+class PostPermissionRefused(PostAuthError):
+    """The App may not create a review on this pull request: the posting
+    token's mint was refused or came back without ``pull_requests:
+    write``, or GitHub answered the review endpoints with a
+    non-rate-limited 403. Retrying cannot change that. A subclass of
+    `PostAuthError`, so every existing handler keeps working; the worker
+    reads the subtype to publish the review where the App still may
+    (`PostFallback`) instead of losing it."""
+
+
 class PostRejected(Exception):
     """GitHub rejected the review. The request will not succeed on retry."""
 
@@ -278,6 +288,15 @@ _BODY_BUDGET_S = _REQUEST_TIMEOUT_S
 _MAX_HTTP_HANDLERS = 16
 
 Publisher = Callable[[PrEvent, ReviewReport], bool]
+# Where a review goes when the App may not post it (`PostPermissionRefused`):
+# the channels that took it (empty when none did) and what each refused
+# channel answered. It never raises, and it never posts a pull-request
+# review -- that is the permission it is standing in for.
+PostFallback = Callable[[PrEvent, ReviewReport], tuple[tuple[str, ...], str]]
+# The one fallback channel that carries the review's findings. Any other
+# outcome -- the count-only commit status, or no channel -- leaves the
+# service log as the findings' record.
+FALLBACK_FULL_CHANNEL = "check run"
 Runner = Callable[[PrEvent, threading.Event], ReviewRun]
 
 
@@ -1694,6 +1713,29 @@ def _decision_fields(
     return fields
 
 
+# The findings a refused post logs when no fallback channel took them: the
+# service log is then their only record, so they are kept, but capped so
+# one review cannot crowd the rotating log.
+_LOGGED_FINDINGS_CHARS = 16 * 1024
+
+
+def _logged_findings(report: ReviewReport) -> str:
+    """The report's findings as one log field, cut at a line boundary
+    under `_LOGGED_FINDINGS_CHARS` with the count of what was cut. The
+    telemetry's scrubber runs over it like every other field."""
+    kept: list[str] = []
+    used = 0
+    for line in report.findings:
+        if used + len(line) + 1 > _LOGGED_FINDINGS_CHARS:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    cut = len(report.findings) - len(kept)
+    if cut:
+        kept.append(f"... {cut} more finding(s) cut from this log line")
+    return "\n".join(kept)
+
+
 def _record(
     telemetry: Telemetry | None,
     step: str,
@@ -1886,6 +1928,7 @@ class Worker:
         tenant_active: Callable[[], bool] | None = None,
         status: service_status.StatusSink | None = None,
         request_cleaner: Callable[[PrEvent, str], bool] | None = None,
+        post_fallback: PostFallback | None = None,
     ) -> None:
         self._board = board
         self._runner = runner
@@ -1930,6 +1973,11 @@ class Worker:
         # direct constructions, and a deployment that publishes nothing
         # -- removes nothing.
         self._request_cleaner = request_cleaner
+        # Where a review goes when the App may not post it: the poster's
+        # check-run and commit-status channels. None -- the tests'
+        # direct constructions -- keeps the review in the service log
+        # only.
+        self._post_fallback = post_fallback
 
     def _status_update(
         self,
@@ -2676,6 +2724,9 @@ class Worker:
         except PostHookMissing as exc:
             self._record_post_refusal(job, fields, f"post hook missing: {exc}")
             return
+        except PostPermissionRefused as exc:
+            self._degrade_post(job, report, fields, str(exc))
+            return
         except PostAuthError as exc:
             self._record_post_refusal(job, fields, f"post auth refused: {exc}")
             return
@@ -2872,6 +2923,66 @@ class Worker:
         # either, and the findings live in the service log.
         self._status_update(
             job.event, service_status.FAILED, service_status.POST_FAILED
+        )
+
+    def _degrade_post(
+        self,
+        job: Job,
+        report: ReviewReport,
+        fields: dict[str, str | int],
+        error: str,
+    ) -> None:
+        """The App may not post this review. It is not retried -- the
+        refusal is the installation's grant, and five tries over two
+        minutes would only repeat it -- and it is not lost: the fallback
+        publishes it as a check run or a commit status where the App
+        still may, and the service log records the gap, with the
+        findings themselves unless the check run carries them. A review a
+        channel took settles done, so a redelivery does not pay for the
+        same head again; one no channel took settles failed. The status
+        update skips the comment path, which needs the same refused
+        permission, and names the refusal on the check run when the App
+        grants that."""
+        landed: tuple[str, ...] = ()
+        detail = "no fallback channel is configured"
+        if self._post_fallback is not None:
+            try:
+                landed, detail = self._post_fallback(job.event, report)
+            except Exception as exc:  # noqa: BLE001 -- the fallback must not crash the worker
+                landed, detail = (), f"{type(exc).__name__}: {exc}"
+        # The pending request a native trigger left stays: removing it
+        # takes the same refused permission, and the poster's ledger
+        # holds no post for this head, so the remover keeps it and says
+        # so.
+        self._cleanup_request(job, report, fields)
+        committed = self._settle(
+            job,
+            JobState.DONE if landed else JobState.FAILED,
+            covered=bool(landed) and report.coverage_complete is True,
+        )
+        if committed is JobState.SUPERSEDED:
+            self._note(job, committed, fields)
+            return
+        record: dict[str, str | int] = {
+            **fields,
+            "fallback": ", ".join(landed) or "none",
+            "findings": len(report.findings),
+        }
+        if detail:
+            record["fallback_errors"] = detail
+        if FALLBACK_FULL_CHANNEL not in landed:
+            record["findings_text"] = _logged_findings(report)
+        _record(
+            self._telemetry,
+            "review post refused",
+            record,
+            error=error,
+        )
+        self._status_update(
+            job.event,
+            service_status.FAILED,
+            service_status.POST_REFUSED,
+            covered_by_post=True,
         )
 
     def _save_refusal_draft(self, job: Job, cause: str) -> None:
@@ -3869,6 +3980,7 @@ def serve(
     spend: DailySpend | None = None,
     status: service_status.StatusSink | None = None,
     request_cleaner: Callable[[PrEvent, str], bool] | None = None,
+    post_fallback: PostFallback | None = None,
     log: Callable[[str], None] = lambda line: print(line, file=sys.stderr),
     secret_sources: tuple[Callable[[], Sequence[str]], ...] = (),
     run_secrets: RunSecrets | None = None,
@@ -3944,6 +4056,7 @@ def serve(
             tenant_active=_installation_has_credentials(tenant_source),
             status=status,
             request_cleaner=request_cleaner,
+            post_fallback=post_fallback,
         )
         server = ReviewServer(config, board, log)
         server.worker = worker
@@ -4768,6 +4881,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             run_secrets=run_secrets,
             status=status,
             request_cleaner=publisher.remove_requested_reviewer,
+            post_fallback=publisher.publish_fallback,
             redeliverer=redeliverer,
         )
     except KeyboardInterrupt:
