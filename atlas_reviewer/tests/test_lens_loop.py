@@ -6507,6 +6507,70 @@ def test_a_second_look_on_a_clean_answer_says_none_were_reported(tmp_path):
     ] == ["config/keys.py:1"]
 
 
+def _accepted_without_a_second_look(outcome, model, calls):
+    assert outcome.state is LensState.CLEAN
+    assert outcome.nudges == ()
+    assert not outcome.causes
+    assert len(model.requests) == calls
+    assert [
+        f"{c.finding.location.path}:{c.finding.location.start}"
+        for c in outcome.findings
+    ] == ["calc.py:2"]
+
+
+def test_no_second_look_when_the_answer_used_the_last_allowed_turn(tmp_path):
+    """D1252 round 1: the turn is optional, so an answer that lands on
+    the attempt's last allowed turn comes back exactly as it would with
+    second looks off -- no extra request, no cause the second look added."""
+    script = [READ_ALL, final(finding()), final(SECOND_FINDING)]
+    capped = replace(LIMITS, max_turns=2, max_calls=10)
+    off, off_model, _ = attempt(tmp_path / "off", script, limits=capped)
+    on, on_model, _ = attempt(
+        tmp_path / "on", script, limits=replace(capped, second_looks=1)
+    )
+    assert "second-look" not in on.nudges
+    assert (on.state, on.causes, on.nudges) == (off.state, off.causes, off.nudges)
+    assert len(on_model.requests) == len(off_model.requests) == 2
+
+
+def test_no_second_look_when_the_reviews_call_cap_is_spent(tmp_path):
+    """Another lens already spent one of the review's three calls, so
+    this lens's two leave none for the second look."""
+    limits = replace(SECOND_LOOK, max_turns=3, max_calls=3)
+    spend = Spend(limits.resolve())
+    spend.calls = 1
+    outcome, model, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), final(SECOND_FINDING)],
+        limits=limits,
+        spend=spend,
+    )
+    _accepted_without_a_second_look(outcome, model, 2)
+
+
+def test_no_second_look_when_one_request_no_longer_fits_the_deadline(tmp_path):
+    from atlas_reviewer.lens_loop import EVIDENCE_REVISE_MARGIN_S
+
+    outcome, model, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), final(SECOND_FINDING)],
+        limits=SECOND_LOOK,
+        deadline=EVIDENCE_REVISE_MARGIN_S / 2,
+    )
+    _accepted_without_a_second_look(outcome, model, 2)
+
+
+def test_a_second_look_still_fits_one_turn_under_the_cap(tmp_path):
+    outcome, model, _ = attempt(
+        tmp_path,
+        [READ_ALL, final(finding()), final(SECOND_FINDING)],
+        limits=replace(SECOND_LOOK, max_turns=3, max_calls=3),
+    )
+    assert outcome.nudges == ("second-look",)
+    assert not outcome.causes
+    assert len(model.requests) == 3
+
+
 @pytest.mark.parametrize("raw", ["2", "-1", "x"])
 def test_second_looks_outside_zero_or_one_are_refused(raw):
     from atlas_reviewer.agentic_config import load_agentic_limits

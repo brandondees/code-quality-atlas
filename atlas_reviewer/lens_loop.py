@@ -3522,7 +3522,7 @@ def _judge_final(
     messages: list[Message],
     limits: Limits,
     deferred: list[_DeferredEvidence],
-    review_deadline: float,
+    deadlines: tuple[float, float],
     clock: Clock,
     spend: Spend,
     model: LensModel,
@@ -3533,7 +3533,9 @@ def _judge_final(
     fails judgment -- a reply for another lens, an unattested one --
     gives way to the answer it was asked to revise, which had passed.
     Returns the outcome -- None while a follow-up turn is queued -- and
-    the seconds spent waiting for the evidence."""
+    the seconds spent waiting for the evidence. `deadlines` is the lens's
+    deadline and the review's."""
+    lens_deadline, review_deadline = deadlines
     before = set(p.causes)
     done = _accept_or_repair(job, text, p, messages, limits)
     if done is not None and p.evidence_hold is not None:
@@ -3550,7 +3552,11 @@ def _judge_final(
                 ),
                 0.0,
             )
-    if done is not None and _earns_second_look(done, p, limits):
+    if (
+        done is not None
+        and _earns_second_look(done, p, limits)
+        and _second_look_fits(p, limits, spend, clock, lens_deadline, model)
+    ):
         _queue_second_look(done, text, p, before, messages)
         return None, 0.0
     if done is None or not deferred or not _may_revise(p):
@@ -3738,7 +3744,7 @@ def run_attempt(
         if isinstance(reply, FinalReply):
             done, waited = _judge_final(
                 job, reply.text, p, messages, limits, deferred,
-                review_deadline, clock, spend, model,
+                (lens_deadline, review_deadline), clock, spend, model,
             )  # fmt: skip
             # The seconds a final answer waited for the review's
             # background evidence go back to the lens's own wall: the
@@ -5175,6 +5181,27 @@ def _earns_second_look(outcome: AttemptOutcome, p: _Progress, limits: Limits) ->
         and not p.finalizing
         and not p.input_held
         and p.reserve_hit is None
+    )
+
+
+def _second_look_fits(
+    p: _Progress,
+    limits: Limits,
+    spend: Spend,
+    clock: Clock,
+    deadline: float,
+    model: LensModel,
+) -> bool:
+    """Whether the attempt still has room for the second-look turn
+    (D1252): a turn under `max_turns`, a call under the review's call cap,
+    and one request's room before `deadline` (the lens's, which is never
+    past the review's). The turn is optional, so when it would not fit
+    the accepted answer stands, as D1242's revision turn does, instead of
+    being cut with a cap's cause on the next pass."""
+    return (
+        p.turns - p.read_turns < limits.max_turns
+        and _calls_left(spend)
+        and deadline - clock.monotonic() >= _revise_room(model)
     )
 
 
