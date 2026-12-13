@@ -14,14 +14,19 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    # The Dockerfile's base image is pinned to the 3.12.x Python line on
-    # purpose (test_fly_deploy.py::
+    # The Dockerfile's base image is pinned to the exact tag AND digest of
+    # python:3.12.16-slim-bookworm on purpose (test_fly_deploy.py::
     # test_image_is_pinned_python_312_slim_installed_with_hashes_as_non_root)
     # to match the only Python version the CI matrix tests against (see
     # CLAUDE.md). Dependabot reads the image tag's leading "3" as the
     # semver major component, so 3.12 -> 3.15 is a semver-MINOR bump, not
-    # major (round-1 review on #1263 caught this) -- ignore both so only
-    # patch releases within 3.12.x are proposed.
+    # major (round-1 review on #1263 caught this) -- ignore both so a
+    # major/minor bump like that one is never proposed. This does NOT make
+    # a 3.12.x patch bump (e.g. 3.12.17) a clean auto-mergeable PR: that
+    # same exact-tag-and-digest test still fails it, exactly like #1257,
+    # until the PR that proposes it also updates the pinned digest -- the
+    # ignore rule only narrows *which* bumps get proposed, it doesn't make
+    # any of them pass CI unattended.
     ignore:
       - dependency-name: "python"
         update-types:
