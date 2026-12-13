@@ -87,6 +87,7 @@ from atlas_reviewer.repo_config import (
     PostConfigRead,
 )
 from atlas_reviewer.service import (
+    FALLBACK_FULL_CHANNEL,
     PostAuthError,
     PostHookMissing,
     PostNotCurrent,
@@ -177,7 +178,11 @@ _OPTIONAL_READS_BUDGET_S = 15.0
 # docs stated; the current docs say only "a short description".
 FALLBACK_CHECK_NAME = "atlas-reviewer review"
 FALLBACK_STATUS_CONTEXT = "atlas-reviewer/review"
-FALLBACK_CHANNEL_CHECK = "check run"
+FALLBACK_CHANNEL_CHECK = FALLBACK_FULL_CHANNEL
+_CHECK_TEXT_CUT = (
+    "\n\n_The review was cut here to fit GitHub's check-run text limit; "
+    "the rest is not shown._"
+)
 FALLBACK_CHANNEL_STATUS = "commit status"
 _CHECK_TEXT_MAX = 65535
 _STATUS_DESCRIPTION_MAX = 140
@@ -1429,9 +1434,17 @@ class ReviewPoster:
                 return (channel,), "; ".join(errors)
             try:
                 record_id = write(event, report, key, tokens)
-            except Exception as exc:  # noqa: BLE001 -- a refused channel tries the next one
-                errors.append(f"{channel}: {type(exc).__name__}: {exc}")
+            except _ChannelRefused as exc:
+                # The App does not grant this channel: the next one may.
+                errors.append(f"{channel}: refused: {exc}")
                 continue
+            except Exception as exc:  # noqa: BLE001 -- a transient failure must not fall through
+                # A 5xx, a timeout or a malformed answer is not a refusal.
+                # Falling through would let the count-only commit status
+                # stand in for a check run that could carry the findings,
+                # so the walk stops here and the worker logs them.
+                errors.append(f"{channel}: {type(exc).__name__}: {exc}")
+                return (), "; ".join(errors)
             try:
                 self._ledger.record(ledger_key, record_id)
             except Exception as exc:  # noqa: BLE001 -- the channel already took the review
@@ -1447,9 +1460,10 @@ class ReviewPoster:
         )
         encoded = body.encode("utf-8")
         if len(encoded) > _CHECK_TEXT_MAX:
-            head = encoded[:_CHECK_TEXT_MAX].decode("utf-8", errors="ignore")
+            budget = _CHECK_TEXT_MAX - len(_CHECK_TEXT_CUT.encode("utf-8"))
+            head = encoded[:budget].decode("utf-8", errors="ignore")
             cut = head.rfind("\n")
-            body = head[:cut] if cut > 0 else head
+            body = (head[:cut] if cut > 0 else head) + _CHECK_TEXT_CUT
         payload = {
             "name": FALLBACK_CHECK_NAME,
             "head_sha": event.head_sha,
@@ -1495,7 +1509,19 @@ class ReviewPoster:
         """One fallback write, with a token the caller's channel minted.
         Any refusal raises with the status code only: a response body is
         never echoed into the log."""
-        token = tokens.token()
+        try:
+            token = tokens.token()
+        except PermissionRefusedError as exc:
+            raise _ChannelRefused(str(exc)) from None
+        except BoundaryError as exc:
+            minted = getattr(exc, "response", None)
+            if (
+                isinstance(minted, HttpResponse)
+                and minted.status in _MINT_REFUSALS
+                and not _rate_limited(minted)
+            ):
+                raise _ChannelRefused(f"token mint HTTP {minted.status}") from None
+            raise
         response = self._transport.request(
             "POST",
             url,
@@ -1509,6 +1535,8 @@ class ReviewPoster:
             json.dumps(payload).encode(),
             self._timeout_s,
         )
+        if response.status in _MINT_REFUSALS and not _rate_limited(response):
+            raise _ChannelRefused(f"HTTP {response.status}")
         if not 200 <= response.status < 300:
             raise BoundaryError(f"HTTP {response.status}")
         return response
@@ -1728,6 +1756,12 @@ def _secondary_limit(response: HttpResponse) -> bool:
     except (UnicodeError, AttributeError):
         return False
     return "secondary rate limit" in text
+
+
+class _ChannelRefused(Exception):
+    """A fallback channel the App does not grant: a refused mint, a token
+    without the write, or a non-rate-limited 403/404/422 on the write.
+    Only this falls through to the next channel."""
 
 
 def _created_id(response: HttpResponse, what: str) -> int:

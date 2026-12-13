@@ -15,9 +15,10 @@ from atlas_reviewer.github_auth import (
     POST_PERMISSIONS,
     POST_WRITABLE,
     AppInstallationTokens,
+    MintError,
+    PermissionRefusedError,
 )
 from atlas_reviewer.http import HttpResponse
-from atlas_reviewer.ports import BoundaryError
 from atlas_reviewer.service import (
     PostAuthError,
     PostPermissionRefused,
@@ -229,6 +230,30 @@ def test_an_oversized_review_is_cut_to_the_check_run_cap_in_bytes(tmp_path):
     assert isinstance(text, str)
     assert len(text.encode("utf-8")) <= 65535
     assert len(text) > 1000
+    assert text.endswith("the rest is not shown._")
+
+
+def test_a_transient_check_run_failure_does_not_fall_through(tmp_path):
+    """A 5xx is not a refusal: the count-only commit status must not stand
+    in for a check run that could carry the findings. Mutant: every
+    failure falls through, and the job settles done with the findings in
+    neither GitHub nor the log."""
+    github = GitHub(check=502)
+    poster = _poster(tmp_path, github, check_tokens=Tokens(), status_tokens=Tokens())
+    landed, errors = poster.publish_fallback(EVENT, REPORT)
+    assert landed == ()
+    assert errors == "check run: BoundaryError: HTTP 502"
+    assert github.writes("/statuses/") == []
+
+
+def test_a_refused_checks_mint_falls_through_to_the_commit_status(tmp_path):
+    github = GitHub(mint=(422, {"message": "not granted"}))
+    poster = _poster(
+        tmp_path, github, check_tokens=_minting_tokens(github), status_tokens=Tokens()
+    )
+    landed, errors = poster.publish_fallback(EVENT, REPORT)
+    assert landed == ("commit status",)
+    assert errors == "check run: refused: token mint HTTP 422"
 
 
 def test_a_head_the_check_run_already_took_is_not_written_again(tmp_path):
@@ -244,7 +269,7 @@ def test_a_refused_check_run_falls_back_to_a_commit_status(tmp_path):
     poster = _poster(tmp_path, github, check_tokens=Tokens(), status_tokens=Tokens())
     landed, errors = poster.publish_fallback(EVENT, REPORT)
     assert landed == ("commit status",)
-    assert errors == "check run: BoundaryError: HTTP 403"
+    assert errors == "check run: refused: HTTP 403"
     [status] = github.writes(f"/statuses/{SHA}")
     assert status["context"] == FALLBACK_STATUS_CONTEXT
     assert status["state"] == "success"
@@ -259,13 +284,19 @@ def test_no_channel_the_app_grants_returns_every_refusal(tmp_path):
     poster = _poster(
         tmp_path,
         github,
-        check_tokens=Tokens(error=BoundaryError("minted token did not grant")),
-        status_tokens=Tokens(error=BoundaryError("GitHub App token mint: HTTP 422")),
+        check_tokens=Tokens(
+            error=PermissionRefusedError("minted token did not grant checks=write")
+        ),
+        status_tokens=Tokens(
+            error=MintError(
+                "GitHub App token mint: HTTP 422", HttpResponse(422, {}, b"")
+            )
+        ),
     )
     landed, errors = poster.publish_fallback(EVENT, REPORT)
     assert landed == ()
-    assert "check run: BoundaryError: minted token did not grant" in errors
-    assert "commit status: BoundaryError: GitHub App token mint: HTTP 422" in errors
+    assert "check run: refused: minted token did not grant checks=write" in errors
+    assert "commit status: refused: token mint HTTP 422" in errors
     assert [c for c in github.calls if c[0] == "POST"] == []
 
 
@@ -323,6 +354,18 @@ def test_a_refused_post_that_a_fallback_took_settles_done_without_a_retry(tmp_pa
     assert event.error == "GitHub App token mint HTTP 422"
     # The comment path needs the refused permission, so it is skipped.
     assert status.updates == [(STARTED, "", False), (FAILED, POST_REFUSED, True)]
+
+
+def test_a_refused_post_the_commit_status_took_still_logs_the_findings(tmp_path):
+    """The commit status carries only a count, so the log keeps the
+    findings."""
+    board, worker = _worker(
+        tmp_path, _refusing, lambda event, report: (("commit status",), "")
+    )
+    assert worker.run_one() is True
+    assert board.states() == ((SHA, JobState.DONE),)
+    [event] = _refused_events(worker)
+    assert FINDING in str(event.fields["findings_text"])
 
 
 def test_a_refused_post_no_channel_took_keeps_the_findings_in_the_log(tmp_path):

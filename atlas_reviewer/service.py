@@ -293,6 +293,10 @@ Publisher = Callable[[PrEvent, ReviewReport], bool]
 # channel answered. It never raises, and it never posts a pull-request
 # review -- that is the permission it is standing in for.
 PostFallback = Callable[[PrEvent, ReviewReport], tuple[tuple[str, ...], str]]
+# The one fallback channel that carries the review's findings. Any other
+# outcome -- the count-only commit status, or no channel -- leaves the
+# service log as the findings' record.
+FALLBACK_FULL_CHANNEL = "check run"
 Runner = Callable[[PrEvent, threading.Event], ReviewRun]
 
 
@@ -2933,7 +2937,7 @@ class Worker:
         minutes would only repeat it -- and it is not lost: the fallback
         publishes it as a check run or a commit status where the App
         still may, and the service log records the gap, with the
-        findings themselves when no channel took them. A review a
+        findings themselves unless the check run carries them. A review a
         channel took settles done, so a redelivery does not pay for the
         same head again; one no channel took settles failed. The status
         update skips the comment path, which needs the same refused
@@ -2966,7 +2970,7 @@ class Worker:
         }
         if detail:
             record["fallback_errors"] = detail
-        if not landed:
+        if FALLBACK_FULL_CHANNEL not in landed:
             record["findings_text"] = _logged_findings(report)
         _record(
             self._telemetry,

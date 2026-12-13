@@ -250,7 +250,11 @@ naming the finding count, when it grants `statuses: write`; else nowhere.
 Each of those is its own mint, asked for only after the refusal. The
 service log records a `review post refused` event naming the channel that
 took the review (or `none`) and what each refused channel answered, and
-carries the findings themselves when no channel took them. The status
+carries the findings themselves unless the check run took them. Only a
+refusal (a refused mint, a token without the write, or a non-rate-limited
+403, 404 or 422) falls through to the next channel; a transient failure
+of the check run stops there, so the count-only commit status never
+stands in for a check run that could have carried the findings. The status
 check, when the App grants `checks: write`, says the review finished but
 could not be posted. A review a channel took settles done; one no channel
 took settles failed. A bad App key (a 401 mint) is not degraded: every
