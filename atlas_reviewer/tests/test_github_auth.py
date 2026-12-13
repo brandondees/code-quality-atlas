@@ -386,9 +386,16 @@ def test_a_refused_required_read_still_fails_the_mint():
 
     clock = FakeClock()
     t = GrantMinter(clock, {"pull_requests", "metadata"})
+    refused = tokens(t, clock, optional=OPTIONAL_READS)
     with pytest.raises(MintError):
-        tokens(t, clock, optional=OPTIONAL_READS).token()
+        refused.token()
     assert len(t.requests) == 2
+    # A 422 on both attempts is not a missing optional read: nothing stays
+    # dropped, so the next mint asks for every read again.
+    assert refused.dropped == frozenset()
+    with pytest.raises(MintError):
+        refused.token()
+    assert set(t.requests[2][3]["permissions"]) == set(READ_PERMISSIONS)
     plain = GrantMinter(clock, {"contents", "pull_requests", "metadata"})
     with pytest.raises(MintError):
         tokens(plain, clock).token()

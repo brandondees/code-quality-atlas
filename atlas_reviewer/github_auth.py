@@ -250,19 +250,24 @@ class AppInstallationTokens:
         grant does not change mid-process, and a second 422 per mint would
         only repeat the refusal."""
         try:
-            return self._mint_with(self._requested())
+            return self._mint_with(self._requested(self._dropped))
         except MintError as exc:
             remaining = self._optional - self._dropped
             if exc.response.status != 422 or not remaining:
                 raise
+            # Recorded only once the retry is served: a 422 for another
+            # cause (a repository the installation cannot reach) fails the
+            # retry too, and must not leave the reads dropped after the
+            # cause is fixed.
+            cached = self._mint_with(self._requested(self._dropped | remaining))
             self._dropped = self._dropped | remaining
-            return self._mint_with(self._requested())
+            return cached
 
-    def _requested(self) -> dict[str, str]:
+    def _requested(self, dropped: frozenset[str]) -> dict[str, str]:
         return {
             name: level
             for name, level in self._permissions.items()
-            if name not in self._dropped
+            if name not in dropped
         }
 
     def _mint_with(self, permissions: Mapping[str, str]) -> _Cached:

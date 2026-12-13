@@ -311,11 +311,12 @@ def key_refusal_or_boundary(
     fixed cause text the draft and the posted error name. On a BYOK
     source only, Anthropic's HTTP 400 ``invalid_request_error`` whose
     message says the credit balance is too low is that same out-of-credit
-    refusal (D94). A 403 is a per-call boundary error, not a key refusal,
-    unless its body names a spent key limit or budget (D1254), which is
-    the out-of-credit refusal too; a 402 whose body names the in-flight
-    budget is a per-call boundary error (D1254). Any other status, including that 400 on the pilot key, stays the
-    plain boundary error it was. The message is controller text -- a
+    refusal (D94). A 403 is a per-call boundary error, not a key refusal.
+    Any other status, including that 400 on the pilot key, stays the
+    plain boundary error it was. Two exceptions (D1254): a 403 whose body
+    names a spent key limit or budget is the out-of-credit refusal, and a
+    402 whose body names the in-flight budget is a per-call boundary
+    error. The message is controller text -- a
     status and a safe URL, never a response body and never key material.
     The body's own words about the failure ride separately, as a short
     excerpt on `body_excerpt` (issue #926): the trace span and the
