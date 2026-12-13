@@ -994,7 +994,7 @@ def test_a_partial_refusal_post_keeps_the_findings_and_names_the_stop():
     assert "model key out of credit" in body
     assert "1 lens(es) did not run to their end" in body
     assert "L1-F1" in body
-    assert "REVIEW ERROR -- not a review" not in body
+    assert "Review skipped -- not a review" not in body
     assert error_marker_for(key) in body
 
 
@@ -1016,7 +1016,7 @@ def test_a_partial_lens_ran_before_the_halt_posts_the_partial_banner():
     )
     body = render_comment(report, key, lambda item: item)
     assert "REVIEW PARTIAL -- not a clean review" in body
-    assert "REVIEW ERROR -- not a review" not in body
+    assert "Review skipped -- not a review" not in body
     assert error_marker_for(key) in body
 
 
@@ -2848,7 +2848,7 @@ def test_the_error_post_fetches_no_diff(tmp_path):
     poster.post(EVENT, report)
     payload = _posted_body(github)
     assert "comments" not in payload
-    assert "REVIEW ERROR" in payload["body"]
+    assert "Review skipped -- not a review" in payload["body"]
 
 
 def test_the_inline_batch_caps_and_names_the_overflow(tmp_path):

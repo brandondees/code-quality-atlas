@@ -467,8 +467,9 @@ def test_the_read_token_mints_issues_read_too(monkeypatch):
 
 def test_a_failed_mint_names_the_permissions_it_asked_for(monkeypatch):
     """A mint refused by GitHub is self-diagnosing: the error names every
-    read permission the mint requested and hints that the installation
-    may be missing one, and it never carries the key."""
+    read permission the installation must grant and hints that it may be
+    missing one, and it never carries the key. The optional reads (D1254)
+    are not named: the mint retries without them."""
 
     class Refusing:
         def __init__(self, *a, **k):
@@ -483,8 +484,10 @@ def test_a_failed_mint_names_the_permissions_it_asked_for(monkeypatch):
         },
         PrEvent(REPO, 7, SHA),
     )
-    for permission in ("contents", "checks", "actions", "pull_requests", "issues"):
+    for permission in ("contents", "pull_requests", "metadata"):
         assert f"{permission} read" in error
+    for optional in ("checks", "actions", "issues"):
+        assert f"{optional} read" not in error
     assert "is a permission missing" in error
     assert "pem-secret-value" not in error
 
@@ -1170,7 +1173,7 @@ def test_the_error_report_posts_the_error_not_a_review():
     key = post_key(PrEvent("example-org/example-app", 7, "a" * 40))
     report = summarize_draft(_error_draft(), expect=MODE_AGENTIC)
     body = render_comment(report, key, lambda item: item)
-    assert "REVIEW ERROR -- not a review" in body
+    assert "Review skipped -- not a review" in body
     assert "Cause: model key out of credit." in body
     # The error post dedupes under its own marker (D92's fix round): the
     # head's own marker must stay free for the review that follows.

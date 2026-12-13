@@ -70,6 +70,12 @@ READ_PERMISSIONS: Mapping[str, str] = {
     # keeps the request explicit about what the token is for.
     "metadata": "read",
 }
+# The reads a review can do without (D1254): CI check runs and workflow
+# logs, and the issue-thread comments. An installation that was not
+# granted one of them answers the whole mint with 422, so a mint that
+# names them as optional retries once without them; the readers behind
+# them already degrade to a named omission on the 403 they then get.
+OPTIONAL_READS = frozenset({"checks", "actions", "issues"})
 # Creating a pull-request review requires write. Write on a GitHub App
 # permission includes read on that same permission.
 POST_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write"}
@@ -128,6 +134,7 @@ class AppInstallationTokens:
         permissions: Mapping[str, str] = READ_PERMISSIONS,
         repositories: Sequence[str] = (),
         writable: frozenset[str] = frozenset(),
+        optional: frozenset[str] = frozenset(),
         api_url: str = API_URL,
         encode: Encoder = rs256,
         timeout_s: float = 30.0,
@@ -146,6 +153,10 @@ class AppInstallationTokens:
         self._installation_id = installation_id
         self._permissions = dict(permissions)
         self._writable = frozenset(writable)
+        self._optional = frozenset(optional) & {
+            name for name, level in permissions.items() if level == "read"
+        }
+        self._dropped: frozenset[str] = frozenset()
         self._repositories = tuple(repositories)
         self._api_url = api_url.rstrip("/")
         self._encode, self._timeout_s = encode, timeout_s
@@ -204,6 +215,12 @@ class AppInstallationTokens:
             if hasattr(self._timeout_override, "seconds"):
                 del self._timeout_override.seconds
 
+    @property
+    def dropped(self) -> frozenset[str]:
+        """The optional reads the installation refused and later mints
+        leave out (D1254); empty when every requested read was served."""
+        return self._dropped
+
     def secrets(self) -> tuple[str, ...]:
         with self._lock:
             return (self._key, *self._minted)
@@ -227,8 +244,30 @@ class AppInstallationTokens:
             ) from None
 
     def _mint(self) -> _Cached:
+        """One mint. A 422 -- the installation was not granted a permission
+        the body names -- is retried once without the optional reads still
+        in it (D1254), and they stay left out of every later mint: the
+        grant does not change mid-process, and a second 422 per mint would
+        only repeat the refusal."""
+        try:
+            return self._mint_with(self._requested())
+        except MintError as exc:
+            remaining = self._optional - self._dropped
+            if exc.response.status != 422 or not remaining:
+                raise
+            self._dropped = self._dropped | remaining
+            return self._mint_with(self._requested())
+
+    def _requested(self) -> dict[str, str]:
+        return {
+            name: level
+            for name, level in self._permissions.items()
+            if name not in self._dropped
+        }
+
+    def _mint_with(self, permissions: Mapping[str, str]) -> _Cached:
         url = f"{self._api_url}/app/installations/{self._installation_id}/access_tokens"
-        body: dict[str, Any] = {"permissions": self._permissions}
+        body: dict[str, Any] = {"permissions": dict(permissions)}
         if self._repositories:
             body["repositories"] = list(self._repositories)
         resp = self._transport.request(
@@ -249,9 +288,9 @@ class AppInstallationTokens:
                 f"GitHub App token mint: HTTP {resp.status} for {safe_url(url)}",
                 resp,
             )
-        return self._parse(resp.body)
+        return self._parse(resp.body, permissions)
 
-    def _parse(self, raw: bytes) -> _Cached:
+    def _parse(self, raw: bytes, permissions: Mapping[str, str]) -> _Cached:
         try:
             data = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -265,7 +304,7 @@ class AppInstallationTokens:
         _require_read_only(granted, self._writable)
         missing = sorted(
             name
-            for name, level in self._permissions.items()
+            for name, level in permissions.items()
             if level == "write"
             and (not isinstance(granted, dict) or granted.get(name) != "write")
         )

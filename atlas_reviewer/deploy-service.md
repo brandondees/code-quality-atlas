@@ -210,7 +210,12 @@ receives is still the read-only installation token the parent minted,
 which includes issues read alongside the contents, checks, actions and
 pull-request reads, so a child run with `--include-issues` holds a token
 that can read issues; an optional read the token cannot serve is refused
-by GitHub and recorded as a gap, never a crash.
+by GitHub and recorded as a gap, never a crash. An installation that was
+never granted checks, actions or issues read refuses the whole mint, so
+the mint is retried once without those three, and later mints leave them
+out (D1254): the review then runs without CI evidence or issue comments,
+each named as a gap. Contents, pull-request and metadata reads stay
+required.
 The App private key, the webhook secret, and `FLY_API_TOKEN` stay in the
 parent.
 

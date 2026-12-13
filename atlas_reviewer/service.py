@@ -4302,6 +4302,7 @@ def _read_client(
     own gap on it, so the lost read stays visible, not silent."""
     from atlas_reviewer.github_api import GitHubClient
     from atlas_reviewer.github_auth import (
+        OPTIONAL_READS,
         READ_PERMISSIONS,
         AppInstallationTokens,
         normalize_pem_key,
@@ -4331,6 +4332,7 @@ def _read_client(
             installation_id=int(installation),
             permissions=READ_PERMISSIONS,
             repositories=repository_names(config.allowlist),
+            optional=OPTIONAL_READS,
             timeout_s=_CLASSIFY_TIMEOUT_S,
         )
         client = GitHubClient(UrllibTransport(), tokens, timeout_s=_CLASSIFY_TIMEOUT_S)

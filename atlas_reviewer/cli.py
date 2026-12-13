@@ -164,6 +164,7 @@ from atlas_reviewer.funding import funding_byok, noted_funding_source
 from atlas_reviewer.gather import Collected, pr_commits
 from atlas_reviewer.github_api import GitHubClient
 from atlas_reviewer.github_auth import (
+    OPTIONAL_READS,
     READ_PERMISSIONS,
     AppInstallationTokens,
     normalize_pem_key,
@@ -861,6 +862,7 @@ def _app_tokens(
         installation_id=_installation_id(env),
         permissions=_permissions(include_issues),
         repositories=(event.repo.split("/", 1)[1],),
+        optional=OPTIONAL_READS,
     )
 
 
