@@ -62,6 +62,7 @@ from typing import Any
 
 from atlas_reviewer.agentic_config import ENV as AGENTIC_LIMIT_ENV
 from atlas_reviewer.agentic_config import load_agentic_limits
+from atlas_reviewer.attribution import ENV_DEPLOY_ENV, FLY_APP_NAME
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.funding import (
     ENV_FUNDING_BYOK,
@@ -145,6 +146,10 @@ _CHILD_ALLOWED = frozenset(
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
         MODEL_KEY_ENV,
+        # Which deployment the review's OpenRouter calls name (D1252):
+        # settings, not credentials.
+        ENV_DEPLOY_ENV,
+        FLY_APP_NAME,
         "ATLAS_SPRITES_TOKEN",
         # The Sprites 2 beta selection (D1070): the backend is a setting,
         # the beta organization's token its credential -- both must reach

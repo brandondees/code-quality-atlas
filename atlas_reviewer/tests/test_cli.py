@@ -290,6 +290,21 @@ def test_the_live_provider_uses_the_model_flag_and_one_provider(tmp_path):
         CallLimits(max_calls=3),
     )
     assert held["provider"].byok_source is True
+    # The deployment, the command and the event's pull request (D1252).
+    cli._select_provider(
+        args,
+        {**env, "FLY_APP_NAME": "atlas-reviewer-service"},
+        factory,
+        Telemetry(FakeClock()),
+        CallLimits(max_calls=3),
+        cli.load_event(Path(EVENT)),
+    )
+    attribution = held["provider"].attribution
+    assert (attribution.deploy, attribution.command) == (
+        "atlas-reviewer-service",
+        "review",
+    )
+    assert attribution.repo and attribution.pr > 0
 
     refused = cli.build_parser().parse_args(
         [

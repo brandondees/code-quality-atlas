@@ -1951,3 +1951,19 @@ def test_the_prefix_priced_turn_still_bounds_the_input_from_the_meter():
     bound = lens.worst_case_usd(followup)
     assert bound > 0
     assert len(fake.chat_requests()) == 1
+
+
+def test_a_lens_turn_carries_the_review_attribution():
+    from atlas_reviewer.attribution import APP_URL, Attribution
+
+    lens, fake = model(reply(completion("findings")))
+    lens.provider.attribution = Attribution.from_env(
+        {"FLY_APP_NAME": "atlas-reviewer-service"}, "agentic-review"
+    ).for_pull_request("octo/widgets", 3, "abc123")
+    lens.turn(request())
+    body = sent(fake)
+    assert body["user"] == "atlas-reviewer-service:octo/widgets"
+    assert body["session_id"] == "atlas-reviewer-service:octo/widgets#3@abc123"
+    assert body["metadata"]["pr"] == "3"
+    chat = [r for r in fake.requests if r[1].endswith("/chat/completions")]
+    assert chat and all(r[2]["HTTP-Referer"] == APP_URL for r in chat)

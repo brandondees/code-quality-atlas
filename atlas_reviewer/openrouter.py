@@ -170,6 +170,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, NoReturn
 
+from atlas_reviewer.attribution import Attribution
 from atlas_reviewer.budget import (
     BudgetRefusedError,
     CallLimits,
@@ -917,6 +918,9 @@ class OpenRouterProvider:
         # Set by the CLI from ATLAS_FUNDING_BYOK after construction. Unset
         # is the pilot's own behavior.
         self.byok_source = False
+        # Set by the CLI once it knows the deployment and, for a review,
+        # the pull request. The default still names the app.
+        self.attribution = Attribution()
         self._api_url = api_url.rstrip("/")
         self._timeout_s = timeout_s
         self._sleep = sleep
@@ -1302,12 +1306,14 @@ class OpenRouterProvider:
         if reasoning_off:
             payload["reasoning"] = {"enabled": False}
         payload.update(sampling)
+        payload.update(self.attribution.body_fields())
         return json.dumps(payload).encode()
 
     def _headers(self, *, authed: bool, json_body: bool = False) -> dict[str, str]:
         headers = {
             "User-Agent": "code-quality-atlas-reviewer",
             "Accept": "application/json",
+            **self.attribution.headers(),
         }
         if authed:
             headers["Authorization"] = f"Bearer {self._key}"
