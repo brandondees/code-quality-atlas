@@ -912,3 +912,55 @@ def test_a_tier_model_a_standard_source_cannot_serve_is_a_boot_failure(tmp_path)
     config_from_env({**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "2"})
     with pytest.raises(ServiceError, match="ATLAS_MODEL_STRONG_WALL_FACTOR"):
         config_from_env({**env, "ATLAS_MODEL_STRONG_WALL_FACTOR": "fast"})
+
+
+def test_a_refusal_is_rechecked_after_the_interval_not_kept_until_restart():
+    """D1254: a key limit resets on its own window and a transient refusal
+    clears by itself, so a refused source is skipped only for
+    `recheck_s`. Before it passes the next source serves; once it passes
+    the refused source is probed and chosen again, its notice cause gone.
+    A probe-time refusal ages the same way. Kills the remembered-forever
+    mutant and an off-by-one at the boundary."""
+    now = [100.0]
+    env = _env(
+        _source(),
+        _source(name="subs-b", key_env="ATLAS_FUNDING_SUBS_B"),
+    )
+    sources = load_funding_sources(env)
+    assert sources is not None
+    selector = FundingSelector(
+        sources,
+        env,
+        lambda key: _credit(),
+        MODEL_ID,
+        recheck_s=60,
+        clock=lambda: now[0],
+    )
+    assert selector.mark_refused("subs-a") is True
+    assert selector.mark_refused("subs-b") is False
+    assert selector.unavailable_notice() != ""
+    now[0] += 59
+    assert selector.choose().choice is None
+    now[0] += 1
+    chosen = selector.choose().choice
+    assert chosen is not None
+    assert chosen.name == "subs-a"
+    assert selector.unavailable_names() == ()
+
+    dry: list[str] = []
+
+    def probe(key: str) -> KeyStatus:
+        if key.endswith("subs-a"):
+            dry.append(key)
+            return _credit(remaining="0")
+        return _credit()
+
+    aged = FundingSelector(
+        sources, env, probe, MODEL_ID, recheck_s=60, clock=lambda: now[0]
+    )
+    assert aged.choose().choice.name == "subs-b"
+    assert aged.choose().choice.name == "subs-b"
+    assert len(dry) == 1
+    now[0] += 60
+    aged.choose()
+    assert len(dry) == 2

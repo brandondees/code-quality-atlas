@@ -332,3 +332,83 @@ def test_a_negative_mint_limit_is_clamped_to_zero():
     source.limit_timeout(-1)
     source.token()
     assert seen == [0.0]
+
+
+class GrantMinter(Minter):
+    """Answers 422 to a mint naming any permission outside `granted`, the
+    way GitHub refuses a token request for a permission the installation
+    was never given."""
+
+    def __init__(self, clock, granted):
+        super().__init__(clock)
+        self.granted = set(granted)
+
+    def request(self, method, url, headers, body, timeout_s, max_bytes=None):
+        asked = json.loads(body)["permissions"]
+        self.permissions = dict(asked)
+        response = super().request(method, url, headers, body, timeout_s, max_bytes)
+        if set(asked) - self.granted:
+            return HttpResponse(422, {}, b'{"message": "not granted"}')
+        return response
+
+
+def test_a_refused_optional_read_is_dropped_and_the_mint_retried_once():
+    """D1254: an installation without `checks`/`actions` read answers the
+    whole mint with 422. With those reads optional, the mint is retried
+    once without them, and later mints leave them out instead of asking
+    again. Kills the no-retry mutant and the retry-every-mint mutant."""
+    from atlas_reviewer.github_auth import OPTIONAL_READS
+
+    clock = FakeClock()
+    t = GrantMinter(clock, {"contents", "pull_requests", "metadata"})
+    source = tokens(t, clock, optional=OPTIONAL_READS)
+    assert source.token().startswith("ghs_2")
+    assert [set(r[3]["permissions"]) for r in t.requests] == [
+        set(READ_PERMISSIONS),
+        {"contents", "pull_requests", "metadata"},
+    ]
+    assert source.dropped == frozenset({"checks", "actions"})
+    clock.advance(3600)
+    source.token()
+    assert set(t.requests[-1][3]["permissions"]) == {
+        "contents",
+        "pull_requests",
+        "metadata",
+    }
+    assert len(t.requests) == 3
+
+
+def test_a_refused_required_read_still_fails_the_mint():
+    """Only the optional reads are dropped: an installation missing
+    `contents` fails the mint after the one retry, and a token source with
+    nothing optional does not retry at all."""
+    from atlas_reviewer.github_auth import OPTIONAL_READS, MintError
+
+    clock = FakeClock()
+    t = GrantMinter(clock, {"pull_requests", "metadata"})
+    refused = tokens(t, clock, optional=OPTIONAL_READS)
+    with pytest.raises(MintError):
+        refused.token()
+    assert len(t.requests) == 2
+    # A 422 on both attempts is not a missing optional read: nothing stays
+    # dropped, so the next mint asks for every read again.
+    assert refused.dropped == frozenset()
+    with pytest.raises(MintError):
+        refused.token()
+    assert set(t.requests[2][3]["permissions"]) == set(READ_PERMISSIONS)
+    plain = GrantMinter(clock, {"contents", "pull_requests", "metadata"})
+    with pytest.raises(MintError):
+        tokens(plain, clock).token()
+    assert len(plain.requests) == 1
+
+
+def test_a_non_422_mint_failure_is_not_retried_without_the_optional_reads():
+    from atlas_reviewer.github_auth import OPTIONAL_READS, MintError
+
+    clock = FakeClock()
+    t = Minter(clock, status=500)
+    source = tokens(t, clock, optional=OPTIONAL_READS)
+    with pytest.raises(MintError):
+        source.token()
+    assert len(t.requests) == 1
+    assert source.dropped == frozenset()

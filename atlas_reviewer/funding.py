@@ -20,6 +20,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -52,6 +53,12 @@ _MAX_SOURCES = 8
 # skip any key. The single-key parser has no such cap; this one does so
 # an extra digit fails at boot instead of disabling that check.
 _MAX_CEILING = Decimal(10000)
+# How long a refused source stays skipped before the next claim probes it
+# again (D1254). A key limit resets on its own window and a transient
+# refusal clears by itself, so a refusal is not remembered until restart;
+# a source that is still refused fails its next review at once, at no
+# model cost, and is skipped again for another interval.
+REFUSAL_RECHECK_S = 30 * 60
 # The source-name grammar and the exhaustion notice are one text.
 # `known_review_error` parses what `unavailable_notice` builds. A second
 # copy would let a wording change here make a retry post nothing.
@@ -342,7 +349,8 @@ class FundingSelector:
     """Picks the first source that can fund one review.
 
     The unavailable set is this process's memory of keys that refused.
-    A restart forgets it, and the next probe decides again. Choosing and
+    A restart forgets it, and so does `recheck_s` (D1254): a mark older
+    than that is lifted, and the next probe decides again. Choosing and
     marking share one lock: more than one review can be claimed at once.
     """
 
@@ -352,14 +360,29 @@ class FundingSelector:
         env: Mapping[str, str],
         probe: Callable[[str], KeyStatus],
         model: str,
+        *,
+        recheck_s: float = REFUSAL_RECHECK_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._sources = sources
         self._env = env
         self._probe = probe
         self._model = model
+        self._recheck_s = recheck_s
+        self._clock = clock
         self._lock = threading.Lock()
         self._unavailable: set[str] = set()
         self._causes: dict[str, str] = {}
+        self._marked_at: dict[str, float] = {}
+
+    def _lift_stale(self) -> None:
+        """Lift the marks older than `recheck_s`. Caller holds the lock."""
+        now = self._clock()
+        for name, at in list(self._marked_at.items()):
+            if now - at >= self._recheck_s:
+                self._unavailable.discard(name)
+                self._causes.pop(name, None)
+                del self._marked_at[name]
 
     def choose(self) -> FundingSelection:
         """Walk the sources in order. The key probe runs outside the
@@ -369,6 +392,8 @@ class FundingSelector:
         has refused, the selection carries no choice. The post, if this
         head has no recorded cause, is ``unavailable_notice``."""
         reasons: list[str] = []
+        with self._lock:
+            self._lift_stale()
         for source in self._sources:
             with self._lock:
                 if not source.allows(self._model) or source.name in self._unavailable:
@@ -404,6 +429,7 @@ class FundingSelector:
         nothing else can serve."""
         with self._lock:
             self._unavailable.add(name)
+            self._marked_at[name] = self._clock()
             if cause in _REFUSAL_CAUSES:
                 self._causes[name] = cause
             return self._another_available()
@@ -488,6 +514,7 @@ class FundingSelector:
     def _refuse(self, name: str, cause: str) -> None:
         self._unavailable.add(name)
         self._causes[name] = cause
+        self._marked_at[name] = self._clock()
 
     def _another_available(self) -> bool:
         return any(

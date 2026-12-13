@@ -8052,7 +8052,7 @@ def test_a_later_head_posts_the_exhausted_funding_state(tmp_path):
     assert "sk-or" not in notice
     assert (SHA_B, JobState.DONE) in board.states()
     body = render_comment(posted[1][1], f"{OTHER}#9#{SHA_B}", lambda text: text)
-    assert "REVIEW ERROR -- not a review" in body
+    assert "Review skipped -- not a review" in body
     assert f"Cause: {notice}." in body
     assert "error -->" in body
     assert "sk-or" not in body

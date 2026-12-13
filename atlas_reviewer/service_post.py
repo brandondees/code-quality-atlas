@@ -137,12 +137,14 @@ _INCOMPLETE = (
 )
 # What a refused key's review posts instead of a review (D92): the cause
 # in fixed controller text, no findings section, no coverage claim. It
-# must never read as a review of any kind.
+# must never read as a review of any kind. Worded as the routine pause it
+# is (D1254): a spent key or funding source is the reviewer's own state,
+# not a fault in the pull request, and it clears on its own.
 _ERROR_HEAD = (
-    "> **REVIEW ERROR -- not a review.** The review could not run, so "
-    "nothing here is a review finding and no coverage is claimed. This is "
-    "an error report about the reviewer's own model endpoint, not a "
-    "judgment of this pull request."
+    "> **Review skipped -- not a review.** The reviewer's model access is "
+    "unavailable right now (the cause is below), so no review ran. Nothing "
+    "here is a finding about this pull request, and no coverage is "
+    "claimed. A later push or review request tries again."
 )
 _FILES = (
     "The controller's coverage note is the record of files a model call "

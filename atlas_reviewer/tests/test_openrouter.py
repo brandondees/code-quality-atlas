@@ -3117,3 +3117,72 @@ def test_a_per_call_output_cap_below_two_refuses():
     with pytest.raises(BudgetRefusedError, match="below 2"):
         provider(fake).complete(SMALL, max_output_tokens=1)
     assert fake.chat_requests() == []
+
+
+def _limit_body(status: int, source: str) -> bytes:
+    return json.dumps(
+        {
+            "error": {
+                "code": status,
+                "message": "Key limit exceeded. $450.00 of $450.00 used.",
+                "metadata": {"limit_source": source},
+            }
+        }
+    ).encode()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "openrouter_key_limit",
+        "openrouter_workspace_budget",
+        "openrouter_guardrail_budget",
+    ],
+)
+def test_a_403_naming_a_spent_limit_is_the_out_of_credit_refusal(source):
+    """D1254: OpenRouter answers a spent key limit or budget with 403 and
+    `error.metadata.limit_source`. Every later call is refused the same
+    way, so it stops the review and advances the funding source like a
+    dry key, instead of failing each lens call in turn. Kills the
+    stays-a-boundary mutant."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary
+
+    error = key_refusal_or_boundary(
+        403, "OpenRouter HTTP 403 for https://x", body=_limit_body(403, source)
+    )
+    assert isinstance(error, KeyRefusedError)
+    assert error.review_error == "model key out of credit"
+    assert "450" not in str(error)
+
+
+def test_a_flagged_403_and_an_in_flight_402_stay_per_call_errors():
+    """D92's fix round 3 still holds for a 403 that names no spent limit
+    (flagged input), and a 402 from the in-flight budget is other
+    requests' holds, not a dry key: neither halts the review or marks the
+    source. A 402 from the credits source is still the refusal. Kills the
+    every-403 mutant and the every-402 mutant."""
+    from atlas_reviewer.openrouter import key_refusal_or_boundary, limit_source
+
+    flagged = key_refusal_or_boundary(
+        403,
+        "OpenRouter HTTP 403 for https://x",
+        body=b'{"error": {"code": 403, "metadata": {"reasons": ["flagged"]}}}',
+    )
+    assert not isinstance(flagged, KeyRefusedError)
+    in_flight = key_refusal_or_boundary(
+        402,
+        "OpenRouter HTTP 402 for https://x",
+        body=_limit_body(402, "openrouter_in_flight_budget"),
+    )
+    assert isinstance(in_flight, BoundaryError)
+    assert not isinstance(in_flight, KeyRefusedError)
+    dry = key_refusal_or_boundary(
+        402,
+        "OpenRouter HTTP 402 for https://x",
+        body=_limit_body(402, "openrouter_credits"),
+    )
+    assert isinstance(dry, KeyRefusedError)
+    assert limit_source(b"not json") == ""
+    assert limit_source(b"[1]") == ""
+    assert limit_source(b'{"error": {"metadata": {"limit_source": 3}}}') == ""
+    assert limit_source(b" " * (64 * 1024 + 1)) == ""

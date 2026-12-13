@@ -1543,7 +1543,11 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
     ):
         return "", "could not mint a read token"
     from atlas_reviewer.clock import SystemClock
-    from atlas_reviewer.github_auth import READ_PERMISSIONS, AppInstallationTokens
+    from atlas_reviewer.github_auth import (
+        OPTIONAL_READS,
+        READ_PERMISSIONS,
+        AppInstallationTokens,
+    )
     from atlas_reviewer.http import UrllibTransport
 
     # Issues read rides along on every mint: the mint happens before the
@@ -1551,7 +1555,11 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
     # parent could key on, so a conditional mint would never mint it. The
     # token stays read-only over the one repository.
     permissions = {**READ_PERMISSIONS, "issues": "read"}
-    wanted = ", ".join(f"{name} read" for name in permissions)
+    # The optional reads (D1254) are retried without on a refused mint, so
+    # only the rest are what the installation must grant.
+    wanted = ", ".join(
+        f"{name} read" for name in permissions if name not in OPTIONAL_READS
+    )
     try:
         tokens = AppInstallationTokens(
             UrllibTransport(),
@@ -1561,6 +1569,7 @@ def _read_token(env: Mapping[str, str], event: PrEvent) -> tuple[str, str]:
             installation_id=int(installation),
             permissions=permissions,
             repositories=(event.repo.split("/", 1)[1],),
+            optional=OPTIONAL_READS,
         )
         return tokens.token(), ""
     except (OSError, ValueError, RuntimeError) as exc:
