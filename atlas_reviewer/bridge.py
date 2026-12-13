@@ -91,6 +91,13 @@ from atlas_reviewer.bridge_staging import (
 )
 from atlas_reviewer.diffs import risk_tier, split_files
 from atlas_reviewer.domain import CleanupStatus, RunnerReport, RunnerStatus
+from atlas_reviewer.env_paths import (
+    OUTPUT_COLLISION_EXIT,
+    collision_note,
+    link_outputs_step,
+    relative_outputs,
+    toolchain_path_preamble,
+)
 from atlas_reviewer.grounding import (
     TIMED_OUT_NOTE,
     GroundingCommand,
@@ -557,15 +564,22 @@ def bash_script(
     assert staged.shim_python is not None  # the caller refuses the call before this
     command = call.get("command")
     guarded = as_nobody(staged.shim_python, f"/bin/sh -c {quote(command)}")
+    # The grounding pass (a `path`) also gets the image's toolchains ahead
+    # of it and the setup's declared outputs linked into the copy (D1266);
+    # the model's own bash keeps the minimal env and the bare copy.
     env_exports = guarded_env_exports(staged.scratch) + (
-        f" export PATH={quote(path)};" if path else ""
+        f' {toolchain_path_preamble()}export PATH="$atlas_tc_path"{quote(path)};'
+        if path
+        else ""
     )
+    link = link_outputs_step(staged.scratch, staged.setup_outputs) if path else ""
     return "\n".join(
         (
             f"cd {root}",
             *stage_copy_steps(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
+            *((link,) if link else ()),
             "stage=$?",
             f'echo "{STAGE_HEADER} $stage"',
             'if [ "$stage" = 0 ]; then',
@@ -585,6 +599,15 @@ def bash_script(
             f"rm -rf {root}/{SCRATCH_DIR} out err shown",
         )
     )
+
+
+def _stage_failure_note(staged: Staged, code: int) -> str:
+    """Why a copy was not run: a declared setup output that collides
+    with the PR's own tree is named (D1266); any other staging exit is
+    the copy's own failure."""
+    if code == OUTPUT_COLLISION_EXIT and relative_outputs(staged.setup_outputs):
+        return collision_note(staged.setup_outputs)
+    return f"the staged copy could not be made (exit {code})"
 
 
 def _grounding_path(python: TrustedPython) -> str:
@@ -1508,17 +1531,27 @@ def run_test_script(
     else:
         assert staged.shim_python is not None  # the refusals above guarantee it
         run_argv = as_nobody(staged.shim_python, argv)
+    # Both entries see the setup's declared outputs linked into the copy;
+    # an approved command also finds the image's toolchains first on PATH
+    # (`npm test` names `npm`), while the built-in pytest entry runs by
+    # absolute path and keeps the minimal PATH (D1266).
+    link = link_outputs_step(staged.scratch, staged.setup_outputs)
+    toolchain = (
+        "" if argv is None
+        else f' {toolchain_path_preamble()}export PATH="$atlas_tc_path$PATH";'
+    )  # fmt: skip
     return "\n".join(
         (
             f"cd {root}",
             *stage_copy_steps(
                 staged.root, staged.git, staged.scratch, staged.commits[Rev.HEAD]
             ),
+            *((link,) if link else ()),
             "stage=$?",
             f'echo "{STAGE_HEADER} $stage"',
             'if [ "$stage" = 0 ]; then',
             f"  ( cd {scratch}; {FILE_LIMIT_CMDS};",
-            guarded_env_exports(staged.scratch),
+            guarded_env_exports(staged.scratch) + toolchain,
             "  export PYTHONDONTWRITEBYTECODE=1;",
             (
                 f"  exec timeout -k {KILL_AFTER_S} {limits.timeout_s} "
@@ -3014,8 +3047,7 @@ class Bridge:
         stage, run = _single_run(blocks)
         if stage.code != 0:
             return GroundingResult(
-                command,
-                note=f"the staged copy could not be made (exit {stage.code})",
+                command, note=_stage_failure_note(self.staged, stage.code)
             )
         assert run is not None
         # The sibling `_run_status`'s rule decides: a killed process is a
@@ -3552,7 +3584,7 @@ class Bridge:
                 return self._failed(
                     call,
                     Status.UNAVAILABLE,
-                    f"the staged copy could not be made (exit {stage.code})",
+                    _stage_failure_note(self.staged, stage.code),
                     started,
                 )
             assert (
@@ -4137,6 +4169,11 @@ def run_bridge(
                     "pytest": staged.pytest.path if staged.pytest else "none",
                 },
             )  # fmt: skip
+        if session.setup_outputs:
+            # The setup built and declared outputs (D1266): the copies link
+            # them. A fork's session ran no setup; it adopted the base's
+            # staging, which already carries them.
+            staged = replace(staged, setup_outputs=session.setup_outputs)
         if session.setup_failure:
             # The repo's declared setup failed and the run continued
             # (D1203): the test interpreter is withheld by name, so a half

@@ -20,7 +20,10 @@ never declared) fails here as it would there. Placeholders bind the way
 the runner binds them: `{python}` to the interpreter given (by default
 the one running this module), `{uv}` to the uv given (by default the one
 on PATH). Verify commands run from the repo root, since what they prove
-(tests collect, the linter starts) needs the tree. What this cannot
+(tests collect, the linter starts) needs the tree; a declared
+checkout-relative setup output (`review_setup_outputs:`, D1266) is
+moved into the checkout for them, as a runner places it into each
+execution copy, and moved back after. What this cannot
 prove: the runner's image, its interpreter candidates, and its deny-all
 network after setup. Validation in the service, against the real
 sandbox, is the plan's next validation slice.
@@ -59,6 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Literal, Protocol, TextIO
 
+from atlas_reviewer.env_paths import relative_outputs
 from atlas_reviewer.interpreter import PYTHON_PLACEHOLDER, UV_PLACEHOLDER
 from atlas_reviewer.repo_config import (
     REVIEW_MD,
@@ -341,12 +345,21 @@ def validate(
                 "a setup command failed, so the environment did not build; "
                 "the remaining setup and every verify command were not run",
             )
-    for argv in verify.commands:
-        results.append(
-            _run_one(
-                "verify", argv, cwd=repo_root, python=python, uv=uv, commands=commands
-            )
+    moved, problem = _place_outputs(setup.outputs, neutral_dir, repo_root)
+    if problem:
+        return ValidationRecord(
+            "failing", identity, verify.commands, tuple(results), problem
         )
+    try:
+        for argv in verify.commands:
+            results.append(
+                _run_one(
+                    "verify", argv, cwd=repo_root, python=python, uv=uv,
+                    commands=commands,
+                )
+            )  # fmt: skip
+    finally:
+        _return_outputs(moved)
     failed = sum(1 for r in results if not r.passed)
     if failed:
         return ValidationRecord(
@@ -357,6 +370,49 @@ def validate(
             f"{failed} verify command{'s' if failed != 1 else ''} failed",
         )
     return ValidationRecord("validated", identity, verify.commands, tuple(results))
+
+
+def _place_outputs(
+    outputs: Sequence[str], neutral_dir: Path, repo_root: Path
+) -> tuple[list[tuple[Path, Path]], str]:
+    """Moves each declared checkout-relative setup output (D1266) from
+    the neutral directory into the checkout for the verify commands, the
+    way a runner places them into each execution copy -- moved, not
+    linked, so a relative symlink inside one (npm's workspace links)
+    resolves against the checkout -- and returns the moves to undo
+    afterwards. An output the setup did not produce, or a checkout that
+    already has the path (or a symlink on the way to it), is the failure
+    a runner would refuse by: the problem names it, and nothing stays
+    moved."""
+    moved: list[tuple[Path, Path]] = []
+    for out in relative_outputs(outputs):
+        source = neutral_dir / out
+        target = repo_root / out
+        ancestors = [repo_root / p for p in Path(out).parents if str(p) != "."]
+        problem = ""
+        if not source.exists():
+            problem = f"the declared setup output {out} was not produced"
+        elif target.exists() or target.is_symlink():
+            problem = (
+                f"the checkout already has {out}, which the setup declares "
+                "as an output; the runner's copy of a PR tree with that path "
+                "refuses the test tools"
+            )
+        elif any(a.is_symlink() for a in ancestors):
+            problem = f"the checkout has a symlink on the way to the output {out}"
+        if problem:
+            _return_outputs(moved)
+            return [], problem
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(source, target)
+        moved.append((target, source))
+    return moved, ""
+
+
+def _return_outputs(moved: Sequence[tuple[Path, Path]]) -> None:
+    """Moves each placed output back where the setup built it."""
+    for target, source in moved:
+        shutil.move(target, source)
 
 
 class UsageError(Exception):

@@ -182,6 +182,7 @@ from decimal import Decimal, InvalidOperation
 from atlas_reviewer.approval import CommandProposal
 from atlas_reviewer.bridge_args import MAX_COMMAND_CHARS, path_problem
 from atlas_reviewer.diffs import PathRanks
+from atlas_reviewer.env_paths import HOME_OUTPUT_PREFIX
 from atlas_reviewer.lens_contract import Severity
 from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.picker import LENS_NAME, LensPreferences
@@ -535,15 +536,15 @@ _SETUP_FILE_NAME = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 # only from the default branch, run before any PR content exists, and
 # are the owner's own words.
 _SETUP_ARG_TOKEN = re.compile(r"[A-Za-z0-9_.+/-]{1,120}")
-# `review_setup_outputs:` (D1265): the paths a setup leaves that the
-# review's tools need, relative to the checkout (`node_modules`,
-# `vendor/bundle`) or to the runner's home (`~/.cargo`). Each output is
-# kept through the source unpack instead of being removed with the
-# setup directory. The default branch's text, like every setup key.
+# `review_setup_outputs:` (D1265, corrected by D1266): the paths a setup
+# leaves that the review's tools need, relative to the checkout
+# (`node_modules`, `vendor/bundle`) or to the runner's home (`~/.cargo`).
+# A checkout-relative output is moved out of the setup directory before
+# the deny-all flip and linked into every execution copy
+# (`env_paths`). The default branch's text, like every setup key.
 SETUP_OUTPUTS_LINE = re.compile(
     r"^review_setup_outputs:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
-HOME_OUTPUT_PREFIX = "~/"
 _MAX_SETUP_OUTPUTS = 4
 
 

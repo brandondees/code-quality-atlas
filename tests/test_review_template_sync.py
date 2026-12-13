@@ -44,7 +44,7 @@ _SETUP_LINE = re.compile(r"^[ \t]*#?[ \t]*review_setup_commands:.*$", re.MULTILI
 # as a unit, so the fence markers (which exist only to package the
 # lines) do not read as drift.
 _SETUP_EXAMPLE_BLOCK = re.compile(
-    r"^```[^\n]*\n(?:#[^\n]*review_(?:setup_(?:commands|files)|verify_commands):[^\n]*\n)+```(?:\n)?",
+    r"^```[^\n]*\n(?:#[^\n]*review_(?:setup_(?:commands|files|outputs)|verify_commands):[^\n]*\n)+```(?:\n)?",
     re.MULTILINE,
 )
 # The third allowed difference (D95's setup-spec update): the
@@ -54,7 +54,7 @@ _SETUP_EXAMPLE_BLOCK = re.compile(
 # live pair and the template's fenced pair read the same.
 _FILES_LINE = re.compile(r"^[ \t]*#?[ \t]*review_setup_files:.*$", re.MULTILINE)
 _SETUP_LINES_RUN = re.compile(
-    r"(?:^[ \t]*#?[ \t]*review_(?:setup_(?:commands|files)|verify_commands):.*$\n?)+",
+    r"(?:^[ \t]*#?[ \t]*review_(?:setup_(?:commands|files|outputs)|verify_commands):.*$\n?)+",
     re.MULTILINE,
 )
 # The fourth allowed difference (D105): the service's admission skip
@@ -62,6 +62,8 @@ _SETUP_LINES_RUN = re.compile(
 # example in the template — the same shape as the other three.
 # D1208's verify line rides in the same run and the same fenced block as
 # the two setup lines: live in the root copy, commented out in the template.
+# D1266's outputs line joins the same run; only the template carries it
+# (as an example), since this repo's own setup declares no outputs.
 _VERIFY_LINE = re.compile(r"^[ \t]*#?[ \t]*review_verify_commands:.*$", re.MULTILINE)
 _SKIP_EVENTS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_skip_events:.*$", re.MULTILINE)
 _SKIP_EVENTS_EXAMPLE_BLOCK = re.compile(

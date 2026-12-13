@@ -367,6 +367,22 @@ branch, so a pull request that changes the spec can be checked before it
 merges, and it stops on an unusable line instead of ignoring it.
 `templates/review-env-validate.yml` is a workflow that runs it.
 
+A `review_setup_outputs:` line names what the setup builds that the
+review's tools need — up to four paths, relative to the checkout
+(`node_modules`) or to the runner's home (`~/.cache/ms-playwright`).
+Setup still runs from the directory holding only the declared files, so
+`npm ci` builds `node_modules` there; before the network is turned off,
+each checkout-relative output moves to a fixed place, and every copy of
+the pull request's tree that `run_tests` and the grounding pass build
+gets its own hard-linked copy of it, so npm's workspace links resolve to
+the pull request's own packages. A home output stays where it was built. The image's
+Node is put first on PATH for the setup commands and for an approved
+test command such as `npm test`. An output the setup did not build
+leaves the test tools withheld with a note naming it, and a pull request
+whose own tree has a file at or under an output path gets a refusal
+naming the path instead of a test run. The validator moves the outputs
+into the checkout for the verify commands and back again afterwards.
+
 review_setup_commands: {python} -m pip install --no-user -r requirements.txt   # this repo's own setting; not a default for copies
 review_setup_files: requirements.txt   # this repo's own setting; not a default for copies
 review_verify_commands: {python} -m pytest --collect-only -q tests, {python} -m ruff --version, {python} -m mypy --version   # this repo's own setting; not a default for copies

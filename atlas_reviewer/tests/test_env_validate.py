@@ -393,3 +393,66 @@ def test_a_detached_descendant_holding_stdout_cannot_outlive_the_bound(
     assert code is None and "1s bound" in note
     assert tail == "started"
     assert elapsed < 6
+
+
+# ------------------------------------------------- setup outputs (D1266)
+
+
+class BuildsOutputs(FakeCommands):
+    """Setup builds `node_modules` in its cwd; verify records whether the
+    checkout saw it linked."""
+
+    def run(self, argv, *, cwd):
+        if argv[-1] == "ci":
+            (cwd / "node_modules").mkdir()
+        elif argv[-1] == "test":
+            self.saw_link = (cwd / "node_modules").is_dir()
+        return super().run(argv, cwd=cwd)
+
+
+NPM_SETUP = SetupRead((("npm", "ci"),), ("package.json",), outputs=("node_modules",))
+NPM_VERIFY = VerifyRead((("npm", "test"),))
+
+
+def test_a_declared_output_is_placed_for_the_verify_commands_then_returned(tmp_path):
+    fake = BuildsOutputs()
+    record, neutral, repo = _validate(
+        tmp_path,
+        fake,
+        setup=NPM_SETUP,
+        verify=NPM_VERIFY,
+        files={"package.json": b"{}"},
+    )
+    assert record.state == "validated", record.note
+    assert fake.saw_link
+    assert not (repo / "node_modules").exists()
+    assert (neutral / "node_modules").is_dir()
+
+
+def test_an_output_the_setup_did_not_build_fails_before_verify(tmp_path):
+    fake = FakeCommands()
+    record, _, _ = _validate(
+        tmp_path,
+        fake,
+        setup=NPM_SETUP,
+        verify=NPM_VERIFY,
+        files={"package.json": b"{}"},
+    )
+    assert record.state == "failing"
+    assert record.note == "the declared setup output node_modules was not produced"
+    assert [argv for argv, _, _ in fake.calls] == [("npm", "ci")]
+
+
+def test_a_checkout_that_already_has_the_output_fails_by_name(tmp_path):
+    fake = BuildsOutputs()
+    neutral = tmp_path / "neutral"
+    neutral.mkdir()
+    repo = tmp_path / "repo"
+    (repo / "node_modules").mkdir(parents=True)
+    record = validate(
+        NPM_SETUP, NPM_VERIFY, {"package.json": b"{}"},
+        repo_root=repo, neutral_dir=neutral, python="/py", uv=None, commands=fake,
+    )  # fmt: skip
+    assert record.state == "failing"
+    assert "already has node_modules" in record.note
+    assert not (repo / "node_modules").is_symlink()
