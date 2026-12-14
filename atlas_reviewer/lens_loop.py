@@ -1076,7 +1076,7 @@ _ARG_SCHEMA: Mapping[str, Mapping[str, Any]] = MappingProxyType(
         "path": {"type": "string", "description": "repository-relative path"},
         "offset": {"type": "integer", "minimum": 0, "description": "byte offset of the page"},
         "rev": {"type": "string", "enum": [r.value for r in Rev], "description": "staged revision; MUTANT exists once a mutate call has applied one"},
-        "prefix": {"type": "string", "description": "directory prefix, empty for all"},
+        "prefix": {"type": "string", "description": "a directory, or one file's exact path, empty for all; a whole path, not the start of a name: src lists src/..., but package does not match package.json"},
         "start": {"type": "integer", "minimum": 1},
         "end": {"type": "integer", "minimum": 1},
         "pattern": {"type": "string"},
