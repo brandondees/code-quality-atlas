@@ -96,7 +96,11 @@ class Recording(LensScriptModel):
 
 
 def _run(
-    tmp_path: Path, *extra: str, picks=None, event: str = EVENT
+    tmp_path: Path,
+    *extra: str,
+    picks=None,
+    event: str = EVENT,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     if Recording.room is not None:
         room = Recording.room
@@ -129,7 +133,7 @@ def _run(
                 "1",
                 *extra,
             ],
-            env={},
+            env=env or {},
             out=out,
             err=err,
         )
@@ -1915,3 +1919,53 @@ def test_an_unlisted_absent_job_log_still_holds_coverage(tmp_path, manifest):
     assert code == cli.EXIT_INCOMPLETE, err
     assert '"coverage_complete": false' in draft
     assert "fetch failed" in "\n".join(_context_omission_lines(draft))
+
+
+# ------------------------------------------------------ the diff link map
+
+
+def _linked_fixtures(tmp_path: Path) -> Path:
+    """The shipped fixture plus an unchanged head file that calls the
+    function the pull request changes, so the diff link map has a
+    neighbor to name."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "source" / "cart.py").write_text(
+        "from calc import line_total\n\n\n"
+        "def cart_total(lines):\n"
+        "    return sum(line_total(*line) for line in lines)\n"
+    )
+    return fixtures
+
+
+def _link_fence(turn: str) -> re.Match[str] | None:
+    return re.search(
+        r'label="diff-link-map">\n(.*?)\n</untrusted-data id="', turn, re.DOTALL
+    )
+
+
+def test_the_flag_sends_the_diff_link_map_to_every_lens(tmp_path):
+    """With `ATLAS_TOUCH_MAP=1` every lens's first turn carries the map,
+    naming the unchanged caller of the changed function."""
+    fixtures = _linked_fixtures(tmp_path)
+    code, _draft, err = _run(
+        tmp_path,
+        "--depth", "review",
+        "--fixtures", str(fixtures),
+        env={"ATLAS_TOUCH_MAP": "1"},
+    )  # fmt: skip
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    assert Recording.first_turns
+    for turn in Recording.first_turns:
+        fenced = _link_fence(turn)
+        assert fenced is not None
+        assert "- cart.py: `line_total`" in fenced.group(1)
+
+
+def test_without_the_flag_no_lens_gets_the_diff_link_map(tmp_path):
+    """The map is off by default: the same review sends no such block."""
+    fixtures = _linked_fixtures(tmp_path)
+    code, _draft, err = _run(tmp_path, "--depth", "review", "--fixtures", str(fixtures))
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    assert Recording.first_turns
+    assert all(_link_fence(turn) is None for turn in Recording.first_turns)

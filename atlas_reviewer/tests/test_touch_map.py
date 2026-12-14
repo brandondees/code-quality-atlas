@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: MIT
+"""The diff link map (`touch_map`): parsing, symbols, ranking, the block."""
+
+from __future__ import annotations
+
+from atlas_reviewer import touch_map
+from atlas_reviewer.prompt import RepoText
+from atlas_reviewer.source_archive import DEFAULT_UNPACK
+from atlas_reviewer.tests.helpers import source_tarball
+from atlas_reviewer.touch_map import (
+    TOUCH_MAP_LABEL,
+    TOUCH_MAP_SOURCE,
+    TouchMap,
+    added_lines,
+    build,
+    changed_symbols,
+    enabled,
+    render,
+    touch_map_block,
+)
+
+
+def _tarball(files: dict[str, str | bytes]) -> bytes:
+    return source_tarball(
+        {p: b.encode() if isinstance(b, str) else b for p, b in files.items()},
+        "owner-repo-abc1234",
+    )
+
+
+def _diff(path: str, hunks: str) -> str:
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunks}"
+
+
+PRICING = (
+    "RATE = 3\n"
+    "\n"
+    "\n"
+    "def line_total(price, quantity):\n"
+    "    gross = price * quantity\n"
+    "    return gross - gross * RATE // 100\n"
+)
+PRICING_DIFF = _diff(
+    "pricing.py",
+    "@@ -1,5 +1,6 @@\n"
+    "-RATE = 2\n"
+    "+RATE = 3\n"
+    " \n"
+    " \n"
+    " def line_total(price, quantity):\n"
+    "-    return price * quantity\n"
+    "+    gross = price * quantity\n"
+    "+    return gross - gross * RATE // 100\n",
+)
+
+
+# ------------------------------------------------------------ added lines
+
+
+def test_added_lines_count_head_side_numbers_across_hunks():
+    diff = _diff(
+        "a.py",
+        "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+        "@@ -10,2 +10,3 @@\n ten\n+new\n eleven\n",
+    )
+    assert added_lines(diff) == {"a.py": frozenset({2, 11})}
+
+
+def test_a_no_newline_marker_does_not_shift_the_count():
+    diff = _diff("a.py", "@@ -1 +1,2 @@\n-x\n\\ No newline at end of file\n+x\n+y\n")
+    assert added_lines(diff) == {"a.py": frozenset({1, 2})}
+
+
+def test_a_deleted_file_has_no_added_lines_and_is_left_out():
+    diff = (
+        "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
+        "--- a/gone.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n"
+    )
+    assert added_lines(diff) == {}
+
+
+def test_text_before_any_file_header_is_ignored():
+    assert added_lines("+not a diff\n") == {}
+
+
+# ----------------------------------------------------------- the symbols
+
+
+def test_a_python_body_edit_names_the_enclosing_function_and_class():
+    text = (
+        "class Cart:\n"
+        "    def total_cents(self):\n"
+        "        return 1\n"
+        "\n"
+        "def untouched_helper():\n"
+        "    return 2\n"
+    )
+    assert changed_symbols("cart.py", text, frozenset({3})) == ("Cart", "total_cents")
+
+
+def test_a_python_module_assignment_on_an_added_line_is_a_symbol():
+    assert changed_symbols("pricing.py", PRICING, frozenset({1})) == ("RATE",)
+
+
+def test_short_common_and_dunder_names_are_dropped():
+    text = "def run():\n    pass\n\ndef __init__():\n    pass\n\ndef ab():\n    pass\n"
+    assert changed_symbols("x.py", text, frozenset({1, 2, 4, 5, 7, 8})) == ()
+
+
+def test_unparseable_python_falls_back_to_definition_lines():
+    text = "def broken_thing(:\n    pass\n"
+    assert changed_symbols("x.py", text, frozenset({1})) == ("broken_thing",)
+
+
+def test_other_languages_name_what_their_added_lines_define():
+    text = (
+        "export async function loadCart(id) {\n"
+        "  return fetchCart(id)\n"
+        "}\n"
+        "func (r *Repo) SaveOrder() error {\n"
+        "pub fn parse_line(input: &str) {}\n"
+        "const MAX_ITEMS = 20\n"
+    )
+    names = changed_symbols("x.txt", text, frozenset({1, 2, 4, 5, 6}))
+    assert names == ("loadCart", "SaveOrder", "parse_line", "MAX_ITEMS")
+
+
+def test_lines_past_the_end_of_the_file_are_ignored():
+    assert changed_symbols("x.js", "const VALUE_ONE = 1\n", frozenset({5})) == ()
+
+
+# ----------------------------------------------------------------- the map
+
+
+def test_a_changed_symbol_links_another_changed_file_and_names_neighbors():
+    files = {
+        "pricing.py": PRICING,
+        "cart.py": "from pricing import line_total\nline_total(1, 2)\n",
+        "invoice.py": "from pricing import line_total, RATE\n",
+        "notes.md": "line_total rounds down\n",
+    }
+    diff = PRICING_DIFF + _diff("cart.py", "@@ -1 +1,2 @@\n x\n+line_total(1, 2)\n")
+    touch = build(diff, files)
+    assert touch.links == (("pricing.py", "cart.py", ("line_total",)),)
+    assert touch.neighbors == (
+        ("invoice.py", ("RATE", "line_total")),
+        ("notes.md", ("line_total",)),
+    )
+
+
+def test_neighbors_rank_by_symbol_count_then_code_before_tests_before_docs():
+    files = {
+        "pricing.py": PRICING,
+        "docs/a.md": "line_total\n",
+        "tests/test_b.py": "line_total\n",
+        "c.py": "line_total\n",
+        "d.py": "line_total RATE\n",
+    }
+    touch = build(PRICING_DIFF, files)
+    assert [path for path, _ in touch.neighbors] == [
+        "d.py",
+        "c.py",
+        "tests/test_b.py",
+        "docs/a.md",
+    ]
+
+
+def test_data_files_and_fixtures_are_neither_owners_nor_users():
+    files = {
+        "pricing.py": PRICING,
+        "fixtures/cart.py": "line_total\n",
+        "recorded.json": '{"line_total": 1}\n',
+        "app/vendor/lib.py": "line_total\n",
+    }
+    assert build(PRICING_DIFF, files).neighbors == ()
+
+
+def test_symbols_a_test_file_or_a_private_python_name_changes_are_not_searched():
+    files = {
+        "tests/test_cart.py": "def make_cart():\n    return 1\n",
+        "lib.py": "def _private_helper():\n    return 1\n",
+        "conftest_user.py": "make_cart() _private_helper()\n",
+    }
+    diff = _diff(
+        "tests/test_cart.py",
+        "@@ -1,2 +1,2 @@\n def make_cart():\n-    x\n+    return 1\n",
+    ) + _diff(
+        "lib.py", "@@ -1,2 +1,2 @@\n def _private_helper():\n-    x\n+    return 1\n"
+    )
+    assert build(diff, files) == TouchMap((), ())
+
+
+def test_a_name_used_in_too_many_files_is_dropped(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_USERS", 2)
+    files = {"pricing.py": PRICING, **{f"m{i}.py": "line_total\n" for i in range(3)}}
+    assert build(PRICING_DIFF, files).neighbors == ()
+
+
+def test_neighbors_are_capped_and_symbols_past_the_cap_are_counted(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_NEIGHBORS", 1)
+    monkeypatch.setattr(touch_map, "MAX_SYMBOLS", 1)
+    files = {"pricing.py": PRICING, "a.py": "RATE\n", "b.py": "RATE\n"}
+    touch = build(PRICING_DIFF, files)
+    assert touch.neighbors == (("a.py", ("RATE",)),)
+    assert touch.cut == 1
+
+
+def test_a_changed_file_missing_from_the_head_tree_is_skipped():
+    assert build(PRICING_DIFF, {}) == TouchMap((), ())
+
+
+# ------------------------------------------------------------ the render
+
+
+def test_render_lists_links_then_neighbors_and_caps_names_per_line():
+    names = tuple(f"name_{i}" for i in range(8))
+    text = render(TouchMap((("a.py", "b.py", names),), (("c.py", ("name_0",)),), cut=3))
+    assert (
+        "- b.py uses `name_0`, `name_1`, `name_2`, `name_3`, `name_4`, `name_5` and 2 more from a.py"
+        in text
+    )
+    assert "- c.py: `name_0`" in text
+    assert text.index("b.py uses") < text.index("- c.py")
+    assert "(3 more changed symbols were not searched.)" in text
+
+
+def test_render_with_only_neighbors_has_no_links_heading():
+    text = render(TouchMap((), (("c.py", ("name_0",)),)))
+    assert "Changed files that use" not in text
+    assert "Unchanged files that use changed symbols" in text
+
+
+# ------------------------------------------------------------- the block
+
+
+def _files() -> dict[str, str]:
+    return {"pricing.py": PRICING, "cart.py": "line_total(1, 2)\n"}
+
+
+def test_the_block_is_repo_text_under_its_label():
+    block, omissions = touch_map_block(PRICING_DIFF, _tarball(_files()), None)
+    assert omissions == ()
+    assert block is not None
+    assert block.label == TOUCH_MAP_LABEL
+    assert isinstance(block.content, RepoText)
+    assert "- cart.py: `line_total`" in block.content.text
+
+
+def test_an_empty_map_builds_no_block_and_names_nothing():
+    block, omissions = touch_map_block(
+        PRICING_DIFF, _tarball({"pricing.py": PRICING}), None
+    )
+    assert (block, omissions) == (None, ())
+
+
+def test_binary_and_oversized_files_are_not_searched(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_SCANNED_FILE_BYTES", 64)
+    tree = {
+        "pricing.py": PRICING[:60],
+        "blob.bin": b"line_total\0",
+        "big.py": "line_total\n" + "x" * 100,
+    }
+    diff = _diff("pricing.py", "@@ -1 +1 @@\n-RATE = 2\n+RATE = 3\n")
+    files, problem = touch_map.head_texts(_tarball(tree))
+    assert problem is None
+    assert set(files) == {"pricing.py"}
+    assert touch_map_block(diff, _tarball(tree), None) == (None, ())
+
+
+def test_the_scan_stops_at_the_file_count_cap(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 1)
+    files, _ = touch_map.head_texts(_tarball(_files()))
+    assert len(files) == 1
+
+
+def test_a_refused_tree_is_a_named_omission():
+    block, omissions = touch_map_block(PRICING_DIFF, b"not a tarball", None)
+    assert block is None
+    assert [o.source for o in omissions] == [TOUCH_MAP_SOURCE]
+    assert "refused" in omissions[0].detail
+
+
+def test_an_unreadable_tree_is_a_named_omission(monkeypatch):
+    monkeypatch.setattr(touch_map, "refused_archive", lambda data, limits: None)
+    block, omissions = touch_map_block(
+        PRICING_DIFF, b"not a tarball", None, DEFAULT_UNPACK
+    )
+    assert block is None
+    assert "unreadable" in omissions[0].detail
+
+
+def test_a_room_too_small_leaves_the_block_out_by_name():
+    block, omissions = touch_map_block(PRICING_DIFF, _tarball(_files()), 200)
+    assert block is None
+    assert omissions[0].limit == "model input room"
+
+
+def test_a_map_past_its_cap_drops_whole_lines_and_names_the_cut(monkeypatch):
+    monkeypatch.setattr(touch_map, "TOUCH_MAP_CHARS", 600)
+    tree = {
+        "pricing.py": PRICING,
+        **{f"user_{i:02}.py": "line_total\n" for i in range(10)},
+    }
+    block, omissions = touch_map_block(PRICING_DIFF, _tarball(tree), None)
+    assert block is not None
+    assert len(block.content.text.encode()) <= 600
+    assert block.content.text.endswith("`line_total`")
+    assert omissions[0].limit == "600-character cap"
+    assert "dropped the last" in omissions[0].detail
+
+
+def test_the_flag_is_on_only_when_set_to_one():
+    assert enabled({"ATLAS_TOUCH_MAP": "1"})
+    assert not enabled({"ATLAS_TOUCH_MAP": "true"})
+    assert not enabled({})

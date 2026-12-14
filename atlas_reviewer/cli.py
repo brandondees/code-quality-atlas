@@ -363,6 +363,9 @@ from atlas_reviewer.toolchain import (
     bake_toolchain,
     decide_toolchain,
 )
+from atlas_reviewer.touch_map import FENCE_OVERHEAD as TOUCH_MAP_FENCE
+from atlas_reviewer.touch_map import enabled as touch_map_enabled
+from atlas_reviewer.touch_map import touch_map_block
 from atlas_reviewer.tracing import (
     TelemetrySpanSink,
     acquire_shared,
@@ -1709,19 +1712,41 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 # cannot exceed the fit; the delta highlight, this review's
                 # own new material, is spent before the repo's standing
                 # guideline content is.
+                # The diff link map (D-touch-map) is built only behind its
+                # flag, from the head tree already in hand, and spends the
+                # room the delta highlight left: it names this change's own
+                # cross-file sites, so it goes before the repo's standing
+                # guidelines.
+                links, link_omissions = (
+                    touch_map_block(
+                        diff, trees.head,
+                        None if fit is None
+                        else fit - conversation_bytes - ci_bytes - highlight_bytes,
+                        _source_limits,
+                    )
+                    if touch_map_enabled(env)
+                    else (None, ())
+                )  # fmt: skip
+                links_bytes = (
+                    len(links.content.text.encode("utf-8")) + TOUCH_MAP_FENCE
+                    if links
+                    else 0
+                )
                 guidelines, guideline_omissions = guidelines_blocks(
                     event.repo, github, scrub,
                     None if fit is None
-                    else fit - conversation_bytes - ci_bytes - highlight_bytes,
+                    else fit - conversation_bytes - ci_bytes - highlight_bytes
+                    - links_bytes,
                 )  # fmt: skip
                 context = (
-                    *(b for b in (block, ci, highlight) if b is not None),
+                    *(b for b in (block, ci, highlight, links) if b is not None),
                     *guidelines,
                 )
                 context_omissions = (
                     *context_omissions,
                     *ci_omissions,
                     *delta_omissions,
+                    *link_omissions,
                     *guideline_omissions,
                 )
                 if fit is None:
