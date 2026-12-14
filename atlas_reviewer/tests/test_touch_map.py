@@ -15,6 +15,7 @@ from atlas_reviewer.touch_map import (
     build,
     changed_symbols,
     enabled,
+    removed_symbols,
     render,
     touch_map_block,
 )
@@ -208,6 +209,83 @@ def test_a_changed_file_missing_from_the_head_tree_is_skipped():
     assert build(PRICING_DIFF, {}) == TouchMap((), ())
 
 
+# ------------------------------------------------ removed and renamed names
+
+
+def test_a_rename_lists_the_files_still_using_the_old_name():
+    files = {
+        "a.py": "def new_name():\n    return 1\n",
+        "b.py": "from a import old_name\nold_name()\n",
+    }
+    diff = _diff(
+        "a.py", "@@ -1,2 +1,2 @@\n-def old_name():\n+def new_name():\n     return 1\n"
+    )
+    touch = build(diff, files)
+    assert touch.stale == (("a.py", "b.py", ("old_name",)),)
+    assert "- b.py still names `old_name`, removed from a.py" in render(touch)
+
+
+def test_a_deletion_only_diff_lists_the_remaining_callers():
+    files = {"a.py": "KEEP = 1\n", "b.js": "import { dropHelper } from './a'\n"}
+    diff = _diff(
+        "a.py",
+        "@@ -1,4 +1,1 @@\n KEEP = 1\n-def dropHelper():\n-    return 2\n-LIMIT_MAX = 3\n",
+    )
+    touch = build(diff, files)
+    assert touch.stale == (("a.py", "b.js", ("dropHelper",)),)
+    assert touch.links == ()
+
+
+def test_a_name_still_defined_in_a_changed_file_is_not_stale():
+    """Editing a definition line, or moving it to another changed file,
+    leaves the name defined: its users are not stale."""
+    files = {
+        "a.py": "def kept_name(x):\n    return x\n",
+        "c.py": "def moved_name():\n    return 1\n",
+        "b.py": "kept_name(1)\nmoved_name()\n",
+    }
+    diff = _diff(
+        "a.py",
+        "@@ -1,4 +1,2 @@\n-def kept_name():\n+def kept_name(x):\n-def moved_name():\n-    return 1\n     return x\n",
+    ) + _diff("c.py", "@@ -0,0 +1,2 @@\n+def moved_name():\n+    return 1\n")
+    assert build(diff, files).stale == ()
+
+
+def test_a_deleted_file_s_definitions_are_searched():
+    files = {"b.py": "from gone import gone_func\n"}
+    diff = (
+        "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
+        "--- a/gone.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def gone_func():\n-    pass\n"
+    )
+    touch = build(diff, files)
+    assert [user for _, user, _ in touch.stale] == ["b.py"]
+
+
+def test_removed_private_test_and_too_common_names_are_not_searched(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_USERS", 1)
+    files = {
+        "lib.py": "",
+        "tests/test_x.py": "",
+        "u1.py": "_hidden widely_used helper_fixture",
+        "u2.py": "widely_used",
+    }
+    diff = _diff(
+        "lib.py", "@@ -1,2 +0,0 @@\n-def _hidden():\n-def widely_used():\n"
+    ) + _diff("tests/test_x.py", "@@ -1 +0,0 @@\n-def helper_fixture():\n")
+    assert build(diff, files).stale == ()
+
+
+def test_removed_symbols_read_definitions_and_module_assignments():
+    lines = ("def old_func(a):", "    local_value = 2", "OLD_LIMIT: int = 5", "x == y")
+    assert removed_symbols("a.py", lines) == ("old_func", "OLD_LIMIT")
+    assert removed_symbols("a.js", ("export const oldThing = 1",)) == ("oldThing",)
+
+
+def test_an_indented_const_is_a_local_not_a_symbol():
+    text = "function outer() {\n  const localThing = 1\n}\n"
+    assert changed_symbols("a.js", text, frozenset({2})) == ()
+
+
 # ------------------------------------------------------------ the render
 
 
@@ -295,16 +373,16 @@ def test_a_room_too_small_leaves_the_block_out_by_name():
 
 
 def test_a_map_past_its_cap_drops_whole_lines_and_names_the_cut(monkeypatch):
-    monkeypatch.setattr(touch_map, "TOUCH_MAP_CHARS", 600)
+    monkeypatch.setattr(touch_map, "TOUCH_MAP_CHARS", 700)
     tree = {
         "pricing.py": PRICING,
         **{f"user_{i:02}.py": "line_total\n" for i in range(10)},
     }
     block, omissions = touch_map_block(PRICING_DIFF, _tarball(tree), None)
     assert block is not None
-    assert len(block.content.text.encode()) <= 600
+    assert len(block.content.text.encode()) <= 700
     assert block.content.text.endswith("`line_total`")
-    assert omissions[0].limit == "600-character cap"
+    assert omissions[0].limit == "700-character cap"
     assert "dropped the last" in omissions[0].detail
 
 
