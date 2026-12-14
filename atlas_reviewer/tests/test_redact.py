@@ -631,3 +631,88 @@ def test_flagged_values_are_scrubbed_under_their_own_label():
     out = Redactor(flagged=("abcdefghijklmnop",))("the model quoted abcdefghijklmnop")
     assert out.text == "the model quoted [REDACTED:possible-committed-secret]"
     assert out.redaction_count == 1
+
+
+def _hex(n: int) -> str:
+    return ("a1b2c3d4e5f6" * n)[:n]
+
+
+def _letters(n: int) -> str:
+    return ("AbcDef" * n)[:n]
+
+
+def _upper(n: int) -> str:
+    return ("A1B2C3" * n)[:n]
+
+
+# Every value is built at runtime so no credential-shaped literal is committed.
+VENDOR_SECRETS = [
+    ("sk_live_" + fake_token("", 24), "stripe-key"),
+    ("rk_live_" + fake_token("", 24), "stripe-key"),
+    ("AIza" + fake_token("", 35), "google-api-key"),
+    ("glpat-" + fake_token("", 20), "gitlab-token"),
+    ("npm_" + fake_token("", 36), "npm-token"),
+    ("pypi-AgE" + fake_token("", 60), "pypi-token"),
+    ("hf_" + _letters(34), "huggingface-token"),
+    ("SG." + fake_token("", 22) + "." + fake_token("", 43), "sendgrid-key"),
+    ("shpat_" + _hex(32), "shopify-token"),
+    ("dop_v1_" + _hex(64), "digitalocean-token"),
+    ("dapi" + _hex(32), "databricks-token"),
+    ("fm2_" + fake_token("", 48), "fly-token"),
+    ("fo1_" + fake_token("", 43), "fly-token"),
+    ("AccountKey=" + fake_token("", 86) + "==", "azure-storage-key"),
+    ("AGE-SECRET-KEY-1" + _upper(58), "age-secret-key"),
+    (
+        "https://hooks.slack.com/services/T0"
+        + _upper(8)
+        + "/B0"
+        + _upper(8)
+        + "/"
+        + fake_token("", 24),
+        "chat-webhook",
+    ),
+    (
+        "https://discord.com/api/webhooks/123456789012345678/" + fake_token("", 68),
+        "chat-webhook",
+    ),
+]
+
+
+@pytest.mark.parametrize("secret,label", VENDOR_SECRETS)
+def test_vendor_credential_shapes_are_redacted(secret, label):
+    result = redact(f"before {secret} after")
+    assert secret not in result.text
+    assert f"[REDACTED:{label}]" in result.text
+
+
+@pytest.mark.parametrize("secret,label", VENDOR_SECRETS)
+def test_vendor_credential_shapes_are_reported_in_a_diff(secret, label):
+    diff = (
+        "diff --git a/app/settings.py b/app/settings.py\n"
+        "--- a/app/settings.py\n+++ b/app/settings.py\n"
+        "@@ -1,1 +1,2 @@\n import os\n"
+        f"+VENDOR = {secret!r}\n"
+    )
+    found = scan_diff(diff)
+    assert [
+        (s.path, s.line, s.side, s.label) for s in found.findings if s.label == label
+    ] == [("app/settings.py", 2, "added", label)]
+    assert secret in found.values
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk_test_" + fake_token("", 24),  # test-mode keys reach no live account
+        "AIza" + fake_token("", 20),  # too short for a Google key
+        "npm_install_dependencies_for_the_workspace",  # identifier, not a token
+        "hf_" + _letters(10),
+        "shpat_" + "z" * 32,  # not hex
+        "dapi" + _hex(16),
+        "https://hooks.slack.com/services/",  # docs link with no credential
+        "AccountKey=<your-storage-key>",
+    ],
+)
+def test_near_miss_vendor_shapes_are_not_reported(text):
+    assert detect_secrets(f"see {text} here\n").hits == ()
+    assert "REDACTED" not in redact(f"see {text} here").text
