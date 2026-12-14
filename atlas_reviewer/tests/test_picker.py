@@ -943,7 +943,7 @@ def test_prose_named_like_a_legal_text_still_asks_for_the_claims_check():
         "notice-of-changes.txt",
         "copying-guide.rst",
     ):
-        assert shape_auto_includes((path,)) != (), path
+        assert "checking-doc-claims-against-code" in shape_auto_includes((path,)), path
     for path in (
         "LICENSE",
         "LICENSE-MIT",
