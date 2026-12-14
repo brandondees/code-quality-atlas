@@ -335,7 +335,11 @@ def test_placement_runs_after_the_copys_chmod_so_the_root_keeps_its_modes():
         pytest=TrustedPython("/usr/bin/python3", "3.12.3"),
         setup_outputs=("node_modules",),
     )
-    script = run_test_script(staged, Call("run_tests", (("path", ""),)), ToolLimits(max_bytes=1000, timeout_s=60))
+    script = run_test_script(
+        staged,
+        Call("run_tests", (("path", ""),)),
+        ToolLimits(max_bytes=1000, timeout_s=60),
+    )
     assert script.index("chmod -R a+rwX") < script.index("cp -al")
     assert script.count("chmod") == 1
 
