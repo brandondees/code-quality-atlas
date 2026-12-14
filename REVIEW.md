@@ -378,14 +378,16 @@ lenses, and this list is where it finds them. Name every repo-level file that
 states rules a change should follow (a contributing guide, writing or style
 rules, coding or architecture standards, a security policy, the rule-bearing
 parts of `CLAUDE.md` or `AGENTS.md`), one bullet each: the path, then what it
-governs, naming the section when only part of the file is rules. Each lens
-opens the listed files that bear on its checks, and
-`checking-doc-claims-against-code` applies their prose rules to changed
-documentation, citing the rule it applies. A rule nobody lists here is not
-applied by name. `/code-quality-atlas:atlas-init` fills this list when it sets
-up a repo and refreshes it when re-run; edit it by hand at any time. Like the
-rest of this file, the list is read from the PR's base ref, so a PR cannot add
-or remove a rule for its own review.
+governs, naming the section when only part of the file is rules.
+`checking-doc-claims-against-code` opens the listed files and applies their
+prose rules to changed documentation, citing the rule it applies; the other
+lenses see this list as part of this file's text and do not open the files
+themselves. A rule nobody lists here is not applied by name.
+`/code-quality-atlas:atlas-init` fills this list when it sets up a repo and
+refreshes it when re-run; edit it by hand at any time. The list itself comes
+from the base side, never the PR head (the `/atlas-review-pr` command reads
+this file at the PR's base ref, the reviewer service reads its text from the
+default branch), so a PR cannot add or remove an entry for its own review.
 
 <!-- BEGIN repository guidelines -->
 - `docs/research/README.md` — "Standing authoring rules": behavioural claims need the same grounding as identifiers (and "is this true unconditionally?"), a summary must agree with what it summarizes, and a convention deviation is swept across siblings. Applies to every authored artifact here, not only research files.

@@ -931,6 +931,25 @@ def test_legal_texts_alone_ask_for_no_claims_check():
     )
 
 
+def test_prose_named_like_a_legal_text_still_asks_for_the_claims_check():
+    """Only the legal texts themselves are exempt: a FAQ or changes note
+    whose name starts with the word is ordinary prose."""
+    from atlas_reviewer.picker import shape_auto_includes
+
+    for path in ("license-faq.md", "docs/notice-of-changes.md"):
+        assert shape_auto_includes((path,)) != (), path
+    for path in (
+        "LICENSE",
+        "LICENSE-MIT",
+        "LICENSE-CC-BY-4.0",
+        "NOTICE.md",
+        "COPYING.txt",
+    ):
+        assert "checking-doc-claims-against-code" not in shape_auto_includes((path,)), (
+            path
+        )
+
+
 def test_code_alone_asks_for_no_claims_check():
     assert guideline_shapes(("calc.py", "tests/test_calc.py"), scrub=str) == ()
 

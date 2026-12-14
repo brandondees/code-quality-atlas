@@ -133,9 +133,10 @@ For the target repo's `.gitignore`:
 The reviewer judges a change against the atlas lenses **and** against the
 rules this repo has already written down. It finds those rules through one
 place: the `## Repository guidelines` section of the repo-root `REVIEW.md`,
-read from the PR's base ref like the rest of that file. Every lens can open
-the files listed there, and `checking-doc-claims-against-code` applies their
-prose rules to changed documentation. So fill that list now.
+read from the base side like the rest of that file, never the PR head.
+`checking-doc-claims-against-code` opens the files listed there and applies
+their prose rules to changed documentation; the other lenses see the list as
+part of `REVIEW.md`'s text. So fill that list now.
 
 1. **Find the repo's guideline files.** Look at the repo root, `docs/`, and
    `.github/` for files that state rules a contributor or reviewer must follow:
@@ -152,12 +153,14 @@ prose rules to changed documentation. So fill that list now.
    `<!-- BEGIN repository guidelines -->` and `<!-- END repository guidelines -->`
    markers.
 3. **Install idempotently**, the same way as step 3:
-   - **No `REVIEW.md`** → create one holding only a `# REVIEW.md` heading and
-     the `## Repository guidelines` section as `templates/REVIEW.md` words it
-     (read it from `${CLAUDE_PLUGIN_ROOT}/templates/REVIEW.md`, or the clone's
-     `templates/REVIEW.md`). The reviewer applies its defaults for every
-     setting the file leaves out, so a file with only this section changes
-     nothing else. Step 7 still covers copying the full convergence policy.
+   - **No `REVIEW.md`** → copy `templates/REVIEW.md` whole to the repo root
+     (from `${CLAUDE_PLUGIN_ROOT}/templates/REVIEW.md`, or the clone's
+     `templates/REVIEW.md`), then fill its list. Copy the whole template, not
+     only this section: `/atlas-review-pr` falls back to the template only
+     when the repo has no `REVIEW.md` at all, so a file holding just this
+     section would drop the template's floor-per-round, round cap and
+     unresolved-findings policy for the repo. The template's machine settings
+     ship commented out, so a full copy reviews exactly as no file did.
    - **`REVIEW.md` exists with the markers** → this is a refresh. Keep every
      bullet already there unless its file no longer exists, keep the user's
      order and wording, and ask the user before adding a newly found file (it
@@ -192,10 +195,10 @@ per-channel list.
 ## 7. (Optional) PR-automation policy
 
 If this repo runs the hands-off PR reviewer (`/atlas-review-pr` on a schedule or
-trigger) and has no `REVIEW.md` at its root, mention that copying
-`templates/REVIEW.md` from the plugin into the repo root tunes the convergence
-policy (see `docs/runbooks/pr-review-automation.md`). Only copy it if the user
-asks — it is not needed for interactive review.
+trigger), mention that the `REVIEW.md` step 5 installed or refreshed is also
+where the convergence policy is tuned (see
+`docs/runbooks/pr-review-automation.md`). Change its settings only if the user
+asks — the defaults suit interactive review.
 
 ## 8. (Optional) Team preferences overlay
 

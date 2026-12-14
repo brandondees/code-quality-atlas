@@ -391,8 +391,10 @@ def _is_docs(path: str) -> bool:
 
 
 # Legal texts sit in the docs tier but assert nothing about how the code
-# behaves, so they alone do not ask for the claims check.
-_LEGAL_TEXTS = ("license", "notice", "copying")
+# behaves, so they alone do not ask for the claims check: LICENSE, NOTICE
+# and COPYING, bare or as `.md`/`.txt`, and variants like LICENSE-MIT. A
+# prose file that merely starts with the word (license-faq.md) is not one.
+_LEGAL_TEXT = re.compile(r"(license|notice|copying)(\.(md|txt)|-[\w.-]+(?<!\.md))?")
 
 
 def _is_prose(path: str) -> bool:
@@ -400,7 +402,7 @@ def _is_prose(path: str) -> bool:
     behaves: the docs tier, decision records included, less the legal
     texts."""
     name = PurePosixPath(path.lower()).name
-    return _is_docs(path) and not name.startswith(_LEGAL_TEXTS)
+    return _is_docs(path) and not _LEGAL_TEXT.fullmatch(name)
 
 
 def guideline_shapes(
