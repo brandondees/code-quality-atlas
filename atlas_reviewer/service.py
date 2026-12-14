@@ -4896,6 +4896,8 @@ if __name__ == "__main__":
     # its package name would be a second module, with its own
     # before_send and exception classes. Run the package module's main
     # so the worker and the poster share one set of objects.
-    from atlas_reviewer.service import main as run_service
+    from atlas_reviewer.service import (  # noqa: PLW0406 -- see comment above
+        main as run_service,
+    )
 
     sys.exit(run_service())
