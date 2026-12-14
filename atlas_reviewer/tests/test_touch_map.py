@@ -286,6 +286,28 @@ def test_an_indented_const_is_a_local_not_a_symbol():
     assert changed_symbols("a.js", text, frozenset({2})) == ()
 
 
+def test_a_changed_decorator_changes_the_function_it_wraps():
+    text = "@retry(attempts=3)\ndef fetch_order():\n    return 1\n"
+    assert changed_symbols("a.py", text, frozenset({1})) == ("fetch_order",)
+
+
+def test_a_file_changed_only_by_removals_is_a_changed_file_caller():
+    files = {"pricing.py": PRICING, "cart.py": "line_total(1, 2)\n"}
+    diff = PRICING_DIFF + _diff("cart.py", "@@ -1,2 +1 @@\n line_total(1, 2)\n-old()\n")
+    touch = build(diff, files)
+    assert touch.links == (("pricing.py", "cart.py", ("line_total",)),)
+    assert touch.neighbors == ()
+
+
+def test_removed_symbols_past_the_cap_are_counted_as_cut(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_SYMBOLS", 1)
+    files = {"lib.py": "", "user.py": "first_gone second_gone"}
+    diff = _diff("lib.py", "@@ -1,2 +0,0 @@\n-def first_gone():\n-def second_gone():\n")
+    touch = build(diff, files)
+    assert touch.stale == (("lib.py", "user.py", ("first_gone",)),)
+    assert touch.cut == 1
+
+
 # ------------------------------------------------------------ the render
 
 
@@ -338,16 +360,31 @@ def test_binary_and_oversized_files_are_not_searched(monkeypatch):
         "big.py": "line_total\n" + "x" * 100,
     }
     diff = _diff("pricing.py", "@@ -1 +1 @@\n-RATE = 2\n+RATE = 3\n")
-    files, problem = touch_map.head_texts(_tarball(tree))
-    assert problem is None
+    files, problem, cut = touch_map.head_texts(_tarball(tree))
+    assert (problem, cut) == (None, False)
     assert set(files) == {"pricing.py"}
     assert touch_map_block(diff, _tarball(tree), None) == (None, ())
 
 
-def test_the_scan_stops_at_the_file_count_cap(monkeypatch):
+def test_the_scan_stops_at_the_file_count_cap_and_names_the_cut(monkeypatch):
     monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 1)
-    files, _ = touch_map.head_texts(_tarball(_files()))
-    assert len(files) == 1
+    files, _, cut = touch_map.head_texts(_tarball(_files()))
+    assert (len(files), cut) == (1, True)
+    _block, omissions = touch_map_block(PRICING_DIFF, _tarball(_files()), None)
+    assert [o.limit for o in omissions] == ["1-file scan bound"]
+
+
+def test_a_scan_that_fits_the_bound_names_no_cut(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 2)
+    assert touch_map.head_texts(_tarball(_files()))[2] is False
+    assert touch_map_block(PRICING_DIFF, _tarball(_files()), None)[1] == ()
+
+
+def test_data_files_do_not_spend_the_file_count_bound(monkeypatch):
+    monkeypatch.setattr(touch_map, "MAX_SCANNED_FILES", 2)
+    tree = {"a.json": "{}", "fixtures/x.py": "", **_files()}
+    files, _, cut = touch_map.head_texts(_tarball(tree))
+    assert (set(files), cut) == ({"pricing.py", "cart.py"}, False)
 
 
 def test_a_refused_tree_is_a_named_omission():

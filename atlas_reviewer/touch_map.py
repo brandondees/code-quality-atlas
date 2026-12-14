@@ -158,6 +158,7 @@ class TouchMap:
     links: tuple[tuple[str, str, tuple[str, ...]], ...]
     neighbors: tuple[tuple[str, tuple[str, ...]], ...]
     cut: int = 0
+    """Changed or removed symbols past `MAX_SYMBOLS`, not searched."""
     stale: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
     """(file that removed the names, file still using them, the names):
     a definition the diff deletes or renames away, with no definition of
@@ -301,8 +302,12 @@ def _python_symbols(text: str, lines: frozenset[int]) -> list[str]:
 
 
 def _overlaps(node: ast.stmt, lines: frozenset[int]) -> bool:
+    """Whether `lines` touch `node`, its decorators included: a changed
+    `@retry(...)` changes the function it wraps."""
+    decorators = getattr(node, "decorator_list", ())
+    start = min((node.lineno, *(d.lineno for d in decorators)))
     end = node.end_lineno or node.lineno
-    return any(node.lineno <= line <= end for line in lines)
+    return any(start <= line <= end for line in lines)
 
 
 def _useful(name: str) -> bool:
@@ -332,6 +337,11 @@ def build(diff: str, files: Mapping[str, str]) -> TouchMap:
     cut = max(0, len(symbols) - MAX_SYMBOLS)
     symbols = symbols[:MAX_SYMBOLS]
     gone = _gone(removed, added, files)
+    cut += max(0, len(gone) - MAX_SYMBOLS)
+    gone = gone[:MAX_SYMBOLS]
+    # Every file the diff touches counts as changed, including one whose
+    # hunks only remove lines; `added` stays the symbol source.
+    changed = {f.path for f in split_files(diff) if f.path != UNPARSED_PATH}
     users_of: dict[str, list[str]] = {name: [] for _, name in (*symbols, *gone)}
     if users_of:
         names = sorted(users_of, key=len, reverse=True)
@@ -352,7 +362,7 @@ def build(diff: str, files: Mapping[str, str]) -> TouchMap:
         if len(users) > MAX_USERS:
             continue
         for user in users:
-            if user in added:
+            if user in changed:
                 pairs.setdefault((owner, user), []).append(name)
             else:
                 uses.setdefault(user, []).append(name)
@@ -405,9 +415,7 @@ def _gone(
         text = files.get(path)
         if text is not None:
             still |= defined_names(path, text)
-    return [(path, name) for path, name in candidates if name not in still][
-        :MAX_SYMBOLS
-    ]
+    return [(path, name) for path, name in candidates if name not in still]
 
 
 def render(touch: TouchMap) -> str:
@@ -444,32 +452,37 @@ def _names(names: tuple[str, ...]) -> str:
 
 def head_texts(
     head_tarball: bytes, limits: UnpackLimits = DEFAULT_UNPACK
-) -> tuple[dict[str, str], str | None]:
+) -> tuple[dict[str, str], str | None, bool]:
     """Every text file in the head tree under the size caps (the tarball's
-    one top-level directory dropped), or a reason none could be read.
-    The archive passes the same fail-closed check as an upload first."""
+    one top-level directory dropped), or a reason none could be read, and
+    whether `MAX_SCANNED_FILES` stopped the scan before the tree's end.
+    The archive passes the same fail-closed check as an upload first.
+    Data, fixture and vendored files are skipped before they are read, so
+    they do not spend the file-count bound."""
     refused = refused_archive(head_tarball, limits)
     if refused is not None:
-        return {}, f"the head tree is refused: {refused}"
+        return {}, f"the head tree is refused: {refused}", False
     files: dict[str, str] = {}
     try:
         with tarfile.open(fileobj=io.BytesIO(head_tarball), mode="r:gz") as archive:
             for member in archive:
-                if len(files) >= MAX_SCANNED_FILES:
-                    break
                 if not member.isfile() or member.size > MAX_SCANNED_FILE_BYTES:
                     continue
+                path = member.name.partition("/")[2]
+                if _is_data(path):
+                    continue
+                if len(files) >= MAX_SCANNED_FILES:
+                    return files, None, True
                 raw = archive.extractfile(member)
                 if raw is None:
                     continue
                 data = raw.read()
                 if b"\0" in data[:8192]:
                     continue
-                path = member.name.partition("/")[2]
                 files[path] = data.decode("utf-8", errors="replace")
     except (tarfile.TarError, OSError, EOFError) as exc:
-        return {}, f"the head tree is unreadable: {exc}"
-    return files, None
+        return {}, f"the head tree is unreadable: {exc}", False
+    return files, None, False
 
 
 def touch_map_block(
@@ -483,14 +496,23 @@ def touch_map_block(
     `room` is what the earlier context blocks left of the model's input
     room (None: no bound but the block's own cap). An empty map builds no
     block and names nothing: there is nothing to check."""
-    files, problem = head_texts(head_tarball, limits)
+    files, problem, scan_cut = head_texts(head_tarball, limits)
     if problem is not None:
         return None, (Omission(TOUCH_MAP_SOURCE, "head tree", problem),)
+    omissions: list[Omission] = []
+    if scan_cut:
+        omissions.append(
+            Omission(
+                TOUCH_MAP_SOURCE,
+                f"{MAX_SCANNED_FILES}-file scan bound",
+                f"searched the first {MAX_SCANNED_FILES} text files of the "
+                "head tree; uses in later files are not listed",
+            )
+        )
     touch = build(diff, files)
     if not touch.links and not touch.neighbors and not touch.stale:
-        return None, ()
+        return None, tuple(omissions)
     text, dropped = _capped(render(touch), TOUCH_MAP_CHARS)
-    omissions: list[Omission] = []
     if dropped:
         omissions.append(
             Omission(
