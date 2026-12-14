@@ -852,9 +852,10 @@ def test_a_fallback_hygiene_exclude_is_recorded_once():
 
 def test_the_decisions_log_shape_is_a_controller_fact_in_the_instructions():
     shapes = guideline_shapes(("docs/open-questions.md",), scrub=str)
-    assert len(shapes) == 1
+    assert len(shapes) == 2
     assert "reviewing-decision-lifecycle" in shapes[0]
     assert "auditing-decision-record-currency" in shapes[0]
+    assert "checking-doc-claims-against-code" in shapes[1]
     text = picker_instructions(Depth.REVIEW, shapes=shapes)
     assert "The controller read the changed paths itself:" in text
     assert shapes[0] in text
@@ -901,6 +902,11 @@ def test_a_rename_record_inside_diff_content_is_not_a_shape():
 def test_a_docs_only_shape_names_documentation_health():
     assert guideline_shapes(("README.md", "docs/guide.md"), scrub=str) == (
         (
+            'documentation is touched (`"README.md"`, `"docs/guide.md"`): the '
+            "guideline auto-includes checking-doc-claims-against-code, with or "
+            "without code in the same change"
+        ),
+        (
             "every changed path is documentation: the guideline "
             "auto-includes auditing-documentation-health"
         ),
@@ -908,7 +914,44 @@ def test_a_docs_only_shape_names_documentation_health():
 
 
 def test_a_docs_only_diff_with_code_is_not_docs_only():
-    assert guideline_shapes(("README.md", "calc.py"), scrub=str) == ()
+    """Docs beside code still ask for the claims check, never for the
+    docs-only audit."""
+    shapes = guideline_shapes(("README.md", "calc.py"), scrub=str)
+    assert len(shapes) == 1
+    assert "checking-doc-claims-against-code" in shapes[0]
+    assert "auditing-documentation-health" not in shapes[0]
+
+
+def test_legal_texts_alone_ask_for_no_claims_check():
+    """LICENSE and NOTICE sit in the docs tier but claim nothing about the
+    code's behaviour."""
+    assert not any(
+        "checking-doc-claims-against-code" in shape
+        for shape in guideline_shapes(("LICENSE", "NOTICE.md", "calc.py"), scrub=str)
+    )
+
+
+def test_prose_named_like_a_legal_text_still_asks_for_the_claims_check():
+    """Only the legal texts themselves are exempt: a FAQ or changes note
+    whose name starts with the word is ordinary prose."""
+    from atlas_reviewer.picker import shape_auto_includes
+
+    for path in ("license-faq.md", "docs/notice-of-changes.md"):
+        assert shape_auto_includes((path,)) != (), path
+    for path in (
+        "LICENSE",
+        "LICENSE-MIT",
+        "LICENSE-CC-BY-4.0",
+        "NOTICE.md",
+        "COPYING.txt",
+    ):
+        assert "checking-doc-claims-against-code" not in shape_auto_includes((path,)), (
+            path
+        )
+
+
+def test_code_alone_asks_for_no_claims_check():
+    assert guideline_shapes(("calc.py", "tests/test_calc.py"), scrub=str) == ()
 
 
 def test_a_pure_decision_record_diff_states_no_docs_only_shape():
@@ -918,8 +961,9 @@ def test_a_pure_decision_record_diff_states_no_docs_only_shape():
     shapes = guideline_shapes(
         ("docs/adr/0007-store-money-as-minor-units.md",), scrub=str
     )
-    assert len(shapes) == 1
-    assert "auditing-documentation-health" not in shapes[0]
+    assert len(shapes) == 2
+    assert not any("auditing-documentation-health" in shape for shape in shapes)
+    assert "checking-doc-claims-against-code" in shapes[1]
 
 
 def test_shape_paths_are_quoted_as_data():
@@ -1193,6 +1237,7 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     from atlas_reviewer.picker import (
         DECISION_CURRENCY_LENS,
         DECISION_LENS,
+        DOC_CLAIMS_LENS,
         DOCS_HEALTH_LENS,
         MODULE_DESIGN_LENS,
         NAMING_LENS,
@@ -1210,6 +1255,7 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     assert shape_auto_includes(("docs/open-questions.md",), diff=edited) == (
         DECISION_LENS,
         DECISION_CURRENCY_LENS,
+        DOC_CLAIMS_LENS,
     )
     # The section carries git's own new-file header, the exact shape a
     # newly authored record's diff serves (the round-1 Major's repro).
@@ -1224,6 +1270,7 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     )
     assert shape_auto_includes(("docs/rfc/007-new.md",), diff=authored) == (
         DECISION_LENS,
+        DOC_CLAIMS_LENS,
     )
     # The same authored record on a repo whose files keep CRLF endings:
     # the fold at the shared split keeps the section's path clean, so the
@@ -1231,7 +1278,7 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     # one.
     assert shape_auto_includes(
         ("docs/rfc/007-new.md",), diff=authored.replace("\n", "\r\n")
-    ) == (DECISION_LENS,)
+    ) == (DECISION_LENS, DOC_CLAIMS_LENS)
     # An edited record whose changed PROSE says "new file" is still an
     # edit: the new-file shape is git's header line, not the body's words
     # (the round-3 Major's repro -- the body-text match dropped the
@@ -1247,8 +1294,14 @@ def test_the_shape_auto_includes_detect_the_guidelines_mandates():
     assert shape_auto_includes(("docs/open-questions.md",), diff=edited_prose) == (
         DECISION_LENS,
         DECISION_CURRENCY_LENS,
+        DOC_CLAIMS_LENS,
     )
-    assert shape_auto_includes(("README.md", "docs/other.md")) == (DOCS_HEALTH_LENS,)
+    assert shape_auto_includes(("README.md", "docs/other.md")) == (
+        DOC_CLAIMS_LENS,
+        DOCS_HEALTH_LENS,
+    )
+    assert shape_auto_includes(("README.md", "calc.py")) == (DOC_CLAIMS_LENS,)
+    assert shape_auto_includes(("LICENSE", "calc.py")) == ()
     renamed = "diff --git a/a.py b/b.py\nrename from a.py\nrename to b.py\n"
     assert shape_auto_includes(("b.py",), diff=renamed) == (
         MODULE_DESIGN_LENS,

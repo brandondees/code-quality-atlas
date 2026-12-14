@@ -5,7 +5,7 @@ description: Review a standardized authored artifact against its own published s
   the artifact and applies its rubric. The collapsed entrypoint for artifact-shaped
   review.
 provenance:
-  taxonomy_version: v0.14
+  taxonomy_version: v0.15
   built_from: []
 ---
 

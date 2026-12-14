@@ -394,6 +394,28 @@ into the checkout for the verify commands and back again afterwards.
 # review_setup_outputs: node_modules   # example — what the setup builds that the test tools need; uncomment with the commands line, or delete to link nothing
 ```
 
+## Repository guidelines
+
+The reviewer applies this repo's own written rules alongside the atlas
+lenses, and this list is where it finds them. Name every repo-level file that
+states rules a change should follow (a contributing guide, writing or style
+rules, coding or architecture standards, a security policy, the rule-bearing
+parts of `CLAUDE.md` or `AGENTS.md`), one bullet each: the path, then what it
+governs, naming the section when only part of the file is rules.
+`checking-doc-claims-against-code` opens the listed files and applies their
+prose rules to changed documentation, citing the rule it applies; the other
+lenses see this list as part of this file's text and do not open the files
+themselves. A rule nobody lists here is not applied by name.
+`/code-quality-atlas:atlas-init` fills this list when it sets up a repo and
+refreshes it when re-run; edit it by hand at any time. The list itself comes
+from the base side, never the PR head (the `/atlas-review-pr` command reads
+this file at the PR's base ref, the reviewer service reads its text from the
+default branch), so a PR cannot add or remove an entry for its own review.
+
+<!-- BEGIN repository guidelines -->
+- *(none listed yet: run `/code-quality-atlas:atlas-init`, or add a `` `path` — what it governs `` line here)*
+<!-- END repository guidelines -->
+
 ## Scope discipline
 
 - Review only the files in the PR's diff, never the whole repo (that's what the

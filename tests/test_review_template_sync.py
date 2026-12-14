@@ -76,6 +76,14 @@ _STRONG_PATHS_LINE = re.compile(r"^[ \t]*#?[ \t]*review_strong_paths:.*$", re.MU
 _STRONG_PATHS_EXAMPLE_BLOCK = re.compile(
     r"^```[^\n]*\n#[^\n]*review_strong_paths:[^\n]*\n```$", re.MULTILINE
 )
+# The sixth allowed difference: the repository-guidelines list between its
+# markers. The root copy names this repo's own rule files; the template
+# ships a "none listed yet" line that `/atlas-init` replaces per repo. The
+# section's heading, prose and markers are still compared.
+_GUIDELINES_LIST = re.compile(
+    r"(<!-- BEGIN repository guidelines -->\n).*?(<!-- END repository guidelines -->)",
+    re.DOTALL,
+)
 _NORMALIZED = "<configured line>"
 
 
@@ -84,6 +92,7 @@ def _read(rel: str) -> str:
 
 
 def _normalized(text: str) -> str:
+    text = _GUIDELINES_LIST.sub(rf"\g<1>{_NORMALIZED}\n\g<2>", text)
     text = _CEILING_LINE.sub(_NORMALIZED, _CEILING_EXAMPLE_BLOCK.sub(_NORMALIZED, text))
     text = _SETUP_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
     text = _SKIP_EVENTS_EXAMPLE_BLOCK.sub(_NORMALIZED, text)
@@ -97,13 +106,13 @@ def test_review_md_matches_template():
     assert _normalized(_read("REVIEW.md")) == _normalized(
         _read("templates/REVIEW.md")
     ), (
-        "REVIEW.md has drifted from templates/REVIEW.md outside the five "
+        "REVIEW.md has drifted from templates/REVIEW.md outside the six "
         "allowed differences (the per-review ceiling line, the "
         "setup-commands line, the setup-files line and the "
         "review-skip-events line and the strong-paths line: live in the root "
         "copy, commented out in the template — round-1 review of #778, "
         "M1; issue #819, D95 and its setup-spec update; D105's skip "
-        "line). "
+        "line; and the repository-guidelines list between its markers). "
         "Re-sync the two."
     )
 
@@ -154,3 +163,15 @@ def test_each_copy_carries_exactly_one_strong_paths_line():
     and the template's inert example both stay pinned."""
     for rel in ("REVIEW.md", "templates/REVIEW.md"):
         assert len(_STRONG_PATHS_LINE.findall(_read(rel))) == 1, rel
+
+
+def test_each_copy_carries_one_guidelines_list():
+    """The list's markers must exist exactly once in each copy, or the
+    normalization above would hide a dropped section; and the template's
+    list must stay the placeholder, never this repo's own files."""
+    for rel in ("REVIEW.md", "templates/REVIEW.md"):
+        assert len(_GUIDELINES_LIST.findall(_read(rel))) == 1, rel
+    assert "none listed yet" in _read("templates/REVIEW.md")
+    assert "docs/research/README.md" not in _GUIDELINES_LIST.search(
+        _read("templates/REVIEW.md")
+    ).group(0)
