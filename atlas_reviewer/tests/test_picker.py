@@ -936,7 +936,13 @@ def test_prose_named_like_a_legal_text_still_asks_for_the_claims_check():
     whose name starts with the word is ordinary prose."""
     from atlas_reviewer.picker import shape_auto_includes
 
-    for path in ("license-faq.md", "docs/notice-of-changes.md"):
+    for path in (
+        "license-faq.md",
+        "license-faq.txt",
+        "docs/notice-of-changes.md",
+        "notice-of-changes.txt",
+        "copying-guide.rst",
+    ):
         assert shape_auto_includes((path,)) != (), path
     for path in (
         "LICENSE",
