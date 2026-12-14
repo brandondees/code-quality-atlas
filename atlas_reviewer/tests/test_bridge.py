@@ -338,10 +338,14 @@ def test_an_empty_listing_says_the_prefix_is_a_whole_path(tmp_path):
     assert "not the start of a name" not in root.content.text
 
 
-def test_a_first_name_cut_by_the_cap_is_not_reported_missing():
-    cut = _list_view(b"docs", "docs")
-    assert "not the start of a name" not in cut.text
-    assert cut.complete is False
+def test_a_first_name_cut_by_the_cap_is_not_reported_missing(tmp_path):
+    # One byte of cap lands inside the first name's "é": nothing is shown,
+    # but the directory exists, so the listing is cut, not missing.
+    source = SourceTrees(tarball(BASE_FILES), tarball({"é/a.txt": b"x\n"}), OLD, HEAD)
+    limits = {**DEFAULT_LIMITS, "list_files": ToolLimits(1, 10, 2_000)}
+    cut = one(tmp_path, "list_files", {"prefix": "é"}, source=source, limits=limits)
+    assert "not the start of a name" not in cut.content.text
+    assert cut.truncated
     assert _list_view(b"", "docs").text == empty_listing_note("docs")
 
 

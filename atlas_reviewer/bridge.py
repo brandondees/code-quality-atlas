@@ -2233,7 +2233,10 @@ def _view(
     commit: str,
     preexisting: Callable[[Rev, str], bool],
     paths: tuple[str, ...] = (),
+    nothing_listed: bool = False,
 ) -> _View:
+    """`nothing_listed` is True when the tool's whole output was empty,
+    not just the part the cap let through."""
     text = raw.decode("utf-8", errors="replace")
     match call.tool:
         case "read_file":
@@ -2248,25 +2251,26 @@ def _view(
         case "grep":
             return _grep_view(text, commit, call.get("rev"), preexisting)
         case "list_files":
-            return _list_view(raw, call.get("prefix"))
+            return _list_view(raw, call.get("prefix") if nothing_listed else "")
         case "diff_file":
             return _View(text, _diff_places(text.split("\n"), paths[0], paths[-1]))
     return _View(text, [])
 
 
-def _list_view(raw: bytes, prefix: str = "") -> _View:
+def _list_view(raw: bytes, missing: str = "") -> _View:
     """One name per line, exactly as `read_file` takes it back. A name it
     would refuse (a control character, a leading `-`, not UTF-8, ...) is
     shown as a JSON string and marked; a name cut short by the cap is
     dropped. An empty listing under a prefix says what the prefix
     matches: `ls-tree` takes it as a whole path, so a lens that passed
     the start of a name (`package` for `package.json`) read the empty
-    listing as "no such file" and reported files on main as missing."""
+    listing as "no such file" and reported files on main as missing.
+    `missing` is that prefix, passed only when the whole listing was
+    empty: a first name the byte cap cut (even to nothing, when the cap
+    lands inside a UTF-8 character) is a path that exists."""
     *names, last = raw.split(b"\0")
-    if prefix and not raw:
-        # Only a truly empty stream: a first name cut short by the byte
-        # cap leaves no complete record, but the path does exist.
-        return _View(empty_listing_note(prefix), [], True)
+    if missing and not raw:
+        return _View(empty_listing_note(missing), [], True)
     return _View("\n".join(map(_listed, names)), [], last == b"")
 
 
@@ -3935,7 +3939,9 @@ class Bridge:
         status = _status(call.tool, reply.code)
         commit = self.commits[call.get("rev")] if call.tool == "grep" else ""
         skipped, content = _page(call, reply)
-        view = _view(call, content, commit, self._preexisting, paths)
+        view = _view(
+            call, content, commit, self._preexisting, paths, reply.total_bytes == 0
+        )
         scan = detect_secrets(view.text)
         shown = len(content)
         cut = (
