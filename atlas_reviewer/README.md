@@ -1036,9 +1036,13 @@ there is no live approval during a review.** The run reads that
 pre-approved, installation-scoped set once at run start; a proposal the
 run's allow-list does not carry pre-approved is denied and named as an
 unapproved gap, and nothing asks a live operator mid-run. The port stays
-as the seam part B backs with that set — until part B lands, nothing is
-pre-approved, so the production default (`NeverApproved`) never approves,
-and on a deployed service every blocked command is denied and named as an
+as the seam part B backs with that set. Until part B lands, the operator
+pre-approves in the `ATLAS_PREAPPROVED_TEST_COMMANDS` setting (D1270):
+`owner/repo=command` entries separated by `;`, where `command` is the
+exact name the repo's `review_test_commands:` line gives (for example
+`brandondees/gentle-ember=npm test`). The live review reads it once at run
+start through `PreApproved`; the service and the workers each need it.
+Every other blocked command is denied and named as an
 unapproved gap — an `unavailable` tool
 result whose reason carries the counts (how many commands the run's
 allow-list proposes, how many are approved) and never the command text.

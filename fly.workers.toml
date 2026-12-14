@@ -28,6 +28,11 @@ kill_timeout = "300s"
   processes = ["worker"]
 
 [env]
+  # Test commands the operator pre-approves (D1270): owner/repo=command
+  # entries separated by ";", each the exact name the repo's default-branch
+  # review_test_commands: line gives. The service and the workers both
+  # carry it, since either may run the review.
+  ATLAS_PREAPPROVED_TEST_COMMANDS = "brandondees/gentle-ember=npm test"
   # The run's files live here only while the worker holds the run; the
   # service keeps the copy that counts (D1230), so no volume.
   ATLAS_REVIEWER_STATE_DIR = "/home/atlas/state"

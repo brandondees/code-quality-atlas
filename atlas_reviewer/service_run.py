@@ -62,6 +62,7 @@ from typing import Any
 
 from atlas_reviewer.agentic_config import ENV as AGENTIC_LIMIT_ENV
 from atlas_reviewer.agentic_config import load_agentic_limits
+from atlas_reviewer.approval import ENV_PREAPPROVED_TEST_COMMANDS
 from atlas_reviewer.attribution import ENV_DEPLOY_ENV, FLY_APP_NAME
 from atlas_reviewer.domain import PrEvent
 from atlas_reviewer.funding import (
@@ -193,6 +194,8 @@ _CHILD_ALLOWED = frozenset(
         # environment update): a setting, not a credential; the child's
         # run_bridge applies it to `run_tests` and `mutate`.
         "ATLAS_TEST_TIMEOUT_S",
+        # The operator's pre-approved test commands (D1270): a setting.
+        ENV_PREAPPROVED_TEST_COMMANDS,
         # The source tree's size limits (`source_limits`): the archive
         # cap and the unpack caps, settings a deployment raises for
         # larger repositories, not credentials.
