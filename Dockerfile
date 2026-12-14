@@ -1,9 +1,9 @@
 # atlas_reviewer controller image. One-off Fly Machine, no public port.
 # Base: python:3.12.16-slim-bookworm manifest list, registry-1.docker.io
-# Docker-Content-Digest on 2026-11-10. The builder selects its own platform
+# Docker-Content-Digest on 2026-12-14. The builder selects its own platform
 # from this list (linux/amd64 inside it is
-# sha256:0f086103b026048cc50cb5da25ec435c023c5241a83fc44daea593377abc61c4).
-FROM python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+# sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d).
+FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

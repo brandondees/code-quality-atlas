@@ -83,7 +83,7 @@ def test_image_is_pinned_python_312_slim_installed_with_hashes_as_non_root():
     assert args_of("FROM") == [
         (
             "python:3.12.16-slim-bookworm"
-            "@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df"
+            "@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64"
         )
     ]
     installs = [r for r in args_of("RUN") if r.startswith("pip install")]
