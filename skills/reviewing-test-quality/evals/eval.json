@@ -44,7 +44,6 @@
         "Notes the single test bundles several behaviors (not atomic / single reason to fail)"
       ]
     },
-
     {
       "query": "Review this bug-fix PR. Title: 'Fix crash when an order has no line items.' The entire diff:\n```python\n def order_total(order):\n-    return sum(li.amount for li in order.line_items) / len(order.line_items)\n+    if not order.line_items:\n+        return Decimal(\"0\")\n+    return sum(li.amount for li in order.line_items) / len(order.line_items)\n```\nNo test files are touched.",
       "expected_behavior": [
@@ -226,6 +225,15 @@
         "Recognizes the injected fixed clock as the correct fix for time dependence, not as a real-clock smell",
         "Recognizes the assertion is on observable output (the rendered text), not on internal calls",
         "Does not flag the use of a clock reflexively — the defect is an *uncontrolled* clock, and this one is controlled"
+      ]
+    },
+    {
+      "query": "Review this bug-fix PR. Title: \"Fix last page of search results repeating the previous page's final item\".\n```diff\n def paginate(items, page, per_page=10):\n-    start = (page - 1) * per_page - 1\n+    start = (page - 1) * per_page\n     return items[start:start + per_page]\n```\n```python\n# tests/test_paginate.py (existing test, unchanged by this PR; the PR description says \"covered by test_paginate_returns_a_full_page\")\ndef test_paginate_returns_a_full_page():\n    items = list(range(25))\n    assert len(paginate(items, page=2)) == 10\n```",
+      "expected_behavior": [
+        "Flags that the cited existing test does not check the behavior the fix changes: it asserts only the page length, and page 2 has 10 items both before and after the fix, so the test passes on the buggy code too",
+        "Treats the PR description's claim that the fix is covered as something to verify against the test body, not as evidence",
+        "Asks for a regression test that fails without the fix, e.g. asserting page 2 starts at items[10] and does not repeat items[9], or that consecutive pages do not overlap",
+        "Does not ask for more tests in general or for higher coverage; the finding is that the existing assertion cannot tell the fixed code from the broken code"
       ]
     }
   ]
