@@ -107,6 +107,11 @@ from typing import Literal, NamedTuple
 from atlas_reviewer import skip_causes
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import CleanupStatus, PrEvent, RunnerReport, RunnerStatus
+from atlas_reviewer.env_paths import (
+    relative_outputs,
+    relocate_outputs_script,
+    toolchain_path_preamble,
+)
 from atlas_reviewer.guest_unpack import (
     unpack_exec_s,
     unpack_refusal,
@@ -568,6 +573,12 @@ class SetupSpec:
     # sets it, because a repo's optional enrichment must not discard the
     # lenses' read-only work.
     tolerate_failure: bool = False
+    # The paths the commands build that the execution tools need (the
+    # spec's `review_setup_outputs:` line, D1266): a checkout-relative
+    # one is moved from the neutral directory under `OUTPUTS_ROOT` after
+    # the last command and linked into every execution copy; a `~/` one
+    # stays where it was built, under the shared `HOME=/tmp`.
+    outputs: tuple[str, ...] = ()
 
 
 class SetupCommandFailed(BoundaryError):
@@ -1573,6 +1584,15 @@ class Session:
         tolerated, or empty when the environment built (or none was
         declared)."""
         return self._run.setup_failure[0] if self._run.setup_failure else ""
+
+    @property
+    def setup_outputs(self) -> tuple[str, ...]:
+        """The declared setup outputs (D1266) when the environment built,
+        else nothing: a failed setup's outputs are not linked anywhere."""
+        spec = self._run.setup
+        if spec is None or self._run.setup_failure:
+            return ()
+        return spec.outputs
 
     def prove_egress(self) -> None:
         """The behavioral egress proof every runner with a setup or
@@ -3286,6 +3306,9 @@ def setup_command_script(
         run = f"( {uv_preamble()}{run} )"
     return (
         f"mkdir -p {shlex.quote(neutral_dir)} && cd {shlex.quote(neutral_dir)} && "
+        # The image's language toolchains first (D1266): `npm ci` has to
+        # resolve `npm`, which the minimal PATH does not carry.
+        + f'{{ {toolchain_path_preamble()}PATH="$atlas_tc_path$PATH"; export PATH; }} && '
         + run
     )
 
@@ -3408,6 +3431,40 @@ def _setup_phase(run: _Run) -> None:
                 f"step answered for: {reported_candidates(answered)}): "
                 f"{guest_text(text, GUEST_TAIL_CHARS)}"
             )
+    if relative_outputs(spec.outputs):
+        _relocate_outputs(run, spec.outputs)
+
+
+def _relocate_outputs(run: _Run, outputs: tuple[str, ...]) -> None:
+    """Moves the declared checkout-relative outputs under the fixed
+    `OUTPUTS_ROOT` (D1266), still before the flip: the execution copies
+    link them from there. An output the commands did not produce is the
+    setup's own failure, tolerated or raised exactly like a failed
+    command, so the tools refuse by name instead of running against a
+    half-built environment."""
+    purpose = "setup outputs"
+    run.deadline.check(purpose)
+    code, text = _exec(
+        run,
+        _Exec(
+            "setup",
+            purpose,
+            relocate_outputs_script(run.neutral_dir, outputs),
+            budget_s=SETUP_BUDGET_S,
+        ),
+    )
+    detail = guest_text(text, GUEST_TAIL_CHARS)
+    run.telemetry.record(
+        "setup", purpose,
+        {"outputs": len(relative_outputs(outputs)), "exit_status": code},
+        status=ERROR if code != 0 else OK,
+        error="" if code == 0 else f"exit {code}: {detail}",
+    )  # fmt: skip
+    if code != 0:
+        raise SetupCommandFailed(
+            f"the declared setup outputs could not be moved into place "
+            f"(exit {code}): {detail}"
+        )
 
 
 def _egress_proof(run: _Run) -> None:

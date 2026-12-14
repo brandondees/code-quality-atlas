@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from atlas_reviewer.bridge_staging import (
@@ -378,6 +378,11 @@ class ReviewFleet:
                 history_bundle=history_bundle,
                 history_base=history_base,
             )  # fmt: skip
+            outputs = Session(run).setup_outputs
+            if outputs:
+                # The base's setup built and declared outputs (D1266):
+                # every fork adopts this staging, so the links ride it.
+                staged = replace(staged, setup_outputs=outputs)
             failure = Session(run).setup_failure
             if failure:
                 # The base's declared setup failed and the run went on

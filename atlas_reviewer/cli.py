@@ -2023,7 +2023,7 @@ def _setup_commands(
             )
         except BoundaryError:
             return None, (_setup_file_note(name, "could not be fetched"),)
-    spec = SetupSpec(read.commands, files, tolerate_failure=True)
+    spec = SetupSpec(read.commands, files, tolerate_failure=True, outputs=read.outputs)
     return spec, read.notes
 
 
@@ -2857,7 +2857,7 @@ def _local_setup_spec(args: argparse.Namespace) -> SetupSpec:
             raise UsageError(
                 f"cannot read setup file {name} ({path.parent / name}): {exc}"
             ) from exc
-    return SetupSpec(read.commands, files)
+    return SetupSpec(read.commands, files, outputs=read.outputs)
 
 
 def _probe_setup_timing(

@@ -212,6 +212,10 @@ class Staged:
     # installed. Empty on every other runner. The `bash` tool is not gated
     # on it: git, grep and a tool the image itself ships still work.
     environment_gap: str = ""
+    # The repo's declared setup outputs (D1266), set only when its setup
+    # built: each checkout-relative one is linked into every copy
+    # `run_tests` and the grounding pass build, from `OUTPUTS_ROOT`.
+    setup_outputs: tuple[str, ...] = ()
 
     @property
     def revs(self) -> frozenset[Rev]:
