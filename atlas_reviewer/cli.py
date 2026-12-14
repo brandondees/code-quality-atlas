@@ -1516,7 +1516,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # requests, never grants, so a failed read leaves nothing
         # proposed and names the gap.
         proposals, proposal_notes = _run_proposals(github, event)
-        # D1270: the operator's pre-approved names for this repo, read
+        # D1278: the operator's pre-approved names for this repo, read
         # once at run start; a proposal not named there is denied.
         approval_channel = _approval_channel(env, event.repo)
         # Issue #819 (D95): the repo's setup spec, read from the same
@@ -1914,7 +1914,7 @@ _PROPOSAL_OVERBOUND_NOTE = (
 
 
 def _approval_channel(env: Mapping[str, str], repo: str) -> PreApproved:
-    """The run's S7 approval channel (D1270): the operator's pre-approved
+    """The run's S7 approval channel (D1278): the operator's pre-approved
     test-command names for `repo`, read once at run start."""
     return PreApproved(
         preapproved_commands(env.get(ENV_PREAPPROVED_TEST_COMMANDS), repo)

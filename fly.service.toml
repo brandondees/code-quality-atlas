@@ -29,7 +29,7 @@ kill_timeout = "300s"
   app = "serve"
 
 [env]
-  # Test commands the operator pre-approves (D1270): owner/repo=command
+  # Test commands the operator pre-approves (D1278): owner/repo=command
   # entries separated by ";", each the exact name the repo's default-branch
   # review_test_commands: line gives. The service and the workers both
   # carry it, since either may run the review.

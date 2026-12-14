@@ -119,7 +119,7 @@ class ApprovalChannel(Protocol):
 class NeverApproved:
     """The default channel when a caller passes none: it never approves,
     so every blocked command is denied and named as an unapproved gap.
-    The live review passes `PreApproved` instead (D1270)."""
+    The live review passes `PreApproved` instead (D1278)."""
 
     def request(self, proposal: CommandProposal, deadline: float) -> ApprovalOutcome:
         return ApprovalOutcome.NO_ANSWER
@@ -128,7 +128,7 @@ class NeverApproved:
 # The operator's pre-approved test commands, until the settings page's
 # per-repo list (S10 part B2) exists: `owner/repo=command` entries
 # separated by `;`, where `command` is the exact proposal name the repo's
-# default-branch `review_test_commands:` line gives (D1270). A setting,
+# default-branch `review_test_commands:` line gives (D1278). A setting,
 # not a credential.
 ENV_PREAPPROVED_TEST_COMMANDS = "ATLAS_PREAPPROVED_TEST_COMMANDS"
 

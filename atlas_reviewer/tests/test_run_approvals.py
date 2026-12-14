@@ -1053,7 +1053,7 @@ def test_the_dry_run_records_the_configured_proposals(tmp_path):
     assert all(event["proposals"] == 1 for event in configured)
 
 
-# D1270: the operator's pre-approved names, until the settings page's
+# D1278: the operator's pre-approved names, until the settings page's
 # per-repo list exists.
 
 

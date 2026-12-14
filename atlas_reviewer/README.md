@@ -1037,7 +1037,7 @@ pre-approved, installation-scoped set once at run start; a proposal the
 run's allow-list does not carry pre-approved is denied and named as an
 unapproved gap, and nothing asks a live operator mid-run. The port stays
 as the seam part B backs with that set. Until part B lands, the operator
-pre-approves in the `ATLAS_PREAPPROVED_TEST_COMMANDS` setting (D1270):
+pre-approves in the `ATLAS_PREAPPROVED_TEST_COMMANDS` setting (D1278):
 `owner/repo=command` entries separated by `;`, where `command` is the
 exact name the repo's `review_test_commands:` line gives (for example
 `brandondees/gentle-ember=npm test`). The live review reads it once at run
