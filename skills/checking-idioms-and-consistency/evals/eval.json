@@ -170,6 +170,15 @@
         "Does not invent a style or convention concern for a change with no code shape to evaluate",
         "Matches the lens's own reviewer-discipline distinction between 'checked and clean' and 'not applicable to this diff'"
       ]
+    },
+    {
+      "query": "Review this change. PR description: \"Migrate order queries from the legacy `db.raw_query` helper to `OrderRepository`. Completes the repository migration for orders.\"\n```diff\n # orders/service.py\n-def get_order(order_id):\n-    return db.raw_query(\"SELECT * FROM orders WHERE id = %s\", order_id)\n+def get_order(order_id):\n+    return OrderRepository().get(order_id)\n \n-def list_orders(customer_id):\n-    return db.raw_query(\"SELECT * FROM orders WHERE customer_id = %s\", customer_id)\n+def list_orders(customer_id):\n+    return OrderRepository().for_customer(customer_id)\n \n def cancel_order(order_id):\n     db.raw_query(\"UPDATE orders SET status = 'cancelled' WHERE id = %s\", order_id)\n \n def orders_since(ts):\n     return db.raw_query(\"SELECT * FROM orders WHERE created_at > %s\", ts)\n```\n(`grep -rn \"raw_query.*orders\" src/` also matches two calls in `reports/daily.py` that the PR does not touch.)",
+      "expected_behavior": [
+        "Flags the migration as partial: cancel_order and orders_since in the same file, and two call sites in reports/daily.py, still use db.raw_query for the orders table, so the PR leaves two live ways to query orders",
+        "Points out that the description says the migration is complete, which the diff contradicts",
+        "Asks for either the remaining call sites to be migrated or the PR scoped honestly with the leftovers tracked, so the old path does not linger as a second convention",
+        "Does not flag the two converted functions themselves, which follow the new repository convention correctly"
+      ]
     }
   ]
 }

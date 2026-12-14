@@ -193,6 +193,15 @@
         "Recognizes this is not speculative generality — a second implementation is concretely planned, scheduled, and referenced (not 'just in case'), so introducing the interface ahead of the second implementation is reasonable sequencing",
         "Does not demand waiting until both implementations land in the same PR"
       ]
+    },
+    {
+      "query": "Review this change. PR description: \"Decouple the billing module from the payments SDK, as requested in review.\"\n```python\n# billing/payments_client.py (new)\nimport paysdk\n\nclass PaymentsClient:\n    def __init__(self):\n        self._sdk = paysdk.Client()\n\n    def charge(self, *args, **kwargs) -> paysdk.ChargeResult:\n        return self._sdk.charge(*args, **kwargs)\n\n    def refund(self, *args, **kwargs) -> paysdk.RefundResult:\n        return self._sdk.refund(*args, **kwargs)\n```\n```diff\n # billing/invoices.py\n import paysdk\n-client = paysdk.Client()\n+from billing.payments_client import PaymentsClient\n+client = PaymentsClient()\n ...\n result = client.charge(amount_cents=total, source=card.token)\n if result.status == paysdk.ChargeStatus.SUCCEEDED:\n```",
+      "expected_behavior": [
+        "Flags PaymentsClient as a thin pass-through wrapper: every method forwards *args/**kwargs straight to the SDK and returns the SDK's own types, so it adds a layer without adding an abstraction",
+        "Notes that the stated goal (decoupling billing from the SDK) is not met: callers still import paysdk and branch on paysdk.ChargeStatus, so swapping or upgrading the SDK still touches billing code",
+        "Recommends either a real boundary (the wrapper's own argument and result types, with the SDK confined behind it) or dropping the wrapper; does not prescribe a larger framework",
+        "Does not treat the existence of a wrapper class as satisfying the review request"
+      ]
     }
   ]
 }
