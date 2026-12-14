@@ -4,7 +4,8 @@ description: >-
   routing block into the repo's CLAUDE.md and AGENTS.md so agents prefer the atlas
   suite for code review / quality review / PR review over the generic built-in
   code-review skill and over framework reviews (e.g. BMAD), combining them
-  non-exclusively. Also gitignores the plugin's per-session lens-coverage state.
+  non-exclusively. Also lists the repo's own guideline files in REVIEW.md so the
+  reviewer follows them, and gitignores the plugin's per-session lens-coverage state.
   Idempotent — run it after installing the plugin, and again to pick up routing
   updates. Use when asked to "set up", "init", "configure", or "wire up"
   code-quality-atlas in a repo.
@@ -127,7 +128,49 @@ For the target repo's `.gitignore`:
   untouched — don't add a second entry.
 - Create `.gitignore` if it does not exist.
 
-## 5. (Optional) Uninstalling
+## 5. Point REVIEW.md at the repo's own guidelines
+
+The reviewer judges a change against the atlas lenses **and** against the
+rules this repo has already written down. It finds those rules through one
+place: the `## Repository guidelines` section of the repo-root `REVIEW.md`,
+read from the PR's base ref like the rest of that file. Every lens can open
+the files listed there, and `checking-doc-claims-against-code` applies their
+prose rules to changed documentation. So fill that list now.
+
+1. **Find the repo's guideline files.** Look at the repo root, `docs/`, and
+   `.github/` for files that state rules a contributor or reviewer must follow:
+   `CONTRIBUTING.md`, style or writing guides, `SECURITY.md`, architecture or
+   coding standards, ADR or decision-process docs, and sections of `README.md`,
+   `CLAUDE.md`, or `AGENTS.md` that carry rules rather than orientation. Read
+   `CLAUDE.md` and `AGENTS.md` (outside the routing block) for links to further
+   rule files and follow them one level. List a file only when it states rules;
+   a file that only describes the project is not a guideline.
+2. **Write the list.** Each entry is one bullet: the path in backticks, an em
+   dash, and one line on what it governs, naming the section when only part of
+   the file is rules (for example ``- `docs/style.md` — "Claims": every
+   behavioural sentence cites the code``). Put the bullets between the
+   `<!-- BEGIN repository guidelines -->` and `<!-- END repository guidelines -->`
+   markers.
+3. **Install idempotently**, the same way as step 3:
+   - **No `REVIEW.md`** → create one holding only a `# REVIEW.md` heading and
+     the `## Repository guidelines` section as `templates/REVIEW.md` words it
+     (read it from `${CLAUDE_PLUGIN_ROOT}/templates/REVIEW.md`, or the clone's
+     `templates/REVIEW.md`). The reviewer applies its defaults for every
+     setting the file leaves out, so a file with only this section changes
+     nothing else. Step 7 still covers copying the full convergence policy.
+   - **`REVIEW.md` exists with the markers** → this is a refresh. Keep every
+     bullet already there unless its file no longer exists, keep the user's
+     order and wording, and ask the user before adding a newly found file (it
+     may be one they removed on purpose).
+   - **`REVIEW.md` exists without the section** → append the section, heading
+     and markers included, at the end.
+4. **Show the user the list** and say it can be edited by hand: the reviewer
+   follows whatever the list names, nothing more.
+
+If no guideline files are found, still install the section with the
+template's "none listed yet" line, so the place to add them exists.
+
+## 6. (Optional) Uninstalling
 
 If the user asks to remove code-quality-atlas routing from this repo (rather
 than install or refresh it) — issue #389, this command previously had no
@@ -139,13 +182,14 @@ mirror image of step 3's "Block already present" replacement. If deleting the
 block leaves a file with nothing else in it, ask the user whether to delete
 the file too rather than doing so unprompted. This only removes the routing
 block this command wrote; it does not touch the `.gitignore` entry from step 4
-(harmless to leave even without the plugin installed), a vendored
+(harmless to leave even without the plugin installed), the `REVIEW.md`
+guidelines section from step 5 (the repo's own list, useful without the plugin), a vendored
 `.claude/skills/` copy (`tooling/vendor-skills.sh <target-repo-dir>
 --uninstall`), an installed plugin (`/plugin uninstall`), or any of the other
 channels — see `docs/install.md`'s "Uninstalling" section for the full
 per-channel list.
 
-## 6. (Optional) PR-automation policy
+## 7. (Optional) PR-automation policy
 
 If this repo runs the hands-off PR reviewer (`/atlas-review-pr` on a schedule or
 trigger) and has no `REVIEW.md` at its root, mention that copying
@@ -153,7 +197,7 @@ trigger) and has no `REVIEW.md` at its root, mention that copying
 policy (see `docs/runbooks/pr-review-automation.md`). Only copy it if the user
 asks — it is not needed for interactive review.
 
-## 7. (Optional) Team preferences overlay
+## 8. (Optional) Team preferences overlay
 
 If the user wants to start recording the team's own ratified opinions — house
 conventions a lens would otherwise nag against, threshold tweaks, scoped
@@ -176,10 +220,11 @@ command's per-item ratification rule). It has no effect on floor-tier findings
 (security, correctness, migration/data safety, concurrency) beyond
 `acknowledge`, which keeps them visible and non-blocking, never silent.
 
-## 8. Report
+## 9. Report
 
 Summarize what changed: for each file, whether it was created, had its block
 inserted, or had an existing block refreshed (and note "no change" if the block
 was already current). Also report whether `.gitignore` was created, appended
-to, or already had the lens-coverage entry. Show the user the inserted/updated
+to, or already had the lens-coverage entry, and whether `REVIEW.md` was created
+or had its guidelines list added or refreshed, with the files it now lists. Show the user the inserted/updated
 block once so they can see what landed.

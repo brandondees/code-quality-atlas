@@ -11,6 +11,7 @@ auditing-deployment-and-trust-boundaries
 auditing-documentation-health
 auditing-enforcement-and-meta-artifacts
 auditing-infrastructure-as-code
+checking-doc-claims-against-code
 checking-idioms-and-consistency
 checking-restraint
 choosing-review-lenses

@@ -377,6 +377,26 @@ merges, and it stops on an unusable line instead of ignoring it.
 # review_verify_commands: {python} -m pytest --collect-only -q   # example — the commands that prove the environment works; checked by the validator, not yet run by a review
 ```
 
+## Repository guidelines
+
+The reviewer applies this repo's own written rules alongside the atlas
+lenses, and this list is where it finds them. Name every repo-level file that
+states rules a change should follow (a contributing guide, writing or style
+rules, coding or architecture standards, a security policy, the rule-bearing
+parts of `CLAUDE.md` or `AGENTS.md`), one bullet each: the path, then what it
+governs, naming the section when only part of the file is rules. Each lens
+opens the listed files that bear on its checks, and
+`checking-doc-claims-against-code` applies their prose rules to changed
+documentation, citing the rule it applies. A rule nobody lists here is not
+applied by name. `/code-quality-atlas:atlas-init` fills this list when it sets
+up a repo and refreshes it when re-run; edit it by hand at any time. Like the
+rest of this file, the list is read from the PR's base ref, so a PR cannot add
+or remove a rule for its own review.
+
+<!-- BEGIN repository guidelines -->
+- *(none listed yet: run `/code-quality-atlas:atlas-init`, or add a `` `path` — what it governs `` line here)*
+<!-- END repository guidelines -->
+
 ## Scope discipline
 
 - Review only the files in the PR's diff, never the whole repo (that's what the

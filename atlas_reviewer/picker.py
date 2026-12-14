@@ -173,7 +173,8 @@ _BREADTH = {
         "auto-includes include, for a decision-record or decisions-log "
         "change, reviewing-decision-lifecycle (the guideline adds "
         "auditing-decision-record-currency when the change touches an "
-        "existing record rather than authoring a new one) and, for a "
+        "existing record rather than authoring a new one); for any change "
+        "touching documentation, checking-doc-claims-against-code; for a "
         "docs-only change, auditing-documentation-health; for a rename or "
         "restructuring, the guideline's restructuring route runs "
         "reviewing-module-design and reviewing-naming-and-readability, "
@@ -389,6 +390,19 @@ def _is_docs(path: str) -> bool:
     return risk_tier(path) is DOCS
 
 
+# Legal texts sit in the docs tier but assert nothing about how the code
+# behaves, so they alone do not ask for the claims check.
+_LEGAL_TEXTS = ("license", "notice", "copying")
+
+
+def _is_prose(path: str) -> bool:
+    """A documentation path whose sentences can claim how the system
+    behaves: the docs tier, decision records included, less the legal
+    texts."""
+    name = PurePosixPath(path.lower()).name
+    return _is_docs(path) and not name.startswith(_LEGAL_TEXTS)
+
+
 def guideline_shapes(
     paths: tuple[str, ...], *, scrub: Callable[[str], str], diff: str = ""
 ) -> tuple[str, ...]:
@@ -413,6 +427,14 @@ def guideline_shapes(
             "the guideline auto-includes reviewing-decision-lifecycle, plus "
             "auditing-decision-record-currency when an existing record is "
             "edited rather than a new one authored"
+        )
+    prose = tuple(p for p in paths if _is_prose(p))
+    if prose:
+        shown = _shape_paths(prose, scrub)
+        shapes.append(
+            f"documentation is touched ({shown}): the guideline auto-includes "
+            "checking-doc-claims-against-code, with or without code in the "
+            "same change"
         )
     if paths and all(_is_docs(p) for p in paths) and len(decisions) < len(paths):
         shapes.append(
@@ -441,12 +463,14 @@ def guideline_shapes(
 DECISION_LENS = "reviewing-decision-lifecycle"
 DECISION_CURRENCY_LENS = "auditing-decision-record-currency"
 DOCS_HEALTH_LENS = "auditing-documentation-health"
+DOC_CLAIMS_LENS = "checking-doc-claims-against-code"
 MODULE_DESIGN_LENS = "reviewing-module-design"
 NAMING_LENS = "reviewing-naming-and-readability"
 _AUTO_WHY = {
     DECISION_LENS: "auto-included: a decision record or the decisions log is touched",
     DECISION_CURRENCY_LENS: "auto-included: an existing decision record is edited",
     DOCS_HEALTH_LENS: "auto-included: every changed path is documentation",
+    DOC_CLAIMS_LENS: "auto-included: documentation is touched",
     MODULE_DESIGN_LENS: "auto-included: the diff renames files",
     NAMING_LENS: "auto-included: the diff renames files",
 }
@@ -515,8 +539,9 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
     shapes present, in the order the facts are stated: a decision record
     or the decisions log pulls in reviewing-decision-lifecycle, plus
     auditing-decision-record-currency when an existing record is edited
-    rather than a new one authored; a docs-only change pulls in
-    auditing-documentation-health; a rename pulls in the restructuring
+    rather than a new one authored; any change touching documentation
+    other than legal texts pulls in checking-doc-claims-against-code; a
+    docs-only change pulls in auditing-documentation-health; a rename pulls in the restructuring
     route's reviewing-module-design and reviewing-naming-and-readability.
     These are what the controller enforces itself (the picker is only
     told the facts), so the detection shares `guideline_shapes`'s own
@@ -527,6 +552,8 @@ def shape_auto_includes(paths: tuple[str, ...], *, diff: str = "") -> tuple[str,
         names.append(DECISION_LENS)
         if any(_edits_existing(p, diff) for p in decisions):
             names.append(DECISION_CURRENCY_LENS)
+    if any(_is_prose(p) for p in paths):
+        names.append(DOC_CLAIMS_LENS)
     if paths and all(_is_docs(p) for p in paths) and len(decisions) < len(paths):
         names.append(DOCS_HEALTH_LENS)
     if _RENAME_FROM.findall(diff):

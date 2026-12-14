@@ -1,4 +1,4 @@
-taxonomy_version: v0.14
+taxonomy_version: v0.15
 skills:
   - name: hunting-silent-failures
     description: >
@@ -603,6 +603,39 @@ skills:
     eval_min: 22
     built_from:
       - { category: 44, source: docs/research/cluster-7-product.md#44 }
+
+  - name: checking-doc-claims-against-code
+    description: >
+      Checks that what changed documentation says the system does is what the
+      code does: for each added or edited sentence that asserts behaviour
+      (always, never, nothing, only, by default, falls back to, takes
+      precedence, holds no) in a README, docs page, plan, decision record,
+      research write-up, changelog, or agent-instructions file, finds the code
+      it describes at the reviewed head and verifies it; searches for the
+      counterexample to every absence claim; traces precedence and fallback
+      order through the resolver; checks summaries, headings, and results
+      lines against the tables and sections they summarize; finds prose the
+      diff's behaviour change made false; and applies the repo's own writing
+      rules from the guideline files its REVIEW.md points to. Use when a change
+      adds or edits documentation, plans, decision records, or READMEs, with or
+      without code. Skip prose that makes no behavioural claim. Repo-wide doc
+      health is #22's, code comments #7's, the PR description #24's.
+    picker: >
+      Is what the docs now say true? Behavioural claims checked against the
+      code, absence claims against a counterexample search, summaries against
+      their own tables.
+    shape: diff
+    design: true
+    wave: 8
+    # P7 from the 2026-12-12 missed-findings report: claims in prose the code
+    # does not honour were the largest miss bucket on this repo's own PRs.
+    # Built with the same A-E scenario groups the Q21 campaign settled on:
+    # A design/plan docs, B core claim checks, C delegate/route, D
+    # adversarial, E precision (no finding). See docs/decisions/ for the
+    # landing decision.
+    eval_min: 20
+    built_from:
+      - { category: 46, source: docs/research/cluster-6-evolution.md#46 }
 
   - name: finding-maintainability-hotspots
     description: >
@@ -1967,11 +2000,23 @@ router:
             fixes, and bumps, which owe no hypothesis"
     - when: Logging, metrics, alerts, feature flags, deploy/rollback paths
       run: [reviewing-observability-and-operability, sweeping-for-security]
+    - when: Any change that adds or edits prose asserting how the system
+            behaves — a README, a `docs/**` page, a plan or design doc, a
+            decision record, a research write-up, a changelog, or an
+            agent-instructions file — whether it ships with code or alone
+      run: [checking-doc-claims-against-code]
+      note: "the claims-versus-code check — each changed behavioural sentence
+            verified against the code at the head, absence claims against a
+            counterexample search, summaries against what they summarize, and
+            the repo's own writing rules from the files its REVIEW.md points to.
+            Rides along additively on any change touching documentation (see How
+            to pick), so it does not spend a slot. #22 owns the repo-wide doc
+            audit, #7 code comments, #24 the PR description"
     - when: Tests-only change
       run: [reviewing-test-quality, checking-idioms-and-consistency]
     - when: Docs-only change (README, `docs/**`, comments) that is not itself a
             design doc, plan, spec, ADR, or RFC
-      run: [reviewing-pr-and-process-hygiene]
+      run: [checking-doc-claims-against-code, reviewing-pr-and-process-hygiene]
       note: "a spec/ADR/RFC/design-pass file under docs/** is a design doc first
             — use the Design doc row below, not this one (#353); this row is
             for plain documentation edits, where reviewing-pr-and-process-hygiene's
@@ -1993,7 +2038,7 @@ router:
     - when: Design doc / plan / RFC (no code yet)
       run: [tracing-correctness-and-invariants, reviewing-concurrency-and-async,
             reviewing-migration-and-data-safety, reviewing-api-contract-safety,
-            reviewing-conceptual-integrity]
+            reviewing-conceptual-integrity, checking-doc-claims-against-code]
       note: "pick by the design's domain, from design-capable (◆) lenses — not
             \"◆ lenses only\": a decision-shaped design doc (an ADR, RFC, or
             deprecation plan) also pairs with reviewing-decision-lifecycle,
@@ -2075,7 +2120,8 @@ router:
             technology adoption, a build-vs-buy or vendor choice, or a
             deprecation / sunset plan
       run: [reviewing-decision-lifecycle, checking-restraint,
-            reviewing-api-contract-safety, reviewing-conceptual-integrity]
+            reviewing-api-contract-safety, reviewing-conceptual-integrity,
+            checking-doc-claims-against-code]
       note: "decision-shaped — reviews the choice and its record (rationale,
             assumptions, exit), not implementation code; pair with the
             design-capable (◆) lenses for the decision's domain.
