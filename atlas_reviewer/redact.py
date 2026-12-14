@@ -62,6 +62,38 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("model-key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")),
     ("aws-key-id", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    # Vendor credentials with a fixed, documented prefix and a body long or
+    # constrained enough that ordinary code and prose do not match. Each
+    # one is a pattern a review would otherwise leave to a lens noticing
+    # the value by eye. Test-mode keys (Stripe `sk_test_`) are left out:
+    # they reach no live account.
+    ("stripe-key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])")),
+    ("gitlab-token", re.compile(r"\bgl(?:pat|dt|rt|ptt)-[A-Za-z0-9_-]{20,}")),
+    ("npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("pypi-token", re.compile(r"\bpypi-AgE[A-Za-z0-9_-]{50,}")),
+    ("huggingface-token", re.compile(r"\bhf_[A-Za-z]{34,}\b")),
+    (
+        "sendgrid-key",
+        re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
+    ),
+    ("shopify-token", re.compile(r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b")),
+    ("digitalocean-token", re.compile(r"\bdo[opr]_v1_[a-f0-9]{64}\b")),
+    ("databricks-token", re.compile(r"\bdapi[a-f0-9]{32}(?:-\d)?\b")),
+    ("fly-token", re.compile(r"\b(?:fm1[ar]|fm2|fo1)_[A-Za-z0-9+/=_-]{40,}")),
+    (
+        "azure-storage-key",
+        re.compile(r"AccountKey=[A-Za-z0-9+/]{86}=="),
+    ),
+    ("age-secret-key", re.compile(r"\bAGE-SECRET-KEY-1[0-9A-Z]{58}\b")),
+    (
+        "chat-webhook",
+        re.compile(
+            r"https://(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/"
+            r"[A-Za-z0-9]{20,}|discord(?:app)?\.com/api/webhooks/\d+/"
+            r"[A-Za-z0-9_-]{60,})"
+        ),
+    ),
     # The controller's Sprites credential, in the shape the operator
     # confirmed the deployed token has: four slash-separated segments,
     # `<org slug>/<numeric org id>/<token id>/<secret>`, every segment
