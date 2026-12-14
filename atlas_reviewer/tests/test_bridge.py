@@ -20,6 +20,7 @@ from atlas_reviewer.bridge import (
     ToolLimits,
     _grep_records,
     call_script,
+    empty_listing_note,
     render,
     run_bridge,
 )
@@ -321,6 +322,21 @@ def test_list_files_reads_a_revision_under_a_prefix(tmp_path):
     assert "src/we:ird.txt" in head.content.text
 
 
+def test_an_empty_listing_says_the_prefix_is_a_whole_path(tmp_path):
+    # A lens passed `package` looking for package.json, got an empty
+    # listing, and reported files that were on main as missing.
+    partial, exact, root = calls(
+        tmp_path,
+        ("list_files", {"prefix": "doc"}),
+        ("list_files", {"prefix": "docs/notes.md"}),
+        ("list_files", {}),
+    )[0]
+    assert partial.content.text == empty_listing_note("doc")
+    assert "not the start of a name" in partial.content.text
+    assert exact.content.text.splitlines() == ["docs/notes.md"]
+    assert "not the start of a name" not in root.content.text
+
+
 def test_every_name_list_files_shows_plainly_reads_back_and_the_rest_are_marked(
     tmp_path,
 ):
@@ -588,8 +604,9 @@ def test_invalid_calls_are_rejected_without_an_exec(tmp_path, tool, args, reason
     results, bridge, sprites, _ = calls(tmp_path, (tool, args))
     (result,) = results
     if reason is None:
+        # A literal path that names nothing: no pathspec magic ran.
         assert result.status is Status.OK
-        assert result.content.text == ""
+        assert result.content.text == empty_listing_note(args["prefix"])
         return
     assert result.status is Status.REJECTED
     assert reason in result.error.text
