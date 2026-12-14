@@ -9,6 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tooling" / "vendor-skills.sh"
+# How many skills a vendoring run copies: one per skills/<name>/SKILL.md,
+# derived so adding a lens does not break the uninstall counts below.
+N_SKILLS = len(list((ROOT / "skills").glob("*/SKILL.md")))
 
 
 def run_vendor(target, *extra_args):
@@ -674,7 +677,7 @@ def test_uninstall_removes_every_vendored_skill_and_the_marker(tmp_path):
 
     result = run_vendor_raw(target, "--uninstall")
     assert result.returncode == 0, result.stderr
-    assert "Uninstalled 44 skill(s)" in result.stdout
+    assert f"Uninstalled {N_SKILLS} skill(s)" in result.stdout
 
     # Every vendored skill, the marker, and the attribution files are gone;
     # an emptied .claude/skills/ is removed too.
@@ -690,7 +693,7 @@ def test_uninstall_dry_run_reports_without_deleting(tmp_path):
     result = run_vendor_raw(target, "--uninstall", "--dry-run")
     assert result.returncode == 0, result.stderr
     assert "(dry-run) would remove: " in result.stdout
-    assert "would remove 44 skill(s)" in result.stdout
+    assert f"would remove {N_SKILLS} skill(s)" in result.stdout
     assert "no files were actually removed" in result.stdout
 
     # Untouched.
