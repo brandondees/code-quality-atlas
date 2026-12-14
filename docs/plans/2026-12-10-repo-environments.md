@@ -7,7 +7,10 @@ as D1203. Q2 answered the same day: explicit commands plus verify
 first (D1208, which adds `review_verify_commands:` and the owner-side
 validator). Q4 answered 2026-12-13: generalize the archive now, for
 any language (D1265; §9 has the design). Q5 answered the same day:
-service dependencies are in scope (§9.4). Of the rest, §5's
+service dependencies are in scope (§9.4). §9 corrected the same day
+(D1266): every execution call works in a fresh copy of the PR tree, so
+outputs are linked into each copy, and slice 1 is Node end to end. Of
+the rest, §5's
 first slice and the CI half of validation (§4) are built.**
 Brandon asked for this plan on 2026-12-10, after four consecutive
 diagnostic PRs (#1195, #1198, #1199, #1201) chased why this repo's own
@@ -249,6 +252,25 @@ it Python-only until a real non-Python repo asks.
   leaves `node_modules` in that neutral directory, where the
   checkout's tools never look, and the same goes for `bundle install
   --path vendor/bundle` or a `cargo build` `target/`.
+- **Every execution call works in a fresh copy of the PR tree**
+  (added 2026-12-13, after §9.2 first shipped). `run_tests`, `mutate`
+  and `run_probe` each build a disposable copy of the head tree under
+  the bridge root (`bridge.run_test_script`, `stage_copy_steps`) and
+  remove it afterwards. The runner's `/work` checkout is the probe
+  runner's, not the review's. So there is no one checkout a setup
+  could run in.
+- **Non-Python toolchains are not on the PATH.** Every exec runs under
+  `env -i PATH=/usr/bin:/bin HOME=/tmp` (`runner.MINIMAL_ENV`), and an
+  approved command runs through the no-root shim with that PATH. Only
+  Python has a resolver (`interpreter.py`). A probe on 2026-12-13 found
+  Node under nvm at `/.sprite/languages/node/nvm/versions/node/v24.22.1/bin`
+  on an image with the `/.sprite/languages` layout; the image D1235
+  describes installs languages with mise instead.
+- **A repo can already name its own test commands.**
+  `review_test_commands:` (S7, D88) proposes commands that `run_tests`
+  runs once an installation admin approves them on the settings page.
+  That is the evidence channel a Node repo would use; it needs the
+  toolchain on the PATH and the outputs in the copy.
 
 So "generalize the carrier" is two problems: say which outputs a
 setup produces, and place them where the checkout's tools find them.
@@ -265,23 +287,34 @@ setup phase is what production runs today.
    `~/` as the only extra spelling. The outputs join the spec
    identity. With no such line, today's behavior holds exactly: a
    Python setup's installs land in the interpreter's prefix.
-2. **Setup runs where the review will look.** The setup working
-   directory becomes the checkout's own path, holding only the
-   declared files, with `HOME` set to the runner's home. The source
-   unpack then merges the PR's files into that directory instead of
-   creating it fresh, so the outputs stay where they were made. A
-   path a tool embeds at install time is the path the review sees,
-   and nothing is relocated. Two cases the merge must settle:
-   - *A declared setup file the PR deletes.* The setup files come
-     from the default branch, so the merge removes every declared
-     setup file the PR's tree does not carry. The checkout's file set
-     then matches the PR, and the outputs are untouched.
-   - *A PR file under a declared output path* (a tracked file inside
-     `node_modules`). The PR's file can't be shown without
-     overwriting the output, and the output can't be kept without
-     hiding the PR's file. So the review treats its environment as
-     `failing`: it runs without tool evidence under the §5 banner
-     (D1203), and the note names the colliding path.
+2. **Outputs are linked into every copy** (revised 2026-12-13; the
+   first version ran setup in the checkout's path, which the per-call
+   copies in §9.1 rule out). Setup still runs in its neutral
+   directory. Before the deny-all flip, the runner moves each
+   checkout-relative output to a fixed outputs root, so a fork of a
+   prepared base finds it at the same path. The root is owned by the
+   runner's root user, and the move strips group and other write bits
+   from everything under it, so no file there is writable by the
+   non-root user the tests run as, whatever mode the setup left. Each execution copy then gets its own hard-linked tree of
+   each output at the output's path (`cp -al`, or a full copy when the
+   root and the copy are on different filesystems), not one symlink
+   into the root. A hard link shares its file's inode, so a mode
+   change on the copy's link changes the root's file: the placement
+   runs after the copy's own `chmod -R a+rwX` in
+   `stage_copy_steps`, never before it, and nothing changes modes or
+   owners in the copy after it. Slice 1's tests pin that order and
+   check that the root's files are not writable by others. Two things
+   follow. A relative symlink inside an
+   output, such as npm's workspace link
+   `node_modules/@s/foo -> ../../packages/foo`, resolves inside the
+   copy, against the PR's own package. And what a run writes stays in
+   its own copy: it cannot change the shared files in place and it
+   cannot add to the root, so a baseline run's writes never reach the
+   mutant's copy. Home-relative outputs need no step: setup and the
+   tools share `HOME=/tmp`. If the PR tracks a file at or under an
+   output's path, placing the output would hide the PR's file, so that
+   call refuses and names the path, the way a call is refused today
+   when the environment didn't build.
 3. **Format 2 manifest.** The manifest lists its payload roots, each
    a kind (`toolchain`, `checkout` or `home`) and a relative path.
    A `python` block (`base_interpreter`, `venv_path`) appears only
@@ -299,18 +332,24 @@ setup phase is what production runs today.
    format 2 manifest is checked against, and any raise is a
    decision of its own, recorded with the measured sizes that
    justify it.
+6. **Toolchains on the PATH.** The runner resolves each supported
+   language's bin directory the way it resolves Python: from fixed
+   image layouts, newest version, trusted by path. Node comes first,
+   with the nvm layout probed above and the mise layout D1235
+   describes. A resolved bin directory goes ahead of `/usr/bin:/bin`
+   for setup commands, verify commands and approved test commands.
+   A layout the resolver doesn't know leaves the PATH as it is today.
 
 ### 9.3 Slices, in order
 
-1. **Outputs on the setup phase.** Add the `review_setup_outputs:`
-   parse and identity, run the setup in the checkout path with `HOME`
-   set, and merge the source unpack into that directory (with §9.2's
-   deletion and collision rules). Widen the command argument grammar
-   to accept relative paths with `/` (still no leading `/` and no
-   `..`), since `bundle install --path vendor/bundle` and similar
-   commands need it and today's grammar refuses `/` in arguments.
-   Mirror all of it in `env_validate`. This alone lets a Node or Ruby
-   repo get tool evidence in production, with no archive involved.
+1. **Node end to end** (Brandon, 2026-12-13, chosen over shipping
+   outputs alone). Add the `review_setup_outputs:` parse and identity,
+   and widen the setup argument grammar to relative paths with `/`
+   (no leading `/`, no `..`). Resolve Node's bin directory and put it
+   on the PATH (§9.2 item 6). Move the outputs to the outputs root and
+   link them into each execution copy (§9.2 item 2). Mirror it in
+   `env_validate`. It's done when a real Node repo's approved
+   `npm test` runs through `run_tests` with no archive involved.
 2. **Format 2 archives.** Add the manifest roots, the parse, the
    multi-root extract (format 1 still read), and the bake on a setup
    Sprite from the CLI.
@@ -370,6 +409,6 @@ tooling in the first version.
 
 This adds a fourth slice after §9.3's three: services on the setup
 phase path (`review_services:`, start after the flip, verify after
-start, the validator's order). It depends on slice 1's checkout-path
-setup, because a service's data directory usually lives under a
-declared output.
+start, the validator's order). It depends on slice 1's outputs root,
+because a service's data directory usually lives under a declared
+output.
