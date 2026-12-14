@@ -2263,8 +2263,10 @@ def _list_view(raw: bytes, prefix: str = "") -> _View:
     the start of a name (`package` for `package.json`) read the empty
     listing as "no such file" and reported files on main as missing."""
     *names, last = raw.split(b"\0")
-    if prefix and not names:
-        return _View(empty_listing_note(prefix), [], last == b"")
+    if prefix and not raw:
+        # Only a truly empty stream: a first name cut short by the byte
+        # cap leaves no complete record, but the path does exist.
+        return _View(empty_listing_note(prefix), [], True)
     return _View("\n".join(map(_listed, names)), [], last == b"")
 
 

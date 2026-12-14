@@ -19,6 +19,7 @@ from atlas_reviewer.bridge import (
     Status,
     ToolLimits,
     _grep_records,
+    _list_view,
     call_script,
     empty_listing_note,
     render,
@@ -335,6 +336,13 @@ def test_an_empty_listing_says_the_prefix_is_a_whole_path(tmp_path):
     assert "not the start of a name" in partial.content.text
     assert exact.content.text.splitlines() == ["docs/notes.md"]
     assert "not the start of a name" not in root.content.text
+
+
+def test_a_first_name_cut_by_the_cap_is_not_reported_missing():
+    cut = _list_view(b"docs", "docs")
+    assert "not the start of a name" not in cut.text
+    assert cut.complete is False
+    assert _list_view(b"", "docs").text == empty_listing_note("docs")
 
 
 def test_every_name_list_files_shows_plainly_reads_back_and_the_rest_are_marked(
