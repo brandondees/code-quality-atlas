@@ -4895,7 +4895,8 @@ if __name__ == "__main__":
     # `python -m` runs this file as __main__. Importing it again under
     # its package name would be a second module, with its own
     # before_send and exception classes. Run the package module's main
-    # so the worker and the poster share one set of objects.
-    from atlas_reviewer.service import main as run_service
+    # so the worker and the poster share one set of objects. Ruff flags
+    # this as a self-import (PLW0406); it's deliberate, not a mistake.
+    from atlas_reviewer.service import main as run_service  # noqa: PLW0406
 
     sys.exit(run_service())

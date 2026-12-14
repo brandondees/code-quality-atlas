@@ -3,7 +3,7 @@ mypy>=2.4.1
 pytest>=9.2.0
 pytest-cov>=7.0.0
 pytest-xdist>=3.8.0
-ruff>=0.17.6
+ruff>=0.17.7
 types-PyYAML>=6.0.12.20261206
 PyJWT[crypto]>=2.10.1
 
