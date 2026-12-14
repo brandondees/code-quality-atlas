@@ -1019,8 +1019,8 @@ def review_lens(
     proposals (config slice S7, D88) and the approval channel they become
     requests on; the decided channel is pre-approval (D88's update:
     installation admins pre-approve on the S10 settings page, part B --
-    no live approval during a review), and the production default
-    approves nothing until part B lands."""
+    no live approval during a review); until part B lands the live
+    review passes the operator's `PreApproved` set (D1278)."""
     funding = noted_funding_source()
     resolved = limits.resolve()
     declared = getattr(model, "per_call", None)
@@ -1213,8 +1213,8 @@ def review_lenses(
     The decided channel is pre-approval (D88's update): installation
     admins pre-approve a repo's extra commands on the S10 settings page
     (part B), the run reads that pre-approved set once at start, and
-    there is no live approval during a review -- the production default
-    approves nothing until part B lands. A proposal is never
+    there is no live approval during a review -- until part B lands the
+    live review passes the operator's `PreApproved` set (D1278). A proposal is never
     auto-granted: a blocked `run_tests` command routes to the channel,
     every outcome other than an explicit approval denies, and an
     approved addition lives in run-scoped state that dies with the lens
@@ -3102,8 +3102,8 @@ def _review_one(
     # per lens run: the proposals the repo's default-branch config named,
     # the channel they become requests on (the decided channel is
     # pre-approval -- installation admins pre-approve on the S10 settings
-    # page, part B; no live approval during a review -- and the production
-    # default approves nothing until it lands), and the run's own wall and
+    # page, part B; no live approval during a review -- the live review
+    # passes the operator's PreApproved set until it lands, D1278), and the run's own wall and
     # dollar bounds as the
     # wait's limits. The gate and its approved set live and die with this
     # lens run's runner -- an approval is never carried to another lens's

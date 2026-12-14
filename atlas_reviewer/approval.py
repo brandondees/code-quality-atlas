@@ -19,10 +19,10 @@ settings page (part B), the run reads that pre-approved, installation-
 scoped set once at run start, and **there is no live approval during a
 review** -- every proposal the run's allow-list does not carry
 pre-approved is denied and named as an unapproved gap, and nothing asks a
-live operator mid-run. Until part B lands, nothing is pre-approved, so
-the production default stays `NeverApproved`, a channel that never
-approves: on a deployed service every blocked command is denied and named
-as an unapproved gap, and no proposal is ever granted. The port stays as
+live operator mid-run. Until part B lands, the operator pre-approves
+names in `ATLAS_PREAPPROVED_TEST_COMMANDS` and the live review asks
+`PreApproved` (D1278); `NeverApproved`, which never approves, is the
+default when a caller passes no channel. The port stays as
 the seam part B backs with that set; a channel implementation should
 answer by the deadline it is given (on the caller's clock scale), and any
 exception it raises denies fail-closed. The gate does not trust the
@@ -136,7 +136,9 @@ ENV_PREAPPROVED_TEST_COMMANDS = "ATLAS_PREAPPROVED_TEST_COMMANDS"
 def preapproved_commands(value: str | None, repo: str) -> frozenset[str]:
     """The proposal names `value` pre-approves for `repo`. The repo
     matches case-insensitively, as GitHub names do; the command matches
-    the proposal name exactly once its surrounding blanks are trimmed.
+    the proposal name exactly once its blanks are trimmed and interior
+    runs collapsed to one space. `;` separates entries, so a command
+    holding one cannot be pre-approved.
     An entry without `=`, with an empty side, or for another repo grants
     nothing, so a malformed value can only narrow what runs."""
     names: set[str] = set()
