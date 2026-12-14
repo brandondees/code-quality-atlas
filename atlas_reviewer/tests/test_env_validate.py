@@ -456,3 +456,19 @@ def test_a_checkout_that_already_has_the_output_fails_by_name(tmp_path):
     assert record.state == "failing"
     assert "already has node_modules" in record.note
     assert not (repo / "node_modules").is_symlink()
+
+
+def test_parents_the_placement_created_are_removed_again(tmp_path):
+    class BuildsNested(FakeCommands):
+        def run(self, argv, *, cwd):
+            if argv[-1] == "install":
+                (cwd / "vendor" / "bundle").mkdir(parents=True)
+            return super().run(argv, cwd=cwd)
+
+    setup = SetupRead((("bundle", "install"),), (), outputs=("vendor/bundle",))
+    record, neutral, repo = _validate(
+        tmp_path, BuildsNested(), setup=setup, verify=NPM_VERIFY, files={}
+    )
+    assert record.state == "validated", record.note
+    assert not (repo / "vendor").exists()
+    assert (neutral / "vendor" / "bundle").is_dir()

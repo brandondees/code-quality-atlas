@@ -374,7 +374,7 @@ def validate(
 
 def _place_outputs(
     outputs: Sequence[str], neutral_dir: Path, repo_root: Path
-) -> tuple[list[tuple[Path, Path]], str]:
+) -> tuple[list[tuple[Path, Path, list[Path]]], str]:
     """Moves each declared checkout-relative setup output (D1266) from
     the neutral directory into the checkout for the verify commands, the
     way a runner places them into each execution copy -- moved, not
@@ -384,7 +384,7 @@ def _place_outputs(
     already has the path (or a symlink on the way to it), is the failure
     a runner would refuse by: the problem names it, and nothing stays
     moved."""
-    moved: list[tuple[Path, Path]] = []
+    moved: list[tuple[Path, Path, list[Path]]] = []
     for out in relative_outputs(outputs):
         source = neutral_dir / out
         target = repo_root / out
@@ -403,16 +403,22 @@ def _place_outputs(
         if problem:
             _return_outputs(moved)
             return [], problem
+        created = [p for p in reversed(target.parents) if not p.exists()]
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(source, target)
-        moved.append((target, source))
+        moved.append((target, source, created))
     return moved, ""
 
 
-def _return_outputs(moved: Sequence[tuple[Path, Path]]) -> None:
-    """Moves each placed output back where the setup built it."""
-    for target, source in moved:
+def _return_outputs(moved: Sequence[tuple[Path, Path, list[Path]]]) -> None:
+    """Moves each placed output back where the setup built it, and
+    removes the parent directories its placement created, deepest
+    first, when they are empty again."""
+    for target, source, created in reversed(moved):
         shutil.move(target, source)
+        for parent in reversed(created):
+            with contextlib.suppress(OSError):
+                parent.rmdir()
 
 
 class UsageError(Exception):

@@ -15,8 +15,9 @@ Node lives under nvm (`/.sprite/languages/node/nvm/versions/node/v*/bin`,
 with `/.sprite/bin/node` a bash shim that sources nvm), and D1235's
 production image keeps its languages under mise
 (`/usr/local/share/mise/installs/<lang>/<version>/bin`). The preamble
-picks the newest version directory, across both layouts, that holds an
-executable `node`, and binds `atlas_tc_path` to it with a trailing
+takes the layouts in order -- the image's own nvm first, then mise --
+and within the first layout that has one, the newest version directory
+that holds an executable `node`; it binds `atlas_tc_path` to it with a trailing
 colon -- or to nothing, so a runner without Node keeps exactly the PATH
 it had.
 
@@ -36,8 +37,8 @@ from collections.abc import Sequence
 # A home-relative output; `repo_config` parses the line with this prefix.
 HOME_OUTPUT_PREFIX = "~/"
 
-# Newest first across both layouts; a directory counts only when it holds
-# an executable `node`.
+# Tried in this order; within a layout the newest version wins, and a
+# directory counts only when it holds an executable `node`.
 NODE_BIN_GLOBS = (
     "/.sprite/languages/node/nvm/versions/node/v*/bin",
     "/usr/local/share/mise/installs/node/*/bin",
@@ -51,16 +52,22 @@ OUTPUT_COLLISION_EXIT = 86
 
 
 def toolchain_path_preamble(globs_in: Sequence[str] = NODE_BIN_GLOBS) -> str:
-    """Binds `atlas_tc_path` to the newest Node bin directory with a
-    trailing colon, or to the empty string. Prefix a PATH with
-    `"$atlas_tc_path"` to put the toolchain first. The globs are
-    controller constants (tests pass their own), left unquoted so the
-    shell expands them."""
-    globs = " ".join(globs_in)
+    """Binds `atlas_tc_path` to a Node bin directory with a trailing
+    colon, or to the empty string: the globs are tried in order, and the
+    first that matches a directory holding an executable `node` wins,
+    newest version first within it (`sort -V`, so v24 beats v9). An
+    image carrying both layouts uses its first, whatever versions the
+    second has. Prefix a PATH with `"$atlas_tc_path"` to put the
+    toolchain first. The globs are controller constants (tests pass
+    their own), quoted for the outer loop and expanded by the inner
+    `ls`."""
+    globs = " ".join(shlex.quote(g) for g in globs_in)
     return (
         "atlas_tc_path=; "
-        f"for d in $(ls -d {globs} 2>/dev/null | sort -rV); do "
-        'if [ -x "$d/node" ]; then atlas_tc_path="$d:"; break; fi; done; '
+        f"for g in {globs}; do "
+        '[ -n "$atlas_tc_path" ] && break; '
+        "for d in $(ls -d $g 2>/dev/null | sort -rV); do "
+        'if [ -x "$d/node" ]; then atlas_tc_path="$d:"; break; fi; done; done; '
     )
 
 

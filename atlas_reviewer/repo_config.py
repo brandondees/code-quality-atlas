@@ -138,12 +138,14 @@ Today's keys:
   setup phase with the note that says so -- never a PR-named file, and
   nothing of the PR ever reaches the setup phase.
 
-- `review_setup_outputs:` (D1265) -- the paths a setup leaves that the
-  review's tools need: relative to the checkout (`node_modules`,
-  `vendor/bundle`), or to the runner's home with `~/` (`~/.cargo`).
-  When the line is present the setup runs in the checkout's own
-  directory, and the source unpack keeps the checkout outputs instead
-  of removing them with everything else. A setup argument token may
+- `review_setup_outputs:` (D1265, D1266, D1267) -- the paths a setup
+  leaves that the review's tools need: relative to the checkout
+  (`node_modules`, `vendor/bundle`), or to the runner's home with `~/`
+  (`~/.cargo`). The setup still runs in its neutral directory; before
+  the deny-all flip each checkout-relative output moves under
+  `/tmp/atlas-outputs`, and every copy `run_tests` and the grounding
+  pass build gets its own hard-linked tree of it (`env_paths`). A home
+  output stays where it was built. A setup argument token may
   also carry a relative path with `/` (`--path vendor/bundle`), never
   absolute and never traversing. Same read source and same fail-open
   rule as the commands line.

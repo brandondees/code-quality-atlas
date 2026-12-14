@@ -66,6 +66,14 @@ def test_the_preamble_skips_a_directory_without_an_executable_node(tmp_path):
     assert done.stdout == f"{older}:"
 
 
+def test_the_first_layout_with_node_wins_over_a_newer_one_later(tmp_path):
+    nvm = node_dir(tmp_path / "nvm", "v18.1.0")
+    node_dir(tmp_path / "mise", "24.1.0")
+    globs = (f"{tmp_path}/nvm/v*/bin", f"{tmp_path}/mise/*/bin")
+    done = sh(toolchain_path_preamble(globs) + 'printf %s "$atlas_tc_path"')
+    assert done.stdout == f"{nvm}:"
+
+
 def test_no_toolchain_leaves_the_path_exactly_as_it_was(tmp_path):
     globs = (f"{tmp_path}/absent/v*/bin",)
     done = sh(
