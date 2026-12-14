@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The diff link map (D-touch-map): which other files use what this pull
+"""The diff link map (D1280): which other files use what this pull
 request changed, as one fenced context block for every lens's first turn.
 
 Many accepted findings on our own pull requests name two places in the

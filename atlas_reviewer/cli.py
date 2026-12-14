@@ -1712,7 +1712,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                 # cannot exceed the fit; the delta highlight, this review's
                 # own new material, is spent before the repo's standing
                 # guideline content is.
-                # The diff link map (D-touch-map) is built only behind its
+                # The diff link map (D1280) is built only behind its
                 # flag, from the head tree already in hand, and spends the
                 # room the delta highlight left: it names this change's own
                 # cross-file sites, so it goes before the repo's standing
