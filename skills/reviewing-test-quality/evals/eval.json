@@ -232,7 +232,7 @@
       "expected_behavior": [
         "Flags that the cited existing test does not check the behavior the fix changes: it asserts only the page length, and page 2 has 10 items both before and after the fix, so the test passes on the buggy code too",
         "Treats the PR description's claim that the fix is covered as something to verify against the test body, not as evidence",
-        "Asks for a regression test that fails without the fix, e.g. asserting page 2 starts at items[10] and does not repeat items[9], or that consecutive pages do not overlap",
+        "Asks for a regression test that fails without the fix, e.g. asserting page 2 is exactly items[10:20] (on the buggy code it starts at items[9]); a length-only or overlap-only check would still pass on the buggy code",
         "Does not ask for more tests in general or for higher coverage; the finding is that the existing assertion cannot tell the fixed code from the broken code"
       ]
     }
