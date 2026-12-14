@@ -396,9 +396,10 @@ rules, coding or architecture standards, a security policy, the rule-bearing
 parts of `CLAUDE.md` or `AGENTS.md`), one bullet each: the path, then what it
 governs, naming the section when only part of the file is rules.
 `checking-doc-claims-against-code` opens the listed files and applies their
-prose rules to changed documentation, citing the rule it applies; the other
-lenses see this list as part of this file's text and do not open the files
-themselves. A rule nobody lists here is not applied by name.
+prose rules to changed documentation, citing the rule it applies. The other
+lenses do not open the files: in the reviewer service each lens is given this
+file's text, list included, while the `/atlas-review-pr` command reads this
+file itself and does not hand it to each lens. A rule nobody lists here is not applied by name.
 `/code-quality-atlas:atlas-init` fills this list when it sets up a repo and
 refreshes it when re-run; edit it by hand at any time. The list itself comes
 from the base side, never the PR head (the `/atlas-review-pr` command reads

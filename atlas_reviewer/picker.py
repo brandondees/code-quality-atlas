@@ -392,9 +392,13 @@ def _is_docs(path: str) -> bool:
 
 # Legal texts sit in the docs tier but assert nothing about how the code
 # behaves, so they alone do not ask for the claims check: LICENSE, NOTICE
-# and COPYING, bare or as `.md`/`.txt`, and variants like LICENSE-MIT. A
-# prose file that merely starts with the word (license-faq.md) is not one.
-_LEGAL_TEXT = re.compile(r"(license|notice|copying)(\.(md|txt)|-[\w.-]+(?<!\.md))?")
+# and COPYING, bare or as `.md`/`.txt`, and variants like LICENSE-MIT or
+# LICENSE-CC-BY-4.0. A prose file that merely starts with the word
+# (license-faq.md, notice-of-changes.txt) is not one: a `-` variant may
+# carry no `.md`/`.txt`/`.rst`/`.adoc` extension.
+_LEGAL_TEXT = re.compile(
+    r"(license|notice|copying)(\.(md|txt)|-[\w.-]+(?<!\.md)(?<!\.txt)(?<!\.rst)(?<!\.adoc))?"
+)
 
 
 def _is_prose(path: str) -> bool:

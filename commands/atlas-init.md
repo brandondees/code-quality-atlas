@@ -135,8 +135,9 @@ rules this repo has already written down. It finds those rules through one
 place: the `## Repository guidelines` section of the repo-root `REVIEW.md`,
 read from the base side like the rest of that file, never the PR head.
 `checking-doc-claims-against-code` opens the files listed there and applies
-their prose rules to changed documentation; the other lenses see the list as
-part of `REVIEW.md`'s text. So fill that list now.
+their prose rules to changed documentation. The other lenses do not open
+the files (the reviewer service gives each lens `REVIEW.md`'s text; the
+`/atlas-review-pr` command does not). So fill that list now.
 
 1. **Find the repo's guideline files.** Look at the repo root, `docs/`, and
    `.github/` for files that state rules a contributor or reviewer must follow:
