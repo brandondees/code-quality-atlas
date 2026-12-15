@@ -167,8 +167,12 @@ value carries.
 The child also receives the model settings when they are set on the
 Machine. They are not secrets, and they do not belong in `service.env`.
 `ATLAS_FUNDING_SOURCES` is one of those settings: a JSON array naming
-the OpenRouter keys an operator review spends, in order. The key
-variables that array names belong in the secret file. Unset, the
+the OpenRouter keys an operator review spends, in order. A source with
+`"kind": "opencode-go"` is an OpenCode Go subscription instead (D1288):
+it takes `name`, `key_env`, `model_filter` (one exact OpenRouter id) and
+`wire_model` (Go's id for it), and no providers, ZDR flag or ceiling. List
+it ahead of an OpenRouter source to spend it first. The key variables
+that array names belong in the secret file. Unset, the
 service keeps today's single `ATLAS_OPENROUTER_API_KEY` and today's
 route. A source that refuses stays skipped until the process restarts,
 and a restart probes it again, so a topped-up key is used on the next

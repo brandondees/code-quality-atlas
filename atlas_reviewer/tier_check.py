@@ -62,6 +62,9 @@ def _routes(
     base = model_route(env, model=model)
     if sources is None:
         return [("", base)]
+    # An OpenCode Go source is not an OpenRouter route: its child runs on
+    # the tenant-endpoint client, which applies no tier, so there is no
+    # endpoint list to read for it (D1288).
     return [
         (
             f" on funding source {source.name}",
