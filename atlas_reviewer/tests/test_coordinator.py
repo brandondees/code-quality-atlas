@@ -9890,3 +9890,61 @@ def test_the_doc_claims_lens_reads_a_large_diff_in_passes(tmp_path, monkeypatch)
     assert result.coverage_complete
     assert [lens.lens for lens in result.lenses] == [DOC_CLAIMS_LENS] * 2
     assert result.lenses[0].scope == {"calc.py"}
+
+
+def test_a_first_pass_whose_continuation_never_ran_is_not_reuse_eligible(
+    tmp_path, monkeypatch
+):
+    """The first pass read calc.py and settled clean; its continuation for
+    config/keys.py then failed, so keys.py is still unread. The round must
+    not offer the lens for reuse, or a later empty delta would drop the
+    unread file. Mutant: `clean_lenses` taken from entry states alone."""
+    from atlas_reviewer.coordinator import DOC_CLAIMS_PASS_ENV
+    from atlas_reviewer.picker import DOC_CLAIMS_LENS
+    from atlas_reviewer.rounds import RoundLog
+
+    monkeypatch.setenv(DOC_CLAIMS_PASS_ENV, "1")
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            final(lens=DOC_CLAIMS_LENS, digest=body_digest(BODY)),
+        ]
+    )
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    result, _ = _lenses(
+        tmp_path,
+        [DOC_CLAIMS_LENS],
+        model,
+        library=StubLibrary({DOC_CLAIMS_LENS: BODY}),
+        round_log=log,
+    )
+    assert not result.coverage_complete
+    assert result.lenses[0].state is LensState.CLEAN
+    assert log.read().records[-1].clean_lenses == ()
+
+
+def test_a_fully_covered_pass_split_lens_stays_reuse_eligible(tmp_path, monkeypatch):
+    from atlas_reviewer.coordinator import DOC_CLAIMS_PASS_ENV
+    from atlas_reviewer.picker import DOC_CLAIMS_LENS
+    from atlas_reviewer.rounds import RoundLog
+
+    monkeypatch.setenv(DOC_CLAIMS_PASS_ENV, "1")
+    reply = final(lens=DOC_CLAIMS_LENS, digest=body_digest(BODY))
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            reply,
+            tools(("diff_file", {"path": "config/keys.py"})),
+            reply,
+        ]
+    )
+    log = RoundLog(tmp_path / "rounds.jsonl")
+    result, _ = _lenses(
+        tmp_path,
+        [DOC_CLAIMS_LENS],
+        model,
+        library=StubLibrary({DOC_CLAIMS_LENS: BODY}),
+        round_log=log,
+    )
+    assert result.coverage_complete
+    assert log.read().records[-1].clean_lenses == (DOC_CLAIMS_LENS,)

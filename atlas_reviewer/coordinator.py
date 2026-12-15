@@ -5702,6 +5702,13 @@ def _round_record(
     # reused lens that GAINED findings is not recorded, because its
     # settled result changed this round and the next one re-runs it.
     clean = {result.lens for result in review.lenses if result.state is LensState.CLEAN}
+    # A lens with files still unread across all its entries is not
+    # reuse-eligible, whatever state its last entry settled in: a first
+    # pass held to part of the diff (`first_pass_scope`) can settle clean
+    # while its continuation never ran, and a later empty delta would
+    # otherwise reuse it and drop the unread obligation.
+    if review.changed is not None:
+        clean -= set(_pending_by_lens(review.lenses, review.changed))
     clean |= {
         decision.lens
         for decision in review.lens_decisions
