@@ -30,13 +30,15 @@ and the composition fails closed (D31, D54):
   the verdict is computed over the full verified set -- model output
   can lower a finding's visibility but never lower the verdict, and
   nothing is deleted on model say-so.
-- A reply that cites an unknown finding id, downgrades to a severity
-  that is not strictly lower, drops or downgrades without a stated
-  reason, or clusters findings that do not share the claim's shape --
-  the same verification standing, valence and attribution the
-  mechanical dedupe requires -- is refused whole: the merge is then
-  **not applied**, the review fails closed with REVIEW INCOMPLETE, and
-  the draft keeps the unmerged findings with the refusal named. A
+- A reply that drops or downgrades without a stated reason is refused
+  whole: the merge is then **not applied**, the review fails closed
+  with REVIEW INCOMPLETE, and the draft keeps the unmerged findings
+  with the refusal named. One entry that is wrong on its own is ignored
+  and named while the rest applies: an id that names no finding the
+  review holds, a downgrade to a severity that is not strictly lower,
+  and a cluster of findings that do not share the claim's shape -- the
+  same verification standing, valence and attribution the mechanical
+  dedupe requires (D1287). A
   finding named a second time is not a refusal (issue #1011): the
   second mention is dropped or uniqued, the rest of the reply applies,
   and the result names what was ignored. A merge never drops a
@@ -387,8 +389,8 @@ def reconcile(
     """The reply reconciled against the findings the controller holds,
     with what could not be applied named in the result.
 
-    Every id a cluster or disposition names must be one the review
-    holds; a second mention of an id -- within a cluster, across
+    Every id a cluster or disposition names should be one the review
+    holds, and one that is not is ignored and named; a second mention of an id -- within a cluster, across
     clusters, or from a disposition after a cluster -- is dropped (the
     mention, or the cluster reduced below two members by the drop, or
     the disposition that named it again), the rest applies, and the
@@ -397,7 +399,10 @@ def reconcile(
     named when the cluster or disposition naming it applies, so an id
     first mentioned by a cluster the controller ignored is free to be
     named again. A downgrade
-    must be strictly below the finding's own severity -- never a raise.
+    must be strictly below the finding's own severity -- never a raise;
+    one that is not, an id that names no finding, and a cluster whose
+    members do not share the claim's shape, are ignored and named, and
+    the rest of the reply applies.
     A cluster never drops a citation: a member whose citation the
     representative's location does not carry is kept on the
     representative as a `CoCitation` -- its id, location and statement
@@ -439,21 +444,28 @@ def reconcile(
         # unverified member over a verified one (or a pre-existing or
         # improvement member over the defect it claims to duplicate),
         # and the verified finding the verdict reads is merged away on
-        # model say-so. The refusal is the whole reply, fail closed.
+        # model say-so. Such a cluster is ignored and named; the findings
+        # stand separate and the rest of the reply applies.
         first = held[ids[0]]
-        for identifier in ids[1:]:
-            member = held[identifier]
-            if (
-                member.verified != first.verified
-                or member.finding.valence is not first.finding.valence
-                or member.finding.attribution is not first.finding.attribution
-            ):
-                raise ContractError(
-                    f"cluster ids {first.id} and {identifier} do not share "
-                    "the claim's shape -- the same verification standing, "
-                    "valence and attribution -- so the controller cannot "
-                    "tell which reading the reply merged"
-                )
+        mismatched = next(
+            (
+                identifier
+                for identifier in ids[1:]
+                if held[identifier].verified != first.verified
+                or held[identifier].finding.valence is not first.finding.valence
+                or held[identifier].finding.attribution is not first.finding.attribution
+            ),
+            None,
+        )
+        if mismatched is not None:
+            ignored.append(
+                f"a cluster of {', '.join(ids)} is ignored -- {first.id} and "
+                f"{mismatched} do not share the claim's shape (the same "
+                "verification standing, valence and attribution), so the "
+                "controller cannot tell which reading the reply merged; "
+                "its findings stand separate"
+            )
+            continue
         representative = held[ids[0]]
         for identifier in ids[1:]:
             representative = stronger(representative, held[identifier])
@@ -500,10 +512,11 @@ def reconcile(
     drops = 0
     for disposition in reply.dispositions:
         if disposition.id not in held:
-            raise ContractError(
+            ignored.append(
                 f"a disposition names {disposition.id}, which names no "
-                "finding this review holds"
+                "finding this review holds -- that disposition is ignored"
             )
+            continue
         if disposition.id in named:
             ignored.append(
                 f"a disposition names {disposition.id} a second time -- "
@@ -513,10 +526,11 @@ def reconcile(
         if disposition.severity is not None:
             current = held[disposition.id].finding.severity
             if disposition.severity.rank <= current.rank:
-                raise ContractError(
+                ignored.append(
                     f"a downgrade of {disposition.id} is not below its own "
-                    f"{current.value}"
+                    f"{current.value} -- that disposition is ignored"
                 )
+                continue
         if disposition.action == "downgrade" and disposition.severity is not None:
             downgrades += 1
             text = (
@@ -549,8 +563,7 @@ def _considered(
     """A cluster's ids the controller considers, in reply order. A second
     mention -- an id an applied cluster or disposition already named, or
     one the cluster's own list repeats -- is dropped and named in
-    `ignored`; an id that names no finding this review holds refuses the
-    reply. Naming records at application: the caller marks an id in
+    `ignored`; so is an id that names no finding this review holds. Naming records at application: the caller marks an id in
     `named` only when the cluster or disposition naming it applies, so
     an id first mentioned by a cluster the controller later ignores --
     a member in another file, or a drop below two members -- names nothing and cannot
@@ -559,10 +572,11 @@ def _considered(
     ids: list[str] = []
     for identifier in cluster.ids:
         if identifier not in held:
-            raise ContractError(
+            ignored.append(
                 f"a cluster names {identifier}, which names no finding "
-                "this review holds"
+                "this review holds -- that mention is ignored"
             )
+            continue
         if identifier in seen or identifier in named:
             ignored.append(
                 f"a cluster names {identifier} a second time -- "

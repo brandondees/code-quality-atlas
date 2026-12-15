@@ -469,9 +469,7 @@ def test_a_cluster_reply_merges_goldens_with_the_merge_named():
 
 def test_contract_error_in_the_reply_fails_closed():
     model = ScriptedMerge(
-        reply=json.dumps(
-            {"dispositions": [{"id": "unknown-id", "action": "drop", "reason": "x"}]}
-        )
+        reply=json.dumps({"dispositions": [{"id": "unknown-id", "action": "drop"}]})
     )
     report = bench_verify.verify_rows(
         [_row(note="    return flag")],

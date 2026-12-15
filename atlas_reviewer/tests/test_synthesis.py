@@ -228,14 +228,25 @@ def test_a_drop_is_an_annotation_and_the_finding_stays():
     assert result.proposals[0][1] == "merge proposal: drop -- the quote is wrong"
 
 
-def test_an_unknown_id_refuses_the_whole_reply():
-    with pytest.raises(ContractError, match="names no finding"):
-        reconcile(
-            parse_merge_reply(
-                reply(clusters=[{"ids": ["L1-F1", "L9-F9"], "reason": "r"}])
-            ),
-            [minted("L1-F1", "tracing")],
-        )
+def test_an_unknown_id_is_ignored_and_named_and_the_rest_applies():
+    """A reply that names an id the review does not hold (a slip, as in a
+    live review that named an L14 in a twelve-lens review) must not
+    leave every finding unmerged: the mention is named in `ignored` and
+    the cluster's remaining members and the other entries apply.
+    Mutant: the unknown id refusing the whole reply."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[{"ids": ["L1-F1", "L9-F9", "L2-F1"], "reason": "one defect"}],
+                dispositions=[{"id": "L8-F8", "action": "drop", "reason": "r"}],
+            )
+        ),
+        [minted("L1-F1", "tracing"), minted("L2-F1", "naming")],
+    )
+    assert result.applied and result.clusters == 1 and result.drops == 0
+    assert len(kept) == 1
+    assert any("L9-F9" in note for note in result.ignored)
+    assert any("L8-F8" in note for note in result.ignored)
 
 
 def test_a_second_mention_of_a_finding_is_dropped_and_the_rest_applies():
@@ -330,27 +341,39 @@ def test_a_cluster_that_lists_only_one_id_twice_is_ignored_whole():
     assert any("L1-F1" in text for text in result.ignored)
 
 
-def test_a_downgrade_that_is_not_strictly_lower_refuses_the_reply():
+def test_a_downgrade_that_is_not_strictly_lower_is_ignored_and_the_rest_applies():
+    """One bad entry must not leave the review unmerged (D1287): the
+    downgrade is named in `ignored`, the other finding's cluster still
+    applies, and nothing is raised. Mutant: the entry refusing the whole
+    reply, which left two live reviews incomplete."""
     for severity in ("blocker", "minor"):
-        with pytest.raises(ContractError, match="not below its own"):
-            reconcile(
-                parse_merge_reply(
-                    reply(
-                        dispositions=[
-                            {
-                                "id": "L1-F1",
-                                "action": "downgrade",
-                                "severity": severity,
-                                "reason": "r",
-                            }
-                        ]
-                    )
-                ),
-                [minted("L1-F1", "tracing", severity=Severity.MINOR)],
-            )
+        kept, result = reconcile(
+            parse_merge_reply(
+                reply(
+                    clusters=[{"ids": ["L2-F1", "L3-F1"], "reason": "one defect"}],
+                    dispositions=[
+                        {
+                            "id": "L1-F1",
+                            "action": "downgrade",
+                            "severity": severity,
+                            "reason": "r",
+                        }
+                    ],
+                )
+            ),
+            [
+                minted("L1-F1", "tracing", severity=Severity.MINOR),
+                minted("L2-F1", "naming"),
+                minted("L3-F1", "restraint"),
+            ],
+        )
+        assert result.applied and result.clusters == 1
+        assert result.downgrades == 0 and result.proposals == ()
+        assert any("L1-F1" in note and "not below" in note for note in result.ignored)
+        assert [f.id for f in kept if f.id == "L1-F1"] == ["L1-F1"]
 
 
-def test_a_cluster_mixing_verified_and_unverified_refuses_the_reply():
+def test_a_cluster_mixing_verified_and_unverified_is_ignored_and_named():
     """A cluster's members must share the claim's shape, the mechanical
     dedupe's own identity rule (round-1 review of #863, Major 1): the
     reply's severity-only ranking would otherwise seat an unverified
@@ -362,45 +385,47 @@ def test_a_cluster_mixing_verified_and_unverified_refuses_the_reply():
     unverified_blocker = MintedFinding(
         "L2-F1", "naming", a_finding(severity=Severity.BLOCKER), False, "not at that range"
     )  # fmt: skip
-    with pytest.raises(ContractError, match="do not share the claim's shape"):
-        reconcile(
-            parse_merge_reply(
-                reply(clusters=[{"ids": ["L2-F1", "L1-F1"], "reason": "one defect"}])
-            ),
-            [minted("L1-F1", "tracing"), unverified_blocker],
-        )
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L2-F1", "L1-F1"], "reason": "one defect"}])
+        ),
+        [minted("L1-F1", "tracing"), unverified_blocker],
+    )
+    assert result.applied and result.clusters == 0
+    assert {f.id for f in kept} == {"L1-F1", "L2-F1"}
+    assert any("do not share the claim's shape" in note for note in result.ignored)
 
 
-def test_a_cluster_mixing_a_defect_and_an_improvement_refuses_the_reply():
+def test_a_cluster_mixing_a_defect_and_an_improvement_is_ignored_and_named():
     """A merged-away member loses its own standing entirely, so a praise
     entry must not be clustered under the defect it sits beside: the
     reply that merged them names one reading, and the controller cannot
     keep both. Mutant: the valence check dropped, which deletes the
     improvement finding from the report."""
     wish = minted("L2-F1", "naming", valence=Valence.IMPROVEMENT)
-    with pytest.raises(ContractError, match="do not share the claim's shape"):
-        reconcile(
-            parse_merge_reply(
-                reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "r"}])
-            ),
-            [minted("L1-F1", "tracing"), wish],
-        )
+    kept, result = reconcile(
+        parse_merge_reply(reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "r"}])),
+        [minted("L1-F1", "tracing"), wish],
+    )
+    assert result.applied and result.clusters == 0
+    assert {f.id for f in kept} == {"L1-F1", "L2-F1"}
+    assert any("do not share the claim's shape" in note for note in result.ignored)
 
 
-def test_a_cluster_mixing_introduced_and_pre_existing_refuses_the_reply():
+def test_a_cluster_mixing_introduced_and_pre_existing_is_ignored_and_named():
     """The verdict treats an introduced defect and a pre-existing one
     differently (D55); a cluster over both would keep whichever reads
     stronger and lose the other's standing. Mutant: the attribution
     check dropped, which reports a pre-existing defect as introduced --
     or drops it -- on the reply's say-so."""
     older = minted("L2-F1", "naming", attribution=Attribution.PRE_EXISTING)
-    with pytest.raises(ContractError, match="do not share the claim's shape"):
-        reconcile(
-            parse_merge_reply(
-                reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "r"}])
-            ),
-            [minted("L1-F1", "tracing"), older],
-        )
+    kept, result = reconcile(
+        parse_merge_reply(reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "r"}])),
+        [minted("L1-F1", "tracing"), older],
+    )
+    assert result.applied and result.clusters == 0
+    assert {f.id for f in kept} == {"L1-F1", "L2-F1"}
+    assert any("do not share the claim's shape" in note for note in result.ignored)
 
 
 def test_a_cluster_over_same_shape_members_of_different_severity_still_merges():
