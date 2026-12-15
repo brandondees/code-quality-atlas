@@ -462,7 +462,8 @@ def reconcile(
                 f"a cluster of {', '.join(ids)} is ignored -- {first.id} and "
                 f"{mismatched} do not share the claim's shape (the same "
                 "verification standing, valence and attribution), so the "
-                "controller cannot tell which reading the reply merged"
+                "controller cannot tell which reading the reply merged; "
+                "its findings stand separate"
             )
             continue
         representative = held[ids[0]]
