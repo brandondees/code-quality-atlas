@@ -22,7 +22,9 @@ from atlas_reviewer.approval import (
     ApprovalOutcome,
     CommandProposal,
     NeverApproved,
+    PreApproved,
     RunApprovals,
+    preapproved_commands,
 )
 from atlas_reviewer.attestation import Cause
 from atlas_reviewer.bridge import Status, ToolLimits, render, run_test_script
@@ -1049,3 +1051,46 @@ def test_the_dry_run_records_the_configured_proposals(tmp_path):
     ]
     assert configured, "no run-approvals record on the telemetry"
     assert all(event["proposals"] == 1 for event in configured)
+
+
+# D1278: the operator's pre-approved names, until the settings page's
+# per-repo list exists.
+
+
+@pytest.mark.parametrize(
+    ("value", "repo", "expected"),
+    [
+        ("brandondees/gentle-ember=npm test", "brandondees/gentle-ember", {"npm test"}),
+        (
+            "Brandondees/Gentle-Ember= npm   test ",
+            "brandondees/gentle-ember",
+            {"npm test"},
+        ),
+        ("a/b=make check; a/b=npm test;c/d=x", "a/b", {"make check", "npm test"}),
+        ("c/d=npm test", "a/b", set()),
+        ("a/b", "a/b", set()),
+        ("a/b=", "a/b", set()),
+        ("=npm test", "a/b", set()),
+        ("", "a/b", set()),
+        (None, "a/b", set()),
+    ],
+)
+def test_preapproved_commands_reads_only_this_repos_entries(value, repo, expected):
+    assert preapproved_commands(value, repo) == frozenset(expected)
+
+
+def test_the_preapproved_channel_approves_named_and_denies_the_rest():
+    channel = PreApproved(frozenset({"npm test"}))
+    named = CommandProposal("npm test", ("npm", "test"))
+    other = CommandProposal("make check", ("make", "check"))
+    assert channel.request(named, 0.0) is ApprovalOutcome.APPROVED
+    assert channel.request(other, 0.0) is ApprovalOutcome.DENIED
+
+
+def test_the_cli_channel_reads_the_operator_setting_for_the_reviewed_repo():
+    from atlas_reviewer.cli import _approval_channel
+
+    env = {"ATLAS_PREAPPROVED_TEST_COMMANDS": "a/b=npm test"}
+    assert _approval_channel(env, "a/b").names == frozenset({"npm test"})
+    assert _approval_channel(env, "c/d").names == frozenset()
+    assert _approval_channel({}, "a/b").names == frozenset()

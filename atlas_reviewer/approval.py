@@ -19,10 +19,10 @@ settings page (part B), the run reads that pre-approved, installation-
 scoped set once at run start, and **there is no live approval during a
 review** -- every proposal the run's allow-list does not carry
 pre-approved is denied and named as an unapproved gap, and nothing asks a
-live operator mid-run. Until part B lands, nothing is pre-approved, so
-the production default stays `NeverApproved`, a channel that never
-approves: on a deployed service every blocked command is denied and named
-as an unapproved gap, and no proposal is ever granted. The port stays as
+live operator mid-run. Until part B lands, the operator pre-approves
+names in `ATLAS_PREAPPROVED_TEST_COMMANDS` and the live review asks
+`PreApproved` (D1278); `NeverApproved`, which never approves, is the
+default when a caller passes no channel. The port stays as
 the seam part B backs with that set; a channel implementation should
 answer by the deadline it is given (on the caller's clock scale), and any
 exception it raises denies fail-closed. The gate does not trust the
@@ -117,13 +117,51 @@ class ApprovalChannel(Protocol):
 
 
 class NeverApproved:
-    """The production default channel: it never approves. Every blocked
-    command is denied and named as an unapproved gap, so a deployed
-    service grants nothing until part B's pre-approved set lands (D88's
-    update) -- until then nothing is pre-approved."""
+    """The default channel when a caller passes none: it never approves,
+    so every blocked command is denied and named as an unapproved gap.
+    The live review passes `PreApproved` instead (D1278)."""
 
     def request(self, proposal: CommandProposal, deadline: float) -> ApprovalOutcome:
         return ApprovalOutcome.NO_ANSWER
+
+
+# The operator's pre-approved test commands, until the settings page's
+# per-repo list (S10 part B2) exists: `owner/repo=command` entries
+# separated by `;`, where `command` is the exact proposal name the repo's
+# default-branch `review_test_commands:` line gives (D1278). A setting,
+# not a credential.
+ENV_PREAPPROVED_TEST_COMMANDS = "ATLAS_PREAPPROVED_TEST_COMMANDS"
+
+
+def preapproved_commands(value: str | None, repo: str) -> frozenset[str]:
+    """The proposal names `value` pre-approves for `repo`. The repo
+    matches case-insensitively, as GitHub names do; the command matches
+    the proposal name exactly once its blanks are trimmed and interior
+    runs collapsed to one space. `;` separates entries, so a command
+    holding one cannot be pre-approved.
+    An entry without `=`, with an empty side, or for another repo grants
+    nothing, so a malformed value can only narrow what runs."""
+    names: set[str] = set()
+    for entry in (value or "").split(";"):
+        target, sep, command = entry.partition("=")
+        target, command = target.strip(), " ".join(command.split())
+        if sep and target and command and target.lower() == repo.lower():
+            names.add(command)
+    return frozenset(names)
+
+
+@dataclass(frozen=True)
+class PreApproved:
+    """The pre-approval channel the decided shape describes, read from
+    the operator's setting at run start: a proposal whose name is in the
+    set is approved, and every other one is denied."""
+
+    names: frozenset[str]
+
+    def request(self, proposal: CommandProposal, deadline: float) -> ApprovalOutcome:
+        if proposal.name in self.names:
+            return ApprovalOutcome.APPROVED
+        return ApprovalOutcome.DENIED
 
 
 # The fixed refusal reasons. Each names the condition and the counts --

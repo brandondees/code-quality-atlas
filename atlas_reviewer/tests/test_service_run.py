@@ -156,6 +156,16 @@ def test_the_child_env_carries_the_backend_selection_and_the_beta_token():
     assert env["ATLAS_SPRITES2_TOKEN"] == "org2-secret-value"
 
 
+def test_the_child_env_carries_the_preapproved_test_commands():
+    env = child_env(
+        {
+            "ATLAS_PREAPPROVED_TEST_COMMANDS": "brandondees/gentle-ember=npm test",
+            "PATH": "/usr/bin",
+        },
+    )
+    assert env["ATLAS_PREAPPROVED_TEST_COMMANDS"] == "brandondees/gentle-ember=npm test"
+
+
 def test_the_child_env_gains_the_openinference_export_settings():
     """When the operator sets the OpenInference export settings, the
     agentic child receives them and exports its spans to Phoenix

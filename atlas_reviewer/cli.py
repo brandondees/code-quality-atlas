@@ -44,7 +44,12 @@ from typing import Any, TextIO, cast
 from atlas_reviewer import skip_causes
 from atlas_reviewer.aacr import parse_row as aacr_parse_row
 from atlas_reviewer.agentic_config import ENV as AGENTIC_ENV
-from atlas_reviewer.approval import CommandProposal
+from atlas_reviewer.approval import (
+    ENV_PREAPPROVED_TEST_COMMANDS,
+    CommandProposal,
+    PreApproved,
+    preapproved_commands,
+)
 from atlas_reviewer.attestation import AttemptLedger
 from atlas_reviewer.attribution import Attribution
 from atlas_reviewer.bench_fetch import (
@@ -1514,6 +1519,9 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
         # requests, never grants, so a failed read leaves nothing
         # proposed and names the gap.
         proposals, proposal_notes = _run_proposals(github, event)
+        # D1278: the operator's pre-approved names for this repo, read
+        # once at run start; a proposal not named there is denied.
+        approval_channel = _approval_channel(env, event.repo)
         # Issue #819 (D95): the repo's setup spec, read from the same
         # default-branch window the S7 proposals take -- a PR cannot name
         # installs into its own review's runner while egress is allowed.
@@ -1800,6 +1808,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     installation=installation,
                     tier_scale=tier_scale,
                     run_proposals=proposals,
+                    approval_channel=approval_channel,
                     setup=setup,
                     toolchain=toolchain,
                     toolchain_root=toolchain_root,
@@ -1927,6 +1936,14 @@ _PROPOSAL_OVERBOUND_NOTE = (
     "line, if any, was not read; nothing is proposed and the execution "
     "tools run the built-in pytest entry only"
 )
+
+
+def _approval_channel(env: Mapping[str, str], repo: str) -> PreApproved:
+    """The run's S7 approval channel (D1278): the operator's pre-approved
+    test-command names for `repo`, read once at run start."""
+    return PreApproved(
+        preapproved_commands(env.get(ENV_PREAPPROVED_TEST_COMMANDS), repo)
+    )
 
 
 def _run_proposals(
