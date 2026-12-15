@@ -1097,3 +1097,20 @@ def test_the_go_usage_probe_classifies_each_window(monkeypatch, status, body, ou
         assert exc.value.review_error == (
             KEY_AUTH_REFUSED if outcome == "auth" else KEY_OUT_OF_CREDIT
         )
+
+
+def test_the_service_boots_with_a_go_source_beside_a_strong_tier():
+    """A Go source serves one model and its child applies no tier, so the
+    boot check that every source allow each tier's model leaves it out.
+    Kills refusing to boot the production configuration (a strong tier
+    set) the moment a Go source is listed."""
+    env = _env(_go(), _source(name="or"))
+    env.update(
+        {
+            "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+            "ATLAS_SERVICE_PROVIDER": "offline",
+            "ATLAS_MODEL": "anthropic/claude-haiku-5.5",
+            "ATLAS_MODEL_STRONG": "anthropic/claude-sonnet-5.5",
+        }
+    )
+    config_from_env(env)

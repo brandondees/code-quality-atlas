@@ -50,6 +50,7 @@ from atlas_reviewer.budget import (
 from atlas_reviewer.clock import SystemClock
 from atlas_reviewer.domain import InvalidEventError, PrEvent
 from atlas_reviewer.funding import (
+    KIND_OPENROUTER,
     FundingChoice,
     FundingSelector,
     active_choice,
@@ -3524,8 +3525,17 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         if sources is not None:
             standard = configured_model(env, MODEL_ID)
             sources_cover(sources, standard)
+            # An OpenCode Go source serves one model and its child keeps
+            # that model (a tenant-endpoint run applies no tier), so it
+            # cannot be asked to allow a tier's model.
             tiers_fit_sources(
-                standard, tiers, tuple(source.allows for source in sources)
+                standard,
+                tiers,
+                tuple(
+                    source.allows
+                    for source in sources
+                    if source.kind == KIND_OPENROUTER
+                ),
             )
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
@@ -4896,7 +4906,7 @@ if __name__ == "__main__":
     # its package name would be a second module, with its own
     # before_send and exception classes. Run the package module's main
     # so the worker and the poster share one set of objects.
-    from atlas_reviewer.service import (  # noqa: PLW0406 -- see comment above
+    from atlas_reviewer.service import (
         main as run_service,
     )
 
