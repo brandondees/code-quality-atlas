@@ -144,7 +144,7 @@ your dispositions:
   shared finding twice: a finding that restates another is a cluster,
   never a downgrade. Merge on a shared root cause, never on file
   proximity alone: two findings at nearby lines that describe
-  different defects stay apart. The controller refuses a cluster whose
+  different defects stay apart. The controller ignores a cluster whose
   findings do not share the same verification standing, valence and
   attribution -- a verified finding and one whose quote failed, an
   introduced defect and a pre-existing one -- so only restatements of
