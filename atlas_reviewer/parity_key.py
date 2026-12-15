@@ -148,7 +148,7 @@ class CitedFinding:
 
 
 _SIBLING_NONE = re.compile(r"^\W*(none|no (other|further)|nothing)\b", re.IGNORECASE)
-_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)")
+_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
 _SIBLING_LINE = re.compile(
     r"(?:\blines?\s+|(?<![\w./-]):)(\d+(?:\s*(?:,|and)\s*:?\d+)*)"
 )
@@ -174,7 +174,11 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
         seen: set[tuple[str, int]] = {(item.path, item.line)} if item.line else set()
         hits: list[tuple[str, int]] = []
         for match in _SIBLING_PATH_LINE.finditer(note):
-            hits.append((match.group(1), int(match.group(2))))
+            first = int(match.group(2))
+            last = int(match.group(3) or first)
+            hits.extend(
+                (match.group(1), n) for n in range(first, min(last, first + 4) + 1)
+            )
         bare = _SIBLING_PATH_LINE.sub(" ", note)
         for match in _SIBLING_LINE.finditer(bare):
             hits.extend(

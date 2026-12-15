@@ -891,3 +891,10 @@ def test_a_sibling_cannot_find_a_key_span_it_does_not_sit_in():
     assert grade_findings([_key("801-m4")], [_noted("line 12, line 300")]).grades == (
         LOST,
     )
+
+
+def test_a_sibling_range_names_every_line_in_it():
+    note = _noted(f"{_FUNDING}:266-268 repeats the slug", line=1)
+    lines = {item.line for item in expand_siblings([note])[1:]}
+    assert lines == {266, 267, 268}
+    assert grade_findings([_key("801-m4")], [note]).grades == (FOUND,)
