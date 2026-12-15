@@ -14,6 +14,7 @@ import pytest
 
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.egress import EgressRefused
+from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -38,6 +39,7 @@ from atlas_reviewer.tenant_provider import (
     ENV_TENANT_MODEL_KEY,
     TenantEndpointProvider,
     TenantLensModel,
+    _refuse_status,
     tenant_environment,
     terms_from_catalog,
 )
@@ -994,9 +996,6 @@ def test_a_go_usage_limit_429_is_a_key_refusal_on_both_paths():
     with pytest.raises(KeyRefusedError) as exc:
         provider.complete(PROMPT)
     assert exc.value.review_error == KEY_OUT_OF_CREDIT
-    from atlas_reviewer.http import HttpResponse
-    from atlas_reviewer.tenant_provider import _refuse_status
-
     with pytest.raises(KeyRefusedError):
         _refuse_status(HttpResponse(429, {}, GO_LIMIT_BODY), "m")
     # Any other 429 stays an ordinary per-call error.
@@ -1005,3 +1004,7 @@ def test_a_go_usage_limit_429_is_a_key_refusal_on_both_paths():
     assert not isinstance(other.value, KeyRefusedError)
     with pytest.raises(BoundaryError):
         _refuse_status(HttpResponse(429, {}, b"not json"), "m")
+    deep = b"[" * 50_000 + b"]" * 50_000
+    with pytest.raises(BoundaryError) as nested:
+        _refuse_status(HttpResponse(429, {}, deep), "m")
+    assert not isinstance(nested.value, KeyRefusedError)

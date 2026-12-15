@@ -414,7 +414,8 @@ def _is_quota_refusal(resp: HttpResponse) -> bool:
         return False
     try:
         error = json.loads(resp.body).get("error")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
+        # A body nested past the recursion limit is not a Go refusal.
         return False
     return isinstance(error, dict) and error.get("type") == GO_LIMIT_ERROR
 
