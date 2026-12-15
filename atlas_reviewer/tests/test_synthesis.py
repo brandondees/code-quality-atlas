@@ -331,7 +331,7 @@ def test_a_cluster_that_lists_only_one_id_twice_is_ignored_whole():
 
 
 def test_a_downgrade_that_is_not_strictly_lower_is_ignored_and_the_rest_applies():
-    """One bad entry must not leave the review unmerged (D1285): the
+    """One bad entry must not leave the review unmerged (D1287): the
     downgrade is named in `ignored`, the other finding's cluster still
     applies, and nothing is raised. Mutant: the entry refusing the whole
     reply, which left two live reviews incomplete."""

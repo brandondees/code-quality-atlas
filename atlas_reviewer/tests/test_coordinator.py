@@ -2833,7 +2833,7 @@ def test_a_downgrade_that_is_not_lower_is_ignored_and_the_review_stays_complete(
     tmp_path,
 ):
     """One entry wrong on its own no longer refuses the whole merge
-    (D1285): a downgrade to a severity that is not below the finding's
+    (D1287): a downgrade to a severity that is not below the finding's
     own is named in the draft, the merge still applies, and the review
     keeps its verdict. Mutant: the entry refusing the whole reply, which
     left two live reviews of one pull request unmerged and incomplete."""

@@ -38,7 +38,7 @@ and the composition fails closed (D31, D54):
   its own is ignored and named while the rest applies: a downgrade to a
   severity that is not strictly lower, and a cluster of findings that
   do not share the claim's shape -- the same verification standing,
-  valence and attribution the mechanical dedupe requires (D1285). A
+  valence and attribution the mechanical dedupe requires (D1287). A
   finding named a second time is not a refusal (issue #1011): the
   second mention is dropped or uniqued, the rest of the reply applies,
   and the result names what was ignored. A merge never drops a
