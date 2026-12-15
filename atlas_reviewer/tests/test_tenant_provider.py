@@ -14,6 +14,7 @@ import pytest
 
 from atlas_reviewer.budget import CallLimits
 from atlas_reviewer.egress import EgressRefused
+from atlas_reviewer.http import HttpResponse
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
     AgenticLimits,
@@ -38,6 +39,7 @@ from atlas_reviewer.tenant_provider import (
     ENV_TENANT_MODEL_KEY,
     TenantEndpointProvider,
     TenantLensModel,
+    _refuse_status,
     tenant_environment,
     terms_from_catalog,
 )
@@ -973,3 +975,36 @@ def test_the_wire_model_and_session_header_ride_the_tenant_environment():
         }
     )
     assert bare is not None and (bare.wire_model, bare.session_header) == ("", False)
+
+
+GO_LIMIT_BODY = json.dumps(
+    {"type": "error", "error": {"type": "GoUsageLimitError", "message": "5-hour"}}
+).encode()
+
+
+def test_a_go_usage_limit_429_is_a_key_refusal_on_both_paths():
+    """A spent Go window answers 429 with GoUsageLimitError. It is a key
+    refusal, so the review moves to the next funding source instead of
+    failing every lens. Kills treating it as a per-call error, and
+    treating every 429 as a refusal."""
+    provider, _ = _provider(
+        [(429, GO_LIMIT_BODY)],
+        credentials=GO_CREDENTIALS,
+        catalog=lambda _path: _catalog_doc(model_id="anthropic/claude-haiku-5.5"),
+    )
+    provider.preflight()
+    with pytest.raises(KeyRefusedError) as exc:
+        provider.complete(PROMPT)
+    assert exc.value.review_error == KEY_OUT_OF_CREDIT
+    with pytest.raises(KeyRefusedError):
+        _refuse_status(HttpResponse(429, {}, GO_LIMIT_BODY), "m")
+    # Any other 429 stays an ordinary per-call error.
+    with pytest.raises(BoundaryError) as other:
+        _refuse_status(HttpResponse(429, {}, b'{"error": {"type": "x"}}'), "m")
+    assert not isinstance(other.value, KeyRefusedError)
+    with pytest.raises(BoundaryError):
+        _refuse_status(HttpResponse(429, {}, b"not json"), "m")
+    deep = b"[" * 50_000 + b"]" * 50_000
+    with pytest.raises(BoundaryError) as nested:
+        _refuse_status(HttpResponse(429, {}, deep), "m")
+    assert not isinstance(nested.value, KeyRefusedError)

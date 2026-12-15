@@ -128,6 +128,7 @@ RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
 # keeps going; only the authentication refusal stops the review.
 AUTH_STATUSES = frozenset({401})
 QUOTA_STATUSES = frozenset({402})
+GO_LIMIT_ERROR = "GoUsageLimitError"
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_RETRY_WAIT = 8.0
 _PER_MILLION = Decimal(1_000_000)
@@ -402,6 +403,23 @@ def _headers(key: str) -> dict[str, str]:
     }
 
 
+def _is_quota_refusal(resp: HttpResponse) -> bool:
+    """A 402, or OpenCode Go's usage-limit 429 (observed 2026-12-15: a
+    429 whose body is ``{"error": {"type": "GoUsageLimitError"}}`` while
+    a window is spent). A spent Go window is a key refusal, so the review
+    moves to the next funding source; any other 429 is still a retry."""
+    if resp.status in QUOTA_STATUSES:
+        return True
+    if resp.status != 429:
+        return False
+    try:
+        error = json.loads(resp.body).get("error")
+    except (ValueError, AttributeError, RecursionError):
+        # A body nested past the recursion limit is not a Go refusal.
+        return False
+    return isinstance(error, dict) and error.get("type") == GO_LIMIT_ERROR
+
+
 def _tenant_payload(
     request: TurnRequest,
     terms: ModelTerms,
@@ -634,7 +652,7 @@ def _refuse_status(resp: HttpResponse, model_id: str) -> None:
             ),
             body_excerpt(resp.body),
         )
-    if resp.status in QUOTA_STATUSES:
+    if _is_quota_refusal(resp):
         raise with_body_excerpt(
             KeyRefusedError(
                 f"the tenant endpoint refused the call: quota error (HTTP {resp.status})",
@@ -762,7 +780,7 @@ def _response(
             ),
             body_excerpt(resp.body),
         )
-    if resp.status in QUOTA_STATUSES:
+    if _is_quota_refusal(resp):
         ReviewBudget.release(record, f"HTTP {resp.status} (quota error)")
         raise with_body_excerpt(
             KeyRefusedError(
