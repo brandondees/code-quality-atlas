@@ -3130,8 +3130,8 @@ class Bridge:
         through the run-scoped gate, where only a **pre-approved**
         addition grants -- installation admins pre-approve a repo's extra
         commands on the S10 settings page (part B, D88's update), there
-        is no live approval during a review, and until part B the
-        production channel approves nothing -- and every other outcome is
+        is no live approval during a review, and until part B the live
+        channel is the operator's pre-approved set (D1278) -- and every other outcome is
         the unapproved gap, named with the counts."""
         if self.approvals is None:
             return (

@@ -1085,7 +1085,7 @@ _ARG_SCHEMA: Mapping[str, Mapping[str, Any]] = MappingProxyType(
         "operator": {"type": "string", "enum": list(MUTANT_OPERATORS), "description": "the one mutation to apply"},
         "operand": {"type": "integer", "minimum": 1, "description": "drop-operand only: the 1-based operand of the and/or at the named line to keep, the rest dropped"},
         "tests": {"type": "string", "description": "test selector for both runs: a file, a directory or file.py::node_id, empty for the whole suite"},
-        "command": {"type": "string", "description": "name one proposed test command (the reviewed repo's default-branch REVIEW.md proposes them); it runs only if the run's allow-list carries it pre-approved (installation admins pre-approve on the S10 settings page), takes no selector, and an unapproved one is a named gap"},
+        "command": {"type": "string", "description": "name one proposed test command (the reviewed repo's default-branch REVIEW.md proposes them); it runs only if the run's allow-list carries it pre-approved (the reviewer's operator pre-approves each command per repo), takes no selector, and an unapproved one is a named gap"},
         "content": {"type": "string", "description": "run_probe only: the probe test file's full source, written into the disposable copy at its root and run there under a controller-chosen name; never written back"},
         "end_line": {"type": "integer", "minimum": 1, "description": "the span's last line, at or after line"},
         "selector": {"type": "string", "description": "run_probe only: a ::node-id suffix selecting part of the probe file (::test_x); empty runs the whole probe file"},
