@@ -26,6 +26,7 @@ from atlas_reviewer.synthesis import (
     MERGE_TARGET_PREFIX,
     MergeReply,
     findings_block,
+    head_excerpts,
     merge_system,
     merge_turn,
     parse_merge_reply,
@@ -830,3 +831,46 @@ def test_a_cluster_over_deduped_members_carries_the_whole_attribution_chain():
         ],
     )
     assert kept[0].lenses == ("tracing", "naming", "restraint")
+
+
+HEAD = {"calc.py": tuple(f"line {n}" for n in range(1, 31))}
+
+
+def test_head_excerpts_number_the_lines_around_a_verified_range():
+    found = minted("L1-F1", "tracing", location=LineRange("calc.py", 10, 11))
+    out = head_excerpts([found], HEAD, radius=2)
+    assert out["L1-F1"].splitlines() == [
+        "          8| line 8",
+        "          9| line 9",
+        "         10| line 10",
+        "         11| line 11",
+        "         12| line 12",
+        "         13| line 13",
+    ]
+
+
+def test_head_excerpts_clamp_to_the_file_and_skip_what_has_no_head_lines():
+    near_top = minted("L1-F1", "tracing", location=LineRange("calc.py", 1, 1))
+    unverified = minted("L2-F1", "naming", _verified=False)
+    elsewhere = minted("L3-F1", "naming", location=LineRange("gone.py", 3, 3))
+    whole = minted("L4-F1", "naming", location=WholeFile("calc.py"))
+    out = head_excerpts([near_top, unverified, elsewhere, whole], HEAD, radius=2)
+    assert list(out) == ["L1-F1"]
+    assert out["L1-F1"].splitlines()[0].endswith("| line 1")
+    assert out["L1-F1"].splitlines()[-1].endswith("| line 3")
+
+
+def test_head_excerpts_are_capped():
+    wide = {"calc.py": tuple("x" * 400 for _ in range(200))}
+    found = minted("L1-F1", "tracing", location=LineRange("calc.py", 5, 150))
+    assert len(head_excerpts([found], wide)["L1-F1"]) <= 1_800
+
+
+def test_the_findings_block_shows_the_excerpt_under_its_finding_only():
+    one = minted("L1-F1", "tracing")
+    two = minted("L2-F1", "naming")
+    block = findings_block([one, two], {"L1-F1": "      3| code"})
+    text = str(block.content)
+    assert text.count("code at head:") == 1
+    assert text.index("code at head:") < text.index("L2-F1")
+    assert "code at head" not in str(findings_block([one, two]).content)

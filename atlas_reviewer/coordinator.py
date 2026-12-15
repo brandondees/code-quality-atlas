@@ -198,7 +198,7 @@ from atlas_reviewer.head_change import (
 )
 from atlas_reviewer.history_source import HistoryBundle
 from atlas_reviewer.keepalive import SOCKET_PATH, LensHold, lens_hold
-from atlas_reviewer.lens_contract import ContractError, Finding, Severity
+from atlas_reviewer.lens_contract import ContractError, Finding, LineRange, Severity
 from atlas_reviewer.lens_loop import (
     GAP_STATUSES,
     AgenticLimits,
@@ -318,6 +318,7 @@ from atlas_reviewer.synthesis import (
     MERGE_PRIORS_CHARS,
     MergeResult,
     findings_block,
+    head_excerpts,
     merge_system,
     merge_turn,
     merged_away,
@@ -2380,6 +2381,7 @@ def _review_lenses(
         fence_nonce,
         trace,
         redactor,
+        head=_merge_head(review, trees, diff, unpack),
     )
     if decisions:
         review = replace(review, lens_decisions=decisions)
@@ -4856,6 +4858,28 @@ def _compose_carry(
     )
 
 
+def _merge_head(
+    review: AgenticReview, trees: SourceTrees, diff: str, unpack: UnpackLimits
+) -> Mapping[str, Sequence[str]] | None:
+    """The head files the merge call's findings cite at a line range, read
+    from the head tree the quote gate already read, so the call judges a
+    claim against the code and not only its quoted line. None when no
+    finding cites a line, or the tree cannot be read: the call then runs
+    on the findings alone, as it did before, and nothing fails."""
+    paths = {
+        f.finding.location.path
+        for f in review.findings
+        if isinstance(f.finding.location, LineRange)
+    }
+    if not paths or not trees.head:
+        return None
+    try:
+        sources = read_sources(trees.head, diff, paths, unpack)
+    except Exception:  # noqa: BLE001 -- excerpts are an extra, never a reason to fail
+        return None
+    return None if sources.unreadable else sources.head
+
+
 def _with_merge(
     review: AgenticReview,
     event: PrEvent,
@@ -4869,6 +4893,7 @@ def _with_merge(
     fence_nonce: str,
     trace: ReviewTrace,
     redactor: Redactor,
+    head: Mapping[str, Sequence[str]] | None = None,
 ) -> AgenticReview:
     """The per-review merge/verify call (the plan's step 7, issues #822
     and #823), composed after the lenses settle and before the delta
@@ -4896,7 +4921,10 @@ def _with_merge(
             UserText(
                 merge_turn(
                     event,
-                    findings_block(findings),
+                    findings_block(
+                        findings,
+                        None if head is None else head_excerpts(findings, head),
+                    ),
                     _priors_block(round_log, event),
                     blocks,
                     fence_nonce,
