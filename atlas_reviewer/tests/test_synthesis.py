@@ -228,14 +228,25 @@ def test_a_drop_is_an_annotation_and_the_finding_stays():
     assert result.proposals[0][1] == "merge proposal: drop -- the quote is wrong"
 
 
-def test_an_unknown_id_refuses_the_whole_reply():
-    with pytest.raises(ContractError, match="names no finding"):
-        reconcile(
-            parse_merge_reply(
-                reply(clusters=[{"ids": ["L1-F1", "L9-F9"], "reason": "r"}])
-            ),
-            [minted("L1-F1", "tracing")],
-        )
+def test_an_unknown_id_is_ignored_and_named_and_the_rest_applies():
+    """A reply that names an id the review does not hold (a slip, as in a
+    live review that named an L14 in a twelve-lens review) must not
+    leave every finding unmerged: the mention is named in `ignored` and
+    the cluster's remaining members and the other entries apply.
+    Mutant: the unknown id refusing the whole reply."""
+    kept, result = reconcile(
+        parse_merge_reply(
+            reply(
+                clusters=[{"ids": ["L1-F1", "L9-F9", "L2-F1"], "reason": "one defect"}],
+                dispositions=[{"id": "L8-F8", "action": "drop", "reason": "r"}],
+            )
+        ),
+        [minted("L1-F1", "tracing"), minted("L2-F1", "naming")],
+    )
+    assert result.applied and result.clusters == 1 and result.drops == 0
+    assert len(kept) == 1
+    assert any("L9-F9" in note for note in result.ignored)
+    assert any("L8-F8" in note for note in result.ignored)
 
 
 def test_a_second_mention_of_a_finding_is_dropped_and_the_rest_applies():

@@ -2805,17 +2805,19 @@ def test_the_merge_call_drop_is_an_annotation_that_keeps_the_finding(tmp_path):
     )
 
 
-def test_a_merge_reply_that_names_an_unknown_id_leaves_the_review_incomplete(
+def test_a_merge_reply_with_a_drop_that_gives_no_reason_leaves_the_review_incomplete(
     tmp_path,
 ):
-    """The reconciliation is fail-closed (the plan's merge-mismatch
-    rule): a reply that cites a finding no lens reported leaves the
-    findings unmerged and the review incomplete -- never a verdict the
-    unverified merge text suggested. Mutant: the unknown-id check
-    dropped, which applies a reply an injected comment wrote."""
+    """The reconciliation is still fail-closed for a reply that breaks
+    the contract itself (the plan's merge-mismatch rule): a drop without
+    its reason leaves the findings unmerged and the review incomplete --
+    never a verdict the unverified merge text suggested. One entry wrong
+    on its own (an unknown id, a downgrade that is not lower, a cluster
+    of mismatched findings) is ignored instead (D1287). Mutant: the
+    reason check dropped, which applies a drop nobody explained."""
     model = merge_model(
         [READ_ALL, final(finding())],
-        merge={"clusters": [{"ids": ["L1-F1", "L9-F9"], "reason": "one defect"}]},
+        merge={"dispositions": [{"id": "L1-F1", "action": "drop"}]},
     )
     result, _sprites = _lenses(tmp_path, [LENS], model)
     assert not result.coverage_complete
@@ -2825,7 +2827,6 @@ def test_a_merge_reply_that_names_an_unknown_id_leaves_the_review_incomplete(
     draft = render_draft(result, Redactor())
     assert "REVIEW INCOMPLETE" in draft.splitlines()[2]
     assert "NOT applied" in draft
-    assert "L9-F9" in draft
     assert parse_status(draft)["merge"] == "not_applied"
 
 
