@@ -323,7 +323,11 @@ DEFAULT_MIN_OUTPUT_TOKENS = 16_000
 # as the rollback (`ATLAS_LENS_FRAMING=gated`).
 ROUTINE_FRAMING = "routine"
 GATED_FRAMING = "gated"
-LENS_FRAMINGS = (ROUTINE_FRAMING, GATED_FRAMING)
+# The routine framing with the sweep's hits reported as findings of their
+# own (a sibling per finding, not a note under the first), so each site is
+# a finding a reader and the parity grader can act on separately.
+SIBLING_FRAMING = "routine-sibling-findings"
+LENS_FRAMINGS = (ROUTINE_FRAMING, GATED_FRAMING, SIBLING_FRAMING)
 DEFAULT_LENS_FRAMING = ROUTINE_FRAMING
 
 # ------------------------------------------------------------------ limits
@@ -1300,6 +1304,22 @@ part of the tree reads as partial rather than complete. Siblings
 outside the diff are pre-existing, and a shape that cannot be searched
 for reliably is not presented as swept clean."""
 
+_SIBLING_OWN = (
+    "Report every other hit as a finding of its own, with its own location "
+    "and quote-the-line evidence, the same severity as the first; state in "
+    "the first finding's siblings the pattern and the scope the sweep "
+    "covered, so a sweep that ran over only part of the tree reads as "
+    "partial rather than complete."
+)
+_EXECUTION_OWN = _EXECUTION.replace(
+    "List every other hit under the\nfinding's siblings, each held to the "
+    "quote-the-line gate, and state the\npattern and the scope the sweep "
+    "covered, so a sweep that ran over only\npart of the tree reads as "
+    "partial rather than complete.",
+    _SIBLING_OWN,
+)
+assert _EXECUTION_OWN != _EXECUTION
+
 _REPLY_CONTRACT = """\
 When you are done, reply with exactly one JSON object and nothing else:
 {"lens": <the lens name in the body markers>, "body_sha256": <the sha256 in
@@ -1334,6 +1354,8 @@ When that exploration turns up nothing in this lens's remit, reply with
 GATED_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PAGED_NO_FINDINGS}"
 GATED_PREFIX_INSTRUCTIONS = f"{_LENS_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_PREFIX_NO_FINDINGS}"
 INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PAGED_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
+SIBLING_INSTRUCTIONS = INSTRUCTIONS.replace(_EXECUTION, _EXECUTION_OWN)
+SIBLING_PREFIX_INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION_OWN}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
 PREFIX_INSTRUCTIONS = f"{_ROUTINE_OPENING}\n\n{_PREFIX_READING}\n\n{_FENCE_PARAGRAPH}\n\n{_EXECUTION}\n\n{_REPLY_CONTRACT}\n\n{_ROUTINE_NO_FINDINGS}"
 
 
@@ -1341,6 +1363,8 @@ def instructions_for(framing: str, *, prefix: bool) -> str:
     """The lens instructions for one framing (D1255) and layout."""
     if framing == GATED_FRAMING:
         return GATED_PREFIX_INSTRUCTIONS if prefix else GATED_INSTRUCTIONS
+    if framing == SIBLING_FRAMING:
+        return SIBLING_PREFIX_INSTRUCTIONS if prefix else SIBLING_INSTRUCTIONS
     return PREFIX_INSTRUCTIONS if prefix else INSTRUCTIONS
 
 

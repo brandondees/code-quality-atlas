@@ -981,3 +981,24 @@ def test_the_lens_framing_defaults_to_the_routine_and_takes_gated():
     with pytest.raises(ValueError) as refused:
         load_agentic_limits({"ATLAS_LENS_FRAMING": "loose"})
     assert "ATLAS_LENS_FRAMING" in str(refused.value)
+
+
+def test_the_sibling_findings_framing_is_a_choice_and_changes_only_the_sweep_rule():
+    """The sweep's hits become findings of their own under
+    `routine-sibling-findings`; every other sentence is the routine's."""
+    from atlas_reviewer.lens_loop import instructions_for
+
+    own = load_agentic_limits({"ATLAS_LENS_FRAMING": "routine-sibling-findings"})
+    assert own.resolve().lens_framing == "routine-sibling-findings"
+    for prefix in (False, True):
+        routine = instructions_for("routine", prefix=prefix)
+        sibling = instructions_for("routine-sibling-findings", prefix=prefix)
+        assert "Report every other hit as a finding of its own" in sibling
+        assert "List every other hit under the" in routine
+        assert "List every other hit under the" not in sibling
+        assert (
+            sibling.replace(
+                "Report every other hit as a finding of its own", "X"
+            ).count("Sweep a confirmed defect's shape")
+            == 1
+        )

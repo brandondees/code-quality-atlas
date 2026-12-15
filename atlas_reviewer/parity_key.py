@@ -140,6 +140,66 @@ class CitedFinding:
     value, such as "head" or "removed lines" -- or `None` when the run
     file was recorded before the field existed. A removed-lines quote
     cites the base side, so its span does not name head lines."""
+    siblings: str | None = None
+    """The lens's sweep note for the finding -- the other places the same
+    defect shape turned up -- or `None` when the run file omitted it. The
+    grader reads it through `expand_siblings`: a line the note names in
+    the finding's file is a candidate of its own."""
+
+
+_SIBLING_NONE = re.compile(r"^\W*(none|no (other|further)|nothing)\b", re.IGNORECASE)
+_SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)")
+_SIBLING_LINE = re.compile(
+    r"(?:\blines?\s+|(?<![\w./-]):)(\d+(?:\s*(?:,|and)\s*:?\d+)*)"
+)
+
+
+def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
+    """The candidates plus one candidate per sibling line a note names.
+
+    A sibling inherits the finding's severity, verification, and lens, and
+    carries ``source`` "sibling". ``path:line`` names a line in that path;
+    a bare ``line N``, ``lines N, M`` or ``:N`` names one in the finding's
+    own file. A note that opens with "none" adds nothing, and a line the
+    finding already cites is not repeated. This reads free text, so a
+    note that names a line it did not mean to cite adds an extra, which
+    the gate never fails on; it cannot make a key finding found without a
+    line inside the key's span.
+    """
+    expanded = list(candidates)
+    for item in candidates:
+        note = item.siblings
+        if not note or _SIBLING_NONE.match(note):
+            continue
+        seen: set[tuple[str, int]] = {(item.path, item.line)} if item.line else set()
+        hits: list[tuple[str, int]] = []
+        for match in _SIBLING_PATH_LINE.finditer(note):
+            hits.append((match.group(1), int(match.group(2))))
+        bare = _SIBLING_PATH_LINE.sub(" ", note)
+        for match in _SIBLING_LINE.finditer(bare):
+            hits.extend(
+                (item.path, int(number))
+                for number in re.findall(r"\d+", match.group(1))
+            )
+        for path, line in hits:
+            if line < 1 or (path, line) in seen:
+                continue
+            seen.add((path, line))
+            expanded.append(
+                CitedFinding(
+                    path,
+                    "",
+                    item.severity,
+                    item.verified,
+                    line,
+                    line,
+                    item.lens,
+                    item.confidence,
+                    item.message,
+                    "sibling",
+                )
+            )
+    return expanded
 
 
 @dataclass(frozen=True)
@@ -413,6 +473,7 @@ def grade_findings(
     majors only, in any capitalization. ``duplicates`` counts unused
     candidates that cite a key finding another candidate already took.
     """
+    candidates = expand_siblings(candidates)
     used: set[int] = set()
     grades = [LOST for _finding in findings]
     _assign(findings, candidates, grades, used, FOUND, _is_found)
@@ -825,6 +886,7 @@ _CANDIDATE_KEYS = frozenset(
         "confidence",
         "message",
         "source",
+        "siblings",
     }
 )
 
@@ -929,6 +991,10 @@ def _candidate(value: object, name: str) -> CitedFinding:
     message = None if message_value is None else _text(message_value, f"{name} message")
     source_value = body.get("source")
     source = None if source_value is None else _text(source_value, f"{name} source")
+    siblings_value = body.get("siblings")
+    siblings = (
+        None if siblings_value is None else _text(siblings_value, f"{name} siblings")
+    )
     return CitedFinding(
         _text(body.get("path"), f"{name} path"),
         quote,
@@ -940,6 +1006,7 @@ def _candidate(value: object, name: str) -> CitedFinding:
         confidence,
         message,
         source,
+        siblings,
     )
 
 
