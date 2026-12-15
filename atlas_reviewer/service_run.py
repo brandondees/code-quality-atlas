@@ -111,7 +111,10 @@ from atlas_reviewer.tenant_provider import (
     ENV_TENANT_BASE_URL,
     ENV_TENANT_MODEL,
     ENV_TENANT_MODEL_KEY,
+    ENV_TENANT_SESSION_HEADER,
+    ENV_TENANT_WIRE_MODEL,
     TenantCredentials,
+    go_credentials,
 )
 from atlas_reviewer.tracing import BODIES as OTEL_BODIES_ENV
 from atlas_reviewer.tracing import ENDPOINT as OTEL_ENDPOINT_ENV
@@ -185,6 +188,8 @@ _CHILD_ALLOWED = frozenset(
         ENV_TENANT_MODEL_KEY,
         ENV_TENANT_BASE_URL,
         ENV_TENANT_MODEL,
+        ENV_TENANT_WIRE_MODEL,
+        ENV_TENANT_SESSION_HEADER,
         # Which operator funding source this child was pinned to (D94),
         # and whether that source is BYOK. Settings, not credentials:
         # the key itself arrives in the operator key variable above.
@@ -697,6 +702,10 @@ def child_env(
         cleaned[ENV_TENANT_MODEL_KEY] = tenant.key
         cleaned[ENV_TENANT_BASE_URL] = tenant.base_url
         cleaned[ENV_TENANT_MODEL] = tenant.model
+        if tenant.wire_model:
+            cleaned[ENV_TENANT_WIRE_MODEL] = tenant.wire_model
+        if tenant.session_header:
+            cleaned[ENV_TENANT_SESSION_HEADER] = "true"
         cleaned.pop(MODEL_KEY_ENV, None)
         cleaned.pop(ENV_FUNDING_SOURCE, None)
         cleaned.pop(ENV_FUNDING_BYOK, None)
@@ -750,6 +759,11 @@ def make_runner(
                 return ReviewRun(False, error=f"the tenant path refused: {exc}")
         else:
             tenant = None
+        # An OpenCode Go funding choice runs on the tenant-endpoint client
+        # with the operator's own key; an installation's credentials win.
+        chosen = active_choice.get()
+        if tenant is None and chosen is not None:
+            tenant = go_credentials(chosen)
         installation: InstallationLimits | None = None
         if limits_source is not None:
             try:

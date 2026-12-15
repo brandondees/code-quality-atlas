@@ -223,3 +223,46 @@ def test_the_inputs_port_is_never_the_public_one():
     for bad in ("8080", "0", "70000", "x", "\u00b2", "\u0663", "9" * 5000):
         with pytest.raises(ValueError, match="other than 8080"):
             ji.inputs_port({ji.JOB_INPUTS_PORT_ENV: bad})
+
+
+GO_FUNDING = FundingChoice(
+    "go",
+    "go-secret-key",
+    (),
+    False,
+    Decimal(1),
+    False,
+    "https://opencode.ai/inference/go/openai/v1",
+    "claude-haiku-5-5",
+    "anthropic/claude-haiku-5.5",
+)
+
+
+def test_a_go_choice_round_trips_and_resolves_to_endpoint_credentials():
+    inputs = ji.JobInputs("", None, GO_FUNDING)
+    assert ji.inputs_from_json(ji.inputs_to_json(inputs)) == inputs
+    # Inputs an older coordinator wrote carry none of the new fields.
+    old = ji.inputs_to_json(ji.JobInputs("", TENANT, FUNDING))
+    for gone in ("wire_model", "session_header"):
+        old["tenant"].pop(gone)
+    for gone in ("endpoint", "wire_model", "model"):
+        old["funding"].pop(gone)
+    assert ji.inputs_from_json(old) == ji.JobInputs("", TENANT, FUNDING)
+    registered: list[str] = []
+    resolve = ji.make_resolver(
+        {},
+        read_token=lambda env, event: ("ghs_tok", ""),
+        register_secret=registered.append,
+    )
+    got = resolve(EVENT, GO_FUNDING)
+    assert isinstance(got, ji.JobInputs) and got.funding == GO_FUNDING
+    assert got.tenant == TenantCredentials(
+        GO_FUNDING.endpoint,
+        "go-secret-key",
+        "anthropic/claude-haiku-5.5",
+        "claude-haiku-5-5",
+        True,
+    )
+    assert got.operator_key == "" and registered == ["go-secret-key"]
+    # An OpenRouter choice resolves exactly as before.
+    assert resolve(EVENT, FUNDING) == ji.JobInputs("ghs_tok", None, FUNDING)

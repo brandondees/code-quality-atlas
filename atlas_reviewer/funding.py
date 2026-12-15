@@ -88,6 +88,24 @@ _FIELDS = frozenset(
         "byok",
     }
 )
+# A source is an OpenRouter key unless it says otherwise. ``opencode-go``
+# is the operator's OpenCode Go subscription: an OpenAI-compatible
+# endpoint with its own model ids and its own usage windows, no OpenRouter
+# key, providers, ZDR flag or dollar ceiling. It rides the tenant-endpoint
+# client (``tenant_provider``), priced at OpenRouter's catalog entry for
+# ``model_filter``, and is listed ahead of an OpenRouter source so that a
+# refusal falls through to it.
+KIND_OPENROUTER = "openrouter"
+KIND_OPENCODE_GO = "opencode-go"
+_KINDS = frozenset({KIND_OPENROUTER, KIND_OPENCODE_GO})
+_GO_FIELDS = frozenset({"name", "kind", "key_env", "model_filter", "wire_model"})
+# https://opencode.ai/docs/en/go/ (fetched 2026-12-15): chat completions
+# for the OpenAI-compatible models, and a usage read that reports the
+# rolling, weekly and monthly windows.
+GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+_GO_WINDOWS = ("rolling", "weekly", "monthly")
+_WIRE_MODEL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -101,6 +119,10 @@ class FundingSource:
     model_filter: str
     key_ceiling_usd: Decimal
     byok: bool
+    kind: str = KIND_OPENROUTER
+    # The model's id on the Go endpoint (``claude-haiku-5-5``), where the
+    # source's ``model_filter`` is the OpenRouter id the price table uses.
+    wire_model: str = ""
 
     def allows(self, model_id: str) -> bool:
         """Whether this source may serve ``model_id``.
@@ -230,6 +252,12 @@ class FundingChoice:
     require_zdr: bool
     key_ceiling_usd: Decimal
     byok: bool
+    # Set for an OpenCode Go source: the endpoint's base URL, the model's
+    # id there, and the OpenRouter id its price table entry carries. The
+    # review then runs on the tenant-endpoint client with these.
+    endpoint: str = ""
+    wire_model: str = ""
+    model: str = ""
 
 
 @dataclass(frozen=True)
@@ -345,6 +373,54 @@ def key_probe(key: str) -> KeyStatus:
     return parse_key_status(_json_object(response.body, where, PricingUnknownError))
 
 
+def go_usage_probe(key: str) -> None:
+    """``GET /inference/go/v1/usage`` for one OpenCode Go key.
+
+    Returns when every window reports ``ok`` and is under 100 percent. A
+    window that is not ``ok``, or a 401 or 403 (a bad key, or a workspace
+    with no subscription), is a key refusal: the caller skips the source
+    and the next one serves. Anything else that is not a 200 is a
+    boundary error, so a transient failure is not treated as a spent
+    allowance. The text is the status and the URL, never the body and
+    never the key.
+    """
+    from atlas_reviewer.openrouter import _json_object
+
+    response = UrllibTransport().request(
+        "GET",
+        GO_USAGE_URL,
+        {
+            "User-Agent": "code-quality-atlas-reviewer",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {key}",
+        },
+        None,
+        _PROBE_TIMEOUT_S,
+    )
+    where = safe_url(GO_USAGE_URL)
+    message = f"OpenCode Go HTTP {response.status} for {where}"
+    if response.status in (401, 403):
+        raise KeyRefusedError(message, review_error=KEY_AUTH_REFUSED)
+    if response.status != 200:
+        raise BoundaryError(message)
+    usage = _json_object(response.body, where, PricingUnknownError).get("usage")
+    if not isinstance(usage, dict):
+        raise BoundaryError(f"{message}: no usage object")
+    for window in _GO_WINDOWS:
+        entry = usage.get(window)
+        if not isinstance(entry, dict):
+            raise BoundaryError(f"{message}: no {window} window")
+        percent = entry.get("percent")
+        if entry.get("status") != "ok" or (
+            isinstance(percent, (int, float))
+            and not isinstance(percent, bool)
+            and percent >= 100
+        ):
+            raise KeyRefusedError(
+                f"OpenCode Go {window} limit reached", review_error=KEY_OUT_OF_CREDIT
+            )
+
+
 class FundingSelector:
     """Picks the first source that can fund one review.
 
@@ -363,7 +439,9 @@ class FundingSelector:
         *,
         recheck_s: float = REFUSAL_RECHECK_S,
         clock: Callable[[], float] = time.monotonic,
+        go_probe: Callable[[str], None] | None = None,
     ) -> None:
+        self._go_probe = go_usage_probe if go_probe is None else go_probe
         self._sources = sources
         self._env = env
         self._probe = probe
@@ -479,6 +557,8 @@ class FundingSelector:
         key = self._env.get(source.key_env, "")
         if key.strip() == "":
             return f"{source.name}: the key is unset"
+        if source.kind == KIND_OPENCODE_GO:
+            return self._probe_go(source, key)
         try:
             status = self._probe(key)
         except KeyRefusedError as exc:
@@ -511,6 +591,30 @@ class FundingSelector:
             source.byok,
         )
 
+    def _probe_go(self, source: FundingSource, key: str) -> FundingChoice | str:
+        """The OpenCode Go source's usage read. A spent window or a
+        refused key is a D92 cause, like an OpenRouter key's; any other
+        failure skips the source without marking it."""
+        try:
+            self._go_probe(key)
+        except KeyRefusedError as exc:
+            if exc.review_error not in _REFUSAL_CAUSES:
+                return f"{source.name}: the probe refused for a reason that is not a key refusal"
+            return exc.review_error
+        except (BoundaryError, PricingUnknownError):
+            return f"{source.name}: the usage probe failed"
+        return FundingChoice(
+            source.name,
+            key,
+            source.providers,
+            source.require_zdr,
+            source.key_ceiling_usd,
+            source.byok,
+            GO_BASE_URL,
+            source.wire_model,
+            source.model_filter,
+        )
+
     def _refuse(self, name: str, cause: str) -> None:
         self._unavailable.add(name)
         self._causes[name] = cause
@@ -527,7 +631,12 @@ def _source(item: object, index: int) -> FundingSource:
     where = f"{ENV_FUNDING_SOURCES} source {index}"
     if not isinstance(item, dict):
         raise ValueError(f"{where} is not an object")  # noqa: TRY004
-    extra = set(item) - _FIELDS
+    kind = item.get("kind", KIND_OPENROUTER)
+    if not isinstance(kind, str) or kind not in _KINDS:
+        raise ValueError(f"{where} has an unknown kind")
+    if kind == KIND_OPENCODE_GO:
+        return _go_source(item, where)
+    extra = set(item) - _FIELDS - {"kind"}
     missing = _FIELDS - set(item)
     if extra:
         raise ValueError(f"{where} has an extra field")
@@ -549,6 +658,38 @@ def _source(item: object, index: int) -> FundingSource:
     byok = _bool(item["byok"], where, "byok")
     return FundingSource(
         name, key_env, providers, require_zdr, model_filter, ceiling, byok
+    )
+
+
+def _go_source(item: dict[str, object], where: str) -> FundingSource:
+    extra = set(item) - _GO_FIELDS
+    missing = _GO_FIELDS - set(item)
+    if extra:
+        raise ValueError(f"{where} has an extra field")
+    if missing:
+        raise ValueError(f"{where} is missing a field")
+    name = item["name"]
+    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+        raise ValueError(f"{where} has a name that is not a short token")
+    if name.startswith("atlas-tenant"):
+        raise ValueError(f"{where} name is in the tenant namespace")
+    model = item["model_filter"]
+    # One exact OpenRouter id: the price table entry the reservation uses.
+    if not isinstance(model, str) or _MODEL_ID.fullmatch(model) is None:
+        raise ValueError(f"{where} model filter must be one exact model id")
+    wire = item["wire_model"]
+    if not isinstance(wire, str) or _WIRE_MODEL.fullmatch(wire) is None:
+        raise ValueError(f"{where} wire model is not a model id")
+    return FundingSource(
+        name,
+        _key_env(item["key_env"], where),
+        (),
+        False,
+        model,
+        Decimal(1),
+        False,
+        KIND_OPENCODE_GO,
+        wire,
     )
 
 

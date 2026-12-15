@@ -908,3 +908,68 @@ def test_the_tenant_attempt_bound_stays_pooled_for_a_review():
     assert provider.complete(PROMPT) == ("Findings: none that survived verification.")
     chat_calls = [c for c in transport.calls if "/chat/completions" in str(c["url"])]
     assert len(chat_calls) == 3
+
+
+# ------------------------------------------------ the operator's OpenCode Go
+
+
+GO_CREDENTIALS = TenantCredentials(
+    "https://opencode.ai/inference/go/openai/v1",
+    "oc_sk_fixture_not_a_real_key",
+    "anthropic/claude-haiku-5.5",
+    "claude-haiku-5-5",
+    True,
+)
+
+
+def test_a_go_call_asks_for_the_wire_model_and_carries_one_session_header():
+    """The price table keys on the OpenRouter id and Go answers to its own,
+    so the body names the wire model and the header names one session per
+    review. Kills sending the catalog id to Go, and a missing or per-call
+    session header (Go refuses a request without one)."""
+    provider, transport = _provider(
+        [(200, _completion_body(model="claude-haiku-5-5"))] * 2,
+        credentials=GO_CREDENTIALS,
+        catalog=lambda _path: _catalog_doc(model_id="anthropic/claude-haiku-5.5"),
+    )
+    provider.preflight()
+    provider.complete(PROMPT)
+    provider.complete(PROMPT)
+    first, second = transport.calls
+    assert json.loads(first["body"])["model"] == "claude-haiku-5-5"
+    session = first["headers"]["x-opencode-session"]
+    assert session and second["headers"]["x-opencode-session"] == session
+    assert "operator's OpenCode Go subscription" in provider.usage_lines()[0]
+
+
+def test_an_installations_endpoint_gets_no_session_header():
+    provider, transport = _provider([(200, _completion_body())])
+    provider.preflight()
+    provider.complete(PROMPT)
+    assert "x-opencode-session" not in transport.calls[0]["headers"]
+
+
+def test_the_wire_model_and_session_header_ride_the_tenant_environment():
+    from atlas_reviewer.tenant_provider import (
+        ENV_TENANT_SESSION_HEADER,
+        ENV_TENANT_WIRE_MODEL,
+    )
+
+    env = {
+        ENV_TENANT_MODEL_KEY: "k",
+        ENV_TENANT_BASE_URL: "https://x.invalid/v1",
+        ENV_TENANT_MODEL: "a/b",
+        ENV_TENANT_WIRE_MODEL: "b",
+        ENV_TENANT_SESSION_HEADER: "true",
+    }
+    route = tenant_environment(env)
+    assert route is not None
+    assert (route.wire_model, route.session_header) == ("b", True)
+    bare = tenant_environment(
+        {
+            k: v
+            for k, v in env.items()
+            if k in {ENV_TENANT_MODEL_KEY, ENV_TENANT_BASE_URL, ENV_TENANT_MODEL}
+        }
+    )
+    assert bare is not None and (bare.wire_model, bare.session_header) == ("", False)

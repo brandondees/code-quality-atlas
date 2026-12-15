@@ -51,6 +51,7 @@ from atlas_reviewer.http import (
 )
 from atlas_reviewer.installation_store import InstallationStoreError, TenantCredentials
 from atlas_reviewer.review_wide import InstallationLimits
+from atlas_reviewer.tenant_provider import go_credentials
 
 JOB_INPUTS_PORT_ENV = "ATLAS_JOB_INPUTS_PORT"
 DEFAULT_JOB_INPUTS_PORT = 8081
@@ -87,7 +88,13 @@ def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
         "token": inputs.token,
         "tenant": None
         if tenant is None
-        else {"base_url": tenant.base_url, "key": tenant.key, "model": tenant.model},
+        else {
+            "base_url": tenant.base_url,
+            "key": tenant.key,
+            "model": tenant.model,
+            "wire_model": tenant.wire_model,
+            "session_header": tenant.session_header,
+        },
         "funding": None
         if funding is None
         else {
@@ -97,6 +104,9 @@ def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
             "require_zdr": funding.require_zdr,
             "key_ceiling_usd": str(funding.key_ceiling_usd),
             "byok": funding.byok,
+            "endpoint": funding.endpoint,
+            "wire_model": funding.wire_model,
+            "model": funding.model,
         },
         "installation": {
             "ceiling": None if limits.ceiling is None else str(limits.ceiling),
@@ -141,13 +151,29 @@ def _text(raw: dict[str, Any], name: str) -> str:
     return value
 
 
+def _optional_text(raw: dict[str, Any], name: str) -> str:
+    """A field a run's inputs gained later: absent is empty, so inputs a
+    coordinator wrote before the field existed still read."""
+    value = raw.get(name, "")
+    if not isinstance(value, str):
+        raise TypeError(name)
+    return value
+
+
 def _tenant(raw: object) -> TenantCredentials | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
         raise TypeError("tenant")
+    session = raw.get("session_header", False)
+    if not isinstance(session, bool):
+        raise TypeError("session_header")
     return TenantCredentials(
-        _text(raw, "base_url"), _text(raw, "key"), _text(raw, "model")
+        _text(raw, "base_url"),
+        _text(raw, "key"),
+        _text(raw, "model"),
+        _optional_text(raw, "wire_model"),
+        session,
     )
 
 
@@ -171,6 +197,9 @@ def _funding(raw: object) -> FundingChoice | None:
         zdr,
         Decimal(_text(raw, "key_ceiling_usd")),
         byok,
+        _optional_text(raw, "endpoint"),
+        _optional_text(raw, "wire_model"),
+        _optional_text(raw, "model"),
     )
 
 
@@ -245,6 +274,12 @@ def make_resolver(
         token, error = read_token(env, event)
         if error:
             return error
+        if tenant is None and funding is not None:
+            tenant = go_credentials(funding)
+            if tenant is not None:
+                if register_secret is not None:
+                    register_secret(tenant.key)
+                return JobInputs(token, tenant, funding, limits)
         if tenant is not None:
             return JobInputs(token, tenant, None, limits)
         operator_key = "" if funding is not None else env.get(operator_key_env, "")
