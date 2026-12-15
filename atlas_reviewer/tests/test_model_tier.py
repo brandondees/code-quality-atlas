@@ -91,7 +91,7 @@ def test_an_explicit_model_flag_and_a_tenant_endpoint_keep_their_model():
     assert "--model names the model" in flagged.note
     tenant = choose_tier(None, ("auth/*",), PATHS, TIERED, tenant=True)
     assert tenant.model is None
-    assert "installation's own endpoint has one model" in tenant.note
+    assert "the review's endpoint has one model" in tenant.note
 
 
 def test_a_bad_tier_variable_is_raised_only_when_a_tier_is_asked_for():

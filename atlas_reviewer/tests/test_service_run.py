@@ -2596,3 +2596,57 @@ def test_lower_priority_swallows_a_refusal(monkeypatch):
 
     monkeypatch.setattr(service_run.os, "setpriority", refuse)
     assert service_run.lower_priority(type("P", (), {"pid": 4242})()) is False
+
+
+def _go_choice():
+    from decimal import Decimal
+
+    from atlas_reviewer.funding import FundingChoice
+
+    return FundingChoice(
+        "go",
+        "oc_sk_fixture_not_a_real_key",
+        (),
+        False,
+        Decimal(1),
+        False,
+        "https://opencode.ai/inference/go/openai/v1",
+        "claude-haiku-5-5",
+        "anthropic/claude-haiku-5.5",
+    )
+
+
+def test_a_go_funding_choice_runs_the_child_on_the_tenant_client(tmp_path):
+    """An OpenCode Go choice starts the child with the tenant variables,
+    the wire model and the session-header setting, and no OpenRouter key.
+    Kills a Go review that reaches the child on the OpenRouter path with
+    a Go key, and a lost wire model or session header."""
+    from atlas_reviewer.funding import active_choice
+
+    seen: dict[str, object] = {}
+
+    def popen(argv, env, stdout, stderr):
+        seen["argv"] = list(argv)
+        seen["env"] = dict(env)
+        return _Proc(3)
+
+    runner = make_runner(
+        RunConfig("openrouter", True, tmp_path),
+        {"ATLAS_OPENROUTER_API_KEY": "sk-operator-secret"},
+        popen=popen,
+        read_token=lambda _env, _event: ("", ""),
+    )
+    pinned = active_choice.set(_go_choice())
+    try:
+        runner(PrEvent(REPO, 7, SHA), threading.Event())
+    finally:
+        active_choice.reset(pinned)
+    env = seen["env"]
+    assert env["ATLAS_TENANT_MODEL_KEY"] == "oc_sk_fixture_not_a_real_key"
+    assert env["ATLAS_TENANT_BASE_URL"] == "https://opencode.ai/inference/go/openai/v1"
+    assert env["ATLAS_TENANT_MODEL"] == "anthropic/claude-haiku-5.5"
+    assert env["ATLAS_TENANT_WIRE_MODEL"] == "claude-haiku-5-5"
+    assert env["ATLAS_TENANT_SESSION_HEADER"] == "true"
+    assert "ATLAS_OPENROUTER_API_KEY" not in env
+    argv = seen["argv"]
+    assert argv[argv.index("--provider") + 1] == "tenant"

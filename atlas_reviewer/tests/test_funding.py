@@ -964,3 +964,153 @@ def test_a_refusal_is_rechecked_after_the_interval_not_kept_until_restart():
     now[0] += 60
     aged.choose()
     assert len(dry) == 2
+
+
+# ------------------------------------------------------ OpenCode Go (D1287)
+
+
+def _go(**overrides: object) -> dict[str, object]:
+    item: dict[str, object] = {
+        "name": "go",
+        "kind": "opencode-go",
+        "key_env": "ATLAS_FUNDING_GO",
+        "model_filter": "anthropic/claude-haiku-5.5",
+        "wire_model": "claude-haiku-5-5",
+    }
+    item.update(overrides)
+    return item
+
+
+def test_a_go_source_parses_with_only_its_own_fields():
+    (go, orsrc) = load_funding_sources(_env(_go(), _source(name="or")))  # type: ignore[misc]
+    assert (go.kind, go.wire_model, go.providers, go.byok) == (
+        "opencode-go",
+        "claude-haiku-5-5",
+        (),
+        False,
+    )
+    assert go.allows("anthropic/claude-haiku-5.5")
+    assert not go.allows("anthropic/claude-sonnet-5.5")
+    assert orsrc.kind == "openrouter"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        _go(providers=["anthropic"]),
+        _go(model_filter="anthropic/*"),
+        _go(model_filter="*"),
+        _go(wire_model="Not A Model"),
+        _go(kind="bogus"),
+    ],
+)
+def test_a_malformed_go_source_is_refused(bad):
+    with pytest.raises(ValueError):
+        load_funding_sources(_env(bad))
+
+
+def test_a_go_source_missing_its_wire_model_is_refused():
+    item = _go()
+    del item["wire_model"]
+    with pytest.raises(ValueError, match="missing a field"):
+        load_funding_sources(_env(item))
+
+
+def _go_selector(env, go_probe, probe=None):
+    sources = load_funding_sources(env)
+    assert sources is not None
+    return FundingSelector(
+        sources,
+        env,
+        probe or (lambda _k: pytest.fail("OpenRouter probed")),
+        "anthropic/claude-haiku-5.5",
+        go_probe=go_probe,
+    )
+
+
+def test_a_go_source_that_is_open_is_chosen_with_its_endpoint():
+    selection = _go_selector(_env(_go(), _source(name="or")), lambda _k: None).choose()
+    choice = selection.choice
+    assert choice is not None and choice.name == "go"
+    assert choice.endpoint == "https://opencode.ai/inference/go/openai/v1"
+    assert (choice.wire_model, choice.model) == (
+        "claude-haiku-5-5",
+        "anthropic/claude-haiku-5.5",
+    )
+
+
+def test_a_spent_go_window_falls_through_to_the_next_source():
+    def spent(_key):
+        raise KeyRefusedError("limit", review_error=KEY_OUT_OF_CREDIT)
+
+    selector = _go_selector(
+        _env(_go(), _source(name="or")), spent, lambda _k: _credit()
+    )
+    choice = selector.choose().choice
+    assert choice is not None and choice.name == "or" and choice.endpoint == ""
+    assert selector.unavailable_names() == ("go",)
+
+
+def test_a_failing_go_probe_skips_the_source_without_marking_it():
+    def down(_key):
+        raise BoundaryError("down")
+
+    selector = _go_selector(_env(_go()), down)
+    selection = selector.choose()
+    assert selection.choice is None and "usage probe failed" in selection.error
+    assert selector.unavailable_names() == ()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "outcome"),
+    [
+        (200, {"rolling": "ok", "weekly": "ok", "monthly": "ok"}, None),
+        (200, {"rolling": "ok", "weekly": "limited", "monthly": "ok"}, "weekly"),
+        (403, None, "auth"),
+        (500, None, "boundary"),
+    ],
+)
+def test_the_go_usage_probe_classifies_each_window(monkeypatch, status, body, outcome):
+    from atlas_reviewer.funding import go_usage_probe
+
+    def window(state):
+        return {"status": state, "percent": 100 if state != "ok" else 3}
+
+    payload = json.dumps(
+        {"usage": {k: window(v) for k, v in (body or {}).items()}}
+    ).encode()
+
+    class Transport:
+        def request(self, method, url, headers, body, timeout_s):
+            assert url == "https://opencode.ai/inference/go/v1/usage"
+            return HttpResponse(status, {}, payload)
+
+    monkeypatch.setattr("atlas_reviewer.funding.UrllibTransport", Transport)
+    if outcome is None:
+        go_usage_probe("oc_sk_x")
+    elif outcome == "boundary":
+        with pytest.raises(BoundaryError):
+            go_usage_probe("oc_sk_x")
+    else:
+        with pytest.raises(KeyRefusedError) as exc:
+            go_usage_probe("oc_sk_x")
+        assert exc.value.review_error == (
+            KEY_AUTH_REFUSED if outcome == "auth" else KEY_OUT_OF_CREDIT
+        )
+
+
+def test_the_service_boots_with_a_go_source_beside_a_strong_tier():
+    """A Go source serves one model and its child applies no tier, so the
+    boot check that every source allow each tier's model leaves it out.
+    Kills refusing to boot the production configuration (a strong tier
+    set) the moment a Go source is listed."""
+    env = _env(_go(), _source(name="or"))
+    env.update(
+        {
+            "ATLAS_GITHUB_WEBHOOK_SECRET": SECRET,
+            "ATLAS_SERVICE_PROVIDER": "offline",
+            "ATLAS_MODEL": "anthropic/claude-haiku-5.5",
+            "ATLAS_MODEL_STRONG": "anthropic/claude-sonnet-5.5",
+        }
+    )
+    config_from_env(env)

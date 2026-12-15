@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from atlas_reviewer.budget import BudgetRefusedError
-from atlas_reviewer.funding import FundingSource
+from atlas_reviewer.funding import KIND_OPENROUTER, FundingSource
 from atlas_reviewer.http import Transport
 from atlas_reviewer.model_tier import TIER_ENV, tier_models
 from atlas_reviewer.openrouter import (
@@ -62,6 +62,9 @@ def _routes(
     base = model_route(env, model=model)
     if sources is None:
         return [("", base)]
+    # An OpenCode Go source is not an OpenRouter route: its child runs on
+    # the tenant-endpoint client, which applies no tier, so there is no
+    # endpoint list to read for it (D1288).
     return [
         (
             f" on funding source {source.name}",
@@ -73,7 +76,7 @@ def _routes(
             ),
         )
         for source in sources
-        if source.allows(standard)
+        if source.allows(standard) and source.kind == KIND_OPENROUTER
     ]
 
 

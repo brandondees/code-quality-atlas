@@ -166,6 +166,12 @@ class TenantCredentials:
     base_url: str
     key: str
     model: str
+    # An operator endpoint that names its models differently than the
+    # price table does (OpenCode Go): the id the endpoint is asked for, and
+    # whether each request carries an ``x-opencode-session`` header. Empty
+    # and false for an installation's own endpoint.
+    wire_model: str = ""
+    session_header: bool = False
 
     def __repr__(self) -> str:
         return (

@@ -43,6 +43,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from decimal import Decimal
@@ -61,6 +62,7 @@ from atlas_reviewer.budget import (
 )
 from atlas_reviewer.cache_stats import CacheLedger
 from atlas_reviewer.egress import TenantEndpointTransport
+from atlas_reviewer.funding import FundingChoice
 from atlas_reviewer.http import HttpResponse, UrllibTransport, safe_url
 from atlas_reviewer.installation_store import TenantCredentials
 from atlas_reviewer.lens_loop import (
@@ -110,6 +112,11 @@ from atlas_reviewer.tool_model import (
 ENV_TENANT_MODEL_KEY = "ATLAS_TENANT_MODEL_KEY"
 ENV_TENANT_BASE_URL = "ATLAS_TENANT_BASE_URL"
 ENV_TENANT_MODEL = "ATLAS_TENANT_MODEL"
+# Optional settings an operator endpoint adds (OpenCode Go): the id the
+# endpoint is asked for, and the session header it requires. Never
+# required, so an installation's three variables stay the whole contract.
+ENV_TENANT_WIRE_MODEL = "ATLAS_TENANT_WIRE_MODEL"
+ENV_TENANT_SESSION_HEADER = "ATLAS_TENANT_SESSION_HEADER"
 # The operator's price table is the OpenRouter public catalog; the
 # read goes out without any credential.
 CATALOG_API_URL = "https://openrouter.ai/api/v1"
@@ -150,7 +157,23 @@ def tenant_environment(env: Mapping[str, str]) -> TenantCredentials | None:
             "refusing inference: the tenant endpoint environment is "
             "incomplete (missing " + ", ".join(missing) + ")"
         )
-    return TenantCredentials(base, key, model)
+    return TenantCredentials(
+        base,
+        key,
+        model,
+        env.get(ENV_TENANT_WIRE_MODEL, ""),
+        env.get(ENV_TENANT_SESSION_HEADER, "") == "true",
+    )
+
+
+def go_credentials(choice: FundingChoice) -> TenantCredentials | None:
+    """The tenant-endpoint credentials an OpenCode Go funding choice
+    runs on, or None for an OpenRouter choice."""
+    if not choice.endpoint:
+        return None
+    return TenantCredentials(
+        choice.endpoint, choice.key, choice.model, choice.wire_model, True
+    )
 
 
 def terms_from_catalog(data: Json, model_id: str) -> ModelTerms:
@@ -233,10 +256,23 @@ class TenantEndpointProvider:
         self.budget = ReviewBudget(limits or CallLimits())
         self._terms: ModelTerms | None = None
         self.name = f"tenant-endpoint:{credentials.model}"
+        # One id per review, so Go can route the review's calls together.
+        self._session = uuid.uuid4().hex
 
     @property
     def model_id(self) -> str:
         return self._credentials.model
+
+    @property
+    def served_id(self) -> str:
+        """The id the endpoint is asked for, and answers with."""
+        return self._credentials.wire_model or self._credentials.model
+
+    def request_headers(self) -> dict[str, str]:
+        headers = _headers(self._credentials.key)
+        if self._credentials.session_header:
+            headers["x-opencode-session"] = self._session
+        return headers
 
     def preflight(self) -> ModelTerms:
         """The price table for the chosen model, cached for the review.
@@ -253,10 +289,12 @@ class TenantEndpointProvider:
 
     def usage_lines(self) -> tuple[str, ...]:
         terms = self._terms
-        line = (
-            f"model `{self.model_id}` via the installation's own endpoint "
-            "(tenant-supplied)"
+        where = (
+            "the operator's OpenCode Go subscription"
+            if self._credentials.session_header
+            else "the installation's own endpoint (tenant-supplied)"
         )
+        line = f"model `{self.model_id}` via {where}"
         if terms is not None:
             line += (
                 f"; priced at the operator's price table "
@@ -321,7 +359,7 @@ class TenantEndpointProvider:
         url = f"{self._credentials.base_url.rstrip('/')}/chat/completions"
         body = json.dumps(
             {
-                "model": self._credentials.model,
+                "model": self.served_id,
                 "messages": [
                     {"role": "system", "content": prompt.system},
                     {"role": "user", "content": prompt.user},
@@ -336,7 +374,7 @@ class TenantEndpointProvider:
             resp = self._transport.request(
                 "POST",
                 url,
-                _headers(self._credentials.key),
+                self.request_headers(),
                 body,
                 self._timeout_s,
             )
@@ -352,7 +390,7 @@ class TenantEndpointProvider:
             # is a hold, not a bill (D58 item 5, D93).
             ReviewBudget.hold(record, f"transport error: {exc}")
             return exc, None
-        return _response(resp, terms, record, self.model_id, url)
+        return _response(resp, terms, record, self.served_id, url)
 
 
 def _headers(key: str) -> dict[str, str]:
@@ -365,7 +403,10 @@ def _headers(key: str) -> dict[str, str]:
 
 
 def _tenant_payload(
-    request: TurnRequest, terms: ModelTerms, limits: ResolvedCall
+    request: TurnRequest,
+    terms: ModelTerms,
+    limits: ResolvedCall,
+    wire_model: str = "",
 ) -> dict[str, Any]:
     """The request body an OpenAI-compatible endpoint takes: the model,
     the message history, the tools, the output cap. No OpenRouter
@@ -381,7 +422,7 @@ def _tenant_payload(
             "of failing the call mid-review"
         )
     return {
-        "model": terms.model_id,
+        "model": wire_model or terms.model_id,
         "messages": _messages(request, caching=False),
         "tools": [_tool(tool) for tool in request.tools],
         # Always the configured output cap, even when the endpoint does
@@ -443,7 +484,7 @@ class TenantLensModel:
         terms = self._terms()
         self._ready_for_turn = (terms, _bounds(self.per_call, terms, request))
         bounds = self._ready_for_turn[1]
-        payload = _tenant_payload(request, terms, bounds)
+        payload = _tenant_payload(request, terms, bounds, self.provider.served_id)
         if request.system != self._last_system:
             # A different system prompt is a different conversation (a
             # retry attempt names the previous refusal; a continuation a
@@ -455,7 +496,11 @@ class TenantLensModel:
         )
         bound, self._bound_note = self._meter.bound(
             len(json.dumps(payload)),
-            len(json.dumps(_tenant_payload(prefix, terms, bounds))),
+            len(
+                json.dumps(
+                    _tenant_payload(prefix, terms, bounds, self.provider.served_id)
+                )
+            ),
             len(request.messages),
         )
         try:
@@ -479,7 +524,7 @@ class TenantLensModel:
         terms = self._terms()
         uncapped = replace(request, max_output_tokens=None)
         bounds = _bounds(self.per_call, terms, uncapped)
-        payload = _tenant_payload(uncapped, terms, bounds)
+        payload = _tenant_payload(uncapped, terms, bounds, self.provider.served_id)
         fixed = input_token_bound(json.dumps(payload)) * terms.input_rate
         left = budget_usd - fixed - terms.request_fee
         rate = max(terms.completion_rate, terms.reasoning_rate)
@@ -499,13 +544,13 @@ class TenantLensModel:
             bounds = _bounds(self.per_call, terms, request)
         else:
             terms, bounds = cached
-        payload = _tenant_payload(request, terms, bounds)
+        payload = _tenant_payload(request, terms, bounds, self.provider.served_id)
         url = f"{self.provider._credentials.base_url.rstrip('/')}/chat/completions"
         body = json.dumps(payload).encode()
         resp = self._send(url, body)
-        _refuse_status(resp, self.provider.model_id)
+        _refuse_status(resp, self.provider.served_id)
         self._observe(resp, request)
-        return _tenant_turn(resp.body, terms, self.provider.model_id, bounds)
+        return _tenant_turn(resp.body, terms, self.provider.served_id, bounds)
 
     def _send(self, url: str, body: bytes) -> HttpResponse:
         """The request, once. A timeout raises `TransportTimeoutError`
@@ -516,7 +561,7 @@ class TenantLensModel:
             return self.provider._transport.request(
                 "POST",
                 url,
-                _headers(self.provider._credentials.key),
+                self.provider.request_headers(),
                 body,
                 self.provider._timeout_s,
             )

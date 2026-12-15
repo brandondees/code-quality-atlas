@@ -251,7 +251,7 @@ def choose_tier(
         return TierChoice(
             wanted,
             None,
-            f"{asked}, but the installation's own endpoint has one model, "
+            f"{asked}, but the review's endpoint has one model, "
             "so the review ran on it",
         )
     if model_flag:
