@@ -2829,6 +2829,32 @@ def test_a_merge_reply_that_names_an_unknown_id_leaves_the_review_incomplete(
     assert parse_status(draft)["merge"] == "not_applied"
 
 
+def test_a_downgrade_that_is_not_lower_is_ignored_and_the_review_stays_complete(
+    tmp_path,
+):
+    """One entry wrong on its own no longer refuses the whole merge
+    (D1285): a downgrade to a severity that is not below the finding's
+    own is named in the draft, the merge still applies, and the review
+    keeps its verdict. Mutant: the entry refusing the whole reply, which
+    left two live reviews of one pull request unmerged and incomplete."""
+    model = merge_model(
+        [READ_ALL, final(finding())],
+        merge={
+            "dispositions": [
+                {"id": "L1-F1", "action": "downgrade", "severity": "blocker",
+                 "reason": "reads worse"}
+            ]
+        },
+    )  # fmt: skip
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.coverage_complete
+    assert result.merge is not None and result.merge.applied
+    assert result.merge.downgrades == 0
+    draft = render_draft(result, Redactor())
+    assert "REVIEW INCOMPLETE" not in draft
+    assert "not below its own" in draft
+
+
 def test_a_merge_reply_that_names_a_finding_a_second_time_still_applies(tmp_path):
     """r3's shape (issue #1011): a disposition naming a finding the
     reply's cluster already named no longer refuses the whole merge --
