@@ -9819,3 +9819,74 @@ def test_the_review_runs_the_grounding_pass_on_its_own_background_runner(
         if isinstance(message, UserText)
     )
     assert "ruff check" in seen and "exit 1" in seen
+
+
+def _file_section(path: str, lines: int) -> str:
+    body = "".join(f"+line {n}\n" for n in range(lines))
+    return (
+        f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+        f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n{body}"
+    )
+
+
+def test_doc_claims_first_pass_takes_whole_files_up_to_the_byte_limit():
+    from atlas_reviewer.coordinator import (
+        DOC_CLAIMS_LENS_NAME,
+        first_pass_scope,
+    )
+    from atlas_reviewer.picker import DOC_CLAIMS_LENS
+
+    assert DOC_CLAIMS_LENS_NAME == DOC_CLAIMS_LENS
+    diff = (
+        _file_section("a.md", 40) + _file_section("b.md", 40) + _file_section("c.py", 1)
+    )
+    changed = frozenset({"a.md", "b.md", "c.py"})
+    one = len(_file_section("a.md", 40).encode())
+    # The first file always goes; a second joins only while under the limit.
+    assert first_pass_scope(DOC_CLAIMS_LENS, diff, changed, 1) == {"a.md"}
+    assert first_pass_scope(DOC_CLAIMS_LENS, diff, changed, one + 1) == {"a.md", "b.md"}
+    # A limit past the whole diff, or 0, or another lens, is the whole scope.
+    assert first_pass_scope(DOC_CLAIMS_LENS, diff, changed, 10**6) == changed
+    assert first_pass_scope(DOC_CLAIMS_LENS, diff, changed, 0) == changed
+    assert first_pass_scope(LENS, diff, changed, 1) == changed
+
+
+def test_doc_claims_pass_size_reads_the_environment_and_never_fails():
+    from atlas_reviewer.coordinator import (
+        DOC_CLAIMS_PASS_BYTES,
+        DOC_CLAIMS_PASS_ENV,
+        doc_claims_pass_bytes,
+    )
+
+    assert doc_claims_pass_bytes({}) == DOC_CLAIMS_PASS_BYTES
+    assert doc_claims_pass_bytes({DOC_CLAIMS_PASS_ENV: "5000"}) == 5000
+    assert doc_claims_pass_bytes({DOC_CLAIMS_PASS_ENV: "0"}) == 0
+    assert doc_claims_pass_bytes({DOC_CLAIMS_PASS_ENV: "-3"}) == 0
+    assert doc_claims_pass_bytes({DOC_CLAIMS_PASS_ENV: "lots"}) == DOC_CLAIMS_PASS_BYTES
+
+
+def test_the_doc_claims_lens_reads_a_large_diff_in_passes(tmp_path, monkeypatch):
+    """With the first pass held to one file, the doc-claims lens reads
+    calc.py in its first conversation and the continuation takes keys.py,
+    where the whole diff would have been one conversation."""
+    from atlas_reviewer.coordinator import DOC_CLAIMS_PASS_ENV
+    from atlas_reviewer.picker import DOC_CLAIMS_LENS
+
+    monkeypatch.setenv(DOC_CLAIMS_PASS_ENV, "1")
+    model = ScriptedLensModel(
+        [
+            tools(("diff_file", {"path": "calc.py"})),
+            final(lens=DOC_CLAIMS_LENS, digest=body_digest(BODY)),
+            tools(("diff_file", {"path": "config/keys.py"})),
+            final(lens=DOC_CLAIMS_LENS, digest=body_digest(BODY)),
+        ]
+    )
+    result, _ = _lenses(
+        tmp_path,
+        [DOC_CLAIMS_LENS],
+        model,
+        library=StubLibrary({DOC_CLAIMS_LENS: BODY}),
+    )
+    assert result.coverage_complete
+    assert [lens.lens for lens in result.lenses] == [DOC_CLAIMS_LENS] * 2
+    assert result.lenses[0].scope == {"calc.py"}

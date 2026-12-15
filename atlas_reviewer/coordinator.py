@@ -353,6 +353,54 @@ NONCE_BYTES = 8
 # the diff. At 4 the count itself stopped a 2 MB diff's review with
 # lenses still moving (Q26's third live run started all four rounds).
 MAX_CONTINUATIONS = 12
+
+# The doc-claims lens answers with one finding per checked claim, so its
+# output grows with the documentation a diff changes. Handed a large diff
+# whole, its first call stopped at the output cap before one turn ran.
+# Its first pass is therefore held to about this many bytes of diff and
+# the rest goes to the continuation rounds above, which hand the lens its
+# unread files in a conversation of their own. Past the byte count the
+# pass still takes whole files, and at least one. `ATLAS_DOC_CLAIMS_PASS_BYTES`
+# overrides it; 0 turns the split off.
+DOC_CLAIMS_LENS_NAME = "checking-doc-claims-against-code"
+DOC_CLAIMS_PASS_BYTES = 24_000
+DOC_CLAIMS_PASS_ENV = "ATLAS_DOC_CLAIMS_PASS_BYTES"
+
+
+def doc_claims_pass_bytes(env: Mapping[str, str]) -> int:
+    """The first-pass size for the doc-claims lens: the environment's
+    non-negative integer, else the default. An unreadable value is the
+    default, not a failed review."""
+    raw = env.get(DOC_CLAIMS_PASS_ENV, "").strip()
+    if not raw:
+        return DOC_CLAIMS_PASS_BYTES
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return DOC_CLAIMS_PASS_BYTES
+
+
+def first_pass_scope(
+    lens: str, diff: str, changed: frozenset[str], limit: int
+) -> frozenset[str]:
+    """The paths a lens's first pass is held to: every changed path, except
+    that the doc-claims lens takes whole files in diff order until the
+    diff text reaches `limit` bytes. The rest stay pending, so the
+    continuation rounds hand them to the same lens."""
+    if lens != DOC_CLAIMS_LENS_NAME or limit <= 0:
+        return changed
+    taken: set[str] = set()
+    size = 0
+    for file in split_files(diff):
+        if file.path not in changed:
+            continue
+        if taken and size >= limit:
+            break
+        taken.add(file.path)
+        size += len(file.text.encode())
+    return frozenset(taken) if len(taken) < len(changed) else changed
+
+
 HALTED_REASON = (
     "not started: an earlier call in this review stopped it "
     "(BYOK, a refused key, or a failed lens)"
@@ -2240,9 +2288,16 @@ def _review_lenses(
             first_provisions=first_provisions,
         )
 
+    pass_bytes = doc_claims_pass_bytes(os.environ)
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
         futures = [
-            submit_with_review_context(pool, run, lens, changed, index)
+            submit_with_review_context(
+                pool,
+                run,
+                lens,
+                first_pass_scope(lens, diff, changed, pass_bytes),
+                index,
+            )
             for index, lens in enumerate(names, start=1)
         ]
         # Emitted as lenses COMPLETE, not in submission order (round-2
