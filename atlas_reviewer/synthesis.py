@@ -60,7 +60,7 @@ or reconcile.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -109,6 +109,19 @@ truncation marker when a long history outgrows it -- a cut block still
 judges safely, because every proposal stays an annotation the
 controller reconciles either way."""
 
+EXCERPT_RADIUS = 8
+"""How many lines either side of a finding's cited range the merge turn
+shows from the head file. The call judges whether the claim holds, and
+a claim about a guard, a caller or a sibling branch is settled by the
+lines around the citation, which the one quoted line does not carry."""
+
+EXCERPT_CHARS = 1_800
+"""One finding's excerpt cap, so a wide range or a long-lined file cannot
+crowd the turn: the cut excerpt ends with the truncation marker."""
+
+EXCERPT_LINE_CHARS = 160
+"""One excerpt line's cap."""
+
 MERGE_INSTRUCTIONS = """\
 You are the coordinator of an automated code review. Several review
 lenses ran in isolation -- none saw another's findings -- and each
@@ -131,7 +144,7 @@ your dispositions:
   shared finding twice: a finding that restates another is a cluster,
   never a downgrade. Merge on a shared root cause, never on file
   proximity alone: two findings at nearby lines that describe
-  different defects stay apart. The controller refuses a cluster whose
+  different defects stay apart. The controller ignores a cluster whose
   findings do not share the same verification standing, valence and
   attribution -- a verified finding and one whose quote failed, an
   introduced defect and a pre-existing one -- so only restatements of
@@ -163,6 +176,16 @@ your dispositions:
   stays reported with your reason attached, and the controller computes
   the verdict from its own verified findings. Never invent a finding no
   ID names, and never raise a severity.
+
+A verified finding may carry `code at head`: the controller's own read
+of the cited file, a few lines either side of the citation, numbered.
+It is the one view of the code you have. Judge each claim against it
+before keeping it: a claim the lines contradict -- a guard right above
+that the finding says is missing, a caller the lines show, a branch
+that already handles the case -- is a drop or downgrade proposal whose
+reason names what you read. A claim the excerpt cannot settle (it needs
+another file or a run) stands; never propose a drop for what you could
+not see.
 
 Findings you say nothing about stand exactly as the controller holds
 them. When you are done, reply with exactly one JSON object and nothing
@@ -250,14 +273,19 @@ def merge_turn(
     return "\n\n".join(parts)
 
 
-def findings_block(findings: Sequence[MintedFinding]) -> UntrustedBlock:
+def findings_block(
+    findings: Sequence[MintedFinding],
+    excerpts: Mapping[str, str] | None = None,
+) -> UntrustedBlock:
     """The deduped findings as the merge turn's first data block: one
     line per finding -- its ID, severity, location, lens attributions,
     verification standing and statement, with its quoted evidence cut to
     `MERGE_EVIDENCE_CHARS` -- in the order the controller holds them.
     The IDs are the reply's only addresses; an unverified finding is
     named as such, because a proposal against it judges a finding the
-    quote gate already refused."""
+    quote gate already refused. `excerpts` maps a finding's ID to the
+    head file's lines around its citation (`head_excerpts`), shown
+    beneath it so the call judges the claim against the code."""
     lines = []
     for f in findings:
         x = f.finding
@@ -270,8 +298,43 @@ def findings_block(findings: Sequence[MintedFinding]) -> UntrustedBlock:
         )
         if x.evidence:
             line += f"\n    evidence: {_cut(x.evidence, MERGE_EVIDENCE_CHARS)}"
+        excerpt = (excerpts or {}).get(f.id)
+        if excerpt:
+            line += f"\n    code at head:\n{excerpt}"
         lines.append(line)
     return UntrustedBlock("findings", RepoText("\n".join(lines)))
+
+
+def head_excerpts(
+    findings: Sequence[MintedFinding],
+    head: Mapping[str, Sequence[str]],
+    radius: int = EXCERPT_RADIUS,
+) -> dict[str, str]:
+    """For each verified finding cited at a line range in a file the head
+    tree holds, the file's numbered lines from `radius` before the range
+    to `radius` after it, each cut to `EXCERPT_LINE_CHARS` and the whole
+    to `EXCERPT_CHARS`. The controller reads them from the head tree the
+    quote gate already read; a finding with no line range, an unverified
+    one, or one whose file is not at head gets none, and nothing here
+    asks the model for a line."""
+    out: dict[str, str] = {}
+    for f in findings:
+        location = f.finding.location
+        if not f.verified or not isinstance(location, LineRange):
+            continue
+        lines = head.get(location.path)
+        if not lines:
+            continue
+        first = max(1, location.start - radius)
+        last = min(len(lines), location.end + radius)
+        if first > last:
+            continue
+        rows = [
+            f"      {number:>5}| {_cut(lines[number - 1], EXCERPT_LINE_CHARS)}"
+            for number in range(first, last + 1)
+        ]
+        out[f.id] = _cut("\n".join(rows), EXCERPT_CHARS)
+    return out
 
 
 def _cut(text: str, cap: int) -> str:

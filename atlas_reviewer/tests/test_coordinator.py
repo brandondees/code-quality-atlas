@@ -3019,6 +3019,24 @@ def test_a_review_with_no_findings_runs_no_merge_call(tmp_path):
     )
 
 
+def test_the_merge_turn_carries_the_head_lines_around_a_verified_finding(tmp_path):
+    """The call judges a claim against the code, not only its quoted
+    line: the controller reads the cited file's lines around the
+    citation from the head tree and shows them under the finding. Mutant:
+    the excerpt dropped, which leaves the call judging a quote alone."""
+    model = merge_model([READ_ALL, final(finding())])
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    merge_turns = [
+        r.messages[0].text
+        for r in model.requests
+        if r.messages and MERGE_TARGET_PREFIX in r.messages[0].text
+    ]
+    assert len(merge_turns) == 1
+    assert "code at head:" in merge_turns[0]
+    assert "|" in merge_turns[0].split("code at head:", 1)[1].splitlines()[1]
+
+
 def test_the_merge_call_is_reserved_and_settled_like_any_turn(tmp_path):
     """The call's worst case is reserved before it is sent and settled at
     its reported cost: the cost line counts the call, and the held and
