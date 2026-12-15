@@ -149,6 +149,7 @@ class CitedFinding:
 
 _SIBLING_NONE = re.compile(r"^\W*(none|no (other|further)|nothing)\b", re.IGNORECASE)
 _SIBLING_PATH_LINE = re.compile(r"([\w./-]+\.\w+):(\d+)(?:[-\u2013](\d+))?")
+_SIBLING_LINE_RANGE = re.compile(r"\blines?\s+(\d+)\s*[-\u2013]\s*(\d+)")
 _SIBLING_LINE = re.compile(
     r"(?:\blines?\s+|(?<![\w./-]):)(\d+(?:\s*(?:,|and)\s*:?\d+)*)"
 )
@@ -160,19 +161,27 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
     A sibling inherits the finding's severity, verification, and lens, and
     carries ``source`` "sibling". ``path:line`` names a line in that path;
     a bare ``line N``, ``lines N, M`` or ``:N`` names one in the finding's
-    own file. A note that opens with "none" adds nothing, and a line the
-    finding already cites is not repeated. This reads free text, so a
-    note that names a line it did not mean to cite adds an extra, which
-    the gate never fails on; it cannot make a key finding found without a
-    line inside the key's span.
+    own file; ``lines A-B`` and ``path:A-B`` name up to five lines. A note
+    that opens with "none" adds nothing, and a line inside the finding's
+    own cited range is not repeated. This reads free text, so a note that
+    names a line it did not mean to cite adds an extra, which the gate
+    never fails on. A sibling inherits ``verified`` from its finding but
+    nothing in code verifies the line: that the sweep quoted it is the
+    prompt's rule (the quote-the-line gate), so sibling credit is
+    prompt-gated and unverified. It can find a key finding only through a
+    line inside the key's span, and ``source`` "sibling" marks it.
     """
     expanded = list(candidates)
     for item in candidates:
         note = item.siblings
         if not note or _SIBLING_NONE.match(note):
             continue
-        seen: set[tuple[str, int]] = {(item.path, item.line)} if item.line else set()
+        seen: set[tuple[str, int]] = set()
         hits: list[tuple[str, int]] = []
+        for match in _SIBLING_LINE_RANGE.finditer(note):
+            first, last = int(match.group(1)), int(match.group(2))
+            hits.extend((item.path, n) for n in range(first, min(last, first + 4) + 1))
+        note = _SIBLING_LINE_RANGE.sub(" ", note)
         for match in _SIBLING_PATH_LINE.finditer(note):
             first = int(match.group(2))
             last = int(match.group(3) or first)
@@ -186,6 +195,9 @@ def expand_siblings(candidates: Sequence[CitedFinding]) -> list[CitedFinding]:
                 for number in re.findall(r"\d+", match.group(1))
             )
         for path, line in hits:
+            own = item.line is not None and path == item.path
+            if own and item.line <= line <= (item.end_line or item.line):  # type: ignore[operator]
+                continue
             if line < 1 or (path, line) in seen:
                 continue
             seen.add((path, line))

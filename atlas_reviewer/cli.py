@@ -5578,7 +5578,7 @@ def _run_file_from(
             # reads spans as head lines must not take it as one.
             "source": minted.source,
         }
-        if minted.finding.siblings:
+        if minted.finding.siblings.strip():
             # The sweep note: the grader reads the lines it names as
             # candidates of their own (`parity_key.expand_siblings`).
             finding["siblings"] = minted.finding.siblings

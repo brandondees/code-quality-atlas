@@ -898,3 +898,19 @@ def test_a_sibling_range_names_every_line_in_it():
     lines = {item.line for item in expand_siblings([note])[1:]}
     assert lines == {266, 267, 268}
     assert grade_findings([_key("801-m4")], [note]).grades == (FOUND,)
+
+
+def test_a_lines_range_in_a_note_names_every_line_in_it():
+    note = _noted("Other sites: lines 266-268", line=1)
+    assert {i.line for i in expand_siblings([note])[1:]} == {266, 267, 268}
+
+
+def test_a_sibling_inside_the_findings_own_cited_range_is_not_a_new_candidate():
+    parent = CitedFinding(_FUNDING, "q", "major", True, 260, 270, siblings="Hits: :267")
+    assert expand_siblings([parent]) == [parent]
+    assert grade_findings([_key("801-m4")], [parent]).grades == (PARTIAL,)
+
+
+def test_sibling_credit_is_marked_and_not_independently_verified():
+    (_, sibling) = expand_siblings([_noted("line 267", line=1)])
+    assert (sibling.source, sibling.quote) == ("sibling", "")
