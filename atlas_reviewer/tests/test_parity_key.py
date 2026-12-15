@@ -18,6 +18,7 @@ from atlas_reviewer.parity_key import (
     CitedFinding,
     KeyFinding,
     Span,
+    expand_siblings,
     grade_findings,
     load_key,
 )
@@ -843,3 +844,73 @@ def test_the_liveness_suite_reports_the_failures_it_saw(tmp_path):
     assert failures == frozenset({"test_one.py::test_one"}) or any(
         "test_one" in f for f in failures
     )
+
+
+def _noted(note: str, line: int = 130) -> CitedFinding:
+    return CitedFinding(
+        _FUNDING, "q", "major", True, line, line, "sweeping", siblings=note
+    )
+
+
+def test_a_sibling_line_the_note_names_finds_the_key_finding_it_sits_in():
+    finding = _key("801-m4")
+    only_the_first = _noted("Hits: line 207, line 219.")
+    assert grade_findings([finding], [only_the_first]).grades == (LOST,)
+    named = _noted("Pattern: !r in a refusal. Hits: :130, :140, :207, :267.")
+    assert grade_findings([finding], [named]).grades == (FOUND,)
+    spelled = _noted("Other sites: lines 207, 267 of funding.py")
+    assert grade_findings([finding], [spelled]).grades == (FOUND,)
+
+
+def test_a_sibling_names_its_own_path_when_it_gives_one():
+    finding = _key("801-m4")
+    elsewhere = _noted(f"also {_FUNDING}:267 and docs/x.md:5", line=1)
+    assert grade_findings([finding], [elsewhere]).grades == (FOUND,)
+    other_file = _noted("also atlas_reviewer/other.py:267", line=1)
+    assert grade_findings([finding], [other_file]).grades == (LOST,)
+
+
+def test_a_none_found_note_adds_no_candidate():
+    note = _noted("none found in funding.py beyond line 267")
+    assert expand_siblings([note]) == [note]
+    assert grade_findings([_key("801-m4")], [note]).grades == (LOST,)
+
+
+def test_a_sibling_inherits_severity_and_is_marked():
+    expanded = expand_siblings([_noted("line 267")])
+    sibling = expanded[1]
+    assert (sibling.severity, sibling.verified, sibling.source, sibling.line) == (
+        "major",
+        True,
+        "sibling",
+        267,
+    )
+
+
+def test_a_sibling_cannot_find_a_key_span_it_does_not_sit_in():
+    assert grade_findings([_key("801-m4")], [_noted("line 12, line 300")]).grades == (
+        LOST,
+    )
+
+
+def test_a_sibling_range_names_every_line_in_it():
+    note = _noted(f"{_FUNDING}:266-268 repeats the slug", line=1)
+    lines = {item.line for item in expand_siblings([note])[1:]}
+    assert lines == {266, 267, 268}
+    assert grade_findings([_key("801-m4")], [note]).grades == (FOUND,)
+
+
+def test_a_lines_range_in_a_note_names_every_line_in_it():
+    note = _noted("Other sites: lines 266-268", line=1)
+    assert {i.line for i in expand_siblings([note])[1:]} == {266, 267, 268}
+
+
+def test_a_sibling_inside_the_findings_own_cited_range_is_not_a_new_candidate():
+    parent = CitedFinding(_FUNDING, "q", "major", True, 260, 270, siblings="Hits: :267")
+    assert expand_siblings([parent]) == [parent]
+    assert grade_findings([_key("801-m4")], [parent]).grades == (PARTIAL,)
+
+
+def test_sibling_credit_is_marked_and_not_independently_verified():
+    (_, sibling) = expand_siblings([_noted("line 267", line=1)])
+    assert (sibling.source, sibling.quote) == ("sibling", "")

@@ -5208,6 +5208,51 @@ def test_the_run_files_findings_carry_the_lens_confidence():
     ]
 
 
+def test_run_file_carries_the_sweep_note_and_the_loader_reads_it(tmp_path):
+    import json
+
+    from atlas_reviewer.coordinator import AgenticReview, Verdict
+    from atlas_reviewer.findings import MintedFinding
+    from atlas_reviewer.lens_contract import (
+        Attribution,
+        Finding,
+        LineRange,
+        Route,
+        Severity,
+        Valence,
+    )
+    from atlas_reviewer.parity_key import load_run
+
+    def minted(finding_id: str, siblings: str) -> MintedFinding:
+        return MintedFinding(
+            id=finding_id,
+            lens="sweeping-for-security",
+            finding=Finding(
+                LineRange("a.py", 3, 3),
+                Severity.MAJOR,
+                Valence.DEFECT,
+                Route.ENG,
+                Attribution.INTRODUCED,
+                "echo",
+                "",
+                evidence="the line",
+                siblings=siblings,
+            ),
+            verified=True,
+            source="head",
+        )
+
+    review = AgenticReview(
+        (), (minted("L1-F1", "Hits: line 9"), minted("L1-F2", "")), Verdict.APPROVE
+    )
+    event = PrEvent("example-org/example-app", 7, "a" * 40)
+    payload = cli._run_file_from(review, event, "recorded-fixture", 1, 0.0, ())
+    assert [f.get("siblings") for f in payload["findings"]] == ["Hits: line 9", None]
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(payload))
+    assert [f.siblings for f in load_run(path).findings] == ["Hits: line 9", None]
+
+
 def test_eval_run_usage_log_writes_one_line_per_model_call(tmp_path, monkeypatch):
     """`eval-run --usage-log` records each settled lens model call: one
     JSON line per call naming the lens that made it, and the lens's
