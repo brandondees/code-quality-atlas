@@ -132,3 +132,14 @@ fail_under = 94
 filterwarnings = [
     "error::pytest.PytestUnhandledThreadExceptionWarning",
 ]
+# The checked-in fixture trees hold recorded repositories' own tests (for
+# example atlas_reviewer/fixtures/sample-pr-delta/source/tests), which are
+# data, not this repo's suite, and do not import here. A bare `pytest` --
+# the collection probe the reviewer's staged `mutate` and `run_tests`
+# tools run over the whole tree -- must collect cleanly, or every mutate
+# call on this repo is reported unavailable. The rest are pytest's own
+# defaults, which setting this replaces.
+norecursedirs = [
+    "fixtures", "*.egg", ".*", "_darcs", "build", "CVS", "dist",
+    "node_modules", "venv", "{arch}",
+]
