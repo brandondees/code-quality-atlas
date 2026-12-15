@@ -3131,7 +3131,8 @@ class Bridge:
         addition grants -- installation admins pre-approve a repo's extra
         commands on the S10 settings page (part B, D88's update), there
         is no live approval during a review, and until part B the live
-        channel is the operator's pre-approved set (D1278) -- and every other outcome is
+        channel is the operator's pre-approved set (D1278) -- and every
+        other outcome is
         the unapproved gap, named with the counts."""
         if self.approvals is None:
             return (
