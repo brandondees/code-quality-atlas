@@ -3308,7 +3308,7 @@ def setup_command_script(
         f"mkdir -p {shlex.quote(neutral_dir)} && cd {shlex.quote(neutral_dir)} && "
         # The image's language toolchains first (D1266): `npm ci` has to
         # resolve `npm`, which the minimal PATH does not carry.
-        + f'{{ {toolchain_path_preamble()}PATH="$atlas_tc_path$PATH"; export PATH; }} && '
+        f'{{ {toolchain_path_preamble()}PATH="$atlas_tc_path$PATH"; export PATH; }} && '
         + run
     )
 

@@ -3987,7 +3987,7 @@ def test_the_grounding_pass_reports_a_failing_commands_hits(tmp_path):
 
     bridge_run(tmp_path, body, source=source)
     (result,) = results
-    assert result.ran and result.exit not in (0,)
+    assert result.ran and result.exit != 0
     assert "missing_module.py" in result.tail
 
 

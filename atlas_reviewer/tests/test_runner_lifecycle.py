@@ -3791,7 +3791,7 @@ def test_a_tail_long_poll_clamps_its_wait_to_its_window(monkeypatch):
     assert "never wrote its exit marker" in outcome.report.note
     waited = [
         (
-            int(re.search(r'-lt (\d+)', s).group(1)) / 10.0,
+            int(re.search(r"-lt (\d+)", s).group(1)) / 10.0,
             timeout,
         )
         for s, timeout in zip(_scripts(api), api.timeouts_seen, strict=True)

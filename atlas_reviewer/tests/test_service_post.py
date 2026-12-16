@@ -1557,8 +1557,10 @@ def test_a_minted_token_in_the_report_does_not_reach_the_comment(tmp_path, monke
     )
     report = ReviewReport(
         (
-            f"leaked {minted} org/1/sprites-secret-value "
-            + "org2-beta-secret-value sk-or-v1-secret-value",
+            (
+                f"leaked {minted} org/1/sprites-secret-value "
+                "org2-beta-secret-value sk-or-v1-secret-value"
+            ),
         ),
         (),
         "note",

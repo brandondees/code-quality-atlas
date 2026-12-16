@@ -1764,7 +1764,10 @@ def parse_noul_decision(data: Json, provider: str) -> NoulDecision:
     a cost, and `is_byok` is exactly false. A refusal, a missing answer or
     a probability outside [0, 1] is "not answered"."""
     served = data.get("provider")
-    if not isinstance(served, str) or served.lower() != provider.split("/")[0].lower():
+    if (
+        not isinstance(served, str)
+        or served.lower() != provider.split("/", maxsplit=1)[0].lower()
+    ):
         raise BoundaryError(f"the decision came from {served!r}, not {provider!r}")
     usage = data.get("usage")
     if not isinstance(usage, dict):

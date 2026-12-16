@@ -1526,7 +1526,7 @@ def review_lenses(
         span = current_review()
         if span is not None:
             span.set("atlas.fleet.base_delete_unverified", report.runner_name or "")
-        return replace(review, runners=review.runners + (report,))
+        return replace(review, runners=(*review.runners, report))
 
     try:
         return _traced_review(event, trace, redactor, run)

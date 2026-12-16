@@ -123,7 +123,7 @@ def test_a_lease_backend_retries_a_failed_lease_before_the_toolchain_extract(
             if first:
                 raise RefusedError("Sprites HTTP 403 for POST keep-awake")
 
-    api = LeaseRefusedOnce(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    api = LeaseRefusedOnce(rules=(*DENY_EGRESS, EXTRACT_RULE))
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.COMPLETED, report.note
     sequence = ops(api)
@@ -140,7 +140,7 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
     flip -- controller scripts over default-branch-derived content, no PR
     anywhere near -- then the flip, its read-back, the memory cap, the
     behavioral proof, and the body, all under the verified deny-all."""
-    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    api = FakeSprites(rules=(*DENY_EGRESS, EXTRACT_RULE))
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.COMPLETED, report.note
     # The upload and the detached extract's execs -- its launch and its
@@ -194,7 +194,7 @@ def test_a_baked_toolchain_uploads_extracts_then_flips_and_proves(tmp_path):
 def test_the_archive_path_never_runs_the_setup_phase(tmp_path):
     """A runner given both the archive and a spec provisions from the
     archive alone: no pip window opens, the setup commands never exec."""
-    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    api = FakeSprites(rules=(*DENY_EGRESS, EXTRACT_RULE))
     report = run_toolchain(api, _archive(tmp_path), setup=SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.COMPLETED, report.note
     assert not any("atlas-setup-ran" in s for s in _scripts(api))
@@ -209,12 +209,10 @@ def test_a_failing_extract_fails_closed_and_destroys(tmp_path):
     api = FakeSprites(
         rules=(
             ExecRule(
-                "atlas-toolchain:extracted",
-                "__ATLAS_UNPACK_REFUSED__:unreadable\n",
-                2,
+                "atlas-toolchain:extracted", "__ATLAS_UNPACK_REFUSED__:unreadable\n", 2
             ),
+            *DENY_EGRESS,
         )
-        + DENY_EGRESS
     )
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.FAILED
@@ -226,7 +224,7 @@ def test_a_failing_extract_fails_closed_and_destroys(tmp_path):
 
 def test_an_extract_that_gives_no_verdict_fails_closed(tmp_path):
     api = FakeSprites(
-        rules=(ExecRule("atlas-toolchain:extracted", "", 0),) + DENY_EGRESS
+        rules=(ExecRule("atlas-toolchain:extracted", "", 0), *DENY_EGRESS)
     )
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.FAILED
@@ -238,7 +236,7 @@ def test_an_unreadable_archive_fails_closed_before_any_exec(tmp_path):
     """The runner holds the archive to the same standards the controller's
     boundary parse did: an archive that is not a readable toolchain tar
     runs no exec at all."""
-    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    api = FakeSprites(rules=(*DENY_EGRESS, EXTRACT_RULE))
     report = run_toolchain(
         api,
         ToolchainArchive(archive_file_name(IDENTITY), IDENTITY, b"garbage", "/x", "/y"),
@@ -250,7 +248,7 @@ def test_an_unreadable_archive_fails_closed_before_any_exec(tmp_path):
 
 
 def test_an_archive_over_the_byte_cap_fails_closed_before_any_exec():
-    api = FakeSprites(rules=DENY_EGRESS + (EXTRACT_RULE,))
+    api = FakeSprites(rules=(*DENY_EGRESS, EXTRACT_RULE))
     report = run_toolchain(
         api,
         ToolchainArchive(
@@ -280,9 +278,9 @@ def test_a_base_interpreter_the_guest_lacks_falls_back_to_the_setup(tmp_path):
                 "atlas-toolchain-base:/some/other/host/python3.11\n",
                 0,
             ),
+            *DENY_EGRESS,
+            ExecRule("atlas-setup-ran", "", 0),
         )
-        + DENY_EGRESS
-        + (ExecRule("atlas-setup-ran", "", 0),)
     )
     report = run_toolchain(api, _archive(tmp_path), setup=SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.COMPLETED, report.note
@@ -310,8 +308,8 @@ def test_a_base_interpreter_the_guest_lacks_fails_closed_without_a_spec(tmp_path
                 "atlas-toolchain-base:/some/other/host/python3.11\n",
                 0,
             ),
+            *DENY_EGRESS,
         )
-        + DENY_EGRESS
     )
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.FAILED
@@ -323,8 +321,10 @@ def test_a_base_interpreter_the_guest_lacks_fails_closed_without_a_spec(tmp_path
 
 def test_an_extract_that_names_no_base_fails_closed_without_a_spec(tmp_path):
     api = FakeSprites(
-        rules=(ExecRule("atlas-toolchain:extracted", "atlas-toolchain:extracted\n", 0),)
-        + DENY_EGRESS
+        rules=(
+            ExecRule("atlas-toolchain:extracted", "atlas-toolchain:extracted\n", 0),
+            *DENY_EGRESS,
+        )
     )
     report = run_toolchain(api, _archive(tmp_path))
     assert report.status is RunnerStatus.FAILED

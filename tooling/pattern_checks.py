@@ -127,12 +127,11 @@ def check_source(text: str, path: str) -> list[Hit]:
     found.extend(_vacuous_asserts(tree))
     found.extend(_duplicate_handlers(tree))
     lines = text.splitlines()
-    hits = [
+    return [
         Hit(path, line, code, message)
         for line, code, message in sorted(set(found))
         if code not in _silenced(lines, line)
     ]
-    return hits
 
 
 def _silenced(lines: Sequence[str], line: int) -> frozenset[str]:

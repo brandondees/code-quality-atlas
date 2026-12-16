@@ -206,7 +206,7 @@ def check(old_head: str, new_base: str, repo: Path = ROOT) -> IdentityReport:
         {
             path
             for added, deleted, path in old_rows + new_rows
-            if added == _BINARY or deleted == _BINARY
+            if _BINARY in (added, deleted)
         }
     )
     if binary:

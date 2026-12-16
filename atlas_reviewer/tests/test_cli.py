@@ -1370,7 +1370,7 @@ def test_probe_runner_setup_timing_runs_the_review_setup_path(tmp_path):
     commands itself. A probe that shortcut the setup into a bare exec
     would miss a missing hold and a flip that raced."""
     review_md = setup_spec_dir(tmp_path)
-    api = FakeSprites(rules=(ExecRule("pip install", "", 0),) + DENY_EGRESS)
+    api = FakeSprites(rules=(ExecRule("pip install", "", 0), *DENY_EGRESS))
     out = io.StringIO()
     code = cli.main(
         ["--state-dir", str(tmp_path), "probe-runner", "--sequence",
@@ -1429,7 +1429,7 @@ def test_probe_runner_setup_timing_exits_3_over_the_ceiling(tmp_path, monkeypatc
     monkeypatch.setattr(cli, "SystemClock", lambda: clock)
     monkeypatch.setattr("atlas_reviewer.runner._sleep", lambda s: clock.advance(200))
     api = FakeSprites(
-        rules=(ExecRule("pip install", "", 0),) + DENY_EGRESS,
+        rules=(ExecRule("pip install", "", 0), *DENY_EGRESS),
         detached_polls=1,
     )
     out = io.StringIO()

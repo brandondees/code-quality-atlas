@@ -233,7 +233,7 @@ def test_an_extra_finding_does_not_fail_the_gate():
     findings = _of(640)
     extra = CitedFinding("other.py", "an extra major", "major", True, 1, 1)
     runs = [
-        _run(findings, n, candidates=tuple(_hit(item) for item in findings) + (extra,))
+        _run(findings, n, candidates=(*(_hit(item) for item in findings), extra))
         for n in (1, 2, 3)
     ]
     report = _report(findings, runs)

@@ -447,8 +447,7 @@ def build_collapsed_synthesis(manifest: Manifest) -> str:
     # The Fan-out-model prose cross-refs the now-removed section; drop the dangling
     # "under *Going deeper*" pointer so the bundle is self-consistent (no-op if the
     # phrase ever changes).
-    body = body.replace(" under *Going deeper*", "")
-    return body
+    return body.replace(" under *Going deeper*", "")
 
 
 def generate_collapsed(

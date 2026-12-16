@@ -259,9 +259,7 @@ def test_vendor_skips_preexisting_non_tool_managed_directory(tmp_path):
     other_skill_dirs = [
         p
         for p in skills_dir.iterdir()
-        if p.is_dir()
-        and p.name not in ("checking-restraint",)
-        and (p / "SKILL.md").exists()
+        if p.is_dir() and p.name != "checking-restraint" and (p / "SKILL.md").exists()
     ]
     assert len(other_skill_dirs) > 1
 

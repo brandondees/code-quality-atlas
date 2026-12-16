@@ -1990,7 +1990,7 @@ def test_a_failure_swallowing_step_or_job_is_not_backable():
     backed, remaining = ci_backed_results(plan.commands, backing)
     assert [command.command for command in backed] == ["python3 -m pytest tests/ -q"]
     assert "python3 -m pytest tests/ -q" not in [c.command for c in remaining]
-    assert set(remaining) == {command for command in plan.commands} - set(backed)
+    assert set(remaining) == set(plan.commands) - set(backed)
 
 
 def test_an_item_whose_tool_names_no_path_backs_nothing():

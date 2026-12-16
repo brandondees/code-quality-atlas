@@ -83,9 +83,13 @@ def test_the_status_line_round_trips_and_holds_no_path():
 
 
 def test_the_warning_lists_paths_quoted_riskiest_first_up_to_the_limit():
-    files = tuple(
-        Unreviewed(f"docs/{i}.md", "never sent to any model call", 6) for i in range(3)
-    ) + (Unreviewed("src/auth.py", "never sent to any model call", 0),)
+    files = (
+        *(
+            Unreviewed(f"docs/{i}.md", "never sent to any model call", 6)
+            for i in range(3)
+        ),
+        Unreviewed("src/auth.py", "never sent to any model call", 0),
+    )
     text = warning(decide(A, FileCoverage(9, files)), 2, str)
     assert "4 of 9 changed file(s)" in text
     assert (
