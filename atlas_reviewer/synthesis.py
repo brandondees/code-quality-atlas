@@ -730,15 +730,16 @@ def _co_citations(
     representative: MintedFinding,
     ids: Sequence[str],
     held: dict[str, MintedFinding],
-    uncarried: Sequence[MintedFinding],
+    shown: Sequence[MintedFinding],
 ) -> tuple[CoCitation, ...]:
     """The merged finding's kept citations (D1210): the representative's
     own, then every member's in reply order -- the citations an earlier
     cluster folded under a member travel with it -- and each member the
-    representative's location does not carry, with its own statement.
-    One entry per id."""
+    representative's location does not carry, and each same-line member
+    whose statement says something new (D1293), with its own statement.
+    `shown` is those members. One entry per id."""
     kept: dict[str, CoCitation] = {c.id: c for c in representative.also_cited}
-    away = {member.id for member in uncarried}
+    away = {member.id for member in shown}
     for identifier in ids:
         if identifier == representative.id:
             continue

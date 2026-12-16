@@ -931,3 +931,47 @@ def test_a_restated_member_on_the_same_line_is_folded_in_silently():
         [first, again],
     )
     assert kept[0].also_cited == ()
+
+
+def _same_line_pair(first: str, second: str):
+    return [
+        minted(
+            "L1-F1",
+            "tracing",
+            finding=a_finding(location=LineRange("utils.py", 9, 9), finding=first),
+        ),
+        minted(
+            "L2-F1",
+            "naming",
+            finding=a_finding(location=LineRange("utils.py", 9, 9), finding=second),
+        ),
+    ]
+
+
+def test_a_short_member_inside_a_long_representative_is_a_restatement():
+    held = _same_line_pair(
+        "the loop index runs past the buffer end when the input is empty",
+        "loop index runs past the buffer",
+    )
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "same"}])
+        ),
+        held,
+    )
+    assert kept[0].also_cited == ()
+
+
+def test_the_word_overlap_boundary_is_seventy_percent_of_the_shorter_statement():
+    # ten words each; seven shared is a restatement, six shared is distinct
+    base = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+    seven = "alpha bravo charlie delta echo foxtrot golf kilo lima mike"
+    six = "alpha bravo charlie delta echo foxtrot kilo lima mike nov"
+    for second, shown in ((seven, 0), (six, 1)):
+        kept, _ = reconcile(
+            parse_merge_reply(
+                reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one"}])
+            ),
+            _same_line_pair(base, second),
+        )
+        assert len(kept[0].also_cited) == shown
