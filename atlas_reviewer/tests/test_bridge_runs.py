@@ -3577,6 +3577,12 @@ def test_a_failing_baseline_is_the_bar_a_mutant_must_beat():
     assert parse_sweep_spec(more, spec, 2).outcome == "killed"
     # Without a readable baseline count the old reading holds.
     assert parse_sweep_spec(same, spec).outcome == "killed"
+    noisy = base64.b64encode(
+        b"FAILED t.py::a - assert 3 errors\n2 failed in 1s"
+    ).decode()
+    assert parse_sweep_spec("atlas-sweep:0:1:" + noisy + "\n", spec, 2).outcome == (
+        "survived"
+    )
     unreadable = "atlas-sweep:0:1:" + tail("collected nothing") + "\n"
     assert parse_sweep_spec(unreadable, spec, 2).outcome == "killed"
 
@@ -4447,6 +4453,74 @@ def test_the_sweep_runs_when_the_budget_fits_and_is_memoized(tmp_path):
     spec_execs = [c for c in sprites.calls if c[0] == "exec" and "atlas-sweep" in c[2]]
     assert len(baseline_execs) == 1
     assert len(spec_execs) == 1
+
+
+def test_the_sweep_reads_mutants_against_a_failing_baseline_and_forgets_it(tmp_path):
+    """Through `Bridge.sweep`: a baseline that failed 2 tests is the bar
+    (a mutant failing 2 survives, one failing 3 is killed), and a later
+    baseline run for the same module with no readable count is
+    inconclusive again, not read against the earlier count."""
+
+    def tail(text):
+        return base64.b64encode(text.encode()).decode()
+
+    results = []
+
+    def body(bridge):
+        plan = bridge.sweep_plan(CALC_SWEEP_DIFF)
+        results.append(bridge.sweep(plan, clock=FakeClock()))
+        bridge._sweep_cache.clear()
+        results.append(bridge.sweep(plan, clock=FakeClock()))
+        return "done"
+
+    for baseline_tail, mutant_tail, expected in (
+        ("2 failed, 9 passed in 1s", "2 failed, 9 passed in 1s", "survived"),
+        ("2 failed, 9 passed in 1s", "3 failed, 8 passed in 1s", "killed"),
+    ):
+        results.clear()
+        sprites = _sweep_sprites(
+            f"atlas-baseline:calc.py:1:{tail(baseline_tail)}\n",
+            f"atlas-sweep:0:1:{tail(mutant_tail)}\n",
+        )
+        run_bridge(
+            sprites,
+            MemoryLedger(),
+            trees(SUITE),
+            body,
+            redactor=Redactor(),
+            changed=frozenset(),
+            name="cqa-sweep-failing-baseline",
+            deadline_s=60,
+            clock=FakeClock(),
+            root=str(tmp_path / "bridge"),
+            pytest_candidates=(PYENV_PYTHON,),
+        )
+        assert results[0][0].outcome == expected
+
+    # A baseline that fails with no readable count is not read against a
+    # count an earlier run left behind.
+    sprites = _sweep_sprites("atlas-baseline:calc.py:1:\n", "atlas-sweep:0:1:\n")
+    seen = []
+
+    def stale(bridge):
+        bridge._sweep_baseline_failed["calc.py"] = 2
+        seen.append(bridge.sweep(bridge.sweep_plan(CALC_SWEEP_DIFF), clock=FakeClock()))
+        return "done"
+
+    run_bridge(
+        sprites,
+        MemoryLedger(),
+        trees(SUITE),
+        stale,
+        redactor=Redactor(),
+        changed=frozenset(),
+        name="cqa-sweep-stale-baseline",
+        deadline_s=60,
+        clock=FakeClock(),
+        root=str(tmp_path / "bridge2"),
+        pytest_candidates=(PYENV_PYTHON,),
+    )
+    assert seen[0][0].outcome == "inconclusive"
 
 
 class SilentFirstAttemptRule:

@@ -2827,8 +2827,12 @@ class Bridge:
             baseline = parse_sweep_baseline(text, group)
             if baseline is not None:
                 failed = parse_sweep_baseline_failed(text, group)
+                # Set or cleared on every baseline run, so a count from an
+                # earlier run never outlives the run it described.
                 if baseline == 1 and failed is not None:
                     self._sweep_baseline_failed[group.module] = failed
+                else:
+                    self._sweep_baseline_failed.pop(group.module, None)
                 return baseline, ""
             # The exec answered and named no tag: not a failure to retry
             # on blindly -- but the retry is cheap and the answer may have
@@ -4938,7 +4942,12 @@ def _failed_count(tail_b64: str) -> int | None:
         tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
     except ValueError:
         return None
-    counts = [int(n) for n in _FAILED_COUNT_RE.findall(tail)]
+    # Only the summary line (the last non-empty one): a failure's own
+    # assertion text may name numbers and the word "errors" too.
+    lines = [line for line in tail.splitlines() if line.strip()]
+    if not lines:
+        return None
+    counts = [int(n) for n in _FAILED_COUNT_RE.findall(lines[-1])]
     return sum(counts) if counts else None
 
 
