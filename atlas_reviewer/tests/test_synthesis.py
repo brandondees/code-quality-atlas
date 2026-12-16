@@ -879,7 +879,7 @@ def test_the_findings_block_shows_the_excerpt_under_its_finding_only():
 def test_a_same_line_member_with_its_own_claim_keeps_its_statement():
     """A cluster's representative carries a same-line member's lines, but
     when that member says something the representative does not, its
-    statement travels with the finding (D1294)."""
+    statement travels with the finding (D1293)."""
     inverted = minted(
         "L1-F1",
         "tracing",

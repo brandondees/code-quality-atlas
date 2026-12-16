@@ -540,7 +540,7 @@ def reconcile(
         ]
         # A member the representative's lines carry is still a distinct
         # claim when its statement says something the representative's
-        # does not (D1294): the model may have merged two defects on one
+        # does not (D1293): the model may have merged two defects on one
         # line, and a merge must not drop what a reporter said. Its
         # statement travels with the finding, the way an uncarried
         # member's does.
