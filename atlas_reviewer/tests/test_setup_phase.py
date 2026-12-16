@@ -367,7 +367,7 @@ def test_setup_commands_run_while_egress_is_allowed_then_everything_runs_denied(
 
 
 def test_a_failing_setup_command_fails_the_run_and_still_destroys():
-    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1), *DENY_EGRESS))
     report = run_setup(api, SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.FAILED
     assert "setup command 1 failed" in report.note
@@ -389,7 +389,7 @@ def test_a_timed_out_setup_command_fails_the_run_and_still_destroys():
     never a lens-scoped partial: the run ends FAILED and the review's
     coverage stays incomplete."""
     api = FakeSprites(
-        rules=(ExecRule("atlas-setup-ran", "Terminated", 124),) + DENY_EGRESS
+        rules=(ExecRule("atlas-setup-ran", "Terminated", 124), *DENY_EGRESS)
     )
     report = run_setup(api, SetupSpec((SETUP_ECHO,)))
     assert report.status is RunnerStatus.FAILED
@@ -1071,7 +1071,7 @@ def test_a_tolerated_setup_failure_lets_the_run_continue_under_deny_all():
     failed command's note and goes on to the flip, so the body still runs,
     verified deny-all, and the runner is still destroyed. The session
     tells the body what failed."""
-    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1), *DENY_EGRESS))
     seen = []
 
     def body(session):
@@ -1106,7 +1106,7 @@ def test_a_tolerated_failure_still_ends_the_run_when_the_machinery_failed():
 
 
 def test_a_setup_failure_without_tolerance_is_still_fatal():
-    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1),) + DENY_EGRESS)
+    api = FakeSprites(rules=(ExecRule("atlas-setup-ran", "boom", 1), *DENY_EGRESS))
     report = run_setup(api, SetupSpec((SETUP_ECHO,), tolerate_failure=False))
     assert report.status is RunnerStatus.FAILED
     assert "setup command 1 failed" in report.note

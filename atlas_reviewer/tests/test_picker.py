@@ -1495,7 +1495,8 @@ def test_the_shape_facts_helper_reads_what_it_is_given():
     for a list whose head is documentation but whose tail is source."""
     from atlas_reviewer.picker import shape_facts
 
-    paths = tuple(f"src/module_{i}.py" for i in range(500)) + (
+    paths = (
+        *(f"src/module_{i}.py" for i in range(500)),
         "docs/open-questions.md",
         "calc.py",
     )

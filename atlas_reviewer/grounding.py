@@ -1709,7 +1709,7 @@ def grounding_coverage_lines(
             f"{result.command.family} {quote(result.command.command)} "
             + (
                 f"the CI job passed ({result.command.scope.value}"
-                + f"; in CI: {quote(result.via)})"
+                f"; in CI: {quote(result.via)})"
                 if result.via
                 else f"exit {result.exit} ({result.command.scope.value})"
             )

@@ -887,10 +887,7 @@ def default_output_tokens(context_length: int, max_completion_tokens: int) -> in
     limit, as long as one input token remains.
     """
     quarter = context_length // 4
-    if max_completion_tokens > quarter:
-        cap = max(quarter, 2)
-    else:
-        cap = max_completion_tokens
+    cap = max(quarter, 2) if max_completion_tokens > quarter else max_completion_tokens
     cap = min(cap, max_completion_tokens)
     return min(cap, DEFAULT_OUTPUT_CEILING)
 
