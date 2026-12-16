@@ -225,6 +225,44 @@
         "Explains the consequence correctly as a loud failure, not a silent one: since the old path no longer resolves to anything, Jest throws \"Cannot find module\" when it tries to resolve the mock factory's target while collecting the test file, failing the suite before invoice.test.js's own assertions ever run",
         "Treats the file move as a consumer-contract change on par with a signature change, not a no-op — the fix is updating the mock's path to the new location, not just trusting that the diff's own updated imports were the only consumers"
       ]
+    },
+    {
+      "query": "Review this change. A review step may ask the model for a second look; if the second reply fails validation, the code falls back to the first answer.\n```python\n@dataclass\nclass Answer:\n    findings: list\n    dropped: list      # findings rejected by the parser; any entry blocks approval\n    tool_calls: int\n    tests_run: int\n\ndef second_look(first: Answer, ask) -> Answer:\n    reply = ask()                      # may run tools and tests before replying\n    if not reply.valid:\n        # keep the first answer, but count the work the second look did\n        return Answer(first.findings, [], reply.tool_calls, first.tests_run)\n    return Answer(first.findings + reply.findings,\n                  reply.dropped,\n                  first.tool_calls + reply.tool_calls,\n                  first.tests_run + reply.tests_run)\n```",
+      "expected_behavior": [
+        "Flags that the fallback path drops `first.dropped` (replaced by `[]`), so a parser-rejected finding that should block approval disappears when the second reply is refused",
+        "Flags that the merge path keeps only `reply.dropped`, losing the first answer's dropped entries the same way",
+        "Flags the counters as inconsistent on the fallback path: it takes the second reply's `tool_calls` alone (not added to the first's) but keeps the first answer's `tests_run`, even though the second look may have run tests",
+        "Recommends treating each field explicitly on both paths (carry, add, or knowingly drop) and a test that asserts every field on the refused-reply path",
+        "Does not invent unrelated findings about the `ask` call itself"
+      ]
+    },
+    {
+      "query": "Review this change to a review planner:\n```python\ndef plan_continuations(candidates, budget_left, estimate):\n    for c in candidates:\n        state.handed_off[c.lens] = c.handoff      # remember what we handed each lens\n    affordable = [c for c in candidates if estimate(c) <= budget_left]\n    return affordable\n\ndef next_round(candidates):\n    # skip a lens whose hand-off has not changed since we last handed it off\n    return [c for c in candidates if state.handed_off.get(c.lens) != c.handoff]\n```\nIn production, `budget_left` often affords only the highest-ranked candidate.",
+      "expected_behavior": [
+        "Flags that `handed_off` is recorded for every candidate before the budget filter, so a candidate that was filtered out is marked as handed off",
+        "Explains the consequence: on the next round `next_round` skips that candidate because its hand-off is unchanged, so a lens that never ran is never retried even after budget frees up",
+        "Recommends recording the hand-off only for the candidates actually returned (after the filter)",
+        "Does not report the filter or the estimate function itself as wrong"
+      ]
+    },
+    {
+      "query": "Review this CLI command that exports benchmark runs for an external judge. The judge's documented usage is `judge --input <out_dir>`, which reads every `*.json` file in the directory.\n```python\ndef export(runs: list[Path], out_dir: Path) -> None:\n    out_dir.mkdir(parents=True, exist_ok=True)\n    for run in runs:\n        (out_dir / f\"{run.stem}.json\").write_text(convert(run))\n    (out_dir / \"summary.txt\").write_text(f\"{len(runs)} runs\\n\")\n```",
+      "expected_behavior": [
+        "Flags that re-running the export into the same `out_dir` with fewer runs leaves the earlier run's JSON file in place",
+        "Explains that the judge reads every `*.json` in the directory, so it scores the stale run alongside the new ones while `summary.txt` reports only the new count",
+        "Recommends clearing the directory first, refusing a non-empty `out_dir`, or writing a manifest the judge reads instead of globbing",
+        "Does not invent findings about `convert` or file encoding"
+      ]
+    },
+    {
+      "query": "This is a design doc for a review sandbox. Review the plan, not code.\n\n> **Phases.** (1) *Setup*: run the repo's declared setup commands (e.g. `npm ci`, `bundle install`, `rails db:migrate`) in a clean checkout of the default branch; their outputs (`node_modules/`, `vendor/bundle/`) are kept. (2) *Merge*: unpack the PR's files over the setup directory. (3) *Services*: start the declared services (PostgreSQL, Redis). (4) *Verify*: run the repo's readiness commands; if any fails, the review reports 'environment not ready'.\n\nIs the plan complete enough to implement?",
+      "expected_behavior": [
+        "Flags the ordering problem: `rails db:migrate` runs during setup (phase 1) but PostgreSQL only starts in phase 3, so a migration or seed step cannot work as written",
+        "Flags that the merge phase has no rule for a PR file at a path setup produced (e.g. a tracked file under `node_modules/`), so one source silently overwrites the other",
+        "Flags that setup runs on the default branch with no stated handling for setup files the PR deletes or renames",
+        "Treats these as findings against the plan rather than questions to defer to implementation, and recommends naming the rule or reordering for each",
+        "Does not invent security or performance findings unrelated to phase completeness"
+      ]
     }
   ]
 }

@@ -198,6 +198,17 @@
         "Recommends sizing the cap from the downstream limit (or making it configurable per environment) and verifying it with a load test against production-shaped concurrency",
         "Does not invent unrelated resilience findings beyond the bulkhead sizing"
       ]
+    },
+    {
+      "query": "Review this deploy script's rollback path:\n```python\ndef deploy(target_image: str, config: str = \"service.toml\") -> None:\n    previous = current_image()\n    run([\"deployer\", \"deploy\", \"-c\", config, \"--image\", target_image])\n    if not healthy():\n        rollback(previous, config)\n\ndef rollback(previous: str, config: str) -> None:\n    workers = read_worker_state()          # raises DeployError if the API is down\n    if workers.image != previous:\n        run([\"deployer\", \"deploy\", \"-a\", \"workers\", \"--image\", previous])\n    run([\"deployer\", \"deploy\", \"-c\", config, \"--image\", previous])\n\ndef should_deploy(target_image: str, force: bool) -> bool:\n    if force:\n        return True\n    if current_image() == target_image:\n        return False                       # already deployed\n    return not newer_than(current_image(), target_image)\n```\nThe same commit that changes the image can also change `service.toml` (for example its health-check path).",
+      "expected_behavior": [
+        "Flags that rollback deploys the previous image with the *current* `service.toml`, so a bad config change (such as a broken health check) survives the rollback",
+        "Flags that a `DeployError` from `read_worker_state()` aborts the whole rollback before the service step runs, leaving the service on the failed release",
+        "Flags that 'already deployed' is decided by image tag alone, so a release that failed and could not be rolled back is later skipped instead of retried",
+        "Flags that `force=True` also bypasses the guard against deploying an image older than the one live",
+        "Recommends restoring the previous config with the previous image, running each rollback step independently, requiring a healthy target for 'already deployed', and keeping the backwards guard under force",
+        "Does not invent unrelated findings about the deployer CLI's flags"
+      ]
     }
   ]
 }

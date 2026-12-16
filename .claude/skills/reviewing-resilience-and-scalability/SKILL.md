@@ -15,7 +15,7 @@ provenance:
   built_from:
   - category: 28
     source: docs/research/cluster-4-runtime.md#28
-    hash: 09f07b2e51de7da9514607ab4ef1770e0a138907d5b2a639121ab735bff121e9
+    hash: 5ec93a9df02b4dae04930ced851cd95c30ec81abaf5c463eb10e105f54ac5564
 ---
 
 # reviewing-resilience-and-scalability
