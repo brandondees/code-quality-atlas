@@ -12,7 +12,7 @@ provenance:
   built_from:
   - category: 1
     source: docs/research/cluster-1-correctness.md#1
-    hash: 3bf677170f17dd2be22ce97cd5581c38a2116403c847fef3acb5e0ae8286dd5d
+    hash: 4587fdedddf8bf3cc728320ad0a6a58e2f77814b3019cf7fb33fc6d2ea2580b3
   - category: 4
     source: docs/research/cluster-1-correctness.md#4
     hash: 63ae9d27a00a6a9575d63c6bc8a91c2d785f7d0ba313fd9416e3f61f8f730043

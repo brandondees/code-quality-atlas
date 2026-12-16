@@ -198,6 +198,26 @@
         "Recommends sizing the cap from the downstream limit (or making it configurable per environment) and verifying it with a load test against production-shaped concurrency",
         "Does not invent unrelated resilience findings beyond the bulkhead sizing"
       ]
+    },
+    {
+      "query": "Review this deploy script's rollback path:\n```python\ndef deploy(target_image: str, config: str = \"service.toml\") -> None:\n    previous = current_image()\n    run([\"deployer\", \"deploy\", \"-c\", config, \"--image\", target_image])\n    if not healthy():\n        rollback(previous, config)\n\ndef rollback(previous: str, config: str) -> None:\n    workers = read_worker_state()          # raises DeployError if the API is down\n    if workers.image != previous:\n        run([\"deployer\", \"deploy\", \"-a\", \"workers\", \"--image\", previous])\n    run([\"deployer\", \"deploy\", \"-c\", config, \"--image\", previous])\n\ndef should_deploy(target_image: str, force: bool) -> bool:\n    if force:\n        return True\n    if current_image() == target_image:\n        return False                       # already deployed\n    return not newer_than(current_image(), target_image)\n```\nThe same commit that changes the image can also change `service.toml` (for example its health-check path).",
+      "expected_behavior": [
+        "Flags that rollback deploys the previous image with the *current* `service.toml`, so a bad config change (such as a broken health check) survives the rollback",
+        "Flags that a `DeployError` from `read_worker_state()` aborts the whole rollback before the service step runs, leaving the service on the failed release",
+        "Flags that 'already deployed' is decided by image tag alone, so a release that failed and could not be rolled back is later skipped instead of retried",
+        "Flags that `force=True` also bypasses the guard against deploying an image older than the one live",
+        "Recommends restoring the previous config with the previous image, running each rollback step independently, requiring a healthy target for 'already deployed', and keeping the backwards guard under force",
+        "Does not invent unrelated findings about the deployer CLI's flags"
+      ]
+    },
+    {
+      "query": "Review this release script. The image is built from the repo root with a `Dockerfile` that runs `COPY . /app`, and the repo has a `.dockerignore`.\n```python\nDEPLOY_INPUTS = (\"Dockerfile\", \"app/\", \"requirements.txt\")\n\ndef needs_deploy(base: str, head: str) -> bool:\n    changed = git_changed_paths(base, head)\n    return any(p.startswith(DEPLOY_INPUTS) for p in changed)\n\ndef release(head: str) -> None:\n    if not needs_deploy(last_released(), head):\n        return\n    build_and_push(head)\n    deploy(head)                       # rolls forward on every machine\n    if not healthy():\n        rollback(previous_image())     # previous_image(): the image most machines ran before deploy()\n```\nThe machines sometimes run two different images after an earlier release was interrupted halfway.",
+      "expected_behavior": [
+        "Flags that the deploy decision ignores `.dockerignore` (and any other file that changes the build context), so a commit that only edits it changes the image without triggering a deploy; the decision's inputs must equal the build's real inputs",
+        "Flags that there is no known-good baseline captured before the forward step: when machines already run two images, `previous_image()` picks one by majority, so rollback can restore a half-finished earlier release rather than a version known to be healthy",
+        "Recommends recording the exact image each machine ran before `deploy()` and refusing to start (or settling the mixed state first) when there is no single healthy baseline",
+        "Does not invent unrelated findings about `build_and_push` or the health check"
+      ]
     }
   ]
 }
