@@ -2345,7 +2345,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_NO_PROGRESS_TURNS` | agentic lens entry | Consecutive turns that bring a lens nothing new -- no successful tool call the attempt has not made before, no new verified finding -- before one finalize nudge is injected, on the paged and the shared-prefix path alike (D58, D66; default 6) |
 | `ATLAS_DUPLICATE_CALLS` | agentic lens entry | Identical tool calls that inject the same finalize nudge at any coverage (D58; default 3) |
 | `ATLAS_QUOTE_REPAIRS` | agentic lens entry | Quote-repair turns a failed quote earns per lens attempt, 0 to 3 (D64; default 1) |
-| `ATLAS_QUOTE_TOLERANCE` | agentic lens entry | Lines either side of a citation's first line that the quote checker searches, 0 to 8 (D64; default 3) |
+| `ATLAS_QUOTE_TOLERANCE` | agentic lens entry | Lines either side of a citation's first line that the quote checker searches, 0 to 8 (D64; default 3). A quote outside the window is then searched for in the whole file (D1294); 0 turns both off |
 | `ATLAS_MAX_INPUT_TOKENS` | agentic lens entry | Per-call input cap. Unset uses the model's context minus the output reserve |
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise, and never more than 16,000 (#959). A set value is not held to that 16,000 and may be higher, up to the completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
@@ -3638,7 +3638,10 @@ D41 records the 2026-11-12 probe that did.
   the quote's own line count starting within three lines of the citation
   (D64; configurable, `ATLAS_QUOTE_TOLERANCE`), and the finding's location
   then names the lines that hold it; whitespace inside a line is
-  collapsed. A removed line of that file still verifies, and so does a
+  collapsed. A quote not in that window is then searched for across the
+  head file (D1294): its only occurrence, or the nearest of several when
+  the next is at least twice as far and the nearest is within 40 lines,
+  becomes the location; otherwise the repair reason lists the lines. A removed line of that file still verifies, and so does a
   quote from an unchanged file the lens read at HEAD (D47; `quotes.py`).
   A quote that verifies neither way earns the bounded quote-repair turn
   (D64): the rejected quotes, their cited locations and the checker's

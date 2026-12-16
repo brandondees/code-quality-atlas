@@ -34,7 +34,7 @@ location names the lines that hold the quote. A shorter quote, including
 window is then searched for in the whole head file, whole line or
 fragment (at least `MIN_FRAGMENT_CHARS` non-space characters): its only
 occurrence becomes the location, and among several the nearest one does
-when it is strictly nearer than the rest and within
+when the rest are at least twice as far and it is within
 `RELOCATE_NEAREST_LINES`. Equally near occurrences stay unverified, and
 the reason names the lines so the repair turn can pick one. A tolerance of
 0 turns this off with the window. Removed lines match within one run of consecutive `-` lines of
@@ -73,6 +73,8 @@ QUOTE_TOLERANCE = 3
 # is moved to its nearest occurrence only within this many lines, and only
 # when that occurrence is strictly nearer than every other one.
 RELOCATE_NEAREST_LINES = 40
+# ... and only when every other occurrence is at least this many times as far.
+RELOCATE_MARGIN = 2
 MAX_NAMED_OCCURRENCES = 6
 MAX_CHECKED_FILE_BYTES = 8 * 1024 * 1024
 _HUNK_START = "@@ "
@@ -421,17 +423,19 @@ def _relocated(
     """The head lines to move a citation to when the quote is verbatim in
     the file but outside the tolerance window: the quote's only
     occurrence, or, among several, one that is nearest the citation by a
-    strictly smaller distance than the runner-up, and within
-    `RELOCATE_NEAREST_LINES`. Two occurrences as near as each other stay
+    at least `RELOCATE_MARGIN` times nearer than the runner-up, and within
+    `RELOCATE_NEAREST_LINES`. Occurrences without that margin stay
     unresolved: the finding is about one of them, and choosing by chance
-    would anchor a real finding on the wrong code."""
+    would anchor a real finding on the wrong code. The only occurrence has
+    no rival and no distance cap, because the quote is verbatim at one
+    place only; a line-number error is not bounded by the file's layout."""
     if not found:
         return None
     ranked = sorted(found, key=lambda n: (abs(n - where.start), n))
     first = ranked[0]
     if len(ranked) > 1:
         runner_up = abs(ranked[1] - where.start)
-        if abs(first - where.start) >= runner_up:
+        if abs(first - where.start) * RELOCATE_MARGIN > runner_up:
             return None
         if abs(first - where.start) > RELOCATE_NEAREST_LINES:
             return None

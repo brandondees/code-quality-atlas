@@ -612,11 +612,11 @@ def test_a_far_multi_line_quote_keeps_its_own_span_when_moved():
     assert result.finding.location == LineRange("m.py", 60, 61)
 
 
-def test_a_quote_in_two_places_goes_to_the_nearer_one_only_when_strictly_nearer():
+def test_a_quote_in_two_places_goes_to_the_nearer_one_only_with_a_clear_margin():
     found = far_sources((20, b"value = compute(1)"), (90, b"value = compute(1)"))
     near = check_quote(finding(LineRange("m.py", 30, 30), "value = compute(1)"), found)
     assert near.finding.location == LineRange("m.py", 20, 20)
-    # 55 is 35 from 20 and 35 from 90: no nearer one, so the finding is
+    # 55 is 35 from 20 and 35 from 90: no clear margin, so the finding is
     # refused rather than anchored by chance.
     tie = check_quote(finding(LineRange("m.py", 55, 55), "value = compute(1)"), found)
     assert isinstance(tie, Unverified)
@@ -651,3 +651,9 @@ def test_a_removed_line_still_wins_over_relocation():
         finding(LineRange("m.py", 10, 10), "secret = os.environ[KEY]"), found
     )
     assert result.source is QuoteSource.REMOVED
+
+
+def test_a_one_line_margin_between_copies_is_not_enough():
+    found = far_sources((20, b"value = compute(1)"), (31, b"value = compute(1)"))
+    close = check_quote(finding(LineRange("m.py", 41, 41), "value = compute(1)"), found)
+    assert isinstance(close, Unverified)

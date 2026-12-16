@@ -11,7 +11,8 @@ shared diff prefix may take; 0 turns the shared prefix off.
 diff pages are replaced by a controller note; 0 never masks. The
 quote-repair bound and the quote-checker window (D64) are bounded here
 too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
-`ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8.
+`ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8; 0 also turns off the whole-file
+relocation of a quote found elsewhere in its file (D1294).
 `ATLAS_SECOND_LOOKS` (D1252) is 0 or 1 second-look turns per lens
 attempt, default 0. The reasoning
 the request asks for is parsed here too: `ATLAS_LENS_FRAMING` (D1255)

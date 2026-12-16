@@ -7078,7 +7078,7 @@ def _lens_line_parts(r: LensResult, scrub: Callable[[str], str]) -> list[str]:
         parts.append("a second-look turn")
     corrections = sum(1 for c in o.findings if c.source is QuoteSource.HEAD_NEAR)
     if corrections:
-        parts.append(f"{corrections} citation(s) corrected within the window")
+        parts.append(f"{corrections} citation(s) corrected")
     if o.dropped:
         parts.append(f"{len(o.dropped)} finding(s) dropped")
     if o.diff_prefix:

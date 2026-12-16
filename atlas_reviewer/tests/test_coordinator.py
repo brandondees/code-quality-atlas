@@ -894,7 +894,7 @@ def test_a_window_correction_is_counted_in_the_lens_line(tmp_path):
     assert minted.source == QuoteSource.HEAD_NEAR.value
     assert str(minted.finding.location) == "calc.py:2"
     draft = render_draft(result, Redactor())
-    assert "1 citation(s) corrected within the window" in draft
+    assert "1 citation(s) corrected" in draft
     # The quote sits two lines from the citation, so the posted tag says
     # two, not the window's default three (round-1 review, Minor 1).
     assert "head within 2 lines of the citation" in draft
