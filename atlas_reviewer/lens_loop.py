@@ -3362,7 +3362,10 @@ def _sweep_evidence(
         "among them run first; where the slice was cut short, the",
         "verdict's note names it.",
         "A survivor means those tests still passed with the guard dropped",
-        "or the comparison flipped -- the guard is unpinned. A kill means",
+        "or the comparison flipped -- the guard is unpinned. (A survivor",
+        "whose note names the baseline's failures ran against tests that",
+        "already failed: it added no failure, not that every test passed.)",
+        "A kill means",
         "the tests pin it. An inconclusive or refused one proved nothing.",
         "",
     ]

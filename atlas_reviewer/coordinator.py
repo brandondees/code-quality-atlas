@@ -6760,7 +6760,9 @@ def _sweep_telemetry(verdicts: Sequence[Any] | None) -> dict[str, Any]:
     for verdict in verdicts:
         counts[verdict.outcome] = counts.get(verdict.outcome, 0) + 1
     notable = [
-        f"{v.spec.path}:{v.spec.line} {v.spec.operator} {v.outcome}"
+        f"{v.spec.path}:{v.spec.line} {v.spec.operator}"
+        + ("" if v.spec.operand is None else f" keep {v.spec.operand}")
+        + f" {v.outcome}"
         + (f" ({v.note[:60]})" if v.note else "")
         for v in verdicts
         if v.outcome != "killed"

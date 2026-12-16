@@ -4933,6 +4933,9 @@ def parse_sweep_baseline(text: str, group: SweepGroup) -> int | None:
 
 
 _FAILED_COUNT_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
+# A pytest summary line ends "... in 1.23s" (or "in 0:00:01"); diagnostics
+# that merely mention a count do not.
+_SUMMARY_LINE_RE = re.compile(r"\bin \d[\d:.]*s?(?: \(\d+:\d+:\d+\))?\W*$")
 
 
 def _failed_count(tail_b64: str) -> int | None:
@@ -4946,6 +4949,8 @@ def _failed_count(tail_b64: str) -> int | None:
     # assertion text may name numbers and the word "errors" too.
     lines = [line for line in tail.splitlines() if line.strip()]
     if not lines:
+        return None
+    if not _SUMMARY_LINE_RE.search(lines[-1]):
         return None
     counts = [int(n) for n in _FAILED_COUNT_RE.findall(lines[-1])]
     return sum(counts) if counts else None
@@ -5027,7 +5032,14 @@ def parse_sweep_spec(
         # when its run fails no more than that, and is killed only by a
         # failure the baseline did not have.
         failed = _failed_count(tail)
-        if failed is not None and failed <= baseline_failed:
+        if failed is None:
+            return SweepVerdict(
+                spec,
+                "inconclusive",
+                exit=exit_value,
+                note="the run's failure count was unreadable against a failing baseline",
+            )
+        if failed <= baseline_failed:
             return SweepVerdict(
                 spec,
                 "survived",
