@@ -2493,6 +2493,13 @@ class Bridge:
     _sweep_cache: dict[tuple[SweepSpec, ...], tuple[SweepVerdict, ...]] = field(
         default_factory=dict, repr=False
     )
+    # Failed-test count of each group's baseline run, by module, when the
+    # baseline itself failed (exit 1) and its summary line named a count:
+    # a mutant is then read against that count, not against a green run,
+    # so a repository whose own suite already has failures still yields
+    # verdicts. Fail closed: a baseline with no readable count is
+    # inconclusive, as before.
+    _sweep_baseline_failed: dict[str, int] = field(default_factory=dict, repr=False)
     # Numbers every sweep chunk exec this bridge launches (issue #1001):
     # each exec's scratch root, index and capture files are suffixed
     # with its number, so no two of this bridge's sweep execs share
@@ -2688,7 +2695,9 @@ class Bridge:
                     for spec in group.specs
                 )
                 continue
-            if baseline not in (0, 5):
+            if baseline == 1 and group.module in self._sweep_baseline_failed:
+                pass  # failing baseline with a readable count: read against it
+            elif baseline not in (0, 5):
                 out.extend(
                     SweepVerdict(
                         spec,
@@ -2817,6 +2826,9 @@ class Bridge:
                 continue
             baseline = parse_sweep_baseline(text, group)
             if baseline is not None:
+                failed = parse_sweep_baseline_failed(text, group)
+                if baseline == 1 and failed is not None:
+                    self._sweep_baseline_failed[group.module] = failed
                 return baseline, ""
             # The exec answered and named no tag: not a failure to retry
             # on blindly -- but the retry is cheap and the answer may have
@@ -2895,7 +2907,9 @@ class Bridge:
                 self._suspect = True
                 failures.append(str(exc))
                 continue
-            verdict = parse_sweep_spec(text, spec)
+            verdict = parse_sweep_spec(
+                text, spec, self._sweep_baseline_failed.get(group.module)
+            )
             if verdict is not None:
                 return verdict
             # The exec answered and named no tag: the retry is cheap and
@@ -4914,7 +4928,35 @@ def parse_sweep_baseline(text: str, group: SweepGroup) -> int | None:
     return baselines.get(group.module)
 
 
-def parse_sweep_spec(text: str, spec: SweepSpec) -> SweepVerdict | None:
+_FAILED_COUNT_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
+
+
+def _failed_count(tail_b64: str) -> int | None:
+    """Failed plus errored tests named by a pytest summary tail (the
+    base64 of the run's last bytes), or None when the tail names none."""
+    try:
+        tail = base64.b64decode(tail_b64).decode("utf-8", errors="replace")
+    except ValueError:
+        return None
+    counts = [int(n) for n in _FAILED_COUNT_RE.findall(tail)]
+    return sum(counts) if counts else None
+
+
+def parse_sweep_baseline_failed(text: str, group: SweepGroup) -> int | None:
+    """How many tests the group's failing baseline run reported as
+    failed or errored, from its tag line's tail; None when unreadable."""
+    baseline_re = re.compile(
+        re.escape(_BASELINE_TAG) + r":([^:]*):(\d+):([A-Za-z0-9+/=]*)$", re.MULTILINE
+    )
+    for name, _exit, tail in baseline_re.findall(text):
+        if name.replace("%", "/") == group.module:
+            return _failed_count(tail)
+    return None
+
+
+def parse_sweep_spec(
+    text: str, spec: SweepSpec, baseline_failed: int | None = None
+) -> SweepVerdict | None:
     """One mutant chunk's reply as its verdict: the mutated run's exit
     maps to survived (0), inconclusive (the wall clock, or no test
     collected), killed (any other exit), or the edit's own refusal. None
@@ -4971,4 +5013,16 @@ def parse_sweep_spec(text: str, spec: SweepSpec) -> SweepVerdict | None:
         )
     if exit_value == 0:
         return SweepVerdict(spec, "survived", exit=exit_value)
+    if exit_value == 1 and baseline_failed is not None:
+        # The baseline already failed this many tests: the mutant lives
+        # when its run fails no more than that, and is killed only by a
+        # failure the baseline did not have.
+        failed = _failed_count(tail)
+        if failed is not None and failed <= baseline_failed:
+            return SweepVerdict(
+                spec,
+                "survived",
+                exit=exit_value,
+                note=f"no failure beyond the baseline's {baseline_failed}",
+            )
     return SweepVerdict(spec, "killed", exit=exit_value)

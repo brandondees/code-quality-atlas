@@ -9993,3 +9993,22 @@ def test_a_fully_covered_pass_split_lens_stays_reuse_eligible(tmp_path, monkeypa
     )
     assert result.coverage_complete
     assert log.read().records[-1].clean_lenses == (DOC_CLAIMS_LENS,)
+
+
+def test_sweep_telemetry_counts_outcomes_and_names_the_ones_not_killed():
+    from atlas_reviewer.bridge import SweepSpec, SweepVerdict
+    from atlas_reviewer.coordinator import _sweep_telemetry
+
+    assert _sweep_telemetry(None) == {"verdicts": "none"}
+    spec = SweepSpec("a.py", 3, "drop-operand")
+    record = _sweep_telemetry(
+        (
+            SweepVerdict(spec, "killed"),
+            SweepVerdict(spec, "survived"),
+            SweepVerdict(spec, "inconclusive", note="the baseline run did not pass"),
+        )
+    )
+    assert record["verdicts"] == 3
+    assert record["outcomes"] == "inconclusive:1, killed:1, survived:1"
+    assert "a.py:3 drop-operand survived" in record["not_killed"]
+    assert "the baseline run did not pass" in record["not_killed"]

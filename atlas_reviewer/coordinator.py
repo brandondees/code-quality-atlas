@@ -1629,7 +1629,7 @@ def _start_background_sweep(
             telemetry.record(
                 "mutant sweep",
                 "background done",
-                {"verdicts": "none" if verdicts is None else len(verdicts)},
+                _sweep_telemetry(verdicts),
             )
         return "the mutant sweep finished"
 
@@ -6747,6 +6747,29 @@ def _executed(review: AgenticReview, pick: Callable[[Any], int]) -> int:
 
 def _test_runs(review: AgenticReview) -> int:
     return _executed(review, lambda outcome: outcome.test_runs)
+
+
+def _sweep_telemetry(verdicts: Sequence[Any] | None) -> dict[str, Any]:
+    """The finished sweep's span fields: how many verdicts, how each came
+    out, and which mutants survived or were inconclusive with the reason,
+    so a review that missed an unpinned guard can be traced to the sweep
+    that did or did not reach it."""
+    if verdicts is None:
+        return {"verdicts": "none"}
+    counts: dict[str, int] = {}
+    for verdict in verdicts:
+        counts[verdict.outcome] = counts.get(verdict.outcome, 0) + 1
+    notable = [
+        f"{v.spec.path}:{v.spec.line} {v.spec.operator} {v.outcome}"
+        + (f" ({v.note[:60]})" if v.note else "")
+        for v in verdicts
+        if v.outcome != "killed"
+    ]
+    return {
+        "verdicts": len(verdicts),
+        "outcomes": ", ".join(f"{k}:{n}" for k, n in sorted(counts.items())),
+        "not_killed": "; ".join(notable)[:1500],
+    }
 
 
 def _mutants_survived(review: AgenticReview) -> int:

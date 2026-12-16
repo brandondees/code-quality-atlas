@@ -57,6 +57,7 @@ from atlas_reviewer.bridge import (
     parse_run_blocks,
     parse_summary,
     parse_sweep_baseline,
+    parse_sweep_baseline_failed,
     parse_sweep_spec,
     render,
     run_bridge,
@@ -3555,6 +3556,29 @@ def test_parse_sweep_baseline_reads_the_group_s_own_tag():
     # Another module's baseline tag is not this group's answer.
     assert parse_sweep_baseline("atlas-baseline:other.py:0:\n", group) is None
     assert parse_sweep_baseline("atlas-sweep:0:0:\n", group) is None
+
+
+def test_a_failing_baseline_is_the_bar_a_mutant_must_beat():
+    group = SweepGroup(
+        "clamp.py", ("test_clamp.py",), (SweepSpec("clamp.py", 2, "negate-condition"),)
+    )
+    spec = group.specs[0]
+
+    def tail(summary: str) -> str:
+        return base64.b64encode(summary.encode()).decode()
+
+    base = "atlas-baseline:clamp.py:1:" + tail("2 failed, 40 passed in 1s") + "\n"
+    assert parse_sweep_baseline_failed(base, group) == 2
+    assert parse_sweep_baseline_failed("atlas-baseline:clamp.py:1:\n", group) is None
+    assert parse_sweep_baseline_failed("atlas-baseline:x.py:1:\n", group) is None
+    same = "atlas-sweep:0:1:" + tail("2 failed, 40 passed in 1s") + "\n"
+    more = "atlas-sweep:0:1:" + tail("3 failed, 39 passed in 1s") + "\n"
+    assert parse_sweep_spec(same, spec, 2).outcome == "survived"
+    assert parse_sweep_spec(more, spec, 2).outcome == "killed"
+    # Without a readable baseline count the old reading holds.
+    assert parse_sweep_spec(same, spec).outcome == "killed"
+    unreadable = "atlas-sweep:0:1:" + tail("collected nothing") + "\n"
+    assert parse_sweep_spec(unreadable, spec, 2).outcome == "killed"
 
 
 def test_a_refused_edit_is_the_refusal_verdict():
