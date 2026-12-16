@@ -1487,8 +1487,9 @@ skills:
       recoverability (RTO/RPO and tested restore), graceful degradation under
       overload, and multi-tenant isolation. Design-time operability — distinct
       from #16's runtime observability. Use when reviewing a new queue, cache,
-      stateful service, failover/HA/DR design, capacity or scaling plan, or a call
-      to a dependency that could be slow or down. Skip when the change is a small,
+      stateful service, failover/HA/DR design, capacity or scaling plan, deploy
+      or rollback automation, or a call to a dependency that could be slow or
+      down. Skip when the change is a small,
       stateless local edit with no new dependency call, queue, shared state, or
       scaling/recovery surface.
     picker: >
@@ -1999,7 +2000,7 @@ router:
             can be fully observable and completely unmeasured. Skip on refactors,
             fixes, and bumps, which owe no hypothesis"
     - when: Logging, metrics, alerts, feature flags, deploy/rollback paths
-      run: [reviewing-observability-and-operability, sweeping-for-security]
+      run: [reviewing-observability-and-operability, sweeping-for-security, reviewing-resilience-and-scalability]
     - when: Any change that adds or edits prose asserting how the system
             behaves — a README, a `docs/**` page, a plan or design doc, a
             decision record, a research write-up, a changelog, or an
