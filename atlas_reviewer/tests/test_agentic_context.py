@@ -1431,6 +1431,11 @@ def test_the_ci_block_takes_the_room_the_conversation_leaves(
     conv = re.search(r'label="pull-request">\n(.*?)\n</untrusted-data', turn, re.DOTALL)
     assert conv is not None
     conv_bytes = len(conv.group(1).encode("utf-8"))
+    issues = re.search(
+        r'label="linked-issues">\n(.*?)\n</untrusted-data', turn, re.DOTALL
+    )
+    if issues is not None:
+        conv_bytes += len(issues.group(1).encode("utf-8"))
     assert seen["room"] == seen["fit"] - conv_bytes
     lines = "\n".join(_context_omission_lines(draft))
     ci = _ci_fence(turn)
@@ -1719,7 +1724,7 @@ def test_the_guidelines_block_takes_the_room_the_other_blocks_leave(
     assert Recording.first_turns
     turn = Recording.first_turns[0]
     spent = 0
-    for label in ("pull-request", "ci-evidence"):
+    for label in ("pull-request", "linked-issues", "ci-evidence"):
         fenced = re.search(
             rf'label="{label}">\n(.*?)\n</untrusted-data id="', turn, re.DOTALL
         )
@@ -1770,7 +1775,7 @@ def test_the_guidelines_room_subtracts_the_delta_highlight(tmp_path, monkeypatch
     assert Recording.first_turns
     turn = Recording.first_turns[0]
     spent = 0
-    for label in ("pull-request", "ci-evidence", "delta-diff"):
+    for label in ("pull-request", "linked-issues", "ci-evidence", "delta-diff"):
         fenced = re.search(
             rf'label="{label}">\n(.*?)\n</untrusted-data id="', turn, re.DOTALL
         )
@@ -1969,3 +1974,48 @@ def test_without_the_flag_no_lens_gets_the_diff_link_map(tmp_path):
     assert code == cli.EXIT_CHANGES_REQUESTED, err
     assert Recording.first_turns
     assert all(_link_fence(turn) is None for turn in Recording.first_turns)
+
+
+def test_the_linked_issue_and_its_comments_reach_every_lens_fenced(tmp_path):
+    """D1295: the issue the PR body closes (`Fixes #7`) reaches every
+    lens's first turn as its own fenced block, comments included, so a
+    scope judgment has the ask and not only the author's account of it."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "issue-comments-7.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": 8801,
+                    "user": {"login": "maintainer"},
+                    "created_at": "2026-11-05T10:00:00Z",
+                    "body": "Rounding per line only; shipping is out of scope.",
+                }
+            ]
+        )
+    )
+    code, draft, err = _run(tmp_path, "--depth", "review", "--fixtures", str(fixtures))
+    assert code == cli.EXIT_CHANGES_REQUESTED, err
+    assert Recording.first_turns
+    for turn in Recording.first_turns:
+        fenced = re.search(
+            r'label="linked-issues">\n(.*?)\n</untrusted-data', turn, re.DOTALL
+        )
+        assert fenced is not None
+        assert "## Issue #7" in fenced.group(1)
+        assert "shipping is out of scope" in fenced.group(1)
+    assert not any("linked issue" in line for line in _context_omission_lines(draft))
+
+
+def test_an_unreadable_linked_issue_is_named_and_the_review_still_runs(tmp_path):
+    """The optional `issues: read` grant can be missing (D1254): the fixture's
+    absent `issue-7.json` stands for the refused read. The gap is a named
+    context omission; the review runs on without the block."""
+    fixtures = tmp_path / "fixtures"
+    shutil.copytree(FIXTURE, fixtures)
+    (fixtures / "issue-7.json").unlink()
+    code, draft, err = _run(tmp_path, "--depth", "review", "--fixtures", str(fixtures))
+    assert code in (cli.EXIT_OK, cli.EXIT_INCOMPLETE, cli.EXIT_CHANGES_REQUESTED), err
+    assert Recording.first_turns
+    assert all('label="linked-issues"' not in t for t in Recording.first_turns)
+    assert any("linked issue #7" in line for line in _context_omission_lines(draft))
