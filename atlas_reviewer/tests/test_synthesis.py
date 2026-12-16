@@ -975,3 +975,13 @@ def test_the_word_overlap_boundary_is_seventy_percent_of_the_shorter_statement()
             _same_line_pair(base, second),
         )
         assert len(kept[0].also_cited) == shown
+
+
+def test_a_statement_of_only_short_words_is_never_taken_for_a_restatement():
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one"}])
+        ),
+        _same_line_pair("x is 0", "y is 1"),
+    )
+    assert len(kept[0].also_cited) == 1

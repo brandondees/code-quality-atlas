@@ -686,7 +686,9 @@ def _distinct_statement(representative: MintedFinding, member: MintedFinding) ->
         _words(member.finding.finding),
     )
     if not mine or not theirs:
-        return False
+        # Nothing to compare (every word was too short to count): a
+        # restatement cannot be shown, so the statement stays visible.
+        return True
     shared = len(mine & theirs)
     return shared / min(len(mine), len(theirs)) < 0.7
 
