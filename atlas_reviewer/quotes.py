@@ -30,7 +30,14 @@ searched span, and the window is `QUOTE_TOLERANCE` lines by default).
 That match is tagged as drifted, and
 the verified finding's location becomes the matched head lines, so the
 location names the lines that hold the quote. A shorter quote, including
-`}`, does not get that search. Removed lines match within one run of consecutive `-` lines of
+`}`, does not get that search. A quote that matches nowhere in that
+window is then searched for in the whole head file, whole line or
+fragment (at least `MIN_FRAGMENT_CHARS` non-space characters): its only
+occurrence becomes the location, and among several the nearest one does
+when it is strictly nearer than the rest and within
+`RELOCATE_NEAREST_LINES`. Equally near occurrences stay unverified, and
+the reason names the lines so the repair turn can pick one. A tolerance of
+0 turns this off with the window. Removed lines match within one run of consecutive `-` lines of
 one hunk, at any line of the file's diff, with the same whitespace
 collapse, and the span rule does not apply to them: D31 checks the head
 at the cited range, and the removed side has no head line. A removed
@@ -62,6 +69,11 @@ MIN_FRAGMENT_CHARS = 8
 # tolerance window (D64). The quote's own line count sets the searched
 # span inside it.
 QUOTE_TOLERANCE = 3
+# Beyond the tolerance window a quote that sits more than once in the file
+# is moved to its nearest occurrence only within this many lines, and only
+# when that occurrence is strictly nearer than every other one.
+RELOCATE_NEAREST_LINES = 40
+MAX_NAMED_OCCURRENCES = 6
 MAX_CHECKED_FILE_BYTES = 8 * 1024 * 1024
 _HUNK_START = "@@ "
 
@@ -279,6 +291,16 @@ def _check_range(
     if near is not None:
         drift = abs(near.start - where.start)
         return Verified(replace(finding, location=near), QuoteSource.HEAD_NEAR, drift)
+    where_else: tuple[int, ...] = ()
+    if head is not None and tolerance > 0:
+        # Tolerance 0 turns every correction off, this tier included.
+        where_else = _occurrences(quote, head)
+        found = _relocated(quote, where, where_else)
+        if found is not None:
+            drift = abs(found.start - where.start)
+            return Verified(
+                replace(finding, location=found), QuoteSource.HEAD_NEAR, drift
+            )
     if head is None and sources.unreadable:
         return Unverified(finding, sources.unreadable)
     if head is not None and window is None:
@@ -287,11 +309,20 @@ def _check_range(
             f"the range runs past the end of the head file ({len(head)} lines), "
             "and the quote is not among the diff's removed lines",
         )
-    return Unverified(
-        finding,
+    reason = (
         "the quote is not at that range of the head file, or among the "
-        "diff's removed lines of that file",
+        "diff's removed lines of that file"
     )
+    if where_else:
+        # The quote is in the file, just not where the citation says and
+        # not alone: name the candidates so the repair turn can choose
+        # the one the finding is about without reading the file again.
+        reason += (
+            "; the quote does appear at head lines "
+            + ", ".join(str(n) for n in where_else[:MAX_NAMED_OCCURRENCES])
+            + (", ..." if len(where_else) > MAX_NAMED_OCCURRENCES else "")
+        )
+    return Unverified(finding, reason)
 
 
 def _cited_lines(head: tuple[str, ...], where: LineRange) -> tuple[str, ...] | None:
@@ -359,6 +390,52 @@ def _drifted(
         if len(window) == length and tuple(_squash(line) for line in window) == wanted:
             return LineRange(where.path, start, start + length - 1)
     return None
+
+
+def _occurrences(quote: tuple[str, ...], head: tuple[str, ...]) -> tuple[int, ...]:
+    """The first line numbers (1-based) at which the quote sits in the
+    head file, over the whole file. Only a quote with at least
+    `MIN_FRAGMENT_CHARS` non-space characters is searched for, the same
+    floor the window search uses, so a quote such as `}` names nothing. A
+    one-line quote may be a fragment of a line, as the cited-range match
+    allows; a several-line quote must be whole consecutive lines."""
+    joined = "".join(_squash(line).replace(" ", "") for line in quote)
+    if len(joined) < MIN_FRAGMENT_CHARS:
+        return ()
+    wanted = tuple(_squash(line) for line in quote)
+    lines = tuple(_squash(line) for line in head)
+    if len(wanted) == 1:
+        return tuple(
+            n for n, line in enumerate(lines, 1) if _fragment_of(wanted[0], line)
+        )
+    return tuple(
+        n
+        for n in range(1, len(lines) - len(wanted) + 2)
+        if lines[n - 1 : n - 1 + len(wanted)] == wanted
+    )
+
+
+def _relocated(
+    quote: tuple[str, ...], where: LineRange, found: tuple[int, ...]
+) -> LineRange | None:
+    """The head lines to move a citation to when the quote is verbatim in
+    the file but outside the tolerance window: the quote's only
+    occurrence, or, among several, one that is nearest the citation by a
+    strictly smaller distance than the runner-up, and within
+    `RELOCATE_NEAREST_LINES`. Two occurrences as near as each other stay
+    unresolved: the finding is about one of them, and choosing by chance
+    would anchor a real finding on the wrong code."""
+    if not found:
+        return None
+    ranked = sorted(found, key=lambda n: (abs(n - where.start), n))
+    first = ranked[0]
+    if len(ranked) > 1:
+        runner_up = abs(ranked[1] - where.start)
+        if abs(first - where.start) >= runner_up:
+            return None
+        if abs(first - where.start) > RELOCATE_NEAREST_LINES:
+            return None
+    return LineRange(where.path, first, first + len(quote) - 1)
 
 
 def _window_deltas(tolerance: int) -> Iterable[int]:
