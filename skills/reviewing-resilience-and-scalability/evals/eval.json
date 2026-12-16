@@ -209,6 +209,15 @@
         "Recommends restoring the previous config with the previous image, running each rollback step independently, requiring a healthy target for 'already deployed', and keeping the backwards guard under force",
         "Does not invent unrelated findings about the deployer CLI's flags"
       ]
+    },
+    {
+      "query": "Review this release script. The image is built from the repo root with a `Dockerfile` that runs `COPY . /app`, and the repo has a `.dockerignore`.\n```python\nDEPLOY_INPUTS = (\"Dockerfile\", \"app/\", \"requirements.txt\")\n\ndef needs_deploy(base: str, head: str) -> bool:\n    changed = git_changed_paths(base, head)\n    return any(p.startswith(DEPLOY_INPUTS) for p in changed)\n\ndef release(head: str) -> None:\n    if not needs_deploy(last_released(), head):\n        return\n    build_and_push(head)\n    deploy(head)                       # rolls forward on every machine\n    if not healthy():\n        rollback(previous_image())     # previous_image(): the image most machines ran before deploy()\n```\nThe machines sometimes run two different images after an earlier release was interrupted halfway.",
+      "expected_behavior": [
+        "Flags that the deploy decision ignores `.dockerignore` (and any other file that changes the build context), so a commit that only edits it changes the image without triggering a deploy; the decision's inputs must equal the build's real inputs",
+        "Flags that there is no known-good baseline captured before the forward step: when machines already run two images, `previous_image()` picks one by majority, so rollback can restore a half-finished earlier release rather than a version known to be healthy",
+        "Recommends recording the exact image each machine ran before `deploy()` and refusing to start (or settling the mixed state first) when there is no single healthy baseline",
+        "Does not invent unrelated findings about `build_and_push` or the health check"
+      ]
     }
   ]
 }
