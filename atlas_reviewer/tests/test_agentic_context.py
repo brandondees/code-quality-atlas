@@ -1792,6 +1792,7 @@ def test_the_prior_rounds_lose_the_room_the_guidelines_block_takes(
     is affine in the room at `int((1 - share) * room) - K`), then set so
     the block-free remainder sits just above the prior cap while the
     true remainder sits below it."""
+    PROBE_ROOM = 140_000
     fixtures = _agents_md_fixtures(tmp_path, "# Guidelines\n\nBe terse.\n")
     log = tmp_path / "state" / "rounds.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -1833,21 +1834,23 @@ def test_the_prior_rounds_lose_the_room_the_guidelines_block_takes(
         )
 
     # Two probe runs fix the affine fit(room) = int((1 - share) * room) - K.
-    Recording.room = 100_000
+    # The probe room must leave space for the guidelines block after the
+    # lens instructions, which grow as lenses gain checks.
+    Recording.room = PROBE_ROOM
     try:
         _run(tmp_path, "--depth", "review", "--fixtures", str(fixtures))
     finally:
         Recording.room = None
     fit_low, used = seen["fit"], used_bytes()
     g = guidelines_bytes()
-    Recording.room = 104_096
+    Recording.room = PROBE_ROOM + 4_096
     try:
         _run(tmp_path, "--depth", "review", "--fixtures", str(fixtures))
     finally:
         Recording.room = None
     fit_high = seen["fit"]
     slope = (fit_high - fit_low) / 4_096
-    offset = fit_low - slope * 100_000
+    offset = fit_low - slope * PROBE_ROOM
     # Target: the block-free remainder above the prior cap, the true
     # remainder below it -- the only band where the mutant's `prior`
     # differs from the real one.
