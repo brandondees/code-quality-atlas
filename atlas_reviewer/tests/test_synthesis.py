@@ -874,3 +874,60 @@ def test_the_findings_block_shows_the_excerpt_under_its_finding_only():
     assert text.count("code at head:") == 1
     assert text.index("code at head:") < text.index("L2-F1")
     assert "code at head" not in str(findings_block([one, two]).content)
+
+
+def test_a_same_line_member_with_its_own_claim_keeps_its_statement():
+    """A cluster's representative carries a same-line member's lines, but
+    when that member says something the representative does not, its
+    statement travels with the finding (D1294)."""
+    inverted = minted(
+        "L1-F1",
+        "tracing",
+        severity=Severity.BLOCKER,
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the condition is inverted and returns early when the total is non-zero",
+        ),
+    )
+    clarity = minted(
+        "L2-F1",
+        "naming",
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the double negative reads ambiguously, so prefer != 0 for clarity",
+        ),
+    )
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one line"}])
+        ),
+        [inverted, clarity],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert [c.id for c in kept[0].also_cited] == ["L2-F1"]
+
+
+def test_a_restated_member_on_the_same_line_is_folded_in_silently():
+    first = minted(
+        "L1-F1",
+        "tracing",
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the total check reads inverted and returns early for a non-zero total",
+        ),
+    )
+    again = minted(
+        "L2-F1",
+        "naming",
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the total check reads inverted: it returns early for a non-zero total",
+        ),
+    )
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "same claim"}])
+        ),
+        [first, again],
+    )
+    assert kept[0].also_cited == ()
