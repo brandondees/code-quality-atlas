@@ -1295,8 +1295,11 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        # postgres:16.11-alpine, pinned by digest like the actions.
-        image: postgres@sha256:4327b9fd295502f326f44153a1045a7170ddbfffed1c3829798328556cfd09e2
+        # postgres:16.11-alpine, pinned by digest like the actions. Pulled
+        # from Amazon ECR Public's mirror of the Docker official image (same
+        # digest), because Docker Hub's anonymous pull limit on shared
+        # runners fails this job with 429 before any test runs.
+        image: public.ecr.aws/docker/library/postgres@sha256:4327b9fd295502f326f44153a1045a7170ddbfffed1c3829798328556cfd09e2
         env:
           POSTGRES_USER: atlas
           POSTGRES_PASSWORD: atlas
