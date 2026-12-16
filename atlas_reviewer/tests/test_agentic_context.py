@@ -1977,7 +1977,7 @@ def test_without_the_flag_no_lens_gets_the_diff_link_map(tmp_path):
 
 
 def test_the_linked_issue_and_its_comments_reach_every_lens_fenced(tmp_path):
-    """D1295: the issue the PR body closes (`Fixes #7`) reaches every
+    """D1298: the issue the PR body closes (`Fixes #7`) reaches every
     lens's first turn as its own fenced block, comments included, so a
     scope judgment has the ask and not only the author's account of it."""
     fixtures = tmp_path / "fixtures"

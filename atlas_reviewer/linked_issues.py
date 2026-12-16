@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The issues a pull request says it closes, as one bounded block (D1295).
+"""The issues a pull request says it closes, as one bounded block (D1298).
 
 The PR body names the outcome the author claims; the linked issue names the
 outcome somebody asked for. A lens judging scope needs both, and the issue's

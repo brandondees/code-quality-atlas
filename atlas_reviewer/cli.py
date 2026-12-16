@@ -1670,7 +1670,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     remarks,
                 )
                 context_omissions = (*remarks_collected.omissions, *context_omissions)
-                # The issues the PR body closes (D1295) take the room the
+                # The issues the PR body closes (D1298) take the room the
                 # conversation left, ahead of CI: they say what the change
                 # was asked to do, which every scope judgment needs.
                 conversation_bytes = (
