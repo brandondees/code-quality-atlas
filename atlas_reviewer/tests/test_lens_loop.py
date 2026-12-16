@@ -1670,7 +1670,7 @@ def test_the_configured_window_reaches_the_quote_checker(tmp_path):
     """D64's tolerance is a limit: the loop passes it to the checker, so
     an operator's narrower window actually narrows what verifies. Line 2's
     text cited at line 4 is two lines off: inside the default window,
-    outside a one-line one."""
+    outside a window of 0, which also turns relocation off."""
     drifted = finding(location="calc.py:4")
     wide, _, _ = attempt(
         tmp_path / "wide", [READ_ALL, final(drifted)],
@@ -1684,7 +1684,7 @@ def test_the_configured_window_reaches_the_quote_checker(tmp_path):
     assert checked.finding.location == LineRange("calc.py", 2, 2)
     narrow, _, _ = attempt(
         tmp_path / "narrow", [READ_ALL, final(drifted)],
-        limits=replace(LIMITS, quote_tolerance=1, max_turns=2),
+        limits=replace(LIMITS, quote_tolerance=0, max_turns=2),
     )  # fmt: skip
     assert [c.verified for c in narrow.findings] == [False]
     assert Cause.QUOTES_FAILED in narrow.causes

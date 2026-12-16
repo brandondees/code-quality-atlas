@@ -193,9 +193,11 @@ def test_a_whole_line_quote_exactly_three_lines_off_is_the_window_edge():
     assert at_edge.source is QuoteSource.HEAD_NEAR
     assert at_edge.drift == 3
     assert at_edge.finding.location == LineRange("calc.py", 7, 7)
+    # One past the window the quote is still moved, as a relocation: its
+    # only occurrence in the file.
     beyond = check(LineRange("calc.py", 1, 1), "return total(xs) / len(xs)")
-    assert isinstance(beyond, Unverified)
-    assert "not at that range" in beyond.reason
+    assert beyond.source is QuoteSource.HEAD_NEAR
+    assert beyond.drift == 6
 
 
 def test_the_nearest_match_wins_and_the_positive_direction_breaks_a_tie():
@@ -243,12 +245,12 @@ def test_a_span_mismatch_lets_the_quote_set_the_span():
     )
     assert long.source is QuoteSource.HEAD_NEAR
     assert long.finding.location == LineRange("calc.py", 5, 8)
-    # The same four-line quote whose citation is nowhere near it.
+    # The same four-line quote cited past the window: moved to its only place.
     far = check(
         LineRange("calc.py", 1, 1),
         "if not xs:\n    return 0\n    return total(xs) / len(xs)\n}",
     )
-    assert isinstance(far, Unverified)
+    assert far.finding.location == LineRange("calc.py", 5, 8)
 
 
 def test_the_window_is_configurable():
@@ -259,7 +261,7 @@ def test_the_window_is_configurable():
     assert one.source is QuoteSource.HEAD_NEAR
     assert one.finding.location == LineRange("calc.py", 2, 2)
     tight = check_quote(finding(LineRange("calc.py", 4, 4), quote), sources(), 1)
-    assert isinstance(tight, Unverified)
+    assert tight.finding.location == LineRange("calc.py", 2, 2)  # relocated
 
 
 def test_a_match_at_the_configured_window_is_tagged_with_its_distance():
@@ -277,7 +279,8 @@ def test_a_match_at_the_configured_window_is_tagged_with_its_distance():
     assert at_eight.drift == 8
     assert quotes.drift_label(8) == "head within 8 lines of the citation"
     beyond = check_quote(finding(LineRange("m.py", 1, 1), "other = 12345678"), found, 8)
-    assert isinstance(beyond, Unverified)
+    assert beyond.finding.location == LineRange("m.py", 10, 10)  # relocated
+    assert beyond.drift == 9
 
 
 def test_the_window_zero_still_corrects_a_span_mismatch():
@@ -311,19 +314,27 @@ def test_a_quote_of_a_removed_line_is_tagged_removed_even_near_the_citation():
 @pytest.mark.parametrize(
     ("start", "end", "evidence"),
     [
-        (6, 6, "return sum(round(x, 2) for x in xs)"),
         (1, 1, "}"),
         (7, 7, "}"),
-        (1, 1, "round(x, 2) for x"),
-        (1, 1, "return total(xs) / len(xs)"),
     ],
 )
-def test_a_short_fragment_or_a_far_line_is_not_treated_as_drift(start, end, evidence):
-    """A fragment never drifts, and a whole line more than the window
-    away does not. (D64: the window is three lines, so `return 0` cited
-    at 4 or 8, and line 2's text cited at 5, are drifted matches now --
-    see `test_a_whole_line_quote_within_the_window_is_verified_as_drifted`.)"""
+def test_a_short_quote_is_never_drifted_or_relocated(start, end, evidence):
+    """A quote under the minimum length never drifts and is never moved
+    across the file: `}` would match anywhere. (D64: the window is three
+    lines, so `return 0` cited at 4 or 8, and line 2's text cited at 5,
+    are drifted matches -- see
+    `test_a_whole_line_quote_within_the_window_is_verified_as_drifted`.)"""
     assert isinstance(check(LineRange("calc.py", start, end), evidence), Unverified)
+
+
+def test_a_fragment_does_not_drift_within_the_window_but_a_unique_one_relocates():
+    """A fragment is not matched by the window search, which would pick
+    a nearby line that merely holds the words. Past it, a fragment that is
+    in the file exactly once is moved to its one line."""
+    near = check(LineRange("calc.py", 1, 1), "round(x, 2) for x")
+    assert near.source is QuoteSource.HEAD_NEAR
+    assert near.finding.location == LineRange("calc.py", 2, 2)
+    assert near.drift == 1
 
 
 def test_a_quote_of_exactly_the_minimum_length_can_drift(tmp_path):
@@ -373,8 +384,8 @@ def test_a_doubled_space_on_a_removed_line_does_not_reject_a_quote():
 def test_a_quote_that_sits_outside_its_cited_lines_is_not_verified():
     """The text is line 2; the citation is the last three lines of the file."""
     result = check(LineRange("calc.py", 6, 8), "return sum(round(x, 2) for x in xs)")
-    assert isinstance(result, Unverified)
-    assert "not at that range" in result.reason
+    assert result.source is QuoteSource.HEAD_NEAR
+    assert result.finding.location == LineRange("calc.py", 2, 2)
 
 
 def test_a_range_that_ends_past_the_file_is_not_verified():
@@ -403,12 +414,14 @@ def test_a_short_fragment_passes_only_as_the_whole_line():
     assert isinstance(check(LineRange("calc.py", 8, 8), "}"), Verified)
 
 
-def test_a_one_line_quote_cited_across_the_file_is_not_verified():
-    """Line 7's text, cited as lines 1-8. The line sits in that window."""
+def test_a_one_line_quote_cited_across_the_file_is_moved_to_its_line():
+    """Line 7's text, cited as lines 1-8: the cited range is too wide to
+    verify (the span is the quote's own length), so the quote's one line
+    in the file is the location."""
     evidence = "return total(xs) / len(xs)"
     result = check(LineRange("calc.py", 1, 8), evidence)
-    assert isinstance(result, Unverified)
-    assert "not at that range" in result.reason
+    assert result.source is QuoteSource.HEAD_NEAR
+    assert result.finding.location == LineRange("calc.py", 7, 7)
     exact = check(LineRange("calc.py", 7, 7), evidence)
     assert exact == Verified(exact.finding, QuoteSource.HEAD)
 
@@ -569,3 +582,78 @@ def test_a_pull_request_body_finding_verifies_against_the_held_body():
     (no_body,) = check_all([body_finding], SourceText({}), body="")
     assert not isinstance(no_body, Verified)
     assert "not available" in no_body.reason
+
+
+LONG = b"".join(b"filler %d\n" % n for n in range(1, 101))
+
+
+def far_sources(*extra: tuple[int, bytes]):
+    lines = LONG.split(b"\n")
+    for number, text in extra:
+        lines[number - 1] = text
+    return read_sources(source_tarball({"m.py": b"\n".join(lines)}, "t"), "", ["m.py"])
+
+
+def test_a_quote_cited_far_from_its_one_line_is_moved_to_it():
+    found = far_sources((80, b"    secret = os.environ[KEY]"))
+    result = check_quote(
+        finding(LineRange("m.py", 10, 10), "secret = os.environ[KEY]"), found
+    )
+    assert result.source is QuoteSource.HEAD_NEAR
+    assert result.finding.location == LineRange("m.py", 80, 80)
+    assert result.drift == 70
+
+
+def test_a_far_multi_line_quote_keeps_its_own_span_when_moved():
+    found = far_sources((60, b"if ready:"), (61, b"    launch(rocket)"))
+    result = check_quote(
+        finding(LineRange("m.py", 5, 5), "if ready:\n    launch(rocket)"), found
+    )
+    assert result.finding.location == LineRange("m.py", 60, 61)
+
+
+def test_a_quote_in_two_places_goes_to_the_nearer_one_only_with_a_clear_margin():
+    found = far_sources((20, b"value = compute(1)"), (90, b"value = compute(1)"))
+    near = check_quote(finding(LineRange("m.py", 30, 30), "value = compute(1)"), found)
+    assert near.finding.location == LineRange("m.py", 20, 20)
+    # 55 is 35 from 20 and 35 from 90: no clear margin, so the finding is
+    # refused rather than anchored by chance.
+    tie = check_quote(finding(LineRange("m.py", 55, 55), "value = compute(1)"), found)
+    assert isinstance(tie, Unverified)
+    assert "head lines 20, 90" in tie.reason
+
+
+def test_the_nearest_of_several_must_be_within_the_relocation_limit():
+    found = far_sources((5, b"value = compute(1)"), (6, b"value = compute(1)"))
+    far = check_quote(finding(LineRange("m.py", 95, 95), "value = compute(1)"), found)
+    assert isinstance(far, Unverified)
+    assert "head lines 5, 6" in far.reason
+
+
+def test_relocation_is_off_when_the_tolerance_is_zero():
+    found = far_sources((80, b"    secret = os.environ[KEY]"))
+    result = check_quote(
+        finding(LineRange("m.py", 10, 10), "secret = os.environ[KEY]"), found, 0
+    )
+    assert isinstance(result, Unverified)
+
+
+def test_a_removed_line_still_wins_over_relocation():
+    found = far_sources((80, b"    secret = os.environ[KEY]"))
+    diff = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1,2 +1 @@\n a\n-secret = os.environ[KEY]\n"
+    found = replace(
+        found,
+        removed=quotes.read_sources(
+            source_tarball({"m.py": b"x\n"}, "t"), diff, ["m.py"]
+        ).removed,
+    )
+    result = check_quote(
+        finding(LineRange("m.py", 10, 10), "secret = os.environ[KEY]"), found
+    )
+    assert result.source is QuoteSource.REMOVED
+
+
+def test_a_one_line_margin_between_copies_is_not_enough():
+    found = far_sources((20, b"value = compute(1)"), (31, b"value = compute(1)"))
+    close = check_quote(finding(LineRange("m.py", 45, 45), "value = compute(1)"), found)
+    assert isinstance(close, Unverified)
