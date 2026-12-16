@@ -538,6 +538,19 @@ def reconcile(
             if i != representative.id
             and not _carries(representative.finding.location, held[i].finding.location)
         ]
+        # A member the representative's lines carry is still a distinct
+        # claim when its statement says something the representative's
+        # does not (D1293): the model may have merged two defects on one
+        # line, and a merge must not drop what a reporter said. Its
+        # statement travels with the finding, the way an uncarried
+        # member's does.
+        distinct = [
+            held[i]
+            for i in ids
+            if i != representative.id
+            and held[i] not in uncarried
+            and _distinct_statement(representative, held[i])
+        ]
         elsewhere = [
             str(member.finding.location)
             for member in uncarried
@@ -559,7 +572,9 @@ def reconcile(
         held[representative.id] = replace(
             representative,
             lenses=tuple(dict.fromkeys(lenses)),
-            also_cited=_co_citations(representative, ids, held, uncarried),
+            also_cited=_co_citations(
+                representative, ids, held, (*uncarried, *distinct)
+            ),
         )
         merged.append(
             (
@@ -651,6 +666,33 @@ def _considered(
     return ids
 
 
+def _words(text: str) -> frozenset[str]:
+    return frozenset(
+        w
+        for w in "".join(c.lower() if c.isalnum() else " " for c in text).split()
+        if len(w) > 2
+    )
+
+
+def _distinct_statement(representative: MintedFinding, member: MintedFinding) -> bool:
+    """Whether a merged-away member says something the representative does
+    not: its statement's words are not (nearly) contained in the
+    representative's, nor the reverse. Restatements of one claim share
+    most of their words and stay folded in silently; two claims about one
+    line do not, and keep their own statement beside the finding. A word
+    overlap, not a judgment: it only decides whether to show a sentence."""
+    mine, theirs = (
+        _words(representative.finding.finding),
+        _words(member.finding.finding),
+    )
+    if not mine or not theirs:
+        # Nothing to compare (every word was too short to count): a
+        # restatement cannot be shown, so the statement stays visible.
+        return True
+    shared = len(mine & theirs)
+    return shared / min(len(mine), len(theirs)) < 0.7
+
+
 def _carries(representative: Location, member: Location) -> bool:
     """Whether the representative's citation still carries a merged-away
     member's own: the same path contained in it, a whole file over
@@ -690,15 +732,16 @@ def _co_citations(
     representative: MintedFinding,
     ids: Sequence[str],
     held: dict[str, MintedFinding],
-    uncarried: Sequence[MintedFinding],
+    shown: Sequence[MintedFinding],
 ) -> tuple[CoCitation, ...]:
     """The merged finding's kept citations (D1210): the representative's
     own, then every member's in reply order -- the citations an earlier
     cluster folded under a member travel with it -- and each member the
-    representative's location does not carry, with its own statement.
-    One entry per id."""
+    representative's location does not carry, and each same-line member
+    whose statement says something new (D1293), with its own statement.
+    `shown` is those members. One entry per id."""
     kept: dict[str, CoCitation] = {c.id: c for c in representative.also_cited}
-    away = {member.id for member in uncarried}
+    away = {member.id for member in shown}
     for identifier in ids:
         if identifier == representative.id:
             continue

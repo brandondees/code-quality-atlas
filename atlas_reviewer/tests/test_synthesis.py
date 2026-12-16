@@ -874,3 +874,114 @@ def test_the_findings_block_shows_the_excerpt_under_its_finding_only():
     assert text.count("code at head:") == 1
     assert text.index("code at head:") < text.index("L2-F1")
     assert "code at head" not in str(findings_block([one, two]).content)
+
+
+def test_a_same_line_member_with_its_own_claim_keeps_its_statement():
+    """A cluster's representative carries a same-line member's lines, but
+    when that member says something the representative does not, its
+    statement travels with the finding (D1293)."""
+    inverted = minted(
+        "L1-F1",
+        "tracing",
+        severity=Severity.BLOCKER,
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the condition is inverted and returns early when the total is non-zero",
+        ),
+    )
+    clarity = minted(
+        "L2-F1",
+        "naming",
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the double negative reads ambiguously, so prefer != 0 for clarity",
+        ),
+    )
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one line"}])
+        ),
+        [inverted, clarity],
+    )
+    assert [f.id for f in kept] == ["L1-F1"]
+    assert [c.id for c in kept[0].also_cited] == ["L2-F1"]
+
+
+def test_a_restated_member_on_the_same_line_is_folded_in_silently():
+    first = minted(
+        "L1-F1",
+        "tracing",
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the total check reads inverted and returns early for a non-zero total",
+        ),
+    )
+    again = minted(
+        "L2-F1",
+        "naming",
+        finding=a_finding(
+            location=LineRange("utils.py", 417, 417),
+            finding="the total check reads inverted: it returns early for a non-zero total",
+        ),
+    )
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "same claim"}])
+        ),
+        [first, again],
+    )
+    assert kept[0].also_cited == ()
+
+
+def _same_line_pair(first: str, second: str):
+    return [
+        minted(
+            "L1-F1",
+            "tracing",
+            finding=a_finding(location=LineRange("utils.py", 9, 9), finding=first),
+        ),
+        minted(
+            "L2-F1",
+            "naming",
+            finding=a_finding(location=LineRange("utils.py", 9, 9), finding=second),
+        ),
+    ]
+
+
+def test_a_short_member_inside_a_long_representative_is_a_restatement():
+    held = _same_line_pair(
+        "the loop index runs past the buffer end when the input is empty",
+        "loop index runs past the buffer",
+    )
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "same"}])
+        ),
+        held,
+    )
+    assert kept[0].also_cited == ()
+
+
+def test_the_word_overlap_boundary_is_seventy_percent_of_the_shorter_statement():
+    # ten words each; seven shared is a restatement, six shared is distinct
+    base = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+    seven = "alpha bravo charlie delta echo foxtrot golf kilo lima mike"
+    six = "alpha bravo charlie delta echo foxtrot kilo lima mike nov"
+    for second, shown in ((seven, 0), (six, 1)):
+        kept, _ = reconcile(
+            parse_merge_reply(
+                reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one"}])
+            ),
+            _same_line_pair(base, second),
+        )
+        assert len(kept[0].also_cited) == shown
+
+
+def test_a_statement_of_only_short_words_is_never_taken_for_a_restatement():
+    kept, _ = reconcile(
+        parse_merge_reply(
+            reply(clusters=[{"ids": ["L1-F1", "L2-F1"], "reason": "one"}])
+        ),
+        _same_line_pair("x is 0", "y is 1"),
+    )
+    assert len(kept[0].also_cited) == 1
