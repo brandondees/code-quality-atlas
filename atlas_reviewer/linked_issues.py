@@ -270,7 +270,8 @@ def _render(issues: Sequence[_Issue], comments: Sequence[Sequence[str]]) -> str:
 def _fit(issues: Sequence[_Issue], room: int | None) -> tuple[str | None, int]:
     """The rendered text and how many comments were dropped to fit `room`,
     or (None, 0) when even the issues' own text does not fit. Comments go
-    oldest first, across all issues, before the block is given up."""
+    one at a time, the oldest of the issue holding the most, before the
+    block is given up."""
     shown = [list(issue.comments) for issue in issues]
     dropped = 0
     while True:
