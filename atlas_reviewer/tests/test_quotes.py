@@ -655,5 +655,5 @@ def test_a_removed_line_still_wins_over_relocation():
 
 def test_a_one_line_margin_between_copies_is_not_enough():
     found = far_sources((20, b"value = compute(1)"), (31, b"value = compute(1)"))
-    close = check_quote(finding(LineRange("m.py", 41, 41), "value = compute(1)"), found)
+    close = check_quote(finding(LineRange("m.py", 45, 45), "value = compute(1)"), found)
     assert isinstance(close, Unverified)
