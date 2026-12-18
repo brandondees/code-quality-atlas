@@ -2390,9 +2390,11 @@ def _model_tier(
                         note
                         for note in (
                             mode.note,
-                            f"the {tier.tier} tier's model endpoints could not "
-                            "be read on this review's providers, so the review "
-                            f"ran on the {base.tier} model",
+                            (
+                                f"the {tier.tier} tier's model endpoints could not "
+                                "be read on this review's providers, so the review "
+                                f"ran on the {base.tier} model"
+                            ),
                         )
                         if note
                     ),
@@ -2405,8 +2407,10 @@ def _model_tier(
                 note
                 for note in (
                     price_note,
-                    "the tier's model has its own default provider set, so the "
-                    "review's providers changed with it",
+                    (
+                        "the tier's model has its own default provider set, so the "
+                        "review's providers changed with it"
+                    ),
                 )
                 if note
             )
