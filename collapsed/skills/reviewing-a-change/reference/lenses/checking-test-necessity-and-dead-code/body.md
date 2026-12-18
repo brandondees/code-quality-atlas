@@ -16,8 +16,10 @@ Does everything earn its place? Tests that cannot fail or repeat another, code w
 - [Bad → finding (orphaned by this diff)](#bad--finding-orphaned-by-this-diff)
 - [Bad → finding (added, never referenced)](#bad--finding-added-never-referenced)
 - [Bad → finding (a test that cannot fail)](#bad--finding-a-test-that-cannot-fail)
+- [Bad → finding (a regression test that cannot fail)](#bad--finding-a-regression-test-that-cannot-fail)
 - [Bad → finding (a duplicate test)](#bad--finding-a-duplicate-test)
 - [Bad → finding (an unreachable branch tested by mocking)](#bad--finding-an-unreachable-branch-tested-by-mocking)
+- [Bad → not dead code (a live reference to a deleted symbol)](#bad--not-dead-code-a-live-reference-to-a-deleted-symbol)
 - [Delegating → a real test with a real problem](#delegating--a-real-test-with-a-real-problem)
 - [Good → no finding (reachable by construction)](#good--no-finding-reachable-by-construction)
 - [Good → no finding (every addition earns its place)](#good--no-finding-every-addition-earns-its-place)
@@ -62,7 +64,7 @@ The full review checklist, grouped by the research category each check draws fro
 
 ## Examples
 
-Report each unnecessary test or dead symbol as its own numbered finding, and open every one with **the evidence: the search you ran (the names you searched for, where, what was found) for dead code, or the plausible mutation the test would survive for a test that cannot fail.** A finding without its search or its mutation is a suspicion and does not belong here. A symbol that is an entry point, framework-registered, exported public API, or reached by reflection or a name-built registry is reachable by construction and is not reported; say so in one line when you exempt one. A symbol with no caller in this checkout but possible consumers outside it is reported as "no caller in this checkout", with that caveat, never as proven dead. Test quality problems in a test that *can* fail (implementation coupling, sleeps, over-mocking) belong to the test-quality lens, not here. Reporting nothing takes two forms. When the change adds tests or symbols or orphans code and every one earns its place, the entire response is exactly "No findings". When the change adds or edits no test, adds no new symbol, and orphans nothing, the lens did not apply — say that in one line starting "Not applicable:".
+Report each unnecessary test or dead symbol as its own numbered finding, and open every one with **the evidence: the search you ran (the names you searched for, where, what was found) for dead code, or the plausible mutation the test would survive for a test that cannot fail.** A finding without its search or its mutation is a suspicion and does not belong here. A symbol that is an entry point, framework-registered, exported public API, or reached by reflection or a name-built registry is reachable by construction and is not reported; say so in one line when you exempt one. A symbol with no caller in this checkout but possible consumers outside it is reported as "no caller in this checkout", with that caveat, never as proven dead. Test quality problems in a test that *can* fail (implementation coupling, sleeps, over-mocking) belong to the test-quality lens, not here. Reporting nothing takes two forms. When the change adds tests or symbols or orphans code and every one earns its place, the entire response is exactly "No findings". "Not applicable:" is reserved for a change that touches no test file, adds no function, class, parameter, flag or config key, and removes no code path — a docs-only or comment-only change. A refactor that adds helpers, a new route handler, a test that can fail, or a deletion whose references are all gone all *apply*: when each earns its place the answer is "No findings", never "Not applicable".
 
 ## Bad → finding (orphaned by this diff)
 
@@ -99,6 +101,16 @@ The diff points straight at orphaned code: for each call site removed, search wh
 
 If the test is the only regression test for a bug fix, it is Major, and the missing real regression test is the test-quality lens's finding too.
 
+## Bad → finding (a regression test that cannot fail)
+
+**Bad:** a bug-fix PR for an off-by-one in `paginate()` adds `test_paginate_works`, which calls `paginate(items, page=1, size=10)` and asserts `len(result) <= 10`. The bug was on the last page (page 3 of 25 items dropped 5 items).
+
+**Findings (Major).**
+
+1. `tests/test_paginate.py:9` `test_paginate_works` cannot fail on the bug it was added for.
+   Page 1 was never affected, and an upper bound holds even for an empty result. Mutation it survives: revert the fix, so the last page drops items again — the test still passes.
+   A bug fix's regression test that cannot fail is Major because it stands in for the real one. Assert the last page (25 items, `page=3, size=10` returns exactly 5); the missing last-page case is also the test-quality lens's finding.
+
 ## Bad → finding (a duplicate test)
 
 **Bad:** a PR adds a parametrized row `(5, 0, 10) -> 5` to `test_clamp` (under a new id); an identical row already exists.
@@ -118,6 +130,15 @@ If the test is the only regression test for a bug fix, it is Major, and the miss
 1. `handlers/orders.py:41` the `is None` branch is unreachable.
    `Order.objects.get` raises `DoesNotExist` when nothing matches (Django's documented behaviour; no wrapper in this repo changes it). The test reaches the branch only by making the mock return a value the real call cannot.
    Handle `DoesNotExist` instead and test that.
+
+## Bad → not dead code (a live reference to a deleted symbol)
+
+**Bad:** a PR deletes `utils/slugify.py` and adds nothing; `templates/filters.py`, which the PR does not touch, still has `from utils.slugify import slugify`.
+
+**Findings (Major).**
+
+1. `templates/filters.py:3` imports `slugify` from the module this diff deletes.
+   Searched `slugify`: a live import in an untouched file. This is the opposite of dead code — a caller of a removed symbol — so the deletion is incomplete or wrong and the import fails at load. Report it, and route the verdict on the broken import to the correctness lens.
 
 ## Delegating → a real test with a real problem
 
