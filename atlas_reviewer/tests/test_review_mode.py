@@ -133,3 +133,13 @@ def test_repo_config_ignores_unusable_mode_lines_with_named_notes():
     assert "review_mode:" in read.note and "review_deep_paths:" in read.note
     twice = _config("review_mode: deep\nreview_mode: quick\n")
     assert twice.mode is None and "review_mode:" in twice.note
+
+
+def test_repo_config_reads_the_sibling_search_line():
+    assert _config("review_sibling_search: On\n").sibling_search is True
+    assert _config("review_sibling_search: off # no\n").sibling_search is False
+    assert _config("# nothing\n").sibling_search is None
+    bad = _config("review_sibling_search: maybe\n")
+    assert bad.sibling_search is None and "review_sibling_search:" in bad.note
+    twice = _config("review_sibling_search: on\nreview_sibling_search: off\n")
+    assert twice.sibling_search is None and "review_sibling_search:" in twice.note

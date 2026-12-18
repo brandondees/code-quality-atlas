@@ -151,6 +151,9 @@ class TierChoice:
     tier: str
     model: str | None
     note: str
+    # D1308: the review mode that ran, so the caller can tie the sibling
+    # search to it. Empty when the tier was not chosen through a mode.
+    mode: str = ""
 
 
 ChangedFile = str | tuple[str, ...]

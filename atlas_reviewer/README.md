@@ -381,7 +381,7 @@ Only these three keys are read at admission. The repo's two post settings
 are read from the same default branch, at post time. The file's
 review-side settings (`review_ceiling_usd:`, `review_wall_seconds:`,
 `review_grounding_budget_seconds:`, `review_model_tier:`,
-`review_strong_paths:`, `review_fast_paths:`, `review_mode:`, `review_deep_paths:`, `review_lens_include:`,
+`review_strong_paths:`, `review_fast_paths:`, `review_mode:`, `review_deep_paths:`, `review_sibling_search:`, `review_lens_include:`,
 `review_lens_exclude:`, `review_path_include:`, `review_path_exclude:`,
 `review_generated_files:`) are the review child's, read from the
 merge-base
@@ -2350,7 +2350,7 @@ Environment variables (names only; never commit values):
 | `ATLAS_MAX_OUTPUT_TOKENS` | agentic lens entry | Per-call output cap. Unset uses a quarter of the endpoint context when the completion limit is larger than that quarter, and the completion limit otherwise, and never more than 16,000 (#959). A set value is not held to that 16,000 and may be higher, up to the completion limit |
 | `ATLAS_REASONING_MAX_TOKENS` | agentic lens entry | Reasoning token hint sent on the request when the selected endpoints list `reasoning`. Set, it is sent and the configured reasoning effort is not. It is not a price |
 | `ATLAS_REASONING_EFFORT` | agentic lens entry | Reasoning effort sent on the request (`low`, `medium` or `high`; default `medium`) when the selected endpoints list `reasoning` and no token hint was set. The reservation depends on neither |
-| `ATLAS_LENS_FRAMING` | agentic lens entry | Lens system prompt framing: `routine` (default; the /atlas-review-pr reviewer role and an explore-the-checkout walk ahead of the evidence rules) or `gated` (the earlier gate-first prompt, for A/B runs and rollback) (D1255) |
+| `ATLAS_LENS_FRAMING` | agentic lens entry | Lens system prompt framing: `routine` (default; the /atlas-review-pr reviewer role and an explore-the-checkout walk ahead of the evidence rules) `gated` (the earlier gate-first prompt, for A/B runs and rollback) (D1255), or `routine-sibling-findings` (routine plus each sweep hit as its own finding; a repo's `review_sibling_search: on` or the deep mode selects it per review, D1308) |
 | `ATLAS_POOL_SIZE` | `agentic-review` | Lenses at once, 1 to 16. Unset uses 16 on that command, so every planned lens up to the ceiling starts together; wider plans still queue behind the pool, and D68's derivation covers them. `review_lens` still defaults to 1 |
 | `ATLAS_CREATE_RETRIES` | agentic lens entry | Times a 429'd Sprite create waits and retries before giving up, 0 to 24 (default 6; waits double from 2s, capped at 60s, and a Retry-After is honored up to 120s a wait) |
 | `ATLAS_CREATE_CONCURRENCY` | agentic lens entry | Sprite creates one review may have in flight at once, 1 to 64 (default 16) |
