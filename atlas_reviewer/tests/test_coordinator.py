@@ -54,8 +54,11 @@ from atlas_reviewer.lens_contract import (
 )
 from atlas_reviewer.lens_loop import (
     AssistantText,
+    FinalReply,
     LimitsUnsetError,
     Spend,
+    ToolCalls,
+    ToolRequest,
     ToolUse,
     UserText,
 )
@@ -10012,3 +10015,168 @@ def test_sweep_telemetry_counts_outcomes_and_names_the_ones_not_killed():
     assert record["outcomes"] == "inconclusive:1, killed:1, survived:1"
     assert "a.py:3 drop-operand survived" in record["not_killed"]
     assert "the baseline run did not pass" in record["not_killed"]
+
+
+# ------------------------------------------- the merge call's verify tools
+
+
+class ToolMergeModel(ScriptedLensModel):
+    """A scripted model whose merge turns first ask for tools: each entry
+    of `asks` is one tool turn's calls, then the reply is the `merge`
+    object. `fail_after` raises on that merge-turn number (1-based)."""
+
+    def __init__(self, *args, asks=(), fail_after=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.asks = list(asks)
+        self.fail_after = fail_after
+        self.merge_turns = 0
+
+    def turn(self, request):
+        first = request.messages[0] if request.messages else None
+        if isinstance(first, UserText) and first.text.startswith(MERGE_TARGET_PREFIX):
+            self.requests.append(request)
+            self.merge_turns += 1
+            if self.merge_turns == self.fail_after:
+                raise BoundaryError("the route failed")
+            if request.tools and self.asks:
+                calls = tuple(ToolRequest(t, a) for t, a in self.asks.pop(0))
+                return ToolCalls(calls, self.worst_usd)
+            return FinalReply(json.dumps(dict(self.merge or {})), self.worst_usd)
+        return super().turn(request)
+
+
+def _merge_requests(model):
+    return [
+        r
+        for r in model.requests
+        if isinstance(r.messages[0], UserText)
+        and r.messages[0].text.startswith(MERGE_TARGET_PREFIX)
+    ]
+
+
+def test_the_merge_call_reads_the_head_tree_with_tools_before_it_answers(tmp_path):
+    """The verify step: the merge call carries read-only head-tree tools,
+    the controller answers each call from the head tarball, fenced, and
+    the reply's drop is still only an annotation. Mutant: the tool result
+    never reaching the model, which leaves the call judging blind."""
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())],
+        merge={
+            "dispositions": [
+                {"id": "L1-F1", "action": "drop", "reason": "read the guard above"}
+            ]
+        },
+        asks=[[("grep", {"pattern": "return"}), ("read_file", {"path": "no/such.py"})]],
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert result.merge.drops == 1
+    assert len(result.verified) == 1
+    asked = [r for r in _merge_requests(model) if r.tools]
+    assert [t.name for t in asked[0].tools] == ["read_file", "grep", "list_files"]
+    results = asked[-1].messages[-1].results
+    assert len(results) == 2
+    assert all('label="tool-result"' in text for text in results)
+    assert "is not a file at the head" in results[1]
+
+
+def test_a_merge_tool_turn_that_fails_falls_back_to_the_tool_less_call(tmp_path):
+    """The tools only add checks: when a tool turn fails, the same merge
+    runs tool-less and the review is not failed closed. Mutant: the
+    failure propagating, which marks the review incomplete."""
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())],
+        merge={},
+        asks=[[("grep", {"pattern": "x"})]],
+        fail_after=2,
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert _merge_requests(model)[-1].tools == ()
+
+
+def test_a_model_that_keeps_asking_for_tools_is_cut_off_at_the_turn_budget(
+    tmp_path, monkeypatch
+):
+    """After the budget the call gets a closing nudge and, if it still
+    asks for tools, the tool-less fallback answers. Mutant: an unbounded
+    loop."""
+    monkeypatch.setenv("ATLAS_MERGE_TOOL_TURNS", "2")
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())],
+        merge={},
+        asks=[[("list_files", {})]] * 10,
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert sum(1 for r in _merge_requests(model) if r.tools) == 3
+    assert model.merge_turns == 4
+    assert _merge_requests(model)[-1].tools == ()
+
+
+def test_merge_tools_are_off_at_zero_turns(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATLAS_MERGE_TOOL_TURNS", "0")
+    model = ToolMergeModel(
+        [READ_ALL, final(finding())], merge={}, asks=[[("grep", {"pattern": "x"})]]
+    )
+    result, _sprites = _lenses(tmp_path, [LENS], model)
+    assert result.merge is not None and result.merge.applied
+    assert model.merge_turns == 1
+    assert _merge_requests(model)[-1].tools == ()
+
+
+def _merge_with_tools(*, spend_limits=None, seconds_left=600.0, worst="0.10"):
+    """`_with_merge` over a head tarball with a model that always asks for
+    a tool while it can: returns (result, spend, model)."""
+    from atlas_reviewer.coordinator import _with_merge
+    from atlas_reviewer.tests.test_verify_tools import tarball
+    from atlas_reviewer.tracing import trace_from_env
+
+    review = synthesize([lens_result(clean(checked(Severity.MINOR)))])
+    limits = (spend_limits or LIMITS).resolve(cross_limits=False)
+    spend = Spend(limits)
+    clock = FakeClock()
+    model = ToolMergeModel([], merge={}, asks=[[("list_files", {})]] * 10)
+    model.worst_usd = Decimal(worst)
+    result = _with_merge(
+        review,
+        EVENT,
+        (),
+        None,
+        model,
+        spend,
+        limits,
+        clock,
+        clock.monotonic() + seconds_left,
+        "f00dfeed",
+        trace_from_env({}, scrub=str),
+        Redactor(),
+        head_tree=tarball({"a.py": b"x = 1\n"}),
+        tool_turns=6,
+    )
+    return result, spend, model
+
+
+def test_the_tool_loop_never_starts_a_turn_the_fallback_could_not_follow():
+    """Review of #1300: a loop that spends the call cap, the dollars or the
+    wall starves the tool-less fallback and fails a review that would have
+    merged. Each budget short by one fallback call sends the review
+    straight to the tool-less call. Mutant: the room check dropped."""
+    for kwargs in (
+        {"spend_limits": replace(LIMITS, max_calls=1)},
+        {"spend_limits": replace(LIMITS, reservation_usd=Decimal("0.15"))},
+        {"seconds_left": 30.0},
+    ):
+        result, _spend, model = _merge_with_tools(**kwargs)
+        assert result.merge is not None and result.merge.applied, kwargs
+        assert model.merge_turns == 1, kwargs
+        assert _merge_requests(model)[0].tools == (), kwargs
+
+
+def test_the_tool_loop_stops_when_the_budget_runs_down_and_the_fallback_still_fits():
+    result, spend, model = _merge_with_tools(spend_limits=replace(LIMITS, max_calls=4))
+    assert result.merge is not None and result.merge.applied
+    with_tools = [r for r in _merge_requests(model) if r.tools]
+    assert len(with_tools) == 3  # calls 1-3, leaving the 4th for the fallback
+    assert _merge_requests(model)[-1].tools == ()
+    assert spend.counted_calls == 4
