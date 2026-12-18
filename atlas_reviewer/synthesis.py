@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The per-review merge/verify call (the plan's step 7, issues #822 and
-#823): one bounded model call after the lenses settle (D1299 gives it
+#823): one bounded model call after the lenses settle (D1300 gives it
 read-only head-tree tools, with the tool-less call as its fallback), that
 merges, reconciles and verifies the deduped findings the way the Claude
 Code protocol's coordinator synthesis does.
