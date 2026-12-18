@@ -79,6 +79,7 @@ from atlas_reviewer.ports import (
     KEY_AUTH_REFUSED,
     KEY_OUT_OF_CREDIT,
     BoundaryError,
+    ContentFilterError,
     Json,
     KeyRefusedError,
     ResponseTooLargeError,
@@ -722,8 +723,9 @@ def _tenant_turn(
     calls = message.get("tool_calls")
     if isinstance(calls, list) and calls:
         if finish not in ("tool_calls", "stop"):
+            failed = ContentFilterError if finish == "content_filter" else BoundaryError
             raise _priced(
-                BoundaryError(
+                failed(
                     f"the tenant endpoint's tool calls did not finish "
                     f"(finish_reason={finish})"
                 ),
@@ -731,8 +733,9 @@ def _tenant_turn(
             )
         return ToolCalls(tuple(_one_call(call) for call in calls), cost)
     if finish != "stop":
+        failed = ContentFilterError if finish == "content_filter" else BoundaryError
         raise _priced(
-            BoundaryError(
+            failed(
                 f"the tenant endpoint's turn did not finish (finish_reason={finish})"
             ),
             cost,

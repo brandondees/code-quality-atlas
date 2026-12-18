@@ -114,6 +114,7 @@ from atlas_reviewer.openrouter import (
 from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
+    ContentFilterError,
     ResponseTooLargeError,
     TransportError,
     TransportTimeoutError,
@@ -842,10 +843,9 @@ def _turn(
     calls = message.get("tool_calls")
     if isinstance(calls, list) and calls:
         if finish not in ("tool_calls", "stop"):
+            failed = ContentFilterError if finish == "content_filter" else BoundaryError
             raise _priced(
-                BoundaryError(
-                    f"model tool calls did not finish (finish_reason={finish})"
-                ),
+                failed(f"model tool calls did not finish (finish_reason={finish})"),
                 cost,
             )
         return ToolCalls(
@@ -854,8 +854,9 @@ def _turn(
             reasoning_details=_replayable(message.get("reasoning_details")),
         )
     if finish != "stop":
+        failed = ContentFilterError if finish == "content_filter" else BoundaryError
         raise _priced(
-            BoundaryError(f"model turn did not finish (finish_reason={finish})"), cost
+            failed(f"model turn did not finish (finish_reason={finish})"), cost
         )
     text = message.get("content")
     if not isinstance(text, str) or not text.strip():

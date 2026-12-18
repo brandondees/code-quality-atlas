@@ -217,6 +217,7 @@ from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
     Clock,
+    ContentFilterError,
     KeyRefusedError,
     StreamTimeoutError,
     TransportError,
@@ -2736,6 +2737,11 @@ def _place_call(
             usage(Decimal(0))
         else:
             settle_served(exc.reported_cost)
+        if isinstance(exc, ContentFilterError):
+            # Not resent identically (that failed the same way in live
+            # runs): the attempt ends, and the attempt-level retry sends
+            # a fresh attempt with the retry preamble.
+            return p.cut(Cause.CONTENT_FILTER, _failure_detail(exc))
         if _refusal_cause(exc) == Cause.MODEL_REFUSED:
             # A ZDR or a worst-case pricing refusal is a decision, not a
             # failure: it is not retried (D49).

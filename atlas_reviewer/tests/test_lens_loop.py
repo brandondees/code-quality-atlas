@@ -88,6 +88,7 @@ from atlas_reviewer.limit_stop import LimitRefused, hit
 from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
+    ContentFilterError,
     KeyRefusedError,
     TransportError,
     TransportTimeoutError,
@@ -1262,6 +1263,23 @@ def test_a_transport_failure_is_a_retryable_transport_error(tmp_path):
     assert outcome.state is LensState.FAILED
     assert not outcome.retryable
     assert "timed out" in outcome.detail
+
+
+def test_a_content_filtered_turn_is_its_own_retryable_cause_sent_once(tmp_path):
+    """A `finish_reason=content_filter` turn failed identically when resent
+    in live runs, so the call is not resent: the attempt ends with its own
+    cause (one call), the unread-file veto does not block the attempt-level
+    retry, and a lens whose retry is also filtered stays FAILED, a named
+    coverage gap."""
+    outcome, model, spend = attempt(
+        tmp_path, [ContentFilterError("model turn did not finish (content_filter)")]
+    )
+    assert Cause.CONTENT_FILTER in outcome.causes
+    assert Cause.MODEL_ERROR not in outcome.causes
+    assert outcome.state is LensState.FAILED
+    assert outcome.retryable
+    assert (len(model.requests), spend.calls) == (1, 1)
+    assert "content filter" in "; ".join(retry_reasons(outcome))
 
 
 def test_a_transport_error_alone_is_a_retryable_outcome():
