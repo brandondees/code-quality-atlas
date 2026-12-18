@@ -112,6 +112,7 @@ from atlas_reviewer.repo_config import (
     PostConfigRead,
     parse_post_config,
 )
+from atlas_reviewer.review_mode import operator_mode_cap
 from atlas_reviewer.review_wide import (
     InstallationLimits,
     operator_repo_ceiling_max,
@@ -3519,6 +3520,8 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # for.
         tiers = tier_models(env)
         tier_wall_factors(env)
+        # D1303: a mistyped maximum review mode stops the service at boot.
+        operator_mode_cap(env)
         self_test_interval = self_test_interval_from(env)
         self_test_delay = self_test_first_delay_from(env)
         sources = load_funding_sources(env)

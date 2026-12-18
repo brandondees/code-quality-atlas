@@ -96,6 +96,7 @@ from atlas_reviewer.openrouter import (
 )
 from atlas_reviewer.picker import FLOOR_TIER
 from atlas_reviewer.ports import KEY_AUTH_REFUSED, KEY_OUT_OF_CREDIT
+from atlas_reviewer.review_mode import ENV_MODE_MAX
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_WALL_MAX_S,
     ENV_INSTALLATION_CEILING_USD,
@@ -133,6 +134,9 @@ MODEL_KEY_ENV = "ATLAS_OPENROUTER_API_KEY"
 # Passed through to the child. Everything else the parent holds stays there.
 _CHILD_ALLOWED = frozenset(
     {
+        # The org-level CI-bypass setting (D1301): `never` must reach the
+        # review that reads it.
+        "ATLAS_ORG_CI_BYPASS",
         "PATH",
         "HOME",
         "LANG",
@@ -170,6 +174,8 @@ _CHILD_ALLOWED = frozenset(
         # D1177: the operator's wall factors for those two tiers.
         ENV_FAST_WALL_FACTOR,
         ENV_STRONG_WALL_FACTOR,
+        # D1303: the operator's maximum review mode; the child picks the mode.
+        ENV_MODE_MAX,
         ENV_PROVIDERS,
         ENV_ALLOW_SAFETY_RETENTION,
         ENV_REQUIRE_ZDR,

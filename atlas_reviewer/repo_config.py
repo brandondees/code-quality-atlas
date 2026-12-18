@@ -75,6 +75,20 @@ Today's keys:
   tier.
   A tier name, never a model id. Read from the merge-base tree.
 
+- `review_mode:` / `review_deep_paths:` (D1303) -- the review mode the
+  repo's reviews start from (`quick` or `deep`, see `review_mode`) and
+  the path patterns whose changes run in the deep mode. A mode names how
+  much model a review gets, never a model id, and is always clipped to
+  the operator's and the installation's caps. Read from the merge-base
+  tree.
+
+- `review_risk_paths:` / `review_ci_bypass:` (D1301) -- path patterns
+  that make a change at least elevated risk, and the repo owner's opt-in
+  (`allow`) or refusal (`never`) of the expedited-process recommendation
+  for trivial changes. Off when absent; the operator's org setting
+  (`ATLAS_ORG_CI_BYPASS=never`) overrides `allow`. Read from the
+  merge-base tree.
+
 - `review_path_include:` / `review_path_exclude:` /
   `review_generated_files:` (config slice S5, D81 Q6) -- the path
   re-ranking the diff's files are ordered by. **Ordering and depth only,
@@ -189,6 +203,7 @@ from atlas_reviewer.lens_contract import Severity
 from atlas_reviewer.model_tier import TIERS
 from atlas_reviewer.picker import LENS_NAME, LensPreferences
 from atlas_reviewer.quotes import refused_archive
+from atlas_reviewer.review_mode import MODES
 from atlas_reviewer.source_archive import DEFAULT_UNPACK, UnpackLimits
 
 # The file the reviewed repo sets its configuration in (D81 Q1). One
@@ -223,6 +238,14 @@ STRONG_PATHS_LINE = re.compile(
     r"^review_strong_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
 FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# The review-mode lines (D1303): the mode the repo's reviews start from,
+# and the path patterns whose changes run in the deep mode.
+MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+# The risk-policy lines (D1301): extra sensitive path patterns, and the
+# repo owner's opt-in to the expedited-process recommendation.
+RISK_PATHS_LINE = re.compile(r"^review_risk_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
+CI_BYPASS_LINE = re.compile(r"^review_ci_bypass:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The `REVIEW.md` lines the reviewed repo overrides the picker's guideline
 # with (D69): each value is a comma-separated list of lens names, same
 # value grammar as the ceiling line's.
@@ -1141,6 +1164,18 @@ _UNUSABLE_FAST_PATHS_NOTE = (
 )
 
 
+_UNUSABLE_MODE_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_mode: line "
+    "that is not a review mode name, or has more than one; it was ignored "
+    "and the quick mode stands"
+)
+_UNUSABLE_DEEP_PATHS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_deep_paths: "
+    "line that is not a comma-separated list of path patterns, or has more "
+    "than one; it was ignored, so no path deepens the review"
+)
+
+
 @dataclass(frozen=True, kw_only=True)
 class ModelTierRead:
     """The repo's model-tier lines (D1172, D1175): the tier its reviews
@@ -1153,6 +1188,11 @@ class ModelTierRead:
     strong_paths: tuple[str, ...] = ()
     note: str = ""
     fast_paths: tuple[str, ...] = ()
+    # D1303: the review mode the repo's reviews start from, and the path
+    # patterns whose changes run in the deep mode. Read with the tier
+    # lines because both choose how much model a review gets.
+    mode: str | None = None
+    deep_paths: tuple[str, ...] = ()
 
 
 class _PathList:
@@ -1182,7 +1222,22 @@ def _model_tier(text: str) -> ModelTierRead:
     tier_bad = False
     strong = _PathList()
     fast = _PathList()
+    deep = _PathList()
+    mode: str | None = None
+    mode_bad = False
     for line in text.splitlines():
+        match = MODE_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if mode is not None or mode_bad or raw not in MODES:
+                mode_bad = True
+            else:
+                mode = raw
+            continue
+        match = DEEP_PATHS_LINE.match(line)
+        if match is not None:
+            deep.read(match.group(1))
+            continue
         match = MODEL_TIER_LINE.match(line)
         if match is not None:
             raw = (match.group(1) or "").strip().lower()
@@ -1204,6 +1259,8 @@ def _model_tier(text: str) -> ModelTierRead:
             (tier_bad, _UNUSABLE_TIER_NOTE),
             (strong.bad, _UNUSABLE_STRONG_PATHS_NOTE),
             (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
+            (mode_bad, _UNUSABLE_MODE_NOTE),
+            (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
         )
         if bad
     ]
@@ -1211,8 +1268,65 @@ def _model_tier(text: str) -> ModelTierRead:
         tier=None if tier_bad else tier,
         strong_paths=strong.paths,
         fast_paths=fast.paths,
+        mode=None if mode_bad else mode,
+        deep_paths=deep.paths,
         note=" ".join(notes),
     )
+
+
+_UNUSABLE_RISK_PATHS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_risk_paths: "
+    "line that is not a comma-separated list of path patterns, or has more "
+    "than one; it was ignored, so no extra path raises the risk level"
+)
+_UNUSABLE_CI_BYPASS_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_ci_bypass: "
+    "line that is not allow or never, or has more than one; it was ignored, "
+    "so no expedited-process recommendation is made"
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RiskRead:
+    """The repo's risk-policy lines (D1301): path patterns that make a
+    change at least elevated risk, and the owner's CI-bypass setting
+    (`allow` or `never`; None when unset, which is off). `note` names a
+    line that was present and unusable, without echoing its value."""
+
+    paths: tuple[str, ...] = ()
+    ci_bypass: str | None = None
+    note: str = ""
+
+
+def _risk(text: str) -> RiskRead:
+    """The `review_risk_paths:` and `review_ci_bypass:` lines (D1301).
+    One line per key; an unusable line is ignored with a note. Both keys
+    fail toward the safer side: no extra path, no bypass."""
+    paths = _PathList()
+    bypass: str | None = None
+    bypass_bad = False
+    for line in text.splitlines():
+        match = RISK_PATHS_LINE.match(line)
+        if match is not None:
+            paths.read(match.group(1))
+            continue
+        match = CI_BYPASS_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if bypass is not None or bypass_bad or raw not in ("allow", "never"):
+                bypass_bad = True
+                bypass = None
+            else:
+                bypass = raw
+    notes = [
+        note
+        for bad, note in (
+            (paths.bad, _UNUSABLE_RISK_PATHS_NOTE),
+            (bypass_bad, _UNUSABLE_CI_BYPASS_NOTE),
+        )
+        if bad
+    ]
+    return RiskRead(paths=paths.paths, ci_bypass=bypass, note=" ".join(notes))
 
 
 def _lens_preferences(text: str) -> LensPreferencesRead:
@@ -1410,6 +1524,10 @@ _KNOWN_KEYS = frozenset(
         "review_model_tier",
         "review_strong_paths",
         "review_fast_paths",
+        "review_mode",
+        "review_deep_paths",
+        "review_risk_paths",
+        "review_ci_bypass",
         "review_lens_include",
         "review_lens_exclude",
         "review_path_include",
@@ -1537,6 +1655,7 @@ class RepoConfig:
     wall: WallRead = WallRead(None, "")
     model_tier: ModelTierRead = ModelTierRead()
     grounding_budget: GroundingBudgetRead = GroundingBudgetRead(None, "")
+    risk: RiskRead = RiskRead()
 
 
 def read_repo_config(
@@ -1588,6 +1707,11 @@ def read_repo_config(
                 bound + "review_grounding_budget_seconds: line, if any, was "
                 "not read; the default grounding budget stands",
             ),
+            risk=RiskRead(
+                note=bound + "review_risk_paths: and review_ci_bypass: lines, if "
+                "any, were not read; no extra path raises the risk level and no "
+                "expedited-process recommendation is made",
+            ),
         )
     if text is None:
         return RepoConfig(
@@ -1603,6 +1727,7 @@ def read_repo_config(
         _wall_value(text),
         _model_tier(text),
         _grounding_budget_value(text),
+        _risk(text),
     )
 
 
