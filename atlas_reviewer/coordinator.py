@@ -2395,7 +2395,7 @@ def _review_lenses(
     runs = _continuation_rounds(
         runs, run, changed, library, spend, resolved, clock, lens_deadline,
         telemetry, names, funding,
-        fleet=fleet, diff=diff, pass_limits=(pass_bytes, other_pass_bytes),
+        fleet=fleet, diff=diff, pass_limits=(other_pass_bytes, other_pass_bytes),
     )  # fmt: skip
     _record_progress(
         telemetry,

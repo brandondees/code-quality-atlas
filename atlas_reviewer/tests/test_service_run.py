@@ -2659,3 +2659,9 @@ def test_a_go_funding_choice_runs_the_child_on_the_tenant_client(tmp_path):
     assert "ATLAS_OPENROUTER_API_KEY" not in env
     argv = seen["argv"]
     assert argv[argv.index("--provider") + 1] == "tenant"
+
+
+def test_the_child_env_carries_the_lens_pass_byte_bound():
+    """D1302: an operator's opt-in pass bound reaches the review process."""
+    env = child_env({"PATH": "/usr/bin", "ATLAS_LENS_PASS_BYTES": "400000"})
+    assert env["ATLAS_LENS_PASS_BYTES"] == "400000"

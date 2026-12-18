@@ -6768,3 +6768,18 @@ def test_the_second_look_asks_for_each_survivor_or_its_dismissal():
     assert "- ... and 1 more" in thirteen and "- a.py:13 x" not in thirteen
     many = _second_look_nudge(Done(), [f"a.py:{n} x" for n in range(1, 16)])
     assert "- ... and 3 more" in many
+
+
+def test_no_unread_nudge_is_due_once_a_finalize_reserve_has_fired():
+    """D1302: a clock or dollar reserve asked for the final answer, so
+    later page progress must not earn a repeated request to keep reading."""
+    from types import SimpleNamespace
+
+    from atlas_reviewer.lens_loop import _Progress, _unread_nudge_due
+
+    outcome = SimpleNamespace(unread=("a.py",), resume=())
+    p = _Progress()
+    p.reserve_hit = object()  # type: ignore[assignment]
+    assert _unread_nudge_due(p, outcome)  # the first nudge still goes out
+    p.unread_nudges = 1
+    assert not _unread_nudge_due(p, outcome)

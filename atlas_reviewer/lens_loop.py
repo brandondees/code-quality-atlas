@@ -5349,6 +5349,10 @@ def _unread_gap(outcome: AttemptOutcome) -> tuple[int, int]:
 def _unread_nudge_due(p: _Progress, outcome: AttemptOutcome) -> bool:
     if p.finalizing or p.input_held or p.unread_nudges >= MAX_UNREAD_NUDGES:
         return False
+    if p.unread_nudges and p.reserve_hit is not None:
+        # A reserve asked for the final answer after a nudge already went
+        # out: a repeat would spend the reserved calls on more reading.
+        return False
     if p.unread_gap is None:
         return True
     files, read = _unread_gap(outcome)
