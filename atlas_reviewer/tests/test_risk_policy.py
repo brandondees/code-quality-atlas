@@ -260,3 +260,14 @@ def test_a_binary_change_is_not_trivial() -> None:
     assert risk is not None
     assert risk.level != TRIVIAL
     assert "could not be measured" in risk.note
+
+
+def test_a_rename_counts_one_file_in_sensitivity_reasons() -> None:
+    risk = assess_risk([("src/auth_new.py", "src/auth_old.py")], added=0)
+    assert "1 changed file(s) touch security-relevant code" in risk.note
+
+
+@pytest.mark.parametrize("call", ["eval (x)", "exec  (x)", "yaml.load (f)", "eval(x)"])
+def test_risky_calls_match_with_or_without_a_space(call: str) -> None:
+    diff = f"diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -0,0 +1 @@\n+{call}\n"
+    assert diff_line_counts(diff)[2] is True
