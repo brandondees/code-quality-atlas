@@ -199,6 +199,8 @@ def choose_tier(
     tenant: bool = False,
     floor: str | None = None,
     fast_paths: Sequence[str] = (),
+    mode_floor: str | None = None,
+    mode_why: str = "",
 ) -> TierChoice:
     """The tier for one review, and the model to switch to.
 
@@ -218,7 +220,11 @@ def choose_tier(
     D1173: `floor` is the installation's tier floor, set by its admin on
     the settings page. It is applied last and only raises: a repo below
     the floor runs at the floor, and a repo at or above it is left
-    alone. A repo cannot lower it."""
+    alone. A repo cannot lower it.
+
+    D1301: `mode_floor` is the lowest tier the review's mode runs on
+    (`review_mode.MODE_TIER_FLOOR`), applied like `floor` and with the
+    same raise-only rule; `mode_why` names the mode for the note."""
     wanted = repo_tier or STANDARD
     why = "the reviewed repo's merge-base REVIEW.md sets review_model_tier:"
     if fast_paths and wholly_matching(paths, fast_paths):
@@ -234,6 +240,9 @@ def choose_tier(
             f"{sensitive} changed file(s) match the reviewed repo's "
             "merge-base REVIEW.md review_strong_paths:"
         )
+    if mode_floor is not None and TIERS.index(mode_floor) > TIERS.index(wanted):
+        wanted = mode_floor
+        why = f"{mode_why or 'the review mode'} runs on the {mode_floor} tier at least"
     if floor is not None and TIERS.index(floor) > TIERS.index(wanted):
         why = (
             f"the installation's settings-page tier floor is {floor}, above "

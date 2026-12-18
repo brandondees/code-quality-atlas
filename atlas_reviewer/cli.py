@@ -283,6 +283,7 @@ from atlas_reviewer.repo_config import (
     parse_setup_commands,
     read_repo_config,
 )
+from atlas_reviewer.review_mode import choose_mode, operator_mode_cap
 from atlas_reviewer.review_wide import (
     InstallationLimits,
     derive_review_wide,
@@ -2262,6 +2263,9 @@ def _model_tier(
     paths: Sequence[ChangedFile],
     provider: OpenRouterProvider | None,
     floor: str | None = None,
+    *,
+    risk: object | None = None,
+    mode_cap: str | None = None,
 ) -> tuple[TierChoice, TierScale]:
     """The review's model tier (D1172), applied to the live OpenRouter
     provider when the tier has a model of its own. Only the route's
@@ -2277,6 +2281,18 @@ def _model_tier(
     wall factor is the operator's. Neither applies unless the review
     switched to the tier's model."""
     try:
+        # D1301: the review mode, chosen from the same merge-base config,
+        # the changed paths and an optional risk assessment, clipped to the
+        # operator's and the installation's caps. Its tier floor only
+        # raises the tier; its note names the mode in the posted review.
+        mode = choose_mode(
+            config.model_tier.mode,
+            config.model_tier.deep_paths,
+            paths,
+            operator_cap=operator_mode_cap(env),
+            org_cap=mode_cap,
+            risk=risk,
+        )
         tier = choose_tier(
             config.model_tier.tier,
             config.model_tier.strong_paths,
@@ -2286,7 +2302,13 @@ def _model_tier(
             tenant=args.provider == "tenant",
             floor=floor,
             fast_paths=config.model_tier.fast_paths,
+            mode_floor=mode.tier_floor,
+            mode_why=f"the {mode.mode} review mode",
         )
+        if mode.note:
+            tier = replace(
+                tier, note="; ".join(note for note in (mode.note, tier.note) if note)
+            )
         if tier.model is None:
             return tier, TierScale()
         # Read only once the review switches to a tier's model, like the
