@@ -6783,3 +6783,7 @@ def test_no_unread_nudge_is_due_once_a_finalize_reserve_has_fired():
     assert _unread_nudge_due(p, outcome)  # the first nudge still goes out
     p.unread_nudges = 1
     assert not _unread_nudge_due(p, outcome)
+    p.reserve_hit = None
+    assert _unread_nudge_due(p, outcome)
+    p.stall_nudged = True
+    assert not _unread_nudge_due(p, outcome)
