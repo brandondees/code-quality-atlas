@@ -212,6 +212,32 @@ def test_a_wide_window_reads_a_diff_larger_than_itself_in_batches(tmp_path):
     assert outcome.page_masks
 
 
+def test_a_wide_window_is_masked_near_the_pricing_line_not_near_half_of_it(tmp_path):
+    """The page mask measures itself against at most `page_mask_tokens`
+    of the model's room: on a million-token window a paged conversation
+    used to grow to half a million tokens before the first mask, and the
+    Haiku endpoint bills a call's every token at five times once its
+    prompt passes 100,000. A 200,000-token cap masks at about 100,000
+    and the read still finishes; with no cap (the default) the peak is
+    the old one."""
+    pr = diff_of(WIDE, 1.5)
+    capped, capped_model = read(
+        tmp_path / "capped",
+        pr,
+        WIDE,
+        limits=AgenticLimits(page_mask_tokens=200_000),
+    )
+    assert capped.attestation is Attestation.ATTESTED
+    assert capped.unread == ()
+    uncapped, uncapped_model = read(tmp_path / "uncapped", pr, WIDE)
+    assert uncapped.attestation is Attestation.ATTESTED
+    assert capped_model.peak_bound < 0.5 * uncapped_model.peak_bound
+    assert capped_model.peak_bound <= 250_000
+    assert "200000-token mask room (the model's 984000-token input room" in (
+        capped.page_masks
+    )
+
+
 def test_a_batching_reader_on_a_narrow_window_is_slowed_not_refused(tmp_path):
     """The meter bounds a turn's new bytes at one token each until a
     response reports them, so four pages in one turn are bounded at about
@@ -417,7 +443,15 @@ def test_a_mask_keeps_the_newest_pages_and_every_page_of_a_file_still_open(
     already in an earlier request, one the model answered. The request
     that first carries a file's last page still carries the whole file."""
     pr = diff_of(window, 1.5)
-    _outcome, model = read(tmp_path, pr, window, pages_per_turn=pages_per_turn)
+    # The window's own room is what this test reads, so the token cap
+    # that would narrow a wide window is off here.
+    _outcome, model = read(
+        tmp_path,
+        pr,
+        window,
+        pages_per_turn=pages_per_turn,
+        limits=AgenticLimits(page_mask_tokens=0),
+    )
     history = _page_history(model)
     assert any(text.startswith(NOTE) for pages in history for _, _, text in pages)
     seen = 0

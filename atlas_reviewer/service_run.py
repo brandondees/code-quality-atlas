@@ -217,6 +217,11 @@ _CHILD_ALLOWED = frozenset(
         # Which lenses the controller's mutant pre-pass runs for (D80's
         # 2026-11-26 sweep): a setting, not a credential; empty disables.
         "ATLAS_SWEEP_LENSES",
+        # The opt-in byte bound on one lens pass over a huge diff (D1302):
+        # a setting, not a credential; 0 or unset leaves passes unbounded.
+        "ATLAS_LENS_PASS_BYTES",
+        # The opt-in page-mask cap (D1302), likewise a setting.
+        "ATLAS_PAGE_MASK_TOKENS",
         # The OpenInference export settings (D105's stack): when the
         # operator sets them, an agentic review exports its spans to the
         # Phoenix endpoint. The endpoint and the bodies flag are

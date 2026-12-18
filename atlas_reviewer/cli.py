@@ -4098,6 +4098,11 @@ def _agentic_limit_args(parser: argparse.ArgumentParser) -> None:
             "share of the per-call input cap at which read diff pages are replaced by a controller note on the paged path; 0 never masks (D1085)",
         ),
         (
+            "--page-mask-tokens",
+            "page_mask_tokens",
+            "cap, in tokens, on the input cap that --page-mask-share is measured against, so a huge diff's conversation is masked near a pricing line instead of near a million tokens; 0 uses the model's own cap",
+        ),
+        (
             "--per-lens-calls",
             "per_lens_calls",
             "per-lens model-call budget a multi-lens review's call cap derives from (D68)",

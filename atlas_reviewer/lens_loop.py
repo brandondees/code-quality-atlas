@@ -267,6 +267,17 @@ DIFF_PREFIX_LABEL = "pull-request-diff"
 # the model itself names, so nothing here is sized for one model. 0
 # turns masking off and the conversation only grows, as before.
 DEFAULT_PAGE_MASK_SHARE = 0.5
+# The room masking measures itself against is at most this many tokens
+# when it is set (issue #1093 cost work, D1302). The Haiku 5.5 endpoint
+# bills every token of a call at five times the rate once its prompt passes
+# 100,000 tokens, and a paged conversation on a million-token window grows
+# far past that before the first mask. With the share at 0.5, a 200,000
+# cap masks finished files' pages when the next request nears 100,000
+# tokens. It is off by default: a paired live review of #1093 on the BYOK
+# Anthropic route found no saving, because every mask pass rewrites the
+# provider's cache from the first changed message and the review took
+# longer. 0 leaves the room as the model names it.
+DEFAULT_PAGE_MASK_TOKENS = 0
 # D1091: the room a further `diff_file` call in a turn must leave in the
 # next request before the controller runs it: one whole page, plus the
 # fence and header a result is wrapped in. A call that would not leave it
@@ -391,6 +402,7 @@ class Limits:
     quote_repairs: int
     quote_tolerance: int
     page_mask_share: float = DEFAULT_PAGE_MASK_SHARE
+    page_mask_tokens: int = DEFAULT_PAGE_MASK_TOKENS
     call_retries: int = DEFAULT_CALL_RETRIES
     min_output_tokens: int = DEFAULT_MIN_OUTPUT_TOKENS
     create_retries: int = DEFAULT_CREATE_RETRIES
@@ -436,6 +448,8 @@ class AgenticLimits:
     shared prefix off and every review pages. `page_mask_share` is the
     share of the same input cap at which read diff pages are replaced by
     a controller note on the paged path (D1085); 0 turns masking off.
+    `page_mask_tokens` caps that input cap for masking at this many
+    tokens (`DEFAULT_PAGE_MASK_TOKENS`); 0 leaves it as the model names it.
     `create_retries` is how
     many times a 429'd Sprite create
     waits and retries before giving up (#690; the waits double from 2s,
@@ -472,6 +486,7 @@ class AgenticLimits:
     duplicate_calls: int | None = DEFAULT_DUPLICATE_CALLS
     diff_prefix_share: float = DEFAULT_DIFF_PREFIX_SHARE
     page_mask_share: float = DEFAULT_PAGE_MASK_SHARE
+    page_mask_tokens: int = DEFAULT_PAGE_MASK_TOKENS
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_concurrency: int = DEFAULT_CREATE_CONCURRENCY
     quote_repairs: int = DEFAULT_QUOTE_REPAIRS
@@ -560,6 +575,22 @@ def _check_page_mask_share(limits: Limits) -> None:
         )
 
 
+def _check_page_mask_tokens(limits: Limits) -> None:
+    """The cap on the page mask's room (D1302): a count of tokens from 0
+    to 10,000,000, where 0 leaves the model's own cap. Split from
+    `_check_limits` so each stays under the complexity gate."""
+    value = limits.page_mask_tokens
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= 10_000_000
+    ):
+        raise ValueError(
+            "page_mask_tokens must be an integer from 0 to 10000000 "
+            "(0 leaves the model's own input cap)"
+        )
+
+
 def _check_min_output_tokens(limits: Limits) -> None:
     """The smallest output cap a reservation-short call may be fitted to
     (D50): at least 2, so a fitted call can still carry a reply. Split
@@ -601,6 +632,7 @@ def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
         raise ValueError("pool_size must be an integer from 1 to 16")
     _check_diff_prefix_share(limits)
     _check_page_mask_share(limits)
+    _check_page_mask_tokens(limits)
     for name, low, high in (
         ("create_retries", 0, 24),
         ("create_concurrency", 1, 64),
@@ -2222,6 +2254,7 @@ class _Progress:
     input_held: bool = False
     mask_passes: int = 0
     mask_room: int = 0
+    mask_model_room: int = 0
     repair_sent: bool = False
     head_reads: set[str] = field(default_factory=set)
     nudges: list[str] = field(default_factory=list)
@@ -2241,7 +2274,10 @@ class _Progress:
     # names ride the outcome the way `noted_tools` do: the draft renders
     # exactly this tuple, never a recount of the tool log.
     timed_out_tools: list[str] = field(default_factory=list)
-    unread_nudged: bool = False
+    unread_nudges: int = 0
+    # What the last unread-list nudge left unread: (files, bytes read so
+    # far in them). A later nudge goes only when a reply moved it.
+    unread_gap: tuple[int, int] | None = None
     stall_nudged: bool = False
     # The zero-call nudge's one shot (D1028): a final reply from an
     # attempt that has placed no tool call at all does not stand yet --
@@ -4201,10 +4237,17 @@ def _held_back_record(p: _Progress) -> str:
 
 
 def _page_mask_record(p: _Progress) -> str:
+    capped = p.mask_model_room > p.mask_room
+    room = (
+        f"the {p.mask_room}-token mask room (the model's {p.mask_model_room}-"
+        "token input room, capped by page_mask_tokens)"
+        if capped
+        else f"the model's {p.mask_room}-token input room"
+    )
     return (
         f"{p.masked_pages} read diff page(s), {p.masked_bytes} bytes, were "
         f"replaced by a controller note in {p.mask_passes} pass(es) to keep "
-        f"the conversation inside the model's {p.mask_room}-token input room"
+        f"the conversation inside {room}"
         + (
             f"; {p.open_file_passes} of them reached into a file still being "
             "read, which the window could not hold whole"
@@ -4293,6 +4336,9 @@ def _mask_read_pages(
     room = input_room_tokens(model)
     if room is None:
         return
+    model_room = room
+    if limits.page_mask_tokens:
+        room = min(room, limits.page_mask_tokens)
     # Finished files first. Only when they cannot free enough does the
     # mask reach into a file still being read (D1092): the case is a
     # file the window cannot hold whole.
@@ -4334,6 +4380,7 @@ def _mask_read_pages(
     p.mask_passes += 1
     p.open_file_passes += last_resort
     p.mask_room = room
+    p.mask_model_room = model_room
     note_page_mask(f"{len(slots)} page(s), {freed} bytes")
 
 
@@ -5087,7 +5134,7 @@ def _accept_or_repair(
         # The newest finding-bearing judgment is the evidence a later stop
         # returns, across any follow-up turns (review round 4, probe E).
         p.finding_hold = outcome
-    asks_reads = not (p.unread_nudged or p.finalizing or p.input_held)
+    asks_reads = _unread_nudge_due(p, outcome)
     if not p.prefixed and asks_reads and outcome.unread:
         # D58 reverses D42's no-nudge rule once: the unread list goes back
         # before a final reply is accepted, so a triaging model can finish
@@ -5102,7 +5149,8 @@ def _accept_or_repair(
         # fails too.
         p.causes.clear()
         p.causes |= before
-        p.unread_nudged = True
+        p.unread_nudges += 1
+        p.unread_gap = _unread_gap(outcome)
         p.nudges.append("unread-files")
         note_nudge("unread-files")
         p.held_outcome = outcome
@@ -5285,6 +5333,30 @@ def _repair(text: str, p: _Progress) -> str | None:
             "Do not call a tool."
         )
     return None
+
+
+# Unread-list nudges one attempt may earn (D1303-era follow-up, #1093): the
+# first goes whenever files are unread (D58); a later one only when the
+# reply it followed read further, so a lens that keeps paging a huge diff is
+# kept going and one that just finalizes is accepted as before.
+MAX_UNREAD_NUDGES = 4
+
+
+def _unread_gap(outcome: AttemptOutcome) -> tuple[int, int]:
+    return len(outcome.unread), sum(offset for _, offset in outcome.resume)
+
+
+def _unread_nudge_due(p: _Progress, outcome: AttemptOutcome) -> bool:
+    if p.finalizing or p.input_held or p.unread_nudges >= MAX_UNREAD_NUDGES:
+        return False
+    if p.unread_nudges and (p.reserve_hit is not None or p.stall_nudged):
+        # A reserve or a stall check asked for the final answer after a
+        # nudge already went out: a repeat would ask for more reading.
+        return False
+    if p.unread_gap is None:
+        return True
+    files, read = _unread_gap(outcome)
+    return files < p.unread_gap[0] or read > p.unread_gap[1]
 
 
 def _unread_nudge(

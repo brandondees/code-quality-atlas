@@ -8,7 +8,8 @@ not name them; `resolve_per_call` then takes them from the model.
 `diff_prefix_share` (D65) is the share of the model's input room the
 shared diff prefix may take; 0 turns the shared prefix off.
 `page_mask_share` (D1085) is the share of the same room at which read
-diff pages are replaced by a controller note; 0 never masks. The
+diff pages are replaced by a controller note; 0 never masks. That room
+is held to `page_mask_tokens` (D1302) at most. The
 quote-repair bound and the quote-checker window (D64) are bounded here
 too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
 `ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8; 0 also turns off the whole-file
@@ -68,6 +69,7 @@ ENV = {
     "pool_size": "ATLAS_POOL_SIZE",
     "diff_prefix_share": "ATLAS_DIFF_PREFIX_SHARE",
     "page_mask_share": "ATLAS_PAGE_MASK_SHARE",
+    "page_mask_tokens": "ATLAS_PAGE_MASK_TOKENS",
     "create_retries": "ATLAS_CREATE_RETRIES",
     "create_concurrency": "ATLAS_CREATE_CONCURRENCY",
     "per_lens_calls": "ATLAS_PER_LENS_CALLS",
@@ -209,6 +211,8 @@ def _apply_positive_int(
         return replace(limits, pool_size=_positive_int(name, raw))
     if name == "per_lens_calls":
         return replace(limits, per_lens_calls=_positive_int(name, raw))
+    if name == "page_mask_tokens":
+        return replace(limits, page_mask_tokens=_bounded_int(name, raw, 10_000_000))
     if name == "call_retries":
         return replace(limits, call_retries=_bounded_int(name, raw, MAX_CALL_RETRIES))
     if name == "min_output_tokens":

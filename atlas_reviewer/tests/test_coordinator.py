@@ -10180,3 +10180,28 @@ def test_the_tool_loop_stops_when_the_budget_runs_down_and_the_fallback_still_fi
     assert len(with_tools) == 3  # calls 1-3, leaving the 4th for the fallback
     assert _merge_requests(model)[-1].tools == ()
     assert spend.counted_calls == 4
+
+
+def test_every_lens_reads_a_huge_diff_in_bounded_passes():
+    from atlas_reviewer.coordinator import (
+        LENS_PASS_BYTES,
+        LENS_PASS_ENV,
+        bounded_scope,
+        first_pass_scope,
+        lens_pass_bytes,
+    )
+
+    diff = "".join(_file_section(f"f{n}.py", 40) for n in range(4))
+    changed = frozenset(f"f{n}.py" for n in range(4))
+    one = len(_file_section("f0.py", 40).encode())
+    # Another lens takes whole files up to its own limit, doc-claims its own.
+    assert first_pass_scope(LENS, diff, changed, 0, one + 1) == {"f0.py", "f1.py"}
+    assert first_pass_scope(LENS, diff, changed, 1, 0) == changed
+    # A pass counts only what is left of a file a lens read part-way.
+    left = bounded_scope(diff, changed - {"f0.py"}, one + 1, {"f1.py": one - 10})
+    assert left == {"f1.py", "f2.py"}
+    assert bounded_scope(diff, changed, 0) == changed
+    assert lens_pass_bytes({}) == LENS_PASS_BYTES == 0
+    assert lens_pass_bytes({LENS_PASS_ENV: "5000"}) == 5000
+    assert lens_pass_bytes({LENS_PASS_ENV: "0"}) == 0
+    assert lens_pass_bytes({LENS_PASS_ENV: "many"}) == 0
