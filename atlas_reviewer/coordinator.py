@@ -202,17 +202,21 @@ from atlas_reviewer.lens_contract import ContractError, Finding, LineRange, Seve
 from atlas_reviewer.lens_loop import (
     GAP_STATUSES,
     AgenticLimits,
+    AssistantCalls,
     Derivation,
     FinalReply,
     LensJob,
     LensModel,
     Limits,
+    Message,
     ModelTurn,
     PickerSpend,
     SharedCacheWrite,
     SharedGrounding,
     SharedSweep,
     Spend,
+    ToolCalls,
+    ToolResults,
     TurnRequest,
     UserText,
     _refusal_cause,
@@ -339,6 +343,8 @@ from atlas_reviewer.tracing import (
     submit_with_review_context,
 )
 from atlas_reviewer.verdict import STATUS_PREFIX, ReviewEvent
+from atlas_reviewer.verify_tools import HeadTree
+from atlas_reviewer.verify_tools import schemas as verify_schemas
 
 QUOTED_CHARS = 600
 EVIDENCE_CHARS = 1_200
@@ -379,6 +385,25 @@ def doc_claims_pass_bytes(env: Mapping[str, str]) -> int:
         return max(int(raw), 0)
     except ValueError:
         return DOC_CLAIMS_PASS_BYTES
+
+
+MERGE_TOOL_TURNS = 6
+MERGE_TOOL_TURNS_ENV = "ATLAS_MERGE_TOOL_TURNS"
+MERGE_TOOL_TURNS_MAX = 16
+
+
+def merge_tool_turns(env: Mapping[str, str]) -> int:
+    """How many tool turns the merge/verify call may take before it must
+    answer: the environment's integer (0 turns the tools off, the
+    tool-less call), else the default; capped. An unreadable value is
+    the default, not a failed review."""
+    raw = env.get(MERGE_TOOL_TURNS_ENV, "").strip()
+    if not raw:
+        return MERGE_TOOL_TURNS
+    try:
+        return min(max(int(raw), 0), MERGE_TOOL_TURNS_MAX)
+    except ValueError:
+        return MERGE_TOOL_TURNS
 
 
 def first_pass_scope(
@@ -2382,6 +2407,9 @@ def _review_lenses(
         trace,
         redactor,
         head=_merge_head(review, trees, diff, unpack),
+        head_tree=trees.head,
+        tool_turns=merge_tool_turns(os.environ),
+        unpack=unpack,
     )
     if decisions:
         review = replace(review, lens_decisions=decisions)
@@ -4582,6 +4610,36 @@ def _reserved_turn(
     what: str,
     usage_lens: str,
 ) -> FinalReply:
+    """`_reserved_model_turn` for a call that carries no tools: a tool
+    call in the reply is a contract error."""
+    reply = _reserved_model_turn(
+        model,
+        request,
+        spend,
+        clock,
+        deadline,
+        fit=fit,
+        what=what,
+        usage_lens=usage_lens,
+    )
+    if not isinstance(reply, FinalReply):
+        raise ContractError(
+            f"the {what}'s reply was a tool call, and the turn has none"
+        )
+    return reply
+
+
+def _reserved_model_turn(
+    model: LensModel,
+    request: TurnRequest,
+    spend: Spend,
+    clock: Clock,
+    deadline: float,
+    *,
+    fit: bool,
+    what: str,
+    usage_lens: str,
+) -> ModelTurn:
     """One bounded controller-level call -- the carry-forward's, the
     merge call's -- sent and settled exactly as a lens turn is: the wall
     check before the reservation (round-5 review of #748), the
@@ -4659,10 +4717,6 @@ def _reserved_turn(
         clock.monotonic() - started,
         reply.cost_usd if valid_cost(reply.cost_usd) else worst,
     )
-    if not isinstance(reply, FinalReply):
-        raise ContractError(
-            f"the {what}'s reply was a tool call, and the turn has none"
-        )
     return reply
 
 
@@ -4894,11 +4948,15 @@ def _with_merge(
     trace: ReviewTrace,
     redactor: Redactor,
     head: Mapping[str, Sequence[str]] | None = None,
+    head_tree: bytes | None = None,
+    tool_turns: int = 0,
+    unpack: UnpackLimits = DEFAULT_UNPACK,
 ) -> AgenticReview:
     """The per-review merge/verify call (the plan's step 7, issues #822
     and #823), composed after the lenses settle and before the delta
-    review's carry-forward: one bounded, tool-less call over the
-    deduped findings, the review's own context blocks and the prior
+    review's carry-forward: one bounded call (with the read-only
+    head-tree tools of `verify_tools` when `tool_turns` allows, and the
+    tool-less call as the fallback) over the deduped findings, the review's own context blocks and the prior
     rounds' recorded findings, whose dispositions the controller
     reconciles against the findings it holds (`synthesis.reconcile`).
 
@@ -4915,42 +4973,52 @@ def _with_merge(
         redactor.known_secrets, redactor.sources, (*redactor.flagged, *review.flagged)
     )
     lens_trace = trace.with_scrub(lambda text: scrubber(text).text)
-    request = TurnRequest(
-        merge_system(fence_nonce),
-        (
-            UserText(
-                merge_turn(
-                    event,
-                    findings_block(
-                        findings,
-                        None if head is None else head_excerpts(findings, head),
-                    ),
-                    _priors_block(round_log, event),
-                    blocks,
-                    fence_nonce,
-                )
+    first_turn = UserText(
+        merge_turn(
+            event,
+            findings_block(
+                findings,
+                None if head is None else head_excerpts(findings, head),
             ),
-        ),
-        (),
-        None,
-    )  # fmt: skip
-    try:
-        reply = _reserved_turn(
+            _priors_block(round_log, event),
+            blocks,
+            fence_nonce,
+        )
+    )
+    reply: FinalReply | None = None
+    tree = HeadTree(head_tree, unpack) if head_tree and tool_turns > 0 else None
+    if tree is not None and tree.available:
+        reply = _merge_tool_loop(
+            first_turn,
+            tree,
+            tool_turns,
             lens_trace.wrap_model(model),
-            request,
             spend,
             clock,
             deadline,
-            fit=False,
-            what="the merge call",
-            usage_lens="merge",
+            fence_nonce,
         )
-    except BoundedCallRefused as exc:
-        return _merge_not_applied(review, spend, str(exc))
-    except Exception as exc:  # noqa: BLE001 -- a failed merge leaves the findings standing
-        return _merge_not_applied(
-            review, spend, f"{type(exc).__name__}: {scrubber(str(exc)).text}"
-        )
+    if reply is None:
+        # The tool-less call: the merge as it was before the tools, and
+        # the fallback when the tool loop could not produce a reply.
+        request = TurnRequest(merge_system(fence_nonce), (first_turn,), (), None)
+        try:
+            reply = _reserved_turn(
+                lens_trace.wrap_model(model),
+                request,
+                spend,
+                clock,
+                deadline,
+                fit=False,
+                what="the merge call",
+                usage_lens="merge",
+            )
+        except BoundedCallRefused as exc:
+            return _merge_not_applied(review, spend, str(exc))
+        except Exception as exc:  # noqa: BLE001 -- a failed merge leaves the findings standing
+            return _merge_not_applied(
+                review, spend, f"{type(exc).__name__}: {scrubber(str(exc)).text}"
+            )
     try:
         kept, result = reconcile(parse_merge_reply(reply.text), findings)
     except ContractError as exc:
@@ -4971,6 +5039,72 @@ def _with_merge(
         held_usd=str(spend.held_usd),
         settle_overruns=tuple(spend.overruns),
     )
+
+
+def _merge_tool_loop(
+    first_turn: UserText,
+    tree: HeadTree,
+    tool_turns: int,
+    model: LensModel,
+    spend: Spend,
+    clock: Clock,
+    deadline: float,
+    fence_nonce: str,
+) -> FinalReply | None:
+    """The merge/verify call with the read-only head-tree tools: up to
+    `tool_turns` tool turns, each executed by the controller against the
+    head tarball (`verify_tools.HeadTree`) and fed back fenced, then a
+    final turn with a closing nudge. Every turn is reserved and settled
+    like the tool-less call (`_reserved_model_turn`).
+
+    Returns the final reply, or None when the loop could not produce one
+    -- a refused or failed call, a tool call past the budget, or a
+    deadline -- and the caller falls back to the tool-less call, so the
+    tools can only add checks, never fail a review that would have
+    merged without them. A key refusal still propagates: the review's
+    spend has halted, and the fallback would only be refused again."""
+    messages: list[Message] = [first_turn]
+    schemas = verify_schemas()
+    for used in range(tool_turns + 1):
+        if used == tool_turns:
+            messages.append(
+                UserText(
+                    "The tool budget is spent. Reply now with the one JSON "
+                    "object, from what you have read; do not call a tool."
+                )
+            )
+        request = TurnRequest(
+            merge_system(fence_nonce, tools=True), tuple(messages), schemas, None
+        )
+        try:
+            reply = _reserved_model_turn(
+                model,
+                request,
+                spend,
+                clock,
+                deadline,
+                fit=False,
+                what="the merge call",
+                usage_lens="merge",
+            )
+        except (KeyRefusedError, ByokRefusedError):
+            raise
+        except Exception:  # noqa: BLE001 -- the tool-less call is the fallback
+            return None
+        if isinstance(reply, FinalReply):
+            return reply
+        if used == tool_turns or not isinstance(reply, ToolCalls) or not reply.calls:
+            return None
+        messages.append(AssistantCalls(reply.calls, reply.reasoning_details))
+        results = tuple(
+            fence(
+                UntrustedBlock("tool-result", RepoText(tree.execute(call))),
+                fence_nonce,
+            )
+            for call in reply.calls
+        )
+        messages.append(ToolResults(results))
+    return None
 
 
 def _merge_not_applied(
