@@ -135,6 +135,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -205,6 +206,7 @@ from atlas_reviewer.grounding import (
 from atlas_reviewer.lens_contract import (
     _SEVERITY_ALIASES,
     ContractError,
+    LineRange,
     parse_reply,
 )
 from atlas_reviewer.lenses import BUNDLE_ROOT
@@ -3686,7 +3688,7 @@ def _judge_final(
         and _earns_second_look(done, p, limits)
         and _second_look_fits(p, limits, spend, clock, lens_deadline, model)
     ):
-        _queue_second_look(done, text, p, before, messages)
+        _queue_second_look(done, text, p, before, messages, job.nonce)
         return None, 0.0
     if done is None or not deferred or not _may_revise(p):
         return done, 0.0
@@ -5407,6 +5409,7 @@ def _queue_second_look(
     p: _Progress,
     before: set[Cause],
     messages: list[Message],
+    nonce: str,
 ) -> None:
     """D1252: an accepted answer gets one more turn before it stands,
     asking the lens to check the callers and callees of each changed hunk
@@ -5421,26 +5424,109 @@ def _queue_second_look(
     p.held_outcome = outcome
     p.held_placed = False
     p.second_look_hold = outcome
-    messages += [AssistantText(text), UserText(_second_look_nudge(outcome))]
+    messages += [
+        AssistantText(text),
+        UserText(
+            _second_look_nudge(outcome, _uncited_survivors(messages, outcome, nonce))
+        ),
+    ]
 
 
-def _second_look_nudge(outcome: AttemptOutcome) -> str:
+_SURVIVOR_LINE = re.compile(
+    r"^- (?P<path>\S+):(?P<line>\d+) (?P<op>[\w-]+)(?: keep (?P<keep>\d+))?: survived\b",
+    re.MULTILINE,
+)
+
+
+def _evidence_blocks(nonce: str) -> re.Pattern[str]:
+    """The bodies of the review's own `tool-evidence` fences."""
+    tag = re.escape(nonce)
+    return re.compile(
+        rf'<untrusted-data id="{tag}" label="tool-evidence">\n(.*?)\n'
+        rf'</untrusted-data id="{tag}">',
+        re.DOTALL,
+    )
+
+
+# How near a finding's lines a survivor counts as already reported, and
+# how many unreported survivors the second look names.
+SURVIVOR_CITE_SLACK = 2
+SURVIVOR_NUDGE_MAX = 12
+
+
+def _uncited_survivors(
+    messages: Sequence[Message], outcome: AttemptOutcome, nonce: str
+) -> list[str]:
+    """The sweep's survivors that none of the accepted answer's findings
+    cites: one `path:line operator` label each, in sweep order. The
+    controller's tool-evidence block is already in the conversation (the
+    first turn's, or the landed revision's); a survivor is read from its
+    verdict line inside a block fenced with the review's `nonce`, so
+    nothing is re-run and a verdict-shaped line in the diff or PR text,
+    which cannot carry the nonce, names nothing. A finding with no line range
+    cites nothing. Empty when no sweep evidence is present."""
+    cited = [
+        (c.finding.location.path, c.finding.location.start, c.finding.location.end)
+        for c in outcome.findings
+        if isinstance(c.finding.location, LineRange)
+    ]
+    seen: set[tuple[str, int, str, str]] = set()
+    labels: list[str] = []
+    for message in messages:
+        if not isinstance(message, UserText):
+            continue
+        blocks = _evidence_blocks(nonce).findall(message.text)
+        for m in (m for body in blocks for m in _SURVIVOR_LINE.finditer(body)):
+            path, line = m["path"], int(m["line"])
+            key = (path, line, m["op"], m["keep"] or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            if any(
+                cp == path
+                and start - SURVIVOR_CITE_SLACK <= line <= end + SURVIVOR_CITE_SLACK
+                for cp, start, end in cited
+            ):
+                continue
+            keep = f" keep {m['keep']}" if m["keep"] else ""
+            labels.append(f"{path}:{line} {m['op']}{keep}")
+    return labels
+
+
+def _second_look_nudge(outcome: AttemptOutcome, survivors: Sequence[str] = ()) -> str:
     """The second-look turn's ask (D1252). Controller text only: the
     count is the controller's own, and the model's findings are not
-    reflected back (they stay in the conversation as its own reply)."""
+    reflected back (they stay in the conversation as its own reply). The
+    uncited sweep survivors (`survivors`) are named: each is a guard the
+    tests do not pin that the answer never mentions."""
     reported = len(outcome.findings)
     told = (
         f"You reported {reported} finding{'s' if reported != 1 else ''}."
         if reported
         else "You reported no findings."
     )
-    return (
+    ask = (
         f"{told} Before this answer stands, take a second look. For each "
         "changed hunk, read the code that calls it and the code it calls, "
         "and check the boundary values and failure paths your lens names. "
         "Then reply in the same format with only the new findings, or "
         "with none if you find nothing more. Findings you already "
         "reported are kept; do not repeat them."
+    )
+    if not survivors:
+        return ask
+    shown = list(survivors[:SURVIVOR_NUDGE_MAX])
+    more = len(survivors) - len(shown)
+    tail = f"\n- ... and {more} more" if more > 0 else ""
+    return (
+        ask + "\n\nThe controller's mutant sweep left these survivors at lines "
+        "none of your findings cites:\n"
+        + "\n".join(f"- {label}" for label in shown)
+        + tail
+        + "\nFor each, read the guard at that line and the tests that "
+        "should pin it. Report it as an unpinned-guard finding (cite the "
+        "line, name the mutant) unless the mutant is behaviourally "
+        "equivalent or another test pins it; then leave it out."
     )
 
 
