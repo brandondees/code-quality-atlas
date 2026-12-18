@@ -2539,6 +2539,15 @@ def test_the_child_env_carries_the_installations_tier_floor():
     assert installation_limits(env).tier_floor == "strong"
 
 
+def test_the_child_env_carries_the_installations_mode_cap():
+    """D1304: set by the parent from the store, never passed through."""
+    parent = {"PATH": "/usr/bin", "ATLAS_INSTALLATION_REVIEW_MODE_CAP": "deep"}
+    assert "ATLAS_INSTALLATION_REVIEW_MODE_CAP" not in child_env(parent)
+    env = child_env(parent, installation=InstallationLimits(mode_cap="quick"))
+    assert env["ATLAS_INSTALLATION_REVIEW_MODE_CAP"] == "quick"
+    assert installation_limits(env).mode_cap == "quick"
+
+
 # ------------------------------------- the review child yields the CPU
 
 

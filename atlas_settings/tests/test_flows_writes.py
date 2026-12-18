@@ -673,6 +673,51 @@ def test_an_unknown_tier_floor_is_refused_and_changes_nothing(tmp_path: Path) ->
     assert world.app.audit.entries("42", "set-tier-floor") == []
 
 
+def test_the_admin_sets_and_clears_the_mode_cap(tmp_path: Path) -> None:
+    """D1304: a closed list of mode names, audited as its own action."""
+    world = build_world(tmp_path)
+    sign_in(world)
+    assert "Current cap: none set" in world.page_text()
+    response = world.app.post(
+        "/settings/mode-cap",
+        {"csrf": world.csrf(), "mode_cap": "quick"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert response.status == 303
+    record = world.app.store.load("42")
+    assert record is not None and record.review_mode_cap == "quick"
+    page = world.page_text()
+    assert "Current cap: quick" in page
+    assert '<option value="quick" selected>' in page
+    assert len(world.app.audit.entries("42", "set-review-mode-cap")) == 1
+    world.app.post(
+        "/settings/mode-cap",
+        {"csrf": world.csrf(), "mode_cap": ""},
+        world.cookie,
+        "1.2.3.4",
+    )
+    record = world.app.store.load("42")
+    assert record is not None and record.review_mode_cap is None
+
+
+def test_an_unknown_mode_cap_is_refused_and_changes_nothing(tmp_path: Path) -> None:
+    from atlas_settings.phrases import MODE_CAP_REFUSED
+
+    world = build_world(tmp_path)
+    sign_in(world)
+    refused = world.app.post(
+        "/settings/mode-cap",
+        {"csrf": world.csrf(), "mode_cap": "turbo"},
+        world.cookie,
+        "1.2.3.4",
+    )
+    assert refused.status == 400
+    assert MODE_CAP_REFUSED in refused.body.decode()
+    assert world.app.store.load("42") is None
+    assert world.app.audit.entries("42", "set-review-mode-cap") == []
+
+
 def test_the_page_warns_when_the_floor_names_a_tier_with_no_model(
     tmp_path: Path,
 ) -> None:

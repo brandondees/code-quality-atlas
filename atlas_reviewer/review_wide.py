@@ -95,6 +95,7 @@ from atlas_reviewer.lens_loop import (
     _check_cross_limits,
 )
 from atlas_reviewer.model_tier import TIERS, TierScale
+from atlas_reviewer.review_mode import MODES
 
 # The per-lens defaults are the 2026-11-11 review-wide defaults re-scoped
 # per lens, so an unconfigured one-lens review keeps the numbers it always
@@ -164,6 +165,8 @@ ENV_INSTALLATION_CEILING_USD = "ATLAS_INSTALLATION_REVIEW_CEILING_USD"
 ENV_INSTALLATION_WALL_S = "ATLAS_INSTALLATION_REVIEW_WALL_S"
 # The installation's model-tier floor (D1173), handed over the same way.
 ENV_INSTALLATION_TIER_FLOOR = "ATLAS_INSTALLATION_MODEL_TIER_FLOOR"
+# The installation's review-mode cap (D1304), handed over the same way.
+ENV_INSTALLATION_MODE_CAP = "ATLAS_INSTALLATION_REVIEW_MODE_CAP"
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,10 @@ class InstallationLimits:
     # on, one of `model_tier.TIERS`. Unlike the two defaults above it
     # binds: a repo's own tier line cannot go below it.
     tier_floor: str | None = None
+    # D1304: the deepest review mode the installation's reviews may run
+    # in, one of `review_mode.MODES`. It binds like the operator's cap:
+    # a repo's own mode line cannot go above it.
+    mode_cap: str | None = None
 
 
 def installation_limits(env: Mapping[str, str]) -> InstallationLimits:
@@ -215,7 +222,13 @@ def installation_limits(env: Mapping[str, str]) -> InstallationLimits:
             f"{ENV_INSTALLATION_TIER_FLOOR} must be one of "
             f"{', '.join(TIERS)}, not {floor!r}"
         )
-    return InstallationLimits(ceiling, wall, floor)
+    mode_cap = env.get(ENV_INSTALLATION_MODE_CAP, "") or None
+    if mode_cap is not None and mode_cap not in MODES:
+        raise ValueError(
+            f"{ENV_INSTALLATION_MODE_CAP} must be one of "
+            f"{', '.join(MODES)}, not {mode_cap!r}"
+        )
+    return InstallationLimits(ceiling, wall, floor, mode_cap)
 
 
 def pick_ceiling(

@@ -138,6 +138,19 @@ TIER_FLOOR_UNSERVED = (
     "review held to this floor runs on the standard model and its draft "
     "says so. The operator sets the strong tier's model."
 )
+# The review-mode cap (D1304): what it does, and the refusal for a value
+# that is not one of the page's own options.
+MODE_CAP_STATEMENT = (
+    "The deepest review mode a review of any repository this installation "
+    "covers may run in. A repository's REVIEW.md may ask for a deeper mode "
+    "and is held to this cap, and the operator's own maximum still applies "
+    "above it. Quick is the default; deep runs the review on the strong "
+    "model tier. Each posted review names the mode it ran in and any cap "
+    "that held it back."
+)
+MODE_CAP_REFUSED = (
+    "the review-mode cap must be quick or deep, or no cap. Nothing was changed"
+)
 TIER_FLOOR_REFUSED = (
     "the model-tier floor must be fast, standard or strong, or no floor. "
     "Nothing was changed"
@@ -168,6 +181,8 @@ REDACTION_GUARD_TEXTS: tuple[str, ...] = (
     TIER_FLOOR_STATEMENT,
     TIER_FLOOR_UNSERVED,
     TIER_FLOOR_REFUSED,
+    MODE_CAP_STATEMENT,
+    MODE_CAP_REFUSED,
     STORE_REFUSED_PREFIX,
     ENDPOINT_REFUSED_PREFIX,
     MODEL_REFUSED_PREFIX,

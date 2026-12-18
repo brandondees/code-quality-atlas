@@ -1540,6 +1540,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             tier_provider,
             installation.tier_floor,
             risk=risk,
+            mode_cap=installation.mode_cap,
         )
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model

@@ -58,6 +58,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from atlas_reviewer.ledger import make_private_dirs
 from atlas_reviewer.model_tier import TIERS
+from atlas_reviewer.review_mode import MODES
 
 ENV_STORE_KEY = "ATLAS_INSTALLATION_STORE_KEY"
 ENV_RETENTION_DAYS = "ATLAS_INSTALLATION_RETENTION_DAYS"
@@ -83,7 +84,12 @@ _PAYLOAD_FIELDS = (
 # The review-limit defaults (D1169) joined the record after records were
 # already on disk, so a document without them is still one this store
 # wrote: it reads as "none set".
-_OPTIONAL_PAYLOAD_FIELDS = ("review_ceiling_usd", "review_wall_s", "model_tier_floor")
+_OPTIONAL_PAYLOAD_FIELDS = (
+    "review_ceiling_usd",
+    "review_wall_s",
+    "model_tier_floor",
+    "review_mode_cap",
+)
 # The longest review wall an installation may store, in seconds: the six
 # digits a repo's own `review_wall_seconds:` line takes.
 MAX_REVIEW_WALL_S = 999_999
@@ -203,6 +209,9 @@ class InstallationRecord:
     # The lowest model tier the installation's reviews may run on
     # (D1173), one of `model_tier.TIERS`; None means no floor.
     model_tier_floor: str | None = None
+    # The deepest review mode the installation's reviews may run in
+    # (D1304), one of `review_mode.MODES`; None means no cap of its own.
+    review_mode_cap: str | None = None
 
     @property
     def has_credentials(self) -> bool:
@@ -227,7 +236,8 @@ class InstallationRecord:
             f"updated_at={self.updated_at!r}, "
             f"review_ceiling_usd={self.review_ceiling_usd!r}, "
             f"review_wall_s={self.review_wall_s!r}, "
-            f"model_tier_floor={self.model_tier_floor!r})"
+            f"model_tier_floor={self.model_tier_floor!r}, "
+            f"review_mode_cap={self.review_mode_cap!r})"
         )
 
 
@@ -489,6 +499,30 @@ class InstallationStore:
         assert record is not None  # this compose never answers None
         return record
 
+    def set_review_mode_cap(
+        self, installation: str, cap: str | None
+    ) -> InstallationRecord:
+        """Set or clear the installation's review-mode cap (D1304): the
+        deepest mode its repos' reviews may run in, one of
+        `review_mode.MODES`, or nothing. It only lowers: the operator's
+        own maximum still holds above it."""
+        ident = installation_id(installation)
+        if cap is not None and (not isinstance(cap, str) or cap not in MODES):
+            raise InstallationStoreError(
+                "the installation's review-mode cap must be one of "
+                f"{', '.join(MODES)}, or nothing"
+            )
+        record = self._write_record(
+            ident,
+            lambda current: replace(
+                self._or_blank(ident, current),
+                review_mode_cap=cap,
+                updated_at=self.clock(),
+            ),
+        )
+        assert record is not None  # this compose never answers None
+        return record
+
     def set_tier_floor(
         self, installation: str, floor: str | None
     ) -> InstallationRecord:
@@ -720,6 +754,7 @@ class InstallationStore:
                 ),
                 "review_wall_s": record.review_wall_s,
                 "model_tier_floor": record.model_tier_floor,
+                "review_mode_cap": record.review_mode_cap,
             }
             envelope = json.dumps(
                 {
@@ -853,6 +888,7 @@ def _decode(ident: str, payload: object) -> InstallationRecord:
         _decode_cap(payload.get("review_ceiling_usd")),
         _decode_wall(payload.get("review_wall_s")),
         _decode_tier(payload.get("model_tier_floor")),
+        _decode_mode(payload.get("review_mode_cap")),
     )
 
 
@@ -880,6 +916,16 @@ def _decode_tier(raw: object) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or raw not in TIERS:
+        raise InstallationStoreError(
+            "the installation record is corrupt: not a document this store wrote"
+        )
+    return raw
+
+
+def _decode_mode(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in MODES:
         raise InstallationStoreError(
             "the installation record is corrupt: not a document this store wrote"
         )
