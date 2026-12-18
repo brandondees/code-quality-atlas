@@ -10,7 +10,7 @@ merge-base `REVIEW.md` (`repo_config.RiskRead`).
 The result is a `RiskAssessment`. Its `level` is one of `trivial`,
 `normal`, `elevated`, `critical`. Its `signal` is the three-valued
 `RiskSignal` (`low`, `medium`, `high`) that the review-mode escalation
-reads (`review_mode.escalate`). This module chooses no model and no
+reads (the review-mode escalation (not yet in the tree)). This module chooses no model and no
 mode. It only says how risky the change looks and why.
 
 Recall comes first. Anything this module cannot classify scores
@@ -59,7 +59,7 @@ LARGE_LINES = 400
 HUGE_LINES = 1500
 LARGE_FILES = 25
 
-_DOC_EXT = (".md", ".rst", ".txt", ".adoc")
+_DOC_EXT = (".md", ".rst", ".adoc")
 _DOC_DIRS = ("docs/", "doc/")
 _TEST_PATH = re.compile(
     r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$"
@@ -76,6 +76,7 @@ _LOCKFILES = (
     "composer.lock",
     "requirements.txt",
 )
+_REQUIREMENTS = re.compile(r"requirements[^/]*\.(txt|in)|constraints[^/]*\.txt")
 _MANIFESTS = (
     "package.json",
     "pyproject.toml",
@@ -172,9 +173,30 @@ class RiskAssessment:
         )
 
 
-def _is_doc(path: str) -> bool:
+# Files that read like documentation but steer behaviour: the review
+# policy, agent prompts and agent instructions. Never "docs".
+_POLICY_NAMES = (
+    "review.md",
+    "preferences.md",
+    "skill.md",
+    "agents.md",
+    "claude.md",
+)
+
+
+def _is_policy(path: str) -> bool:
     low = path.lower()
-    return low.endswith(_DOC_EXT) or low.startswith(_DOC_DIRS)
+    return (
+        _base(low) in _POLICY_NAMES
+        or low.startswith(("commands/", ".claude/", ".code-quality-atlas/"))
+        or "/commands/" in low
+    )
+
+
+def _is_doc(path: str) -> bool:
+    """Documentation proper: a doc extension, and not a policy or prompt
+    file. A `docs/` directory alone does not make a file documentation."""
+    return path.lower().endswith(_DOC_EXT) and not _is_policy(path)
 
 
 def _is_test(path: str) -> bool:
@@ -194,16 +216,22 @@ def _all_paths(files: Sequence[ChangedFile]) -> list[str]:
 
 
 def diff_line_counts(diff: str) -> tuple[int, int, bool]:
-    """(added, removed, hits) for a unified diff: the `+` and `-` body
+    """(added, removed, risky) for a unified diff: the `+` and `-` body
     lines, and whether any added line holds a risky call (a subprocess,
-    `eval`, `verify=False`, a destructive SQL statement). File headers
-    are not counted."""
+    `eval`, `verify=False`, a destructive SQL statement). A file's header
+    lines (before its first hunk) are not counted; body lines that merely
+    start with `++` or `--` are."""
     added = removed = 0
     risky = False
+    in_hunk = False
     for line in diff.splitlines():
-        if line.startswith(("+++", "---")):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk:
             continue
-        if line.startswith("+"):
+        elif line.startswith("+"):
             added += 1
             if not risky and _CODE_IN_DIFF.match(line):
                 risky = True
@@ -213,13 +241,17 @@ def diff_line_counts(diff: str) -> tuple[int, int, bool]:
 
 
 def _intent(paths: Sequence[str], all_paths: Sequence[str], pr_text: str) -> str:
+    names = [_base(p) for p in paths]
+    if names and all(
+        n in _LOCKFILES or n in _MANIFESTS or _REQUIREMENTS.fullmatch(n) for n in names
+    ):
+        return "dependency"
+    if any(_is_policy(p) for p in paths):
+        return "behavior"
     if paths and all(_is_doc(p) for p in paths):
         return "docs"
     if paths and all(_is_test(p) or _is_doc(p) for p in paths):
         return "tests"
-    names = [_base(p) for p in paths]
-    if names and all(n in _LOCKFILES or n in _MANIFESTS for n in names):
-        return "dependency"
     if len(all_paths) > len(paths):
         return "rename"
     if paths and all(_INFRA_PATH.search(p.lower()) for p in paths):

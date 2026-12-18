@@ -191,3 +191,35 @@ def test_repo_config_risk_bad_lines_fail_safe() -> None:
 
 def test_repo_config_default_has_risk() -> None:
     assert read_repo_config(b"").risk == RiskRead()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "requirements.txt",
+        "requirements-dev.txt",
+        "REVIEW.md",
+        ".code-quality-atlas/preferences.md",
+        "skills/x/SKILL.md",
+        "commands/atlas-review-pr.md",
+        "AGENTS.md",
+        "docs/build.sh",
+        "docs/conf.py",
+        "CMakeLists.txt",
+    ],
+)
+def test_behavior_steering_files_are_never_trivial(path: str) -> None:
+    risk = assess_risk([path], added=2)
+    assert risk.level != TRIVIAL
+    assert not risk.trivial_ok
+
+
+def test_requirements_is_a_dependency_change() -> None:
+    assert assess_risk(["requirements.txt"], added=1).intent == "dependency"
+
+
+def test_diff_line_counts_count_body_lines_that_look_like_headers() -> None:
+    diff = (
+        "diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1,2 +1,2 @@\n----\n++x\n"
+    )
+    assert diff_line_counts(diff) == (1, 1, False)
