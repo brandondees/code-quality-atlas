@@ -68,6 +68,7 @@ ENV = {
     "pool_size": "ATLAS_POOL_SIZE",
     "diff_prefix_share": "ATLAS_DIFF_PREFIX_SHARE",
     "page_mask_share": "ATLAS_PAGE_MASK_SHARE",
+    "page_mask_tokens": "ATLAS_PAGE_MASK_TOKENS",
     "create_retries": "ATLAS_CREATE_RETRIES",
     "create_concurrency": "ATLAS_CREATE_CONCURRENCY",
     "per_lens_calls": "ATLAS_PER_LENS_CALLS",
@@ -209,6 +210,8 @@ def _apply_positive_int(
         return replace(limits, pool_size=_positive_int(name, raw))
     if name == "per_lens_calls":
         return replace(limits, per_lens_calls=_positive_int(name, raw))
+    if name == "page_mask_tokens":
+        return replace(limits, page_mask_tokens=_bounded_int(name, raw, 10_000_000))
     if name == "call_retries":
         return replace(limits, call_retries=_bounded_int(name, raw, MAX_CALL_RETRIES))
     if name == "min_output_tokens":

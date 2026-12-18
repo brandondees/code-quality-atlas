@@ -1002,3 +1002,24 @@ def test_the_sibling_findings_framing_is_a_choice_and_changes_only_the_sweep_rul
             ).count("Sweep a confirmed defect's shape")
             == 1
         )
+
+
+def test_the_page_mask_token_cap_is_configurable_and_zero_leaves_the_room_alone():
+    """The cap the page mask's room is held to: a count of tokens, 0 for
+    the model's own cap, and not a negative or a word."""
+    from atlas_reviewer.lens_loop import DEFAULT_PAGE_MASK_TOKENS
+
+    default = load_agentic_limits({}).resolve()
+    assert default.page_mask_tokens == DEFAULT_PAGE_MASK_TOKENS == 200_000
+    env = load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "120000"}).resolve()
+    assert env.page_mask_tokens == 120_000
+    off = load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "0"}).resolve()
+    assert off.page_mask_tokens == 0
+    flagged = load_agentic_limits(
+        {"ATLAS_PAGE_MASK_TOKENS": "120000"}, page_mask_tokens="0"
+    ).resolve()
+    assert flagged.page_mask_tokens == 0
+    with pytest.raises(ValueError, match="page_mask_tokens"):
+        load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "-5"})
+    with pytest.raises(ValueError, match="page_mask_tokens"):
+        load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "later"})

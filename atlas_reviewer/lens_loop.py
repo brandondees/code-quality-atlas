@@ -267,6 +267,16 @@ DIFF_PREFIX_LABEL = "pull-request-diff"
 # the model itself names, so nothing here is sized for one model. 0
 # turns masking off and the conversation only grows, as before.
 DEFAULT_PAGE_MASK_SHARE = 0.5
+# The room masking measures itself against is at most this many tokens,
+# whatever the model's own cap (issue #1093 cost work). A paged conversation
+# on a million-token window used to grow to 500,000+ tokens before the first
+# mask, and the Haiku 5.5 endpoint bills every token of a call at five times
+# the rate once its prompt passes 100,000 tokens, so 85% of a huge diff's
+# spend was in calls over that line. With the share at 0.5, a 200,000-token
+# cap masks finished files' pages when the next request nears 100,000
+# tokens. A model whose own input cap is already smaller is unchanged;
+# 0 leaves the room as the model names it.
+DEFAULT_PAGE_MASK_TOKENS = 200_000
 # D1091: the room a further `diff_file` call in a turn must leave in the
 # next request before the controller runs it: one whole page, plus the
 # fence and header a result is wrapped in. A call that would not leave it
@@ -391,6 +401,7 @@ class Limits:
     quote_repairs: int
     quote_tolerance: int
     page_mask_share: float = DEFAULT_PAGE_MASK_SHARE
+    page_mask_tokens: int = DEFAULT_PAGE_MASK_TOKENS
     call_retries: int = DEFAULT_CALL_RETRIES
     min_output_tokens: int = DEFAULT_MIN_OUTPUT_TOKENS
     create_retries: int = DEFAULT_CREATE_RETRIES
@@ -436,6 +447,8 @@ class AgenticLimits:
     shared prefix off and every review pages. `page_mask_share` is the
     share of the same input cap at which read diff pages are replaced by
     a controller note on the paged path (D1085); 0 turns masking off.
+    `page_mask_tokens` caps that input cap for masking at this many
+    tokens (`DEFAULT_PAGE_MASK_TOKENS`); 0 leaves it as the model names it.
     `create_retries` is how
     many times a 429'd Sprite create
     waits and retries before giving up (#690; the waits double from 2s,
@@ -472,6 +485,7 @@ class AgenticLimits:
     duplicate_calls: int | None = DEFAULT_DUPLICATE_CALLS
     diff_prefix_share: float = DEFAULT_DIFF_PREFIX_SHARE
     page_mask_share: float = DEFAULT_PAGE_MASK_SHARE
+    page_mask_tokens: int = DEFAULT_PAGE_MASK_TOKENS
     create_retries: int = DEFAULT_CREATE_RETRIES
     create_concurrency: int = DEFAULT_CREATE_CONCURRENCY
     quote_repairs: int = DEFAULT_QUOTE_REPAIRS
@@ -4293,6 +4307,8 @@ def _mask_read_pages(
     room = input_room_tokens(model)
     if room is None:
         return
+    if limits.page_mask_tokens:
+        room = min(room, limits.page_mask_tokens)
     # Finished files first. Only when they cannot free enough does the
     # mask reach into a file still being read (D1092): the case is a
     # file the window cannot hold whole.
