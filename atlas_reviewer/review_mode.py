@@ -53,7 +53,6 @@ MODE_TIER_FLOOR: Mapping[str, str | None] = {QUICK: None, DEEP: STRONG}
 
 _ELEVATED = "elevated"
 _CRITICAL = "critical"
-_HIGH = "high"
 
 
 def operator_mode_cap(env: Mapping[str, str]) -> str:
@@ -97,9 +96,6 @@ def _risk_steps(risk: object) -> tuple[int, str]:
         return len(MODES), "the risk assessment rated the change critical"
     if level == _ELEVATED:
         return 1, "the risk assessment rated the change elevated"
-    signal = getattr(risk, "signal", None)
-    if level is None and getattr(signal, "level", None) == _HIGH:
-        return 1, "the risk assessment rated the change high"
     return 0, ""
 
 

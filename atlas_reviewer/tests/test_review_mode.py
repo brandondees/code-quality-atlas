@@ -91,10 +91,15 @@ def test_the_risk_rating_is_named_in_the_note_when_it_deepened_the_review():
 
 def test_deep_mode_raises_the_tier_to_strong_and_never_lowers_it():
     deep = choose_tier(
-        None, (), PATHS, {"ATLAS_MODEL_STRONG": "v/big"}, mode_floor=STRONG
+        None,
+        (),
+        PATHS,
+        {"ATLAS_MODEL_STRONG": "v/big"},
+        mode_floor=STRONG,
+        mode_why="the deep review mode",
     )
     assert (deep.tier, deep.model) == (STRONG, "v/big")
-    assert "deep" not in deep.note or "strong" in deep.note
+    assert "the deep review mode runs on the strong tier at least" in deep.note
     already = choose_tier(
         STRONG, (), PATHS, {"ATLAS_MODEL_STRONG": "v/big"}, mode_floor=FAST
     )

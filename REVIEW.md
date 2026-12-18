@@ -286,6 +286,15 @@ tier floor, set on the settings page, still holds over a low-risk change.
 When the operator has set no model for the tier asked for, the review
 runs on the standard model and its draft says so.
 
+A line starting `review_mode:` followed by `quick` or `deep` sets how
+deep this repo's reviews go. `deep` runs the review on the strong tier at
+least, and a line starting `review_deep_paths:` followed by
+comma-separated path patterns makes a change that touches a matching path
+run `deep` whatever the first line says. A mode is only a request: the
+operator's maximum and the installation's own cap clip it, nothing lowers
+it, and the review's notes name the mode that ran and any cap that held
+it back. Both lines are read from the same merge base.
+
 ```text
 # review_strong_paths: src/payments/**, migrations/**   # example — uncomment and name your sensitive paths, or delete to leave the tier to the first line
 ```
