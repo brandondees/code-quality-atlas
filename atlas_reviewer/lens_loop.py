@@ -574,6 +574,22 @@ def _check_page_mask_share(limits: Limits) -> None:
         )
 
 
+def _check_page_mask_tokens(limits: Limits) -> None:
+    """The cap on the page mask's room (D1302): a count of tokens from 0
+    to 10,000,000, where 0 leaves the model's own cap. Split from
+    `_check_limits` so each stays under the complexity gate."""
+    value = limits.page_mask_tokens
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= 10_000_000
+    ):
+        raise ValueError(
+            "page_mask_tokens must be an integer from 0 to 10000000 "
+            "(0 leaves the model's own input cap)"
+        )
+
+
 def _check_min_output_tokens(limits: Limits) -> None:
     """The smallest output cap a reservation-short call may be fitted to
     (D50): at least 2, so a fitted call can still carry a reply. Split
@@ -615,6 +631,7 @@ def _check_limits(limits: Limits, *, cross_limits: bool = True) -> None:
         raise ValueError("pool_size must be an integer from 1 to 16")
     _check_diff_prefix_share(limits)
     _check_page_mask_share(limits)
+    _check_page_mask_tokens(limits)
     for name, low, high in (
         ("create_retries", 0, 24),
         ("create_concurrency", 1, 64),
@@ -2236,6 +2253,7 @@ class _Progress:
     input_held: bool = False
     mask_passes: int = 0
     mask_room: int = 0
+    mask_model_room: int = 0
     repair_sent: bool = False
     head_reads: set[str] = field(default_factory=set)
     nudges: list[str] = field(default_factory=list)
@@ -4215,10 +4233,17 @@ def _held_back_record(p: _Progress) -> str:
 
 
 def _page_mask_record(p: _Progress) -> str:
+    capped = p.mask_model_room > p.mask_room
+    room = (
+        f"the {p.mask_room}-token mask room (the model's {p.mask_model_room}-"
+        "token input room, capped by page_mask_tokens)"
+        if capped
+        else f"the model's {p.mask_room}-token input room"
+    )
     return (
         f"{p.masked_pages} read diff page(s), {p.masked_bytes} bytes, were "
         f"replaced by a controller note in {p.mask_passes} pass(es) to keep "
-        f"the conversation inside the model's {p.mask_room}-token input room"
+        f"the conversation inside {room}"
         + (
             f"; {p.open_file_passes} of them reached into a file still being "
             "read, which the window could not hold whole"
@@ -4307,6 +4332,7 @@ def _mask_read_pages(
     room = input_room_tokens(model)
     if room is None:
         return
+    model_room = room
     if limits.page_mask_tokens:
         room = min(room, limits.page_mask_tokens)
     # Finished files first. Only when they cannot free enough does the
@@ -4350,6 +4376,7 @@ def _mask_read_pages(
     p.mask_passes += 1
     p.open_file_passes += last_resort
     p.mask_room = room
+    p.mask_model_room = model_room
     note_page_mask(f"{len(slots)} page(s), {freed} bytes")
 
 

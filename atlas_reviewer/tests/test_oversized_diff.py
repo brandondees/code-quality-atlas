@@ -230,6 +230,9 @@ def test_a_wide_window_is_masked_near_the_pricing_line_not_near_half_of_it(tmp_p
     assert uncapped.attestation is Attestation.ATTESTED
     assert capped_model.peak_bound < 0.5 * uncapped_model.peak_bound
     assert capped_model.peak_bound <= 250_000
+    assert "200000-token mask room (the model's 984000-token input room" in (
+        capped.page_masks
+    )
 
 
 def test_a_batching_reader_on_a_narrow_window_is_slowed_not_refused(tmp_path):

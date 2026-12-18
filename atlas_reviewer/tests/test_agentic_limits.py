@@ -1023,3 +1023,7 @@ def test_the_page_mask_token_cap_is_configurable_and_zero_leaves_the_room_alone(
         load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "-5"})
     with pytest.raises(ValueError, match="page_mask_tokens"):
         load_agentic_limits({"ATLAS_PAGE_MASK_TOKENS": "later"})
+    with pytest.raises(ValueError, match="page_mask_tokens"):
+        AgenticLimits(page_mask_tokens=-5).resolve()
+    with pytest.raises(ValueError, match="page_mask_tokens"):
+        AgenticLimits(page_mask_tokens=True).resolve()

@@ -8,7 +8,8 @@ not name them; `resolve_per_call` then takes them from the model.
 `diff_prefix_share` (D65) is the share of the model's input room the
 shared diff prefix may take; 0 turns the shared prefix off.
 `page_mask_share` (D1085) is the share of the same room at which read
-diff pages are replaced by a controller note; 0 never masks. The
+diff pages are replaced by a controller note; 0 never masks. That room
+is held to `page_mask_tokens` (D1302) at most. The
 quote-repair bound and the quote-checker window (D64) are bounded here
 too: `ATLAS_QUOTE_REPAIRS` is 0 to 3 repair turns per attempt, and
 `ATLAS_QUOTE_TOLERANCE` is the window in lines, 0 to 8; 0 also turns off the whole-file

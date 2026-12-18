@@ -3683,7 +3683,8 @@ D41 records the 2026-11-12 probe that did.
   stays unread, and the review fails closed. A diff larger than the
   model's input cap can come clean on this path since D1085: once a
   request's input bound reaches `page_mask_share` (default 0.5) of the
-  input room the model names, the pages of files whose `diff_file`
+  input room the model names, capped at `page_mask_tokens` (D1302,
+  default 200,000 tokens), the pages of files whose `diff_file`
   chain is complete are replaced in the conversation by a short
   controller note, keeping the three newest pages and every page of a
   file still being read. The read record is the controller's own, so
