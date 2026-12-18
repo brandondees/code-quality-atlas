@@ -374,6 +374,33 @@ DOC_CLAIMS_PASS_BYTES = 24_000
 DOC_CLAIMS_PASS_ENV = "ATLAS_DOC_CLAIMS_PASS_BYTES"
 
 
+# Every lens reads a huge diff in bounded passes (the doc-claims lens's
+# shape, D1284, for all lenses): a first pass of whole files in diff order
+# up to about this many bytes of diff, and each continuation round the same
+# bound over what is still unread. A lens shown two or three files reads
+# them, where one shown nine files finalizes after a page or two of each
+# (#1093: eight of nine files unread by some lens in every live run). A diff
+# under the bound is one pass, as before. Off by default (0): a live run of
+# #1093 with 400,000 gave far more clean lens passes and the best recall so
+# far, at about three times the cost, and still ended with files unread.
+# `ATLAS_LENS_PASS_BYTES` sets it; 0 is off.
+LENS_PASS_BYTES = 0
+LENS_PASS_ENV = "ATLAS_LENS_PASS_BYTES"
+
+
+def lens_pass_bytes(env: Mapping[str, str]) -> int:
+    """The per-pass size for every lens but doc-claims: the environment's
+    non-negative integer, else the default; an unreadable value is the
+    default, not a failed review."""
+    raw = env.get(LENS_PASS_ENV, "").strip()
+    if not raw:
+        return LENS_PASS_BYTES
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return LENS_PASS_BYTES
+
+
 def doc_claims_pass_bytes(env: Mapping[str, str]) -> int:
     """The first-pass size for the doc-claims lens: the environment's
     non-negative integer, else the default. An unreadable value is the
@@ -410,24 +437,45 @@ def merge_tool_turns(env: Mapping[str, str]) -> int:
 
 
 def first_pass_scope(
-    lens: str, diff: str, changed: frozenset[str], limit: int
+    lens: str,
+    diff: str,
+    changed: frozenset[str],
+    limit: int,
+    other_limit: int = 0,
 ) -> frozenset[str]:
     """The paths a lens's first pass is held to: every changed path, except
-    that the doc-claims lens takes whole files in diff order until the
-    diff text reaches `limit` bytes. The rest stay pending, so the
-    continuation rounds hand them to the same lens."""
-    if lens != DOC_CLAIMS_LENS_NAME or limit <= 0:
-        return changed
+    that a lens takes whole files in diff order until the diff text reaches
+    its limit (the doc-claims lens's `limit`, every other lens's
+    `other_limit`). The rest stay pending, so the continuation rounds hand
+    them to the same lens."""
+    return bounded_scope(
+        diff, changed, limit if lens == DOC_CLAIMS_LENS_NAME else other_limit
+    )
+
+
+def bounded_scope(
+    diff: str,
+    paths: frozenset[str],
+    limit: int,
+    resume: Mapping[str, int] | None = None,
+) -> frozenset[str]:
+    """`paths` cut to whole files, in diff order, until their unread bytes
+    reach `limit` -- at least one file. A file a lens already read part-way
+    counts only for what is left of it (`resume` is where its chain
+    stands). 0 is no bound."""
+    if limit <= 0:
+        return paths
+    at = resume or {}
     taken: set[str] = set()
     size = 0
     for file in split_files(diff):
-        if file.path not in changed:
+        if file.path not in paths:
             continue
         if taken and size >= limit:
             break
         taken.add(file.path)
-        size += len(file.text.encode())
-    return frozenset(taken) if len(taken) < len(changed) else changed
+        size += max(len(file.text.encode()) - at.get(file.path, 0), 1)
+    return frozenset(taken) if len(taken) < len(paths) else paths
 
 
 HALTED_REASON = (
@@ -2318,13 +2366,14 @@ def _review_lenses(
         )
 
     pass_bytes = doc_claims_pass_bytes(os.environ)
+    other_pass_bytes = lens_pass_bytes(os.environ)
     with ThreadPoolExecutor(max_workers=resolved.pool_size) as pool:
         futures = [
             submit_with_review_context(
                 pool,
                 run,
                 lens,
-                first_pass_scope(lens, diff, changed, pass_bytes),
+                first_pass_scope(lens, diff, changed, pass_bytes, other_pass_bytes),
                 index,
             )
             for index, lens in enumerate(names, start=1)
@@ -2346,7 +2395,7 @@ def _review_lenses(
     runs = _continuation_rounds(
         runs, run, changed, library, spend, resolved, clock, lens_deadline,
         telemetry, names, funding,
-        fleet=fleet,
+        fleet=fleet, diff=diff, pass_limits=(pass_bytes, other_pass_bytes),
     )  # fmt: skip
     _record_progress(
         telemetry,
@@ -2526,6 +2575,8 @@ def _continuation_rounds(
     names: Sequence[str],
     funding_source: str = "",
     fleet: ReviewFleet | None = None,
+    diff: str = "",
+    pass_limits: tuple[int, int] = (0, 0),
 ) -> list[_LensRun]:
     """The continuation rounds (D44): each round hands every lens with
     unread files its own continuation, for up to `MAX_CONTINUATIONS`
@@ -2571,6 +2622,10 @@ def _continuation_rounds(
                 for path, offset in sorted(resume.get(lens, {}).items())
                 if path in paths
             )
+            if diff:
+                limit = pass_limits[0 if lens == DOC_CLAIMS_LENS_NAME else 1]
+                paths = bounded_scope(diff, paths, limit, dict(at))
+                at = tuple((path, offset) for path, offset in at if path in paths)
             if handed.get(lens) == (paths, at):
                 continue
             if _continuation_blocked(runs, lens, fleet, telemetry):

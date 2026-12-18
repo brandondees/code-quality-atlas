@@ -2274,7 +2274,10 @@ class _Progress:
     # names ride the outcome the way `noted_tools` do: the draft renders
     # exactly this tuple, never a recount of the tool log.
     timed_out_tools: list[str] = field(default_factory=list)
-    unread_nudged: bool = False
+    unread_nudges: int = 0
+    # What the last unread-list nudge left unread: (files, bytes read so
+    # far in them). A later nudge goes only when a reply moved it.
+    unread_gap: tuple[int, int] | None = None
     stall_nudged: bool = False
     # The zero-call nudge's one shot (D1028): a final reply from an
     # attempt that has placed no tool call at all does not stand yet --
@@ -5131,7 +5134,7 @@ def _accept_or_repair(
         # The newest finding-bearing judgment is the evidence a later stop
         # returns, across any follow-up turns (review round 4, probe E).
         p.finding_hold = outcome
-    asks_reads = not (p.unread_nudged or p.finalizing or p.input_held)
+    asks_reads = _unread_nudge_due(p, outcome)
     if not p.prefixed and asks_reads and outcome.unread:
         # D58 reverses D42's no-nudge rule once: the unread list goes back
         # before a final reply is accepted, so a triaging model can finish
@@ -5146,7 +5149,8 @@ def _accept_or_repair(
         # fails too.
         p.causes.clear()
         p.causes |= before
-        p.unread_nudged = True
+        p.unread_nudges += 1
+        p.unread_gap = _unread_gap(outcome)
         p.nudges.append("unread-files")
         note_nudge("unread-files")
         p.held_outcome = outcome
@@ -5329,6 +5333,26 @@ def _repair(text: str, p: _Progress) -> str | None:
             "Do not call a tool."
         )
     return None
+
+
+# Unread-list nudges one attempt may earn (D1303-era follow-up, #1093): the
+# first goes whenever files are unread (D58); a later one only when the
+# reply it followed read further, so a lens that keeps paging a huge diff is
+# kept going and one that just finalizes is accepted as before.
+MAX_UNREAD_NUDGES = 4
+
+
+def _unread_gap(outcome: AttemptOutcome) -> tuple[int, int]:
+    return len(outcome.unread), sum(offset for _, offset in outcome.resume)
+
+
+def _unread_nudge_due(p: _Progress, outcome: AttemptOutcome) -> bool:
+    if p.finalizing or p.input_held or p.unread_nudges >= MAX_UNREAD_NUDGES:
+        return False
+    if p.unread_gap is None:
+        return True
+    files, read = _unread_gap(outcome)
+    return files < p.unread_gap[0] or read > p.unread_gap[1]
 
 
 def _unread_nudge(
