@@ -2,7 +2,8 @@
 """Offline `GitHubReader` backed by a fixture directory (for `--dry-run`).
 
 Layout: `pull.json`, `pull.diff`, `pull-commits.json`,
-`issue-comments.json`, `review-comments.json` and `reviews.json` (arrays,
+`issue-comments.json` (the PR's own; a linked issue's are
+`issue-comments-<n>.json`), `review-comments.json` and `reviews.json` (arrays,
 as GitHub serves them), `check-runs.json` (the runs at every commit;
 `list_check_runs` serves those at one SHA), `workflow-runs.json` (every run
 listed under the head branch's name; `list_workflow_runs_at` serves those at one SHA),
@@ -110,6 +111,13 @@ class FixtureGitHub:
 
     def list_issue_comments(self, repo: str, number: int) -> Listing:
         self.calls.append(("list_issue_comments", repo, str(number)))
+        # The PR's own conversation comments are `issue-comments.json`; an
+        # issue it links serves `issue-comments-<n>.json`, or none.
+        own = f"issue-comments-{number}.json"
+        if (self._root / own).is_file():
+            return self._array(own)
+        if self._json("pull.json").get("number") != number:
+            return Listing((), truncated=False, pages_read=1)
         return self._array("issue-comments.json")
 
     def list_review_comments(self, repo: str, number: int) -> Listing:

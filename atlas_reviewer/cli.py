@@ -222,6 +222,7 @@ from atlas_reviewer.lenses import (
     LensStatus,
     plan_agentic_lenses,
 )
+from atlas_reviewer.linked_issues import linked_issues_block
 from atlas_reviewer.local_runner import LocalSprites, LocalTasks
 from atlas_reviewer.model_tier import (
     TIER_WALL_ENV,
@@ -1669,12 +1670,29 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     remarks,
                 )
                 context_omissions = (*remarks_collected.omissions, *context_omissions)
+                # The issues the PR body closes (D1298) take the room the
+                # conversation left, ahead of CI: they say what the change
+                # was asked to do, which every scope judgment needs.
+                conversation_bytes = (
+                    len(block.content.text.encode("utf-8")) if block else 0
+                )
+                issues_block, issue_omissions = linked_issues_block(
+                    event,
+                    () if pull_info is None else pull_info.issue_refs,
+                    github,
+                    redactor,
+                    None if fit is None else fit - conversation_bytes,
+                    scrub=scrub,
+                )
+                context_omissions = (*context_omissions, *issue_omissions)
                 # The CI block takes the room the conversation left (the
                 # first turn's budget order is conversation, then CI, then
                 # the prior rounds), so the two blocks together cannot
                 # exceed the fit and the invariant holds by construction.
-                conversation_bytes = (
-                    len(block.content.text.encode("utf-8")) if block else 0
+                conversation_bytes += (
+                    len(issues_block.content.text.encode("utf-8"))
+                    if issues_block
+                    else 0
                 )
                 ci_collected = Collected()
                 ci, ci_omissions = ci_block(
@@ -1747,7 +1765,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                     - links_bytes,
                 )  # fmt: skip
                 context = (
-                    *(b for b in (block, ci, highlight, links) if b is not None),
+                    *(
+                        b
+                        for b in (block, issues_block, ci, highlight, links)
+                        if b is not None
+                    ),
                     *guidelines,
                 )
                 context_omissions = (
