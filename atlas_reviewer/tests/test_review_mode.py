@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Review modes (D1301): the ladder, the repo's lines, the caps, the
+"""Review modes (D1303): the ladder, the repo's lines, the caps, the
 risk escalation, and the note the posted review carries."""
 
 from __future__ import annotations

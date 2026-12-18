@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Review modes (D1301): how deep a review goes, and who may deepen it.
+"""Review modes (D1303): how deep a review goes, and who may deepen it.
 
 A mode is a step on an ordered ladder, `quick` below `deep`. `quick` is
 the default and is exactly what a review did before modes existed: the

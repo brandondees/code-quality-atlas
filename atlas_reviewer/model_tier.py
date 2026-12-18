@@ -222,7 +222,7 @@ def choose_tier(
     the floor runs at the floor, and a repo at or above it is left
     alone. A repo cannot lower it.
 
-    D1301: `mode_floor` is the lowest tier the review's mode runs on
+    D1303: `mode_floor` is the lowest tier the review's mode runs on
     (`review_mode.MODE_TIER_FLOOR`), applied like `floor` and with the
     same raise-only rule; `mode_why` names the mode for the note."""
     wanted = repo_tier or STANDARD

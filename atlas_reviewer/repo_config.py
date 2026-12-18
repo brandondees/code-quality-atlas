@@ -75,7 +75,7 @@ Today's keys:
   tier.
   A tier name, never a model id. Read from the merge-base tree.
 
-- `review_mode:` / `review_deep_paths:` (D1301) -- the review mode the
+- `review_mode:` / `review_deep_paths:` (D1303) -- the review mode the
   repo's reviews start from (`quick` or `deep`, see `review_mode`) and
   the path patterns whose changes run in the deep mode. A mode names how
   much model a review gets, never a model id, and is always clipped to
@@ -231,7 +231,7 @@ STRONG_PATHS_LINE = re.compile(
     r"^review_strong_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$"
 )
 FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
-# The review-mode lines (D1301): the mode the repo's reviews start from,
+# The review-mode lines (D1303): the mode the repo's reviews start from,
 # and the path patterns whose changes run in the deep mode.
 MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
@@ -1177,7 +1177,7 @@ class ModelTierRead:
     strong_paths: tuple[str, ...] = ()
     note: str = ""
     fast_paths: tuple[str, ...] = ()
-    # D1301: the review mode the repo's reviews start from, and the path
+    # D1303: the review mode the repo's reviews start from, and the path
     # patterns whose changes run in the deep mode. Read with the tier
     # lines because both choose how much model a review gets.
     mode: str | None = None

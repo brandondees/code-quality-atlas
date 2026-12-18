@@ -2281,7 +2281,7 @@ def _model_tier(
     wall factor is the operator's. Neither applies unless the review
     switched to the tier's model."""
     try:
-        # D1301: the review mode, chosen from the same merge-base config,
+        # D1303: the review mode, chosen from the same merge-base config,
         # the changed paths and an optional risk assessment, clipped to the
         # operator's and the installation's caps. Its tier floor only
         # raises the tier; its note names the mode in the posted review.

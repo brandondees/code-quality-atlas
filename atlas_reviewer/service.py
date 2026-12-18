@@ -3520,7 +3520,7 @@ def config_from_env(env: Mapping[str, str]) -> ServiceConfig:
         # for.
         tiers = tier_models(env)
         tier_wall_factors(env)
-        # D1301: a mistyped maximum review mode stops the service at boot.
+        # D1303: a mistyped maximum review mode stops the service at boot.
         operator_mode_cap(env)
         self_test_interval = self_test_interval_from(env)
         self_test_delay = self_test_first_delay_from(env)

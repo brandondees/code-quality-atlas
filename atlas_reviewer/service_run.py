@@ -171,7 +171,7 @@ _CHILD_ALLOWED = frozenset(
         # D1177: the operator's wall factors for those two tiers.
         ENV_FAST_WALL_FACTOR,
         ENV_STRONG_WALL_FACTOR,
-        # D1301: the operator's maximum review mode; the child picks the mode.
+        # D1303: the operator's maximum review mode; the child picks the mode.
         ENV_MODE_MAX,
         ENV_PROVIDERS,
         ENV_ALLOW_SAFETY_RETENTION,
