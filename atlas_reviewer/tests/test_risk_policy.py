@@ -223,3 +223,30 @@ def test_diff_line_counts_count_body_lines_that_look_like_headers() -> None:
         "diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1,2 +1,2 @@\n----\n++x\n"
     )
     assert diff_line_counts(diff) == (1, 1, False)
+
+
+def test_eval_on_a_first_character_is_risky() -> None:
+    diff = "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -0,0 +1 @@\n+eval(x)\n"
+    assert diff_line_counts(diff)[2] is True
+
+
+def test_a_dependency_file_among_docs_is_not_trivial() -> None:
+    risk = assess_risk(["tests/requirements.txt", "README.md"], added=2)
+    assert risk.level != TRIVIAL
+
+
+@pytest.mark.parametrize(
+    "paths", [[("docs/old-review.md", "REVIEW.md")], [("docs/util.md", "src/util.py")]]
+)
+def test_rename_out_of_policy_or_source_is_not_trivial(paths: list) -> None:
+    assert assess_risk(paths, added=0).level != TRIVIAL
+
+
+def test_doc_to_doc_rename_stays_trivial() -> None:
+    assert assess_risk([("docs/b.md", "docs/a.md")], added=0).level == TRIVIAL
+
+
+def test_org_bypass_setting_reaches_the_review_child() -> None:
+    from atlas_reviewer import service_run
+
+    assert "ATLAS_ORG_CI_BYPASS" in service_run._CHILD_ALLOWED

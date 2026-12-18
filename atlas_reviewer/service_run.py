@@ -134,6 +134,9 @@ MODEL_KEY_ENV = "ATLAS_OPENROUTER_API_KEY"
 # Passed through to the child. Everything else the parent holds stays there.
 _CHILD_ALLOWED = frozenset(
     {
+        # The org-level CI-bypass setting (D1301): `never` must reach the
+        # review that reads it.
+        "ATLAS_ORG_CI_BYPASS",
         "PATH",
         "HOME",
         "LANG",

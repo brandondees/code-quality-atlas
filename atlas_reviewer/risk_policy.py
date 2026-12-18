@@ -105,7 +105,7 @@ _INFRA_PATH = re.compile(
 )
 _MIGRATION_PATH = re.compile(r"(^|/)(migrations?|alembic|schema)(/|\.)")
 _CODE_IN_DIFF = re.compile(
-    r"^\+[^+].*\b(subprocess|os\.system|eval\(|exec\(|pickle\.loads|"
+    r"^\+.*\b(subprocess|os\.system|eval\(|exec\(|pickle\.loads|"
     r"yaml\.load\(|verify\s*=\s*False|chmod\s+777|DROP\s+TABLE|"
     r"DELETE\s+FROM)",
     re.IGNORECASE,
@@ -240,17 +240,24 @@ def diff_line_counts(diff: str) -> tuple[int, int, bool]:
     return added, removed, risky
 
 
+def _is_dependency_file(path: str) -> bool:
+    name = _base(path)
+    return (
+        name in _LOCKFILES or name in _MANIFESTS or bool(_REQUIREMENTS.fullmatch(name))
+    )
+
+
 def _intent(paths: Sequence[str], all_paths: Sequence[str], pr_text: str) -> str:
-    names = [_base(p) for p in paths]
-    if names and all(
-        n in _LOCKFILES or n in _MANIFESTS or _REQUIREMENTS.fullmatch(n) for n in names
-    ):
+    """What the change looks like it does. Docs and tests are judged on
+    every touched path, so a rename out of a policy or source file into
+    `docs/` is not documentation."""
+    if all_paths and all(_is_dependency_file(p) for p in all_paths):
         return "dependency"
-    if any(_is_policy(p) for p in paths):
+    if any(_is_policy(p) for p in all_paths):
         return "behavior"
-    if paths and all(_is_doc(p) for p in paths):
+    if all_paths and all(_is_doc(p) for p in all_paths):
         return "docs"
-    if paths and all(_is_test(p) or _is_doc(p) for p in paths):
+    if all_paths and all(_is_test(p) or _is_doc(p) for p in all_paths):
         return "tests"
     if len(all_paths) > len(paths):
         return "rename"
@@ -314,7 +321,7 @@ def _size_signal(lines: int, files: int) -> list[tuple[int, int, str, str]]:
 
 
 def _text_signals(
-    intent: str, risky_code: bool, pr_text: str
+    dependency_files: bool, risky_code: bool, pr_text: str
 ) -> list[tuple[int, int, str, str]]:
     out: list[tuple[int, int, str, str]] = []
     if risky_code:
@@ -326,7 +333,7 @@ def _text_signals(
                 "added lines call a risky API (a subprocess, eval, or destructive SQL)",
             )
         )
-    if intent == "dependency":
+    if dependency_files:
         out.append((1, 15, NORMAL, "a dependency manifest or lockfile changed"))
     for pattern, message in (
         (_INTENT_WORDS["hotfix"], "the pull request describes a security fix"),
@@ -365,7 +372,7 @@ def assess_risk(
     intent = _intent(new, every, pr_text)
     signals = (
         _path_signals(paths, every, sensitive_paths)
-        + _text_signals(intent, risky_code, pr_text)
+        + _text_signals(any(map(_is_dependency_file, every)), risky_code, pr_text)
         + _size_signal(lines, len(paths))
     )
     score = sum(weight for _, weight, _, _ in signals)
