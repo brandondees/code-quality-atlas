@@ -105,8 +105,8 @@ _INFRA_PATH = re.compile(
 )
 _MIGRATION_PATH = re.compile(r"(^|/)(migrations?|alembic|schema)(/|\.)")
 _CODE_IN_DIFF = re.compile(
-    r"^\+.*\b(subprocess|os\.system|eval\(|exec\(|pickle\.loads|"
-    r"yaml\.load\(|verify\s*=\s*False|chmod\s+777|DROP\s+TABLE|"
+    r"^\+.*\b(subprocess|os\.system|eval\s*\(|exec\s*\(|pickle\.loads|"
+    r"yaml\.load\s*\(|verify\s*=\s*False|chmod\s+777|DROP\s+TABLE|"
     r"DELETE\s+FROM)",
     re.IGNORECASE,
 )
@@ -209,12 +209,17 @@ def _base(path: str) -> str:
     return path.lower().rsplit("/", 1)[-1]
 
 
+def _touched(entry: ChangedFile) -> tuple[str, ...]:
+    """Every path one changed file touches: one, or a rename's two."""
+    return (entry,) if isinstance(entry, str) else tuple(entry)
+
+
 def _new_paths(files: Sequence[ChangedFile]) -> list[str]:
     return [f if isinstance(f, str) else f[0] for f in files]
 
 
 def _all_paths(files: Sequence[ChangedFile]) -> list[str]:
-    return [p for f in files for p in ((f,) if isinstance(f, str) else f)]
+    return [p for f in files for p in _touched(f)]
 
 
 def diff_line_counts(diff: str) -> tuple[int, int, bool]:
@@ -269,32 +274,44 @@ def _intent(paths: Sequence[str], all_paths: Sequence[str], pr_text: str) -> str
 
 
 def _path_signals(
-    paths: Sequence[ChangedFile], every: Sequence[str], sensitive: Sequence[str]
+    paths: Sequence[ChangedFile], sensitive: Sequence[str]
 ) -> list[tuple[int, int, str, str]]:
     """(count, weight, floor, reason) per path signal that fired."""
-    lowered = [p.lower() for p in every]
+    # One count per changed file: a rename touches two paths but is one
+    # file, and either path may carry the sensitivity.
+    files = [[p.lower() for p in _touched(f)] for f in paths]
+
+    def hits(pattern: re.Pattern[str], *, skip_docs: bool = False) -> int:
+        return sum(
+            1
+            for touched in files
+            if any(
+                pattern.search(p) and not (skip_docs and _is_doc(p)) for p in touched
+            )
+        )
+
     custom = matching_paths(paths, sensitive) if sensitive else 0
     found = (
         (
-            sum(1 for p in lowered if _SECURITY_PATH.search(p) and not _is_doc(p)),
+            hits(_SECURITY_PATH, skip_docs=True),
             35,
             ELEVATED,
             "{} changed file(s) touch security-relevant code",
         ),
         (
-            sum(1 for p in lowered if _LEGAL_PATH.search(p)),
+            hits(_LEGAL_PATH),
             30,
             ELEVATED,
             "{} changed file(s) carry legal or licence meaning",
         ),
         (
-            sum(1 for p in lowered if _INFRA_PATH.search(p)),
+            hits(_INFRA_PATH),
             20,
             NORMAL,
             "{} changed file(s) are CI, build or deploy wiring",
         ),
         (
-            sum(1 for p in lowered if _MIGRATION_PATH.search(p)),
+            hits(_MIGRATION_PATH),
             25,
             ELEVATED,
             "{} changed file(s) are migrations or schema",
@@ -375,7 +392,7 @@ def assess_risk(
     lines = max(0, added) + max(0, removed)
     intent = _intent(new, every, pr_text)
     signals = (
-        _path_signals(paths, every, sensitive_paths)
+        _path_signals(paths, sensitive_paths)
         + _text_signals(any(map(_is_dependency_file, every)), risky_code, pr_text)
         + _size_signal(lines, len(paths))
         + (
