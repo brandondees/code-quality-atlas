@@ -111,6 +111,10 @@ class Cause(StrEnum):
     # request is a policy refusal, not a model failure, so a report can
     # tell them apart. Not retried, like a model error.
     MODEL_REFUSED = "a model call was refused"
+    # The provider's own content filter ended a turn (finish_reason=
+    # content_filter). Retried once as a fresh attempt; if that is also
+    # filtered the lens is a named coverage gap, not a clean pass.
+    CONTENT_FILTER = "a model call was stopped by the provider's content filter"
     TRANSPORT_ERROR = "a model call failed on the transport"
     INPUT_CAP = "the per-call input cap was reached"
     OUTPUT_CAP = "the per-call output cap does not fit the model"
@@ -156,11 +160,18 @@ _FAILING = frozenset(
         Cause.MODEL_ERROR,
         Cause.MODEL_REFUSED,
         Cause.TRANSPORT_ERROR,
+        Cause.CONTENT_FILTER,
     }
 )
 _RETRYABLE_ATTESTATIONS = _FAILED_ATTESTATIONS
 _RETRYABLE = frozenset(
-    {Cause.UNPARSED, Cause.QUOTES_FAILED, Cause.ABANDONED, Cause.TRANSPORT_ERROR}
+    {
+        Cause.UNPARSED,
+        Cause.QUOTES_FAILED,
+        Cause.ABANDONED,
+        Cause.TRANSPORT_ERROR,
+        Cause.CONTENT_FILTER,
+    }
 )
 # The lens-scoped timeouts (issue #940, Brandon's Dec 1 decision): a
 # timeout whose impact is one lens's own work -- a command the lens ran,
@@ -287,10 +298,16 @@ class AttemptOutcome:
 
     @property
     def retryable(self) -> bool:
-        if Cause.FILES_UNREAD in self.causes and Cause.UNPARSED not in self.causes:
+        if Cause.FILES_UNREAD in self.causes and not self.causes & {
+            Cause.UNPARSED,
+            Cause.CONTENT_FILTER,
+        }:
             # D42, narrowed by D58: an unread file vetoes a retry, but a
             # reply that also broke the finding contract is retried, since
-            # the parse refusal is what threw the reply away.
+            # the parse refusal is what threw the reply away. A turn the
+            # provider's content filter killed is retried too: the filter
+            # is why the files went unread, so the veto's reason (a retry
+            # would read nothing more) does not hold.
             return False
         return bool(
             self.attestation in _RETRYABLE_ATTESTATIONS or self.causes & _RETRYABLE

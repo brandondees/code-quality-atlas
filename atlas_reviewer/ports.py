@@ -141,6 +141,15 @@ _KEY_WINDOW = 128
 longer than this is not a real key, so the bound loses nothing."""
 
 
+class ContentFilterError(BoundaryError):
+    """The provider ended a model turn with `finish_reason=content_filter`:
+    its own filter stopped the output, so the request was served (and may
+    be priced) but nothing usable came back. Resending the identical
+    request has failed the same way (D1302's live runs), so the lens loop
+    retries the whole attempt instead, with the retry preamble changing
+    the request, and names the lens a coverage gap if that also fails."""
+
+
 def _drop_open_quoted_value(text: str) -> str:
     """`text` with its trailing still-open quoted assignment value (and
     the key before it) removed, or `text` unchanged when no value is open.

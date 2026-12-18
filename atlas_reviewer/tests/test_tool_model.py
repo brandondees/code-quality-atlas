@@ -41,6 +41,7 @@ from atlas_reviewer.openrouter import OpenRouterProvider
 from atlas_reviewer.ports import (
     BoundaryError,
     ByokRefusedError,
+    ContentFilterError,
     KeyRefusedError,
     TransportError,
     TransportTimeoutError,
@@ -1345,7 +1346,7 @@ def test_a_malformed_choice_or_unfinished_tool_call_is_rejected():
         words.turn(request())
     stopped = tool_response("diff_stat", "{}", finish="content_filter")
     filtered, _fake = model(stopped)
-    with pytest.raises(BoundaryError, match="did not finish"):
+    with pytest.raises(ContentFilterError, match="did not finish"):
         filtered.turn(request())
     other = completion("done", usage={"cost": 0, "is_byok": False}, finish="error")
     unfinished, _fake = model(reply(other))
