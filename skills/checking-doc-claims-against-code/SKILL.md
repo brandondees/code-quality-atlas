@@ -13,7 +13,7 @@ description: 'Checks that what changed documentation says the system does is wha
   or READMEs, with or without code. Skip prose that makes no behavioural claim. Repo-wide
   doc health is #22''s, code comments #7''s, the PR description #24''s.'
 provenance:
-  taxonomy_version: v0.15
+  taxonomy_version: v0.16
   built_from:
   - category: 46
     source: docs/research/cluster-6-evolution.md#46

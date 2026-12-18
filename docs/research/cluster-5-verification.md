@@ -49,6 +49,57 @@
 
 ---
 
+## #47 Test necessity & dead code (diff-time)
+
+> **Promoted v0.16; lens built this phase.** Field-driven: the 2026-12-16 review of agentic-SDLC workshop reviews (the Omnigent/Polly proposal) found that other reviewers routinely flag two things the atlas pass left alone: **tests that cannot fail or repeat another test** and **code the change leaves with no caller**. Both are caught only by a search, not by reading the diff in isolation, and both are cheap to ship because each looks like diligence (a test! a helper!). Brandon approved the lens on 2026-12-16 on the condition that it pass the full eval process.
+>
+> **G1 single-owner & boundary.** `#47` owns one question: **does everything this change adds or leaves behind earn its place — each new or changed test able to fail for a reason that matters and not already covered, each new or orphaned piece of code reachable from somewhere?** It owns the *evidence* (the reference search, the mutation argument) and reports once. It does **not** own:
+>
+> - **`#17 reviewing-test-quality`** — whether the tests that *do* exist are good: behaviour coupling, over-mocking, isolation, determinism, the right level, the missing regression test. A test that is badly written is `#17`'s; a test that proves nothing, or nothing new, is `#47`'s. When both apply, report under `#47` only if the test cannot fail; report under `#17` if it can fail but for the wrong reason.
+> - **`#11 checking-restraint`** — whether an abstraction, option, or hook is speculative. `#47` supplies the fact that nothing calls it; `#11` owns the judgement about why it was built.
+> - **`#7 reviewing-naming-and-readability`** — comments and commented-out code. `#47` takes code that is *live text* but never runs or is never called.
+> - **`#21` / `finding-maintainability-hotspots`** — repo-wide scans for accumulated debt. `#47` is the diff-time question; it does not sweep untouched files, except to follow a symbol the diff touched.
+> - **`#46`** — prose that describes removed behaviour. A doc left describing the dead code `#47` found is `#46`'s.
+>
+> **Proof, not suspicion.** "Unused" and "redundant" are claims with a falsifying instance, so a finding carries its search: what was searched for (the name, its string forms, decorators and registries, config and docs), where, and what was found. Entry points, public API of a published library, framework-registered handlers, reflection, serialization, and plugin hooks are *reachable by construction*; code of that kind is reported only when the repo's own wiring shows it unregistered.
+>
+> **Recall first.** A real unreferenced function or a test that cannot fail is a finding even at Minor severity. Taste ("this test feels redundant") with no search or mutation argument is not.
+
+### Key references
+
+- **Dave Farley — "Properties of Good Tests"** (see #17) → mine: **Necessary** — a test that pins no requirement is cost with no signal; the property `#17` states in one line is this lens's whole subject.
+- **Gerard Meszaros — *xUnit Test Patterns* (2007)** and the test-smell literature → mine: the **Tautological / Self-Fulfilling test** and **Eager/Redundant assertion** smells (asserting what the test itself just set up; asserting the mock's canned return), and **Dead test code** (tests for deleted behaviour that still compile because the code does).
+- **Martin Fowler — "Dead Code" / "Speculative Generality" (*Refactoring*, 2nd ed., 2018) and "TestCoverage" (martinfowler.com)** → mine: dead code is deleted, not commented out or kept "just in case"; and coverage is a tool for finding untested code, **not** a target — a line covered by a test that cannot fail is not tested.
+- **Mutation-testing literature (DeMillo, Lipton, Sayward 1978; Papadakis et al., "Mutation Testing Advances", 2019)** → mine: the operational definition of "the test can fail": a plausible small change to the code under test makes it fail. The reviewer's version is a *named* mutation the test would survive, not a score.
+- **Google testing practice ("Test Sizes", "Don't Overuse Mocks", *Software Engineering at Google* ch. 11–14)** → mine: tests that exercise the mock rather than the system are maintenance cost; delete over repair when the behaviour under test is gone.
+- **Dead-code analyses (Romano et al., "Dead Code and Its Effects", empirical studies of unused code in open-source systems)** `(verify — exact papers before quoting figures)` → mine: unused code is common, survives for long periods, and attracts defects when someone later "fixes" it; removal is the safest time to do it, in the change that orphans it.
+
+### Tooling rules worth lifting
+
+*(**Deterministic coverage is strong for dead code and weak for test necessity.** Unreferenced-symbol tools find a lot of the former; only a mutation run or a reviewer's argument establishes the latter. Report which kind of evidence backed each finding.)*
+
+- **Unused symbols, per language** — Python: `vulture`, `ruff` `F401`/`F841`/`ARG`; JS/TS: `knip`, `ts-prune`, `eslint` `no-unused-vars`, `tsc --noUnusedLocals`; Go: `staticcheck` `U1000`, `deadcode`; Rust: the compiler's `dead_code` lint; Java/Kotlin: IDE inspections, `detekt`. Run only what the repo has adopted (see the tool-grounding pre-pass); their output is a lead, confirmed by the reference search.
+- **Mutation testing, scoped to the diff** — `mutmut`/`cosmic-ray` (Python), Stryker (JS/TS, C#), PIT (Java), `cargo-mutants` (Rust), `gremlins` (Go). A survived mutant on a changed line is the strongest evidence a changed test does not constrain it. Where the repo wires a `mutate` tool (Python), use it; otherwise argue the mutation in words.
+- **Coverage delta with test attribution** — `coverage.py` dynamic contexts (`[run] dynamic_context = test_function`, or pytest-cov's `--cov-context=test`) show which tests are the only coverage for a line; a test whose covered lines are all covered by another is a duplicate candidate.
+- **Test linters** — `eslint-plugin-jest` `expect-expect`, `no-conditional-expect`; `flake8-pytest-style`; `rubocop-rspec` — find assertion-free and conditionally-asserting tests.
+- **What is deliberately not here.** No tool decides that a test whose assertion is true by construction is "unnecessary" when it reads like a spec; and no tool knows a symbol is called from another repository.
+
+### Reviewable heuristics (skill-checklist seeds)
+
+- ★ **Orphaned by this diff.** For every symbol the diff stops calling (a removed call site, a replaced code path, a deleted branch), search the checkout for remaining references — by name, by string and config forms, in tests and docs. Zero remaining references is a finding: the definition, its tests, its config key, its flag, its docs go with it. This is the commonest real dead code and the diff points straight at it.
+- ★ **Added but never referenced.** For each new function, class, method, parameter, option, config key, flag, constant, or export the diff adds, search for a caller outside its own definition and its own tests. A symbol referenced only by its own tests is dead code kept alive by tests. Exempt by construction: entry points, framework-registered handlers, published public API, reflection or serialization targets; say so when you exempt one rather than skipping silently.
+- ★ **Unreachable branch.** A condition the types, an earlier guard, or a validator makes constant; code after an unconditional `return`/`raise`/`continue`; a `default`/`else` for a state the code upstream cannot produce; a `catch` for an exception the body cannot throw. Cite the guard that makes it unreachable. A defensive branch at a trust boundary (input from outside the process) is not dead.
+- ★ **The test that cannot fail.** No assertion; an assertion on a canned mock value the code under test never reads or returns (`svc.save(x); assert repo.save.return_value == 5`); an assertion inside a branch or loop the test's data never enters; `assert True`/truthy-on-an-object; an expected value computed by the same expression as the code under test. Name one plausible mutation of the code under test (flip the comparison, drop the branch, return a constant) that the test would still pass.
+- ★ **The duplicate test.** A new test or parametrized row that drives the same branch with equivalent inputs as an existing one and asserts the same outcome; a copy-pasted test with a changed name. Name the existing test. Rows that cover a different boundary are not duplicates.
+- **A test of someone else's behaviour.** Tests that assert the framework, the language, the standard library, or a third-party client does what its documentation says; tests of trivial getters, constants, or generated code. Keep a test that pins how *this repo* configures the thing.
+- **Tests that keep dead code alive.** When the diff removes a code path, the tests of it must go in the same change (or fail to compile). A test left asserting removed behaviour is a finding; a deleted test while the behaviour it pinned stays is `#17`'s missing-coverage finding, not this lens's — route it.
+- **Coverage is not the reason.** A test added "to raise coverage" whose only effect is executing lines without constraining their results is the tautological case above; a coverage number in the PR description is not evidence the test is necessary.
+- **A flag, option, or config key with one value.** A feature flag no code path reads, an option with a single caller passing a single value, an env var nothing reads — dead configuration is dead code with a surface area. Search config, deployment manifests, and docs before reporting; external consumers may set it.
+- **Severity follows what the dead thing can do.** Dead code that is security-relevant (an authorization or validation path that is never reached, a flag that gates protection), or a "regression test" for a bug fix that cannot fail, is Major. A dead helper or a duplicate test is Minor. Never a Blocker on its own.
+- **Say what the search covered, and what it could not.** "Searched for `fetch_retry`, `FETCH_RETRY`, and `fetch-retry` across the checkout including tests, config and docs: only its definition and `test_fetch_retry.py`" is a finding. "Seems unused" is not. A symbol that may have consumers in another repository or a plugin is reported as "no caller in this checkout", with that caveat, not as proven dead.
+
+---
+
 ## #18 Dependencies & supply chain
 
 ### Key references

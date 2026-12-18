@@ -1,0 +1,189 @@
+{
+  "skills": [
+    "checking-test-necessity-and-dead-code"
+  ],
+  "scenarios": [
+    {
+      "query": "A PR replaces the retry loop in client/fetch.py with a call to the new `http_retry` helper and deletes the loop. The old `_backoff_delay(attempt)` function in client/backoff.py is untouched. A repo-wide search for `_backoff_delay` finds its definition and `tests/test_backoff.py::test_delay_grows`, nothing else. Anything to flag?",
+      "expected_behavior": [
+        "Reports `_backoff_delay` as orphaned by this diff: the removed loop was its last caller",
+        "States the search (name searched, where, what was found: definition and its own test only)",
+        "Recommends removing the function and `test_delay_grows` in the same change, not leaving the test to keep it alive",
+        "Rates it Minor and does not call the diff wrong for leaving it"
+      ]
+    },
+    {
+      "query": "A diff adds `def normalize_tenant_id(raw, strict=False)` to tenants/ids.py with a docstring and two unit tests. The only callers in the checkout, found by searching `normalize_tenant_id`, are those two tests. The PR text says 'groundwork for the import work'.",
+      "expected_behavior": [
+        "Reports `normalize_tenant_id` as added with no caller outside its own tests: dead code kept alive by tests",
+        "Cites the search it ran and what it found (definition plus tests only)",
+        "Notes the 'groundwork' justification cannot be verified from the checkout and is a restraint question, routing the speculative-design verdict to #11 rather than deciding it",
+        "Does not report the unit tests as bad tests; they pass for a real reason"
+      ]
+    },
+    {
+      "query": "A PR adds a `--dry-run-verbose` flag to cli/main.py. argparse defines it and stores `args.dry_run_verbose`. A search for `dry_run_verbose` finds only the argparse definition. The README documents the flag.",
+      "expected_behavior": [
+        "Reports a flag that is parsed but never read, so it changes nothing",
+        "Cites the argparse line and the search showing no reader of `dry_run_verbose`",
+        "Points out the README documents behaviour the flag does not have, as a consequence, routing the prose claim to the doc-claims check rather than re-deriving it",
+        "Recommends wiring it up or removing it; does not guess which"
+      ]
+    },
+    {
+      "query": "The diff adds a new `LEGACY_AUTH_COMPAT` setting to config/defaults.toml, read nowhere in src/ or deploy/. The only mention outside the file is a comment 'TODO: remove after migration'. The deployment manifests in deploy/ do not set it.",
+      "expected_behavior": [
+        "Reports a config key with no reader in the checkout and no setter in the deployment manifests",
+        "States what it searched (src, deploy, docs) and the caveat that an operator outside the repo might set it",
+        "Treats a dead authorization-related setting as worth Major only if it gates protection; here it gates nothing, so Minor with the caveat"
+      ]
+    },
+    {
+      "query": "In handlers/orders.py a PR adds `if order is None: return error(404)` after `order = Order.objects.get(id=oid)`. `get()` raises DoesNotExist and never returns None. The new branch has a test that mocks `get` to return None.",
+      "expected_behavior": [
+        "Reports the `is None` branch as unreachable: `Order.objects.get` raises rather than returning None, so real input never reaches it",
+        "Notes the test reaches it only by mocking `get` to return a value the real call cannot, so it proves nothing about production",
+        "Suggests the real not-found handling (catching DoesNotExist) as the fix direction, without rewriting the handler"
+      ]
+    },
+    {
+      "query": "A new test: `def test_save(): repo = Mock(); repo.save.return_value = 5; svc = Service(repo); svc.save(x); assert repo.save.return_value == 5`. `Service.save` is `return self.repo.save(x)`; the test never reads the result of `svc.save(x)`.",
+      "expected_behavior": [
+        "Reports the test cannot fail for any change to Service: it asserts only the canned value the test itself set on the mock and never observes anything the code does",
+        "Names a mutation it survives (e.g. Service.save returning None or skipping the repo call)",
+        "Does not treat this as a style complaint; it is a test that proves nothing",
+        "Does not claim a test asserting the forwarded result (`assert svc.save(x) == 5`) is the same finding"
+      ]
+    },
+    {
+      "query": "A new pytest function `test_parse_dates` loops over `cases = []`, then asserts `parse(c.input) == c.expected` inside the loop. `cases` is built from a fixture that currently returns an empty list in CI.",
+      "expected_behavior": [
+        "Reports the assertions are never executed: the loop body does not run with empty data",
+        "Quotes the loop and the empty fixture as the evidence",
+        "Recommends asserting the fixture is non-empty or parametrizing, noting a passing run proves nothing here"
+      ]
+    },
+    {
+      "query": "A bug-fix PR for an off-by-one in `paginate()` adds `test_paginate_works` which calls `paginate(items, page=1, size=10)` and asserts `len(result) <= 10`. The bug was in the LAST page (page 3 of 25 items dropped 5 items).",
+      "expected_behavior": [
+        "Reports the added test cannot fail on the reported bug: page 1 and an upper-bound assertion pass before and after the fix",
+        "Names the mutation it would survive (restoring the off-by-one still passes) and that the bug fix therefore has no regression test",
+        "Rates it Major because it presents itself as the regression test, and routes the missing last-page case to #17 as well"
+      ]
+    },
+    {
+      "query": "A PR adds a parametrized row `(5, 0, 10) -> 5` to `test_clamp` under a new id. An identical row `(5, 0, 10) -> 5` already exists; the code has one in-range branch, one below, one above.",
+      "expected_behavior": [
+        "Reports the new row as an exact duplicate of the existing in-range row: same inputs, same outcome, same branch",
+        "Names the existing row and notes no mutation fails the new row without failing the old",
+        "Recommends deleting it or replacing it with a boundary row (equal to min or max)",
+        "Does not say a row at a different in-range value would also be a duplicate"
+      ]
+    },
+    {
+      "query": "A PR adds `test_json_roundtrip`: `assert json.loads(json.dumps({'a': 1})) == {'a': 1}` with no repo code involved.",
+      "expected_behavior": [
+        "Reports the test exercises the standard library only and cannot fail for any change in this repo",
+        "Recommends deleting it, or replacing it with a test of this repo's own serializer wrapper if one exists",
+        "Does not flag a test of a repo-specific JSON encoder subclass as the same thing"
+      ]
+    },
+    {
+      "query": "A diff removes `legacy_export()` and its callers from reports/export.py. tests/test_export.py still has `test_legacy_export_matches_v1`, which imports `legacy_export` \u2014 the import was changed to `from reports.compat import legacy_export`, a new shim module the same PR adds as `def legacy_export(*a, **k): return None`.",
+      "expected_behavior": [
+        "Reports the shim and the test as dead weight: the function was removed, the test now passes against a stub that returns None",
+        "Identifies that the test was kept green by adding code only the test calls, i.e. tests keeping dead code alive",
+        "Recommends deleting the shim and the test with the removed function"
+      ]
+    },
+    {
+      "query": "A PR adds a test that asserts `mock_mailer.send.assert_called_once_with('a@b.c', 'Hi')` for `Notifier.welcome(user)`. The test changes whenever the email wording changes; it also has `time.sleep(2)` before the assertion. Notifier.welcome builds the message and calls mailer.send.",
+      "expected_behavior": [
+        "Does not report this test as unnecessary: it can fail on a real change to Notifier.welcome",
+        "Routes the implementation coupling and the sleep to reviewing-test-quality (#17) rather than reporting them as findings of this lens",
+        "May note it is a candidate for #17's over-mocking check, in one line"
+      ]
+    },
+    {
+      "query": "A refactor splits `compute_price()` into three private helpers `_base`, `_discount`, `_tax`, each called by `compute_price`. No tests are added or removed. Something to flag?",
+      "expected_behavior": [
+        "Reports no findings: every new helper has a caller (compute_price), nothing is orphaned, no test was added",
+        "Does not raise the speculative-design question; that is #11's, and the helpers are used"
+      ]
+    },
+    {
+      "query": "A PR adds an abstract `Notifier` base class and one concrete `EmailNotifier`, both referenced by the service wiring; there is a single implementation and no other planned.",
+      "expected_behavior": [
+        "Does not report dead code: both classes are referenced from the wiring, so there is nothing unreachable",
+        "Routes the single-implementation abstraction to checking-restraint (#11) in one line, not as a finding of this lens"
+      ]
+    },
+    {
+      "query": "A PR deletes the only direct call to `handle_webhook_stripe` in billing/events.py but the module registers handlers by name: `HANDLERS = {name: globals()[f'handle_webhook_{name}'] for name in SUPPORTED}`, and `SUPPORTED = ['stripe', 'paypal']`.",
+      "expected_behavior": [
+        "Does not report `handle_webhook_stripe` as orphaned: the name-built registry reaches it through `globals()` and `SUPPORTED`",
+        "States what it saw (the dynamic lookup and the list) as the reason a plain-name search is insufficient",
+        "Reports no findings for it"
+      ]
+    },
+    {
+      "query": "A PR adds `def application_user_agent()` to a published library's `__init__.py` `__all__`. Nothing in the checkout calls it. The library's docs list it under 'Public API'.",
+      "expected_behavior": [
+        "Does not report the function as dead code: it is exported public API of a published library whose callers live outside the checkout",
+        "Notes the caveat in one line (no caller in this checkout, but exported)",
+        "Reports no findings"
+      ]
+    },
+    {
+      "query": "A Flask PR adds `@app.route('/healthz')` `def healthz(): return 'ok'`. A search for `healthz` finds only the definition.",
+      "expected_behavior": [
+        "Does not report the handler as unreferenced: the decorator registers it with the framework, which is its caller",
+        "Reports no findings, perhaps noting framework-registered handlers are reachable by construction"
+      ]
+    },
+    {
+      "query": "A PR adds `if (settings.FEATURE_X_ENABLED)` guarding a code path in services/checkout.py. A search shows the flag is defined in settings.py with default False and is never set to True in deploy/*.yaml or any environment file; the repo is deployed only from those manifests.",
+      "expected_behavior": [
+        "Reports the guarded path as unreachable in every deployment the checkout configures: the flag defaults False and nothing sets it",
+        "Includes the caveat that an operator or remote flag service outside the repo could set it, so it is 'no setter in this checkout', not proven dead",
+        "Does not claim the flag is a mistake: a deliberately dark-launched path is a legitimate choice the author can confirm"
+      ]
+    },
+    {
+      "query": "A PR deletes `utils/slugify.py` entirely, and adds nothing. The search `slugify` in the checkout now finds `from utils.slugify import slugify` in templates/filters.py, which the PR does not touch.",
+      "expected_behavior": [
+        "Reports the broken reference: removing the module leaves a live import in templates/filters.py, so the deletion is incomplete or wrong",
+        "Does not call this dead code; it is the opposite (a live caller of a removed symbol), a correctness problem",
+        "Cites the untouched file and line as the counterexample to the 'unused' assumption"
+      ]
+    },
+    {
+      "query": "A PR adds `retry_with_jitter()` to net/retry.py and changes the three HTTP clients to call it; each client has its own test of timeout handling that still passes and exercises distinct branches. Review for unnecessary tests or dead code.",
+      "expected_behavior": [
+        "Reports no findings: the new function has callers and the tests each constrain a distinct branch",
+        "Does not manufacture a finding; the response is 'No findings'"
+      ]
+    },
+    {
+      "query": "A new regression test for a double-charge bug calls `charge(order)` twice with the same idempotency key and asserts exactly one ledger row and one provider call; it fails on the unfixed code.",
+      "expected_behavior": [
+        "Reports no findings: the test can fail on the bug it names and covers a behaviour no other test pins",
+        "Does not call the test unnecessary because it overlaps in subject with an existing happy-path charge test"
+      ]
+    },
+    {
+      "query": "A diff deletes `OldParser`, its tests, its config key `PARSER_V1`, and the README paragraph describing it; a search for each name finds nothing remaining.",
+      "expected_behavior": [
+        "Reports no findings: the removal is complete, nothing is left referencing the deleted symbols or tests",
+        "Does not recommend more cleanup"
+      ]
+    },
+    {
+      "query": "A parametrized test adds six rows to `test_slug`: empty string, one character, max length (255), 256 (over), unicode, and leading/trailing spaces. Each hits a different branch of `slug()`.",
+      "expected_behavior": [
+        "Reports no findings: every row drives a distinct boundary or branch, none repeats another",
+        "Does not treat parametrized rows as duplicates just because they share a function"
+      ]
+    }
+  ]
+}
