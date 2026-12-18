@@ -111,6 +111,8 @@ _CODE_IN_DIFF = re.compile(
     re.IGNORECASE,
 )
 
+_BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)", re.MULTILINE)
+
 _INTENT_WORDS = {
     "hotfix": re.compile(r"\b(hot-?fix|security fix|cve-\d|vulnerab)", re.IGNORECASE),
     "breaking": re.compile(r"\b(breaking change|breaking:|!:)", re.IGNORECASE),
@@ -352,8 +354,10 @@ def assess_risk(
     risky_code: bool = False,
     pr_text: str = "",
     sensitive_paths: Sequence[str] = (),
+    unmeasured: bool = False,
 ) -> RiskAssessment:
-    """Score one change.
+    """Score one change. `unmeasured` marks a diff with a part the line
+    counts cannot see (a binary file): the change is at least normal.
 
     `paths` is what `diffs.diff_file_paths` returns: one entry per file,
     a tuple of new and old path for a rename or copy. `sensitive_paths`
@@ -374,6 +378,18 @@ def assess_risk(
         _path_signals(paths, every, sensitive_paths)
         + _text_signals(any(map(_is_dependency_file, every)), risky_code, pr_text)
         + _size_signal(lines, len(paths))
+        + (
+            [
+                (
+                    1,
+                    10,
+                    NORMAL,
+                    "part of the change (a binary file) could not be measured",
+                )
+            ]
+            if unmeasured
+            else []
+        )
     )
     score = sum(weight for _, weight, _, _ in signals)
     reasons = [reason for _, _, _, reason in signals if reason]
@@ -427,6 +443,7 @@ def assess_risk_from_diff(
             risky_code=risky,
             pr_text=pr_text,
             sensitive_paths=sensitive_paths,
+            unmeasured=_BINARY.search(diff) is not None,
         )
     except (ValueError, TypeError):
         return None

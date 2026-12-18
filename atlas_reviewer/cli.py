@@ -1638,7 +1638,13 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             pr_text=f"{pull.get('title') or ''}\n{pr_text}",
             sensitive_paths=config.risk.paths,
         )
-        bypass = ci_bypass_decision(risk, config.risk.ci_bypass, org_ci_bypass(env))
+        # An unusable risk line means the owner's rules were not all read,
+        # so the opt-in is not acted on.
+        bypass = ci_bypass_decision(
+            risk,
+            None if config.risk.note else config.risk.ci_bypass,
+            org_ci_bypass(env),
+        )
         risk_notes = (
             config.risk.note,
             "" if risk is None else risk.note,

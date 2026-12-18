@@ -250,3 +250,13 @@ def test_org_bypass_setting_reaches_the_review_child() -> None:
     from atlas_reviewer import service_run
 
     assert "ATLAS_ORG_CI_BYPASS" in service_run._CHILD_ALLOWED
+
+
+def test_a_binary_change_is_not_trivial() -> None:
+    diff = (
+        "diff --git a/t/x.png b/t/x.png\nBinary files a/t/x.png and b/t/x.png differ\n"
+    )
+    risk = assess_risk_from_diff(diff, ["t/x.png"])
+    assert risk is not None
+    assert risk.level != TRIVIAL
+    assert "could not be measured" in risk.note
