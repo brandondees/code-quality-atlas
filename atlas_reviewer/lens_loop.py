@@ -3688,7 +3688,7 @@ def _judge_final(
         and _earns_second_look(done, p, limits)
         and _second_look_fits(p, limits, spend, clock, lens_deadline, model)
     ):
-        _queue_second_look(done, text, p, before, messages)
+        _queue_second_look(done, text, p, before, messages, job.nonce)
         return None, 0.0
     if done is None or not deferred or not _may_revise(p):
         return done, 0.0
@@ -5409,6 +5409,7 @@ def _queue_second_look(
     p: _Progress,
     before: set[Cause],
     messages: list[Message],
+    nonce: str,
 ) -> None:
     """D1252: an accepted answer gets one more turn before it stands,
     asking the lens to check the callers and callees of each changed hunk
@@ -5425,7 +5426,9 @@ def _queue_second_look(
     p.second_look_hold = outcome
     messages += [
         AssistantText(text),
-        UserText(_second_look_nudge(outcome, _uncited_survivors(messages, outcome))),
+        UserText(
+            _second_look_nudge(outcome, _uncited_survivors(messages, outcome, nonce))
+        ),
     ]
 
 
@@ -5433,6 +5436,18 @@ _SURVIVOR_LINE = re.compile(
     r"^- (?P<path>\S+):(?P<line>\d+) (?P<op>[\w-]+)(?: keep (?P<keep>\d+))?: survived\b",
     re.MULTILINE,
 )
+
+
+def _evidence_blocks(nonce: str) -> re.Pattern[str]:
+    """The bodies of the review's own `tool-evidence` fences."""
+    tag = re.escape(nonce)
+    return re.compile(
+        rf'<untrusted-data id="{tag}" label="tool-evidence">\n(.*?)\n'
+        rf'</untrusted-data id="{tag}">',
+        re.DOTALL,
+    )
+
+
 # How near a finding's lines a survivor counts as already reported, and
 # how many unreported survivors the second look names.
 SURVIVOR_CITE_SLACK = 2
@@ -5440,13 +5455,15 @@ SURVIVOR_NUDGE_MAX = 12
 
 
 def _uncited_survivors(
-    messages: Sequence[Message], outcome: AttemptOutcome
+    messages: Sequence[Message], outcome: AttemptOutcome, nonce: str
 ) -> list[str]:
     """The sweep's survivors that none of the accepted answer's findings
     cites: one `path:line operator` label each, in sweep order. The
     controller's tool-evidence block is already in the conversation (the
     first turn's, or the landed revision's); a survivor is read from its
-    verdict line, so nothing is re-run. A finding with no line range
+    verdict line inside a block fenced with the review's `nonce`, so
+    nothing is re-run and a verdict-shaped line in the diff or PR text,
+    which cannot carry the nonce, names nothing. A finding with no line range
     cites nothing. Empty when no sweep evidence is present."""
     cited = [
         (c.finding.location.path, c.finding.location.start, c.finding.location.end)
@@ -5458,7 +5475,8 @@ def _uncited_survivors(
     for message in messages:
         if not isinstance(message, UserText):
             continue
-        for m in _SURVIVOR_LINE.finditer(message.text):
+        blocks = _evidence_blocks(nonce).findall(message.text)
+        for m in (m for body in blocks for m in _SURVIVOR_LINE.finditer(body)):
             path, line = m["path"], int(m["line"])
             key = (path, line, m["op"], m["keep"] or "")
             if key in seen:
