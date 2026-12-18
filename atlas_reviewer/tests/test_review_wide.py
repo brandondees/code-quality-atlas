@@ -1383,6 +1383,16 @@ def test_the_installations_tier_floor_is_read_from_the_reviews_environment():
         installation_limits({ENV_INSTALLATION_TIER_FLOOR: "opus"})
 
 
+def test_the_installations_mode_cap_is_read_from_the_reviews_environment():
+    """D1304."""
+    from atlas_reviewer.review_wide import ENV_INSTALLATION_MODE_CAP
+
+    assert installation_limits({ENV_INSTALLATION_MODE_CAP: ""}).mode_cap is None
+    assert installation_limits({ENV_INSTALLATION_MODE_CAP: "deep"}).mode_cap == "deep"
+    with pytest.raises(ValueError, match=ENV_INSTALLATION_MODE_CAP):
+        installation_limits({ENV_INSTALLATION_MODE_CAP: "turbo"})
+
+
 def test_a_costlier_tier_scales_the_reservation_and_the_default_ceiling():
     """D1177: the per-lens dollars and the default ceiling were set for
     the standard model; the tier's price factor raises both, under the

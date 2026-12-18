@@ -12,12 +12,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from atlas_reviewer.model_tier import FAST, STRONG, TIERS
+from atlas_reviewer.review_mode import MODES
 from atlas_settings.phrases import (
     CAP_STATEMENT,
     CONSENT_PROMPT,
     CONSENT_STATEMENT,
     DELETE_CONFIRM_PROMPT,
     LIMITS_STATEMENT,
+    MODE_CAP_STATEMENT,
     TIER_FLOOR_STATEMENT,
     TIER_FLOOR_UNSERVED,
 )
@@ -91,6 +93,7 @@ def settings_page(
     review_ceiling_usd: str | None = None,
     review_wall_s: int | None = None,
     model_tier_floor: str | None = None,
+    review_mode_cap: str | None = None,
     served_tiers: frozenset[str] = frozenset(),
     flash: str | None = None,
     prefill_base_url: str = "",
@@ -109,6 +112,7 @@ def settings_page(
     sections.append(_cap_section(daily_cap_usd, csrf))
     sections.append(_limits_section(review_ceiling_usd, review_wall_s, csrf))
     sections.append(_tier_floor_section(model_tier_floor, csrf, served_tiers))
+    sections.append(_mode_cap_section(review_mode_cap, csrf))
     sections.append(
         _credentials_form_section(
             csrf,
@@ -258,6 +262,28 @@ def _tier_floor_section(
 <label>Lowest model tier
 <select name="tier_floor">{options}</select></label>
 <button type="submit">Set tier floor</button>
+</form>
+</section>"""
+
+
+def _mode_cap_section(review_mode_cap: str | None, csrf: str) -> str:
+    """The review-mode cap (D1304): a closed list, so the page never
+    renders a stored value it did not offer."""
+    current = review_mode_cap if review_mode_cap in MODES else ""
+    options = "".join(
+        f'<option value="{option}"{" selected" if option == current else ""}>'
+        f"{option or 'no cap'}</option>"
+        for option in ("", *MODES)
+    )
+    return f"""<section id="mode-cap">
+<h2>Review mode cap</h2>
+<p>Current cap: {current or "none set"}</p>
+<p>{esc(MODE_CAP_STATEMENT)}</p>
+<form method="post" action="/settings/mode-cap">
+<input type="hidden" name="csrf" value="{esc_attr(csrf)}">
+<label>Deepest review mode
+<select name="mode_cap">{options}</select></label>
+<button type="submit">Set mode cap</button>
 </form>
 </section>"""
 

@@ -3828,6 +3828,7 @@ def _installation_limits_source(
             record.review_ceiling_usd,
             None if record.review_wall_s is None else float(record.review_wall_s),
             record.model_tier_floor,
+            record.review_mode_cap,
         )
 
     return source

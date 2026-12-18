@@ -112,6 +112,7 @@ def inputs_to_json(inputs: JobInputs) -> dict[str, Any]:
             "ceiling": None if limits.ceiling is None else str(limits.ceiling),
             "wall_s": limits.wall_s,
             "tier_floor": limits.tier_floor,
+            "mode_cap": limits.mode_cap,
         },
         "operator_key": inputs.operator_key,
     }
@@ -211,6 +212,7 @@ def _limits(raw: object) -> InstallationLimits:
     ceiling = raw.get("ceiling")
     wall = raw.get("wall_s")
     floor = raw.get("tier_floor")
+    mode_cap = raw.get("mode_cap")
     if ceiling is not None and not isinstance(ceiling, str):
         raise TypeError("ceiling")
     if wall is not None and (
@@ -219,6 +221,8 @@ def _limits(raw: object) -> InstallationLimits:
         raise TypeError("wall_s")
     if floor is not None and not isinstance(floor, str):
         raise TypeError("tier_floor")
+    if mode_cap is not None and not isinstance(mode_cap, str):
+        raise TypeError("mode_cap")
     wall_s: float | None = None
     if wall is not None:
         try:
@@ -228,7 +232,7 @@ def _limits(raw: object) -> InstallationLimits:
         if not math.isfinite(wall_s) or wall_s < 0:
             raise TypeError("wall_s")
     return InstallationLimits(
-        None if ceiling is None else Decimal(ceiling), wall_s, floor
+        None if ceiling is None else Decimal(ceiling), wall_s, floor, mode_cap
     )
 
 

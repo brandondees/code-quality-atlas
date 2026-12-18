@@ -8198,6 +8198,18 @@ def test_the_limits_resolver_answers_the_stored_tier_floor(tmp_path):
     assert source().tier_floor == "strong"
 
 
+def test_the_limits_resolver_answers_the_stored_mode_cap(tmp_path):
+    """D1304."""
+    from atlas_reviewer.service import _installation_limits_source
+
+    store = _installation_store(tmp_path)
+    store.set_review_mode_cap(str(_INSTALLATION), "quick")
+    source = _installation_limits_source(
+        store, {"ATLAS_GITHUB_INSTALLATION_ID": str(_INSTALLATION)}
+    )
+    assert source().mode_cap == "quick"
+
+
 _DELIVERY_ID = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
 
 

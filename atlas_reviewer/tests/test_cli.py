@@ -3611,6 +3611,12 @@ def test_the_tier_switches_the_live_providers_model_and_nothing_else():
         def configure(self, route):
             routes.append(route)
 
+        @property
+        def route(self):
+            import types
+
+            return routes[-1] if routes else types.SimpleNamespace(providers=("p",))
+
         def load_terms(self):
             import types
 
@@ -3707,6 +3713,61 @@ def test_a_deep_review_mode_switches_to_the_strong_model_and_names_the_mode():
     tier, _ = cli._model_tier(_mode_args(), env, plain, ("a.py",), None, risk=_Risk())
     assert tier.model == "vendor/large-1"
     assert "rated the change critical" in tier.note
+
+
+def test_a_mode_raised_strong_tier_falls_back_to_standard_when_unserved():
+    """D1304: the mode alone raised the tier and its endpoints cannot be
+    read, so the review runs on the standard route and says so. A repo that
+    asked for strong itself keeps the stricter behavior."""
+    import types
+
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        ModelTierRead,
+        RepoConfig,
+    )
+
+    routes = []
+    original = types.SimpleNamespace(providers=("std",))
+
+    class _Provider:
+        @property
+        def route(self):
+            return routes[-1] if routes else original
+
+        def configure(self, route):
+            routes.append(route)
+
+        def load_terms(self):
+            if routes and routes[-1] is not original:
+                raise cli.BoundaryError("no eligible endpoint")
+            return types.SimpleNamespace(
+                input_rate=Decimal(1), completion_rate=Decimal(2)
+            ), None
+
+    env = {
+        "ATLAS_MODEL_STRONG": "vendor/large-1",
+        "ATLAS_REVIEW_MODE_MAX": "deep",
+    }
+    deep = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(mode="deep"),
+    )
+    tier, scale = cli._model_tier(_mode_args(), env, deep, ("a.py",), _Provider())
+    assert tier.tier == "standard" and tier.model is None
+    assert "ran on the standard model" in tier.note
+    assert routes[-1] is original and scale.usd == Decimal(1)
+    # A repo that asked for strong itself is not silently downgraded.
+    routes.clear()
+    asked = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(tier="strong", mode="deep"),
+    )
+    tier, _ = cli._model_tier(_mode_args(), env, asked, ("a.py",), _Provider())
+    assert tier.tier == "strong" and tier.model == "vendor/large-1"
 
 
 def test_the_default_operator_cap_holds_a_deep_mode_back_and_says_so():

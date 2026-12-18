@@ -100,6 +100,7 @@ from atlas_reviewer.review_mode import ENV_MODE_MAX
 from atlas_reviewer.review_wide import (
     DEFAULT_REVIEW_WALL_MAX_S,
     ENV_INSTALLATION_CEILING_USD,
+    ENV_INSTALLATION_MODE_CAP,
     ENV_INSTALLATION_TIER_FLOOR,
     ENV_INSTALLATION_WALL_S,
     ENV_REPO_CEILING_MAX_USD,
@@ -698,6 +699,8 @@ def child_env(
         cleaned[ENV_INSTALLATION_WALL_S] = format(installation.wall_s, "f")
     if installation is not None and installation.tier_floor is not None:
         cleaned[ENV_INSTALLATION_TIER_FLOOR] = installation.tier_floor
+    if installation is not None and installation.mode_cap is not None:
+        cleaned[ENV_INSTALLATION_MODE_CAP] = installation.mode_cap
     # The image starts as root, so HOME can still be /root after the
     # uid drop. The child must not inherit a home it cannot write.
     if cleaned.get("HOME") == "/root":

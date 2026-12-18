@@ -856,6 +856,45 @@ def test_the_tier_floor_is_set_cleared_and_survives_other_writes(tmp_path):
     assert store.load("12345").review_ceiling_usd == Decimal(15)
 
 
+def test_the_mode_cap_is_set_cleared_and_survives_other_writes(tmp_path):
+    """D1304."""
+    store = _store(tmp_path)
+    assert store.set_review_mode_cap("12345", "quick").review_mode_cap == "quick"
+    store.set_tier_floor("12345", "strong")
+    store.set_cap("12345", Decimal(5))
+    loaded = store.load("12345")
+    assert loaded is not None
+    assert (loaded.review_mode_cap, loaded.model_tier_floor) == ("quick", "strong")
+    assert store.set_review_mode_cap("12345", None).review_mode_cap is None
+
+
+@pytest.mark.parametrize("cap", ["turbo", "", "DEEP", 2])
+def test_an_unknown_mode_cap_is_refused_and_nothing_is_written(tmp_path, cap):
+    store = _store(tmp_path)
+    with pytest.raises(InstallationStoreError, match="review-mode cap"):
+        store.set_review_mode_cap("12345", cap)
+    assert store.load("12345") is None
+
+
+@pytest.mark.parametrize("raw", ["turbo", 3, ""])
+def test_a_record_with_an_unknown_mode_cap_fails_closed(tmp_path, raw):
+    _seed_raw(
+        tmp_path,
+        "12345",
+        {
+            "base_url": "",
+            "key": "",
+            "model": "",
+            "daily_cap_usd": None,
+            "consent_acknowledged_at": None,
+            "updated_at": NOW.isoformat(),
+            "review_mode_cap": raw,
+        },
+    )
+    with pytest.raises(InstallationStoreError, match="corrupt"):
+        _store(tmp_path).load("12345")
+
+
 @pytest.mark.parametrize("floor", ["opus", "", "STRONG", 2, "vendor/large-1"])
 def test_an_unknown_tier_floor_is_refused_and_nothing_is_written(tmp_path, floor):
     store = _store(tmp_path)

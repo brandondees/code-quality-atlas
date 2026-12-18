@@ -1013,6 +1013,11 @@ class OpenRouterProvider:
         self.budget = ReviewBudget(limits)
 
     @property
+    def route(self) -> ModelRoute:
+        """The route the provider is configured with now."""
+        return self._route
+
+    @property
     def model_id(self) -> str:
         return self._route.model_id
 

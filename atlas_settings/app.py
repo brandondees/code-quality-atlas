@@ -27,6 +27,7 @@ from atlas_reviewer.installation_store import (
     InstallationStoreError,
 )
 from atlas_reviewer.model_tier import TIERS
+from atlas_reviewer.review_mode import MODES
 from atlas_reviewer.tenant_provider import PricingUnknownError
 from atlas_settings import checks, pages
 from atlas_settings.audit import AuditLog
@@ -56,6 +57,7 @@ from atlas_settings.phrases import (
     GITHUB_CHECK_FAILED,
     KEY_REFUSED,
     LOGIN_FAILED,
+    MODE_CAP_REFUSED,
     MODEL_REFUSED_PREFIX,
     RATE_LIMITED,
     SESSION_EXPIRED,
@@ -208,6 +210,7 @@ class SettingsApp:
             "cap": self._post_cap,
             "limits": self._post_limits,
             "tier-floor": self._post_tier_floor,
+            "mode-cap": self._post_mode_cap,
             "delete": self._post_delete,
         }
         return builtins.get(action, self.write_actions.get(action))
@@ -371,6 +374,21 @@ class SettingsApp:
             session,
             "set-tier-floor",
             lambda: self.store.set_tier_floor(self.config.installation_id, floor),
+            covered,
+        )
+        return self._redirect("/settings")
+
+    def _post_mode_cap(
+        self, session: Session, form: dict[str, str], covered: int
+    ) -> Response:
+        raw = form.get("mode_cap", "").strip()
+        if raw not in ("", *MODES):
+            return self._settings_render(session, MODE_CAP_REFUSED, 400, covered)
+        cap = raw or None
+        self._write(
+            session,
+            "set-review-mode-cap",
+            lambda: self.store.set_review_mode_cap(self.config.installation_id, cap),
             covered,
         )
         return self._redirect("/settings")
@@ -712,6 +730,7 @@ class SettingsApp:
             ),
             review_wall_s=None if record is None else record.review_wall_s,
             model_tier_floor=None if record is None else record.model_tier_floor,
+            review_mode_cap=None if record is None else record.review_mode_cap,
             served_tiers=self.config.served_tiers,
             flash=flash,
             prefill_base_url=prefill_base_url,

@@ -57,6 +57,7 @@ def test_inputs_round_trip_through_json():
         ({"installation": {"wall_s": -1}}, "wall_s"),
         ({"operator_key": 3}, "operator_key"),
         ({"installation": {"tier_floor": 2}}, "tier_floor"),
+        ({"installation": {"mode_cap": 2}}, "mode_cap"),
     ],
 )
 def test_malformed_inputs_name_the_field(raw, field):

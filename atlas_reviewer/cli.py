@@ -1540,6 +1540,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             tier_provider,
             installation.tier_floor,
             risk=risk,
+            mode_cap=installation.mode_cap,
         )
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model
@@ -2334,6 +2335,24 @@ def _model_tier(
             mode_floor=mode.tier_floor,
             mode_why=f"the {mode.mode} review mode",
         )
+        # D1304: a tier the mode alone raised, which no tier line, path rule
+        # or installation floor asked for. If its endpoints cannot be read
+        # the review falls back to what it would have run on.
+        base = (
+            choose_tier(
+                config.model_tier.tier,
+                config.model_tier.strong_paths,
+                paths,
+                env,
+                model_flag=args.model is not None,
+                tenant=args.provider == "tenant",
+                floor=floor,
+                fast_paths=config.model_tier.fast_paths,
+            )
+            if mode.tier_floor is not None
+            else tier
+        )
+        mode_raised = base.tier != tier.tier
         if mode.note:
             tier = replace(
                 tier, note="; ".join(note for note in (mode.note, tier.note) if note)
@@ -2348,6 +2367,7 @@ def _model_tier(
     usd, price_note = Decimal(1), ""
     if provider is not None:
         standard = _price_pair(provider)
+        original = provider.route
         provider.configure(
             model_route(
                 env,
@@ -2357,7 +2377,43 @@ def _model_tier(
                 require_zdr=False if args.no_require_zdr else None,
             )
         )
-        usd, price_note = _tier_price_factor(standard, _price_pair(provider))
+        raised = _price_pair(provider)
+        if raised is None and mode_raised and base.model is None:
+            # D1304: the mode raised the tier, and its model's endpoints
+            # cannot be read or served on this route. Standard would have
+            # worked, so the review runs on it and says so.
+            provider.configure(original)
+            return (
+                replace(
+                    base,
+                    note="; ".join(
+                        note
+                        for note in (
+                            mode.note,
+                            (
+                                f"the {tier.tier} tier's model endpoints could not "
+                                "be read on this review's providers, so the review "
+                                f"ran on the {base.tier} model"
+                            ),
+                        )
+                        if note
+                    ),
+                ),
+                TierScale(),
+            )
+        usd, price_note = _tier_price_factor(standard, raised)
+        if provider.route.providers != original.providers:
+            price_note = "; ".join(
+                note
+                for note in (
+                    price_note,
+                    (
+                        "the tier's model has its own default provider set, so the "
+                        "review's providers changed with it"
+                    ),
+                )
+                if note
+            )
     scale = TierScale(tier.tier, usd, walls.get(tier.tier, 1.0))
     notes = [tier.note, price_note]
     if scale.usd > 1:

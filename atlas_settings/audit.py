@@ -38,6 +38,7 @@ ACTIONS = (
     "set-cap",
     "set-review-limits",
     "set-tier-floor",
+    "set-review-mode-cap",
     "delete-installation",
     "login",
 )
