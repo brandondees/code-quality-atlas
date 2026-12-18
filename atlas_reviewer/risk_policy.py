@@ -209,12 +209,17 @@ def _base(path: str) -> str:
     return path.lower().rsplit("/", 1)[-1]
 
 
+def _touched(entry: ChangedFile) -> tuple[str, ...]:
+    """Every path one changed file touches: one, or a rename's two."""
+    return (entry,) if isinstance(entry, str) else tuple(entry)
+
+
 def _new_paths(files: Sequence[ChangedFile]) -> list[str]:
     return [f if isinstance(f, str) else f[0] for f in files]
 
 
 def _all_paths(files: Sequence[ChangedFile]) -> list[str]:
-    return [p for f in files for p in ((f,) if isinstance(f, str) else f)]
+    return [p for f in files for p in _touched(f)]
 
 
 def diff_line_counts(diff: str) -> tuple[int, int, bool]:
@@ -269,12 +274,12 @@ def _intent(paths: Sequence[str], all_paths: Sequence[str], pr_text: str) -> str
 
 
 def _path_signals(
-    paths: Sequence[ChangedFile], every: Sequence[str], sensitive: Sequence[str]
+    paths: Sequence[ChangedFile], sensitive: Sequence[str]
 ) -> list[tuple[int, int, str, str]]:
     """(count, weight, floor, reason) per path signal that fired."""
     # One count per changed file: a rename touches two paths but is one
     # file, and either path may carry the sensitivity.
-    files = [[p.lower() for p in ((f,) if isinstance(f, str) else f)] for f in paths]
+    files = [[p.lower() for p in _touched(f)] for f in paths]
 
     def hits(pattern: re.Pattern[str], *, skip_docs: bool = False) -> int:
         return sum(
@@ -387,7 +392,7 @@ def assess_risk(
     lines = max(0, added) + max(0, removed)
     intent = _intent(new, every, pr_text)
     signals = (
-        _path_signals(paths, every, sensitive_paths)
+        _path_signals(paths, sensitive_paths)
         + _text_signals(any(map(_is_dependency_file, every)), risky_code, pr_text)
         + _size_signal(lines, len(paths))
         + (
