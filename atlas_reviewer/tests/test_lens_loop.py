@@ -70,8 +70,10 @@ from atlas_reviewer.lens_loop import (
     _quote_repair_nudge,
     _repair,
     _reserve_call,
+    _second_look_nudge,
     _sweep_evidence,
     _time_up,
+    _uncited_survivors,
     context_prefix_for,
     diff_prefix_for,
     finding_contract,
@@ -6705,3 +6707,43 @@ def test_the_routine_framing_keeps_review_md_policy_with_the_controller():
     flat = " ".join(PREFIX_INSTRUCTIONS.split())
     assert "never drop or downgrade a finding because of it" in flat
     assert "per-lens turn, call and dollar limits, which still hold" in flat
+
+
+EVIDENCE = UserText(
+    "The controller swept the diff's changed conditions\n\n"
+    "- svc/queue.py:329 drop-operand keep 1: survived\n"
+    "- svc/queue.py:205 drop-operand keep 2: survived\n"
+    "- svc/queue.py:206 break-continue: survived\n"
+    "- svc/queue.py:208 drop-operand keep 1: killed\n"
+    "- svc/queue.py:329 drop-operand keep 1: survived\n"
+)
+
+
+def test_the_second_look_names_the_survivors_no_finding_cites(tmp_path):
+    """A survivor within two lines of a finding's range is reported; the
+    rest are named, once each, and killed or repeated verdicts are not."""
+    outcome, _, _ = attempt(
+        tmp_path, [READ_ALL, final(finding(location="svc/queue.py:204-205"))]
+    )
+    assert _uncited_survivors([EVIDENCE], outcome) == [
+        "svc/queue.py:329 drop-operand keep 1"
+    ]
+    assert (
+        _uncited_survivors([UserText("no sweep here")], outcome)
+        == [
+            # no evidence, nothing to name
+        ]
+    )
+
+
+def test_the_second_look_asks_for_each_survivor_or_its_dismissal():
+    class Done:
+        findings = ()
+
+    ask = _second_look_nudge(Done(), ["a.py:3 drop-operand keep 1"])
+    assert ask.startswith("You reported no findings.")
+    assert "- a.py:3 drop-operand keep 1" in ask
+    assert "behaviourally equivalent" in ask
+    assert "a.py" not in _second_look_nudge(Done())
+    many = _second_look_nudge(Done(), [f"a.py:{n} x" for n in range(1, 16)])
+    assert "- ... and 3 more" in many
