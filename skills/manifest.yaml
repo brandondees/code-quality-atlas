@@ -637,6 +637,32 @@ skills:
     built_from:
       - { category: 46, source: docs/research/cluster-6-evolution.md#46 }
 
+  - name: checking-test-necessity-and-dead-code
+    description: >
+      Checks that what a change adds or leaves behind earns its place: tests
+      that cannot fail (no assertion, assert the mock's canned return, dead
+      branches), duplicate tests, tests of the framework, tests left on
+      removed behaviour; and dead code proven by a reference search: callers
+      the diff removes, new functions, parameters, flags or config keys nothing
+      references, unreachable branches. Exempts entry points, framework-
+      registered handlers and public API. Use when a change adds or edits
+      tests, removes or replaces a code path, or adds helpers or flags. Test
+      quality is #17's, speculative design #11's, comments #7's.
+    picker: >
+      Does everything earn its place? Tests that cannot fail or repeat
+      another, code with no remaining caller, unreachable branches, dead flags.
+    shape: diff
+    wave: 8
+    # Brandon-approved 2026-12-16 (workshop review lessons): must pass the
+    # full lens eval process. Built with the Q21 A-E scenario groups: A
+    # added-but-unreferenced and orphaned-by-diff, B test-cannot-fail and
+    # duplicates, C delegate/route, D adversarial (reflection, entry points,
+    # public API, dynamic dispatch), E precision (no finding). See the
+    # landing decision under docs/decisions/.
+    eval_min: 20
+    built_from:
+      - { category: 47, source: docs/research/cluster-5-verification.md#47 }
+
   - name: finding-maintainability-hotspots
     description: >
       Scans a repository for maintainability hotspots: high churn × complexity
@@ -1868,7 +1894,8 @@ router:
             reviewing-test-quality, checking-restraint]
     - when: Refactor / restructuring
       run: [reviewing-module-design, checking-restraint,
-            checking-idioms-and-consistency, reviewing-naming-and-readability]
+            checking-idioms-and-consistency, reviewing-naming-and-readability,
+            checking-test-necessity-and-dead-code]
     - when: Schema migration, backfill, or data-format change
       run: [reviewing-migration-and-data-safety, tracing-correctness-and-invariants,
             hunting-silent-failures]
@@ -2014,7 +2041,17 @@ router:
             to pick), so it does not spend a slot. #22 owns the repo-wide doc
             audit, #7 code comments, #24 the PR description"
     - when: Tests-only change
-      run: [reviewing-test-quality, checking-idioms-and-consistency]
+      run: [reviewing-test-quality, checking-test-necessity-and-dead-code,
+            checking-idioms-and-consistency]
+    - when: A change that removes or replaces a code path, or adds helpers,
+            options, flags or config keys, or adds tests alongside code
+      run: [checking-test-necessity-and-dead-code, reviewing-test-quality]
+      note: "the earns-its-place check — a symbol the diff leaves with no
+            caller, a new one nothing references, a test that cannot fail or
+            repeats another. It reports with the search it ran, so it is cheap
+            to add on a refactor or a feature that ships new surface; #17 owns
+            whether the tests that do constrain behaviour are good, #11 whether
+            an abstraction was speculative"
     - when: Docs-only change (README, `docs/**`, comments) that is not itself a
             design doc, plan, spec, ADR, or RFC
       run: [checking-doc-claims-against-code, reviewing-pr-and-process-hygiene]
@@ -2227,6 +2264,10 @@ prepass:
       tools: the repo's own test runner plus its coverage config (.coveragerc,
         pyproject.toml [tool.coverage], a jest coverageThreshold)
       grounds: [reviewing-test-quality]
+    - kind: Unused code & mutation
+      tools: vulture, ruff F401/F841/ARG, knip, ts-prune, staticcheck U1000,
+        the compiler's dead_code lint, mutmut, Stryker, cargo-mutants
+      grounds: [checking-test-necessity-and-dead-code]
     - kind: Accessibility
       tools: axe-core, eslint-plugin-jsx-a11y, Lighthouse CI
       grounds: [reviewing-accessibility-and-i18n]
@@ -2414,6 +2455,13 @@ synthesizer:
         Cover the behavior and a regression test for any fixed bug; stop at
         coverage that only pins implementation detail. More tests is not
         automatically better.
+    - between: [checking-test-necessity-and-dead-code, reviewing-test-quality]
+      about: delete a test that cannot fail vs. strengthen it
+      resolve: >
+        If the behaviour it names is still required, strengthen it (#17's
+        verdict); if it pins nothing the repo needs or another test already
+        covers it, delete it (#47's). Report once, under the lens whose
+        verdict names the action.
     - between: [checking-restraint, reviewing-api-contract-safety]
       about: new validation or surface "to be safe" vs. leaving it out
       resolve: >
