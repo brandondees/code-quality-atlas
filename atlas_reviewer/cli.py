@@ -297,6 +297,11 @@ from atlas_reviewer.reviewbench import load_fixture_heads as reviewbench_heads
 from atlas_reviewer.reviewbench import load_manifest as reviewbench_manifest
 from atlas_reviewer.reviewbench import load_run_files as reviewbench_runs
 from atlas_reviewer.reviewbench import write_exports as reviewbench_write
+from atlas_reviewer.risk_policy import (
+    assess_risk_from_diff,
+    ci_bypass_decision,
+    org_ci_bypass,
+)
 from atlas_reviewer.rounds import PRIOR_ROUND_CHARS, RoundLog
 from atlas_reviewer.runner import (
     DEFAULT_TOOLS,
@@ -1624,6 +1629,22 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             )
             return _traced_pick(harness, request, picker_provider, scrub)
 
+        # D1301: how risky the change looks. Read only here and in the
+        # note: it chooses no model and no lens. A failure reads as no
+        # assessment and the review runs as asked.
+        risk = assess_risk_from_diff(
+            diff,
+            diff_file_paths(diff),
+            pr_text=f"{pull.get('title') or ''}\n{pr_text}",
+            sensitive_paths=config.risk.paths,
+        )
+        bypass = ci_bypass_decision(risk, config.risk.ci_bypass, org_ci_bypass(env))
+        risk_notes = (
+            config.risk.note,
+            "" if risk is None else risk.note,
+            "" if bypass is None else bypass.note,
+        )
+
         acquire_shared()
         names: tuple[str, ...] = ()
         try:
@@ -1641,6 +1662,7 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
                         config.model_tier.note,
                         config.grounding_budget.note,
                         tier.note,
+                        *risk_notes,
                         *proposal_notes,
                         *setup_notes,
                         toolchain_note,

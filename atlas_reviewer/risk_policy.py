@@ -1,0 +1,461 @@
+# SPDX-License-Identifier: MIT
+"""Risk-based review policy (D1301): one score for how risky a change is.
+
+The score reads only what the diff shows: the paths a change touches,
+how many lines it adds and removes, and the pull request's own words
+for what it is. It never reads a file the pull request could write to
+steer its own review; the repo's extra sensitive paths come from the
+merge-base `REVIEW.md` (`repo_config.RiskRead`).
+
+The result is a `RiskAssessment`. Its `level` is one of `trivial`,
+`normal`, `elevated`, `critical`. Its `signal` is the three-valued
+`RiskSignal` (`low`, `medium`, `high`) that the review-mode escalation
+reads (`review_mode.escalate`). This module chooses no model and no
+mode. It only says how risky the change looks and why.
+
+Recall comes first. Anything this module cannot classify scores
+`normal`, never `trivial`; `trivial` needs a positive reason (every
+changed file is documentation or a test, the change is small, and no
+sensitive signal fired). `trivial` never lowers a review's depth. It
+only makes the change eligible for the optional CI-bypass
+*recommendation*, and only where the repo opted in and no org policy
+forbids it (`ci_bypass_decision`).
+
+Any error reading the inputs gives `None`, which callers treat as "no
+risk signal": the review runs at the depth it was asked for.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+from atlas_reviewer.model_tier import ChangedFile, matching_paths
+
+TRIVIAL = "trivial"
+NORMAL = "normal"
+ELEVATED = "elevated"
+CRITICAL = "critical"
+LEVELS = (TRIVIAL, NORMAL, ELEVATED, CRITICAL)
+
+LOW = "low"
+MEDIUM = "medium"
+HIGH = "high"
+_SIGNAL_OF = {TRIVIAL: LOW, NORMAL: MEDIUM, ELEVATED: HIGH, CRITICAL: HIGH}
+
+SOURCE = "risk_policy"
+
+# CI-bypass settings. The repo owner sets `review_ci_bypass:` in the
+# merge-base REVIEW.md; the operator sets the org's in the environment.
+BYPASS_ALLOW = "allow"
+BYPASS_NEVER = "never"
+BYPASS_VALUES = (BYPASS_ALLOW, BYPASS_NEVER)
+ENV_ORG_CI_BYPASS = "ATLAS_ORG_CI_BYPASS"
+
+# A change is "small" up to this many added plus removed lines.
+SMALL_LINES = 60
+LARGE_LINES = 400
+HUGE_LINES = 1500
+LARGE_FILES = 25
+
+_DOC_EXT = (".md", ".rst", ".txt", ".adoc")
+_DOC_DIRS = ("docs/", "doc/")
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$"
+)
+_LOCKFILES = (
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "cargo.lock",
+    "gemfile.lock",
+    "go.sum",
+    "composer.lock",
+    "requirements.txt",
+)
+_MANIFESTS = (
+    "package.json",
+    "pyproject.toml",
+    "cargo.toml",
+    "go.mod",
+    "gemfile",
+    "composer.json",
+    "pom.xml",
+    "build.gradle",
+)
+
+# Security and legal signals, from the path alone. Each is one reason in
+# the note. Patterns match the lower-cased path anywhere in it.
+_SECURITY_PATH = re.compile(
+    r"(auth|login|session|password|passwd|credential|secret|token|crypt|"
+    r"signing|permission|acl|rbac|oauth|jwt|sso|saml|csrf|cors|sanitiz|"
+    r"escape|payment|billing|checkout|invoice|webhook)"
+)
+_LEGAL_PATH = re.compile(
+    r"(^|/)(license|licence|copying|notice|patents|privacy|gdpr|consent|"
+    r"terms|security\.md|codeowners)([^/]*)$"
+)
+_INFRA_PATH = re.compile(
+    r"(^|/)(\.github/workflows/|\.circleci/|\.gitlab-ci|dockerfile|"
+    r"docker-compose|terraform/|[^/]*\.tf$|k8s/|helm/|deploy|fly\.[^/]*\.toml)"
+)
+_MIGRATION_PATH = re.compile(r"(^|/)(migrations?|alembic|schema)(/|\.)")
+_CODE_IN_DIFF = re.compile(
+    r"^\+[^+].*\b(subprocess|os\.system|eval\(|exec\(|pickle\.loads|"
+    r"yaml\.load\(|verify\s*=\s*False|chmod\s+777|DROP\s+TABLE|"
+    r"DELETE\s+FROM)",
+    re.IGNORECASE,
+)
+
+_INTENT_WORDS = {
+    "hotfix": re.compile(r"\b(hot-?fix|security fix|cve-\d|vulnerab)", re.IGNORECASE),
+    "breaking": re.compile(r"\b(breaking change|breaking:|!:)", re.IGNORECASE),
+}
+
+
+@dataclass(frozen=True)
+class RiskSignal:
+    """The three-valued signal the review-mode escalation reads: `level`
+    is `low`, `medium` or `high`; `reasons` say why in words that name no
+    path; `source` names the producer."""
+
+    level: str
+    reasons: tuple[str, ...]
+    source: str = SOURCE
+
+    def __post_init__(self) -> None:
+        if self.level not in (LOW, MEDIUM, HIGH):
+            raise ValueError(f"unknown risk signal level {self.level!r}")
+
+
+@dataclass(frozen=True)
+class RiskAssessment:
+    """One change's risk. `score` is 0 to 100. `intent` is what the
+    change looks like it does: `docs`, `tests`, `dependency`, `rename`,
+    `config`, `behavior`. `reasons` hold one short clause per signal,
+    never a path or a pattern. `trivial_ok` is true only when `level`
+    is `trivial`."""
+
+    score: int
+    level: str
+    intent: str
+    reasons: tuple[str, ...]
+    files: int = 0
+    lines: int = 0
+
+    def __post_init__(self) -> None:
+        if self.level not in LEVELS:
+            raise ValueError(f"unknown risk level {self.level!r}")
+        if not 0 <= self.score <= 100:
+            raise ValueError("a risk score is from 0 to 100")
+
+    @property
+    def signal(self) -> RiskSignal:
+        return RiskSignal(_SIGNAL_OF[self.level], self.reasons)
+
+    @property
+    def trivial_ok(self) -> bool:
+        return self.level == TRIVIAL
+
+    @property
+    def note(self) -> str:
+        """One sentence for the posted review: the level, the score and
+        the signals behind it. Names no path."""
+        why = "; ".join(self.reasons) or "no risk signal fired"
+        return (
+            f"the review's risk level was {self.level} (score {self.score} of 100; "
+            f"{self.files} file(s), {self.lines} changed line(s); intent: "
+            f"{self.intent}): {why}"
+        )
+
+
+def _is_doc(path: str) -> bool:
+    low = path.lower()
+    return low.endswith(_DOC_EXT) or low.startswith(_DOC_DIRS)
+
+
+def _is_test(path: str) -> bool:
+    return _TEST_PATH.search(path.lower()) is not None
+
+
+def _base(path: str) -> str:
+    return path.lower().rsplit("/", 1)[-1]
+
+
+def _new_paths(files: Sequence[ChangedFile]) -> list[str]:
+    return [f if isinstance(f, str) else f[0] for f in files]
+
+
+def _all_paths(files: Sequence[ChangedFile]) -> list[str]:
+    return [p for f in files for p in ((f,) if isinstance(f, str) else f)]
+
+
+def diff_line_counts(diff: str) -> tuple[int, int, bool]:
+    """(added, removed, hits) for a unified diff: the `+` and `-` body
+    lines, and whether any added line holds a risky call (a subprocess,
+    `eval`, `verify=False`, a destructive SQL statement). File headers
+    are not counted."""
+    added = removed = 0
+    risky = False
+    for line in diff.splitlines():
+        if line.startswith(("+++", "---")):
+            continue
+        if line.startswith("+"):
+            added += 1
+            if not risky and _CODE_IN_DIFF.match(line):
+                risky = True
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed, risky
+
+
+def _intent(paths: Sequence[str], all_paths: Sequence[str], pr_text: str) -> str:
+    if paths and all(_is_doc(p) for p in paths):
+        return "docs"
+    if paths and all(_is_test(p) or _is_doc(p) for p in paths):
+        return "tests"
+    names = [_base(p) for p in paths]
+    if names and all(n in _LOCKFILES or n in _MANIFESTS for n in names):
+        return "dependency"
+    if len(all_paths) > len(paths):
+        return "rename"
+    if paths and all(_INFRA_PATH.search(p.lower()) for p in paths):
+        return "config"
+    return "behavior"
+
+
+def _path_signals(
+    paths: Sequence[ChangedFile], every: Sequence[str], sensitive: Sequence[str]
+) -> list[tuple[int, int, str, str]]:
+    """(count, weight, floor, reason) per path signal that fired."""
+    lowered = [p.lower() for p in every]
+    custom = matching_paths(paths, sensitive) if sensitive else 0
+    found = (
+        (
+            sum(1 for p in lowered if _SECURITY_PATH.search(p) and not _is_doc(p)),
+            35,
+            ELEVATED,
+            "{} changed file(s) touch security-relevant code",
+        ),
+        (
+            sum(1 for p in lowered if _LEGAL_PATH.search(p)),
+            30,
+            ELEVATED,
+            "{} changed file(s) carry legal or licence meaning",
+        ),
+        (
+            sum(1 for p in lowered if _INFRA_PATH.search(p)),
+            20,
+            NORMAL,
+            "{} changed file(s) are CI, build or deploy wiring",
+        ),
+        (
+            sum(1 for p in lowered if _MIGRATION_PATH.search(p)),
+            25,
+            ELEVATED,
+            "{} changed file(s) are migrations or schema",
+        ),
+        (
+            custom,
+            40,
+            ELEVATED,
+            "{} changed file(s) match the repo's own risk paths (review_risk_paths:)",
+        ),
+    )
+    return [(n, w, f, msg.format(n)) for n, w, f, msg in found if n]
+
+
+def _size_signal(lines: int, files: int) -> list[tuple[int, int, str, str]]:
+    out: list[tuple[int, int, str, str]] = []
+    if lines >= HUGE_LINES:
+        out.append((1, 30, ELEVATED, f"a very large change ({lines} lines)"))
+    elif lines >= LARGE_LINES:
+        out.append((1, 20, NORMAL, f"a large change ({lines} lines)"))
+    elif lines > SMALL_LINES:
+        out.append((1, 8, TRIVIAL, ""))
+    if files >= LARGE_FILES:
+        out.append((1, 10, NORMAL, f"it spans {files} files"))
+    return out
+
+
+def _text_signals(
+    intent: str, risky_code: bool, pr_text: str
+) -> list[tuple[int, int, str, str]]:
+    out: list[tuple[int, int, str, str]] = []
+    if risky_code:
+        out.append(
+            (
+                1,
+                20,
+                ELEVATED,
+                "added lines call a risky API (a subprocess, eval, or destructive SQL)",
+            )
+        )
+    if intent == "dependency":
+        out.append((1, 15, NORMAL, "a dependency manifest or lockfile changed"))
+    for pattern, message in (
+        (_INTENT_WORDS["hotfix"], "the pull request describes a security fix"),
+        (_INTENT_WORDS["breaking"], "the pull request describes a breaking change"),
+    ):
+        if pattern.search(pr_text):
+            out.append((1, 15, ELEVATED, message))
+    return out
+
+
+def assess_risk(
+    paths: Sequence[ChangedFile],
+    *,
+    added: int = 0,
+    removed: int = 0,
+    risky_code: bool = False,
+    pr_text: str = "",
+    sensitive_paths: Sequence[str] = (),
+) -> RiskAssessment:
+    """Score one change.
+
+    `paths` is what `diffs.diff_file_paths` returns: one entry per file,
+    a tuple of new and old path for a rename or copy. `sensitive_paths`
+    are the repo's own globs, from its merge-base REVIEW.md; a match
+    makes the change at least elevated. The score adds, per signal:
+    sensitivity (security, legal, infra, migration, repo globs), size,
+    spread, and intent. The level follows the score and the hard floors
+    below. No input gives `normal`, never `trivial`."""
+    if not paths:
+        return RiskAssessment(
+            40, NORMAL, "behavior", ("the diff names no changed file",), 0, 0
+        )
+    new = _new_paths(paths)
+    every = _all_paths(paths)
+    lines = max(0, added) + max(0, removed)
+    intent = _intent(new, every, pr_text)
+    signals = (
+        _path_signals(paths, every, sensitive_paths)
+        + _text_signals(intent, risky_code, pr_text)
+        + _size_signal(lines, len(paths))
+    )
+    score = sum(weight for _, weight, _, _ in signals)
+    reasons = [reason for _, _, _, reason in signals if reason]
+    floor = max((f for _, _, f, _ in signals), key=LEVELS.index, default=TRIVIAL)
+    if intent in ("docs", "tests"):
+        score = max(0, score - 10)
+    else:
+        score += 12 if intent == "behavior" else 5 if intent == "rename" else 0
+        if intent in ("behavior", "rename") and floor == TRIVIAL:
+            floor = NORMAL
+    score = min(100, score)
+    if floor == TRIVIAL and not (intent in ("docs", "tests") and lines <= SMALL_LINES):
+        floor = NORMAL
+    level = (
+        CRITICAL
+        if score >= 70
+        else ELEVATED
+        if score >= 40
+        else NORMAL
+        if score >= 15
+        else TRIVIAL
+    )
+    level = max(level, floor, key=LEVELS.index)
+    if level == TRIVIAL:
+        reasons.append(f"a small {intent}-only change with no sensitive signal")
+    elif not reasons:
+        reasons.append(f"a {intent} change")
+    if any("security-relevant" in r for r in reasons) and (
+        score >= 60 or any("risk paths" in r or "migrations" in r for r in reasons)
+    ):
+        level = CRITICAL
+    return RiskAssessment(score, level, intent, tuple(reasons), len(paths), lines)
+
+
+def assess_risk_from_diff(
+    diff: str,
+    paths: Sequence[ChangedFile],
+    *,
+    pr_text: str = "",
+    sensitive_paths: Sequence[str] = (),
+) -> RiskAssessment | None:
+    """`assess_risk` with the line counts read off the unified diff.
+    Any failure reading the inputs gives None, which callers treat as no
+    risk signal: the review runs at the depth it was asked for."""
+    try:
+        added, removed, risky = diff_line_counts(diff)
+        return assess_risk(
+            paths,
+            added=added,
+            removed=removed,
+            risky_code=risky,
+            pr_text=pr_text,
+            sensitive_paths=sensitive_paths,
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+def org_ci_bypass(env: Mapping[str, str]) -> str | None:
+    """The org's CI-bypass setting from the operator's environment:
+    `never`, `allow`, or None when unset. A value that is neither is
+    read as `never`: a typo must not open a bypass the org did not
+    mean to allow."""
+    raw = env.get(ENV_ORG_CI_BYPASS, "").strip().lower()
+    if not raw:
+        return None
+    return raw if raw in BYPASS_VALUES else BYPASS_NEVER
+
+
+@dataclass(frozen=True)
+class BypassDecision:
+    """Whether a change may be recommended for an expedited merge
+    process. `eligible` is true only when the repo opted in, the org
+    does not forbid it, and the change is trivial. `note` says which."""
+
+    eligible: bool
+    note: str
+
+
+def ci_bypass_decision(
+    assessment: RiskAssessment | None,
+    repo_setting: str | None,
+    org_setting: str | None,
+) -> BypassDecision | None:
+    """The optional CI-bypass recommendation (Brandon, 2026-12-16).
+    Off by default: with no repo opt-in there is nothing to say, and the
+    result is None so the review stays silent. An org-level `never`
+    overrides a repo-level `allow`. This only ever recommends; the
+    reviewer never skips a check."""
+    if repo_setting != BYPASS_ALLOW or assessment is None:
+        return None
+    if org_setting == BYPASS_NEVER:
+        return BypassDecision(
+            False,
+            "the repo allows an expedited process for trivial changes, but the "
+            "org's policy forbids it, so none is recommended",
+        )
+    if not assessment.trivial_ok:
+        return BypassDecision(
+            False,
+            f"the change is {assessment.level}, not trivial, so no expedited "
+            "process is recommended",
+        )
+    return BypassDecision(
+        True,
+        "this trivial change is eligible for the repo's opt-in expedited "
+        "merge process (a recommendation; no check was skipped)",
+    )
+
+
+__all__ = [
+    "BYPASS_ALLOW",
+    "BYPASS_NEVER",
+    "ENV_ORG_CI_BYPASS",
+    "LEVELS",
+    "BypassDecision",
+    "RiskAssessment",
+    "RiskSignal",
+    "assess_risk",
+    "assess_risk_from_diff",
+    "ci_bypass_decision",
+    "diff_line_counts",
+    "org_ci_bypass",
+]

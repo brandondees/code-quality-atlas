@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: MIT
+"""Risk-based review policy (D1301)."""
+
+from __future__ import annotations
+
+import pytest
+
+from atlas_reviewer.repo_config import RiskRead, _risk, read_repo_config
+from atlas_reviewer.risk_policy import (
+    BYPASS_ALLOW,
+    BYPASS_NEVER,
+    CRITICAL,
+    ELEVATED,
+    HIGH,
+    LOW,
+    MEDIUM,
+    NORMAL,
+    TRIVIAL,
+    RiskAssessment,
+    RiskSignal,
+    assess_risk,
+    assess_risk_from_diff,
+    ci_bypass_decision,
+    diff_line_counts,
+    org_ci_bypass,
+)
+
+
+def test_small_docs_change_is_trivial() -> None:
+    risk = assess_risk(["README.md", "docs/a.md"], added=5, removed=2)
+    assert risk.level == TRIVIAL
+    assert risk.intent == "docs"
+    assert risk.signal.level == LOW
+    assert risk.trivial_ok
+
+
+def test_small_test_only_change_is_trivial() -> None:
+    assert assess_risk(["tests/test_a.py"], added=10).level == TRIVIAL
+
+
+def test_big_docs_change_is_not_trivial() -> None:
+    assert assess_risk(["docs/a.md"], added=500).level == NORMAL
+
+
+def test_unknown_input_is_never_trivial() -> None:
+    assert assess_risk([]).level == NORMAL
+
+
+def test_plain_code_change_is_normal() -> None:
+    risk = assess_risk(["src/util.py"], added=20)
+    assert risk.level == NORMAL
+    assert risk.signal.level == MEDIUM
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["src/auth/login.py", "app/payments/charge.py", "lib/crypto.go", "LICENSE"],
+)
+def test_security_and_legal_paths_are_elevated(path: str) -> None:
+    risk = assess_risk([path], added=3)
+    assert risk.level in (ELEVATED, CRITICAL)
+    assert risk.signal.level == HIGH
+    assert path not in risk.note
+
+
+def test_docs_about_auth_are_not_security_code() -> None:
+    assert assess_risk(["docs/auth.md"], added=3).level == TRIVIAL
+
+
+def test_migration_is_elevated() -> None:
+    assert assess_risk(["db/migrations/001.sql"], added=3).level == ELEVATED
+
+
+def test_repo_risk_paths_raise() -> None:
+    risk = assess_risk(["core/x.py"], added=3, sensitive_paths=["core/*"])
+    assert risk.level == ELEVATED
+    assert "review_risk_paths" in risk.note
+
+
+def test_rename_counts_old_path() -> None:
+    risk = assess_risk([("docs/a.md", "src/auth.py")], added=0)
+    assert risk.level in (ELEVATED, CRITICAL)
+
+
+def test_size_raises_score() -> None:
+    assert assess_risk(["src/a.py"], added=2000).level in (ELEVATED, CRITICAL)
+    assert (
+        assess_risk(["src/a.py"], added=450).score
+        > assess_risk(["src/a.py"], added=10).score
+    )
+
+
+def test_many_files_noted() -> None:
+    risk = assess_risk([f"src/f{i}.py" for i in range(30)], added=10)
+    assert "30 files" in risk.note
+
+
+def test_security_stacking_goes_critical() -> None:
+    risk = assess_risk(
+        ["src/auth.py", "db/migrations/1.sql", "LICENSE"],
+        added=900,
+        risky_code=True,
+        pr_text="security fix for CVE-2026-1",
+    )
+    assert risk.level == CRITICAL
+    assert risk.score <= 100
+
+
+def test_infra_and_dependency_are_normal() -> None:
+    assert assess_risk([".github/workflows/ci.yml"], added=3).level == NORMAL
+    dep = assess_risk(["package.json", "package-lock.json"], added=40)
+    assert dep.intent == "dependency"
+    assert dep.level == NORMAL
+
+
+def test_pr_text_breaking_change_elevates() -> None:
+    risk = assess_risk(["src/a.py"], added=3, pr_text="BREAKING CHANGE: x")
+    assert risk.level == ELEVATED
+
+
+def test_diff_line_counts_and_risky_code() -> None:
+    diff = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n"
+        "-old\n+new\n+import subprocess; subprocess.run(x)\n"
+    )
+    assert diff_line_counts(diff) == (2, 1, True)
+    risk = assess_risk_from_diff(diff, ["a.py"])
+    assert risk is not None
+    assert risk.level == ELEVATED
+
+
+def test_from_diff_failure_is_none() -> None:
+    assert assess_risk_from_diff("x", 5, pr_text="") is None  # type: ignore[arg-type]
+
+
+def test_signal_and_assessment_validate() -> None:
+    with pytest.raises(ValueError):
+        RiskSignal("bad", ())
+    with pytest.raises(ValueError):
+        RiskAssessment(1, "bad", "docs", ())
+    with pytest.raises(ValueError):
+        RiskAssessment(101, TRIVIAL, "docs", ())
+
+
+def test_org_ci_bypass_reading() -> None:
+    assert org_ci_bypass({}) is None
+    assert org_ci_bypass({"ATLAS_ORG_CI_BYPASS": "allow"}) == BYPASS_ALLOW
+    assert org_ci_bypass({"ATLAS_ORG_CI_BYPASS": "NEVER"}) == BYPASS_NEVER
+    assert org_ci_bypass({"ATLAS_ORG_CI_BYPASS": "maybe"}) == BYPASS_NEVER
+
+
+def test_ci_bypass_off_by_default() -> None:
+    trivial = assess_risk(["README.md"], added=1)
+    assert ci_bypass_decision(trivial, None, None) is None
+    assert ci_bypass_decision(trivial, BYPASS_NEVER, None) is None
+    assert ci_bypass_decision(None, BYPASS_ALLOW, None) is None
+
+
+def test_ci_bypass_org_never_overrides_repo_allow() -> None:
+    trivial = assess_risk(["README.md"], added=1)
+    decision = ci_bypass_decision(trivial, BYPASS_ALLOW, BYPASS_NEVER)
+    assert decision is not None
+    assert not decision.eligible
+
+
+def test_ci_bypass_needs_trivial() -> None:
+    risky = assess_risk(["src/auth.py"], added=1)
+    decision = ci_bypass_decision(risky, BYPASS_ALLOW, None)
+    assert decision is not None
+    assert not decision.eligible
+    trivial = assess_risk(["README.md"], added=1)
+    ok = ci_bypass_decision(trivial, BYPASS_ALLOW, BYPASS_ALLOW)
+    assert ok is not None and ok.eligible
+    assert "recommendation" in ok.note
+
+
+def test_repo_config_risk_lines() -> None:
+    read = _risk("review_risk_paths: billing/*, auth/*\nreview_ci_bypass: allow\n")
+    assert read == RiskRead(paths=("billing/*", "auth/*"), ci_bypass="allow")
+    assert _risk("") == RiskRead()
+
+
+def test_repo_config_risk_bad_lines_fail_safe() -> None:
+    read = _risk("review_ci_bypass: yes\nreview_risk_paths: ,,\n")
+    assert read.ci_bypass is None
+    assert read.paths == ()
+    assert "review_ci_bypass" in read.note and "review_risk_paths" in read.note
+    twice = _risk("review_ci_bypass: allow\nreview_ci_bypass: allow\n")
+    assert twice.ci_bypass is None and twice.note
+
+
+def test_repo_config_default_has_risk() -> None:
+    assert read_repo_config(b"").risk == RiskRead()
