@@ -6553,3 +6553,48 @@ def test_agentic_dry_run_redactor_carries_the_collector_header_value(
     assert seen
     scrubbed = seen[0]("x collector-token-0123456789").text
     assert "collector-token-0123456789" not in scrubbed
+
+
+def _sibling_inputs(*, sibling, mode):
+    from atlas_reviewer.lens_loop import AgenticLimits
+    from atlas_reviewer.model_tier import TierChoice
+    from atlas_reviewer.repo_config import (
+        CeilingRead,
+        LensPreferencesRead,
+        ModelTierRead,
+        RepoConfig,
+    )
+
+    config = RepoConfig(
+        CeilingRead(None, ""),
+        LensPreferencesRead(None, ""),
+        model_tier=ModelTierRead(sibling_search=sibling),
+    )
+    return AgenticLimits(), config, TierChoice("standard", None, "", mode=mode)
+
+
+@pytest.mark.parametrize(
+    ("sibling", "mode", "framing"),
+    [
+        (None, "quick", "routine"),
+        (True, "quick", "routine-sibling-findings"),
+        (None, "deep", "routine-sibling-findings"),
+        (False, "deep", "routine"),
+    ],
+)
+def test_sibling_search_is_off_unless_asked_or_deep(sibling, mode, framing):
+    """D1308: the repo's line or the deep mode turns the sibling framing
+    on; an explicit off wins over deep; the note names why it is on."""
+    limits, config, tier = _sibling_inputs(sibling=sibling, mode=mode)
+    new_limits, new_tier = cli._sibling_search(limits, config, tier)
+    assert new_limits.lens_framing == framing
+    assert ("sibling-site search is on" in new_tier.note) == (framing != "routine")
+
+
+def test_an_operators_gated_framing_is_never_overridden_by_sibling_search():
+    limits, config, tier = _sibling_inputs(sibling=True, mode="deep")
+    from dataclasses import replace
+
+    gated = replace(limits, lens_framing="gated")
+    new_limits, new_tier = cli._sibling_search(gated, config, tier)
+    assert new_limits.lens_framing == "gated" and new_tier.note == ""

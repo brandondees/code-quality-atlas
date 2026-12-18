@@ -82,6 +82,11 @@ Today's keys:
   the operator's and the installation's caps. Read from the merge-base
   tree.
 
+- `review_sibling_search:` (D1308) -- `on` or `off`: whether the repo's
+  reviews search the tree for the same defect shape at other sites and
+  report each hit as a finding of its own. Off when absent (the deep
+  review mode turns it on by itself). Read from the merge-base tree.
+
 - `review_risk_paths:` / `review_ci_bypass:` (D1301) -- path patterns
   that make a change at least elevated risk, and the repo owner's opt-in
   (`allow`) or refusal (`never`) of the expedited-process recommendation
@@ -240,6 +245,7 @@ STRONG_PATHS_LINE = re.compile(
 FAST_PATHS_LINE = re.compile(r"^review_fast_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The review-mode lines (D1303): the mode the repo's reviews start from,
 # and the path patterns whose changes run in the deep mode.
+SIBLING_LINE = re.compile(r"^review_sibling_search:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 MODE_LINE = re.compile(r"^review_mode:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 DEEP_PATHS_LINE = re.compile(r"^review_deep_paths:(?:[ \t]*([^#]*?))?[ \t]*(?:#.*)?$")
 # The risk-policy lines (D1301): extra sensitive path patterns, and the
@@ -1169,6 +1175,11 @@ _UNUSABLE_MODE_NOTE = (
     "that is not a review mode name, or has more than one; it was ignored "
     "and the quick mode stands"
 )
+_UNUSABLE_SIBLING_NOTE = (
+    f"the reviewed repo's merge-base {REVIEW_MD} has a review_sibling_search: "
+    "line that is not on or off, or has more than one; it was ignored and "
+    "the review mode decides"
+)
 _UNUSABLE_DEEP_PATHS_NOTE = (
     f"the reviewed repo's merge-base {REVIEW_MD} has a review_deep_paths: "
     "line that is not a comma-separated list of path patterns, or has more "
@@ -1193,6 +1204,8 @@ class ModelTierRead:
     # lines because both choose how much model a review gets.
     mode: str | None = None
     deep_paths: tuple[str, ...] = ()
+    # D1308: the repo's `review_sibling_search:` setting, None when unset.
+    sibling_search: bool | None = None
 
 
 class _PathList:
@@ -1225,7 +1238,17 @@ def _model_tier(text: str) -> ModelTierRead:
     deep = _PathList()
     mode: str | None = None
     mode_bad = False
+    sibling: bool | None = None
+    sibling_bad = False
     for line in text.splitlines():
+        match = SIBLING_LINE.match(line)
+        if match is not None:
+            raw = (match.group(1) or "").strip().lower()
+            if sibling is not None or sibling_bad or raw not in ("on", "off"):
+                sibling_bad = True
+            else:
+                sibling = raw == "on"
+            continue
         match = MODE_LINE.match(line)
         if match is not None:
             raw = (match.group(1) or "").strip().lower()
@@ -1261,6 +1284,7 @@ def _model_tier(text: str) -> ModelTierRead:
             (fast.bad, _UNUSABLE_FAST_PATHS_NOTE),
             (mode_bad, _UNUSABLE_MODE_NOTE),
             (deep.bad, _UNUSABLE_DEEP_PATHS_NOTE),
+            (sibling_bad, _UNUSABLE_SIBLING_NOTE),
         )
         if bad
     ]
@@ -1270,6 +1294,7 @@ def _model_tier(text: str) -> ModelTierRead:
         fast_paths=fast.paths,
         mode=None if mode_bad else mode,
         deep_paths=deep.paths,
+        sibling_search=None if sibling_bad else sibling,
         note=" ".join(notes),
     )
 
@@ -1526,6 +1551,7 @@ _KNOWN_KEYS = frozenset(
         "review_fast_paths",
         "review_mode",
         "review_deep_paths",
+        "review_sibling_search",
         "review_risk_paths",
         "review_ci_bypass",
         "review_lens_include",

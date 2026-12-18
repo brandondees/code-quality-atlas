@@ -201,6 +201,8 @@ from atlas_reviewer.ledger import (
 )
 from atlas_reviewer.lens_contract import LineRange, finding_message
 from atlas_reviewer.lens_loop import (
+    ROUTINE_FRAMING,
+    SIBLING_FRAMING,
     AgenticLimits,
     FinalReply,
     LensModel,
@@ -283,7 +285,7 @@ from atlas_reviewer.repo_config import (
     parse_setup_commands,
     read_repo_config,
 )
-from atlas_reviewer.review_mode import choose_mode, operator_mode_cap
+from atlas_reviewer.review_mode import DEEP, choose_mode, operator_mode_cap
 from atlas_reviewer.review_wide import (
     InstallationLimits,
     derive_review_wide,
@@ -1542,6 +1544,11 @@ def _cmd_agentic_review(args: argparse.Namespace, run: _Run) -> int:
             risk=risk,
             mode_cap=installation.mode_cap,
         )
+        # D1308: sibling-site search, the same-shape sweep reported as
+        # findings of their own. Off unless the repo asks (`review_sibling_search:
+        # on`) or the review ran in the deep mode; an operator's explicit
+        # framing (the gated rollback) is never overridden.
+        limits, tier = _sibling_search(limits, config, tier)
         # A dry run has no provider, so its tier choice moved no model.
         run.tier_model = None if tier_provider is None else tier.model
         # S7 (D88): the repo's proposed additions to the #734
@@ -2286,6 +2293,29 @@ def _wall_left(wall_max: float, launched: float) -> float:
     return wall_max - (time.monotonic() - launched)
 
 
+def _sibling_search(
+    limits: AgenticLimits, config: RepoConfig, tier: TierChoice
+) -> tuple[AgenticLimits, TierChoice]:
+    """D1308: the limits with the sibling-findings framing when the repo
+    asked for it or the review is deep, and the tier choice with the note
+    that says so. A repo that set `review_sibling_search: off` stays off
+    even in the deep mode. Only the default routine framing is upgraded."""
+    wanted = config.model_tier.sibling_search
+    why = "the repo's review_sibling_search: on"
+    if wanted is None and tier.mode == DEEP:
+        wanted, why = True, "the deep review mode"
+    if not wanted or limits.lens_framing != ROUTINE_FRAMING:
+        return limits, tier
+    note = (
+        f"sibling-site search is on ({why}): each other site of a confirmed "
+        "defect shape is reported as a finding of its own"
+    )
+    return (
+        replace(limits, lens_framing=SIBLING_FRAMING),
+        replace(tier, note="; ".join(n for n in (tier.note, note) if n)),
+    )
+
+
 def _model_tier(
     args: argparse.Namespace,
     env: Mapping[str, str],
@@ -2353,6 +2383,7 @@ def _model_tier(
             else tier
         )
         mode_raised = base.tier != tier.tier
+        tier = replace(tier, mode=mode.mode)
         if mode.note:
             tier = replace(
                 tier, note="; ".join(note for note in (mode.note, tier.note) if note)
