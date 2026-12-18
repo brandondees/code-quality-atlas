@@ -71,11 +71,11 @@
       ]
     },
     {
-      "query": "A PR adds three parametrized rows to `test_clamp`: (5, 0, 10) -> 5, (6, 0, 10) -> 6, (7, 0, 10) -> 7. An existing row already covers (5, 0, 10) -> 5; the code has one in-range branch, one below, one above.",
+      "query": "A PR adds two parametrized rows to `test_clamp`: (6, 0, 10) -> 6 and (7, 0, 10) -> 7. An existing row already covers (5, 0, 10) -> 5; the code has one in-range branch, one below, one above.",
       "expected_behavior": [
-        "Reports rows 2 and 3 as duplicates of the in-range case: same branch, equivalent inputs, same outcome",
+        "Reports both new rows as duplicates of the existing in-range row: same branch, equivalent inputs, same outcome",
         "Names the existing row and the three branches, noting none of the new rows drives below-range or above-range",
-        "Does not flag row 1 as a duplicate of itself, and recommends a boundary row (e.g. equal to min or max) instead of more in-range values"
+        "Recommends a boundary row (e.g. equal to min or max) instead of more in-range values"
       ]
     },
     {
